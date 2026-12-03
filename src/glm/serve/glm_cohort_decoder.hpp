@@ -30,6 +30,7 @@
 // the same rule as sp::accept_greedy. A non-finite row the plain run would process (inside the kept rows) fails the
 // request, as plain greedy does.
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/cohort_draft_context.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/pair_lane_spec.hpp"
@@ -82,6 +83,7 @@ struct CohortDecoderConfig {
     std::uint32_t mtp_rows = kMaxRows;   // native packed drafter workspace
     bool lane_spec_regime = false;  // speculate by the shared regime default (serve::apply_lane_spec_regime)
     bool sampled_windows = false;
+    ::strix::serve::DraftContextPolicy draft_context{};
     bool draft_lookahead = ::strix::serve::speculative_graph_lookahead_enabled();
     bool wide_scores = ::strix::serve::wide_cohort_rows_enabled();
 };
@@ -97,6 +99,11 @@ struct CohortDecoderConfig {
 template <class Ops>
 class GlmCohortDecoder {
     static constexpr bool kOpsScores = ::strix::serve::ScoredRoundOps<Ops>;
+    static constexpr bool kOpsDraftContext = requires(Ops& ops, const WireRow& row,
+        std::span<const std::uint32_t> tokens) {
+        ops.keep_deferred_draft_context(row, 0U, std::size_t{});
+        ops.reseed_draft_context(0U, std::size_t{}, std::uint64_t{}, tokens);
+    };
 
 public:
     GlmCohortDecoder(Ops& ops, CohortDecoderConfig config) : ops_(ops), cfg_(config) {
@@ -112,6 +119,10 @@ public:
         pos_.assign(cfg_.slots, 0U);
         if (cfg_.sampled_windows && (!kOpsScores || !cfg_.mtp))
             throw std::invalid_argument("GLM cohort decoder: sampled windows need a scored MTP backend");
+        if constexpr (kOpsDraftContext) {
+            if (cfg_.draft_context.rows_per_slot != 0U)
+                draft_context_ = std::make_unique<::strix::serve::DraftContextTape>(cfg_.slots, cfg_.draft_context);
+        }
     }
 
     void allocate_slots(std::uint32_t lanes) {
@@ -128,6 +139,7 @@ public:
         settle_keeps();
         if (tokens.empty()) throw std::invalid_argument("GLM cohort decoder: empty prompt piece");
         if (first) {
+            if (draft_context_) draft_context_->drop(slot);
             ops_.reset(slot);
             pos_[slot] = 0U;
         }
@@ -175,6 +187,7 @@ public:
             }
             if (rows > ops_.prefill_group_rows()) throw std::invalid_argument("GLM cohort decoder: group rows exceed the pass");
             for (const auto slot : slots) {
+                if (draft_context_) draft_context_->drop(slot);
                 ops_.reset(slot);
                 pos_[slot] = 0U;
             }
@@ -222,19 +235,29 @@ public:
     }
 
     // ---- one row per lane
+    void set_verify_live_lanes(std::uint32_t live) noexcept { verify_live_lanes_ = live; }
+
     void decode_slots(const std::vector<std::uint32_t>& window, std::span<const std::uint32_t> tokens,
                       std::span<std::uint32_t> top) {
         ::strix::serve::check_slot_decode(kWho, window, tokens.size(), top.size(), {cfg_.slots, 1U, max_mixed_round_rows()});
         work_ = {};
+        bool defer_context = false;
+        if constexpr (kOpsDraftContext) {
+            if (draft_context_) {
+                settle_keeps();
+                defer_context = draft_context_->begin(verify_live_lanes_, window, draft_context_replay());
+            }
+        }
         for (std::size_t first = 0; first < window.size(); first += cfg_.step_rows) {
             const auto count = std::min<std::size_t>(cfg_.step_rows, window.size() - first);
-            decode_pass(std::span(window).subspan(first, count), tokens.subspan(first, count), top.subspan(first, count));
+            decode_pass(std::span(window).subspan(first, count), tokens.subspan(first, count), top.subspan(first, count),
+                        defer_context);
             count_pass(count);
         }
     }
 
     void decode_pass(std::span<const std::uint32_t> window, std::span<const std::uint32_t> tokens,
-                     std::span<std::uint32_t> top) {
+                     std::span<std::uint32_t> top, bool defer_context) {
         settle_keeps();
         order_by_slot(window);
         rows_.clear();
@@ -249,7 +272,15 @@ public:
             }
             for (std::size_t r = 0; r < rows_.size(); ++r) {
                 const std::uint32_t cu[] = {v.id[r]};
-                keep_now(rows_[r].slot, static_cast<std::uint32_t>(r), rows_[r].pos, 1U, cu);
+                if constexpr (kOpsDraftContext) {
+                    if (defer_context) {
+                        const auto& target = rows_[r];
+                        draft_context_->append(target.slot, target.pos, cu[0], [&](std::size_t destination) {
+                            ops_.keep_deferred_draft_context(target, static_cast<std::uint32_t>(r), destination);
+                        });
+                    }
+                }
+                if (!defer_context) keep_now(rows_[r].slot, static_cast<std::uint32_t>(r), rows_[r].pos, 1U, cu);
                 ++pos_[rows_[r].slot];
             }
             settle_keeps();
@@ -387,6 +418,8 @@ public:
         ::strix::serve::check_slot_windows(kWho, lanes, tokens.size(), top.size(),
                                            {cfg_.slots, max_slot_window(), cfg_.step_rows});
         settle_keeps();
+        if (draft_context_)
+            for (const auto& lane : lanes) reseed_context(lane.slot);
         lane_offset_.assign(lanes.size(), 0U);
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -493,7 +526,9 @@ public:
     // propose_slot(slot, room) makes no drafter forward now: a rank 0 query (both ranks hold the same chain).
     [[nodiscard]] bool propose_slot_local(std::uint32_t slot, std::uint32_t room) const {
         if (slot >= cfg_.slots || !kept_.empty()) return false;
-        if (!drafts_on() || room == 0U || !usable(slot)) return true;
+        if (!drafts_on() || room == 0U) return true;
+        if (draft_context_ && draft_context_->pending(slot)) return false;
+        if (!usable(slot)) return true;
         return ops_.spec_state(slot).drafts.size() >= std::min(room, cfg_.kmax);
     }
 
@@ -509,6 +544,7 @@ public:
         for (const auto& p : lanes) {
             check_slot(p.lane);
             rooms[p.lane] = std::min(p.room, cfg_.kmax);
+            if (rooms[p.lane] != 0U) reseed_context(p.lane);
         }
         extend_drafts(rooms);
     }
@@ -520,6 +556,7 @@ public:
         tokens.clear();
         probability.clear();
         if (!drafts_on() || room == 0U) return;
+        reseed_context(slot);
         const std::uint32_t want = std::min(room, cfg_.kmax);
         if (!usable(slot)) return;
         while (ops_.spec_state(slot).drafts.size() < want) {
@@ -538,12 +575,26 @@ public:
     // catch-up would only feed state the reset discards).
     void release_slot(std::uint32_t slot) {
         check_slot(slot);
+        if (draft_context_) draft_context_->drop(slot);
         std::erase_if(kept_, [slot](const SpecKeep& k) { return k.slot == slot; });
     }
 
     [[nodiscard]] std::uint64_t position(std::uint32_t slot) const { return pos_.at(slot); }
 
 private:
+    auto draft_context_replay() requires(kOpsDraftContext) {
+        return [this](std::uint32_t slot, std::size_t source, std::uint64_t first,
+                      std::span<const std::uint32_t> tokens) {
+            ops_.reseed_draft_context(slot, source, first, tokens);
+        };
+    }
+
+    void reseed_context(std::uint32_t slot) {
+        if constexpr (kOpsDraftContext) {
+            if (draft_context_) draft_context_->settle(slot, draft_context_replay());
+        }
+    }
+
     // One lane's committed window, not yet applied to the engine: Engine::commit of its kept rows and the drafter
     // catch-up over them (spec_keep), run at the start of the next engine call on each rank, in commit order.
     // Both ranks after a drafted decode or verify pass: extend the chain of every lane of the pass to the next step's
@@ -645,6 +696,8 @@ private:
 
     Ops& ops_;
     CohortDecoderConfig cfg_;
+    std::unique_ptr<::strix::serve::DraftContextTape> draft_context_;
+    std::uint32_t verify_live_lanes_ = 0U;
     const bool wide_lookahead_ = cfg_.lane_spec == ::strix::serve::PairLaneSpec::speculate &&
         cfg_.batch_mtp && cfg_.draft_lookahead;
     std::vector<std::uint64_t> pos_;  // per slot: the next position (rows committed)
@@ -672,6 +725,7 @@ private:
     ::strix::serve::CohortConfig config;
     config.context_draft = false;
     config.group_sampled_prompts = !c.sampled_windows;
+    config.bind_verify_live_lanes = c.draft_context.rows_per_slot != 0U;
     config.max_draft = c.kmax;
     config.prior = ::strix::serve::CycleCost{30.0, 11.0, 2.5, 0.0};
     config.prompt_slice = c.prefill_chunk != 0U ? c.prefill_chunk : static_cast<std::uint32_t>(c.capacity);

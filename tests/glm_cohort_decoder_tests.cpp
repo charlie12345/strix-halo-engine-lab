@@ -206,6 +206,41 @@ struct Engine : FakeGlm {
     }
 };
 
+struct DeferredEngine : Engine {
+    using Engine::Engine;
+    struct Capture {
+        gs::WireRow row;
+        std::uint32_t successor;
+    };
+    std::vector<Capture> saved;
+    std::uint64_t retained_rows = 0, reseed_rows = 0;
+
+    void keep_deferred_draft_context(const gs::WireRow& row, std::uint32_t index, std::size_t destination) {
+        if (staged.at(index) != row) throw std::logic_error("wrong verify row retained");
+        spec_keep(row.slot, index, row.pos, 1U, {});
+        if (destination >= saved.size()) saved.resize(destination + 1U);
+        saved[destination] = {row, next_id(ctx.at(row.slot))};
+        ++retained_rows;
+        note("stash " + std::to_string(row.slot) + " " + std::to_string(row.pos));
+    }
+
+    void reseed_draft_context(std::uint32_t slot, std::size_t source, std::uint64_t pos,
+                             std::span<const std::uint32_t> tokens) {
+        const auto& context = ctx.at(slot);
+        if (pos + tokens.size() != context.size()) throw std::logic_error("stale draft frontier");
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const auto& image = saved.at(source + i);
+            if (image.row.slot != slot || image.row.pos != pos + i ||
+                image.row.token != context.at(static_cast<std::size_t>(pos) + i) || image.successor != tokens[i])
+                throw std::logic_error("reseed used the wrong retained row");
+        }
+        pending_.at(slot) = tokens.back();
+        seed(slot, tokens.back());
+        reseed_rows += tokens.size();
+        note("reseed " + std::to_string(slot) + " " + std::to_string(pos) + " " + std::to_string(tokens.size()));
+    }
+};
+
 // The grouped prompt pass (EngineOps::prefill_mtp_group): one call for several whole prompts; each member's state and
 // seed are those of its prefill_mtp(slot, prompt, 0, last) (the engine contract), so ids must still equal solo runs.
 struct GroupEngine : Engine {
@@ -636,6 +671,120 @@ std::uint64_t run_pair(std::uint32_t n, std::uint32_t kmax, bool local = true, b
     return messages;
 }
 
+template<class Ops>
+std::vector<std::string> run_deferred_context_pair(sv::DraftContextPolicy policy) {
+    constexpr std::uint32_t slots = 8U;
+    auto cc = config(3U, 64U);
+    cc.lane_spec = sv::PairLaneSpec::speculate;
+    cc.lane_spec_regime = true;
+    cc.batch_mtp = true;
+    cc.draft_context = policy;
+    auto schedule = gs::glm_cohort_scheduling(cc);
+    schedule.exact_schedule = true;
+    schedule.learn_cost = false;
+    check(sv::max_draft_for_live(schedule, 4U) != 0U &&
+          sv::max_draft_for_live(schedule, 5U) == 0U, "GLM pair retains the four-lane draft regime");
+
+    Ops lead(slots, 64U), peer(slots, 64U);
+    auto lead_backend = gs::make_glm_cohort(lead, cc);
+    auto peer_backend = gs::make_glm_cohort(peer, cc);
+    auto wire = std::make_shared<Wire>();
+    QueueTransport t0(wire, 0), t1(wire, 1);
+    sv::ReplicaOptions options;
+    options.local_ops = true;
+    options.collective_reads = true;
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            (void)sv::follow_cohort(*peer_backend, t1, options);
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+            t1.abort(follower_error);
+        }
+    });
+    try {
+        sv::ReplicatedCohort pair(*lead_backend, t0, options);
+        sv::CohortDecoder dec(pair, std::move(schedule));
+        auto reqs = requests(slots);
+        for (std::size_t i = 0; i < reqs.size(); ++i) {
+            reqs[i].stop.clear();
+            reqs[i].max_tokens = i < 4U ? 5U : 28U;
+            dec.submit(reqs[i]);
+        }
+        dec.run();
+        pair.close();
+        check_results(dec.take_finished(), reqs, "draft-context pair");
+        check(dec.peak_live() == slots && lead.accepted_drafts > 0U, "pair ran wide and verified drafts after shrinking");
+    } catch (const std::exception& e) {
+        check(false, std::string("deferred context lead: ") + e.what());
+        t0.abort(e.what());
+    }
+    follower.join();
+    check(follower_error.empty(), "deferred context peer: " + follower_error);
+    check(lead.log == peer.log, "deferred context produced identical pair call order");
+    if constexpr (requires { lead.retained_rows; }) {
+        if (policy.rows_per_slot != 0U)
+            check(lead.retained_rows > lead.reseed_rows && lead.reseed_rows > 0U,
+                  "continuing lanes replay retained rows and completed lanes discard them");
+        else
+            check(lead.retained_rows == 0U && lead.reseed_rows == 0U, "OFF does no retention or reseed");
+    }
+    return lead.log;
+}
+
+void deferred_draft_context() {
+    constexpr auto admitted = sv::DraftContextPolicy::resolve(4U, true, true, false, 8U, 4096U, 16384U);
+    static_assert(admitted.rows_per_slot == 256U && admitted.defers(5U) && !admitted.defers(4U));
+    static_assert(sv::DraftContextPolicy::resolve(0U, true, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    static_assert(sv::DraftContextPolicy::resolve(4U, false, true, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, false, false, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, true, 8U, 4096U, 16384U).rows_per_slot == 0U);
+    static_assert(sv::DraftContextPolicy::resolve(4U, true, true, false, 4U, 4096U, 16384U).rows_per_slot == 0U);
+    const auto incumbent = run_deferred_context_pair<Engine>({});
+    check(run_deferred_context_pair<DeferredEngine>({}) == incumbent,
+          "GLM draft-context OFF executes the incumbent call trace byte for byte");
+    (void)run_deferred_context_pair<DeferredEngine>(admitted);
+
+    // Check bounded storage without making the engine fixture generate beyond the context.
+    sv::DraftContextTape tape(2U, {1U, 1U, "admitted"});
+    const std::array pass{1U};
+    unsigned replays = 0;
+    const auto replay = [&](std::uint32_t slot, std::size_t offset, std::uint64_t first,
+                            std::span<const std::uint32_t> tokens) {
+        check(slot == 1U && offset == 1U && first == 19U && tokens.size() == 1U && tokens[0] == 3U,
+              "fallback reseeds the intact slot strip");
+        ++replays;
+    };
+    check(tape.begin(2U, pass, replay), "wide cohort can defer in a one-lane physical pass");
+    tape.append(1U, 19U, 3U, [&](std::size_t offset) { check(offset == 1U, "capture uses the slot strip"); });
+    check(!tape.begin(2U, pass, replay) && replays == 1U && !tape.pending(1U),
+          "full strip falls back and settles before the next verify");
+}
+
+void group_short_boundary() {
+    for (const auto length : {256U, 257U}) {
+        GroupEngine eng(8U, 512U);
+        eng.max_rows = 512U;
+        const auto cc = config(3U, 512U);
+        auto backend = gs::make_glm_cohort(eng, cc);
+        auto schedule = gs::glm_cohort_scheduling(cc);
+        schedule.prompt_group = sv::PrefillGroupPolicy::from_env(
+            [](const char* key) { return std::string_view(key) == "STRIX_SERVE_PREFILL_GROUP" ? "auto" : ""; },
+            schedule.prompt_group.mode, schedule.prompt_group.short_rows);
+        sv::CohortDecoder dec(*backend, std::move(schedule));
+        auto reqs = requests(2U);
+        for (auto& req : reqs) {
+            req.prompt.resize(length, 17U);
+            req.max_tokens = 3U;
+            dec.submit(req);
+        }
+        dec.run();
+        check_results(dec.take_finished(), reqs, "GLM 256-row group boundary");
+        check(eng.group_calls == (length == 256U ? 1U : 0U),
+              "GLM auto groups two 256-row prompts and declines 257");
+    }
+}
+
 // Grouped prompt admission: requests that are ready together share one prefill_mtp_group call (STRIX_SERVE_PREFILL_GROUP
 // auto); ids equal solo runs; every member is a whole prompt of at most one chunk; explicit off = no group call;
 // an engine without the grouped MTP bootstrap reports one member (no grouping).
@@ -885,6 +1034,8 @@ static void linear_workspace() {
 
 int main() {
     try {
+        deferred_draft_context();
+        group_short_boundary();
         graph_binding();
         linear_workspace();
         wide_target();

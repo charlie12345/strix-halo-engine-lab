@@ -78,6 +78,7 @@
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/device_sampled_windows.hpp"
+#include "strix/serve/cohort_draft_context_hip.hpp"
 #include "strix/serve/pair_sampled_windows_hip.hpp"
 #include "strix/serve/replicated_cohort.hpp"
 #include "strix/serve/glm_chat.hpp"
@@ -237,6 +238,7 @@ struct EngineOps {
     gs::PromptEmbeds embeds{&strix::dist::crc32c};
     std::vector<std::uint32_t> real_tokens{};
     bool batch_mtp_catchup = false;
+    sv::HipDraftContextRows draft_context_rows{};
     void bind_embeds(std::shared_ptr<const strix::session::EmbedTable> table) { embeds.bind(std::move(table)); }
     std::vector<std::byte> embed_frame(std::span<const std::uint32_t> ids) { return embeds.frame(ids); }
     void embed_frame_received(std::span<const std::byte> frame, std::vector<std::uint32_t>& ids) { embeds.received(frame, ids); }
@@ -531,6 +533,28 @@ struct EngineOps {
                                          std::span<const std::uint32_t> tokens, bool retained = false) {
         const auto* hidden = retained ? cohort_scores.hidden(row0) : eng.last_hidden() + std::size_t{row0} * 4096U;
         return {slot, hidden, tokens, pos};
+    }
+
+    void keep_deferred_draft_context(const gs::WireRow& target, std::uint32_t row, std::size_t destination) {
+        draft_context_rows.retain(eng.execution_stream(), destination, eng.last_hidden() + std::size_t{row} * 4096U);
+        keep_target(target.slot, 1U, target.pos, true);
+    }
+
+    void reseed_draft_context(std::uint32_t slot, std::size_t source, std::uint64_t pos,
+                             std::span<const std::uint32_t> tokens) {
+        plain_call();
+        sv::for_each_row_tile(static_cast<unsigned>(tokens.size()), ge::Engine::kMtpRows,
+            [&](unsigned first, unsigned count) {
+                const ge::Engine::MtpWindow window{slot, draft_context_rows.row(source + first),
+                                                  tokens.subspan(first, count), pos + first};
+                auto c = control.next(2);
+                const auto seed_out = eng.mtp(slot, window.hidden, window.tokens, window.pos, c);
+                control.consume(c);
+                auto& state = spec.at(slot);
+                state.drafts.clear();
+                state.conf.clear();
+                catchup_seed(window, seed_out);
+            });
     }
 
     void spec_keep_batch(std::span<const gs::SpecKeep> keeps) {
@@ -1382,8 +1406,7 @@ int main(int argc, char** argv) {
         const bool mtp_on = eff.mtp_spec.value == "1" && (eff.prefill == "gemv" || eff.prefill == "ref");
         // Lane speculation follows the shared regime (on while the cohort is at most kLaneSpecRegimeMaxLive wide) when
         // served G2 MTP can draft; STRIX_GLM_SERVE_LANE_SPEC=0 / plain / 1 stay explicit.
-        const char* lane_spec_env = strix::envcfg::text("STRIX_GLM_SERVE_LANE_SPEC");
-        const bool lane_spec_explicit = lane_spec_env != nullptr && *lane_spec_env != '\0';
+        const bool lane_spec_explicit = !sv::lane_spec_by_regime("STRIX_GLM_SERVE_LANE_SPEC");
         const auto lane_spec = sv::pair_lane_spec_default("STRIX_GLM_SERVE_LANE_SPEC", mtp_on && serve_g2);
         const bool wide_cohort = lane_spec != sv::PairLaneSpec::legacy;
         if (wide_cohort) cohort_route = true;
@@ -1762,6 +1785,8 @@ int main(int argc, char** argv) {
         // Score dumps reuse the final-logits buffer before the serving call returns.
         const char* score_last = std::getenv("STRIX_GLM_PF_SCORE_LAST");
         const bool sampling_vote = (!score_last || !*score_last) && sv::pair_sampling_replays_seeds();
+        const auto defer_regime = sv::defer_wide_draft_context_enabled() ? sv::lane_spec_regime_max_live() : 0U;
+        if (!cohort_route && defer_regime != 0U) sv::report_draft_context({0U, 0U, "shared-cohort-required"});
         if (cohort_route) {
             // The shared multi-request decoder (CohortDecoder) over the GLM decoder adapter; on a pair rank 0 replicates
             // every backend call to rank 1 (ReplicatedCohort / follow_cohort): every engine call is collective.
@@ -1779,8 +1804,24 @@ int main(int argc, char** argv) {
             cc.batch_mtp = batch_mtp_catchup;
             cc.draft_lookahead = cohort_draft_lookahead;
             cc.prefill_chunk = prefill_chunk;
+            if (defer_regime != 0U && comm)
+                hello.identity_hash = gs::fnv1a64(&defer_regime, sizeof defer_regime, hello.identity_hash);
             cc.sampled_windows = ch.hello(hello, sampling_vote && cc.mtp && eff.sampled_mtp.on(),
                                           &ops.turbo_prefill_pair);
+            cc.draft_context = sv::DraftContextPolicy::resolve(
+                defer_regime, opt.world == 2U, cc.lane_spec == sv::PairLaneSpec::speculate &&
+                    cc.lane_spec_regime && cc.kmax != 0U,
+                cc.sampled_windows, cc.slots, cc.capacity, 4096U * sizeof(float));
+            if (cc.draft_context.rows_per_slot != 0U) {
+                const auto rows = std::size_t{cc.slots} * cc.draft_context.rows_per_slot;
+                const bool local_ready = ops.draft_context_rows.reserve(rows, 4096U);
+                const strix::dist::Tag tag{static_cast<std::uint32_t>(strix::dist::TagKind::control), 0x4743U, 0U};
+                if (!comm->agree_exchange(local_ready, 1U, 1U, tag)) {
+                    ops.draft_context_rows.reset();
+                    cc.draft_context = {0U, 0U, local_ready ? "peer-draft-context-capacity" : "draft-context-allocation"};
+                }
+            }
+            if (defer_regime != 0U) sv::report_draft_context(cc.draft_context);
             ops.cohort_channel = &ch;
             if (cc.sampled_windows) {
                 ops.cohort_scores.bind(comm.get(), eng.vocab_slice(), 4096U,

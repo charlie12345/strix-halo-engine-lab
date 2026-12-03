@@ -126,7 +126,8 @@ void enqueue_stamp(std::span<const std::byte> bytes, const Grid&, void* stream) 
 // X2c's default ticket copies the output slot after the graph. The probes
 // have no token output, so give that slot a defined value before the first run.
 void clear_reply(CudaExecutor& executor) {
-    check(cudaMemset(executor.output(), 0, sizeof(CudaStepOut) * kStepMaxRows), "initialize probe reply");
+    const auto reply = executor.output_span();
+    check(cudaMemset(reply.data(), 0, reply.size_bytes()), "initialize probe reply");
     check(cudaStreamSynchronize(nullptr), "wait for probe reply initialization");
 }
 

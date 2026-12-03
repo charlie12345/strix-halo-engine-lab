@@ -2,6 +2,7 @@
 
 #include "core/step_inputs_plan.hpp"
 #include "strix/head_argmax.hpp"
+#include "strix/spec/speculative_frontier.hpp"
 
 #include <bit>
 #include <cstdint>
@@ -12,6 +13,7 @@ namespace e2i {
 namespace scatter = strix::cuda::core::step_inputs;
 namespace exec = strix::exec;
 inline constexpr auto kRows = scatter::kRows;
+inline constexpr auto kShortRows = exec::kStepMaskRows;
 inline constexpr auto kHost = strix::spec::DraftFeed::kHost;
 inline constexpr auto kNone = strix::head_argmax::kNone;
 inline constexpr std::uint32_t kPoison = 0xa7b8c9daU;
@@ -68,7 +70,7 @@ inline ScatterCase make_scatter(ScatterShape shape) {
             const auto count = shape.rows == 5U && group != 1U ? 2U : 1U;
             c.groups.row0[group] = base;
             c.groups.rows[group] = count;
-            c.groups.slot[group] = 100U - 2U * group;
+            c.groups.slot[group] = 2U * group;
             for (std::uint32_t j = 0; j < count; ++j, ++base) {
                 c.slots[base] = c.groups.slot[group];
                 c.positions[base] = shape.first + c.slots[base] + j;
@@ -87,14 +89,14 @@ inline exec::StepBlock descriptor(ScatterShape shape, const ScatterCase& c) {
             row.token = row.position = row.slot = kPoison;
             continue;
         }
-        block.h.valid_mask |= 1U << i;
+        block.h.valid_mask |= exec::step_mask_bit(i);
         row.flags = exec::step_valid;
         row.token = c.ids[i];
         row.position = c.positions[i];
         row.slot = c.slots[i];
         const auto depth = c.positions[i] - shape.first;
         row.parent = exec::kStepNoParent;
-        row.ancestors = 1U << i;
+        row.ancestors = exec::step_mask_bit(i);
         if (shape.mode == Mode::tree) {
             if (i != 0U) row.parent = 2U * (depth - 1U);
             for (std::uint32_t j = 0; j < i; j += 2U) {
@@ -113,22 +115,24 @@ struct ScatterOutput {
 static_assert(sizeof(ScatterOutput) == (3U + 6U * (kRows + 2U) + scatter::kTreeWords + 2U) * sizeof(std::uint32_t));
 
 template <class Launch>
-void with_scatter_view(Mode mode, const ScatterCase* c, ScatterOutput* out, Launch launch) {
-    const scatter::LinearOutput linear{out->anchor.words + 1, out->ids.words + 1};
+void with_scatter_view(Mode mode, const ScatterCase* c, ScatterOutput* out, Launch launch,
+                       std::uint32_t capacity = kShortRows) {
+    const scatter::LinearOutput linear{out->anchor.words + 1, out->ids.words + 1, capacity};
     switch (mode) {
         case Mode::linear: launch(scatter::Linear{linear}); break;
-        case Mode::tree: launch(scatter::Tree{linear, &c->tree, out->tree.words + 1}); break;
+        case Mode::tree: launch(scatter::Tree{linear, &c->tree, out->tree.words + 1,
+                                             scatter::kTreeSelfOffset + capacity}); break;
         case Mode::fed_row: launch(scatter::FedRow{linear, {c->feeds, c->indices}}); break;
         case Mode::fed_rows: launch(scatter::FedRows{linear, {c->feeds, c->indices}}); break;
         case Mode::slots:
             launch(scatter::Slots{&c->groups, out->ids.words + 1, out->positions.words + 1, out->slots.words + 1,
-                out->group_row0.words + 1, out->group_rows.words + 1, out->group_slot.words + 1});
+                out->group_row0.words + 1, out->group_rows.words + 1, out->group_slot.words + 1, capacity});
             break;
     }
 }
 
 // Independent oracle over the host input arrays, including every legacy scratch word and guard.
-inline ScatterOutput scatter_oracle(Mode mode, const ScatterCase& c) {
+inline ScatterOutput scatter_oracle(Mode mode, const ScatterCase& c, std::uint32_t capacity = kShortRows) {
     ScatterOutput out;
     if (mode != Mode::slots) out.anchor.data()[0] = c.positions[0];
     if (mode == Mode::fed_row) {
@@ -136,7 +140,7 @@ inline ScatterOutput scatter_oracle(Mode mode, const ScatterCase& c) {
         return out;
     }
     if (mode == Mode::tree) out.tree.data()[0] = c.tree.leaf;
-    for (std::uint32_t i = 0; i < kRows; ++i) {
+    for (std::uint32_t i = 0; i < capacity; ++i) {
         out.ids.data()[i] = mode == Mode::fed_rows && c.indices[i] != kHost ? c.feeds[c.indices[i]] : c.ids[i];
         if (mode == Mode::tree) {
             out.tree.data()[1U + i] = c.positions[i];
@@ -151,6 +155,44 @@ inline ScatterOutput scatter_oracle(Mode mode, const ScatterCase& c) {
         }
     }
     return out;
+}
+
+inline ScatterOutput padding_oracle(Mode mode, std::uint32_t extent) {
+    ScatterCase zero{};
+    return scatter_oracle(mode, zero, extent);
+}
+
+// After a full accepted window, the next verify tape fits the context exactly.
+// The wider draft block does not fit, so the fixed-width preview sees a cleared step.
+inline bool prepare_context_end_preview(strix::session::ResidentVerifyMetadata& metadata) {
+    using namespace strix;
+    constexpr unsigned width = 8U, draft_block = 16U, context = 64U, first = context - 2U * width;
+    const exec::ResidentDraftVerifyInput input{
+        .lease = {1U, 1U, 0U}, .frontier = first, .anchor = 11U, .context = context,
+        .remaining = 2U * width, .tap_frontier = first,
+    };
+    constexpr std::uint32_t proposals[width - 1U]{12U, 13U, 14U, 15U, 16U, 17U, 18U};
+    if (!session::prepare_resident_verify(input, width, draft_block, proposals, width - 1U,
+            session::LinearVerifyRows::inclusive_valid, metadata)) return false;
+    exec::ResidentDraftVerifyOutput reply;
+    session::decide_resident_verify_into(input, metadata, reply, [&](unsigned i) {
+        return session::ResidentVerifyPick{i < width - 1U ? proposals[i] : 19U, i < width - 1U, false};
+    });
+    std::uint16_t tap = 0U;
+    auto next = spec::next_speculative_frontier(input, {&tap, first, 0U, first, input.anchor, true},
+                                                reply, width, draft_block);
+    if (reply.keep != width || next.active) return false;
+    // BoundPreviewInput moves a throwaway replay after the current tape.
+    next.verify.frontier += width;
+    next.verify.tap_frontier = next.verify.frontier;
+    next.verify.remaining = width;
+    if (next.verify.frontier + width != context || exec::resident_draft_verify_room(next.verify) != width) return false;
+    if (session::prepare_resident_verify(next.verify, width, draft_block, proposals, width - 1U,
+            session::LinearVerifyRows::inclusive_valid, metadata)) return false;
+    session::decide_resident_verify_into(next.verify, metadata, reply, [](unsigned) {
+        return session::ResidentVerifyPick{19U, false, false};
+    });
+    return metadata.step.h.rows == 0U && reply.keep == 0U && reply.status == exec::ResidentDraftVerifyStatus::invalid;
 }
 
 enum DraftOption : std::uint32_t {

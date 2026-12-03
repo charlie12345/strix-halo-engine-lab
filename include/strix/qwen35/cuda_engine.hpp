@@ -234,7 +234,7 @@ public:
 
     void reset();  // committed length 0, all recurrent state zero, window discarded
 
-    // rows 1..32 (cuda_core::kMaxRows). tokens: host array. Async on stream(); read outputs after synchronizing.
+    // rows 1..32 (cuda_core::kMaxShortRows). tokens: host array. Async on stream(); read outputs after synchronizing.
     RowsOut forward_rows(const std::uint32_t* tokens, std::uint32_t rows, LogitRows want = LogitRows::all);
     // Opt-in fixed-key CUDA Program for one linear MMA3/BF16-KV decode row.
     void prepare_step_program();

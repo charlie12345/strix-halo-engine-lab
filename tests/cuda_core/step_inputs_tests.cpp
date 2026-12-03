@@ -1,6 +1,7 @@
 #include "step_inputs_cases.hpp"
 #include "strix/session/linear_verify_step.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <stdexcept>
@@ -12,12 +13,57 @@ void require(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
 
-ScatterOutput project(Mode mode, const ScatterCase& c, const exec::StepBlock& block) {
+ScatterOutput project(Mode mode, const ScatterCase& c, const exec::StepBlock& block,
+                      std::uint32_t capacity = kShortRows, std::uint32_t width = 0U) {
     ScatterOutput out;
+    if (width == 0U) width = block.h.rows;
     with_scatter_view(mode, &c, &out, [&](auto view) {
-        for (std::uint32_t i = 0; i < kRows; ++i) scatter::detail::scatter_row(block, view, i);
-    });
+        const auto threads = scatter::scatter_rows(view, width);
+        require(threads != 0U, "test launch exceeded the view");
+        for (std::uint32_t i = 0; i < kRows; ++i) {
+            const auto matched = scatter::detail::scatter_row(block, view, i, width, threads);
+            require(matched == (block.h.rows == 0U || block.h.rows == width), "unexpected width check result");
+        }
+    }, capacity);
     return out;
+}
+
+void check_capacity() {
+    for (const auto shape : kScatterCases) {
+        const auto capacity = shape.mode == Mode::fed_row ? 1U : std::max(8U, shape.rows);
+        const auto c = make_scatter(shape);
+        auto block = descriptor(shape, c);
+        require(equal_bytes(project(shape.mode, c, block, capacity), scatter_oracle(shape.mode, c, capacity)),
+                "scatter crossed the declared scratch extent");
+        const auto width = block.h.rows;
+        block.h.rows = capacity + 1U;
+        require(equal_bytes(project(shape.mode, c, block, capacity, width), ScatterOutput{}),
+                "descriptor wider than the launch modified scratch");
+        if (width > 1U) {
+            block.h.rows = 1U;
+            require(equal_bytes(project(shape.mode, c, block, capacity, width), ScatterOutput{}),
+                    "nonempty descriptor narrower than the launch modified scratch");
+        }
+    }
+
+    ScatterOutput out;
+    const scatter::Linear linear{{out.anchor.data(), out.ids.data(), kRows}};
+    require(scatter::scatter_rows(linear, 1U) == kShortRows, "single-row step used the wide launch");
+    require(scatter::scatter_rows(linear, 0U) == 0U && scatter::scatter_rows(linear, kRows + 1U) == 0U,
+            "scatter accepted a width outside the descriptor ABI");
+    for (const auto shape : {ScatterShape{Mode::linear, kRows}, ScatterShape{Mode::fed_rows, 64U},
+                             ScatterShape{Mode::slots, 64U}}) {
+        const auto c = make_scatter(shape);
+        const auto block = descriptor(shape, c);
+        require(scatter::scatter_rows(linear, shape.rows) == shape.rows, "wide step did not cover its descriptor");
+        require(equal_bytes(project(shape.mode, c, block, shape.rows), scatter_oracle(shape.mode, c, shape.rows)),
+                "wide step lost IDs or crossed its capacity");
+    }
+    const scatter::Tree tree{linear.out, nullptr, out.tree.data(), scatter::kTreeSelfOffset + 3U};
+    require(scatter::scatter_rows(tree, 3U) == 3U && scatter::scatter_rows(tree, 4U) == 0U,
+            "tree capacity ignored the fixed self-KV offset");
+    require(scatter::scatter_rows(scatter::Linear{{out.anchor.data(), out.ids.data(), 1U}}, 1U) == 1U,
+            "scalar output did not launch a single thread");
 }
 
 void check_masks() {
@@ -44,6 +90,31 @@ void check_masks() {
     require(equal_bytes(project(single.mode, c, masked), ScatterOutput{}), "masked single feed wrote scratch");
 }
 
+void check_empty() {
+    constexpr unsigned width = 8U;
+    constexpr Mode modes[]{Mode::linear, Mode::tree, Mode::fed_row, Mode::fed_rows, Mode::slots};
+    for (const auto mode : modes) {
+        const auto capacity = mode == Mode::fed_row ? 1U : width;
+        const auto c = make_scatter({mode, capacity});
+        auto block = descriptor({mode, capacity}, c);
+        block.h.rows = 0U;  // Leave the payload and sidecars populated.
+        require(equal_bytes(project(mode, c, block, capacity, capacity), padding_oracle(mode, capacity)),
+                "empty descriptor did not zero the launch extent or crossed its guard");
+    }
+    const auto c = make_scatter({Mode::linear, width});
+    require(equal_bytes(project(Mode::linear, c, {}, kShortRows, width), padding_oracle(Mode::linear, kShortRows)),
+            "empty descriptor did not clear the short-view padding");
+}
+
+void check_context_end_preview() {
+    constexpr unsigned width = 8U;
+    strix::session::ResidentVerifyMetadata metadata;
+    require(prepare_context_end_preview(metadata), "preview did not reach a rejected draft at the context limit");
+    const auto c = make_scatter({Mode::linear, width});
+    require(equal_bytes(project(Mode::linear, c, metadata.step, width, width), padding_oracle(Mode::linear, width)),
+            "rejected context-end preview did not supply safe embedding IDs");
+}
+
 // A verify window program block (a captured K-row verify window): every row of a K-row window is valid for every
 // step_row_valid consumer (id scatter, K/V store, flash, picks) only when the header mask is set. The shared builder
 // sets it; a block with rows and per-row flags but no header mask scatters id 0 for every row.
@@ -56,11 +127,13 @@ void check_linear_verify_window() {
             std::span<const std::uint32_t>(ids.data(), width));
         auto unmasked = block;
         unmasked.h.valid_mask = 0U;
-        std::array<std::uint32_t, kRows> got{}, got_unmasked{};
+        std::array<std::uint32_t, kShortRows> got{}, got_unmasked{};
         std::uint32_t anchor = 0, anchor_unmasked = 0;
-        for (std::uint32_t i = 0; i < kRows; ++i) {
-            scatter::detail::scatter_row(block, scatter::Linear{{&anchor, got.data()}}, i);
-            scatter::detail::scatter_row(unmasked, scatter::Linear{{&anchor_unmasked, got_unmasked.data()}}, i);
+        for (std::uint32_t i = 0; i < kShortRows; ++i) {
+            require(scatter::detail::scatter_row(block, scatter::Linear{{&anchor, got.data(), got.size()}}, i,
+                                                 width, kShortRows), "verify width mismatch");
+            require(scatter::detail::scatter_row(unmasked, scatter::Linear{{&anchor_unmasked, got_unmasked.data(), got_unmasked.size()}}, i,
+                                                 width, kShortRows), "unmasked verify width mismatch");
         }
         for (std::uint32_t i = 0; i < width; ++i) {
             require(exec::step_row_valid(block, i), "verify window row is not valid");
@@ -69,7 +142,7 @@ void check_linear_verify_window() {
             require(got[i] == ids[i], "verify window row did not scatter its id");
             require(got_unmasked[i] == 0U, "a block without the header mask must read id 0 (the unmasked block class)");
         }
-        for (std::uint32_t i = width; i < kRows; ++i)
+        for (std::uint32_t i = width; i < kShortRows; ++i)
             require(!exec::step_row_valid(block, i) && got[i] == 0U, "row past the window");
     }
 }
@@ -106,6 +179,9 @@ int main() {
                     "step input scratch bytes differ");
         }
         check_masks();
+        check_capacity();
+        check_empty();
+        check_context_end_preview();
         check_linear_verify_window();
         check_draft_oracle();
         std::puts("PASS E2i CPU scatter, descriptor masks and draft-remap oracle");

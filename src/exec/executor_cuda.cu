@@ -496,6 +496,7 @@ CudaExecutor::~CudaExecutor() = default;
 StepReplayBlock* CudaExecutor::descriptor() const noexcept { return impl_->block.data(); }
 StepBlock* CudaExecutor::step_descriptor() const noexcept { return impl_->x3_block.data(); }
 CudaStepOut* CudaExecutor::output() const noexcept { return impl_->results.data(); }
+std::span<CudaStepOut> CudaExecutor::output_span() const noexcept { return impl_->results.span(); }
 
 CudaTicket CudaExecutor::submit(const Program& program, const CudaStepIn& input, CudaSubmitOptions options) {
     return submit_chain(program, input, 1, options);

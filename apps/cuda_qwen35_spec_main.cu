@@ -110,6 +110,9 @@ int main(int argc, char** argv) {
         strix::session::kv_precision::Request kv_request;  // --kv native|bf16|fp8|nvfp4 (fp8 = the attn8 levers' e4m3 KV shadow, nvfp4 = the 4-bit decode shadow)
         std::uint32_t n_gen = 256, prompt_len = 64, layers_override = 0, max_pos = 0, max_block = 32;
         std::uint32_t wide_copy_rows = 0;
+        constexpr std::uint32_t min_wide_copy_rows = 9U;
+        const auto wide_copy_range = std::to_string(min_wide_copy_rows) + ".." +
+            std::to_string(strix::cuda_core::kMaxShortRows);
         std::uint32_t chain_k = sp::BlockConfig{}.chain_max_k;
         double oracle = -1.0;
         std::uint32_t trace_n = 0, pairs = 1;
@@ -248,7 +251,7 @@ int main(int argc, char** argv) {
         }
         if (model.empty() == synth.empty())
             throw std::runtime_error("usage: (--model F.gguf | --synthetic-full bf16|q8_0 [--layers N]) [--prompt-ids a,b | --prompt-file F | --prompt-len N] "
-                                     "[--n-gen N] [--sources copy,chain,hybrid|none] [--oracle ACC] [--cost-table] [--check 0|1] [--max-block 1..32] [--mtp-copy-wide-rows 0|9..32] "
+                                     "[--n-gen N] [--sources copy,chain,hybrid|none] [--oracle ACC] [--cost-table] [--check 0|1] [--max-block 1..32] [--mtp-copy-wide-rows 0|" + wide_copy_range + "] "
                                      "[--frontier N | --arms 0,8,new,sub,new15,sub15 --pairs P] [--draft-core G] [--draft-fallback G] [--draft-pack F1,F2] [--idle-ms MS] [--ids-out DIR] [--spec-trace DIR] "
                                      "[--prefill-route windows|large [--prefill-chunk N] [--prefill-arith A] [--prefill-gdn G] [--prefill-attn8 on|off]] [--prelaunch 0|1] [--mtp-catchup full|kv] [--mtp-kv-dump DIR]  (--prompt-file accepts F1,F2,...: one engine load)");
         // (label, ids) per prompt; --prompt-file takes a comma list (label = file stem), each prompt runs serial + spec arms.
@@ -271,9 +274,9 @@ int main(int argc, char** argv) {
         for (const auto& p : prompts) longest = std::max(longest, p.second.size());
         std::vector<std::uint32_t> prompt = prompts.empty() ? std::vector<std::uint32_t>{} : prompts.front().second;
         if (wide_copy_rows != 0 &&
-            (wide_copy_rows <= 8 || wide_copy_rows > strix::cuda_core::kMaxRows ||
+            (wide_copy_rows < min_wide_copy_rows || wide_copy_rows > strix::cuda_core::kMaxShortRows ||
              sources.find("copy") == std::string::npos))
-            throw std::invalid_argument("--mtp-copy-wide-rows expects 0 or 9..32 with a copy source");
+            throw std::invalid_argument("--mtp-copy-wide-rows expects 0 or " + wide_copy_range + " with a copy source");
         q::EngineOptions opt;
         opt.use_graphs = graphs;
         opt.turbo_weights = turbo;

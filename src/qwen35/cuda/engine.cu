@@ -222,7 +222,7 @@ void CudaEngine::Impl::prepare_narrow_rows() {
     }
     if (weights.empty()) throw std::invalid_argument("--dense-activation on requires supported NVFP4 projections");
     cc::NarrowRows* plan = nullptr;
-    const auto status = cc::narrow_rows_create(weights, RM, s, &plan);
+    const auto status = cc::narrow_rows_create(weights, cc::kMaxShortRows, s, &plan);
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("--dense-activation on: cannot prepare resident operands: ") +
                                  cudaGetErrorString(status));
@@ -285,9 +285,9 @@ void CudaEngine::Impl::init() {
                                      q4 ? cc::attention_decode_nvfp4_scratch_floats(ad, RM) : std::size_t{0}}));
     if (q4 && cc::kv_shadow_nvfp4_plane_bytes(ad, opt.decode_int4) == 0)
         throw std::invalid_argument("decode_nvfp4 / decode_int4: the 4-bit K/V shadow does not support this attention geometry");
-    d_ids = alloc<std::uint32_t>(RM);
+    d_ids = alloc_span<std::uint32_t>(RM);
     d_pos = alloc<std::uint32_t>(1);
-    d_tree = alloc<std::uint32_t>(si::kTreeWords, true);
+    d_tree = alloc_span<std::uint32_t>(si::kTreeWords, true);
     d_step = alloc<StepUpload>(1);
     CK(cudaMallocHost(h_step_uploads.put(), step_uploaded.size() * sizeof(StepUpload)));
     for (auto& event : step_uploaded) CK(cudaEventCreateWithFlags(event.put(), cudaEventDisableTiming));
@@ -300,7 +300,7 @@ void CudaEngine::Impl::init() {
         mcat = alloc<float>(2 * RM * H);
         mtmp = alloc<float>(RM * H);
         mlogits = alloc<float>(static_cast<std::size_t>(RM) * c.vocab);
-        d_mids = alloc<std::uint32_t>(RM);
+        d_mids = alloc_span<std::uint32_t>(RM);
         d_mpos = alloc<std::uint32_t>(1);
         d_mstep = alloc<StepUpload>(1);
         d_mtop = alloc<std::uint32_t>(RM);

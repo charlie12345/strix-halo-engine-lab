@@ -138,9 +138,6 @@ namespace exec = strix::exec;
 namespace si = strix::cuda::core::step_inputs;
 namespace spec = strix::spec;
 constexpr auto kFeedHostRow = spec::DraftFeed::kHost;
-struct InputPack { std::uint32_t pos0, ids[si::kRows]; };
-struct FedPack { std::uint32_t pos0, ids[si::kRows], slot[si::kRows]; };
-struct TreePack { std::uint32_t leaf, pos[si::kRows], idx[si::kRows]; };
 ''' + "\n".join([body(eng, "struct StepUpload {") + ";", body(eng, "exec::StepBlock linear_inputs(")]))
 parts = [engine_method(decode, "void CudaEngine::Impl::reset() {"),
          engine_method(decode, "void CudaEngine::Impl::window_prologue("),
@@ -169,40 +166,16 @@ for view in ("Linear", "Tree", "FedRows"):
         std::memcpy(dst, &in, bytes);
     }
 
-    static InputPack mock_linear(const exec::StepBlock& step) {
-        InputPack in{};
-        for (std::uint32_t i = 0; i < si::kRows; ++i) {
-            si::detail::scatter_row(step, si::Linear{{&in.pos0, in.ids}}, i);
-        }
-        return in;
-    }
-
-    static cudaError_t mock_enqueue(const exec::StepBlock* step, si::Linear v, cudaStream_t) {
-        set_inputs_kernel(mock_linear(*step), v.out.position, v.out.ids);
+    template <class View>
+    static cudaError_t mock_enqueue(const exec::StepBlock* step, View view, unsigned rows, cudaStream_t) {
+        const auto threads = si::scatter_rows(view, rows);
+        check(threads > 0U, "invalid scatter geometry");
+        if constexpr (std::is_same_v<View, si::Tree>) calls += 'R';
+        else if constexpr (std::is_same_v<View, si::FedRows>) calls += 'F';
+        else calls += 'I';
+        for (std::uint32_t i = 0; i < threads; ++i)
+            check(si::detail::scatter_row(*step, view, i, rows, threads), "device scatter width mismatch");
         return cudaSuccess;
     }
 
-    static cudaError_t mock_enqueue(const exec::StepBlock* step, si::Tree v, cudaStream_t) {
-        TreePack tree{};
-        tree.leaf = v.metadata->leaf;
-        for (std::uint32_t i = 0; i < si::kRows; ++i) {
-            if (!exec::step_row_valid(*step, i)) continue;
-            tree.pos[i] = step->row[i].position;
-            tree.idx[i] = v.metadata->self_kv[i];
-        }
-        set_inputs_tree_kernel(mock_linear(*step), v.out.position, v.out.ids, tree, v.words);
-        return cudaSuccess;
-    }
-
-    static cudaError_t mock_enqueue(const exec::StepBlock* step, si::FedRows v, cudaStream_t) {
-        FedPack in{};
-        in.pos0 = step->row[0].position;
-        for (std::uint32_t i = 0; i < si::kRows; ++i) {
-            const bool valid = exec::step_row_valid(*step, i);
-            in.ids[i] = valid ? step->row[i].token : 0U;
-            in.slot[i] = valid ? v.feed.indices[i] : kFeedHostRow;
-        }
-        fed_rows_kernel(in, v.feed.ids, v.out.position, v.out.ids);
-        return cudaSuccess;
-    }
 ''' + code)

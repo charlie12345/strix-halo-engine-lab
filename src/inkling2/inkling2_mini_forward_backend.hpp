@@ -10,6 +10,7 @@
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_row_weights.hpp"
@@ -603,7 +604,8 @@ public:
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
+    // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;
@@ -615,6 +617,22 @@ public:
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
+        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load.
+        if (caps.min_rows != 0U && !caps.register_wmma) {
+            serve::HipGroupedMoeInputs in;
+            in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
+            in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
+                banks, bank, kExperts, mini_grouped::uses_wide_pretile());
+            in.reserve_bytes = kv_reserve_bytes;
+            const auto memory = mini_gpu::memory_info();
+            in.free_bytes = memory.free;
+            serve::HipGroupedMoeDecision grouped{.grouped = true, .identity = "grouped-bf16"};
+            grouped = serve::resolve_hip_pretile(in, grouped);
+            if (serve::hip_pretile_load::bind(grouped.pretile))
+                std::fprintf(stderr, "strix-hip-moe-default identity=%s%s%s
+", grouped.identity.c_str(),
+                             grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
+        }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,

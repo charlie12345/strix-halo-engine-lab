@@ -6,6 +6,7 @@
 // (core/controller_block_plan.hpp); the arithmetic of every value is the arithmetic of the launch it replaces
 // (dense/controller_block_body.inc).
 #include "core/controller_block_plan.hpp"
+#include "core/tall_bf16_plan.hpp"
 #include "strix/device/decode_geometry.hpp"
 
 namespace strix::cuda_core {
@@ -20,14 +21,15 @@ static_assert(core::controller_block::row_regs(kControllerWidth) == 9U);
 }
 
 // The wide tail uses the existing scratch allocation. The controlled plane first
-// holds the two packed BF16 operand rows. The unused readout plane holds the FP32
-// Split-K partials, then the RMS partials. The latent plane holds the packed BF16 result.
+// holds the two packed BF16 operand rows, then the blend. The unused readout
+// plane holds the FP32 Split-K partials and the latent plane holds the BF16 result.
 inline constexpr unsigned kControllerWideMaxRows = 128U;
 inline constexpr unsigned kControllerRowsPerTile = 8U;
-inline constexpr unsigned kControllerDownSplits = 16U;
-inline constexpr unsigned kControllerDownSlice = 2U * kControllerWidth / kControllerDownSplits;
-static_assert(kControllerDownSlice % 32U == 0U &&
-              kControllerDownSlice * kControllerDownSplits == 2U * kControllerWidth);
+inline constexpr unsigned kControllerDownSplits = core::tall::Bf16ExactPlan::segments;
+inline constexpr unsigned kControllerDownChunk = core::tall::Bf16ExactPlan::blocks_per_group *
+    core::tall::Bf16ExactPlan::block_k;
+inline constexpr unsigned kControllerDownStride = kControllerDownSplits * kControllerDownChunk;
+static_assert(2U * kControllerWidth % kControllerDownChunk == 0U);
 static_assert(kControllerDownSplits * core::controller_block::kRank <= kControllerWidth);
 
 [[nodiscard]] inline bool controller_block_wide_admits(const core::controller_block::Args& a) noexcept {

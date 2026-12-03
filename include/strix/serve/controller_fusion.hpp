@@ -9,7 +9,7 @@ enum class ResidentCudaControllerBand { off, all, rows17_to32, rows33_to64, rows
 inline constexpr unsigned kCudaControllerMinRows = 17U;
 inline constexpr unsigned kCudaControllerMaxRows = 128U;
 inline constexpr auto kCudaControllerControl = "STRIX_SERVE_CUDA_CONTROLLER_SPLIT_K";
-inline constexpr auto kCudaControllerIdentity = "resident-cuda-controller-split-k@1";
+inline constexpr auto kCudaControllerIdentity = "resident-cuda-controller-split-k@2";
 
 [[nodiscard]] inline ResidentCudaControllerBand resident_cuda_controller_band() {
     return static_cast<ResidentCudaControllerBand>(

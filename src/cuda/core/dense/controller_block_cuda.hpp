@@ -10,7 +10,7 @@ namespace strix::cuda_core {
 // Launch 2: gate pair, controller values and (last block of the row to take the ticket) the final norm into args.output.
 [[nodiscard]] cudaError_t controller_block_gate(const core::controller_block::Args& args, cudaStream_t stream);
 
-// Wide candidate for a precomputed readout. Split-K and the RMS reduction have a distinct numerical order.
+// Wide candidate for a precomputed readout. Its Split-K and RMS order follow the resident BF16 row.
 [[nodiscard]] cudaError_t enqueue_controller_block_wide(const core::controller_block::Args& args,
                                                        cudaStream_t stream);
 

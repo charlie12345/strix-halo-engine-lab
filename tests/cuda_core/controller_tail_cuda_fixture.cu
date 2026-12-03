@@ -246,22 +246,10 @@ void wide_controller(const Weights& weights, cudaStream_t stream) {
                 }
             }
         }
-        double squared_error = 0.0, squared_reference = 0.0;
-        float max_error = 0.0F;
-        for (std::size_t i = 0; i < count; ++i) {
-            const float value = eager[guard + i], target = expected[i];
-            if (!std::isfinite(value) || !std::isfinite(target))
-                throw std::runtime_error("nonfinite wide controller");
-            const double error = static_cast<double>(value) - static_cast<double>(target);
-            squared_error += error * error;
-            squared_reference += static_cast<double>(target) * static_cast<double>(target);
-            max_error = std::max(max_error, std::abs(value - target));
-        }
-        const double relative_rms = std::sqrt(squared_error / squared_reference);
-        if (max_error > 0.0625F || relative_rms > 0.006)
-            throw std::runtime_error("wide controller differs from the singleton oracle at " + std::to_string(rows));
-        std::printf("controller-tail Split-K: PASS rows=%u max_abs=%g relative_rms=%g\n",
-                    rows, static_cast<double>(max_error), relative_rms);
+        if (std::memcmp(eager.data() + guard, expected.data(), count * sizeof(float)) != 0)
+            throw std::runtime_error("wide controller changed row bits relative to the singleton oracle at " +
+                                     std::to_string(rows));
+        std::printf("controller-tail Split-K: PASS rows=%u (singleton identity)\n", rows);
     }
     cuda::pdl_enabled() = saved_pdl;
 }

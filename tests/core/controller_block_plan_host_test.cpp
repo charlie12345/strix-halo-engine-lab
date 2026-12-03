@@ -9,6 +9,10 @@
 
 namespace cb = strix::core::controller_block;
 
+static_assert(strix::cuda_core::kControllerDownSplits == 8U);
+static_assert(strix::cuda_core::kControllerDownChunk == 128U);
+static_assert(strix::cuda_core::kControllerDownStride == 1024U);
+
 static_assert(cb::row_regs(2304U) == 9U);
 static_assert(cb::row_regs(2048U) == 0U);
 static_assert(cb::row_regs(0U) == 0U);

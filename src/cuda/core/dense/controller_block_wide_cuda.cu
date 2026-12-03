@@ -2,7 +2,7 @@
 
 #include "../common.cuh"
 #include "../ptx.cuh"
-#include "../norms/row_math.cuh"
+#include "strix/cuda_core/norms.hpp"
 #include "core/controller_mix.hpp"
 #include "core/residual_mix.hpp"
 
@@ -17,14 +17,14 @@ constexpr unsigned kOperandRegisters = plan::row_regs(kWidth);
 constexpr unsigned kInput = 2U * kWidth;
 constexpr unsigned kRows = kControllerRowsPerTile;
 constexpr unsigned kSplits = kControllerDownSplits;
-constexpr unsigned kSlice = kControllerDownSlice;
+constexpr unsigned kChunk = kControllerDownChunk;
 constexpr unsigned kOutputs = kControllerGateTile;
 constexpr unsigned kWarps = kRank / kOutputs;
 constexpr unsigned kTileThreads = kWarps * 32U;
 constexpr unsigned kGateOutputs = kWarps * kOutputs;
 constexpr unsigned kGateBlocks = kWidth / kGateOutputs;
 static_assert(kOutputs == 16U && kRows == 8U && kRank % kOutputs == 0U);
-static_assert(kWidth % kGateOutputs == 0U && kGateBlocks >= 32U && kGateBlocks <= 64U);
+static_assert(kWidth % kGateOutputs == 0U);
 
 __global__ void __launch_bounds__(plan::kThreads)
 controller_operand_norms(const __grid_constant__ plan::Args a) {
@@ -63,16 +63,18 @@ controller_down_partials(const __grid_constant__ plan::Args a) {
     const unsigned split = blockIdx.x, first_row = blockIdx.y * kRows;
     const unsigned lane = threadIdx.x % 32U, warp = threadIdx.x / 32U;
     const unsigned first_output = warp * kOutputs;
-    const unsigned k = split * kSlice;
-    const auto* weights = a.down + std::size_t{first_output} * kInput + k;
+    const auto* weights = a.down + std::size_t{first_output} * kInput;
     pdl_wait();
     pdl_trigger();
     const unsigned input_row = first_row + lane / 4U;
     const auto* operands = reinterpret_cast<const std::uint16_t*>(a.scratch);
-    const auto* input = input_row < a.rows ? operands + std::size_t{input_row} * kInput + k + 8U * (lane % 4U)
+    const auto* input = input_row < a.rows ? operands + std::size_t{input_row} * kInput + 8U * (lane % 4U)
                                          : nullptr;
     float partial[4]{};
-    controller_dot_tile<kSlice>(partial, weights, input, kInput, lane);
+    // Each CTA takes the K32 groups of one incumbent warp. Keep its FP32
+    // accumulator across groups, then fold those partials in warp order.
+    for (unsigned k = split * kChunk; k < kInput; k += kControllerDownStride)
+        controller_dot_tile<kChunk>(partial, weights + k, input ? input + k : nullptr, kInput, lane);
     auto* output = plan::split_rows(a).message + std::size_t{split} * a.rows * kRank;
 #pragma unroll
     for (unsigned i = 0; i < 4U; ++i) {
@@ -97,7 +99,7 @@ controller_down_reduce(const __grid_constant__ plan::Args a) {
 }
 
 __global__ void __launch_bounds__(kTileThreads)
-controller_gate_blend_rms_partials(const __grid_constant__ plan::Args a) {
+controller_gate_blend(const __grid_constant__ plan::Args a) {
     const unsigned first_row = blockIdx.y * kRows;
     const unsigned lane = threadIdx.x % 32U, warp = threadIdx.x / 32U;
     const unsigned first_output = (blockIdx.x * kWarps + warp) * kOutputs;
@@ -116,63 +118,16 @@ controller_gate_blend_rms_partials(const __grid_constant__ plan::Args a) {
     float forget[4]{}, gain[4]{};
     controller_dot_tile<kRank>(forget, forget_weights, input, kRank, lane);
     controller_dot_tile<kRank>(gain, gain_weights, input, kRank, lane);
-    float blended[4]{};
 #pragma unroll
     for (unsigned i = 0; i < 4U; ++i) {
         const unsigned row = first_row + 2U * (lane % 4U) + i % 2U;
         const unsigned n = first_output + lane / 4U + 8U * (i / 2U);
         if (row < a.rows) {
             const auto idx = std::size_t{row} * kWidth + n;
-            blended[i] = core::controller_mix(a.raw[idx], a.message[idx], forget[i], gain[i]);
-            state.controlled[idx] = blended[i];
+            // Match the narrow gate reduction's idle warp partials.
+            state.controlled[idx] = core::controller_mix(a.raw[idx], a.message[idx],
+                __fadd_rn(forget[i], 0.0F), __fadd_rn(gain[i], 0.0F));
         }
-    }
-
-    // The four lanes of each group own distinct rows. Sum squares over output
-    // columns first within each warp, then across the four warps of the tile.
-    __shared__ float squares[kWarps][kRows];
-    const unsigned pair = 2U * (lane % 4U);
-#pragma unroll
-    for (unsigned i = 0; i < 2U; ++i) {
-        float sum = __fadd_rn(__fmul_rn(blended[i], blended[i]), __fmul_rn(blended[i + 2U], blended[i + 2U]));
-#pragma unroll
-        for (int mask = 16; mask >= 4; mask >>= 1)
-            sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffU, sum, mask));
-        if (lane < 4U) squares[warp][pair + i] = sum;
-    }
-    __syncthreads();
-    const unsigned row = first_row + threadIdx.x;
-    if (threadIdx.x < kRows && row < a.rows) {
-        float sum = squares[0][threadIdx.x];
-#pragma unroll
-        for (unsigned w = 1U; w < kWarps; ++w) sum = __fadd_rn(sum, squares[w][threadIdx.x]);
-        // The down reduction has finished reading this plane.
-        state.message[std::size_t{row} * kGateBlocks + blockIdx.x] = sum;
-    }
-}
-
-__global__ void __launch_bounds__(plan::kThreads)
-controller_rms_finish(const __grid_constant__ plan::Args a) {
-    pdl_wait();
-    pdl_trigger();
-    __shared__ float inverse;
-    const unsigned row = blockIdx.x;
-    const auto state = plan::split_rows(a);
-    const auto* squares = state.message + std::size_t{row} * kGateBlocks;
-    if (threadIdx.x < 32U) {
-        float sum = squares[threadIdx.x];
-        if (threadIdx.x + 32U < kGateBlocks)
-            sum = __fadd_rn(sum, squares[threadIdx.x + 32U]);
-        sum = warp_sum_xor(sum);
-        if (threadIdx.x == 0U)
-            inverse = STRIX_CUDA_RMS_INVERSE_RN(sum, static_cast<float>(kWidth), a.norm_epsilon);
-    }
-    __syncthreads();
-    const auto base = std::size_t{row} * kWidth;
-    for (unsigned i = threadIdx.x; i < kWidth; i += plan::kThreads) {
-        const float value = __fmul_rn(state.controlled[base + i], inverse);
-        const float scaled = __fmul_rn(value, bf16_lo(a.scale[i]));
-        a.output[base + i] = __bfloat162float(__float2bfloat16_rn(scaled));
     }
 }
 
@@ -187,9 +142,10 @@ cudaError_t enqueue_controller_block_wide(const plan::Args& a, cudaStream_t stre
     if (error != cudaSuccess) return error;
     error = launch_pdl(controller_down_reduce, a.rows, kRank, stream, a);
     if (error != cudaSuccess) return error;
-    error = launch_pdl(controller_gate_blend_rms_partials, dim3(kGateBlocks, tiles), kTileThreads, stream, a);
+    error = launch_pdl(controller_gate_blend, dim3(kGateBlocks, tiles), kTileThreads, stream, a);
     if (error != cudaSuccess) return error;
-    return launch_pdl(controller_rms_finish, a.rows, plan::kThreads, stream, a);
+    const GroupedView rows{a.rows, 1U, kWidth, kWidth, kWidth};
+    return rmsnorm_bf16(a.scratch, rows, a.scale, a.output, rows, a.norm_epsilon, stream);
 }
 
 }  // namespace strix::cuda_core

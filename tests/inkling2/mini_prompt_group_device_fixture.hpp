@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -156,9 +156,79 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
     return rows;
 }
 
+inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder& decoder,
+                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps) {
+    decoder.set_co_forward(true);
+    if (!cohort.forward_prompt_rows().phase_programs) throw std::logic_error("phase programs refused");
+    const auto members = static_cast<unsigned>(prompts.size());
+    std::vector<std::uint64_t> cuts(members);
+    for (unsigned i = 1U; i < members; ++i)
+        cuts[i] = serve::co_forward_piece_rows(prompts[i].size(), 96U, decoder.prefill_piece_rule());
+    const auto run = [&](bool mixed) {
+        const unsigned base = mixed ? members : 0U;
+        cohort.prefill(base, prompts.front(), true);
+        unsigned pending = cohort.prefill_top(base);
+        std::vector<MemberImage> images(members + 1U);
+        bool grouped = false;
+        const auto read_prompt = [&](unsigned slot) {
+            auto image = image_of(cohort, decoder, slot);
+            if (lane_taps) {
+                const MiniDFlashTarget target{decoder};
+                image.taps = copy_taps(decoder, target.lane_taps(slot, image.committed), image.committed);
+            }
+            images[slot - base] = std::move(image);
+        };
+        for (const bool first : {true, false}) {
+            std::vector<serve::CohortPrompt> chunks;
+            for (unsigned i = 1U; i < members; ++i) {
+                const auto ids = std::span(prompts[i]);
+                const auto tokens = first ? ids.first(cuts[i]) : ids.subspan(cuts[i]);
+                if (!tokens.empty())
+                    chunks.push_back({base + i, tokens, first, 0U, !first || tokens.size() == ids.size(), ids.size(), true});
+            }
+            auto& anchor = images[first ? 0U : members];
+            const serve::CohortGroup groups[] = {{base, 1U, true}};
+            const unsigned tokens[] = {pending}, keep[] = {1U};
+            unsigned top[1] = {};
+            if (mixed && !chunks.empty()) {
+                std::ranges::reverse(chunks);
+                cohort.verify_with_prompts(chunks, groups, tokens, top);
+                grouped = grouped || cohort.verify_work().passes < chunks.size() + 1U;
+                for (const auto& member : chunks)
+                    if (member.final) read_prompt(member.lane);
+            } else {
+                for (const auto& member : chunks) {
+                    cohort.prefill_request(member.lane, member.tokens, member.first,
+                                           {member.prompt_rows, member.positions, member.final});
+                    if (member.final) read_prompt(member.lane);
+                }
+                cohort.verify(groups, tokens, top);
+            }
+            anchor.top = pending = top[0];
+            const auto scores = cohort.read_final_logits(base);
+            anchor.scores.assign(scores.begin(), scores.end());
+            cohort.commit(keep);
+            copy_image(decoder, base, anchor);
+        }
+        if (mixed && !grouped) throw std::logic_error("test did not share prompt launches");
+        return images;
+    };
+    const auto separate = run(false);
+    const auto together = run(true);
+    for (unsigned i = 0U; i <= members; ++i) {
+        if (const auto why = difference(separate[i], together[i]); !why.empty()) {
+            std::cerr << "FAIL phase programs member " << i << ": " << why << '\n';
+            return 1;
+        }
+    }
+    std::cout << "phase programs: identical picks, logits, KV, histories and bound prompt taps\n";
+    return 0;
+}
+
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
-                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention) {
+                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention,
+                         bool phase_programs) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     chunk = std::min(chunk, context);
@@ -230,6 +300,13 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     auto& decoder = *owned;
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
+    if (phase_programs) {
+        if (sliced || slot0_taps || !dflash.empty() || n < 3U)
+            throw std::invalid_argument("phase programs need at least three prompts and optional lane taps");
+        std::vector<std::vector<unsigned>> prompts;
+        for (unsigned i = 0U; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
+        return phase_program_parity(cohort, decoder, prompts, lane_taps);
+    }
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
                                                                        policy.max_rows);
@@ -406,11 +483,11 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
+                                        " [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
                                         " [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
-        bool screened = false, sliced = false, tensor_attention = false;
+        bool screened = false, sliced = false, tensor_attention = false, phase_programs = false;
         bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
@@ -422,6 +499,7 @@ int main(int argc, char** argv) {
             else if (option == "--screened") screened = true;
             else if (option == "--sliced") sliced = true;
             else if (option == "--tensor-attention") tensor_attention = true;
+            else if (option == "--co-forward") phase_programs = true;
             else if (option == "--paged") paged = true;
             else if (option == "--nvfp4" || option == "--coda") {
                 if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
@@ -437,7 +515,8 @@ int main(int argc, char** argv) {
         }
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
-                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention);
+                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention,
+                                                  phase_programs);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

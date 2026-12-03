@@ -712,15 +712,15 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
     engine.ladder = kMiniLadderWithoutSerialGate;
     return engine;
 }();
-// The mixed forward changes the arithmetic shared by resident prefill and decode. Its serving
-// row is independent of the text weight profile and needs a mixed-workload receipt.
+// Phase programs use the bound prefill and decode identities. Keep the
+// scheduling trial explicit pending mixed-workload receipts.
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
 inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
-     .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "requires Gate v2 and timing for the served mixed prompt/decode workload",
-     .identity = {{{"0", "alternating@1"}, {"1", "chunked-prefill@1"}}}},
+     .value = {"1", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::exact,
+     .ready = {}, .runnable = {true, true, false, true}, .target = "1", .off = "0",
+     .source = "requires mixed-workload byte identity and timing",
+     .identity = {{{"0", "alternating@1"}, {"1", "phase-programs@2"}}}},
 }};
 inline constexpr profile::Engine kMiniCoForwardProfile{
     "inkling2-mini-serve", "", kMiniCoForwardLevers, false, "inkling2-mini-serve-turbo-v1",
@@ -728,7 +728,7 @@ inline constexpr profile::Engine kMiniCoForwardProfile{
 
 inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
                                       const profile::Regime& regime = {}) {
-    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    if (tier != profile::Name::standard && tier != profile::Name::fast && tier != profile::Name::turbo) return false;
     profile::Inputs inputs;
     inputs.profile = tier;
     inputs.regime = regime;

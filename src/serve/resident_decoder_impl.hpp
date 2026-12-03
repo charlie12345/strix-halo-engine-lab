@@ -351,133 +351,39 @@ void ResidentDecoder<Binding>::commit_slot_rows(std::span<const ::strix::session
 }
 
 template <class Binding>
-void ResidentDecoder<Binding>::forward_slots_with_prompts(std::span<const serve::CohortForwardMember> members,
-                                std::span<unsigned> picks, std::size_t staged_members) {
-    if (!co_forward_enabled_ || members.empty() || members.size() > decode_rows_ ||
-        staged_members >= members.size() || staged_window_)
-        throw std::invalid_argument("resident decoder: invalid co-forward batch");
-    last_logit_rows_ = 0U;
-#if !defined(__HIPCC__)
-    split_score_rows_ = 0U;
-#endif
-    pending_scores_ = {};
-    groups_.clear();
-    staged_groups_.clear();
-    pass_ids_.clear();
-    co_forward_picks_.clear();
-    for (const auto& member : members) {
-        if (member.first) reset_slot(member.lane);
-        auto& state = slots_.at(member.lane)->state();
-        validate_inputs(state, member.tokens, {});
-        if (member.scores > member.tokens.size())
-            throw std::invalid_argument("resident decoder: invalid co-forward score rows");
-        const ::strix::session::KvAppendChunk chunk{state.committed(), static_cast<unsigned>(member.tokens.size())};
-        if (groups_.size() < staged_members) {
-            stage_cohort_group(member.lane, state, chunk);
-            const auto& group = staged_groups_.back();
-            if (chunk.rows > 1U && !state.admits_resident_tape(chunk, group.history_checkpoint, group.kv_checkpoint))
-                throw std::logic_error("resident decoder: co-forward requires a copy-only staged prefix");
-        }
-        groups_.push_back({&state, chunk});
-        pass_ids_.insert(pass_ids_.end(), member.tokens.begin(), member.tokens.end());
-        for (std::size_t row = pass_ids_.size() - member.scores; row < pass_ids_.size(); ++row)
-            co_forward_picks_.push_back(row);
-        if (member.lane == 0U && cohort_tap_rows_ == 0U && !draft_taps_.span().empty()) slot0_taps_stale_ = true;
-    }
-    if (pass_ids_.size() > co_forward_capacity() || co_forward_picks_.size() != picks.size() ||
-        picks.size() > std::max(decode_rows_, mixed_verify_rows_))
-        throw std::invalid_argument("resident decoder: co-forward exceeds its workspaces");
-    const auto rows = static_cast<unsigned>(pass_ids_.size());
-    const auto scored = static_cast<unsigned>(picks.size());
-    const auto embeddings = embeddings_.span().first(std::size_t{rows} * Model::hidden_width);
-    const auto hidden = hidden_.span().first(embeddings.size());
-    const auto scores = logits_.span().first(std::size_t{scored} * kLogitPitch);
-    // Request-scoped prefill switches may have been left on by a standalone prompt.
-    backend_.reset_prompt_operands_for_mixed_forward();
-    backend_.programs().set_step_token(std::nullopt);
-    Forward forward(backend_, workspace());
-    const auto work = [&] {
-        forward.run_batch(groups_, rows, embeddings, hidden, [&] {
-            embed(pass_ids_, embeddings, rows, ResidentAppendKind::prefill);
-        });
-    };
-    const auto head = [&] {
-        if (scored == 0U) return;
-        const bool batch_head = resident_batched_head_enabled();
-#if !defined(__HIPCC__)
-        // The explicit W8A8 tensor head takes the compact rows; otherwise the
-        // reference arithmetic is batched when the switch allows it.
-        const bool tensor_head = tensor_head_w8a8(scored);
-        if (!tensor_head && (scored == 1U || !batch_head)) {
-            for (std::size_t i = 0; i < co_forward_picks_.size(); ++i)
-                project_head(hidden.data() + co_forward_picks_[i] * Model::hidden_width,
-                             scores.subspan(i * kLogitPitch, Model::output_vocabulary), true);
-            greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
-            return;
-        }
-#endif
-        // Every embedding row has been consumed. Reuse its arena for the compact head input.
-        const float* input = hidden.data() + co_forward_picks_.front() * Model::hidden_width;
-        if (!batch_head || co_forward_picks_.back() - co_forward_picks_.front() + 1U != scored) {
-            for (std::size_t first = 0U; first < scored;) {
-                auto end = first + 1U;
-                while (batch_head && end < scored && co_forward_picks_[end] == co_forward_picks_[end - 1U] + 1U) ++end;
-                device::native::copy(embeddings_.data() + first * Model::hidden_width,
-                    hidden.data() + co_forward_picks_[first] * Model::hidden_width,
-                    (end - first) * Model::hidden_width * sizeof(float), device::native::device_to_device, stream_.get());
-                first = end;
-            }
-            input = embeddings_.data();
-        }
-#if defined(__HIPCC__)
-        project_head_rows(input, scored, scores);
-#else
-        if (tensor_head)
-            (void)project_tensor_head(input, scored, scores, static_cast<unsigned>(kLogitPitch), true);
-        else
-            project_cuda_cohort_scores(input, scored, scores, true);
-#endif
-        greedy_.enqueue_rows(scores, scored, kLogitPitch, stream_.get());
-    };
-    const auto validate = [&] {
-        for (std::size_t i = 0; i < picks.size(); ++i) picks[i] = checked_token(greedy_, i);
-    };
-    if (staged_members != 0U) {
-        AppendState::stage_batch(backend_.programs(), std::span(staged_groups_), work, validate,
-                                             std::span(groups_).subspan(staged_members),
-                                             [&] { backend_.programs().finish_after(head); });
-    } else {
-        bool head_due = false;
-        AppendState::append_batch(groups_, [&] {
-            if (std::exchange(head_due, false)) backend_.programs().finish_after(head);
-            else backend_.programs().finish();
-        }, [&] {
-            work();
-            head_due = scored != 0U;
-        }, validate);
-    }
-    last_logit_rows_ = scored;
+void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slots,
+    std::span<const std::span<const unsigned>> prompts, std::span<unsigned> tops) {
+    if (slots.size() != prompts.size()) throw std::invalid_argument("resident decoder: invalid prompt group size");
+    std::vector<serve::CohortPrompt> members;
+    members.reserve(slots.size());
+    for (std::size_t i = 0; i < slots.size(); ++i) members.push_back({slots[i], prompts[i]});
+    prefill_group_chunks(members, tops, true);
 }
 
 template <class Binding>
-void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slots, std::span<const std::span<const unsigned>> prompts,
-                         std::span<unsigned> tops) {
+void ResidentDecoder<Binding>::prefill_group_chunks(std::span<const serve::CohortPrompt> chunks,
+                                                   std::span<unsigned> tops, bool whole_group) {
     if (const char* why = group_refusal(true)) {
         report_prefill_group_refusal(why);
         throw std::logic_error(std::string("resident decoder: grouped prefill refused: ") + why);
     }
-    const std::size_t members = slots.size();
-    if (members < 2U || members != prompts.size() || members != tops.size() || members > decode_rows_)
+    const std::size_t members = chunks.size();
+    const auto scored = static_cast<std::size_t>(std::ranges::count_if(chunks, &serve::CohortPrompt::final));
+    if (members < 2U || scored != tops.size() || members > decode_rows_)
         throw std::invalid_argument("resident decoder: invalid prompt group size");
-    std::vector<unsigned> rows(members);
+    std::vector<unsigned> rows(members), score_rows(members);
+    unsigned next_score = 0U;
     for (std::size_t m = 0; m < members; ++m) {
-        const auto length = prompts[m].size();
-        if (length <= Model::group_solo_rows || length > prefill_rows_) {
+        const auto& chunk = chunks[m];
+        const auto length = chunk.tokens.size();
+        if (length <= Model::group_solo_rows || length > prefill_rows_ ||
+            (!whole_group && !can_group_co_forward_piece(length))) {
             report_prefill_group_refusal(length <= Model::group_solo_rows ? "tight-prefill-rows" : "member-row-capacity");
             throw std::logic_error("resident decoder: a group member must be one solo chunk of more than the tight rows");
         }
         rows[m] = static_cast<unsigned>(length);
-        if (std::ranges::find(slots.first(m), slots[m]) != slots.begin() + static_cast<std::ptrdiff_t>(m))
+        if (chunk.final) score_rows[m] = next_score++;
+        if (std::ranges::find(chunks.first(m), chunk.lane, &serve::CohortPrompt::lane) != chunks.first(m).end())
             throw std::invalid_argument("resident decoder: duplicate slot in a prompt group");
     }
     // A cut of a whole pass width keeps each member in one pass on the incumbent route.
@@ -491,26 +397,28 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
 #endif
     }
     const auto passes = plan_prefill_group_rows(rows, prefill_rows_, alignment);
-    for (std::size_t m = 0; m < members; ++m) {
-        reset_slot(slots[m]);
-        validate_inputs(slots_.at(slots[m])->state(), prompts[m], {});
+    if (!whole_group && passes.size() != 1U)
+        throw std::invalid_argument("resident decoder: co-forward prompt group exceeds its pass");
+    for (const auto& chunk : chunks) {
+        if (chunk.first) reset_slot(chunk.lane);
+        validate_inputs(slots_.at(chunk.lane)->state(), chunk.tokens, {});
     }
     last_logit_rows_ = 0U;
 #if !defined(__HIPCC__)
     split_score_rows_ = 0U;
 #endif
     pending_scores_ = {};  // every forward below rewrites hidden_ (a lone prefill drops it the same way)
-    if (!group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
+    if (scored != 0U && !group_heads_) group_heads_.emplace(std::size_t{decode_rows_} * Model::hidden_width);
     backend_.programs().set_step_token(std::nullopt);
     // The prompt head is the lone prefill's: pick_next on the call's last row, no host scores, kind prefill.
-    const auto heads = static_cast<unsigned>(members);
+    const auto heads = static_cast<unsigned>(scored);
     const bool screened = screen_matches(ResidentAppendKind::prefill, Model::group_solo_rows + 1U) &&
         resident_screened_pick(screen_.has_value() && head_policy().screen_matches(1U), true, false, false);
-    const bool batch_screened = sliced_prefill_group_ && screened && head_policy().screen_matches(heads) &&
-        members <= screen_->max_lanes();
+    const bool batch_screened = whole_group && sliced_prefill_group_ && screened && head_policy().screen_matches(heads) &&
+        scored <= screen_->max_lanes();
 #if defined(__HIPCC__)
     // Collect each prompt's final activation, then project the full W6 head over the group.
-    const bool batch_full = !batch_screened && has_w6_head() &&
+    const bool batch_full = whole_group && !batch_screened && has_w6_head() &&
                             heads > packed_head_screen_capacity(heads, packed_head_screen_lane_limit());
 #else
     const auto policy = head_policy();
@@ -525,9 +433,9 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         pass_ids_.clear();
         unsigned total = 0;
         for (const auto& slice : pass) {
-            auto& state = slots_.at(slots[slice.member])->state();
+            auto& state = slots_.at(chunks[slice.member].lane)->state();
             groups_.push_back({&state, {state.committed(), slice.rows}});
-            const auto ids = prompts[slice.member].subspan(slice.offset, slice.rows);
+            const auto ids = chunks[slice.member].tokens.subspan(slice.offset, slice.rows);
             pass_ids_.insert(pass_ids_.end(), ids.begin(), ids.end());
             total += slice.rows;
         }
@@ -550,8 +458,9 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
         std::size_t at = 0;
         for (const auto& slice : pass) {
             at += slice.rows;
-            const auto m = slice.member;
-            if (slice.offset + slice.rows != rows[m]) continue;
+            const auto member = slice.member;
+            if (!chunks[member].final || slice.offset + slice.rows != rows[member]) continue;
+            const auto m = score_rows[member];
             const float* input = hidden_.data() + (at - 1U) * Model::hidden_width;
             device::native::copy(group_heads_->data() + m * Model::hidden_width, input, std::size_t{Model::hidden_width} * sizeof(float),
                            device::native::device_to_device, stream_.get());
@@ -607,7 +516,7 @@ void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slo
                   << " shared_passes=" << shared_passes << " row_budget=" << prefill_rows_
                   << " slices=" << slices << '\n';
     last_logit_rows_ = heads;
-    if (screened && !batch_full) pending_scores_ = {group_heads_->data(), heads, logits_.data()};
+    if (screened && !batch_full && heads != 0U) pending_scores_ = {group_heads_->data(), heads, logits_.data()};
 }
 
 template <class Binding>

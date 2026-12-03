@@ -513,6 +513,8 @@ public:
 
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         if (!emits_first_) return CohortBackend::prefill_top(lane);
+        if constexpr (kPhasePrograms)
+            if (const auto* reply = phase_prompt_reply(lane)) return reply->top;
         if (const auto row = group_row(lane); row != kNoLane) return group_tops_[row];
         if (lane == kNoLane || lane != prefill_lane_)
             throw std::logic_error("fixed KV cohort: first id requested for a lane not just prefilled");
@@ -549,7 +551,14 @@ public:
 
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
-        if constexpr (kCoForward) {
+        if constexpr (kPhasePrograms) {
+            const auto limits = forward_prompt_rows();
+            if (limits.phase_programs && !prompts.empty()) {
+                verify_phase_programs(prompts, groups, tokens, top, limits);
+                return;
+            }
+        }
+        if constexpr (kLegacyCoForward) {
             const auto limits = forward_prompt_rows();
             if (limits.enabled() && !prompts.empty()) {
                 before_work();
@@ -855,6 +864,8 @@ public:
 
     std::span<const float> read_final_logits(std::uint32_t lane) override {
         if constexpr (kReadsLogits) {
+            if constexpr (kPhasePrograms)
+                if (const auto* reply = phase_prompt_reply(lane); reply && !reply->logits.empty()) return reply->logits;
             return read_row(final_row(lane));
         } else {
             return CohortBackend::read_final_logits(lane);
@@ -999,6 +1010,8 @@ public:
         generations_.at(lane).live = false;
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
+        if constexpr (kPhasePrograms)
+            std::erase_if(phase_prompt_replies_, [lane](const auto& reply) { return reply.lane == lane; });
         std::ranges::replace(window_, lane, kNoLane);
         for (auto& w : windows_)
             if (w.lane == lane) w.lane = kNoLane;
@@ -1462,11 +1475,18 @@ private:
     static constexpr bool kPlainPrefill = requires(Decoder& decoder, std::span<const std::uint32_t> tokens) {
         decoder.prefill_slot(std::uint32_t{}, tokens, bool{});
     };
-    static constexpr bool kCoForward = requires(Decoder& decoder, const Decoder& view, const CohortPrefillScope& scope,
-                                                 std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
+    static constexpr bool kCoForward = requires(const Decoder& view, const CohortPrefillScope& scope) {
         { view.co_forward_limits() } -> std::same_as<ForwardPromptRows>;
         { view.co_forward_prompt_eligible(scope) } -> std::same_as<bool>;
+    };
+    static constexpr bool kLegacyCoForward = kCoForward && requires(Decoder& decoder,
+        std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
         decoder.forward_slots_with_prompts(members, top, std::size_t{});
+    };
+    static constexpr bool kPhasePrograms = kCoForward && requires(Decoder& decoder, const Decoder& view,
+        std::span<const CohortPrompt> chunks, std::span<std::uint32_t> top) {
+        { view.can_group_co_forward_piece(std::size_t{}) } -> std::same_as<bool>;
+        decoder.prefill_group_chunks(chunks, top);
     };
     static constexpr bool kPrefillArena = requires(Decoder& decoder, std::size_t tokens) {
         { decoder.prefill_scratch_capacity() } -> std::convertible_to<std::size_t>;
@@ -1580,6 +1600,121 @@ private:
         require_prefill_idle();
         discard_staged();
         withdraw();
+    }
+
+    struct PhasePromptReply {
+        std::uint32_t lane;
+        std::uint32_t top;
+        std::vector<float> logits;
+    };
+
+    [[nodiscard]] const PhasePromptReply* phase_prompt_reply(std::uint32_t lane) const noexcept {
+        const auto at = std::ranges::find(phase_prompt_replies_, lane, &PhasePromptReply::lane);
+        return at == phase_prompt_replies_.end() ? nullptr : &*at;
+    }
+
+    // Both programs use the ordinary entry points and share the same device
+    // stream. Preserve any requested prompt score before the decode reuses its
+    // scratch. Publish prompt replies only after both programs have succeeded.
+    void verify_phase_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                               std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+                               ForwardPromptRows limits) requires(kPhasePrograms) {
+        before_work();
+        validate_decode_groups(groups, tokens, top);
+        if (tokens.size() > limits.co_forward_rows ||
+            (limits.members != 0U && prompts.size() + groups.size() > limits.members))
+            throw std::invalid_argument("fixed KV cohort: mixed iteration exceeds its capacity");
+        std::size_t prompt_rows = 0;
+        for (const auto& member : prompts) {
+            if (member.lane >= lanes_ || active_slots_[member.lane] != 0U || member.tokens.empty() ||
+                member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows ||
+                member.tokens.size() > limits.co_forward_rows - tokens.size() - prompt_rows)
+                throw std::invalid_argument("fixed KV cohort: invalid mixed iteration prompt");
+            active_slots_[member.lane] = 1U;
+            prompt_rows += member.tokens.size();
+        }
+        auto& replies = phase_prompt_scratch_;
+        replies.clear();
+        replies.reserve(prompts.size());
+        const auto retain = [&](const CohortPrompt& member, unsigned pick, unsigned score_row) {
+            if (!member.final) return;
+            replies.push_back({member.lane, pick, {}});
+            if constexpr (kReadsLogits) {
+                if (member.reads_scores) {
+                    const auto scores = read_row(score_row);
+                    replies.back().logits.assign(scores.begin(), scores.end());
+                }
+            }
+        };
+        const auto scope = [](const CohortPrompt& member) {
+            return CohortPrefillScope{member.prompt_rows != 0U ? member.prompt_rows : member.tokens.size(),
+                                      member.positions, member.final};
+        };
+        const auto capacity = prompt_group_capacity().single_pass();
+        const auto route = [&](const CohortPrompt& member) {
+            return prompt_route_class_scoped(scope(member).prompt_rows, member.positions);
+        };
+        CohortVerifyWork prefill_work{};
+        while (!prompts.empty()) {
+            const auto& first = prompts.front();
+            std::size_t count = 1U, rows = first.tokens.size();
+            const auto first_route = route(first);
+            if (capacity.accepts(first_route) && decoder_->can_group_co_forward_piece(rows)) {
+                while (count < std::min(capacity.members, std::uint64_t{prompts.size()})) {
+                    const auto& member = prompts[count];
+                    if (rows + member.tokens.size() > capacity.rows || route(member) != first_route ||
+                        !decoder_->can_group_co_forward_piece(member.tokens.size())) break;
+                    rows += member.tokens.size();
+                    ++count;
+                }
+            }
+            if (count == 1U) {
+                prefill_request(first.lane, first.tokens, first.first, scope(first));
+                if (first.final) retain(first, prefill_top(first.lane), 0U);
+            } else {
+                const auto chunks = prompts.first(count);
+                auto lease = lease_prefill_group(chunks);
+                withdraw();
+                for (const auto& member : chunks) {
+                    if (prefill_policy_) prefill_policy_(*decoder_, scope(member), member.first);
+                    if (member.first) generations_[member.lane] = {};
+                }
+                co_forward_top_.resize(static_cast<std::size_t>(std::ranges::count_if(chunks, &CohortPrompt::final)));
+                decoder_->prefill_group_chunks(chunks, co_forward_top_);
+                if (lease) lease->complete();
+                unsigned score_row = 0U;
+                for (const auto& member : chunks) {
+                    if (!member.final) continue;
+                    retain(member, co_forward_top_[score_row], score_row);
+                    ++score_row;
+                }
+            }
+            prefill_work.physical_rows += static_cast<std::uint32_t>(rows);
+            prefill_work.max_pass_rows = std::max(prefill_work.max_pass_rows, static_cast<std::uint32_t>(rows));
+            ++prefill_work.passes;
+            ++prefill_work.eager;
+            prompts = prompts.subspan(count);
+        }
+        if (!groups.empty()) {
+            verify(groups, tokens, top);
+            if (verify_work_.passes == 0U) {
+                verify_work_.passes = 1U;
+                verify_work_.max_pass_rows = static_cast<std::uint32_t>(tokens.size());
+            }
+        }
+        withdraw_prefill_reply();
+        phase_prompt_replies_.swap(replies);
+        verify_work_.physical_rows = std::max(verify_work_.physical_rows, static_cast<std::uint32_t>(tokens.size())) +
+            prefill_work.physical_rows;
+        verify_work_.max_pass_rows = std::max(verify_work_.max_pass_rows, prefill_work.max_pass_rows);
+        verify_work_.passes += prefill_work.passes;
+        verify_work_.eager += prefill_work.eager;
+    }
+
+    void withdraw_prefill_reply() noexcept {
+        prefill_lane_ = kNoLane;
+        group_lanes_.clear();
+        if constexpr (kPhasePrograms) phase_prompt_replies_.clear();
     }
 
     void validate_decode_groups(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
@@ -1836,8 +1971,7 @@ private:
         windows_.clear();
         groups_.clear();
         verify_pending_ = false;
-        prefill_lane_ = kNoLane;
-        group_lanes_.clear();
+        withdraw_prefill_reply();
     }
 
     // Position of the lane among the last group's members (its score row), or kNoLane.
@@ -1877,6 +2011,7 @@ private:
     DecodeRoundTrace decode_round_trace_;
     std::optional<std::uint32_t> co_forward_scores_;  // first verify score in a mixed pass
     std::uint32_t group_score_offset_ = 0U;
+    std::vector<PhasePromptReply> phase_prompt_replies_, phase_prompt_scratch_;
     std::vector<CohortForwardMember> co_forward_members_;
     std::vector<std::uint32_t> co_forward_top_;
     // The one-lane verify window (kWindows): its lane (kNoLane once released), slot, first token index and rows.

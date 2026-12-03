@@ -2244,13 +2244,14 @@ int main(int argc, char** argv) try {
     const auto co_forward_off = [](const char*) { return "0"; };
     const auto co_forward_unset = [](const char*) -> const char* { return nullptr; };
     using Profile = strix::profile::Name;
-    require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
+    require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_unset) &&
+            strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
             !strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_off) &&
             strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_on) &&
             strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_on),
-            "co-forward must be opt-in pending quality and timing, and inactive in EXACT");
+            "co-forward phase programs must be opt-in in each supported tier");
     prompt_group_policy();
     admission();
     sampling();

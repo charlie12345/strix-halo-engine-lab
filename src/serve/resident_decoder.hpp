@@ -739,7 +739,7 @@ public:
     // span multiple physical chunks, each using the same scratch. Slots own
     // their KV, convolution history and verify tapes.
     [[nodiscard]] unsigned prefill_scratch_capacity() const noexcept {
-        return std::max(prefill_rows_ + tail_rows_, co_forward_capacity());
+        return prefill_rows_ + tail_rows_;
     }
     [[nodiscard]] std::size_t prefill_scratch_rows(std::size_t tokens) const noexcept {
         return std::min(tokens, std::size_t{prefill_rows_ + tail_rows_});
@@ -781,32 +781,19 @@ public:
         return token;
     }
     void set_co_forward(bool enabled) {
-        // A shared forward uses one expert bank and projection image for its prompt and decode rows.
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
             !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
             !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);
-        co_forward_decode_first_ = co_forward_enabled_ && serve::unified_token_budget_enabled();
-    }
-
-    [[nodiscard]] unsigned co_forward_capacity() const noexcept {
-        if (!co_forward_enabled_) return 0U;
-        return wide_serve_ && co_forward_decode_first_
-            ? std::max({prefill_rows_, decode_rows_, mixed_verify_rows_}) : prefill_rows_;
     }
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
         if (!co_forward_enabled_) return {};
-        // A rejected draft must restore the exact prefix evaluated by this pass.
-        // Taped history and the append ring let a partial commit keep it by copies.
-        const auto window = co_forward_decode_first_ && slot_tape_elements() != 0U
-            ? std::min(max_slot_window(), tape_rows_) : 0U;
-        return {.rows = co_forward_capacity(), .lane_rows = prefill_rows_,
-                .prompt_rows = std::numeric_limits<unsigned>::max(), .co_forward_rows = co_forward_capacity(),
-                .members = decode_rows_, .decode_windows = false,
-                .unified_verify_rows = window > 1U ? std::max(decode_rows_, mixed_verify_rows_) : 0U,
-                .unified_window_rows = window, .decode_first = co_forward_decode_first_};
+        return {.rows = prefill_rows_ + tail_rows_, .lane_rows = prefill_rows_ + tail_rows_,
+                .prompt_rows = std::numeric_limits<unsigned>::max(),
+                .co_forward_rows = prefill_rows_ + tail_rows_ + std::max(decode_rows_, mixed_verify_rows_),
+                .members = decode_rows_, .decode_windows = true, .phase_programs = true};
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
@@ -815,11 +802,13 @@ public:
         return !arithmetic.integer_class && !arithmetic.fp8_attention;
     }
 
-    // One resident prefill-form layer walk. The shared binding supplies the flat
-    // order and score rows. Decode windows stay staged; prompt chunks commit in
-    // the same transaction. The prefill arithmetic is a FAST/TURBO candidate.
-    void forward_slots_with_prompts(std::span<const serve::CohortForwardMember> members,
-                                    std::span<unsigned> picks, std::size_t staged_members);
+    [[nodiscard]] bool can_group_co_forward_piece(std::size_t rows) const noexcept {
+        return !sliced_prefill_group_ && rows > std::max(Model::group_solo_rows, prefill_piece_rule().short_rows) &&
+            rows <= prefill_rows_;
+    }
+
+    void prefill_group_chunks(std::span<const serve::CohortPrompt> chunks, std::span<unsigned> tops,
+                              bool whole_group = false);
 
     // Grouped emits-first prefill (serve::FixedKvCohort::prefill_group, serve::plan_prefill_group): whole waiting prompts
     // run their layers as ONE work, so every dense matrix and routed expert is read once for all members' rows.
@@ -2482,8 +2471,6 @@ private:
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
-    bool co_forward_decode_first_ = false;
-    std::vector<std::size_t> co_forward_picks_;
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     bool group_refuse_draft_taps_ = group_taps_refused(true);
     bool served_cli_route_;             // served route lever, fixed at construction (admits_served_route)

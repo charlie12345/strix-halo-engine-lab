@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -124,6 +125,123 @@ struct CoForwardDecoder : LogitsDecoder {
         staged = 0;
     }
 };
+
+// A phase-sensitive decoder with byte-addressable state and score rows.
+// A total-row-based or wrong-phase dispatch changes the modeled payloads.
+struct PhaseProgramDecoder : LogitsDecoder {
+    struct State {
+        std::array<std::uint32_t, 4> kv{};
+        std::array<std::uint32_t, 2> history{};
+        friend bool operator==(const State&, const State&) = default;
+    };
+    std::array<State, 4> states{};
+    std::vector<std::array<float, 4>> scores;
+    unsigned prompt_groups = 0;
+    std::uint64_t prompt_scope_rows = 0;
+
+    [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
+        return {.rows = 72U, .lane_rows = 64U, .prompt_rows = 256U, .co_forward_rows = 74U,
+                .members = 4U, .phase_programs = true};
+    }
+    [[nodiscard]] bool co_forward_prompt_eligible(const strix::serve::CohortPrefillScope&) const { return true; }
+    [[nodiscard]] bool can_group_co_forward_piece(std::size_t rows) const { return rows > 16U; }
+    [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        return {.members = 3U, .rows = 72U, .member_rows = 64U, .max_rows_per_pass = 72U, .max_members_per_pass = 3U};
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t, std::uint64_t = 0U) const { return 0U; }
+    void prefill_group_first(std::span<const strix::serve::CohortPrompt> chunks, std::span<unsigned> top) {
+        prefill_group_chunks(chunks, top);
+    }
+    unsigned append(unsigned lane, unsigned id, unsigned phase) {
+        auto& state = states.at(lane);
+        const auto row = state.kv[3]++;
+        state.kv[row % 3U] = phase * 1234U + id + row;
+        state.history[0] = state.history[1];
+        state.history[1] = state.kv[row % 3U];
+        return state.history[1] ^ state.history[0];
+    }
+    unsigned prefill_slot_piece(unsigned lane, std::span<const unsigned> tokens, bool first, bool final) {
+        if (first) states.at(lane) = {};
+        unsigned pick = 0U;
+        for (const auto id : tokens) pick = append(lane, id, 2U);
+        if (final) scores.push_back({static_cast<float>(pick), -0.0F, static_cast<float>(prompt_scope_rows), 2.0F});
+        return pick;
+    }
+    unsigned prefill_slot_first(unsigned lane, std::span<const unsigned> tokens, bool first) {
+        scores.clear();
+        return prefill_slot_piece(lane, tokens, first, true);
+    }
+    void prefill_group_chunks(std::span<const strix::serve::CohortPrompt> chunks, std::span<unsigned> top) {
+        ++prompt_groups;
+        scores.clear();
+        unsigned row = 0U;
+        for (const auto& member : chunks) {
+            const auto pick = prefill_slot_piece(member.lane, member.tokens, member.first, member.final);
+            if (member.final) top[row++] = pick;
+        }
+    }
+    void decode_slots(std::span<const unsigned> slots, std::span<const unsigned> tokens, std::span<unsigned> top) {
+        scores.clear();
+        for (std::size_t row = 0; row < slots.size(); ++row) {
+            top[row] = append(slots[row], tokens[row], 1U);
+            scores.push_back({static_cast<float>(top[row]), 0.0F, 0.0F, 1.0F});
+        }
+    }
+    void read_slot_logits(unsigned row, std::span<float> out) const { std::ranges::copy(scores.at(row), out.begin()); }
+};
+
+void test_phase_programs() {
+    using strix::serve::CohortPrompt;
+    const auto run = [](bool mixed) {
+        auto decoder = std::make_unique<PhaseProgramDecoder>();
+        auto& engine = *decoder;
+        FixedKvCohort<PhaseProgramDecoder> cohort(std::move(decoder), 128U, 4U, 4U,
+            [](auto& resident, const auto& scope, bool) {
+                resident.prompt_scope_rows = scope.prompt_rows;
+                resident.scores.clear();
+            });
+        std::array<unsigned, 32> a{}, b{};
+        a.fill(5U);
+        b.fill(7U);
+        const unsigned short_prompt[] = {13U, 17U};
+        const unsigned anchor[] = {101U, 102U}, initial_pending[] = {103U};
+        cohort.prefill(0U, anchor, true);
+        const CohortGroup groups[] = {{0U, 1U, true}};
+        const unsigned keep[] = {1U};
+        unsigned top[1] = {};
+        std::vector<std::uint32_t> bytes;
+        const auto copy = [&](unsigned lane, unsigned pick) {
+            bytes.push_back(pick);
+            for (const auto v : cohort.read_final_logits(lane)) bytes.push_back(std::bit_cast<std::uint32_t>(v));
+        };
+        for (const bool first : {true, false}) {
+            const CohortPrompt prompts[] = {
+                {2U, b, first, 80U, !first, 64U, true},
+                {1U, a, first, 80U, !first, 64U, true},
+                {3U, short_prompt, true, 80U, true, 2U, true}};
+            const auto work = first ? std::span(prompts).first(2U) : std::span<const CohortPrompt>(prompts);
+            const unsigned pending[] = {first ? initial_pending[0] : top[0]};
+            if (mixed) {
+                cohort.verify_with_prompts(work, groups, pending, top);
+                for (const auto& member : work)
+                    if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
+                check(cohort.verify_work().physical_rows == (first ? 65U : 67U), "both phase widths are counted");
+            } else {
+                for (const auto& member : work) {
+                    cohort.prefill_request(member.lane, member.tokens, member.first,
+                        {member.prompt_rows, member.positions, member.final});
+                    if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
+                }
+                cohort.verify(groups, pending, top);
+            }
+            copy(0U, top[0]);
+            cohort.commit(keep);
+        }
+        check(engine.prompt_groups == (mixed ? 2U : 0U), "only compatible long chunks share prompt work");
+        return std::pair{engine.states, bytes};
+    };
+    check(run(false) == run(true), "mixed and separate phase programs preserve per-lane logits, picks, KV and history");
+}
 
 void test_co_forward() {
     auto decoder = std::make_unique<CoForwardDecoder>();
@@ -1953,6 +2071,7 @@ int main() {
     test_prompt_tail();
     test_geometry();
     test_co_forward();
+    test_phase_programs();
     test_greedy_window();
     test_sampled_logits();
     test_score_reads();

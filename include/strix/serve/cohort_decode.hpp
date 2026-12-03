@@ -95,6 +95,8 @@ struct CohortPrompt {
     bool first = true;
     std::uint64_t positions = 0;  // prompt plus generation budget
     bool final = true;          // this piece contains the final prompt row
+    std::uint64_t prompt_rows = 0;  // full prompt length for phase-program operand selection
+    bool reads_scores = false;  // retain this prompt score over the decode program
 };
 
 // Flat binding order for a mixed resident pass. Score rows are the trailing
@@ -136,6 +138,7 @@ struct ForwardPromptRows {
     std::uint32_t unified_verify_rows = 0;  // packed scores, including the terminal row of each completed prompt
     std::uint32_t unified_window_rows = 0;  // staged rows per decode lane in the mixed pass (0 = backend window limit)
     bool decode_first = false;              // resident packet puts verify before prompt chunks
+    bool phase_programs = false;            // schedule whole pieces, with separate prefill and verify programs
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
@@ -433,9 +436,9 @@ public:
     }
     virtual void prefill_group(std::span<const CohortPrompt> members);
     // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
-    // their own). verify_with_prompts: ONE forward that appends each member's tokens to its lane as
+    // their own). verify_with_prompts runs both phases in one scheduler step and appends each member's tokens as
     // prefill(lane, tokens, first) would, plus verify(groups, tokens, top) (groups may be empty: a forward of prompt
-    // rows only). A backend that declares limits guarantees any cut of a prompt into pieces within them leaves the
+    // rows only). A backend that declares limits guarantees each admitted piece leaves the
     // lane's committed state, and a whole-prompt lane's last-row scores, bitwise as its prefill does (EXACT holds).
     // The prompt rows are committed by the call (they are not part of the pending window: commit() covers the groups
     // only, and is not called when groups is empty). For prefill_emits_first, the first id of a member whose piece
@@ -1104,7 +1107,7 @@ private:
     // one piece of the backend chunk being read (prompt_piece_rows). Under a priced grant (`priced`, gap pieces) the
     // piece is the largest bit-safe cut of the actual chunk within the grant (prompt_piece_within); `over` = none fit.
     [[nodiscard]] std::uint64_t piece_rows(Lane& lane, std::uint64_t want, std::uint32_t full_slice, bool bounded,
-                                           bool priced, bool& over);
+                                           bool priced, bool& over, bool fixed = false);
     [[nodiscard]] std::optional<std::uint64_t> reserved_bytes(const CohortRequest& r) const;
     void observe_cost(std::uint32_t rows, std::uint32_t lanes, double ms);
 

@@ -737,12 +737,6 @@ public:
     template <class T>
     void copy(std::span<const T> input, std::span<T> output) { programs_.copy(input, output); }
 
-    void reset_prompt_operands_for_mixed_forward() {
-        set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
-        set_prompt_fp8_attention(false);
-        static_cast<void>(set_dense_a4w4(0U));
-    }
-
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
 
     void bind_dense_policy(serve::ResidentDensePolicy policy) noexcept { dense_policy_ = policy; }

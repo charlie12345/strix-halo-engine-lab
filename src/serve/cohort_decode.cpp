@@ -934,7 +934,7 @@ void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptP
 }
 
 std::uint64_t CohortDecoder::piece_rows(Lane& l, std::uint64_t want, std::uint32_t full_slice, bool bounded,
-                                        bool priced, bool& over) {
+                                        bool priced, bool& over, bool fixed) {
     over = false;
     const std::uint64_t left = l.prompt_left();
     if (l.prompt_read >= l.region_end) {
@@ -951,6 +951,7 @@ std::uint64_t CohortDecoder::piece_rows(Lane& l, std::uint64_t want, std::uint32
     } else if (l.prompt_read >= l.chunk_end) {
         l.chunk_end = l.region_end;  // the region's second chunk (a remainder the backend runs on its own)
     }
+    if (fixed) return co_forward_piece_rows(l.chunk_end - l.prompt_read, want, backend_.prompt_piece_rule());
     if (priced) {
         // A priced grant (gap pieces beside a decoding lane) bounds the ACTUAL chunk: the largest bit-safe cut within
         // the grant, an absorbed tail included (64 + 8 under 64 -> 64, then 8); only when no cut fits, the smallest
@@ -1105,13 +1106,14 @@ bool CohortDecoder::preempt_waiter(bool slots_full) {
         (config_.admission_max_wait_ms > 0.0 && now_ms() - head.submit_ms >= config_.admission_max_wait_ms);
     if (need == 0U && (!slots_full || !aged)) return false;
 
+    const bool phase_programs = backend_.forward_prompt_rows().phase_programs;
     std::vector<std::uint32_t> victims;
     for (std::uint32_t slot = 0U; slot < lanes_.size(); ++slot) {
         const auto* lane = lanes_[slot].get();
         // A decode suffix may span multiple weight images. Only evict a
         // prompt-only lane if the backend cannot replay the whole suffix.
         if (lane && lane->order > head.order && lane->prompt_start == 0U && lane->prompt_read > 0U &&
-            !lane->sampler && !lane->request.selection && !lane->request.turn && !lane->riding &&
+            !lane->sampler && !lane->request.selection && !lane->request.turn && (!lane->riding || phase_programs) &&
             (kv_replay_ == KvReplay::full || (lane->position == lane->prompt_read && lane->request.traits.empty())))
             victims.push_back(slot);
     }
@@ -1655,10 +1657,14 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto held_rows = std::exchange(round.held_prefill_rows, 0U);
     const auto iteration_room = step_token_cap - held_rows;
     const auto mixed_budget = std::min(fwd.co_forward_rows, iteration_room);
+    const bool phase_programs = fwd.phase_programs && fwd.enabled() && config_.lane_home == nullptr &&
+        !backend_.live_decode_weight_routes();
     const bool chunked_capable = fwd.enabled() && mixed_budget != 0U;
     const auto active_lanes = chunked_capable ? live() : 0U;
     const auto mixed_prompt_eligible = [&](const Lane& lane) {
-        return (!mixed_prompt_admission_ || lane.riding || lane.prompt_read == lane.prompt_start) &&
+        if (phase_programs && (!lane.whole || lane.sampler || lane.pass_selects || lane.prompt_start != 0U))
+            return false;
+        return (phase_programs || !mixed_prompt_admission_ || lane.riding || lane.prompt_read == lane.prompt_start) &&
             !lane.needs_prefix_checkpoint() && lane.prompt_left() <= fwd.prompt_rows &&
             backend_.co_forward_prompt_eligible({lane.request.prompt.size(), lane.result.weight_extent, false,
                                                  active_lanes});
@@ -1666,9 +1672,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const bool finishing_mixed_prompt = config_.unified_token_budget && active_lanes == 1U &&
         std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->riding && lane->prompt_left() != 0U; });
     bool chunked_step = chunked_capable && (active_lanes > 1U || finishing_mixed_prompt) &&
-        !backend_.live_decode_weight_routes() && config_.prompt_gap_ms == 0.0 && config_.lane_home == nullptr;
+        !backend_.live_decode_weight_routes() && (phase_programs || config_.prompt_gap_ms == 0.0) &&
+        config_.lane_home == nullptr;
+    if (phase_programs && std::ranges::none_of(lanes_, [](const auto& lane) {
+            return lane && lane->prompt_left() == 0U;
+        })) chunked_step = false;
     bool mixed_full = false;
-    if (chunked_step && mixed_prompt_admission_) {
+    if (chunked_step && (mixed_prompt_admission_ || phase_programs)) {
         const auto decoders = static_cast<std::size_t>(std::ranges::count_if(lanes_, [](const auto& lane) {
             return lane && lane->prompt_left() == 0U;
         }));
@@ -1685,12 +1695,12 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     if (mixed_full) {
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& lane = lanes_[i];
-            if (lane && lane->riding && lane->prompt_left() != 0U && mixed_prompt_eligible(*lane))
+            if (!phase_programs && lane && lane->riding && lane->prompt_left() != 0U && mixed_prompt_eligible(*lane))
                 ride[i] = 1U;
         }
     }
     bool any_ride = false;
-    if (fwd.enabled() && !chunked_capable) {
+    if (fwd.enabled() && !chunked_capable && !fwd.phase_programs) {
         const bool decoder_live = std::any_of(lanes_.begin(), lanes_.end(), [](const auto& l) { return l && l->prompt_left() == 0; });
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             const auto& l = lanes_[i];
@@ -1706,6 +1716,13 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     }
 
     // 1. Prompt service: decode first, one bounded slice of the chosen prompt (short-first with aging, prompt debt).
+    const std::uint32_t full_slice = std::max(config_.prompt_slice, 1U);
+    const auto phase_piece = [&](Lane& lane) {
+        const auto target = config_.prompt_slice_decoding == 0U ? full_slice : config_.prompt_slice_decoding;
+        bool over = false;
+        return piece_rows(lane, std::min({target, fwd.piece(lane.prompt_read == 0U), step_token_cap}),
+                          full_slice, false, false, over, true);
+    };
     auto& step_lanes = round.step_lanes;
     step_lanes.clear();
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
@@ -1719,12 +1736,16 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         s.overtakes = l->overtakes;
         if (s.prompt && chunked_step) {
             s.max_prompt_rows = fwd.piece(l->prompt_read == 0U);
-            s.eligible = !mixed_prompt_admission_ || mixed_prompt_eligible(*l);
+            s.eligible = (!mixed_prompt_admission_ && !phase_programs) || mixed_prompt_eligible(*l);
+            if (phase_programs && s.eligible) {
+                const auto rows = phase_piece(*l);
+                s.eligible = rows <= s.max_prompt_rows;
+                s.fixed_prompt_rows = static_cast<std::uint32_t>(rows);
+            }
         }
         step_lanes.push_back(s);
     }
     // Regime: with a decoding lane the prompt grant is the decoding slice (prompt_slice_decoding), else the full slice.
-    const std::uint32_t full_slice = std::max(config_.prompt_slice, 1U);
     const bool bounded_regime = config_.prompt_slice_decoding != 0U &&
         std::any_of(step_lanes.begin(), step_lanes.end(), [](const StepLane& s) { return !s.prompt; });
     std::uint32_t busy = config_.prompt_slice_decoding;
@@ -1793,32 +1814,45 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     // Keep progress under sustained draft demand. The first grant is provisional:
     // only one prompt row is reserved before buying drafts. The forward's actual
     // prompt chunks are selected after the verify widths are known.
-    bool fill_after_verify = config_.unified_token_budget && chunked_step &&
+    bool fill_after_verify = !phase_programs && config_.unified_token_budget && chunked_step &&
         (fwd.decode_windows || fwd.unified_verify_rows != 0U) &&
         std::ranges::any_of(step_lanes, [](const StepLane& lane) { return !lane.prompt; });
-    limits.adaptive_prefill = config_.adaptive_prefill;
-    if (mixed_prompt_admission_) limits.members_per_forward = fwd.members != 0U ? fwd.members : active_lanes;
+    limits.adaptive_prefill = !phase_programs && config_.adaptive_prefill;
+    if (mixed_prompt_admission_ || phase_programs) limits.members_per_forward = fwd.members != 0U ? fwd.members : active_lanes;
     limits.prompt_row_budget = fill_after_verify ? 1U : fwd.rows;
+    if (phase_programs && chunked_step && (gap_bounded || gap_target > 0.0)) {
+        // Pricing can defer a piece. The separate route in this case uses the
+        // same piece boundary and the existing indivisible-pass accounting.
+        // Without a priced prefill curve, let the ordinary path measure a
+        // piece. Once priced, allow at most one prompt pass against the gap.
+        const bool priced = gap_target > 0.0 || row_ms_bound > 0.0;
+        for (auto& entry : step_lanes)
+            if (entry.prompt && (!priced || entry.fixed_prompt_rows > gap_room)) entry.eligible = false;
+        limits.members_per_forward = std::min(limits.members_per_forward, static_cast<std::uint32_t>(
+            1 + std::ranges::count_if(step_lanes, [](const StepLane& entry) { return !entry.prompt; })));
+        if (gap_room != 0U) limits.prompt_row_budget = static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(limits.prompt_row_budget, gap_room));
+    }
     if (!chunked_step) limits.prompt_units = units;
     limits.prompt_share = rolling && !gap_bounded ? 0.0 : config_.prompt_share;
     limits.short_first_rows = config_.short_first_rows;
     limits.prompt_order = config_.prompt_order;
     auto& plan = round.plan;
     planner_.plan(step_lanes, limits, plan);
-    if (mixed_prompt_admission_ && chunked_step && plan.prompt.empty() &&
+    if ((mixed_prompt_admission_ || phase_programs) && chunked_step && plan.prompt.empty() &&
         std::ranges::any_of(step_lanes, &StepLane::prompt)) {
         // Aged or exclusively separate prompts get a normal prefill unit.
         // Leave already-started mixed prompts on their established route.
         chunked_step = fill_after_verify = limits.co_forward = false;
         limits.prompt_units = units;
         std::erase_if(step_lanes, [&](const StepLane& entry) {
-            if (!entry.prompt || !entry.eligible || !lanes_[entry.lane]->riding) return false;
+            if (phase_programs || !entry.prompt || !entry.eligible || !lanes_[entry.lane]->riding) return false;
             ride[entry.lane] = 1U;  // also excludes the lane from a standalone prefill group
             return true;
         });
         for (auto& entry : step_lanes) {
             entry.eligible = true;
-            entry.max_prompt_rows = 0U;
+            entry.max_prompt_rows = entry.fixed_prompt_rows = 0U;
         }
         planner_.plan(step_lanes, limits, plan);
     }
@@ -1867,7 +1901,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto add_rider = [&](std::uint32_t slot, std::uint32_t count) {
         Lane& l = *lanes_[slot];
         riders.push_back({slot, std::span(l.request.prompt).subspan(static_cast<std::size_t>(l.prompt_read), count),
-                          l.prompt_read == 0U, l.result.weight_extent, count == l.prompt_left()});
+                          l.prompt_read == 0U, l.result.weight_extent, count == l.prompt_left(),
+                          l.request.prompt.size(), l.request.selection && l.request.selection_reads_logits});
         rider_run.push_back(&l);
         rider_rows += count;
     };
@@ -1894,7 +1929,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     bool burst_tail = false;
     if (!plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
-        const Lane& h = *lanes_[head];
+        Lane& h = *lanes_[head];
+        const auto whole_piece = [&](Lane& lane) {
+            return !phase_programs || !mixed_prompt_eligible(lane) || phase_piece(lane) == lane.prompt_left();
+        };
         const bool prefill_burst = !lane_decoding || burst_follow;
         const bool wide = !rolling && capacity.passes > 1U && prefill_burst;
         const auto group_window = rolling ? (can_widen ? arena_rows : 0U)
@@ -1911,7 +1949,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
         if (capacity.members >= 2U && (config_.group_sampled_prompts || !h.sampler) && !h.needs_prefix_checkpoint() && h.prompt_start == 0 && h.prompt_read == 0 &&
-            h.prompt_left() <= head_rows && (!token_limited || h.prompt_left() <= want)) {
+            h.prompt_left() <= head_rows && (!token_limited || h.prompt_left() <= want) && whole_piece(h)) {
             auto& others = round.others;
             others.clear();
             for (std::size_t i = 0; i < lanes_.size(); ++i) {
@@ -1920,7 +1958,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
                 // they are served earlier, never later, than they would be alone
                 if (c && i != head && (config_.group_sampled_prompts || !c->sampler) && ride[i] == 0 && in_burst(*c) &&
                     c->prompt_start == 0 && c->prompt_read == 0 && c->prompt_left() > 0 &&
-                    (head_first || c->order > h.order))
+                    (head_first || c->order > h.order) && whole_piece(*c))
                     others.push_back(static_cast<std::uint32_t>(i));
             }
             std::sort(others.begin(), others.end(), [&](auto a, auto b) { return lanes_[a]->order < lanes_[b]->order; });
@@ -2062,7 +2100,10 @@ void CohortDecoder::step(std::uint64_t external_queued) {
         // budget cut may only subdivide a call whose original geometry is known.
         const bool prefix_cut = config_.prompt_slice_decoding == 0U && l.share_at != 0U && !l.share_done &&
             l.prompt_read < l.share_at && l.prompt_read + prompt_rows > l.share_at;
-        if (prefix_cut) {
+        if (phase_programs && mixed_prompt_eligible(l)) {
+            prompt_rows = phase_piece(l);
+            over = gap_bounded && prompt_rows > gap_room;
+        } else if (prefix_cut) {
             prompt_rows = l.share_at - l.prompt_read;
         } else if (arena_piece || (gap_target > 0.0 && cuttable && !burst_tail) ||
                    (token_limited && cuttable && (!rolling || !burst_tail) &&
@@ -2121,7 +2162,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             // a ~280-row lane prompt priced the first piece of an 8K prompt at ~2 s against a 1000 ms target).
             if (one_pass && prompt_rows != 0U && prompt_rows >= std::max<std::uint64_t>(config_.prompt_slice_decoding, 1U))
                 last_row_ms_ = std::max(0.0, prompt_ms - config_.prompt_pass_fixed_ms) / static_cast<double>(prompt_rows);
-            if (kv_replay_ != KvReplay::none && !l.riding) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
+            if (kv_replay_ != KvReplay::none && (!l.riding || phase_programs)) l.prompt_replay.push_back({static_cast<std::size_t>(prompt_rows),
                 {l.request.prompt.size(), l.result.weight_extent, prompt_rows == l.prompt_left()}});
             l.prompt_read += prompt_rows;
             l.position += prompt_rows;
@@ -2582,7 +2623,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             Lane& l = *lanes_[m.lane];
             l.riding = true;
             // Legacy chunk bookkeeping describes the separate route's next unbroken call.
-            if (co_forward) l.region_end = l.chunk_end = 0U;
+            if (co_forward && !phase_programs) l.region_end = l.chunk_end = 0U;
+            if (phase_programs && kv_replay_ != KvReplay::none)
+                l.prompt_replay.push_back({m.tokens.size(), {m.prompt_rows, m.positions, m.final}});
             l.prompt_read += m.tokens.size();
             l.position += m.tokens.size();
             timeline("prefill", l, m.tokens.size(), start_ms, duration_ms);
@@ -2716,7 +2759,7 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     const auto draft_begin = stamp();
     const bool calibrate_mixed = !cost_controlled && !adaptive && config_.price_mixed_rows && n > 1U && riders.empty();
     const bool price_mixed = calibrate_mixed || (!cost_controlled && schedule && schedule->mixed_cost);
-    const auto ordinary_rows = co_forward ? mixed_budget
+    const auto ordinary_rows = co_forward ? (phase_programs ? std::min(mixed_budget, decode_cap) : mixed_budget)
         : batch_speculate ? joint_rows : adaptive && !startup_policy ? native_verify_rows
                                                                     : std::min(backend_.rows_per_round(), decode_cap);
     const auto samples_draft_window = [&](const Lane* lane) {
@@ -2725,7 +2768,8 @@ void CohortDecoder::step(std::uint64_t external_queued) {
     };
     const auto scored_rows = backend_.max_scored_verify_rows();
     // A native co-forward has a separate compact score budget, below.
-    const bool retain_mixed_scores = co_forward || scored_rows == 0U || n < scored_rows;
+    const bool resident_mixed_scores = co_forward && !phase_programs;
+    const bool retain_mixed_scores = resident_mixed_scores || scored_rows == 0U || n < scored_rows;
     const auto backend_rows = !co_forward && scored_rows != 0U && retain_mixed_scores && n > 1U &&
         max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, samples_draft_window)
         ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
@@ -2748,7 +2792,9 @@ void CohortDecoder::step(std::uint64_t external_queued) {
             verify_budget = std::min(verify_budget, cap - (active_lanes - width));
         }
     }
-    if (!co_forward) verify_budget = backend_.limit_verify_rows(width, verify_budget);
+    if (phase_programs && co_forward && scored_rows >= width && std::ranges::any_of(run, samples_draft_window))
+        verify_budget = std::min(verify_budget, scored_rows);
+    if (!co_forward || phase_programs) verify_budget = backend_.limit_verify_rows(width, verify_budget);
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.

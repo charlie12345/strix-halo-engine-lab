@@ -18,7 +18,7 @@
 #include "minimax/serve/minimax_sched.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "strix/session/speculation_default.hpp"
-#include "strix/serve/pair_lane_spec.hpp"
+#include "minimax/serve/minimax_dspark_policy.hpp"
 
 #include <array>
 #include <cstdio>
@@ -543,6 +543,7 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
     if (app != "rank" && app != "serve") throw std::invalid_argument("parse_cli: app must be rank or serve");
     Cli c;
     c.app = app;
+    if (!args.empty()) c.model_dir = args.front();
     // Serve and rank default to the host route (Cli::transport). Every MiniMax pair receipt ran on it: on USB4 layout 1
     // a usb4gpu request fell back to it, and on layout 2bq (gpu_direct streams present) the negotiated direct route
     // measured 8K served TTFT 17.3 s vs 12.0 s on the host route with identical output (receipt M3D). GPU-direct stays
@@ -567,7 +568,9 @@ Cli parse_cli(const std::string& app, const std::vector<std::string>& args) {
         } else if (a == "--dspark-mode" && app == "serve") {
             if (!has) throw std::invalid_argument("--dspark-mode requires off | auto | on");
             c.dspark_mode = dspark::mode_name(dspark::parse_mode(args[++i]));
-        } else if (a == "--slots" && has) c.slots = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (a == "--dspark" && has && app == "serve") c.dspark_dir = args[++i];
+        else if (a == "--dspark-exl3" && has && app == "serve") c.dspark_exl3 = !args[++i].empty();
+        else if (a == "--slots" && has) c.slots = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--capacity" && has) c.capacity = std::stoull(args[++i]);
         else if (a == "--max-rows" && has) c.max_rows = static_cast<std::uint32_t>(std::stoul(args[++i]));
         else if (a == "--transport" && has && app == "serve") c.transport = args[++i];
@@ -802,25 +805,31 @@ std::string effective_config(const Cli& cli, const Lookup& env) {
     o << "dspark.prior=" << dspark::prior_name(prior) << "\n";
     if (cli.app == "serve") {
         const auto policy = serve_policy(env);
-        constexpr const char* lane_spec_env = "STRIX_MM_SERVE_LANE_SPEC";
-        const auto lane_spec = ::strix::serve::pair_lane_spec(lane_spec_env, env(lane_spec_env));
-        const bool plain_lane_spec = lane_spec == ::strix::serve::PairLaneSpec::plain;
-        const bool legacy_lane_spec = lane_spec == ::strix::serve::PairLaneSpec::legacy;
-        const char* inflight_env = env("STRIX_MM_SERVE_DSPARK_INFLIGHT");
-        const auto inflight = legacy_lane_spec ? dspark::parse_inflight(inflight_env) :
-            dspark::parse_inflight(inflight_env, ::strix::serve::kPairLaneSpecSlots, cli.slots);
         std::string mode = strix::session::speculation_environment_off(env(strix::session::speculation_environment))
             ? "off" : cli.dspark_mode;
         if (mode.empty()) for (const auto& r : resolve(env))
             if (std::strcmp(r.item->env, "STRIX_MM_SERVE_DSPARK") == 0) mode = r.value;
         const auto requested = dspark::parse_mode(mode);
+        namespace sv = ::strix::serve;
+        const bool inspect_drafter = cli.slots >= 2U && (envcfg::parse_flag(env(sv::kPairLaneSpecRegimeEnv), false) ||
+            sv::pair_drafter_inflight_cap(env(sv::kDrafterInflightEnv)) != 0U);
+        const auto draft = serve::pair_draft_policy(env, cli.slots, requested, prior, inspect_drafter &&
+            !serve::serve_draft_dir(cli.model_dir, cli.dspark_dir, cli.dspark_exl3, requested).empty());
+        const auto lane_spec = draft.lanes.mode;
+        const bool plain_lane_spec = lane_spec == sv::PairLaneSpec::plain;
+        const bool legacy_lane_spec = lane_spec == sv::PairLaneSpec::legacy;
         o << "serve.dspark_mode=" << dspark::mode_name(requested) << "\n"
           << "serve.dspark_effective=" << (plain_lane_spec ? "plain" : requested == dspark::Mode::on ? "on_if_assets" : requested == dspark::Mode::automatic && prior == dspark::Prior::structural_v1 ? "per_request_if_assets" : "plain") << "\n"
           << "serve.dspark_reason=" << (plain_lane_spec ? "pair_plain" : requested == dspark::Mode::automatic ? (prior == dspark::Prior::unqualified_v1 ? "plain:prior_unqualified" : "auto:per_request") :
                                         requested == dspark::Mode::off ? "plain:off" : "legacy") << "\n"
-          << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : inflight) << "\n"
+          << "serve.dspark_inflight=" << (plain_lane_spec ? 0U : draft.inflight) << "\n"
           << "serve.dspark_prior=" << dspark::prior_name(prior) << "\n";
-        if (!legacy_lane_spec) o << "serve.lane_spec=" << ::strix::serve::pair_lane_spec_name(lane_spec) << "\n";
+        if (!legacy_lane_spec) o << "serve.lane_spec=" << sv::pair_lane_spec_name(lane_spec) << "\n";
+        if (draft.lanes.regime) o << "serve.lane_spec_policy=regime\n";
+        if (draft.lanes.refusal) o << "serve.lane_spec_reason=" << draft.lanes.refusal << "\n";
+        if (draft.cap != 0U)
+            o << "serve.drafter_inflight_cap=" << draft.cap << "\n"
+              << "serve.drafter_inflight_cap_reason=" << (draft.cap_refusal ? draft.cap_refusal : "applied") << "\n";
         o << std::setprecision(std::numeric_limits<double>::max_digits10)
           << "serve.sched=" << (policy.sched == serve::Sched::off ? "off" : "interleave") << "\n"
           << "serve.service_ms=" << policy.service << "\n"

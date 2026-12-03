@@ -683,7 +683,8 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
 
 [[nodiscard]] inline strix::serve::CohortConfig config(
     std::uint64_t capacity, bool windows = true, std::uint32_t slots = kStepRows,
-    strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy, std::uint32_t step_rows = kStepRows) {
+    strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy, std::uint32_t step_rows = kStepRows,
+    std::optional<std::uint32_t> lane_spec_cap = std::nullopt) {
     strix::serve::CohortConfig c;
     c.prompt_slice = context_positions(capacity);
     c.prompt_share = 0.0;
@@ -698,9 +699,13 @@ std::unique_ptr<Backend<Native>> make_backend(Native& native, std::uint32_t lane
     c.prompt_group = strix::serve::PrefillGroupPolicy::from_env(env, strix::serve::PrefillGroupPolicy::Mode::automatic,
                                                                 kGroupShortRows);
     if (env("STRIX_SERVE_PREFILL_GROUP_ROWS").empty()) c.prompt_group.max_rows = kStepRows * (kGroupShortRows - 1U);
-    if (lane_spec == strix::serve::PairLaneSpec::speculate)
+    if (lane_spec == strix::serve::PairLaneSpec::speculate) {
         strix::serve::configure_pair_lane_spec(c, slots, step_rows, dspark::kPackedBlocks, c.prior.row_ms, 0.0);
-    else if (lane_spec == strix::serve::PairLaneSpec::legacy)
+        if (lane_spec_cap) {
+            c.exact_schedule = true;
+            strix::serve::apply_lane_spec_regime(c, *lane_spec_cap);
+        }
+    } else if (lane_spec == strix::serve::PairLaneSpec::legacy)
         c.max_draft_by_live = {c.max_draft, c.max_draft, 0U};
     if (!windows || lane_spec == strix::serve::PairLaneSpec::plain) {
         c.context_draft = false;

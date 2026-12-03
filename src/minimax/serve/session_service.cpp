@@ -1,5 +1,5 @@
 #include "session_service.hpp"
-#include "strix/minimax/model_assets.hpp"
+#include "strix/profile/decline.hpp"
 #include "serve_runtime.hpp"
 #include "minimax/model_graph.hpp"
 #include "strix/minimax/model_description.hpp"
@@ -215,8 +215,6 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         bool no_mtp = false;
         bool print_graph = strix::minimax::graph::requested("STRIX_PRINT_MODEL_GRAPH");
         bool print_plan = strix::minimax::graph::requested("STRIX_PRINT_EXEC_PLAN");
-        p.lane_spec = sv::pair_lane_spec("STRIX_MM_SERVE_LANE_SPEC");
-        const char* const inflight_env = std::getenv("STRIX_MM_SERVE_DSPARK_INFLIGHT");
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             auto next = [&]() -> std::string {
@@ -269,14 +267,25 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
         if (check_child_layers != ~0U && check_tokens < 2 + 59 / check_child_layers)
             throw std::invalid_argument("bounded child requires enough continuation tokens for every background step");
         if(!session_options.save.empty() && !session_options.load.empty()) throw std::invalid_argument("choose session save or load");
+        dspark_dir = ms::serve_draft_dir(opt.model_dir, std::move(dspark_dir), !dspark_exl3.empty(), dspark_mode);
+        const auto env = [](const char* key) {
+            return std::string_view(key) == ms::kLaneSpecEnv ? strix::envcfg::text(key) : strix::envcfg::lookup_unrecorded(key);
+        };
+        const auto draft = ms::pair_draft_policy(env, opt.slots, dspark_mode, dspark_prior, !dspark_dir.empty());
+        p.lane_spec = draft.lanes.mode;
+        p.lane_spec_regime = draft.lanes.regime;
         const auto slots = p.lane_spec == sv::PairLaneSpec::legacy ? 8U : sv::kPairLaneSpecSlots;
         if (opt.slots == 0U || opt.slots > slots)
             throw std::invalid_argument("--slots 1.." + std::to_string(slots));
-        const auto dspark_inflight = p.lane_spec == sv::PairLaneSpec::legacy ? ds::parse_inflight(inflight_env) :
-            ds::parse_inflight(inflight_env, slots, opt.slots);
-        if (!dspark_exl3.empty() && dspark_dir.empty()) dspark_dir = opt.model_dir + "/dspark";
-        if (dspark_dir.empty() && dspark_mode != ds::Mode::off)
-            dspark_dir = strix::minimax::assets::discover_draft_dir(opt.model_dir).string();
+        const auto regime = profile::decline_regime("serve", opt.capacity, opt.slots, {}, opt.rank);
+        if (draft.lanes.refusal)
+            profile::record_decline({sv::kPairLaneSpecRegimeEnv, "on", sv::pair_lane_spec_name(p.lane_spec),
+                profile::DeclineOrigin::resolver, regime, draft.lanes.refusal}, std::cerr);
+        if (draft.cap_refusal)
+            profile::record_decline({sv::kDrafterInflightEnv, std::to_string(draft.cap), "legacy-context-policy",
+                profile::DeclineOrigin::resolver, regime, draft.cap_refusal}, std::cerr);
+        else if (draft.cap != 0U)
+            std::fprintf(stderr, "strix-drafter-inflight/v1 cap=%u configured=%u\n", draft.cap, draft.inflight);
         const strix::minimax::graph::Attachments graph_attachments{!dspark_dir.empty(), !dspark_exl3.empty(), 0};
         if (strix::minimax::graph::inspect_or_check(opt.model_dir, opt.rank, graph_attachments, print_graph, print_plan)) { p.exit_code = 0; return p; }
         auto& deploy_spec = p.deploy_spec;
@@ -315,7 +324,7 @@ ServePreparation prepare_serve(const std::vector<std::string>& arguments) {
             }
             deploy_spec = std::move(spec);
         }
-    p.dspark_mode=dspark_mode; p.dspark_prior=dspark_prior; p.dspark_inflight=dspark_inflight;
+    p.dspark_mode=dspark_mode; p.dspark_prior=dspark_prior; p.dspark_inflight=draft.inflight;
     return p;
 }
 

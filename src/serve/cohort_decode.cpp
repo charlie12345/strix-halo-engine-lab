@@ -581,8 +581,8 @@ bool lane_spec_by_regime(const char* setting) {
     return value == nullptr || *value == '\0';
 }
 
-void apply_lane_spec_regime(CohortConfig& config) {
-    const auto regime = lane_spec_regime_max_live();
+void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
+    const auto regime = lane_speculation_max_live(max_live);
     config.lane_speculation.max_live = std::min(config.lane_speculation.max_live, regime);
     if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
 }
@@ -777,6 +777,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
                          "decode_fixed_ms=%.6g decode_lane_ms=%.6g\n", c->prefill.a_ms, c->prefill.b_ms, c->prefill.member_ms,
                          c->decode_fixed_ms, c->decode_lane_ms);
     }
+    if (env_flag_default_off("STRIX_SERVE_BURST_ADMISSION") && (group.burst_rows == 0U || n < 2U))
+        profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0", profile::DeclineOrigin::backend,
+            profile::decline_regime("prefill", config_.prompt_slice, static_cast<std::uint32_t>(n)),
+            n < 2U ? "one-slot" : group.members < 2U ? group.reason : "no-burst-window"}, std::cerr);
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());

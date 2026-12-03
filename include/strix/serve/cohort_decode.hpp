@@ -971,8 +971,8 @@ inline constexpr std::uint32_t kLaneSpecRegimeMaxLive = 4;
 // wider width, empty = `cap` everywhere): widths 1..max_live keep their depth, every wider width gets 0.
 void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_live, std::uint32_t cap);
 // The regime on a cohort configuration: the per-live draft table and the lone-lane speculator stop above
-// lane_spec_regime_max_live(). Engines call it only on their regime-default path.
-void apply_lane_spec_regime(CohortConfig& config);
+// the configured cap. STRIX_SERVE_LANE_SPEC_MAX_LIVE can override it at startup.
+void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live = kLaneSpecRegimeMaxLive);
 
 // A service can opt in to mixed verification while keeping its legacy selector when the switch is unset.
 struct ServedMixedRounds {

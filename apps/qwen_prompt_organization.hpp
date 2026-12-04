@@ -155,6 +155,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
+    buffer_request.moe_wave_rows = options.moe_wave_rows;
     buffer_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
     buffer_request.a8_down_q51 = a8_down_q51;
     buffer_request.a8_down_q80 = a8_down_q80;

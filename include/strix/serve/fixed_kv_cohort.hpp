@@ -11,6 +11,7 @@
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/slot_rows.hpp"
@@ -279,8 +280,14 @@ public:
     ResidentWindowPreparation prepare_window_programs(ResidentKvBudget budget, std::uint64_t admission_free,
         ResidentSlotFootprint footprint, Memory& memory, ReadMemory read_memory) {
         if (!decoder_->window_programs()) {
+            // The receipt names the first declining admission term (resident_window_policy.hpp).
+            const char* reason = "resident route";
+            if constexpr (requires(const Decoder& decoder) {
+                              { decoder.window_programs_decline() } -> std::same_as<ResidentWindowDecline>;
+                          })
+                reason = resident_window_decline_name(decoder_->window_programs_decline());
             decoder_->set_window_programs(false);
-            return {0U, 0U, "resident route"};
+            return {0U, 0U, reason};
         }
         budget.slots = lanes_;
         constexpr bool expands_slots = requires(Decoder& decoder) {

@@ -942,21 +942,34 @@ public:
         }
     }
     [[nodiscard]] bool window_programs() const noexcept {
+        return window_programs_decline() == serve::ResidentWindowDecline::none;
+    }
+    // The first declining term of the shared admission (serve/resident_window_policy.hpp). A lone HIP served window
+    // replays beside the independent cohort step cache; a CUDA chain does so only under STRIX_SERVE_CHAIN_WINDOWS.
+    [[nodiscard]] serve::ResidentWindowDecline window_programs_decline() const noexcept {
+        static const bool chain_beside_cohort = serve::chain_windows_beside_cohort_requested();
         const auto& programs = backend_.programs();
-        // A lone HIP served window can replay beside the independent cohort
-        // step cache. The existing CUDA admission still prefers cohort steps.
-        if ((!Backend::kBackendHip || !slot_windows_) && slots_.size() > 1U &&
-            programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
-        const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
-                               kv_windows_supported();
+        serve::ResidentWindowAdmission in{};
+        in.hip = Backend::kBackendHip;
+        in.requested = window_programs_;
+        in.slot_windows = slot_windows_;
+        in.chain_beside_cohort = chain_beside_cohort;
+        in.slots = static_cast<unsigned>(slots_.size());
+        in.cohort_step_graphs = programs.cohort_step_graphs();
+        in.cohort_enabled = cohort_policy_.enabled;
+        in.step_graphs = programs.step_graphs();
+        in.stable = programs.admits_resident_window();
+        in.kv_windows = kv_windows_supported();
+        in.tape_rows = tape_rows_;
 #if defined(__HIPCC__)
         // set_verify_rows binds the served tape independently of the
         // constructor's resident-drafter tape reservation.
-        return available && verify_rows_ && (slot_windows_ || tape_rows_ > 1U);
+        in.verify_rows = verify_rows_;
 #else
-        // The CUDA taped program is qualified on device-resident linear BF16 KV.
-        return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
+        in.paged = layout_.paged();
+        in.integer_projection = window_integer_projection_;
 #endif
+        return serve::resident_window_admission(in);
     }
 
     // Capture the supported taped widths on the empty first slot. A budgeted

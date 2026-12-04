@@ -619,6 +619,79 @@ void hip_live_cohort_tiles() {
           "the eager descriptor exposes independent rows beyond the 32-bit mask");
 }
 
+// rf_chaincap: the served CUDA chain verify (M3FD: 8 slots, cohort programs captured, linear BF16 KV, window programs
+// requested) declined on the cohort-preference term. Switch OFF keeps the incumbent predicate term for term.
+void resident_window_admission_tests() {
+    using strix::serve::ResidentWindowAdmission;
+    using strix::serve::ResidentWindowDecline;
+    using strix::serve::resident_window_admission;
+    constexpr ResidentWindowAdmission served_cuda{.hip = false, .requested = true, .slot_windows = true,
+        .chain_beside_cohort = false, .slots = 8U, .cohort_step_graphs = true, .cohort_enabled = true,
+        .step_graphs = true, .stable = true, .kv_windows = true, .verify_rows = false, .paged = false,
+        .integer_projection = false, .tape_rows = 4096U};
+    static_assert(resident_window_admission(served_cuda) == ResidentWindowDecline::cohort_preferred);
+    // CUDA ignores slot_windows (the incumbent term was `!kBackendHip || !slot_windows_`).
+    constexpr auto on = [] {
+        auto in = served_cuda;
+        in.chain_beside_cohort = true;
+        return in;
+    }();
+    static_assert(resident_window_admission(on) == ResidentWindowDecline::none);
+    // The switch only lifts the cohort term: every incumbent CUDA term still declines in order.
+    constexpr auto with = [](auto edit) {
+        auto in = ResidentWindowAdmission{.hip = false, .requested = true, .slot_windows = true,
+            .chain_beside_cohort = true, .slots = 8U, .cohort_step_graphs = true, .cohort_enabled = true,
+            .step_graphs = true, .stable = true, .kv_windows = true, .verify_rows = false, .paged = false,
+            .integer_projection = false, .tape_rows = 4096U};
+        edit(in);
+        return resident_window_admission(in);
+    };
+    static_assert(with([](auto& in) { in.requested = false; }) == ResidentWindowDecline::off);
+    static_assert(with([](auto& in) { in.step_graphs = false; }) == ResidentWindowDecline::step_graphs);
+    static_assert(with([](auto& in) { in.stable = false; }) == ResidentWindowDecline::unstable);
+    static_assert(with([](auto& in) { in.kv_windows = false; }) == ResidentWindowDecline::kv_form);
+    static_assert(with([](auto& in) { in.paged = true; }) == ResidentWindowDecline::paged);
+    static_assert(with([](auto& in) { in.integer_projection = true; }) == ResidentWindowDecline::integer_projection);
+    static_assert(with([](auto& in) { in.tape_rows = 1U; }) == ResidentWindowDecline::tape);
+    // One slot or no cohort programs: the switch is irrelevant (incumbent single-slot CLI route).
+    static_assert(with([](auto& in) { in.chain_beside_cohort = false; in.slots = 1U; }) == ResidentWindowDecline::none);
+    static_assert(with([](auto& in) { in.chain_beside_cohort = false; in.cohort_enabled = false; }) ==
+                  ResidentWindowDecline::none);
+    // HIP keeps its incumbent rule: slot windows replay beside the cohort cache, the CUDA switch has no effect.
+    static_assert(with([](auto& in) { in.hip = true; in.verify_rows = true; }) == ResidentWindowDecline::none);
+    static_assert(with([](auto& in) { in.hip = true; in.slot_windows = false; in.verify_rows = true; }) ==
+                  ResidentWindowDecline::cohort_preferred);
+    static_assert(with([](auto& in) { in.hip = true; in.verify_rows = false; }) == ResidentWindowDecline::verify_rows);
+    static_assert(with([](auto& in) { in.hip = true; in.verify_rows = true; in.paged = true; }) ==
+                  ResidentWindowDecline::none);  // HIP admits paged KV through kv_windows_supported()
+    // Exhaustive incumbent equivalence with the switch OFF (both backends).
+    for (unsigned bits = 0U; bits < (1U << 12U); ++bits) {
+        const auto bit = [&](unsigned i) { return ((bits >> i) & 1U) != 0U; };
+        ResidentWindowAdmission in{.hip = bit(0), .requested = bit(1), .slot_windows = bit(2),
+            .chain_beside_cohort = false, .slots = bit(3) ? 8U : 1U, .cohort_step_graphs = bit(4),
+            .cohort_enabled = bit(5), .step_graphs = bit(6), .stable = bit(7), .kv_windows = bit(8),
+            .verify_rows = bit(9), .paged = bit(10), .integer_projection = bit(11), .tape_rows = 4096U};
+        for (const unsigned tape : {1U, 4096U}) {
+            in.tape_rows = tape;
+            const bool cohort_first = (!in.hip || !in.slot_windows) && in.slots > 1U && in.cohort_step_graphs &&
+                                      in.cohort_enabled;
+            const bool available = in.requested && in.step_graphs && in.stable && in.kv_windows;
+            const bool incumbent = !cohort_first && (in.hip ? available && in.verify_rows && (in.slot_windows || tape > 1U)
+                                                            : available && !in.paged && !in.integer_projection && tape > 1U);
+            check((resident_window_admission(in) == ResidentWindowDecline::none) == incumbent,
+                  "window admission: switch OFF equals the incumbent predicate");
+        }
+    }
+    check(strix::serve::chain_windows_receipt(false, false, "cohort_preferred") ==
+              "strix-chain-windows/v1 requested=0 effective=0 reason=cohort_preferred",
+          "chain windows receipt: declined");
+    check(strix::serve::chain_windows_receipt(true, true, nullptr) ==
+              "strix-chain-windows/v1 requested=1 effective=1 reason=none",
+          "chain windows receipt: effective");
+    check(std::string(strix::serve::resident_window_decline_name(ResidentWindowDecline::cohort_preferred)) ==
+              "cohort_preferred", "decline name");
+}
+
 void resident_window_program_budget_tests() {
     constexpr ResidentKvBudget budget{0U, 0U, 8U};
     constexpr ResidentSlotFootprint linear{100U, 100U};
@@ -677,6 +750,7 @@ int main() {
     hip_decode_pass_widths();
     hip_live_cohort_tiles();
     resident_window_program_budget_tests();
+    resident_window_admission_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

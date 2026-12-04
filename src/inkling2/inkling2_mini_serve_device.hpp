@@ -667,6 +667,8 @@ inline MiniServeCohort make_mini_device_cohort(
                        : window_programs.decline ? "declined (" + std::string(window_programs.decline) + ")"
                                                  : std::string("off"))
                   << " window_program_bytes " << window_programs.bytes << '\n';
+        std::cerr << serve::chain_windows_receipt(serve::chain_windows_beside_cohort_requested(),
+                                                  window_programs.captures != 0U, window_programs.decline) << '\n';
         if (window_programs.decline)
             profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0", profile::DeclineOrigin::backend, {},
                                      window_programs.decline},

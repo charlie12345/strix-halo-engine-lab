@@ -2205,6 +2205,17 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         }
         if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs, store_taps);
         if (!graphed) {
+            // Receipt (once per live row count and reason): the mixed round ran eagerly. no_width: no program width
+            // (mixed_program_width / graph_width gave 0); declined: the width cache refused (policy width, unstable
+            // layout or capture failure).
+            static std::array<bool, 2U * 129U> mixed_eager_seen{};
+            const unsigned reason = graphs ? 1U : 0U;
+            if (auto& seen = mixed_eager_seen[reason * 129U + std::min(rows, 128U)]; !seen) {
+                seen = true;
+                std::fprintf(stderr, "strix-mixed-graph/v1 rows=%u width=%u kind=%u lanes=%zu speculative=%d reason=%s\n",
+                             rows, static_cast<unsigned>(width), static_cast<unsigned>(kind), lanes.size(),
+                             speculative_ready ? 1 : 0, reason ? "declined" : "no_width");
+            }
             if (bucket != rows) select_lowbit_cohort(groups_, ResidentLowBitShape::mixed_pass(lanes, rows, 0U));
             forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, rows, kind, rows);

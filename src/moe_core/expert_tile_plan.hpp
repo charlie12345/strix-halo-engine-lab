@@ -84,3 +84,69 @@ MoeExpertExecutionPlan plan_tiles_from_offsets(
 }
 
 }  // namespace strix::moe_core::expert_tiles
+
+// Expert tile plan (moe_align), adapted from vLLM Inkling2 sm_120 overlay moe_sm120.py (Apache-2.0).
+// tiles[0..max_ctas) expert id (kEmpty unused), tiles[max_ctas..2*max_ctas) row_end (exclusive,
+// absolute padded row, valid rows only), tiles[2*max_ctas] live count. Order: expert asc, assignment asc.
+// Docs: wave4/merge/moeport-SPEC.md
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#define STRIX_ETP_HD __host__ __device__
+#else
+#define STRIX_ETP_HD
+#endif
+
+namespace strix::moe_core::expert_tile_plan {
+
+inline constexpr unsigned kEmpty = 0xffffffffu;
+
+struct Plan {
+    unsigned max_ctas;
+    unsigned tile;
+    unsigned rows;  // padded assignment rows = max_ctas * tile
+};
+
+// Rows per expert tile, reference tile table: <=16 / <=64 / larger.
+STRIX_ETP_HD constexpr unsigned tile_rows(unsigned assignments_per_expert_max) {
+    return assignments_per_expert_max <= 16u ? 16u : (assignments_per_expert_max <= 64u ? 64u : 128u);
+}
+
+// Upper bound on tiles: sum_e ceil(c_e / tile) <= floor(A / tile) + min(E, A).
+STRIX_ETP_HD constexpr Plan plan_for(unsigned rows, unsigned top_k, unsigned experts, unsigned tile) {
+    const unsigned assignments = rows * top_k;
+    const unsigned busy = experts < assignments ? experts : assignments;
+    const unsigned max_ctas = tile == 0u ? 0u : assignments / tile + busy;
+    return Plan{max_ctas, tile, max_ctas * tile};
+}
+
+STRIX_ETP_HD constexpr unsigned tiles_len(Plan p) { return 2u * p.max_ctas + 1u; }
+
+// ids: rows*top_k expert ids (out-of-range ids are skipped). tiles: tiles_len(p).
+// sorted_assignment: p.rows entries, assignment index (row*top_k + k) or kEmpty.
+inline void build_host(const int* ids, unsigned rows, unsigned top_k, unsigned experts, Plan p,
+                       unsigned* tiles, unsigned* sorted_assignment) {
+    const unsigned assignments = rows * top_k;
+    for (unsigned i = 0; i < p.rows; ++i) sorted_assignment[i] = kEmpty;
+    for (unsigned t = 0; t < p.max_ctas; ++t) {
+        tiles[t] = kEmpty;
+        tiles[p.max_ctas + t] = 0u;
+    }
+    unsigned base = 0u;
+    unsigned live = 0u;
+    for (unsigned e = 0; e < experts; ++e) {
+        unsigned n = 0u;
+        for (unsigned a = 0; a < assignments; ++a) {
+            if (ids[a] >= 0 && static_cast<unsigned>(ids[a]) == e) sorted_assignment[base + n++] = a;
+        }
+        const unsigned count_tiles = (n + p.tile - 1u) / p.tile;
+        for (unsigned t = 0; t < count_tiles; ++t) {
+            tiles[live + t] = e;
+            const unsigned end = base + (t + 1u) * p.tile;
+            tiles[p.max_ctas + live + t] = end < base + n ? end : base + n;
+        }
+        live += count_tiles;
+        base += count_tiles * p.tile;
+    }
+    tiles[2u * p.max_ctas] = live;
+}
+
+}  // namespace strix::moe_core::expert_tile_plan

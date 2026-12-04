@@ -28,3 +28,10 @@ src/gemma4/exl3/device.hip (whose notices/ directory is retained). Apache
 License 2.0 applies as above. The EXL3 format is defined by exllamav3 (MIT
 License) and QTIP is described by Tseng et al. (NeurIPS 2024); no code from
 either project is included.
+
+Expert tile plan and small-M NVFP4 tile table
+
+The small-M NVFP4 expert tile table and the expert-tile plan
+(src/moe_core/expert_tile_plan.hpp, src/cuda/core/arch/sm120/expert_tile_plan.cuh)
+are adapted from vLLM (Apache-2.0, vLLM contributors), Inkling2 sm_120 overlay
+moe_sm120.py.

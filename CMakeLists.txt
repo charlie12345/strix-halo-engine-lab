@@ -1417,6 +1417,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-prepared-bf16-lanes-plan-tests)
     add_test(NAME strix-prepared-bf16-lanes-plan-tests COMMAND strix-prepared-bf16-lanes-plan-tests)
     set_tests_properties(strix-prepared-bf16-lanes-plan-tests PROPERTIES LABELS "cpu;attn")
+    # Batch decode split planner (STRIX_HIP_DECODE_SPLIT_FILL): planner values, OFF == incumbent partition, ON covers.
+    add_executable(strix-decode-split-fill-tests tests/decode_split_fill_tests.cpp)
+    target_include_directories(strix-decode-split-fill-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(strix-decode-split-fill-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-decode-split-fill-tests)
+    add_test(NAME strix-decode-split-fill-tests COMMAND strix-decode-split-fill-tests)
+    set_tests_properties(strix-decode-split-fill-tests PROPERTIES LABELS "cpu;attn")
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME strix-glm-dsa-policy-identity-tests

@@ -16,6 +16,7 @@
 #include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <optional>
 #include <span>
 #include <type_traits>
@@ -40,7 +41,25 @@ struct PreparedBf16Args {
     // Fixed identity (attention-partition-fixed/v2, dense_flash_keysplit.hpp): nonzero = generated rows take the lane
     // kernels with their own-row decode partition; 0 = incumbent routes.
     unsigned fixed_chunk_keys = 0U;
+    // Lane decode launches only: the batch split planner's launch count (STRIX_HIP_DECODE_SPLIT_FILL, FAST/TURBO);
+    // 0 = the incumbent per-position rule. Flash and combine derive the same partition from it.
+    unsigned split_fill = 0U;
 };
+
+// Launch count of the batch split planner for `live_requests` x `kv_heads` (0 = off, or a WMMA route whose kernels
+// keep the incumbent partition).
+inline unsigned prepared_lane_split_fill(const attn::HipDecodeWmma& wmma, unsigned live_requests, unsigned kv_heads) {
+    if (wmma.enabled || wmma.split_fill_cus == 0U) return 0U;
+    if (lane_split_fill_bound(1U) == 0U) {
+        static bool reported = false;
+        if (!reported) {
+            reported = true;
+            std::fprintf(stderr, "strix-hip-decode-split-fill/v1 enabled=0 refused=fixed-identity\n");
+        }
+        return 0U;
+    }
+    return attn::split_fill::fill_splits(live_requests, kv_heads, wmma.split_fill_cus);
+}
 
 struct PreparedBf16Cache {
     std::uint16_t* keys;    // [slot][KV head][dim] BF16
@@ -239,9 +258,11 @@ PreparedBf16Args bind_prepared_bf16(unsigned kv_heads, unsigned window, unsigned
                                     const PreparedGqaAttentionRows& rows, const PreparedBf16Cache& cache,
                                     unsigned* failure) {
     const unsigned heads = kv_heads * Policy::Shape::group;
-    return {rows.queries, rows.output, cache.keys, cache.values, cache.zero_padding, failure,
-            rows.count, kv_heads, rows.first_position, window, cache.slots, cache.wrapped,
-            {rows.relative_logits, heads, relative_extent}, {rows.sinks, heads}, fixed_identity_chunk_keys()};
+    return {.queries = rows.queries, .output = rows.output, .keys = cache.keys, .values = cache.values,
+            .zero_padding = cache.zero_padding, .failure = failure, .rows = rows.count, .kv_heads = kv_heads,
+            .first_position = rows.first_position, .window = window, .cache_slots = cache.slots, .wrapped = cache.wrapped,
+            .relative_bias = {rows.relative_logits, heads, relative_extent}, .sinks = {rows.sinks, heads},
+            .fixed_chunk_keys = fixed_identity_chunk_keys(), .split_fill = 0U};
 }
 
 template <class Policy, class Lanes>
@@ -680,7 +701,7 @@ void flash_lanes(PreparedBf16Args base, Lanes table, float* ws, std::size_t lane
     const unsigned index = blockIdx.x;
     if (skip_unreadable_prepared_lane<Policy>(base, table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
-    const unsigned splits = lane_key_splits(a.first_position, a.window);
+    const unsigned splits = lane_key_splits(a.first_position, a.window, a.split_fill);
     if (blockIdx.z >= splits) return;
     flash_body<Policy>(a, splits > 1U ? ws + index * lane_ws : nullptr, splits, 0U, 0U);
 }
@@ -691,7 +712,7 @@ void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::siz
     const unsigned index = blockIdx.x;
     if (!prepared_lane_reads(table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
-    const unsigned splits = lane_key_splits(a.first_position, a.window);
+    const unsigned splits = lane_key_splits(a.first_position, a.window, a.split_fill);
     if (splits <= 1U) return;
     combine_body<Policy>(a, ws + index * lane_ws, splits, 0U, blockIdx.y, gridDim.y);
 }
@@ -767,7 +788,11 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
     if (image.count != lanes.size() || !sequence_lane_caches(lanes, window)) return hipErrorInvalidValue;
     const std::size_t lane_ws = lane_workspace_floats(heads, dim);
     const unsigned per_launch = lanes_per_launch(workspace.size(), heads, dim);
-    const unsigned max_splits = max_lane_key_splits(lanes, window);
+    unsigned requests = 1U;  // Live requests of the call: each window start is one request.
+    for (std::size_t i = 1; i < lanes.size(); ++i)
+        requests += PreparedBf16LaneTable::shares_window(lanes[i - 1U], lanes[i]) ? 0U : 1U;
+    const unsigned fill = prepared_lane_split_fill(wmma, requests, kv_heads);
+    const unsigned max_splits = max_lane_key_splits(lanes, window, fill);
     const unsigned step = max_splits > 1U ? per_launch : kMaxPreparedBf16Lanes;
     if (step == 0U) return hipErrorInvalidValue;
 
@@ -780,12 +805,14 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         first.sinks = image.sinks ? image.sinks + lane * heads : nullptr;
         const auto& l = lanes[lane];
         first.first_position = l.first_position;  // Admission checks this lane's slot, not the image's.
-        return bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, first,
-                                          {l.keys, l.values, zero_padding, l.cache_slots, l.wrapped != 0U}, failure);
+        auto bound = bind_prepared_bf16<Policy>(kv_heads, window, relative_extent, first,
+                                                {l.keys, l.values, zero_padding, l.cache_slots, l.wrapped != 0U}, failure);
+        bound.split_fill = fill;
+        return bound;
     };
     // Admit every lane before any store.
     for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-        const unsigned splits = lane_key_splits(lanes[lane].first_position, window);
+        const unsigned splits = lane_key_splits(lanes[lane].first_position, window, fill);
         if (!can_launch_prepared_bf16<Policy>(bind_base(lane), splits > 1U ? lane_ws : 0U, splits))
             return hipErrorInvalidValue;
     }
@@ -808,7 +835,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         auto status = attn_core::cache_rows::store_lanes(image.keys + begin * width, image.values + begin * width,
                                                          width, stores, count, failure, stream);
         if (status != hipSuccess) return status;
-        const unsigned splits = max_lane_key_splits(chunk, window);
+        const unsigned splits = max_lane_key_splits(chunk, window, fill);
         const auto route = may_pack ? hip_decode_wmma_batch(wmma, count, window, continues,
             [&](unsigned i) { return chunk[i].first_position; }) : HipDecodeWmmaBatch{wmma};
         auto* ws = splits > 1U ? workspace.data() : nullptr;
@@ -837,10 +864,17 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
     const paged_kv::Append store{lanes.front().pages, image.keys, image.values, 0U, 1U,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;
-    const auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, image, cache, failure);
+    auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, image, cache, failure);
     const auto lane_ws = lane_workspace_floats(heads, dim);
+    // Live requests of the call: each window start is one request.
+    unsigned requests = 1U;
+    for (std::size_t i = 1; i < lanes.size(); ++i)
+        requests += PreparedPagedLaneTable<grouped::LaneBlock>::shares_window(lanes[i - 1U], lanes[i])
+                    ? 0U : 1U;
+    const unsigned fill = prepared_lane_split_fill(wmma, requests, kv_heads);
+    base.split_fill = fill;
     unsigned max_splits = 1U;
-    for (const auto& lane : lanes) max_splits = std::max(max_splits, lane_key_splits(lane.position, window));
+    for (const auto& lane : lanes) max_splits = std::max(max_splits, lane_key_splits(lane.position, window, fill));
     const auto step = max_splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : grouped::lane_block_width;
     if (step == 0U) return hipErrorInvalidValue;
     return dispatch_prepared_hip_pages<Base::Shape::dim>(form, [&]<kv::Form F, bool PairedPagedKv = false>() {
@@ -894,7 +928,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             unsigned splits = 1U;
             const auto chunk = rest.first(width);
             for (const auto& lane : chunk)
-                splits = std::max(splits, lane_key_splits(lane.position, window));
+                splits = std::max(splits, lane_key_splits(lane.position, window, fill));
             const auto route = may_pack ? hip_decode_wmma_batch(wmma, width, window, continues,
                 [&](unsigned i) { return chunk[i].position; }) : HipDecodeWmmaBatch{wmma};
             metadata.first_row = first;
@@ -929,7 +963,11 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         !image.queries || !image.output || !image.keys || !image.values || !zero_padding || !failure)
         return hipErrorInvalidValue;
     const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
-    const unsigned splits = eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
+    // Device lanes: every lane counts as one live request of the batch planner. The fill grid covers the
+    // largest visible span; each lane caps its own split count by its tiles on device.
+    const unsigned fill = prepared_lane_split_fill(wmma, image.count, kv_heads);
+    const unsigned splits = fill != 0U ? lane_key_splits(visible - 1U, window, fill)
+                          : eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
     auto per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
     if constexpr (packed_decode::wmma_supported<Policy>) {
@@ -969,10 +1007,14 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         const unsigned count = std::min(per_launch, image.count - begin);
         lanes.first_lane = begin;
         const auto row = std::size_t{begin};
-        const PreparedBf16Args base{image.queries + row * heads * dim, image.output + row * heads * dim,
-            nullptr, nullptr, zero_padding, failure, 1U, kv_heads, 0U, window, lanes.cache_slots, lanes.wrapped,
-            {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr, heads, relative_extent},
-            {image.sinks ? image.sinks + row * heads : nullptr, heads}, fixed_identity_chunk_keys()};
+        const PreparedBf16Args base{.queries = image.queries + row * heads * dim, .output = image.output + row * heads * dim,
+            .keys = nullptr, .values = nullptr, .zero_padding = zero_padding, .failure = failure, .rows = 1U,
+            .kv_heads = kv_heads, .first_position = 0U, .window = window, .cache_slots = lanes.cache_slots,
+            .wrapped = lanes.wrapped,
+            .relative_bias = {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr,
+                heads, relative_extent},
+            .sinks = {image.sinks ? image.sinks + row * heads : nullptr, heads},
+            .fixed_chunk_keys = fixed_identity_chunk_keys(), .split_fill = fill};
         auto status = [&] {
             if constexpr (paged) {
                 return visit_store ? hipSuccess : enqueue_paged(begin, count);

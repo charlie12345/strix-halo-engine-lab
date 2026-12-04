@@ -176,7 +176,7 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     unsigned first_tile = UINT_MAX, last_tile = 0U;
     bool owns_split = false;
     for (unsigned row = 0U; row < rows; ++row) {
-        const auto partition = decode_key_partition(begin + row, window);
+        const auto partition = decode_key_partition(begin + row, window, args.split_fill);
         if (split >= partition.splits) continue;
         owns_split = true;
         const auto tiles = split_tiles(partition, split);
@@ -191,7 +191,7 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     const bool live = column < rows * G;
     const unsigned row = column / G, head = kv_head * G + column % G;
     const unsigned position = begin + min(row, rows - 1U);
-    const auto partition = decode_key_partition(position, window);
+    const auto partition = decode_key_partition(position, window, args.split_fill);
     const auto tiles = split_tiles(partition, split);
     const bool write = live && split < partition.splits;
     const unsigned lo = mask::window_lo(position, window), hi = position + 1U;

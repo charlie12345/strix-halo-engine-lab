@@ -2,6 +2,7 @@
 
 #include "hip_decode_wmma_plan.hpp"
 #include "prepared_bf16_packed_decode.hpp"
+#include "strix/attn/decode_split_fill.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
@@ -11,19 +12,47 @@
 
 namespace strix::attn_core::dense::packed_decode {
 
-inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
-                                                    serve::ResidentArithmeticPolicy arithmetic = {}) {
-    const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
-    const std::string_view setting = raw ? raw : "0";
-    const bool row = setting == "row";
-    const bool trial = row || arithmetic.allow_width_dependent_trial(setting == "1",
-        attn::kHipDecodeWmmaLever.env, std::cerr);
-    if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
+// STRIX_HIP_DECODE_SPLIT_FILL (default off): the lane decode launches take the batch split planner
+// (strix/attn/decode_split_fill.hpp). It changes the split count, hence the merge order, so only FAST and TURBO
+// bind it; EXACT keeps the incumbent rule whatever the variable says. One receipt line when the variable is set.
+inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
+    const bool requested = envcfg::flag("STRIX_HIP_DECODE_SPLIT_FILL", false, EnvFlagMatch::exact);
+    const bool lossy = tier == profile::Name::fast || tier == profile::Name::turbo;
+    unsigned cus = 0U;
     int device = 0;
     hipDeviceProp_t properties{};
-    if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) return {};
-    const std::string_view target = properties.gcnArchName;
-    return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row);
+    if (requested && hipGetDevice(&device) == hipSuccess && hipGetDeviceProperties(&properties, device) == hipSuccess &&
+        properties.multiProcessorCount > 0)
+        cus = static_cast<unsigned>(properties.multiProcessorCount);
+    const unsigned bound = requested && lossy ? cus : 0U;
+    static bool reported = false;
+    if (requested && !reported) {
+        reported = true;
+        std::fprintf(stderr, "strix-hip-decode-split-fill/v1 enabled=%u programs_per_cu=%u cus=%u tier=%s%s\n",
+                     bound != 0U ? 1U : 0U, attn::split_fill::kProgramsPerCu, cus, lossy ? "fast-class" : "exact-class",
+                     lossy ? "" : " refused=exact-profile");
+    }
+    return bound;
+}
+
+inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
+                                                    serve::ResidentArithmeticPolicy arithmetic = {}) {
+    const auto wmma = [&]() -> attn::HipDecodeWmma {
+        const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
+        const std::string_view setting = raw ? raw : "0";
+        const bool row = setting == "row";
+        const bool trial = row || arithmetic.allow_width_dependent_trial(setting == "1",
+            attn::kHipDecodeWmmaLever.env, std::cerr);
+        if (!trial || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
+        int device = 0;
+        hipDeviceProp_t properties{};
+        if (hipGetDevice(&device) != hipSuccess || hipGetDeviceProperties(&properties, device) != hipSuccess) return {};
+        const std::string_view target = properties.gcnArchName;
+        return attn::HipDecodeWmma::resolve(tier, target.substr(0U, target.find(':')), trial, row);
+    };
+    auto result = wmma();
+    result.split_fill_cus = resolve_hip_decode_split_fill(tier);
+    return result;
 }
 
 template <class Policy>

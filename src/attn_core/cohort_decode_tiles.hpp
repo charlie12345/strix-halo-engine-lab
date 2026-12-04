@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dense_flash_keysplit.hpp"
+#include "strix/attn/decode_split_fill.hpp"
 
 #include <climits>
 
@@ -34,10 +35,17 @@ struct DecodeKeyPartition {
     }
 };
 
-STRIX_COHORT_HD inline DecodeKeyPartition decode_key_partition(unsigned position, unsigned window) {
+static_assert(::strix::attn::split_fill::kMaxSplits == kKeySplitMaxChunks &&
+              ::strix::attn::split_fill::kKeyTileRows == kDecodeKeyTileRows);
+
+// `fill` 0 is the incumbent rule (one split per 128 keys). A nonzero fill is the launch count of the batch planner
+// (strix/attn/decode_split_fill.hpp, FAST/TURBO): the same tile range in min(fill, tiles, 16) shares.
+STRIX_COHORT_HD inline DecodeKeyPartition decode_key_partition(unsigned position, unsigned window,
+                                                               unsigned fill = 0U) {
     const unsigned begin = mask::window_lo(position, window) / kDecodeKeyTileRows;
     const unsigned end = position / kDecodeKeyTileRows + 1U;
-    const unsigned splits = small_row_key_splits(position, 1U, window);
+    const unsigned splits = fill == 0U ? small_row_key_splits(position, 1U, window)
+                                       : ::strix::attn::split_fill::position_splits(end - begin, fill);
     return {begin, end, (end - begin + splits - 1U) / splits, splits};
 }
 

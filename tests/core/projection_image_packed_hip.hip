@@ -939,7 +939,7 @@ int main(int argc, char** argv) {
                     const bool producer_same = producer && equal();
                     require(hipMemset(out_b, 0xFF, std::size_t{rows} * N * 4U), "seed");
                     bool used = false;
-                    fma_rows::ImageLaunch launched{};
+                    strix::core::ImageLaunch launched{};
                     require(fma_rows::enqueue_bf16_rows_routed(gated, K, rows, {&pb, 1U}, kMaxOutputs, scratch, nullptr,
                                                                &used, nullptr, &launched),
                             "routed forced");
@@ -947,7 +947,7 @@ int main(int argc, char** argv) {
                     fma_rows::image_tile_all_rows_override() = -1;
                     const bool expect_packed = pitch != 0U;
                     const bool same = producer_same && routed_same &&
-                                      (launched == fma_rows::ImageLaunch::k64_packed) == expect_packed;
+                                      (launched == strix::core::ImageLaunch::k64_packed) == expect_packed;
                     std::cout << "all_rows rows " << rows << " pitch " << pitch << " producer " << producer
                               << " routed " << used << " launch " << (expect_packed ? "k64_packed" : "k32_image") << ' '
                               << (same ? "EXACT" : "DIFFER") << '\n';

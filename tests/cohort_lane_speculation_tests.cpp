@@ -23,6 +23,7 @@
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
+#include "strix/spec/verify/resident_escape.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2063,6 +2064,84 @@ void test_resolved_resident_singleton() {
     fs::remove_all(root);
 }
 
+void test_resident_escape_policy() {
+    using spec::ResidentEscape;
+    ResidentEscape weak;
+    std::uint64_t pos = 0U;
+    // Warm-up: resident 2 tokens / 27 ms; the first decision explores the chain.
+    bool escaped = false;
+    for (std::uint32_t k = 0U; k < ResidentEscape::kWarmSteps && !escaped; ++k, pos += 2U)
+        escaped = weak.observe_resident(pos, 2U, 27.0);
+    check(escaped && !weak.allows(pos) && weak.allows(pos + ResidentEscape::kFirstWindow),
+          "an unpriced chain gets one exploration window");
+    for (std::uint32_t k = 0U; k < ResidentEscape::kWarmSteps; ++k) weak.observe_chain(1U, 7.5);
+    pos += ResidentEscape::kFirstWindow;
+    escaped = false;
+    for (std::uint32_t k = 0U; k < ResidentEscape::kWarmSteps && !escaped; ++k, pos += 2U)
+        escaped = weak.observe_resident(pos, 2U, 27.0);
+    check(escaped && weak.escapes() == 1U && !weak.allows(pos - 3U + ResidentEscape::kFirstWindow) &&
+              weak.allows(pos - 2U + ResidentEscape::kFirstWindow),
+          "a losing resident rate returns the lane to the chain for a priced window");
+    ResidentEscape strong;
+    pos = 0U;
+    for (std::uint32_t k = 0U; k < ResidentEscape::kWarmSteps; ++k, pos += 6U) (void)strong.observe_resident(pos, 6U, 27.0);
+    pos += ResidentEscape::kFirstWindow;
+    for (std::uint32_t k = 0U; k < ResidentEscape::kWarmSteps; ++k) strong.observe_chain(1U, 7.5);
+    for (std::uint32_t k = 0U; k < 64U; ++k, pos += 6U)
+        check(!strong.observe_resident(pos, 6U, 27.0) && strong.allows(pos), "a winning resident rate keeps the lane");
+    ResidentEscape refused;
+    refused.refused(10U);
+    check(!refused.allows(10U) && refused.allows(10U + ResidentEscape::kFirstWindow) && refused.refusals() == 1U,
+          "a runtime refusal backs off instead of retrying every step");
+    for (std::uint32_t k = 0U; k < 40U; ++k) refused.refused(100U);
+    check(!refused.allows(100U + ResidentEscape::kMaxWindow - 1U) && refused.allows(100U + ResidentEscape::kMaxWindow),
+          "the back-off window is capped");
+    check(!refused.observe_resident(0U, 0U, 1.0) && !refused.observe_resident(0U, 1U, 0.0),
+          "empty or untimed cycles are not prices");
+}
+
+void test_resident_runtime_refusal_backoff() {
+    const spec::ResolvedDrafter named{"dflash2", spec::DrafterSource::explicit_file, {}};
+    const ScopedEnv route("STRIX_SERVE_BLOCK_ROUTE", nullptr);
+    const ScopedEnv proposer("STRIX_SERVE_ROUND_PROPOSER", "1");
+    const ScopedEnv costs("STRIX_SERVE_LANE_COST_GATE", "1");
+    const ScopedEnv mixed("STRIX_SERVE_MIXED_ROUNDS", "1");
+    const auto run = [&](const char* escape) {
+        const ScopedEnv esc("STRIX_SERVE_RESIDENT_ESCAPE", escape);
+        SpecBackend engine(8U, true, false);
+        engine.native_drafts = true;
+        engine.native_single = true;
+        engine.decline_resident = true;
+        engine.physical_rows = engine.mixed_rows = 32U;
+        const auto policy = admit_served_lane_policy(
+            resolve_served_lane_policy(false, named, spec::resolve_block_route(named, true, true), engine.lanes(), false,
+                                       false, false),
+            engine, true, true);
+        check(policy.model_only, "FAST resident route at C1");
+        auto config = batch_config(kRows);
+        config.lane_speculation.model_only = policy.model_only;
+        config.lane_speculation.cost_policy = policy.cost_policy;
+        config.lane_speculation.round_proposer = policy.round_proposer;
+        config.lane_speculation.max_live = policy.max_live;
+        config.deterministic_mixed_rounds = true;
+        config.qualified_schedules.emplace();
+        CohortDecoder decoder(engine, config);
+        const auto req = request(1U, {3U, 1U, 2U}, 96U);
+        decoder.submit(req);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 1U && results.front().error.empty() && results.front().ids == solo(req),
+              "the refused resident lane keeps the target ids");
+        check(engine.chain_starts.front() > 0U, "a runtime refusal reaches the chain fallback");
+        return engine.resident_attempts;
+    };
+    const auto every_step = run("0");
+    const auto backed_off = run("1");
+    std::cout << "resident-refusal attempts off=" << every_step << " escape=" << backed_off << '
+';
+    check(backed_off > 0U && backed_off < every_step, "the escape backs off repeated runtime refusals");
+}
+
 void test_round_proposer_survivor() {
     SpecBackend engine(2U, false, false);
     engine.native_drafts = true;
@@ -2215,6 +2294,8 @@ int main() {
     test_round_proposer_admission(64U, true);
     test_round_proposer_survivor();
     test_resolved_resident_singleton();
+    test_resident_escape_policy();
+    test_resident_runtime_refusal_backoff();
     test_joint_failure();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

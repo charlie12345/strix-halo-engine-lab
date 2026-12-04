@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/profile/tensor_weights.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
 
 namespace strix::profile {
 
@@ -33,6 +34,8 @@ struct TensorW6Weights : TensorWeights {
     bool w6_tiled_attention{};
     lowprec::TensorSchedule draft_schedule{};
     bool w6_draft_head{};
+    // CUDA W6 scale-after-accumulate policy bound to every W6 image of this resolution (off: EXACT bf16(scale * code)).
+    weight::W6PostScale w6_post_scale{};
 
     [[nodiscard]] constexpr bool attention_native_candidate() const noexcept {
         return attention_candidate || (attention_policy().retain_bf16() && activation8);
@@ -79,6 +82,7 @@ struct HipTensorW6Levers {
         weights.draft_schedule = lowprec::TensorSchedule::w6_draft_split_k4;
     }
     weights.w6_draft_head = select_hip(hip.draft_head);
+    weights.w6_post_scale = weight::cuda_w6_post_scale(tier);
     if (const auto* schedule = tier.find(attention_schedule); schedule && schedule->value != "0" &&
         schedule->value != "off") {
         if (schedule->value != "1" || (tier.profile != Name::fast && tier.profile != Name::turbo))

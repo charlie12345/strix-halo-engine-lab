@@ -10,6 +10,7 @@
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
 #include "strix/weight/source.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
 
 #if defined(__HIPCC__)
 #include "core/lowprec_hip/row_weight_a8.hpp"
@@ -38,14 +39,13 @@ inline constexpr auto success = cudaSuccess;
     return enabled;
 }
 
-// W6 (q6p32) scale-after-accumulate, a bit-changing FAST/TURBO candidate (pending the FAST gate; not in EXACT).
-// STRIX_CUDA_W6_POST_SCALE = off (default, EXACT bf16(scale * code) weights) | decode (TilesM = 1 producer and local
-// split) | wide (TilesM = 2 reuse producer, C64-class M) | all. Selected per regime so a receipt can pick each.
-[[nodiscard]] inline body::W6ScalePolicy w6_scale_policy() {
-    static const auto choice = env_choice("STRIX_CUDA_W6_POST_SCALE", 0U, {"off", "decode", "wide", "all"});
+// W6 (q6p32) scale-after-accumulate kernels for the resolved profile row cuda.w6-post-scale (weight::cuda_w6_post_scale,
+// bound by profile::apply_tensor_w6; no environment read here). off is the EXACT bf16(scale * code) contract.
+[[nodiscard]] inline body::W6ScalePolicy w6_scale_policy(::strix::weight::W6PostScale value) {
     using body::detail::W6Scale;
-    return {.decode = choice == 1U || choice == 3U ? W6Scale::post : W6Scale::pre,
-            .wide = choice == 2U || choice == 3U ? W6Scale::post : W6Scale::pre};
+    using enum ::strix::weight::W6PostScale;
+    return {.decode = value == decode || value == all ? W6Scale::post : W6Scale::pre,
+            .wide = value == wide || value == all ? W6Scale::post : W6Scale::pre};
 }
 #endif
 
@@ -135,6 +135,8 @@ public:
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false) {
+        [[maybe_unused]] bool group_attention_rows = false,
+        [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
@@ -203,11 +205,11 @@ public:
             image->stage_row_weight(operand, layout, source, stream);
         } else if (group6) {
             gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->launch_, reuse,
-                           false, local_min_blocks, w6_scale_policy()),
+                           false, local_min_blocks, w6_scale_policy(w6_post_scale)),
                        "bind W6 tensor projection body");
             if (candidate)
                 gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->fused_launch_, 0U,
-                               true, local_min_blocks, w6_scale_policy()),
+                               true, local_min_blocks, w6_scale_policy(w6_post_scale)),
                            "bind fused W6 tensor projection body");
             image->stage_group6(source, packed_w6, stream);
         } else if (native_fp8_attention) {

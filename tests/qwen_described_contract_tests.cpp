@@ -129,6 +129,10 @@ void gguf_resolution() {
           "undescribed architecture -> flash next (its GGUF check refuses it)");
     const auto r = qd::resolve_gguf_contract(header(std::string(q.gguf_architecture), 2048, 40));
     check(r.name == q.name, "qwen4 architecture -> qwen4 contract");
+    // The shipped packs share the converter name qwen4exp (MTP Q8_0 header: embedding_length 2048, block_count 41).
+    check(q.gguf_architecture == "qwen4exp", "qwen4 pack architecture is qwen4exp");
+    check(qd::resolve_gguf_contract(header("qwen4exp", 2048, 41)).name == q.name, "MTP pack (40 + 1 blocks) -> qwen4");
+    check(qd::resolve_gguf_contract(header("qwen4exp", 2560, 49)).is_qwen38_flash_next(), "flash next + MTP -> flash");
     check(!throws([&] { (void)qd::assert_gguf_matches(r, header(std::string(q.gguf_architecture), 2048, 40)); }),
           "qwen4 header matches its contract");
     check(throws([&] {

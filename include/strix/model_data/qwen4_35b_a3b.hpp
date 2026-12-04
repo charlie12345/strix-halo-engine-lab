@@ -133,7 +133,7 @@ inline constexpr double theta = 0x1.312dp+23 /* 1e+07 */;
 } // namespace rope
 inline constexpr std::string_view schema = "strix-model/v1";
 namespace source {
-inline constexpr std::string_view architecture = "qwen4moe";
+inline constexpr std::string_view architecture = "qwen4exp";
 inline constexpr std::string_view format = "gguf";
 inline constexpr std::string_view pack = "Q8_0";
 } // namespace source

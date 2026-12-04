@@ -369,11 +369,14 @@ ModelContract resolve_gguf_contract(const gguf::FileInfo& file) {
     for (auto& m : ModelContract::described_qwen_contracts())
         if (m.gguf_architecture == *arch->string_value) same_arch.push_back(std::move(m));
     if (same_arch.empty()) return ModelContract::qwen38_flash_next();  // assert_gguf_matches refuses it as before
-    // Two described packs may share one converter architecture name: width and depth pick the contract.
+    // Two described packs share one converter architecture name (qwen4exp): width and depth pick the contract.
+    // A pack holding the MTP layer counts it in block_count (hidden layers + 1).
     for (const auto& m : same_arch) {
         const std::string prefix = std::string(m.gguf_architecture) + ".";
         const auto hidden = read_uint(prefix + "embedding_length"), layers = read_uint(prefix + "block_count");
-        if ((!hidden || *hidden == m.hidden_size) && (!layers || *layers == m.hidden_layers)) return m;
+        if ((!hidden || *hidden == m.hidden_size) &&
+            (!layers || *layers == m.hidden_layers || *layers == m.hidden_layers + m.mtp_full_attention_layers))
+            return m;
     }
     return same_arch.front();  // nothing fits: its GGUF check reports every mismatching key
 }

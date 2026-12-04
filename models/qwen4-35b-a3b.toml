@@ -7,8 +7,9 @@ name = "qwen4-35b-a3b"
 
 [source]
 format = "gguf"
-# GGUF general.architecture written by the converter of the shipped pack; checked against the file header at load.
-architecture = "qwen4moe"
+# GGUF general.architecture of the shipped pack (read from the MTP Q8_0 header, 12-04): the converter reuses the Flash
+# Next name, so the width and depth keys (embedding_length 2048) select this contract.
+architecture = "qwen4exp"
 pack = "Q8_0"
 
 [dims]

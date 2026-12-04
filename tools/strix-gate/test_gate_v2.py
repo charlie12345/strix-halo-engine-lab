@@ -53,6 +53,18 @@ class Statistics(unittest.TestCase):
     def setUp(self):
         self.rng = np.random.default_rng(3)
 
+    def test_resident_step_gate_receipt_pins_a_single_composite(self):
+        digest = "d0123456789abcde"
+        line = (f"strix-resident-decode-step/v2 plan=resident-cuda-batched-step@2 "
+                f"digest={digest} phase=gate tier=fast\n").encode()
+        v2.check_resident_step_digest(line, digest, "case.CAND")
+        for receipt in (b"", line + line, line.replace(b"phase=gate", b"phase=config"),
+                        line.replace(b"batched-step@2", b"batched-step@1")):
+            with self.assertRaisesRegex(v2.GateError, "case.CAND"):
+                v2.check_resident_step_digest(receipt, digest, "case.CAND")
+        with self.assertRaisesRegex(v2.GateError, "case.CAND"):
+            v2.check_resident_step_digest(line, "0123456789abcdef", "case.CAND")
+
     def test_repeated_window_cannot_meet_the_row_minimum(self):
         w = window("one", 400, 0.001, 0.99, 0.0, 0.004, self.rng)
         with self.assertRaisesRegex(v2.GateError, "duplicate window"):

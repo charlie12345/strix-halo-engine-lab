@@ -144,7 +144,7 @@ void test_recorded_reply_dependency() {
                        "write fixture speculative reply");
             ready.record(producer.get(), graph.capturing());
         };
-        require(graph.try_launch_resident(producer.get(), 1U, forward), "capture fixture reply event");
+        require(graph.try_launch_resident(producer.get(), 1U, forward, 1U), "capture fixture reply event");
         copy.submit(ready, [&](auto transfer) {
             gpu::copy(host.host().data(), result.data(), sizeof(word), gpu::device_to_host, transfer);
         });
@@ -398,6 +398,141 @@ void test_draft_packing() {
     require(initial[6].flags == 0U && initial[7].flags == 0U && initial[6].position == initial[0].position &&
             initial[7].position == initial[0].position, "speculative padding follows the first window without becoming live");
 }
+#if !defined(__HIPCC__)
+struct WideTarget {
+    const strix::exec::CohortTableRow* table;
+    float* logits;
+    float* tape;
+    unsigned vocabulary;
+
+    __device__ void operator()(std::size_t row) const {
+        const auto item = table[row];
+        for (unsigned id = 0; id < vocabulary; ++id)
+            logits[row * vocabulary + id] = id == (item.token + 1U) % vocabulary ? 1.0F : -1.0F;
+        if (item.flags != 0U) tape[item.slot * 3U + item.window_row] = static_cast<float>(item.position);
+    }
+};
+
+struct WideSuccessor {
+    const strix::spec::RoundDraftNext* next;
+    strix::spec::resident_block_detail::Pick* picks;
+
+    __device__ void operator()(std::size_t lane) const {
+        const auto frontier = next[lane].frontier;
+        for (unsigned depth = 0U; depth < 2U; ++depth)
+            picks[2U * lane + depth] = {frontier.anchor + depth + 1U, 1.0F, unsigned{!frontier.ready}};
+    }
+};
+
+void test_assembled_wide_round() {
+    using namespace strix;
+    constexpr unsigned width = 32U, slots = 4U, vocabulary = 64U;
+    gpu::StreamOwner stream;
+    serve::SpeculativeRoundGraph graph(stream.get(), width, true);
+    require(graph.native_reply(), "wide reply allocation");
+    core::CohortGreedyPrefix prefix;
+    core::ResidentGreedy greedy(width, vocabulary);
+    greedy.reserve_device_only();
+    gpu::Buffer<float> logits{width * vocabulary}, history{slots}, tape{slots * 3U}, checkpoint{slots};
+    gpu::Buffer<serve::RoundHistoryRegion> directory{slots};
+    gpu::Buffer<spec::RoundDraftNext> next{slots};
+    using Pick = spec::resident_block_detail::Pick;
+    gpu::Buffer<Pick> successor{2U * slots}, foreground{2U * slots};
+    serve::SpeculativeRoundHostBuffer<spec::RoundDraftSeed> seeds(slots);
+    serve::SpeculativeRoundHostBuffer<spec::RoundDraftTake> takes(slots);
+    const serve::ResidentRoundInputs input{takes.device(), next.data(), successor.data(), 2U, vocabulary,
+                                         slots, false, foreground.data()};
+    std::array<serve::RoundHistoryRegion, slots> regions{};
+    for (unsigned slot = 0U; slot < slots; ++slot)
+        regions[slot] = {history.data() + slot, checkpoint.data() + slot, tape.data() + slot * 3U, 1U, 1U};
+    gpu::copy(directory.data(), regions.data(), sizeof(regions), gpu::host_to_device, stream.get());
+    gpu::clear(checkpoint.data(), checkpoint.span().size_bytes(), stream.get());
+    gpu::clear(history.data(), history.span().size_bytes(), stream.get());
+    const auto work = [&](auto* table, bool capturing) {
+        graph.enqueue_resident_inputs(input, table, prefix, slots);
+        gpu::check(core::pointwise::elements(width, WideTarget{table, logits.data(), tape.data(), vocabulary},
+                                           stream.get()), "fixture wide target");
+        greedy.enqueue_rows(logits.span(), width, vocabulary, stream.get(), false);
+        prefix.enqueue(slots, greedy, stream.get(), table);
+        graph.enqueue_history(prefix, slots, 1U);
+        graph.enqueue_reply({}, capturing, greedy.device_picks(), width, &prefix, slots, true);
+        const auto* batch = prefix.device_batch();
+        gpu::check(core::pointwise::elements(slots, serve::AdvanceRoundDrafts{
+            seeds.device(), prefix.device_keeps(), batch->stops, batch->stop_offsets, greedy.device_picks(),
+            next.data(), vocabulary, prefix.device_usable()}, stream.get()), "advance fixture successors");
+        graph.signal_reply(capturing);
+        gpu::check(core::pointwise::elements(slots, WideSuccessor{next.data(), successor.data()}, stream.get()),
+                   "project fixture successors");
+        graph.prepare_next_inputs(input);
+    };
+    const auto run = [&](bool replay) {
+        const std::array<unsigned, 3> order = replay ? std::array{3U, 0U, 2U} : std::array{0U, 1U, 2U};
+        const std::array<unsigned, 3> lengths = replay ? std::array{3U, 2U, 1U} : std::array{3U, 3U, 1U};
+        const std::array<unsigned, 3> positions = replay ? std::array{4U, 12U, 13U} : std::array{10U, 11U, 12U};
+        const std::array<unsigned, 3> anchors = replay ? std::array{29U, 9U, 21U} : std::array{7U, 12U, 20U};
+        const std::array<std::uint64_t, slots> leases{17U, 19U, 31U, 41U};
+        const std::array stop{13U};
+        std::array<std::span<const unsigned>, 3> stops{};
+        if (!replay) stops[1] = stop;
+        std::array<session::SlotRows, 3> lanes{};
+        std::array<exec::CohortTableWindow, 3> windows{};
+        std::array<serve::RoundHistoryView, 3> histories{};
+        std::array<unsigned, width> ids{};
+        std::array<exec::CohortTableRow, width> table{};
+        std::ranges::fill(takes.host(), spec::RoundDraftTake{});
+        std::ranges::fill(seeds.host(), spec::RoundDraftSeed{});
+        unsigned offset = 0U;
+        for (unsigned i = 0U; i < order.size(); ++i) {
+            const auto slot = order[i];
+            const auto rows = lengths[i];
+            lanes[i] = {slot, rows};
+            windows[i] = {slot, positions[i], offset, rows, leases[slot], exec::CohortEpilogue::picks};
+            histories[i] = {directory.data() + slot, 1U, 1U};
+            std::fill_n(ids.data() + offset, rows, anchors[i]);
+            if (rows > 1U) {
+                const spec::RoundFrontier grant{leases[slot], positions[i], anchors[i], rows - 1U, true};
+                const bool reuse = replay && slot == 0U;
+                takes.host()[slot] = {grant, reuse ? 0U : i, reuse};
+                seeds.host()[i] = {{nullptr, positions[i], 0U, positions[i], anchors[i]},
+                                   grant, 256U, offset, rows, i, slot};
+            }
+            offset += rows;
+        }
+        const std::array<Pick, 4> draft = replay
+            ? std::array<Pick, 4>{{{30U, 1.0F, 0U}, {31U, 1.0F, 0U}, {}, {}}}
+            : std::array<Pick, 4>{{{8U, 1.0F, 0U}, {40U, 1.0F, 0U}, {13U, 1.0F, 0U}, {14U, 1.0F, 0U}}};
+        gpu::copy(foreground.data(), draft.data(), sizeof(draft), gpu::host_to_device, stream.get());
+        require(prefix.prepare(lanes, std::span(ids).first(offset), stops), "stage fixture prefix");
+        graph.stage_history(histories, slots);
+        (void)exec::fill_cohort_table(table, windows, ids, leases, 256U);
+        const auto submitted = graph.submit_wide(table, {width, 71U, 3U}, work);
+        require(submitted.wide_result == (replay ? serve::SpeculativeReplayResult::replay :
+                                                 serve::SpeculativeReplayResult::capture), "wide graph reuses its executable");
+        require(graph.wait_reply() == 0U, "wide reply status");
+        std::array<unsigned, width> top{};
+        for (unsigned row = 0U; row < offset; ++row) top[row] = graph.pick(row);
+        std::array<unsigned, 3> keep{}, usable{};
+        graph.read_chained_prefixes(lanes, std::span(top).first(offset), std::span(ids).first(offset), keep, usable, width);
+        require(usable == lengths, "one foreground lane retains its neighbour's prepared proposals");
+        require(keep == (replay ? std::array{3U, 2U, 1U} : std::array{2U, 1U, 1U}),
+                "rejection, stop and anchor-only lane prefix");
+        require((replay ? top[4] == 11U && top[5] == 22U : top[1] == 9U && top[3] == 13U),
+                "wide reply tokens agree with the serial target");
+        std::array<float, slots> committed{};
+        std::array<spec::RoundDraftNext, slots> staged{};
+        gpu::copy(committed.data(), history.data(), sizeof(committed), gpu::device_to_host, stream.get());
+        gpu::copy(staged.data(), next.data(), sizeof(staged), gpu::device_to_host, stream.get());
+        gpu::synchronize(stream.get());
+        require(!staged[2].frontier.ready && !staged[3].frontier.ready, "anchor and padded lanes never draft");
+        if (!replay)
+            require(committed[0] == 11.0F && committed[1] == 11.0F &&
+                    staged[0].frontier.position == 12U && staged[0].frontier.anchor == 9U &&
+                    !staged[1].frontier.ready, "history repair and committed successor frontier");
+    };
+    run(false);
+    run(true);
+}
+#endif
 }  // namespace
 
 int main() {
@@ -405,6 +540,9 @@ int main() {
         test_forward_pipeline();
         test_recorded_reply_dependency();
         test_draft_packing();
+#if !defined(__HIPCC__)
+        test_assembled_wide_round();
+#endif
         test_padded_descriptor();
         test_split_decode();
         test_bucket_churn();

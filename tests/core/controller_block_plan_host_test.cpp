@@ -77,6 +77,10 @@ static_assert(cuda_turbo.graph_width(16U, 17U) == 16U);
 static_assert(cuda_fast.graph_width(31U, 32U) == 31U && cuda_fast.graph_width(33U, 64U) == 64U);
 static_assert(cuda_fast.graph_width(60U, 128U) == 60U);
 
+static_assert(serve::cuda_controller_band_admits(ControllerBand::verify_to512, 129U));
+static_assert(serve::cuda_controller_band_admits(ControllerBand::verify_to512, 512U));
+static_assert(!serve::cuda_controller_band_admits(ControllerBand::verify_to512, 513U));
+
 namespace {
 
 int failures = 0;
@@ -96,8 +100,9 @@ int main() {
         auto policy = serve::ResidentDensePolicy::for_resident_width(Tier::fast, hip, narrow_rows);
         std::ostringstream receipts;
         policy.bind_arithmetic(serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, hip), receipts);
-        expect("narrow width keeps dense, router and controller bands off",
-               !policy.candidate && policy.cuda_band == DenseBand::off &&
+        expect("narrow width preserves the bound HIP candidate and keeps CUDA bands off",
+               policy.candidate == (hip && serve::ResidentDensePolicy::from_env(Tier::fast, true).candidate) &&
+               policy.cuda_band == DenseBand::off &&
                policy.cuda_router == RouterBand::off && policy.cuda_controller == ControllerBand::off, true);
         expect("narrow width still receives the served mixed-round arithmetic",
                policy.arithmetic.mixed_kind(Kind::decode) == (hip ? Kind::decode : Kind::verify), true);
@@ -139,6 +144,27 @@ int main() {
     expect("wide undersized scratch", cb::admits(wide, 64U), false);
     wide.rows = cb::kMaxGridRows + 1U;
     expect("wide grid overflow", cb::admits(wide, wide.rows), false);
+    constexpr unsigned wide_rows = 512U;
+    alignas(64) static float inputs[3U * wide_rows * width];
+    alignas(64) static float scratch[cb::scratch_elements_for(wide_rows, width)];
+    auto wide_verify = base;
+    wide_verify.raw = inputs;
+    wide_verify.message = inputs + wide_rows * width;
+    wide_verify.output = inputs + 2U * wide_rows * width;
+    wide_verify.bank0 = wide_verify.bank1 = wide_verify.query = nullptr;
+    wide_verify.rows = wide_rows;
+    wide_verify.scratch = scratch;
+    wide_verify.scratch_elements = std::size(scratch);
+    expect("M512 wide controller", cuda::controller_block_wide_admits(wide_verify), true);
+    for (unsigned first = 0U; first < wide_rows; first += cuda::kControllerWideMaxRows) {
+        const auto panel = cuda::controller_block_panel(wide_verify, first);
+        expect("M512 partitions into disjoint M128 panels",
+            panel.rows == 128U && panel.raw == wide_verify.raw + first * width &&
+            panel.scratch == scratch + cb::scratch_elements_for(first, width) &&
+            cuda::controller_block_wide_admits(panel), true);
+    }
+    --wide_verify.scratch_elements;
+    expect("M512 rejects short scratch", cuda::controller_block_wide_admits(wide_verify), false);
     // decode route policy: every row count of the band, nothing outside it
     expect("preferred 0", cb::preferred(0U), false);
     expect("preferred 1", cb::preferred(1U), true);
@@ -245,7 +271,7 @@ int main() {
         a.rows = count;
         a.scratch_elements = cb::scratch_elements_for(count, width);
         expect("CUDA incumbent", cuda::controller_block_admits(a, false), count <= 16U);
-        expect("CUDA Split-K geometry", cuda::controller_block_admits(a, true), count > 16U && count <= 128U);
+        expect("CUDA Split-K geometry", cuda::controller_block_admits(a, true), count > 16U && count <= strix::exec::kWideVerifyMaxRows);
     }
     a.rows = 64U;
     a.scratch_elements = cb::scratch_elements_for(a.rows, width) - 1U;

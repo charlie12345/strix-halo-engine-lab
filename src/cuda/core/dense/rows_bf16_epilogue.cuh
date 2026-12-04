@@ -33,6 +33,11 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
 cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
                                        unsigned in, unsigned out, unsigned rows, unsigned pitch, float cap,
                                        cudaStream_t stream);
+// The same entry with the output-major raster form chosen explicitly (the one above passes STRIX_CUDA_HEAD_RASTER).
+// raster only takes effect from decode_geometry::head_raster_min_rows rows; both forms store identical bits.
+cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
+                                       unsigned in, unsigned out, unsigned rows, unsigned pitch, float cap,
+                                       cudaStream_t stream, bool raster);
 
 // Mapped-rows trait of the same kernel family: group g computes head row ids[g] (every row 0..rows-1 when *count > capacity)
 // with the incumbent per-output instruction sequence and stores store(y) at output[g]. ids / count are device data written

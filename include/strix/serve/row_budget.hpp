@@ -1,11 +1,14 @@
 #pragma once
 
+#include "strix/device/memory_budget.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 // Row budget across lanes: how many verify rows each live lane gets in one batched cycle.
@@ -115,13 +118,59 @@ struct CohortRowPlan {
 // Admit resident slots after weights and workspace. Linear slots already
 // paid for slot zero. Lazy slots reserve the full worst case from remaining
 // memory. Leave one eighth of that memory for runtime headroom.
+[[nodiscard]] constexpr std::uint64_t resident_memory_headroom(std::uint64_t free) noexcept {
+    return free / 8U;
+}
+
+[[nodiscard]] constexpr std::uint64_t resident_device_free(
+    std::uint64_t free, std::uint64_t total, std::uint64_t limit) noexcept {
+    const auto used = total - std::min(total, free);
+    return limit == 0U ? free : std::min(free, limit > used ? limit - used : 0U);
+}
+
+// A lazy lane on integrated memory must also leave this much of the shared pool: GTT pages are invisible to the OOM
+// killer, so free/8 alone (which shrinks with what is left) is no protection for the host.
+inline constexpr std::uint64_t kResidentHostFloor = std::uint64_t{6U} << 30U;
+
+// True when a lane of `needed` bytes keeps the relative headroom of the device budget and, on integrated memory
+// (`integrated`), the fixed host floor of the shared pool (`pool_free`: min(device free, host available)).
+[[nodiscard]] constexpr bool resident_lane_fits(std::uint64_t free, std::uint64_t pool_free, std::uint64_t needed,
+                                                bool integrated) noexcept {
+    if (needed > free - resident_memory_headroom(free)) return false;
+    return !integrated || (pool_free >= needed && pool_free - needed >= kResidentHostFloor);
+}
+
+void report_resident_budget(const device::MemoryBudgetSnapshot& memory,
+    unsigned admitted, unsigned requested, std::uint64_t pretile, std::uint64_t window_programs);
+
 [[nodiscard]] std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total,
     std::uint64_t device_limit, std::uint64_t kv_limit, std::uint64_t slot_bytes, std::uint32_t rows,
     bool first_slot_charged = true);
 
+// A fresh memory budget refused a device allocation before calling the runtime.
+struct ResidentKvCapacityError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 struct ResidentSlotFootprint {
     std::uint64_t bytes = 0;          // full per-slot promise, including lazy backing and scratch
     std::uint64_t first_resident = 0; // bytes of that promise already charged to the observed free pool
+    std::uint64_t draft_bytes = 0;    // part of bytes only promised to the first draft_slots
+    std::uint32_t draft_slots = 0;
+
+    [[nodiscard]] constexpr std::uint64_t bytes_for_slot(std::uint32_t slot) const {
+        return slot < draft_slots ? bytes : bytes - draft_bytes;
+    }
+
+    [[nodiscard]] constexpr std::uint64_t reserved_bytes(std::uint32_t slots) const {
+        const auto drafting = std::min(slots, draft_slots);
+        constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+        const auto plain = bytes - draft_bytes;
+        if (slots != 0U && plain > max / slots) return max;
+        const auto base = plain * slots;
+        if (drafting != 0U && draft_bytes > (max - base) / drafting) return max;
+        return base + draft_bytes * drafting;
+    }
 };
 
 [[nodiscard]] std::uint32_t resident_kv_slots(std::uint64_t free, std::uint64_t total,
@@ -178,7 +227,11 @@ std::uint32_t admit_resident_kv_slots(Decoder& decoder, Memory& memory, ReadMemo
     const auto result = budget.plan(memory.free, memory.total, footprint, plane);
     if (plane != 0U && !result.keep_plane) {
         decoder.release_screen();
-        if (decoder.screen_device_bytes() == 0U) memory = read_memory();
+        if (decoder.screen_device_bytes() == 0U) {
+            memory = read_memory();
+            // Lazy budget replans on the released plane; OFF keeps the incumbent's first plan.
+            if (device::served_kv_lazy()) return budget.plan(memory.free, memory.total, footprint, 0U).slots;
+        }
     }
     return result.slots;
 }

@@ -1,3 +1,5 @@
+#include "strix/serve/resident_arithmetic.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_expert_route.hpp"
 #include "moe_core/grouped_decode_plan.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
@@ -132,6 +134,363 @@ void test_controller_planes() {
     }
 }
 
+void test_hip_grouped_fp16() {
+    namespace lp = strix::lowprec;
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::quality, profile::Name::turbo}) {
+        auto args = inputs(name);
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "0" : nullptr;
+        };
+        auto off = profile::resolve(mini::kMiniProfile, args);
+        std::ostringstream receipt;
+        require(!lp::request_hip_grouped_fp16(off, "hip", receipt) && receipt.str().empty(), "FP16 off is silent");
+        args.env = [](const char* key) -> const char* {
+            return std::string_view(key) == lp::kHipGroupedFp16Lever.env ? "1" : nullptr;
+        };
+        auto candidate = profile::resolve(mini::kMiniProfile, args);
+        const bool active = lp::request_hip_grouped_fp16(candidate, "hip", receipt);
+        require(active == (name == profile::Name::turbo), "only TURBO can request FP16 grouped MoE");
+        if (active) {
+            require(candidate.fingerprint() != off.fingerprint() && receipt.str().empty(),
+                    "FP16 request has its versioned identity");
+            require(lp::bind_hip_grouped_fp16({}, active, "gfx1151:xnack-", receipt).hip_fp16,
+                    "gfx1151 accepts the independent FP16 trait");
+            require(!lp::bind_hip_grouped_fp16({}, active, "gfx1150", receipt).hip_fp16 &&
+                    receipt.str().find("requires HIP gfx1151") != std::string::npos, "other architectures decline");
+            require(!lp::request_hip_grouped_fp16(candidate, "cuda", receipt), "CUDA declines the HIP request");
+        } else {
+            require(candidate.fingerprint() == off.fingerprint(), "tier refusal preserves the numerical fingerprint");
+            const auto declines = candidate.declines();
+            require(std::ranges::any_of(declines, [](const auto& row) {
+                return row.lever == lp::kHipGroupedFp16DecodeIdentity && row.effective == "0" &&
+                       row.reason == "requires --profile turbo";
+            }), "tier refusal appears in the structured receipt");
+        }
+    }
+}
+
+// STRIX_CUDA_FAST_GROUPED_MOE: the one CUDA grouped rule of strix-serve and the command line. FAST with the
+// switch binds a single width-independent image; the bound program never changes with the live row count.
+void test_cuda_fixed_grouped_switch() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    using enum strix::weight::microscaled::MatrixFormat;
+    const auto sm120 = lp::capabilities(lp::Device::sm_120);
+    const auto fast_on = Policy::served(profile::Name::fast, false, false, true);
+    const auto fast_off = Policy::served(profile::Name::fast, false);
+    const auto trials_on = Policy::served(profile::Name::fast, false, true, true);
+    const auto turbo_on = Policy::served(profile::Name::turbo, false, false, true);
+    const auto hip_on = Policy::served(profile::Name::fast, true, false, true);
+    require(fast_on.cuda_fixed_grouped && turbo_on.cuda_fixed_grouped && !hip_on.cuda_fixed_grouped &&
+            !Policy::served(profile::Name::standard, false, false, true).cuda_fixed_grouped,
+            "the switch binds CUDA FAST and TURBO (TURBO nests FAST), never EXACT or HIP");
+    require(fast_on.cuda_fixed_family() && turbo_on.cuda_fixed_family() && !hip_on.cuda_fixed_family() &&
+            !Policy::served(profile::Name::turbo, true).cuda_fixed_family() &&
+            !Policy::served(profile::Name::standard, false).cuda_fixed_family() && !turbo_on.cuda_fast(),
+            "CUDA fixed family = FAST + TURBO; cuda_fast stays FAST only");
+    require(fast_on.binds_cuda_fixed_grouped("") && fast_on.binds_cuda_fixed_grouped("1") &&
+            fast_on.binds_cuda_fixed_grouped("all") && !fast_on.binds_cuda_fixed_grouped("0") &&
+            !fast_off.binds_cuda_fixed_grouped("") && !fast_off.binds_cuda_fixed_grouped("1") &&
+            fast_off.binds_cuda_fixed_grouped("all") && !trials_on.binds_cuda_fixed_grouped("1") &&
+            trials_on.binds_cuda_fixed_grouped("") && !turbo_on.binds_cuda_fixed_grouped("1") &&
+            turbo_on.binds_cuda_fixed_grouped("") && turbo_on.binds_cuda_fixed_grouped("all") &&
+            !Policy::served(profile::Name::turbo, false).binds_cuda_fixed_grouped(""),
+            "fixed image: all always; the default under CUDA FAST and TURBO with the switch, 1 only under FAST "
+            "(trials keep 1 on v1, TURBO keeps an explicit 1 on its incumbent form)");
+
+    std::ostringstream out;
+    // Raw texts never select the fixed image; only the resolved entry (`all`) does. Switch off or on, an unbound entry
+    // (the step plan's STEP_MOE=0 control, an explicit 0) keeps packed R1; the FAST default declines on CUDA.
+    require(fast_off.bind_cuda_grouped_switch(false, false, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out)
+                .min_rows == 0U && out.str().empty(), "switch off keeps packed R1 silently");
+    require(fast_on.bind_cuda_grouped_switch(false, false, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out)
+                .min_rows == 0U && fast_on.bind_cuda_grouped_switch(false, false, "0", true, sm120,
+                mini::kMiniWideGroupedMoe, out).min_rows == 0U, "an unbound entry never takes the fixed image");
+    std::ostringstream declined;
+    require(fast_on.bind_cuda_grouped_switch(true, false, nullptr, true, sm120, mini::kMiniWideGroupedMoe, declined)
+                .min_rows == 0U && declined.str().find("strix-hip-moe-default") != std::string::npos,
+            "the CUDA FAST column without the rewrite declines with its receipt");
+    // `all` in the resolution (explicit, the step plan, or the switch's rewrite): the fixed image, whatever the switch.
+    const auto bound = fast_on.bind_cuda_grouped_switch(true, true, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out);
+    require(bound.cuda_fixed && bound.includes_verify && bound.min_rows == 1U &&
+            bound.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity, "all binds the fixed image");
+    require(fast_off.bind_cuda_grouped_switch(true, true, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out).cuda_fixed,
+            "the step plan's all binds whatever the switch");
+    require(fast_on.bind_grouped_decode(bound, mini::kMiniWideGroupedMoe, out).min_rows == 1U,
+            "fixed FAST admission keeps the fixed image");
+    bool refused = false;
+    try {
+        (void)fast_on.bind_cuda_grouped_switch(true, true, nullptr, true, lp::capabilities(lp::Device::sm_90),
+                                               mini::kMiniWideGroupedMoe, out);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "all on a device without the target is refused");
+    // The invariant: one program for decode and verify at every live width; prefill never takes it.
+    for (unsigned rows = 1U; rows <= strix::exec::kCohortTableMaxRows; ++rows)
+        require(bound.admits_target(rows, nvfp4, true, false) && bound.admits_target(rows, mxfp8, false, false) &&
+                !bound.admits_target(rows, nvfp4, true, true), "fixed image: program independent of live width");
+    // An explicit 1 the rewrite did not take (width trials, TURBO, switch off) keeps its 33-row form.
+    require(trials_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
+            turbo_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
+            fast_off.bind_grouped_decode(fast_off.bind_cuda_grouped_switch(true, false, "1", true, sm120,
+                mini::kMiniWideGroupedMoe, out), mini::kMiniWideGroupedMoe, out).min_rows == 0U,
+            "1 outside the rewrite keeps its incumbent form");
+}
+
+// STRIX_CUDA_FAST_GROUPED_MOE=1 rewrites the resolution once (mini_bind_cuda_fixed_grouped, strix-serve and
+// the command line): the entry holds `all`, so receipts and the fingerprint name the image, and the command line keeps it.
+struct FixedGroupedRun {
+    bool bound = false;
+    profile::Resolution resolution;
+    std::uint64_t before = 0;
+    std::string receipt;
+};
+
+// `on`: the switch text ("1" forced on, "0" forced off, nullptr unset: the regime decides the FAST default).
+FixedGroupedRun fixed_grouped_run(profile::Name tier, const char* grouped, const char* on, bool trials, bool cuda,
+                                  bool grouped_flag,
+                                  strix::serve::ResidentArithmeticPolicy::ServedMoeRegime regime = {}) {
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, on ? std::optional<std::string>(on) : std::nullopt);
+    strix::env_arms::set_env(Policy::width_trials_control, trials ? std::optional<std::string>("1") : std::nullopt);
+    auto args = inputs(tier);
+    args.env = [grouped](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_INK_WIDE_GROUPED_MOE" ? grouped : nullptr;
+    };
+    FixedGroupedRun out;
+    out.resolution = profile::resolve(mini::kMiniProfile, args);
+    out.before = out.resolution.fingerprint();
+    std::ostringstream receipt;
+    // The process decline ledger prints a row once per process: each run starts from an empty ledger so its own
+    // receipt is checked (test_cuda_fixed_grouped_regime records the same route-override row first).
+    profile::process_declines().clear();
+    out.bound = mini::mini_bind_cuda_fixed_grouped(out.resolution, cuda, grouped_flag, regime, receipt);
+    out.receipt = receipt.str();
+    return out;
+}
+
+void test_cuda_fixed_grouped_resolution() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    const auto saved = [](const char* key) {
+        const char* raw = std::getenv(key);
+        return raw ? std::optional<std::string>(raw) : std::nullopt;
+    };
+    const auto switch_saved = saved(Policy::cuda_fixed_grouped_control);
+    const auto trials_saved = saved(Policy::width_trials_control);
+    const auto entry = [](const profile::Resolution& r) { return r.find(mini::kMiniWideGroupedMoe); };
+
+    auto def = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, false);
+    require(def.bound && mini::mini_cuda_fixed_grouped_moe(def.resolution) && mini::mini_wide_grouped_moe(def.resolution) &&
+            def.resolution.fingerprint() != def.before && !profile::entry_declined(*entry(def.resolution)) &&
+            def.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
+            "FAST default + switch: the entry holds all, the fingerprint and a receipt name it");
+    auto one = fixed_grouped_run(profile::Name::fast, "1", "1", false, true, false);
+    require(one.bound && mini::mini_cuda_fixed_grouped_moe(one.resolution) &&
+            entry(one.resolution)->status == profile::Status::explicit_env, "explicit 1 + switch: all, still explicit");
+    auto all = fixed_grouped_run(profile::Name::fast, "all", "1", false, true, false);
+    require(all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(), "explicit all is unchanged");
+    // TURBO nests FAST: its profile default (the FAST cell) binds the same fixed image with a TURBO receipt.
+    auto turbo = fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, true, false);
+    require(turbo.bound && mini::mini_cuda_fixed_grouped_moe(turbo.resolution) &&
+                turbo.resolution.fingerprint() != turbo.before &&
+                turbo.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos &&
+                turbo.receipt.find("CUDA TURBO") != std::string::npos,
+            "TURBO default + switch: the entry holds all (the FAST image), the receipt names TURBO");
+    require(Policy::bound(profile::Name::turbo, false, turbo.bound).cuda_fixed_grouped,
+            "the TURBO bound fact is the policy's fixed-image fact");
+    // The controls: STEP_MOE=0 (the plan binds "0") / explicit 0, width trials with 1, an explicit 1 in TURBO, TURBO 0,
+    // EXACT, HIP and switch off keep their entry and fingerprint.
+    const std::array controls{fixed_grouped_run(profile::Name::fast, "0", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::fast, "1", "1", true, true, false),
+                              fixed_grouped_run(profile::Name::turbo, "1", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, "0", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::standard, nullptr, "1", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, false, false),
+                              fixed_grouped_run(profile::Name::fast, nullptr, "1", false, false, false),
+                              fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, nullptr, "0", false, true, false)};
+    for (const auto& r : controls)
+        require(!r.bound && !mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() == r.before,
+                "controls keep their entry");
+    // A MoE route override (grouped decode flag) declines with a receipt.
+    auto routed = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, true);
+    require(!routed.bound && routed.resolution.fingerprint() == routed.before &&
+            routed.receipt.find("MoE override") != std::string::npos, "a route override declines with a receipt");
+    // The command line keeps the rewritten entry (and only then): the same image as strix-serve.
+    mini::mini_cli_decline_served_route(def.resolution, false, false, false, true);
+    require(mini::mini_cuda_fixed_grouped_moe(def.resolution), "the command line keeps the switch's all");
+    mini::mini_cli_decline_served_route(all.resolution, false, false, false, false);
+    require(!mini::mini_cuda_fixed_grouped_moe(all.resolution), "without the switch the command line still declines all");
+    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, switch_saved);
+    strix::env_arms::set_env(Policy::width_trials_control, trials_saved);
+}
+
+// STRIX_CUDA_FAST_GROUPED_MOE unset: the FAST default is chosen once at startup from the served regime (admitted
+// speculation, configured lanes), never from the live width; explicit settings keep their switch-off meaning, a set
+// switch wins either way, and every rejected regime leaves the resolution and its fingerprint untouched.
+void test_cuda_fixed_grouped_regime() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    using Mode = Policy::CudaFixedGroupedMode;
+    const auto saved = [](const char* key) {
+        const char* raw = std::getenv(key);
+        return raw ? std::optional<std::string>(raw) : std::nullopt;
+    };
+    const auto switch_saved = saved(Policy::cuda_fixed_grouped_control);
+    const auto trials_saved = saved(Policy::width_trials_control);
+    strix::env_arms::set_env(Policy::width_trials_control, std::nullopt);
+    // The pure rule and the switch text.
+    static_assert(Policy::cuda_fixed_grouped_mode(nullptr) == Mode::regime);
+    static_assert(Policy::cuda_fixed_grouped_mode("") == Mode::regime);
+    static_assert(Policy::cuda_fixed_grouped_mode("1") == Mode::on);
+    static_assert(Policy::cuda_fixed_grouped_mode("0") == Mode::off);
+    static_assert(Policy::cuda_fixed_grouped_mode("yes") == Mode::off);
+    // Measured crossovers by configured lanes: speculation on grouped at 1 lane and from 32 (C8 -10.6 % AB+BA keeps
+    // 2..31 packed), speculation off from 32.
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 1U}));
+    for (unsigned lanes : {2U, 4U, 8U, 16U, Policy::kCudaFixedGroupedSpeculation.min_lanes - 1U})
+        require(!Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = lanes}) &&
+                    Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = lanes}) == "spec-narrow",
+                "speculation on, 2..31 configured lanes: packed R1 (the measured C8 loss)");
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 32U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 64U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 128U}));
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = 1U}) == "spec-one-lane");
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = 64U}) == "spec-wide");
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 1U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 4U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 8U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins(
+        {.speculation = false, .lanes = Policy::kCudaFixedGroupedPlain.min_lanes - 1U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = Policy::kCudaFixedGroupedPlain.min_lanes}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 128U}));
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = false, .lanes = 1U}) == "plain-narrow");
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = false, .lanes = 32U}) == "plain-wide");
+    static_assert(Policy::cuda_fixed_grouped_requested(Mode::on, {.speculation = false, .lanes = 1U}));
+    static_assert(!Policy::cuda_fixed_grouped_requested(Mode::off, {.speculation = true, .lanes = 128U}));
+
+    const Policy::ServedMoeRegime spec_c1{.speculation = true, .lanes = 1U};
+    const Policy::ServedMoeRegime plain_c4{.speculation = false, .lanes = 4U};
+    const Policy::ServedMoeRegime plain_c64{.speculation = false, .lanes = 64U};
+    // Unset + winning regime: the FAST default binds the fixed image, a receipt names the regime and the image.
+    for (const auto& regime : {spec_c1, plain_c64}) {
+        auto r = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, regime);
+        require(r.bound && mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() != r.before &&
+                    r.receipt.find("strix-cuda-grouped-moe/v1 mode=regime") != std::string::npos &&
+                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos &&
+                    (r.receipt.find("reason=spec-one-lane") != std::string::npos ||
+                     r.receipt.find("reason=plain-wide") != std::string::npos),
+                "unset switch, winning regime: the FAST default binds the fixed image with a receipt");
+        require(Policy::bound(profile::Name::fast, false, r.bound).cuda_fixed_grouped,
+                "the bound fact is the policy's fixed-image fact (dense bands then decline)");
+    }
+    // TURBO nests FAST: the zero-flag TURBO default takes the same regime rule and the same fixed image (it served
+    // packed R1 with EXACT ids before: RTX receipts 12-04, TURBO 164/288/317 vs FAST 232/403/465 at C8/C32/C64).
+    for (const auto& regime : {spec_c1, plain_c64}) {
+        auto r = fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, regime);
+        require(r.bound && mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() != r.before &&
+                    r.receipt.find("strix-cuda-grouped-moe/v1 mode=regime") != std::string::npos &&
+                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
+                "unset switch, winning regime: the TURBO default binds the FAST fixed image with a receipt");
+        const auto policy = Policy::bound(profile::Name::turbo, false, r.bound);
+        require(policy.cuda_fixed_grouped && policy.cuda_fixed_family() && !policy.width_dependent_mixed_kind() &&
+                    policy.mixed_kind(strix::serve::ResidentAppendKind::decode) ==
+                        strix::serve::ResidentAppendKind::verify,
+                "TURBO binds the FAST fixed mixed-pass kind with the fixed image (ids independent of live width)");
+    }
+    auto turbo_lose = fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, plain_c4);
+    require(!turbo_lose.bound && turbo_lose.resolution.fingerprint() == turbo_lose.before &&
+                turbo_lose.receipt.find("choice=packed-r1") != std::string::npos,
+            "TURBO losing regime: packed R1 as FAST, fingerprint unchanged");
+    // Unset + losing regime: packed R1, the resolution and fingerprint unchanged, the receipt says packed-r1 and why.
+    const Policy::ServedMoeRegime spec_c8{.speculation = true, .lanes = 8U};
+    for (const auto& [regime, reason] : {std::pair{plain_c4, "reason=plain-narrow"}, std::pair{spec_c8, "reason=spec-narrow"}}) {
+        auto lose = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, regime);
+        require(!lose.bound && !mini::mini_cuda_fixed_grouped_moe(lose.resolution) &&
+                    lose.resolution.fingerprint() == lose.before &&
+                    lose.receipt.find("choice=packed-r1") != std::string::npos &&
+                    lose.receipt.find(reason) != std::string::npos &&
+                    lose.receipt.find("rule=speculation:1|>=32,plain:>=32") != std::string::npos,
+                "unset switch, losing regime: packed R1, fingerprint unchanged, receipt names the reason");
+        require(!Policy::bound(profile::Name::fast, false, lose.bound).cuda_fixed_grouped, "losing regime: no fixed fact");
+    }
+    // A set switch wins over the regime in both directions.
+    auto forced_on = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, false, plain_c4);
+    require(forced_on.bound && mini::mini_cuda_fixed_grouped_moe(forced_on.resolution) &&
+                forced_on.receipt.find("mode=forced-on") != std::string::npos &&
+                forced_on.receipt.find("reason=switch") != std::string::npos,
+            "switch 1 binds in a losing regime");
+    auto forced_off = fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false, spec_c1);
+    require(!forced_off.bound && forced_off.resolution.fingerprint() == forced_off.before &&
+                forced_off.receipt.find("mode=forced-off") != std::string::npos,
+            "switch 0 keeps packed in a winning regime");
+    // Explicit settings keep their switch-off meaning under the regime: 1 (33-row form) and 0 unchanged, all stays all
+    // without the policy fact (the command line still declines it).
+    for (const char* text : {"1", "0"}) {
+        auto r = fixed_grouped_run(profile::Name::fast, text, nullptr, false, true, false, spec_c1);
+        require(!r.bound && r.resolution.fingerprint() == r.before && r.receipt.empty(),
+                "explicit settings are not rebound by the regime");
+    }
+    auto all = fixed_grouped_run(profile::Name::fast, "all", nullptr, false, true, false, spec_c1);
+    require(!all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(),
+            "explicit all under the regime: unchanged, no policy fact");
+    // EXACT and HIP (FAST or TURBO) never bind, whatever the regime; no receipt. TURBO on CUDA binds as FAST (above).
+    const std::array others{fixed_grouped_run(profile::Name::standard, nullptr, nullptr, false, true, false, spec_c1),
+                            fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, false, false, plain_c64),
+                            fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, false, false, spec_c1)};
+    for (const auto& r : others)
+        require(!r.bound && r.resolution.fingerprint() == r.before && r.receipt.empty(),
+                "EXACT / HIP: the regime binds nothing");
+    // A MoE route override still declines with its receipt.
+    auto routed = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, true, spec_c1);
+    require(!routed.bound && routed.resolution.fingerprint() == routed.before &&
+                routed.receipt.find("MoE override") != std::string::npos,
+            "route override declines under the regime");
+    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, switch_saved);
+    strix::env_arms::set_env(Policy::width_trials_control, trials_saved);
+}
+
+// The row-width fixture (host half; the device bit half is grouped_tall_cuda plus the ticket's lone-vs-batched
+// cells): at 1/8/16/17/32/33/64 live rows, NVFP4 and MXFP8, padded to the graph width, the fixed image binds the same
+// MoE program for decode and verify, a prompt chunk (one row included) never takes packed R1 once grouped prefill is
+// kept, and the dense tensor band declines (no 32/33 switch).
+void test_fixed_grouped_row_widths() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    using enum strix::weight::microscaled::MatrixFormat;
+    const auto fast_on = Policy::served(profile::Name::fast, false, false, true);
+    const auto bound = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120), true);
+    constexpr std::array widths{1U, 8U, 16U, 17U, 32U, 33U, 64U};
+    for (const unsigned rows : widths) {
+        for (const unsigned padded : {rows, (rows + 7U) / 8U * 8U, (rows + 15U) / 16U * 16U, 64U}) {
+            for (const auto format : {nvfp4, mxfp8}) {
+                require(bound.admits_target(rows, format, true, false) && bound.admits_target(padded, format, true, false) &&
+                        bound.admits_target(rows, format, false, false) && bound.admits_target(padded, format, false, false),
+                        "fixed image: live and padded widths bind the same program");
+            }
+        }
+        // Prompt rows with grouped prefill kept: the tile at every chunk width (the one-row tail included).
+        require(!mini::mini_resident_chunk_route(mini::MiniAppendKind::prefill, rows, true, false, false, true).packed_moe,
+                "kept grouped prefill: no packed R1 prompt row");
+    }
+    require(mini::mini_resident_chunk_route(mini::MiniAppendKind::prefill, 1U, true, false, false, false).packed_moe,
+            "the incumbent one-row prefill tail stays packed R1 without the fixed image");
+    std::ostringstream out;
+    for (const auto band : {strix::serve::ResidentCudaDenseBand::all, strix::serve::ResidentCudaDenseBand::wide,
+                            strix::serve::ResidentCudaDenseBand::rows33_to64}) {
+        strix::serve::ResidentDensePolicy dense{};
+        dense.cuda_band = band;
+        dense.bind_arithmetic(fast_on, out);
+        for (const unsigned rows : widths) require(!dense.prefers_cuda_tensor(rows), "fixed FAST: the dense band declines");
+        strix::serve::ResidentDensePolicy incumbent{};
+        incumbent.cuda_band = band;
+        incumbent.bind_arithmetic(Policy::served(profile::Name::fast, false), out);
+        require(incumbent.prefers_cuda_tensor(33U), "switch off: the explicit band is unchanged");
+    }
+}
+
 // Check the shared width policy and the serving profile that exposes it.
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
@@ -161,6 +520,20 @@ void test_wide_grouped_decode() {
     require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
             capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
             "CUDA retains its existing candidate phase and identity");
+    const auto cuda = lp::capabilities(lp::Device::sm_120);
+    const auto fixed = lp::grouped_decode_capability(cuda, true);
+    for (const auto rows : {1U, 17U, 32U, 33U, 64U, 65U, strix::exec::kCohortTableMaxRows})
+        require(fixed.admits(rows, nvfp4) && fixed.admits(rows, mxfp8), "fixed grouped MoE covers decode and verify widths");
+    require(fixed.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity && !fixed.shares_prefill_program() &&
+            fixed.admits_target(1U, nvfp4, true, false) && fixed.admits_target(64U, mxfp8, false, false) &&
+            !fixed.admits_target(32U, nvfp4, true, true) && !fixed.admits(0U, nvfp4) && !fixed.admits(64U, sp3) &&
+            !lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151), true).admits(64U, mxfp8),
+            "fixed grouped MoE never selects prompt or a foreign backend");
+    std::ostringstream diagnostics;
+    const auto fast = strix::serve::ResidentArithmeticPolicy::served(profile::Name::fast, false);
+    require(fast.bind_grouped_decode(capability, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 0U &&
+            fast.bind_grouped_decode(fixed, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 1U,
+            "CUDA FAST admits the all-target policy and still declines the width-dependent trial");
     require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
@@ -190,7 +563,7 @@ void test_wide_grouped_decode() {
         {
             // CLI = server: a native HIP command line keeps the FAST default; any other command line declines it.
             auto hip_cli = hip;
-            mini::mini_cli_decline_served_route(hip_cli, false, true);
+            mini::mini_cli_decline_served_route(hip_cli, false, false, true);
             require(mini::mini_wide_grouped_moe(hip_cli) == (name != profile::Name::standard),
                     "HIP command line keeps the grouped MoE FAST default");
             auto other_cli = baseline;
@@ -220,12 +593,22 @@ void test_wide_grouped_decode() {
             require(name == profile::Name::standard, "FAST and TURBO expose register WMMA for qualification");
         }
         require(register_admitted == (name != profile::Name::standard), "EXACT excludes register WMMA");
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_INK_WIDE_GROUPED_MOE") == 0 ? "all" : nullptr;
+        };
+        bool fixed_admitted = false;
+        try {
+            fixed_admitted = mini::mini_cuda_fixed_grouped_moe(profile::resolve(mini::kMiniProfile, args));
+        } catch (const std::invalid_argument&) {
+            require(name == profile::Name::standard, "FAST and TURBO expose fixed grouped CUDA MoE");
+        }
+        require(fixed_admitted == (name != profile::Name::standard), "EXACT excludes fixed grouped CUDA MoE");
     }
 }
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 47U, "Inkling profile includes the W6 draft head");
+    require(mini::kMiniProfile.table.size() == 48U, "Inkling profile includes the W6 draft head and the HIP FP16 trial");
     require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -1582,9 +1965,70 @@ void test_w6_draft_head() {
     require(refused(request, true), "EXACT excludes draft-head quantization");
 }
 
+void test_fixed_head_resolver_parity() {
+    using strix::serve::ResidentHeadChoice;
+    using enum strix::lowprec::TensorActivationPolicy;
+    constexpr std::array arms{
+        std::pair{"0", ResidentHeadChoice::incumbent}, std::pair{"1", ResidentHeadChoice::w8a16},
+        std::pair{"w8a8", ResidentHeadChoice::w8a8}};
+    for (const auto& [value, choice] : arms) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(profile::Name::fast);
+        options.tier.backend = "cuda";
+        options.tier.env = [value](const char* name) -> const char* {
+            const std::string_view flag(name);
+            if (flag == "STRIX_INK_TENSOR_HEAD") return value;
+            return flag == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        const auto cli = mini::mini_tensor_weights(mini::resolve_mini_profile(options, true), false);
+        for (const auto lanes : {1U, 64U}) {
+            const auto server = mini::mini_tensor_weights(options, false, "sm_120", {.context = 4096U, .lanes = lanes});
+            require(cli.head_policy().choose(lanes) == choice && server.head_policy().choose(lanes) == choice &&
+                    cli.head_policy().fixed_identity() == server.head_policy().fixed_identity() &&
+                    cli.attention_activation_policy() == fixed_bf16 &&
+                    server.attention_activation_policy() == fixed_bf16,
+                    "CLI and server resolve all three FAST head arms with fixed A16 attention");
+        }
+    }
+}
+
 void test_tensor_formats() {
     using strix::lowprec::TensorWeight;
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto fixed = inputs(name);
+        fixed.backend = "cuda";
+        fixed.env = [](const char* key) -> const char* {
+            const std::string_view flag(key);
+            if (flag == "STRIX_INK_TENSOR_HEAD") return "w8a8";
+            return flag == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        bool fixed_refused = false;
+        try {
+            const auto resolved = profile::resolve(mini::kMiniProfile, fixed);
+            const auto formats = mini::mini_tensor_weights(resolved, false);
+            mini::MiniWeightOptions options;
+            options.tier = fixed;
+            const auto startup = mini::mini_tensor_weights(options, false, "sm_120", {.context = 4096U, .lanes = 32U});
+            using enum strix::lowprec::TensorActivationPolicy;
+            require(formats.head == TensorWeight::int8_row && formats.head_activation8() &&
+                    formats.head_activation_policy() == fixed_int8 &&
+                    formats.attention_activation_policy() == fixed_bf16 &&
+                    startup.head_policy().fixed_identity() == formats.head_policy().fixed_identity() &&
+                    startup.head_activation_policy() == formats.head_activation_policy() &&
+                    startup.attention_activation_policy() == formats.attention_activation_policy(),
+                    "CLI and server weight resolution agree with an explicit W8A8 head and A16 attention");
+        } catch (const std::invalid_argument&) {
+            fixed_refused = true;
+        }
+        require(fixed_refused == (name == profile::Name::standard), "fixed W8A8 preserves EXACT");
+        bool hip_refused = false;
+        try {
+            (void)mini::mini_tensor_weights(profile::resolve(mini::kMiniProfile, fixed), true);
+        } catch (const std::invalid_argument&) {
+            hip_refused = true;
+        }
+        require(hip_refused, "fixed W8A8 head is CUDA-only");
+
         auto alone = inputs(name);
         alone.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_TENSOR_W8A8" ? "1" : nullptr;
@@ -1595,7 +2039,8 @@ void test_tensor_formats() {
         } catch (const std::invalid_argument&) {
             refused_without_image = true;
         }
-        require(refused_without_image, "W8A8 requires FAST/TURBO and a resident row-weight image");
+        require(refused_without_image == (name != profile::Name::fast),
+                "CUDA FAST records a decline for general W8A8; TURBO requires an image");
         const auto defaults = profile::resolve(mini::kMiniProfile, inputs(name));
         const auto inactive = mini::mini_tensor_weights(defaults, false);
         require(!inactive.target() && !inactive.activation8 && inactive.drafter == TensorWeight::bf16,
@@ -1636,7 +2081,8 @@ void test_tensor_formats() {
                 hip.head == TensorWeight::int8_row && hip.drafter == TensorWeight::int8_row &&
                 hip.qkvr == TensorWeight::e4m3_row && hip.wo == TensorWeight::e4m3_row,
                 "FAST and TURBO use the backend's TOML formats");
-        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() && !hip.head_activation8(),
+        require(!cuda.activation8 && !hip.activation8 && cuda.head_activation8() == (name == profile::Name::turbo) &&
+                    !hip.head_activation8(),
                 "the explicit CUDA INT8 head uses A8 only at wide M without changing other roles");
         require(!cuda.attention_candidate && !hip.attention_candidate, "attention schedule is pending by default");
 
@@ -1669,7 +2115,8 @@ void test_tensor_formats() {
             for (const bool hip_backend : {false, true}) {
                 const auto formats = mini::mini_tensor_weights(one, hip_backend);
                 require((formats.head == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_HEAD") &&
-                        formats.head_activation8() == (!hip_backend && flag == "STRIX_INK_TENSOR_HEAD") &&
+                        formats.head_activation8() == (!hip_backend && name == profile::Name::turbo &&
+                                                       flag == "STRIX_INK_TENSOR_HEAD") &&
                         formats.attention() == (flag == "STRIX_INK_TENSOR_ATTENTION") &&
                         (formats.drafter == TensorWeight::int8_row) == (flag == "STRIX_INK_TENSOR_DRAFT"),
                         "one switch controls one weight role");
@@ -1682,10 +2129,16 @@ void test_tensor_formats() {
         const auto wide = profile::resolve(mini::kMiniProfile, request);
         const auto cuda_wide = mini::mini_tensor_weights(wide, false);
         const auto hip_wide = mini::mini_tensor_weights(wide, true);
-        require(cuda_wide.activation8 && cuda_wide.head == cuda.head && cuda_wide.qkvr == cuda.qkvr &&
+        require(cuda_wide.activation8 == (name == profile::Name::turbo) && cuda_wide.head == cuda.head && cuda_wide.qkvr == cuda.qkvr &&
                 cuda_wide.wo == cuda.wo && hip_wide.activation8 && hip_wide.head == TensorWeight::int8_row &&
                 hip_wide.qkvr == TensorWeight::int8_row && hip_wide.wo == TensorWeight::int8_row,
-                "only explicit FAST and TURBO use native W8A8 by backend");
+                "CUDA FAST declines the general W8A8 switch and HIP retains its existing operand selection");
+        if (name == profile::Name::fast) {
+            require(std::ranges::any_of(profile::process_declines().snapshot(), [](const auto& decline) {
+                return decline.lever == mini::kMiniTensorW8A8 && decline.requested == "1" &&
+                       decline.effective == "0" && decline.regime == "CUDA FAST";
+            }), "CUDA FAST records the incompatible general W8A8 selection");
+        }
     }
 }
 
@@ -1693,8 +2146,14 @@ int main() {
     try {
         test_row();
         test_wide_grouped_decode();
+        test_cuda_fixed_grouped_switch();
+        test_cuda_fixed_grouped_regime();
+        test_cuda_fixed_grouped_resolution();
+        test_fixed_grouped_row_widths();
+    test_hip_grouped_fp16();
         test_block_scaled_moe_decode();
         test_tensor_formats();
+        test_fixed_head_resolver_parity();
         test_w6_draft_head();
         test_cuda_wide_head();
         test_startup_profile();

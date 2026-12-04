@@ -21,6 +21,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <iostream>
 #include <string_view>
 
 namespace strix::minimax::serve {
@@ -344,6 +345,18 @@ public:
             if (refused) std::printf("minimax serve: cohort route off (%s); private lead\n", refused);
             cohort_route = refused == nullptr;
         }
+        if (!cohort_route && opt.rank == 0U) {
+            const char* reason = opt.slots == 1U ? "native-single-slot" : "cohort-disabled";
+            const char* group_setting = lookup("STRIX_SERVE_PREFILL_GROUP");
+            if (group_setting && std::string_view(group_setting) == "auto")
+                sv::report_prefill_group({.explicit_mode = true}, sv::PrefillGroupCapacity::refused(reason), opt.slots);
+            if (strix::envcfg::parse_flag(lookup("STRIX_SERVE_BURST_ADMISSION"), false, strix::EnvFlagMatch::exact))
+                strix::profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0",
+                    strix::profile::DeclineOrigin::backend, "phase=prefill", reason}, std::cerr);
+            if (strix::envcfg::parse_flag(lookup("STRIX_SERVE_ROLLING_PREFILL"), false, strix::EnvFlagMatch::exact))
+                strix::profile::record_decline({"STRIX_SERVE_ROLLING_PREFILL", "on", "off",
+                    strix::profile::DeclineOrigin::load, {}, reason}, std::cerr);
+        }
         if (wide_cohort && !cohort_route) throw std::invalid_argument("MiniMax lane speculation needs the shared cohort route");
         if (lane_spec == sv::PairLaneSpec::speculate && (!drafter || dspark_mode == ds::Mode::off || dspark_inflight == 0U))
             throw std::invalid_argument("STRIX_MM_SERVE_LANE_SPEC=1 requires an enabled DSpark drafter and context capacity");
@@ -564,7 +577,12 @@ public:
                     };
                 }
             }
-            auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows);
+            const auto regime_cap = p.lane_spec_regime ? std::optional{sv::kLaneSpecRegimeMaxLive} : std::nullopt;
+            auto cohort_config = cohort::config(eng.capacity(), true, eng.slots(), lane_spec, cohort_options.step_rows,
+                                                regime_cap);
+            if (regime_cap)
+                std::fprintf(stderr, "strix-pair-lane-spec/v1 mode=regime max_live=%zu verify_pass_rows=%u\n",
+                             cohort_config.max_draft_by_live.size() - 1U, cohort_options.step_rows);
             const char* lookup_windows = lookup("STRIX_MM_LOOKUP");  // =0 drops the lookup windows, as on the Lead
             cohort_config.context_draft = lane_spec != sv::PairLaneSpec::plain &&
                 (lookup_windows == nullptr || std::strcmp(lookup_windows, "0") != 0);

@@ -7618,6 +7618,19 @@ Verify windows and cohort passes keep their lanes path.
 - **Measured gain:** RTX PRO 6000, one binary, 255 decode tokens, no speculation: code 98.1 / 97.6 -> 113.6 / 114.7 tok/s (1.16x / 1.17x), prose 102.5 -> 115.1 (1.12x); block drafter code 162.6 -> 161.2 (verify windows unchanged), prose 97.5 -> 110.1 (1.13x); explicit off vs on: 2,737 positions 89.4 -> 113.9 (1.27x), 8,473 positions 79.2 / 79.5 -> 112.1 / 111.5 (1.42x / 1.40x)
 - **Preconditions:** CUDA sm_120 build with the step program, resident one-row decode at position >= 256, FAST or TURBO, a regime inside the kMiniLadder band row (one lane, 734..8,473 resident positions)
 
+<a id="resident-cuda-batched-step"></a>
+## CUDA resident batched decode step
+
+Inkling binds the shared opt-in `resident-cuda-batched-step@2` plan on SM120 under FAST and TURBO.
+Set `STRIX_RESIDENT_DECODE_STEP=1` at startup. The `strix-resident-decode-step/v2` receipt lists the
+resolved arithmetic and execution members and their digest. Gate v2 and the served effective config
+use the same receipt. Gate v2 accepts its pinned digest through `qual --resident-step-digest`. A KV layout that cannot execute the plan's row split emits a decline and uses
+the ordered four-row layout.
+
+The shared decoder keeps a greedy and a scored entry per physical decode width. Startup prepares the
+greedy buckets within the resident slot budget. Set `STRIX_SERVE_COHORT_WARMUP=0` for lazy capture.
+The plan defaults off. Composite Gate v2 and first-wave and steady-wave timing are pending.
+
 ## Experimental shared attention and expert candidates
 
 Each switch below defaults to `0`. Restart the process when changing a

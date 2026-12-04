@@ -31,6 +31,14 @@ constexpr bool matches_round_draft(const RoundFrontier& available, const RoundFr
            expected.anchor == available.anchor && depth != 0U && depth <= expected.depth && depth <= available.depth;
 }
 
+// A wide take addresses either the previous lane's prepared block or the
+// current round's compact foreground buffer. The indices are independent.
+[[nodiscard]] constexpr RoundDraftTake take_wide_round_draft(const RoundFrontier& grant,
+    const RoundFrontier& prepared, unsigned prepared_index, unsigned foreground_index) noexcept {
+    const bool reuse = matches_round_draft(prepared, grant, grant.depth);
+    return {grant, reuse ? prepared_index : foreground_index, reuse};
+}
+
 struct RoundDraftSeed {
     exec::DraftGraphInput context;
     RoundFrontier frontier;
@@ -38,11 +46,13 @@ struct RoundDraftSeed {
     unsigned row;
     unsigned width;
     unsigned window;
+    unsigned slot = 0U;
 };
 
 struct RoundDraftNext {
     exec::DraftGraphInput context;
     RoundFrontier frontier;
+    unsigned slot = 0U;
 };
 
 [[nodiscard]]
@@ -51,7 +61,7 @@ __host__ __device__
 #endif
 constexpr RoundDraftNext advance_round_draft(
     const RoundDraftSeed& seed, unsigned keep, unsigned anchor, bool stopped, unsigned vocabulary) noexcept {
-    RoundDraftNext next{seed.context, seed.frontier};
+    RoundDraftNext next{seed.context, seed.frontier, seed.slot};
     next.frontier.ready = false;
     next.context.tap_rows = 0U;
     if (stopped || keep == 0U || keep > seed.width || anchor >= vocabulary ||

@@ -37,19 +37,27 @@ inline constexpr unsigned kWBytes = kOutputs * kRowBytes, kXBytes = kRows * kRow
 inline constexpr unsigned kStageBytes = kWBytes + kXBytes;
 inline constexpr unsigned kDefaultSharedBytes = 48U * 1024U;
 inline constexpr unsigned kMaxSharedBytes = 99U * 1024U;
-constexpr unsigned tile_smem_bytes(unsigned outputs, unsigned rows, unsigned stages, unsigned terms) {
-    return stages * (outputs + terms * rows) * kRowBytes;
+constexpr unsigned tile_smem_bytes(unsigned outputs, unsigned rows, unsigned stages, unsigned terms,
+                                   unsigned input_panels = 1U) {
+    return stages * input_panels * (outputs + terms * rows) * kRowBytes;
 }
 template <unsigned Outputs, unsigned Rows>
 struct TileLayout {
     static constexpr unsigned warp_row_groups = Rows <= 64U ? Rows / 16U : 4U;
-    static constexpr unsigned threads = 32U * (Outputs / 64U) * warp_row_groups;
+    static constexpr unsigned warp_columns = Outputs >= 64U ? 64U : Outputs;
+    static constexpr unsigned warp_column_groups = Outputs / warp_columns;
+    static constexpr unsigned column_fragments = warp_columns / 16U;
+    static constexpr unsigned threads = 32U * warp_column_groups * warp_row_groups;
     static constexpr unsigned rows_per_warp = Rows / warp_row_groups;
     static constexpr unsigned row_fragments = rows_per_warp / 8U;
     static constexpr unsigned weight_bytes = Outputs * kRowBytes;
     static constexpr unsigned input_bytes = Rows * kRowBytes;
     STRIX_GW4_HD static constexpr unsigned stage_size(unsigned terms) { return weight_bytes + terms * input_bytes; }
 };
+
+template <unsigned Outputs, unsigned Rows, unsigned Panels>
+inline constexpr unsigned transfer_threads = Panels == 2U && Rows == 16U
+    ? (Outputs == 32U ? 64U : 128U) : TileLayout<Outputs, Rows>::threads;
 inline constexpr unsigned kSmem = kStages * kStageBytes;  // 81,920 B dynamic (sm_120: <= 99 KiB per CTA)
 static_assert(kSmem <= kMaxSharedBytes && kRowBytes % 16U == 0U && kScaleOffset % 16U == 0U);
 // Two activation terms (one K sweep): a stage holds the weight block once and one activation block per term; three stages.
@@ -76,17 +84,17 @@ struct Chunk {
     unsigned row;
     unsigned part;  // 16-byte part of the row's 64 code bytes
 };
-template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows, unsigned Threads = TileLayout<Outputs, Rows>::threads>
 STRIX_GW4_HD Chunk code_chunk(unsigned thread, unsigned j) {
-    const unsigned c = thread + TileLayout<Outputs, Rows>::threads * j;
+    const unsigned c = thread + Threads * j;
     return c < 4U * Outputs ? Chunk{false, c / 4U, c % 4U} : Chunk{true, (c - 4U * Outputs) / 4U, c % 4U};
 }
 STRIX_GW4_HD bool has_scale_chunk(unsigned thread, unsigned j = 0U, unsigned terms = 1U) {
     return thread + kThreads * j < kOutputs + terms * kRows;
 }
-template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
+template <unsigned Outputs = kOutputs, unsigned Rows = kRows, unsigned Threads = TileLayout<Outputs, Rows>::threads>
 STRIX_GW4_HD Chunk scale_chunk(unsigned thread, unsigned j = 0U) {
-    const unsigned c = thread + TileLayout<Outputs, Rows>::threads * j;
+    const unsigned c = thread + Threads * j;
     return c < Outputs ? Chunk{false, c, 0U} : Chunk{true, c - Outputs, 0U};
 }
 template <unsigned Outputs = kOutputs>
@@ -96,10 +104,13 @@ STRIX_GW4_HD unsigned stage_offset(bool activation, unsigned row, unsigned byte)
 
 // Warp w: wm = w & 1 (64-output half), wn = w >> 1 (32-row quarter). mt = m16 block (4 per warp), nt = n8 block (4 per warp).
 template <unsigned Outputs = kOutputs>
-STRIX_GW4_HD unsigned warp_outputs(unsigned warp) { return (warp % (Outputs / 64U)) * 64U; }
+STRIX_GW4_HD unsigned warp_outputs(unsigned warp) {
+    using Layout = TileLayout<Outputs, kRows>;
+    return (warp % Layout::warp_column_groups) * Layout::warp_columns;
+}
 template <unsigned Outputs = kOutputs, unsigned Rows = kRows>
 STRIX_GW4_HD unsigned warp_rows(unsigned warp) {
-    return (warp / (Outputs / 64U)) * TileLayout<Outputs, Rows>::rows_per_warp;
+    return (warp / TileLayout<Outputs, Rows>::warp_column_groups) * TileLayout<Outputs, Rows>::rows_per_warp;
 }
 // ldmatrix row address supplied by `lane` (row, byte of 64-input block kb):
 //   A x4 of block mt: matrix j = lane / 8 -> rows + 8 (j & 1), half j >> 1  => registers {g lo, g + 8 lo, g hi, g + 8 hi}.

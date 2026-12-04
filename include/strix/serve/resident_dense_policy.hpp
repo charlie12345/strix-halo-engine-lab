@@ -20,25 +20,6 @@ enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automati
 enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64, rows32_to64 };
 enum class ResidentCompactWeights { incumbent, all, sp4_dense };
 
-// The singleton keeps its qualified attention and head arm. A cohort binds
-// only SP4 dense projections, with the BF16 head and prompt image.
-struct ResidentSp4CohortPolicy {
-    static constexpr unsigned max_lanes = 64U;
-    bool batched = false;
-
-    template <class Eligible>
-    [[nodiscard]] constexpr ResidentCompactWeights select(unsigned live_lanes, std::uint64_t positions,
-        std::uint64_t min_positions, std::uint64_t max_positions, const Eligible& eligible) const {
-        if (live_lanes == 1U)
-            return eligible(positions) ? ResidentCompactWeights::all : ResidentCompactWeights::incumbent;
-        if (batched && live_lanes >= 2U && live_lanes <= max_lanes &&
-            min_positions != 0U && max_positions >= min_positions &&
-            eligible(min_positions) && (max_positions == min_positions || eligible(max_positions)))
-            return ResidentCompactWeights::sp4_dense;
-        return ResidentCompactWeights::incumbent;
-    }
-};
-
 [[nodiscard]] constexpr ResidentCompactWeights resident_compact_weight_pass(
     bool compact, bool bf16, ResidentCompactWeights request, bool fixed_decode,
     ResidentAppendKind kind, unsigned rows, unsigned cohort_rows, unsigned legacy_max_rows) noexcept {
@@ -67,7 +48,7 @@ struct ResidentDensePolicy {
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
-    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@2";
+    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@3";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
@@ -85,6 +66,14 @@ struct ResidentDensePolicy {
         arithmetic = policy;
         if (!arithmetic.allow_width_dependent_trial(cuda_router != ResidentCudaRouterBand::off, cuda_router_control, out))
             cuda_router = ResidentCudaRouterBand::off;
+        // The fixed CUDA FAST grouped image (STRIX_CUDA_FAST_GROUPED_MOE=1) promises ids that do not depend on the
+        // live width: every dense tensor band switches arithmetic at a row count (32/33), so it declines there
+        // (STRIX_FAST_WIDTH_TRIALS=1 keeps it for qualification). Switch off: unchanged.
+        if (!hip && arithmetic.cuda_fixed_grouped &&
+            !arithmetic.allow_width_dependent_trial(cuda_candidate(), cuda_candidate_control, out)) {
+            cuda_band = ResidentCudaDenseBand::off;
+            cuda_receipts = {};
+        }
     }
 
     [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,
@@ -145,13 +134,23 @@ struct ResidentDensePolicy {
 
     [[nodiscard]] static ResidentDensePolicy for_resident_width(profile::all_on::Tier tier, bool hip, unsigned rows,
             std::span<const profile::DecodeWidthBand> receipts = {}, std::string_view device = {}) {
-        const auto minimum = hip ? short_rows + 1U : kCudaControllerMinRows;
-        return rows >= minimum ? from_env(tier, hip, receipts, device) : ResidentDensePolicy{};
+        return hip || rows >= kCudaControllerMinRows ? from_env(tier, hip, receipts, device) : ResidentDensePolicy{};
     }
 
-    // The HIP tight-row dot and the CUDA FP32 router have their own reduction order.
+    // HIP binds a single WMMA reduction at load. Only the CUDA trial uses a width band.
     [[nodiscard]] constexpr bool prefers_candidate(unsigned rows) const {
-        return candidate && (rows > short_rows || (hip && rows == short_rows));
+        return candidate && (hip ? rows != 0U : rows > short_rows);
+    }
+
+    [[nodiscard]] constexpr bool hip_fixed_wmma() const noexcept { return hip && candidate; }
+
+    // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
+    // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too
+    // (its separate launches cost 22.4 / 39.4 / 75.6 us against 15.5 / 22.3 / 32.1 fused at rows 1 / 8 / 16,
+    // core/controller_block_plan.hpp). Tiled controller epilogues stay off packed decode.
+    [[nodiscard]] static constexpr bool hip_controller_tiled(bool packed_decode) noexcept { return !packed_decode; }
+    [[nodiscard]] static constexpr unsigned hip_controller_fused_rows(bool packed_decode, unsigned tiled_rows) noexcept {
+        return hip_controller_tiled(packed_decode) ? tiled_rows : wide_rows;
     }
 
     [[nodiscard]] constexpr const char* candidate_name() const {
@@ -197,8 +196,7 @@ struct ResidentDensePolicy {
         if (width == 0U) return 0U;
         if (prefers_cuda_tensor(live_rows) != prefers_cuda_tensor(width) ||
             prefers_cuda_router(live_rows) != prefers_cuda_router(width) ||
-            cuda_controller_band_admits(cuda_controller, live_rows) != cuda_controller_band_admits(cuda_controller, width) ||
-            (hip && prefers_candidate(live_rows) != prefers_candidate(width)))
+            cuda_controller_band_admits(cuda_controller, live_rows) != cuda_controller_band_admits(cuda_controller, width))
             return live_rows;
         return width;
     }

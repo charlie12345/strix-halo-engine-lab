@@ -1,11 +1,24 @@
 #include "strix/serve/cohort_passes.hpp"
 
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
+
+#include <iostream>
 
 namespace strix::serve {
 
 bool wide_cohort_rows_enabled() {
     return envcfg::flag("STRIX_SERVE_WIDE_ROWS", true);
+}
+
+unsigned bind_wide_cohort_rows(const char* setting, unsigned rows, unsigned wide_rows, bool explicit_rows,
+                               const char* unavailable) {
+    if (!envcfg::flag(setting, false) || rows == wide_rows) return rows;
+    if (explicit_rows) unavailable = "explicit-packed-rows";
+    if (unavailable == nullptr) return wide_rows;
+    profile::record_decline({setting, std::to_string(wide_rows), std::to_string(rows),
+        explicit_rows ? profile::DeclineOrigin::conflict : profile::DeclineOrigin::backend, {}, unavailable}, std::cerr);
+    return rows;
 }
 
 CohortRowOrder plan_cohort_row_order(std::span<const CohortRowPrefix> windows) {

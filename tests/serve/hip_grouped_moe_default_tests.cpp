@@ -30,6 +30,19 @@ int main() {
     // CUDA, non-RDNA3, non-packed routes decline to packed R1 with a reason.
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .packed_route = true});
     require(!d.grouped && d.identity == "packed-r1" && !d.decline.empty(), "CUDA declines");
+    // CUDA FAST with STRIX_CUDA_FAST_GROUPED_MOE=1: the width-independent image, or packed R1 with a reason.
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(d.grouped && d.decline.empty() && d.identity == "grouped-bf16-expert-decode-cuda-all-target@1",
+            "CUDA fixed default binds the all-target image");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = false, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(!d.grouped && d.identity == "packed-r1" && !d.decline.empty(), "CUDA fixed default needs SM120");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .cuda_fixed = true});
+    require(!d.grouped && d.decline.find("MoE override") != std::string::npos, "CUDA fixed default refuses route overrides");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = true, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(d.grouped && d.identity == "grouped-bf16", "the CUDA input never changes the HIP decision");
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = false, .packed_route = true});
     require(!d.grouped && !d.decline.empty(), "device declines");
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = true, .packed_route = false});
@@ -54,7 +67,19 @@ int main() {
     require(!p.pretile && p.decline == "pretile forced off", "explicit off wins");
     in.explicit_pretile = 1; in.free_bytes = 0;
     p = resolve_hip_pretile(in, d);
-    require(p.pretile, "explicit on wins");
+    require(p.pretile && p.decline.empty(), "lazy OFF: explicit on is the eager incumbent (not budgeted)");
+    in.lazy_budget = true;
+    p = resolve_hip_pretile(in, d);
+    require(!p.pretile && !p.decline.empty(), "explicit on retains physical headroom");
+    in.free_bytes = 24 * GiB;
+    in.reserve_bytes = 60 * GiB;
+    p = resolve_hip_pretile(in, d);
+    require(p.pretile, "explicit on can trade slot capacity for a fitted image");
+    // Headroom only under the lazy budget: 14 GiB free holds the 12.8 GiB image without it, not after 1/8.
+    in.explicit_pretile = -1; in.free_bytes = 14 * GiB; in.reserve_bytes = 0;
+    require(!resolve_hip_pretile(in, d).pretile, "lazy budget keeps the serving headroom");
+    in.lazy_budget = false;
+    require(resolve_hip_pretile(in, d).pretile, "lazy OFF reads the whole free figure (def3g)");
     in.explicit_pretile = -1; in.pretile_bytes = 0;
     p = resolve_hip_pretile(in, d);
     require(!p.pretile && !p.decline.empty(), "no NVFP4 bank");
@@ -87,6 +112,22 @@ int main() {
     require(hip_pretile_load::rebind(true).agrees && hip_pretile_load::rebind(true).bound, "rebind same agrees");
     const auto differs = hip_pretile_load::rebind(false);
     require(!differs.agrees && differs.bound && hip_pretile_load::enabled(), "rebind differing verdict disagrees");
+    {
+        // Lazy KV budget on a retried decoder (bound on): an admitted image agrees; a candidate whose memory no longer
+        // admits it is refused (on->off -> the caller throws DeviceAllocationError); bound off, a fit only declines.
+        const HipGroupedMoeInputs fits{.pretile_bytes = 1ULL << 20U, .free_bytes = 1ULL << 34U, .lazy_budget = true};
+        const HipGroupedMoeInputs tight{.pretile_bytes = 1ULL << 33U, .free_bytes = 1ULL << 33U, .lazy_budget = true};
+        const auto agree = bind_hip_pretile_budget(fits);
+        require(agree.decision.pretile && agree.rebound.agrees && !agree.bound_image_refused(), "budget bind agrees");
+        const auto refused = bind_hip_pretile_budget(tight);
+        require(!refused.decision.pretile && refused.bound_image_refused() && hip_pretile_load::enabled(),
+                "bound image refused on->off");
+        hip_pretile_load::state().store(0);
+        const auto off_on = bind_hip_pretile_budget(fits);
+        require(!off_on.decision.pretile && !off_on.bound_image_refused() && !off_on.decision.decline.empty() &&
+                !hip_pretile_load::enabled(), "off->on declines without an image");
+        hip_pretile_load::state().store(1);
+    }
     // One switch for strix-serve and the HIP command line: unset = FAST default through the resolver,
     // explicit 1 = grouped, wmma = the register arm, lever off = packed R1.
     const HipGroupedMoeInputs hip{.backend = "hip", .grouped_device = true, .packed_route = true};

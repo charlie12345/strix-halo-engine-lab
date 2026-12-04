@@ -12,9 +12,11 @@
 #include "inkling2_mini_weight_device.hpp"
 #if defined(__HIPCC__)
 #include "moe_core/hip_grouped_round_receipt.hpp"
+#include "core/bf16_rows_plan.hpp"
 #endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
+#include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/prefill_chunk_fallback.hpp"
 #include "strix/serve/resident_kv.hpp"
 #include "strix/serve/paged_prefix.hpp"
@@ -45,7 +47,10 @@ inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
-    const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(opt.tier, kServeHip);
+    // Lazy resident KV: bind the backend fact (HIP gfx1151 integrated -> default ON; CUDA -> eager) before any
+    // budget read, one receipt line with the value and its origin. An explicit STRIX_SERVE_KV_LAZY=0/1 wins.
+    const auto kv_lazy = mini_gpu::bind_served_kv_lazy(std::cerr);
+    const auto arithmetic = serve::ResidentArithmeticPolicy::bound(opt.tier, kServeHip, opt.cuda_fixed_grouped_bound);
     if (!kServeHip)
         wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
@@ -69,18 +74,32 @@ inline MiniServeCohort make_mini_device_cohort(
     MiniDrafters drafters;
     if (opt.speculation) {
         drafters = mini_resolve_drafters(
-            {.dflash = opt.dflash, .dspark_off = !opt.dflash.empty(), .speculating = true,
-             .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint, mini_dflash_asset_problem,
+            {.dflash = opt.dflash, .dflash_off = opt.dflash_off, .dspark = opt.dspark,
+             .dspark_off = opt.dspark_off, .speculating = true,
+             .block_by_default = mini_block_by_default(opt.tier, kServeHip),
+             .resident_block_by_default = mini_resident_block_default(kServeHip), .serving = true,
+             .production_tier = mini_resident_sampling_tier(opt.tier),
+             .measured_cohort_route = mini_served_measured_cohort(kServeHip)}, opt.checkpoint, mini_dflash_asset_problem,
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
+        if (drafters.block.enabled())
+            std::cerr << spec::block_route_receipt(drafters.route, mini_resident_sampling_tier(opt.tier),
+                                                   mini_served_measured_cohort(kServeHip)) << '\n';
     }
-    const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, slot_cap,
-                                                              serve::wide_cohort_enabled(),
-                                                              opt.tier == profile::Name::standard,
-                                                              drafters.dspark.enabled());
+    const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
+    const auto wide_verify = serve::WideVerifyPlan::from_env(opt.tier, {
+        .packed_target = packed_decode, .stable_weights = cold_layers == 0U,
+        .fixed_arithmetic = !arithmetic.width_trials, .dflash = drafters.block.enabled(),
+        .grouped_verify = wide_grouped_moe.includes_verify || opt.block_scaled_moe_decode, .slots = slot_cap},
+        step_limits.rows(row_limit), MiniResidentModel::model_id);
+    if (mini_resident_sampling_tier(opt.tier))
+        if (const auto warning = spec::missing_block_drafter_warning(drafters.block); !warning.empty())
+            std::cerr << warning << '\n';
+    const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, drafters.route, slot_cap,
+        serve::wide_cohort_enabled(), opt.tier == profile::Name::standard, drafters.dspark.enabled(), wide_verify);
+    std::uint64_t wide_target_row_bytes = 0U;
     const bool wide_dflash = lane_policy.wide_named_block;
     const auto spec_limit = lane_policy.limit(packed_decode, slot_cap);
     const bool mixed_requested = spec_limit > 1U;
-    const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
     const auto row_plan = serve::plan_cohort_rows({
         .decode_rows = rows,
         .short_verify_rows = MiniResidentDecoder::kMixedVerifyPassLimit,
@@ -98,34 +117,31 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool split_spec_default = (packed_decode && mixed_requested) ||
                                     (!kServeHip && opt.tier != profile::Name::standard);
     const bool spec_blocked = !serve::windows_in_split_round(row_plan.verify_pass, slot_cap, split_spec_default);
-    if (!spec_blocked && drafters.block.source == spec::DrafterSource::explicit_file) {
-        if (auto problem = mini_dflash_asset_problem(drafters.block.path); !problem.empty())
-            throw std::invalid_argument("--dflash " + drafters.block.path + ": " + problem);
-    }
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
     const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
         (!kServeHip && !kMiniCudaSp4Bands.empty()), probe.cost_device, opt.checkpoint, "serve", 1U);
     const MiniPromptExecution decode_run{probe.cost_device, opt.context, opt.prefill_rows, kMiniBuildBackend, &promotion};
-    auto weight_selection = mini_serve_decode_weights(opt, probe.device_class, extent, decode_run, kServeHip,
-                                                     serve::request_weight_routing_enabled());
-    auto& weight_options = weight_selection.options;
-    const auto& lowbit_head = weight_selection.instance;
+    auto weight_options = opt.weight_options;
+    const auto cohort_extent = kServeHip ? weight::WeightLoadExtent{opt.context, slot_cap} : extent;
+    const auto lowbit_head = mini_serve_decode_weights(weight_options, probe.device_class, cohort_extent,
+                                                      decode_run, kServeHip, mini_serve_compact_head_leg(opt, extent.lanes));
     if constexpr (kServeHip)
-        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head);
+        weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head) &&
+                                             lowbit_head.value != "sp4t-attn";
     const auto integer = opt.integer_projection;
-    const bool live_experts = opt.expert_width_trial;
+    const bool live_experts = arithmetic.allow_width_dependent_trial(opt.expert_width_trial,
+        "STRIX_MOE_EXPERTS_NVFP4", std::cerr);
     if (live_experts && (!kServeHip || probe.device_class != kMiniCodaWidthBand.device || integer.active()))
         throw std::invalid_argument("NVFP4 decode width trial requires gfx1151 without integer projection overrides");
-    if (weight_selection.per_request && weight_selection.residency.resident) {
-        std::cerr << weight_selection.residency.reason << '\n';
-    } else {
-        if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
-        if constexpr (kServeHip) {
-            if (auto decline = mini_lowbit_head_decline(opt.weight_options, lowbit_head, probe.device_class, extent, decode_run))
-                profile::record_decline(std::move(*decline), std::cerr);
-        }
+    if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
+    if (lowbit_head.lever && profile::entry_declined(lowbit_head)) {
+        const auto& requested_head = lowbit_head.status == profile::Status::pending ? lowbit_head.target : lowbit_head.requested;
+        profile::record_decline({std::string(lowbit_head.lever->name), requested_head, lowbit_head.value,
+            profile::DeclineOrigin::load, profile::decline_regime("decode", cohort_extent.context, cohort_extent.lanes),
+            profile::entry_decline_reason(lowbit_head)}, std::cerr);
     }
+    serve::decline_live_sp4_batch(opt.sp4_batch_requested, std::cerr);
     // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
     // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
     if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
@@ -146,71 +162,96 @@ inline MiniServeCohort make_mini_device_cohort(
     bool windows = false;
     std::string_view windows_declined = "decoder declined verify windows";
     std::function<std::uint64_t()> projected_bias_dispatches;
-#if !defined(__HIPCC__)
+#if defined(__HIPCC__)
+    std::string_view decode_wmma_identity = "off";
+#else
     exec::CohortProgramPolicy programs;
+    profile::TensorWeights served_tensors;
+    std::string_view attention_scan;
+    bool served_graphs = false;
 #endif
     auto& drafter = drafters.dspark;
     const bool draft_taps = opt.speculation && !spec_blocked && envcfg::flag("STRIX_INKLING_SERVE_DRAFT_TAPS", true) &&
                             (drafter.enabled() || drafters.block.enabled());
     unsigned round_tap_rows = 0U;
     bool lanes_bound = false, resident_block = false, cohort_window_program = false;
+    bool fixed_weight_image = false;
     std::string lanes_name = "lookup";  // the bound drafters (MiniServeLaneBinding::drafters_name)
-    const bool wants_programs = mini_window_programs_requested();
+    const bool wants_programs = opt.decode_step.target_graphs(mini_window_programs_requested()) || wide_verify.rows != 0U;
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
-    std::uint64_t admission_free = 0;
+    // One switch (STRIX_SERVE_KV_LAZY) for lazy lanes and every budget change that serves them; OFF = eager incumbent.
+    const bool lazy_budget = kv_lazy.on;
+    device::MemoryBudgetSnapshot admission_memory;
+    std::uint64_t admitted_pretile_bytes = 0U;
     serve::ResidentSlotFootprint admitted_footprint{};
     serve::ResidentDensePolicy dense_policy;
+    auto bound_grouped_moe = wide_grouped_moe;
     serve::ResidentKvMode selected_kv{opt.kv, opt.kv_paged};
     auto cohort = load_mini_weights(opt.checkpoint, weights, opt.tier, weight_options, scope.view(), extent, "serve", [&](MiniLowBitRows lowbit) {
         selected_kv = {opt.kv, opt.kv_paged};
         const bool calibrated = lowbit.admitted != nullptr;
-        const bool automatic_weights = weight_selection.per_request && geometry.chunk_slot_floor != 0U;
         const bool decode_only_pack = lowbit.decode_only;
+        const bool hip_sp4_head = kServeHip && calibrated && decode_only_pack &&
+            weights.head_storage == weight::kSP4TWeightStorage;
+        const bool sp4_attention_head = hip_sp4_head && weights.storage == weight::kSP4TWeightStorage;
+        // The SP4 head-only fixed image (and its wider decode-only prompt KV) binds only under its switch.
+        const bool sp4_route_fix = serve::fixed_weight_image_requested();
+        const bool hip_sp4_head_only = serve::FixedWeightImagePack{kServeHip, calibrated, decode_only_pack,
+            weights.head_storage == weight::kSP4TWeightStorage, weights.storage == weight::kBf16WeightStorage,
+            weights.gate_storage == weight::kBf16WeightStorage}.binds(sp4_route_fix);
+        const bool governed_sp4 = sp4_attention_head && weight_options.governed_sp4;
+        const bool automatic_weights = governed_sp4 && geometry.chunk_slot_floor != 0U;
         using Cohort = serve::FixedKvCohort<MiniResidentDecoder>;
         using Admission = serve::ChunkAdmission<std::unique_ptr<Cohort>>;
         // The served route is admitted before constructing the decoder. ONE load transaction per candidate chunk builds
         // the decoder, checks capacity and allocates the slots before publishing the cohort. The automatic target lets
         // more memory go to the CLI chunk once useful concurrency fits. Explicit slots keep the incumbent-capacity rule.
         // A smaller candidate uses held-back prefill while keeping the requested decode form.
-        std::uint64_t incumbent_free = 0, incumbent_resident = 0, incumbent_plane = 0;
+        std::uint64_t incumbent_free = 0, incumbent_total = 0, incumbent_resident = 0, incumbent_plane = 0;
         const auto ladder = mini_served_chunk_ladder(opt.prefill_rows, opt.prefill_fallback_rows,
                                                       mini_prefill_chunk_intermediate(kServeHip, opt.tier));
         const auto load = [&](const serve::ResidentKvMode& mode, bool capacity_probe, std::uint32_t chunk, bool last) {
             const auto kv_form = mini_kv_form(mode.precision);
             const bool route = opt.served_cli_route && chunk == ladder.rows[0];
-            if (calibrated && weight_selection.per_request && !route)
-                throw std::runtime_error("request weight residency requires the admitted CLI prefill route");
+            if (sp4_attention_head && !route)
+                throw std::runtime_error("SP4 residency requires the admitted CLI prefill route");
             const bool wants_windows = opt.speculation && !spec_blocked;
             const bool kv_windows = serve::resident_draft_graph_kv_supported(kv_form, mode.paged,
                                                                             opt.kv_host_tail_rows != 0U, !kServeHip);
             const bool served_block = lane_policy.served_block;
             const bool resident_draft = wants_windows && draft_taps && cold_layers == 0U && kv_windows &&
                 exec::resident_draft_verify_requested(served_block || mini_resident_sampling_tier(opt.tier));
-            const bool step_graphs = MiniForwardBackend::resolve_step_graphs(
-                resident_draft && exec::resident_draft_verify_requested(), kv_form, mode.paged && kv_windows);
+            const bool step_graphs = opt.decode_step.target_graphs(MiniForwardBackend::resolve_step_graphs(
+                resident_draft && exec::resident_draft_verify_requested(), kv_form, mode.paged && kv_windows)) ||
+                (wide_verify.rows != 0U && kv_windows);
 
             // CUDA: slot 0 binds the command line's verify window tape (the constructor's verify rows, as the command
             // line's load.verify_rows) when windows may be served: a staged window is then taped, so it replays its
             // window program and a partial commit rebuilds by copies. Without it (q63) every served window ran eagerly
             // and every partial commit replayed its kept rows: served code 100.9 tok/s vs 180.6 on the command line.
 #if defined(__HIPCC__)
-            const unsigned tape_rows = resident_draft ? mini_verify_limit(packed_decode) : 0U;
+            const unsigned tape_rows = resident_draft || (wide_verify.rows != 0U && wants_windows && kv_windows)
+                ? mini_verify_limit(packed_decode) : 0U;
 #else
             const unsigned tape_rows = wants_windows && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
                 ? mini_verify_limit(packed_decode) : 0U;
 #endif
             const auto mixed_verify_rows = wants_windows
-                ? row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows) : 0U;
+                ? wide_verify.reserve(row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows),
+                                      spec_limit, mini_verify_limit(packed_decode)) : 0U;
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
             auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
                                                       extent, tensor_run);
-            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast();
             tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
                                                                                    kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
+            const bool decode_only_weights = kServeHip &&
+                (live_experts || (sp4_route_fix ? hip_sp4_head : sp4_attention_head)) &&
+                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
+                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention();
             auto decoder = std::make_unique<MiniResidentDecoder>(opt.checkpoint, opt.context, chunk,
                 packed_decode, step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
@@ -218,37 +259,55 @@ inline MiniServeCohort make_mini_device_cohort(
                 wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, kv_form, opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
-                opt.expert_affine4_dir, resident_draft, wide, live_experts);
+                opt.expert_affine4_dir, resident_draft, wide, live_experts,
+                serve::ResidentHeadScreenPolicy::served(opt.tier, kServeHip));
+            decoder->bind_decode_step(opt.decode_step);
+            decoder->set_resident_device_budget(slot_budget.device_limit);
             decoder->set_sampling_profile(opt.tier);
             decoder->bind_mixed_verify_profile(opt.tier);
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
+            // The route and the startup receipt follow the decoder's decision, not the request.
+            const bool fixed_decode_image = decode_only_weights && hip_sp4_head_only && !live_experts &&
+                decoder->bind_fixed_decode_weight_image();
 #if defined(__HIPCC__)
-            decoder->step_program_backend().bind_hip_attention_profile(opt.tier);
+            auto& forward = decoder->step_program_backend();
+            forward.bind_hip_attention_profile(opt.tier, arithmetic);
+            decode_wmma_identity = forward.hip_decode_wmma_identity(kv_form);
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
-            if (wide_grouped_moe.min_rows != 0U) {
-                // Binding: the pretile image is admitted after the KV/slot promise of the slot cap (shared resolver).
-                // Windows are bound later (set_slot_windows); the promise counts the requested tapes so the image
-                // never takes the bytes the admitted speculation needs.
-                const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
-                    : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
-                decoder->set_wide_grouped_decode(wide_grouped_moe,
-                    serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
-                std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
-                    envcfg::text(serve::kHipWideGroupedSwitch.data()),
-                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
-            } else {
-                decoder->set_wide_grouped_decode(wide_grouped_moe);
+            const auto& expert_weights = decoder->step_program_weights();
+            bound_grouped_moe = lowprec::bind_resident_grouped_decode(wide_grouped_moe,
+                std::max({row_plan.decode_pass, decoder->max_slot_window(), decoder->max_mixed_rows()}),
+                kPhysicalLayers * (expert_weights.has_alternate_experts() ? 2U : 1U),
+                [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
+                                                                          image >= kPhysicalLayers); },
+                kMiniWideGroupedMoe, std::cerr);
+            if (!lazy_budget) {
+                // Eager incumbent (lazy OFF): the pretile image is admitted after the KV/slot promise of the slot
+                // cap, before windows and taps (shared resolver, def3g order).
+                if (bound_grouped_moe.min_rows != 0U) {
+                    const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
+                        : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
+                    decoder->set_wide_grouped_decode(bound_grouped_moe,
+                        serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
+                    std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                        envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                        serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+                } else {
+                    decoder->set_wide_grouped_decode(bound_grouped_moe);
+                }
             }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
-                if (weight_selection.per_request)
-                    throw std::runtime_error("request weight residency requires the admitted emits-first route");
+                if (sp4_attention_head)
+                    throw std::runtime_error("SP4 residency requires the admitted emits-first route");
                 throw std::logic_error("calibrated decode image on the held-back served prompt route");
             }
             // Held-back route: every prompt row on the prefill form whatever chunk or piece cuts it (CUDA; HIP no-op).
-            if (!route) decoder->keep_prefill_grouped();
+            // The fixed CUDA FAST image (STRIX_CUDA_FAST_GROUPED_MOE / `all`) keeps it on the served CLI route too: a
+            // one-row prompt chunk or tail takes the same tile as every other row, never packed R1.
+            if (!route || bound_grouped_moe.cuda_fixed) decoder->keep_prefill_grouped();
 #if defined(__HIPCC__)
             // A TURBO load whose prompts may select the rotated integer class builds its images now, not in the first
             // prompt.
@@ -269,10 +328,30 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows) decoder->reserve_mixed_window_scores();
             windows_declined = "decoder declined verify windows";
 
+#if !defined(__HIPCC__)
+            const bool row_split_kv = serve::resident_cuda_row_split_kv(kv_form, mode.paged,
+                opt.kv_host_tail_rows != 0U, opt.decode_step.attention);
+            const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split_kv,
+                opt.weight_options.tier.env, opt.decode_step.attention, &std::cerr);
+            decoder->step_program_backend().bind_cuda_decode_attention(attention, row_split_kv,
+                decoder->max_mixed_rows(), opt.context);
+            attention_scan = attention.identity();
+#endif
+            decoder->bind_wide_verify(wide_verify, bound_grouped_moe.includes_verify || opt.block_scaled_moe_decode,
+#if defined(__HIPCC__)
+                false, arithmetic.fixed_fast && !arithmetic.width_trials
+#else
+                attention.row_split, false
+#endif
+            );
             const bool model_round = !integer.active() && windows && draft_taps &&
                 lane_policy.admits_model_round(spec_limit, decoder->max_mixed_rows(), decoder->max_mixed_round_rows());
-            const bool mixed_dspark = model_round && drafter.enabled() &&
-                                     envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
+            // The drafter-context cap belongs to the lazy budget; OFF keeps every lane's context (incumbent).
+            const auto draft_slots = lazy_budget
+                ? lane_policy.limit(packed_decode, slot_cap, decoder->max_mixed_round_rows())
+                : std::numeric_limits<unsigned>::max();
+            const bool mixed_dspark = model_round && !lane_policy.model_only && drafter.enabled() &&
+                                      envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
             const bool mixed_dflash = model_round && drafters.block.enabled();
             round_tap_rows = mixed_dflash || mixed_dspark ? opt.context : 0U;
             decoder->set_window_programs(windows && wants_programs);
@@ -281,24 +360,15 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows && draft_taps)
                 binding = serve::measure_startup("drafter_load", [&] {
                     return std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
-                        block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block,
+                        block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
                         lane_policy.round_proposer && model_round);
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
-#if !defined(__HIPCC__)
-            const bool contiguous_bf16 = !mode.paged && kv_form == kv::Form::bf16;
-            decoder->step_program_backend().bind_cuda_decode_attention(
-                serve::cuda_decode_lane_layout(opt.tier, opt.weight_options.tier.env),
-                arithmetic.allow_width_dependent_trial(
-                    contiguous_bf16 && serve::step_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
-                    serve::kStepAttentionSplit, std::cerr),
-                contiguous_bf16, decoder->max_mixed_rows(), opt.context);
-#endif
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();
             auto memory = mini_gpu::memory_info();
             const auto footprint = [&] {
-                if (wide) return decoder->slot_footprint(windows && packed_decode);
+                if (lazy_budget || wide) return decoder->slot_footprint(wide && windows && packed_decode);
                 const auto bytes = decoder->slot_bytes();
                 return serve::ResidentSlotFootprint{bytes, mode.paged ? 0U : bytes};
             };
@@ -306,8 +376,20 @@ inline MiniServeCohort make_mini_device_cohort(
                 !(wide_dflash && mixed_dflash), [&] {
                     return slot_budget.plan(memory.free, memory.total, footprint(), decoder->screen_device_bytes());
                 }, [&](unsigned tap_rows) {
-                    decoder->set_cohort_draft_taps(tap_rows, tap_rows == 0U ? 0U : binding->round_bytes_per_slot(tap_rows));
+                    decoder->set_cohort_draft_taps(tap_rows,
+                        tap_rows == 0U ? 0U : binding->round_bytes_per_slot(tap_rows), draft_slots);
                 });
+            if (lazy_budget) {
+                // Lazy: the image is admitted after windows and taps, against the host-clamped budget.
+                decoder->set_wide_grouped_decode(bound_grouped_moe,
+                    serve::hip_pretile_kv_reserve(footprint(), slot_cap, opt.kv_bytes));
+                if (bound_grouped_moe.min_rows != 0U)
+                    std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                        envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                        serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+                memory = mini_gpu::memory_info();
+            }
+            const auto moe_receipt = decoder->hip_moe_receipt();
             const auto admit_slots = [&] {
                 admitted_footprint = footprint();
                 return serve::admit_resident_kv_slots(*decoder, memory, mini_gpu::memory_info, slot_budget,
@@ -315,9 +397,9 @@ inline MiniServeCohort make_mini_device_cohort(
             };
             slot_host_kv_bytes = decoder->slot_host_kv_bytes();
             lanes = admit_slots();
-            if (!capacity_probe && calibrated && weight_selection.per_request && opt.speculation &&
+            if (!capacity_probe && governed_sp4 && opt.speculation &&
                 (!windows || (!automatic_weights && lanes < slot_cap)))
-                throw std::runtime_error("request weight residency cannot retain the speculative slot");
+                throw std::runtime_error("governed SP4 residency cannot retain the speculative slot");
             const bool keep_wide_dflash = wide_dflash && mixed_dflash && round_tap_rows != 0U;
             if (windows && slot_budget.retry_without_windows(lanes, opt.slots != 0U, keep_wide_dflash)) {
                 // The windows' tapes and scratch would cost a configured slot: the slots win, the lanes decode one row.
@@ -330,9 +412,11 @@ inline MiniServeCohort make_mini_device_cohort(
                 memory = mini_gpu::memory_info();
                 lanes = admit_slots();
             }
-            admission_free = memory.free;
+            admission_memory = memory;
+            admitted_pretile_bytes = moe_receipt.pretile_bytes;
             if (last) {
                 incumbent_free = memory.free;
+                incumbent_total = memory.total;
                 incumbent_resident = admitted_footprint.first_resident;
                 incumbent_plane = decoder->screen_device_bytes();
             } else if (lanes == 0U) {
@@ -351,9 +435,12 @@ inline MiniServeCohort make_mini_device_cohort(
             levers.head = decoder->head();
 #if !defined(__HIPCC__)
             programs = decoder->cohort_programs();
+            served_tensors = tensor_formats;
+            served_graphs = programs.enabled && decoder->step_program_backend().programs().cohort_step_graphs();
 #endif
             // The cohort owns the decoder while the server observes its projected-bias dispatches.
             auto* observed = decoder.get();
+            if (wide_verify.rows != 0U) wide_target_row_bytes = observed->wide_verify_target_row_bytes();
             Cohort::PrefillPolicy policy;
             if (!kMiniProfile.ladder.empty()) {
                 const auto select_prompt = [options = weight_options, device = scope.device_class,
@@ -392,34 +479,23 @@ inline MiniServeCohort make_mini_device_cohort(
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
                 serve::kPackedPagedAttentionSplit, std::cerr));
 #endif
-            const bool co_forward = arithmetic.allow_width_dependent_trial(
-                mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
-                    {profile::Phase::prefill, opt.context, lanes, scope.device_class}), kMiniCoForward, std::cerr);
-            decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U &&
-                                    opt.prefill_rows_decoding == 0U && opt.prefill_gap_ms.value_or(0.0) == 0.0 &&
-                                    wide_grouped_moe.shares_prefill_program());
+            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
+                {profile::Phase::prefill, opt.context, lanes, scope.device_class});
+            decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
                                                 decoder->max_mixed_rows()});
             const auto offered_round = std::max({forward_rows, lanes, decoder->max_mixed_round_rows()});
             const auto round_rows = row_plan.round_rows(offered_round);
-            const bool request_weights = weight_selection.per_request && calibrated;
-            const auto sp4_cohort = serve::bind_sp4_batch_dense_policy(opt.sp4_cohort, request_weights,
-                decode_only_pack, packed_decode, tensor_formats.attention(),
-                integer.dense(MiniAppendKind::decode) != MiniIntegerMode::off, lanes);
-            // The governed HIP pack changes only decode. Bind its ordinary
-            // BF16 prompt identity when no alternate prompt arithmetic is selected.
-            if (kServeHip && (live_experts || (request_weights && decode_only_pack)) &&
-                opt.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16 && !integer.active() &&
-                !opt.fp8_attention && opt.dense_a4w4 == 0U && !opt.sliced_prefill && !tensor_formats.attention())
-                decoder->bind_decode_only_weight_routes();
+            // These decode-only images can retain the ordinary BF16 prompt state.
+            if (decode_only_weights) decoder->bind_decode_only_weight_routes();
             auto candidate =
                 std::make_unique<Cohort>(std::move(decoder), opt.context, forward_rows, lanes, std::move(policy),
                                          round_rows);
 #if defined(__HIPCC__)
             if (moe_core::hip_moe_round_trace_enabled()) {
-                moe_core::HipGroupedRoundReceipt trace(wide_grouped_moe, packed_decode);
+                moe_core::HipGroupedRoundReceipt trace(bound_grouped_moe, packed_decode);
                 const auto& resident_weights = observed->step_program_weights();
                 for (unsigned layer = 0U; layer < kPhysicalLayers; ++layer) {
                     trace.bind_format(resident_weights.expert_format(layer));
@@ -429,27 +505,28 @@ inline MiniServeCohort make_mini_device_cohort(
                 candidate->bind_decode_round_trace(trace);
             }
 #endif
-            candidate->bind_request_weights(
-                [request_weights, live_experts, tier = opt.tier, governed_sp4 = weight_options.governed_sp4, calibrated, lanes,
-                 cuda_sp4 = !kServeHip && mini_cuda_sp4_qualification(weight_options), options = opt.weight_options,
-                 device = scope.device_class, sp4_cohort,
-                 product = scope.cost_device, chunk](MiniResidentDecoder& resident,
-                                                      const serve::CohortPrefillScope& request) {
-                    const bool coda = live_experts && kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
-                    if (live_experts) resident.set_request_expert_weights(coda);
-                    if (!request_weights) {
-                        if (live_experts) return coda ? "nvfp4-coda" : "incumbent";
-                        if (!calibrated) return "incumbent";
-                        if (cuda_sp4) return kMiniCudaSp4Identity.data();
-                        if (governed_sp4) return "sp4t-attn";
-                        return lanes == 1U ? "resident-pack" : "resident-pack-by-width";
-                    }
-                    const auto compact = mini_serve_request_compact(options, device, {product, 0U, chunk},
-                                                                    request, kServeHip, sp4_cohort);
-                    resident.set_request_compact_weights(compact);
-                    if (coda) return compact == serve::ResidentCompactWeights::all ? "nvfp4-coda+sp4t-attn" : "nvfp4-coda";
-                    return serve::sp4_request_weight_name(compact);
-                }, live_experts || (request_weights && (automatic_weights || lanes > 1U)), sp4_cohort.batched);
+            if (live_experts) {
+                candidate->bind_request_weights(
+                    [tier = opt.tier, device = scope.device_class](
+                        MiniResidentDecoder& resident, const serve::CohortPrefillScope& request) {
+                        const bool coda = kMiniCodaWidthBand.admits(tier, device, request.live_lanes, true);
+                        resident.set_request_expert_weights(coda);
+                        return coda ? "nvfp4-coda" : "incumbent";
+                    }, true);
+            } else {
+                const char* image = "incumbent";
+                if (calibrated) {
+                    if (!kServeHip && mini_cuda_sp4_qualification(weight_options)) image = kMiniCudaSp4Identity.data();
+                    else if (decode_only_pack && weights.head_storage == weight::kSP4TWeightStorage) {
+                        if (weights.gate_storage == weight::kSP4TWeightStorage) image = "sp4t-attn-gate";
+                        else image = weights.storage == weight::kSP4TWeightStorage ? "sp4t-attn" : "sp4t";
+                    } else image = lanes == 1U ? "resident-pack" : "resident-pack-by-width";
+                }
+                fixed_weight_image = fixed_decode_image;
+                if (fixed_decode_image) candidate->bind_fixed_request_weights(image);
+                else candidate->bind_request_weights(
+                    [image](MiniResidentDecoder&, const serve::CohortPrefillScope&) { return image; });
+            }
             lanes_bound = binding != nullptr;
             resident_block = lanes_bound && resident_draft;
             if (binding) lanes_name = binding->drafters_name();
@@ -464,11 +541,10 @@ inline MiniServeCohort make_mini_device_cohort(
         // implicit CUDA chunk (and the explicit HIP tall-chunk option) has more than one candidate; the bound leaves
         // verify tapes out, so it can only over-estimate and the candidate's own load decides.
         const auto bound = [&](const serve::ResidentKvMode& mode, std::uint32_t chunk) -> std::uint32_t {
-            const auto memory = mini_gpu::memory_info();
             auto slot = MiniResidentDecoder::held_back_slot_footprint(opt.context, chunk, wide ? 1U : rows,
                 mini_kv_form(mode.precision), opt.kv_host_tail_rows, mode.paged, wide);
             if (!wide) slot.first_resident = mode.paged ? 0U : slot.bytes;
-            return slot_budget.replacement_slots(incumbent_free, memory.total, incumbent_resident, slot, incumbent_plane);
+            return slot_budget.replacement_slots(incumbent_free, incumbent_total, incumbent_resident, slot, incumbent_plane);
         };
         chunk_slot_floor = calibrated && !automatic_weights ? 0U : geometry.chunk_slot_floor;
         auto admitted = serve::load_resident_kv_regime(selected_kv, opt.kv_capacity, slot_cap, opt.context,
@@ -476,10 +552,10 @@ inline MiniServeCohort make_mini_device_cohort(
                 return serve::load_with_chunk_ladder(ladder.view(), slot_cap, std::cerr,
                     [&](std::uint32_t chunk, bool last) { return load(mode, capacity_probe, chunk, last); },
                     [&](std::uint32_t chunk) { return bound(mode, chunk); }, chunk_slot_floor);
-            });
+            }, serve::served_kv_pressure());
         if (opt.kv_capacity) {
-            if (calibrated && weight_selection.per_request && opt.speculation && !windows)
-                throw std::runtime_error("request weight residency cannot retain the speculative slot");
+            if (governed_sp4 && opt.speculation && !windows)
+                throw std::runtime_error("governed SP4 residency cannot retain the speculative slot");
             require_mini_weight_slot_capacity(lanes, slot_cap, calibrated && !automatic_weights);
         }
         chunk_rows = admitted.chunk;
@@ -509,10 +585,44 @@ inline MiniServeCohort make_mini_device_cohort(
             slot_budget.device_limit, slot_budget.kv_limit, slot_bytes, lanes, opt.conversation_cache_bytes));
     });
     const auto window_programs = windows && wants_programs
-        ? cohort->prepare_window_programs(slot_budget, admission_free, admitted_footprint, ready_memory,
+        ? cohort->prepare_window_programs(slot_budget, admission_memory, admitted_footprint, ready_memory,
                                           mini_gpu::memory_info)
         : serve::ResidentWindowPreparation{};
+    serve::WideVerifyPlan::report_reservation(wide_verify, cohort->wide_verify_plan(), lanes,
+        wide_target_row_bytes, window_programs.bytes, admitted_footprint.bytes, admitted_footprint.first_resident,
+        ready_memory.free, windows_declined);
     cohort->prepare_round_drafts();
+    cohort->prepare_cohort_programs(slot_budget, admission_memory.free, admitted_footprint,
+        window_programs.decline ? 0U : window_programs.bytes, ready_memory, mini_gpu::memory_info);
+#if !defined(__HIPCC__)
+    if (opt.decode_step.enabled) {
+        const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
+        const auto* experts = tier.find(kMiniExpertsNvfp4);
+        const auto form = mini_kv_form(selected_kv.precision);
+        const bool tail = opt.kv_host_tail_rows != 0U;
+        const bool advance = opt.decode_step.async_output(serve::decode_advance_enabled() && !tail && !draft_taps &&
+            form == kv::Form::bf16 && (!selected_kv.paged || serve::extended_decode_advance_enabled()) &&
+            !cohort->live_decode_weight_routes());
+        opt.decode_step.report(std::cerr, {served_tensors, form, attention_scan, opt.experts_nvfp4 && experts
+                ? std::string_view(experts->value) : "checkpoint",
+            serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
+            selected_kv.paged, tail, packed_decode, opt.block_scaled_moe_decode, wide_grouped_moe,
+            served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
+    }
+#endif
+    if constexpr (kServeHip) {
+        if (!cohort->live_decode_weight_routes()) {
+            const bool sp4_head = weights.head_storage == weight::kSP4TWeightStorage;
+            const bool sp4 = sp4_head && weights.storage == weight::kSP4TWeightStorage;
+            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : sp4_head ? "sp4t" : "bf16")
+                      << " reason=" << (profile::entry_declined(lowbit_head)
+                          ? profile::entry_decline_reason(lowbit_head) : weights.reason) << '\n';
+        }
+    }
+    ready_memory = mini_gpu::memory_info();
+    cohort->report_resident_memory();
+    serve::report_resident_budget(ready_memory, lanes, slot_cap, admitted_pretile_bytes,
+        window_programs.decline ? 0U : window_programs.bytes);
     std::cerr << "Inkling " << backend << " slots " << lanes << " context " << opt.context
               << " slots_requested " << requested << " slot_cap " << slot_cap << " slot_target " << opt.lane_target
               << " chunk_slot_floor " << chunk_slot_floor
@@ -531,24 +641,36 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << dense_policy.candidate_name()
+#if defined(__HIPCC__)
+              << " bf16_fixed_rows32 " << (dense_policy.hip_fixed_wmma() && core::fma_rows::bf16_fixed_rows32_enabled()
+                    ? "on" : "off")
+              << " bf16_fixed_register " << (dense_policy.hip_fixed_wmma() &&
+                    core::fma_rows::bf16_fixed_register_enabled() ? "on" : "off")
+#else
+              << " bf16_fixed_rows32 off"
+              << " bf16_fixed_register off"
+#endif
+              << " sp4_head_fixed_image " << (fixed_weight_image ? serve::kFixedWeightImageIdentity
+                    : serve::fixed_weight_image_requested() ? "declined" : "off")
               << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off
                     ? serve::ResidentDensePolicy::cuda_router_identity : "off")
               << " cuda_controller_split_k " << (serve::controller_fusion_enabled() &&
                     dense_policy.cuda_controller != serve::ResidentCudaControllerBand::off
                     ? serve::kCudaControllerIdentity : "off")
-              << " wide_moe " << (wide_grouped_moe.min_rows != 0U &&
-                                    std::min(rows, lanes) >= wide_grouped_moe.min_rows
-                  ? wide_grouped_moe.identity() : std::string_view("off"))
+              << " wide_moe " << (bound_grouped_moe.min_rows != 0U &&
+                                    std::min(rows, lanes) >= bound_grouped_moe.min_rows
+                  ? bound_grouped_moe.identity() : std::string_view("off"))
 #if defined(__HIPCC__)
-              << " wide_moe_target_min_rows " << wide_grouped_moe.min_rows
-              << " wide_moe_register_min_rows " << (wide_grouped_moe.register_wmma
+              << " decode_attention_wmma " << decode_wmma_identity
+              << " wide_moe_target_min_rows " << bound_grouped_moe.min_rows
+              << " wide_moe_register_min_rows " << (bound_grouped_moe.register_wmma
                   ? moe_core::grouped_microscaled::register_wmma::crossover() : 0U)
 #endif
               << " " << selected_kv.precision.identity()
               << " KV and history bytes per slot " << slot_bytes
-              << " slot budget free bytes " << admission_free
+              << " slot budget free bytes " << admission_memory.free
               << " resident_ready_bytes " << ready_memory.total - ready_memory.free
-              << " resident_slot_bytes " << slot_bytes * lanes
+              << " resident_slot_bytes " << admitted_footprint.reserved_bytes(lanes)
               << " paged_prefix_bytes " << (serve::paged_prefix_enabled() ? cohort->paged_prefix_budget() : 0U)
               << " profile " << mini_profile_name(opt.tier)
               << " moe_prefill " << moe_core::grouped_w4a4::identity(opt.moe_w4a4)
@@ -587,7 +709,7 @@ inline MiniServeCohort make_mini_device_cohort(
         for (auto* found : {&drafter, &drafters.block}) {
             if (lanes_bound || !found->enabled()) continue;
             const auto requested_source = spec::drafter_source_name(found->source);
-            *found = spec::decline_drafter(*found, "verify windows declined");
+            *found = {{}, spec::DrafterSource::rejected, "verify windows declined"};
             profile::record_decline({"serve-drafter", std::string(requested_source), "off",
                 profile::DeclineOrigin::backend, std::string(backend), found->reason}, std::cerr);
         }
@@ -606,6 +728,8 @@ inline MiniServeCohort make_mini_device_cohort(
                        : window_programs.decline ? "declined (" + std::string(window_programs.decline) + ")"
                                                  : std::string("off"))
                   << " window_program_bytes " << window_programs.bytes << '\n';
+        std::cerr << serve::chain_windows_receipt(serve::chain_windows_beside_cohort_requested(),
+                                                  window_programs.captures != 0U, window_programs.decline) << '\n';
         if (window_programs.decline)
             profile::record_decline({"STRIX_INKLING_WINDOW_PROGRAMS", "1", "0", profile::DeclineOrigin::backend, {},
                                      window_programs.decline},
@@ -615,11 +739,14 @@ inline MiniServeCohort make_mini_device_cohort(
     // prompt rows (CUDA either route, HIP the command line's route), the short ones on the HIP held-back route.
     const auto pieces = mini_serve_pieces(kServeHip, served_route);
     const std::filesystem::path scalar_assets[]{opt.checkpoint, drafter.path, drafters.block.path, opt.expert_affine4_dir};
-    auto scalar_depth_calibration = windows && lanes_bound && opt.tier == profile::Name::fast
+    auto scalar_depth_calibration = windows && lanes_bound &&
+        (profile::includes_fast(opt.tier) || cohort->wide_verify_plan().rows != 0U)
         ? serve::lane_depth_calibration(kVocabulary, "inkling2-mini-chain", device_binding.visible, scalar_assets,
             selected_kv.precision.identity() + ";" + lanes_name + ";" + std::to_string(opt.verify_rows) +
             ";" + std::to_string(packed_decode) + ";" + std::to_string(served_route) + ";" +
-            std::string(weights.storage.name) + ";" + std::string(weights.head_storage.name))
+            std::string(weights.storage.name) + ";" + std::string(weights.head_storage.name) +
+            (wide_verify.rows != 0U ? ";wide-tier=" + std::to_string(static_cast<unsigned>(opt.tier)) +
+                                      ";kv-page-rows=" + std::to_string(cohort->paged_kv_block_rows()) : ""))
         : nullptr;
     return {std::move(cohort), weights, std::move(projected_bias_dispatches), chunk_rows, pieces, served_route,
             admitted_lane_policy, std::move(selected_kv.precision), std::move(scalar_depth_calibration)};

@@ -133,10 +133,16 @@ void StepPlanner::plan(std::span<const StepLane> lanes, const StepLimits& limits
             if (room == 0 || !lane.eligible ||
                 (limits.members_per_forward != 0U &&
                  out.decode_lanes.size() + out.prompt.size() >= limits.members_per_forward)) return;
-            auto rows = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
+            const auto capacity = lane_rows(lane, whole_forward ? room : std::min<std::uint64_t>(room, unit));
+            auto rows = lane.fixed_prompt_rows == 0U ? capacity : lane.fixed_prompt_rows;
+            if (rows > capacity) return;
             if (rows == lane.prompt_remaining && rows != 0U) {
-                if (terminal == 0U) --rows;  // leave the score-producing row for a later step
-                else --terminal;
+                if (terminal == 0U) {
+                    if (lane.fixed_prompt_rows != 0U) return;
+                    --rows;  // leave the score-producing row for a later step
+                } else {
+                    --terminal;
+                }
             }
             if (rows == 0U) return;
             out.prompt.push_back({lane.lane, rows});

@@ -306,6 +306,14 @@ def route_receipt(stderr_bytes, what):
     return json.loads(found[0])
 
 
+def check_resident_step_digest(stderr_bytes, expected, what):
+    rows = re.findall(rb"^strix-resident-decode-step/v2 .*?$", stderr_bytes, re.M)
+    prefix = b"strix-resident-decode-step/v2 plan=resident-cuda-batched-step@2 digest="
+    bound = prefix + expected.encode("ascii") + b" phase=gate "
+    if len(rows) != 1 or not rows[0].startswith(bound):
+        raise GateError(f"{what}: expected one resident-cuda-batched-step@2 gate receipt with digest {expected}")
+
+
 def null_control_applied(receipt):
     control = receipt.get("null", {})
     return control.get("nudged", 0) > 0 or (control.get("order") and control.get("applications", 0) > 0)
@@ -1609,6 +1617,9 @@ def qual(a):
     witness_path = getattr(a, "null_control_witness", None)
     promotion_sha = None
     execution_pairs = set()
+    resident_step_digest = getattr(a, "resident_step_digest", None)
+    if resident_step_digest is not None and not re.fullmatch(r"[a-f0-9]{16}", resident_step_digest):
+        raise GateError("--resident-step-digest requires 16 lowercase hex digits")
     if promotion:
         if null_envelope is None:
             raise GateError("promotion requires a frozen null envelope")
@@ -1657,6 +1668,10 @@ def qual(a):
         def err(arm):
             with open(out / "log" / f"{case}.{arm}.stderr", "rb", opener=opener) as f:
                 return f.read()
+
+        if resident_step_digest is not None:
+            for arm in (a.cand, a.cand_free) if a.cand_free else (a.cand,):
+                check_resident_step_digest(err(arm), resident_step_digest, f"{case}.{arm}")
 
         validated, artifacts = {}, {arm: windows[case] for arm, windows in runs.items()}
         if plan is not None and _r4_strict(plan):
@@ -1883,6 +1898,9 @@ def qual(a):
         print("R4 DIAGNOSTIC ONLY (no qualification verdict)")
         print("\n".join(f"DIAGNOSTIC {line}" for line in pooled_line(p, limits).splitlines()))
         p.update(diagnostic_state=p["state"], state="NO VERDICT", **{"pass": False})
+    if resident_step_digest is not None:
+        p["resident_decode_step"] = {"plan": "resident-cuda-batched-step@2", "digest": resident_step_digest}
+        print(f"Resident decode step resident-cuda-batched-step@2 digest={resident_step_digest}")
     exit_code = 2 if diagnostic else EXIT[p["state"]]
     if a.json:
         doc = {"schema": "strix-fast-gate-v2/v1", "limits": limits, "ref": a.ref, "cand": a.cand, "null": a.null,
@@ -2356,6 +2374,7 @@ def main(argv=None):
     q.add_argument("--document-uncertainty", action="store_true", help="also report dNLL SE for the frozen plan's document clusters")
     q.add_argument("--r4-assess", metavar="ORIGINAL_NLLS", help="diagnostic only on stderr: JSON {content class: "
                    "[original reference NLLs]} (requires --classes and --manifest)")
+    q.add_argument("--resident-step-digest", help="pin the @2 composite digest in every candidate gate receipt")
     q.add_argument("--json")
     q.add_argument("--tier", default="fast", choices=sorted(TIERS), help="acceptance limits: fast (default, "
                    "the FAST gate v2 bars) or turbo (TURBO limits with hard per-window limits)")

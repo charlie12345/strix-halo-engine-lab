@@ -906,6 +906,65 @@ int main(int argc, char** argv) {
             }
             require(hipFree(big), "free");
         }
+        {  // STRIX_HIP_BF16_IMAGE_ALL_ROWS (forced on this thread): below the measured heights the producer's image and
+           // the routed entry's image pass take the K32 image tile (contiguous rows) or the packed schedule (pitched);
+           // every output is the FP32 rows' (enqueue_bf16_rows, switch off) bit for bit. Inkling visit heights 398 / 934.
+            for (const unsigned rows : {65U, 398U, 934U, 1000U}) {
+                for (const std::size_t pitch : {std::size_t{0}, std::size_t{ld} * 2U}) {
+                    const Bf16RowProjection pa{weights, N, out_a, true, pitch};
+                    const Bf16RowProjection pb{weights, N, out_b, true, pitch};
+                    const std::size_t n = std::size_t{rows} * K;
+                    std::vector<float> ha(std::size_t{rows} * N), hb(ha.size());
+                    const auto equal = [&] {
+                        require(hipDeviceSynchronize(), "sync");
+                        require(hipMemcpy(ha.data(), out_a, ha.size() * 4U, hipMemcpyDeviceToHost), "a");
+                        require(hipMemcpy(hb.data(), out_b, hb.size() * 4U, hipMemcpyDeviceToHost), "b");
+                        return std::memcmp(ha.data(), hb.data(), ha.size() * 4U) == 0;
+                    };
+                    require(hipMemset(out_a, 0xFF, std::size_t{rows} * N * 4U), "seed");
+                    require(hipMemset(out_b, 0xFF, std::size_t{rows} * N * 4U), "seed");
+                    require(rt::elements(n, rt::Bf16SigmoidProduct{a, gate, gated}, nullptr), "gate");
+                    fma_rows::image_tile_all_rows_override() = 0;
+                    require(fma_rows::enqueue_bf16_rows(gated, K, rows, {&pa, 1U}, kMaxOutputs, nullptr), "fp32 rows");
+                    fma_rows::image_tile_all_rows_override() = 1;
+                    const float* sources[2] = {a, gate};
+                    const auto plan = fma_rows::plan_bf16_rows_from_image(K, rows, {&pb, 1U}, kMaxOutputs, scratch, sources);
+                    const bool producer = plan.admitted();
+                    if (producer) {
+                        require(rt::elements(n, rt::Bf16SigmoidProductImage{a, gate, image}, nullptr), "gate image");
+                        require(fma_rows::enqueue_bf16_rows_from_image(plan, scratch, K, rows, {&pb, 1U}, kMaxOutputs,
+                                                                       nullptr),
+                                "from image");
+                    }
+                    const bool producer_same = producer && equal();
+                    require(hipMemset(out_b, 0xFF, std::size_t{rows} * N * 4U), "seed");
+                    bool used = false;
+                    strix::core::ImageLaunch launched{};
+                    require(fma_rows::enqueue_bf16_rows_routed(gated, K, rows, {&pb, 1U}, kMaxOutputs, scratch, nullptr,
+                                                               &used, nullptr, &launched),
+                            "routed forced");
+                    const bool routed_same = used && equal();
+                    fma_rows::image_tile_all_rows_override() = -1;
+                    const bool expect_packed = pitch != 0U;
+                    const bool same = producer_same && routed_same &&
+                                      (launched == strix::core::ImageLaunch::k64_packed) == expect_packed;
+                    std::cout << "all_rows rows " << rows << " pitch " << pitch << " producer " << producer
+                              << " routed " << used << " launch " << (expect_packed ? "k64_packed" : "k32_image") << ' '
+                              << (same ? "EXACT" : "DIFFER") << '\n';
+                    ok = ok && same;
+                }
+            }
+            {  // a few-rows height (64) keeps the FP32 rows even when forced: nothing routes, the plan is not admitted
+                fma_rows::image_tile_all_rows_override() = 1;
+                const Bf16RowProjection pb{weights, N, out_b, true, 0U};
+                const float* sources[2] = {a, gate};
+                const bool refused =
+                    !fma_rows::plan_bf16_rows_from_image(K, 64U, {&pb, 1U}, kMaxOutputs, scratch, sources).admitted();
+                fma_rows::image_tile_all_rows_override() = -1;
+                std::cout << "all_rows rows 64 refused " << refused << '\n';
+                ok = ok && refused;
+            }
+        }
         {  // review r20: the plan binds the descriptors and the image span it admitted. A consumer call with a substituted
            // descriptor at the same count (the output moved into the image) or a shorter view of the same image is
            // refused before any launch: the output rows and the image keep every byte.

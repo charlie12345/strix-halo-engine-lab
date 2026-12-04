@@ -28,14 +28,15 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
         envcfg::text(serve::kHipWideGroupedSwitch.data()),
         {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed});
     if (opt.wide_grouped_moe && !decision.grouped)
-        serve::report_hip_grouped_decision(decision, std::cerr);
+        serve::report_hip_moe_default(decision, serve::kHipWideGroupedSwitch, "fast-default",
+                                      profile::DeclineOrigin::backend, std::cerr);
     const bool wide = decision.grouped;
     if (wide && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
     if (wide && !packed)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
-    return make_mini_device_cohort(opt, bound, "HIP", 0U,
-                                  wide ? grouped : lowprec::GroupedDecodeCapability{});
+    return make_mini_device_cohort(opt, bound, "HIP", 0U, lowprec::bind_hip_grouped_fp16(
+        wide ? grouped : lowprec::GroupedDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
 }
 
 } // namespace strix::inkling2

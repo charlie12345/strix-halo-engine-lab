@@ -1,10 +1,13 @@
 #pragma once
 
+#include "strix/spec/draft/fixed_depth.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <map>
@@ -42,6 +45,7 @@ public:
         }
         add(std::min(one_pass, cap));
         add(cap);
+        if (const auto fixed = draft::fixed_depth(); fixed != 0U && fixed < cap) add(fixed);
         std::ranges::sort(arms_, {}, &Arm::depth);
     }
 
@@ -55,6 +59,12 @@ public:
     [[nodiscard]] Choice choose(bool probe, double min_gain = 1.0,
                                 std::uint32_t cap = std::numeric_limits<std::uint32_t>::max(),
                                 bool reprobe = true) const {
+        if (const auto fixed = draft::forced_fixed_depth(); fixed != 0U) {
+            // Forced fixed-K rounds: the deepest arm within K and the cap. Priced: K is one arm of the price below.
+            const auto within = std::ranges::upper_bound(arms_, std::min(fixed, cap), {}, &Arm::depth);
+            const auto& arm = *std::prev(within);  // arms_ always holds depth 0
+            return {arm.depth, false, arm.ms, 0.0};
+        }
         const auto end = std::ranges::upper_bound(arms_, cap, {}, &Arm::depth);
         const Arm* best = &arms_.front();
         for (auto it = arms_.begin(); it != end; ++it) {
@@ -138,6 +148,16 @@ public:
     [[nodiscard]] Choice choose(std::uint32_t width, std::span<const Candidate> candidates, bool probe) const {
         const double anchors = static_cast<double>(width);
         Choice best{{}, false, plain_ms_, anchors};
+        if (const auto fixed = draft::forced_fixed_depth(); fixed != 0U) {
+            // Forced fixed-K rounds: the deepest offered shape within K. Priced: the caller offers K, priced below.
+            const Candidate* pick = nullptr;
+            for (const auto& candidate : candidates)
+                if (candidate.shape.depth <= fixed && (!pick || candidate.shape.depth > pick->shape.depth))
+                    pick = &candidate;
+            if (!pick || pick->shape.depth == 0U) return best;
+            const auto price = drafts_.find(pick->shape);
+            return {pick->shape, false, price == drafts_.end() ? 0.0 : price->second.ms, pick->expected, 0.0};
+        }
         if (plain_ms_ == 0.0) return best;
         // Use the cheapest full-width geometry as a price for trying more
         // work at the same width. Partial-width grants need their own quote.

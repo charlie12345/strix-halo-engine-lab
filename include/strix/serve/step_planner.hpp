@@ -31,6 +31,7 @@ struct StepLane {
     unsigned overtakes = 0;               // times a younger prompt ran first (caller keeps the count)
     std::uint32_t max_prompt_rows = 0;    // per-lane cap for this step, 0 = none (a first token that must run alone = 1)
     bool eligible = true;                 // false: cannot run this step (an aged ineligible lane blocks the others)
+    std::uint32_t fixed_prompt_rows = 0;  // if nonzero, grant this entire piece or defer it
 };
 
 enum class PromptOrder : std::uint8_t {

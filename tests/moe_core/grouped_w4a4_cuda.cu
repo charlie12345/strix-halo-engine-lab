@@ -159,20 +159,23 @@ struct Expert {
 
 void check_tiles(gw::Args args, float* output, const std::vector<float>& incumbent, std::vector<float>& result) {
     const auto bytes = incumbent.size() * sizeof(float);
+    const auto compare = [&](gw::Tile tile) {
+        args.tile = tile;
+        if (!gw::fits(args)) return;
+        args.adaptive_decode_rows = args.terms == 1U &&
+            ((tile.outputs == gw::kTileOutputs && tile.stages == gw::decode_tile_stages(tile.rows)) ||
+             tile.input_panels == 2U);
+        CK(cudaMemset(output, 0xff, bytes));
+        CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
+        CK(cudaMemcpy(result.data(), output, bytes, cudaMemcpyDeviceToHost));
+        check(std::memcmp(incumbent.data(), result.data(), bytes) == 0, "tile schedule preserves projection bits");
+    };
     for (unsigned rows : {16U, 32U, 64U, 128U}) {
-        for (unsigned outputs : {64U, 128U}) {
-            for (unsigned stages : {2U, 3U, 4U}) {
-                args.tile = {rows, outputs, stages};
-                if (!gw::valid_tile(args.tile)) continue;
-                args.adaptive_decode_rows = args.terms == 1U && outputs == gw::kTileOutputs &&
-                                            stages == gw::decode_tile_stages(rows);
-                CK(cudaMemset(output, 0xff, bytes));
-                CK(strix::cuda::core::grouped_w4a4::launch(args, nullptr));
-                CK(cudaMemcpy(result.data(), output, bytes, cudaMemcpyDeviceToHost));
-                check(std::memcmp(incumbent.data(), result.data(), bytes) == 0, "tile schedule preserves projection bits");
-            }
-        }
+        for (unsigned outputs : {64U, 128U})
+            for (unsigned stages : {2U, 3U, 4U}) compare({rows, outputs, stages});
     }
+    if (args.terms == 1U)
+        for (unsigned rows : {16U, 64U, 128U}) compare(gw::narrow_decode_tile(rows, false));
 }
 
 void correctness(std::mt19937& rng) {
@@ -366,8 +369,10 @@ void correctness(std::mt19937& rng) {
             targs.tiles.rebase_to = activated;
             targs.store_bf16_activation = true;
             targs.adaptive_decode_rows = true;
-            for (const unsigned block_rows : {16U, 32U, 64U, 128U}) {
-                targs.tile = {block_rows, gw::kTileOutputs, gw::decode_tile_stages(block_rows)};
+            constexpr gw::Tile gate_tiles[] = {{16U, 128U, 2U}, {32U, 128U, 2U}, {64U, 128U, 3U}, {128U, 128U, 4U},
+                gw::narrow_decode_tile(16U, true), gw::narrow_decode_tile(64U, true), gw::narrow_decode_tile(128U, true)};
+            for (const auto tile : gate_tiles) {
+                targs.tile = tile;
                 CK(cudaMemset(activated, 0xff, bytes));
                 CK(strix::cuda::core::grouped_w4a4::launch(targs, nullptr));
                 CK(cudaMemcpy(candidate.data(), activated, bytes, cudaMemcpyDeviceToHost));

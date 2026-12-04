@@ -131,10 +131,7 @@ controller_gate_blend(const __grid_constant__ plan::Args a) {
     }
 }
 
-}  // namespace
-
-cudaError_t enqueue_controller_block_wide(const plan::Args& a, cudaStream_t stream) {
-    if (!controller_block_wide_admits(a)) return cudaErrorInvalidValue;
+cudaError_t enqueue_controller_panel(const plan::Args& a, cudaStream_t stream) {
     const unsigned tiles = (a.rows + kRows - 1U) / kRows;
     auto error = launch_pdl(controller_operand_norms, dim3(a.rows, 2U), plan::kThreads, stream, a);
     if (error != cudaSuccess) return error;
@@ -146,6 +143,17 @@ cudaError_t enqueue_controller_block_wide(const plan::Args& a, cudaStream_t stre
     if (error != cudaSuccess) return error;
     const GroupedView rows{a.rows, 1U, kWidth, kWidth, kWidth};
     return rmsnorm_bf16(a.scratch, rows, a.scale, a.output, rows, a.norm_epsilon, stream);
+}
+
+}  // namespace
+
+cudaError_t enqueue_controller_block_wide(const plan::Args& args, cudaStream_t stream) {
+    if (!controller_block_wide_admits(args)) return cudaErrorInvalidValue;
+    for (unsigned first = 0U; first < args.rows; first += kControllerWideMaxRows) {
+        const auto error = enqueue_controller_panel(controller_block_panel(args, first), stream);
+        if (error != cudaSuccess) return error;
+    }
+    return cudaSuccess;
 }
 
 }  // namespace strix::cuda_core

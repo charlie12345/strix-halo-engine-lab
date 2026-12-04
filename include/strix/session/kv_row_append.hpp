@@ -7,6 +7,7 @@
 #include "strix/kv_storage.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/kv_capacity.hpp"
+#include "strix/session/staged_commit_counters.hpp"
 
 #include <algorithm>
 #include <array>
@@ -872,6 +873,7 @@ public:
     void publish_resident_tape(unsigned keep) {
         if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
             throw std::invalid_argument("invalid resident taped prefix");
+        staged_commit_counters().count_resident_tape(keep, pending_->rows);
         committed_ += keep;
         pending_.reset();
     }
@@ -884,11 +886,14 @@ public:
         validate_staged_prefix(keep);
         const auto first = committed_;
         const bool replay_prefix = staged_prefix_needs_replay(keep);
+        staged_commit_counters().count(keep, pending_->rows, pending_->taped);
         try {
             if (copy_staged_prefix(backend, keep)) backend.finish();
             pending_.reset();
             if (replay_prefix) {
+                const auto replay_begin = std::chrono::steady_clock::now();
                 replay(keep);
+                staged_commit_counters().add_replay(std::chrono::steady_clock::now() - replay_begin);
                 if (committed_ != first + keep || staged())
                     throw std::logic_error("resident replay did not publish the requested prefix");
             } else {
@@ -948,6 +953,7 @@ public:
                         replay(state, prefix.tokens.first(kept));
                     });
                 } else {
+                    staged_commit_counters().count(prefix.keep, state.pending_->rows, state.pending_->taped);
                     state.committed_ += prefix.keep;
                     state.pending_.reset();
                 }
@@ -1156,9 +1162,9 @@ public:
     using Copy = std::function<void(std::span<const std::uint8_t>, std::span<std::uint8_t>)>;
     using Snapshot = std::vector<typename Pages::Snapshot>;
 
-    ResidentRowPages(const Plan& plan, Upload upload, Copy copy)
+    ResidentRowPages(const Plan& plan, Upload upload, Copy copy, bool coalesce_uploads = false)
         : plan_(plan), upload_(std::move(upload)), copy_(std::move(copy)), directory_(plan.page_entries()),
-          host_(plan.page_entries()) {
+          host_(plan.page_entries()), coalesce_uploads_(coalesce_uploads) {
         if (!upload_) throw std::invalid_argument("missing resident KV table upload");
         groups_.reserve(plan.page_groups().size());
         for (const auto& geometry : plan.page_groups()) {
@@ -1217,8 +1223,9 @@ public:
                 detach(group, geometry, old_count, slot, before_wrap);
                 detach(group, geometry, old_count, 0U, std::min(rows - before_wrap, slot));
             }
-            publish(group, geometry);
+            if (!coalesce_uploads_) publish(group, geometry);
         }
+        if (coalesce_uploads_) publish_dirty(geometries);
         mapped_through_ = std::max(mapped_through_, needed);
     }
 
@@ -1321,6 +1328,32 @@ private:
         group.dirty_end = 0U;
     }
 
+    void publish_dirty(std::span<const RowPageGroup> geometries) {
+        std::size_t first = host_.size(), end = 0U, payload = 0U;
+        for (std::size_t i = 0; i < groups_.size(); ++i) {
+            const auto& group = groups_[i];
+            if (group.dirty == no_dirty) continue;
+            const auto offset = geometries[i].directory_offset;
+            first = std::min(first, offset + group.dirty);
+            end = std::max(end, offset + group.dirty_end);
+            payload += group.dirty_end - group.dirty;
+        }
+        if (payload == 0U) return;
+        const auto count = end - first;
+        // The hole may include the rest of a long-context directory. Bound
+        // extra traffic by the payload plus one small directory cache line.
+        constexpr std::size_t padding_entries = 64U / sizeof(std::uintptr_t);
+        if (count - payload > std::max(payload, padding_entries)) {
+            for (std::size_t i = 0; i < groups_.size(); ++i) publish(groups_[i], geometries[i]);
+            return;
+        }
+        upload_(std::span(host_).subspan(first, count), directory_.span().subspan(first, count));
+        for (auto& group : groups_) {
+            group.dirty = no_dirty;
+            group.dirty_end = 0U;
+        }
+    }
+
     void detach(Group& group, const RowPageGroup& geometry, std::size_t old_count, unsigned slot, unsigned rows) {
         if (rows == 0U) return;
         const auto limit = std::min(old_count, std::size_t{1U + (slot + rows - 1U) / geometry.block_rows});
@@ -1335,6 +1368,7 @@ private:
     Copy copy_;
     Buffer<std::uintptr_t> directory_;
     std::vector<std::uintptr_t> host_;
+    const bool coalesce_uploads_;
     std::vector<Group> groups_;
     unsigned mapped_through_ = 0U;
     bool has_shared_pages_ = false;
@@ -1359,13 +1393,14 @@ public:
     using PageCopy = typename ResidentRowPages<Plan, Buffer>::Copy;
     using PageSnapshot = typename ResidentRowPages<Plan, Buffer>::Snapshot;
 
-    explicit ResidentRowSlot(const Plan& plan, PageUpload upload = {}, PageCopy copy = {})
+    explicit ResidentRowSlot(const Plan& plan, PageUpload upload = {}, PageCopy copy = {},
+                             bool coalesce_page_uploads = false)
         : plan_(plan), keys_(plan.paged() ? 0U : cache_buffer_elements<std::uint16_t>(plan.kv_elements_per_plane())),
           values_(keys_.span().size()),
           host_keys_(cache_buffer_elements<std::uint16_t>(plan.host_kv_elements_per_plane())),
           host_values_(host_keys_.span().size()),
           histories_(cache_buffer_elements<float>(plan.convolution_elements())) {
-        if (plan_.paged()) pages_.emplace(plan_, std::move(upload), std::move(copy));
+        if (plan_.paged()) pages_.emplace(plan_, std::move(upload), std::move(copy), coalesce_page_uploads);
     }
 
     void release_pages() {

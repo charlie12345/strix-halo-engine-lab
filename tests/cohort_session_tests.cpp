@@ -1,7 +1,11 @@
+#include "strix/device/gate.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/cohort_passes.hpp"
+#include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,6 +18,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -46,7 +51,8 @@ public:
     std::uint32_t lanes() const override { return static_cast<std::uint32_t>(contexts.size()); }
     std::uint32_t rows_per_forward() const override { return pass_rows_; }
     std::uint32_t rows_per_round() const override { return lanes(); }
-    std::uint32_t max_positions() const override { return 32; }
+    std::uint32_t max_positions() const override { return reject_startup ? 4096U : 32U; }
+    std::uint32_t max_window(std::uint32_t) const override { return reject_startup ? pass_rows_ : 1U; }
     sv::PromptPieceRule prompt_piece_rule() const override { return {1U, 0U}; }
     sv::PrefillGroupCapacity prompt_group_capacity() const override {
         return group_prefill ? sv::PrefillGroupCapacity{.members = lanes(), .rows = std::max(32U, 4U * lanes()),
@@ -60,6 +66,10 @@ public:
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool first) override {
         backend_contract(pending.empty(), "prefill overlaps an uncommitted batch");
+        if (reject_startup && ids.size() > 32U) {
+            ++startup_attempts;
+            throw std::invalid_argument("startup rehearsal rejected by fixture");
+        }
         auto& context = contexts.at(lane);
         if (first) { context.clear(); ++starts; }
         context.insert(context.end(), ids.begin(), ids.end());
@@ -143,7 +153,8 @@ public:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> pending;
     std::size_t max_groups = 0, starts = 0, releases = 0, prefill_rows = 0, logit_reads = 0;
     bool sampled = false, retain = false, group_prefill = false, record_routes = false;
-    std::uint32_t group_calls = 0;
+    bool reject_startup = false;
+    std::uint32_t group_calls = 0, startup_attempts = 0;
     unsigned max_passes = 0;
     std::array<float, 3> logits{-4.0F, 3.0F, 2.0F};
 private:
@@ -314,6 +325,38 @@ void exercise_session() {
     auto valid = queue.submit(valid_job);
     drain_owner(runtime, queue);
     check(drain(valid) == solo(valid_job) && runtime.live() == 0, "admission refusal leaked a lease");
+}
+
+void exercise_startup_owner() {
+    for (const bool exact : {false, true}) {
+        Backend backend(1U, 8U);
+        backend.reject_startup = true;
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.exact_schedule = exact;
+        config.context_draft = false;
+        config.prompt_slice = 64U;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.startup_depth_calibration =
+            sv::lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "owner");
+        const auto expected = exact ? 0U : 1U;
+        sv::CohortSessionHooks hooks;
+        hooks.prepare = [&](const sv::GenerationJob&, sv::CohortRequest&) {
+            check(backend.startup_attempts == expected && backend.releases >= expected,
+                  "owner retires the startup lane before preparing the first request");
+        };
+        sv::CohortSession session(queue, backend, config, std::move(hooks));
+        check(backend.startup_attempts == expected && backend.releases >= expected,
+              "session completes startup calibration before the listener");
+        for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
+            const auto request = job({11U, 12U, 13U}, 1U);
+            auto ticket = queue.submit(request);
+            check(ticket != nullptr, "queue accepted the first request");
+            drain_owner(session.runtime(), queue);
+            check(drain(ticket) == solo(request), "startup fallback preserves the requested target ID");
+        }
+        check(backend.startup_attempts == expected, "owner tries startup calibration once in FAST and skips in EXACT");
+    }
 }
 // The receipt split on a controlled decoder clock: every clock read advances 1 ms. The decoder's own event times
 // (submit, first id, done) reach the finished hook; the receipt must report prefill_ms = first - submit and
@@ -907,9 +950,195 @@ void exercise_token_cli() {
     check(receipt.find("finish_reason")->as_string() == "length", "token CLI preserves the finish reason");
 }
 
-int main() {
+void exercise_staged_ticket() {
+    sv::GenerationTicket ticket;
+    bool done = false;
+    const std::array<std::uint32_t, 3> start{1U, 2U, 3U};
+    check(ticket.publish_decode(4U, start), "raw ticket accepted");
+    check(ticket.wait_admission(std::chrono::milliseconds(0)), "raw ticket wakes admission waiter");
+    check(ticket.progress() == sv::GenerationProgress{sv::GenerationPhase::decode, 4U, 0U, 4U},
+          "raw IDs and progress published together");
+    std::vector<std::uint32_t> expected(start.begin(), start.end());
+    for (std::uint32_t id = 4U; id <= 25U; ++id) {
+        check(ticket.publish_decode(4U, std::span(&id, 1U)), "slow raw reader accepted");
+        expected.push_back(id);
+    }
+    const std::uint32_t final = 26U;
+    ticket.cancel();
+    check(!ticket.publish(std::span(&final, 1U)), "raw ticket still reports cancellation");
+    expected.push_back(final);
+    ticket.finish({});
+    check(ticket.wait(std::chrono::milliseconds(0), done) == expected && done,
+          "inline, spill and terminal bits preserve order");
+}
+
+void exercise_output_callback() {
+    Backend backend;
+    sv::GenerationQueue queue;
+    sv::CohortConfig config;
+    config.context_draft = false;
+    sv::CohortSession session(queue, backend, config);
+    auto request = job({11U, 12U}, 10U);
+    const auto expected = solo(request);
+    request.output = std::make_shared<sv::GenerationOutput>();
+    unsigned calls = 0;
+    request.output->consume_tokens = [&](std::span<const std::uint32_t> ids) {
+        check(ids.size() == 1U && ids.front() == expected.at(calls), "family callback sees committed IDs");
+        return ++calls < 3U;
+    };
+    const auto ticket = queue.submit(std::move(request));
+    drain_owner(session.runtime(), queue);
+    check(drain(ticket) == std::vector(expected.begin(), expected.begin() + 3) && calls == 3U,
+          "family callback can stop a cohort request");
+}
+
+class BenchmarkBackend final : public sv::CohortBackend {
+public:
+    explicit BenchmarkBackend(std::uint32_t width) : width_(width), first_picks_(width) {}
+    std::uint32_t lanes() const override { return width_; }
+    std::uint32_t rows_per_forward() const override { return width_; }
+    std::uint32_t max_positions() const override { return 8192; }
+    bool prefill_emits_first() const override { return true; }
+    sv::PrefillGroupCapacity prompt_group_capacity() const override {
+        return {.members = width_, .rows = 2U * width_, .reason = "benchmark"};
+    }
+    void prefill_group(std::span<const sv::CohortPrompt> members) override {
+        for (const auto& member : members) prefill(member.lane, member.tokens, member.first);
+    }
+    std::uint32_t prefill_top(std::uint32_t lane) override { return first_picks_.at(lane); }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> ids, bool) override {
+        first_picks_.at(lane) = (5U * ids.back() + 7U) % 251U;
+    }
+    void verify(std::span<const sv::CohortGroup> groups, std::span<const std::uint32_t> ids,
+                std::span<std::uint32_t> top) override {
+        check(groups.size() == width_, "benchmark keeps its steady width");
+        for (std::size_t k = 0; k < groups.size(); ++k) top[k] = (5U * ids[k] + 7U) % 251U;
+    }
+    void commit(std::span<const std::uint32_t>) override {}
+    void release(std::uint32_t) override {}
+private:
+    std::uint32_t width_;
+    std::vector<std::uint32_t> first_picks_;
+};
+
+void benchmark_steps() {
+    using Clock = std::chrono::steady_clock;
+    constexpr unsigned steps = 768;
+    for (const std::uint32_t width : {8U, 32U, 64U}) {
+        BenchmarkBackend backend(width);
+        sv::GenerationQueue queue;
+        sv::CohortConfig config;
+        config.context_draft = false;
+        config.max_draft = 0U;
+        config.prompt_slice = 4U * width;
+        config.prompt_group.max_members = width;
+        config.exact_schedule = true;
+        sv::CohortSessionHooks hooks;
+        hooks.arrival_gather = std::chrono::microseconds::zero();
+        sv::CohortSession session(queue, backend, config, hooks);
+        std::vector<std::shared_ptr<sv::GenerationTicket>> tickets;
+        for (std::uint32_t k = 0; k < width; ++k)
+            tickets.push_back(queue.submit(job({101U, k}, steps + 1U)));
+        session.runtime().step(false);
+        check(session.runtime().live() == width, "benchmark admitted its full width");
+        // Grouped prefill publishes the first pick. Drain it before the timed steady decode.
+        std::vector<std::uint32_t> previous(width);
+        for (std::size_t k = 0; k < tickets.size(); ++k) {
+            bool done = false;
+            const auto warm = tickets[k]->wait(std::chrono::milliseconds(0), done);
+            check(warm.size() == 1U && !done, "benchmark warmup width");
+            previous[k] = warm.front();
+        }
+        Clock::duration owner{};
+        std::uint64_t digest = 0;
+        for (unsigned step = 0; step < steps; ++step) {
+            const auto begin = Clock::now();
+            session.runtime().step(false);
+            if (step + 1U < steps) owner += Clock::now() - begin;
+            for (std::size_t k = 0; k < tickets.size(); ++k) {
+                bool done = false;
+                const auto ids = tickets[k]->wait(std::chrono::milliseconds(0), done);
+                previous[k] = (5U * previous[k] + 7U) % 251U;
+                check(ids.size() == 1U && ids.front() == previous[k] && done == (step + 1U == steps),
+                      "benchmark ID, ordering and finish parity");
+                digest = 1099511628211ULL * digest + ids.front();
+            }
+        }
+        std::cout << "lanes=" << width << " steps=" << steps - 1U << " host_ms_per_step="
+                  << std::chrono::duration<double, std::milli>(owner).count() / (steps - 1U)
+                  << " digest=" << digest << " pipeline=" << sv::host_pipeline_enabled() << '\n';
+    }
+}
+
+// STRIX_SERVE_STEP_BUDGET aggregate: host intervals per bucket, inter-turn gap, wait hook only inside a step scope.
+void exercise_step_budget() {
+    sv::StepBudget budget(3U);
+    const auto row = [](std::int64_t t0, std::uint64_t prompt_rows) {
+        sv::CohortHostStep s;
+        s.turn_start = t0;
+        s.step_start = t0 + 100;
+        s.admission_end = t0 + 300;
+        s.proposal_start = t0 + 300;
+        s.proposal_end = t0 + 400;
+        s.plan_end = t0 + 450;
+        s.verify_start = t0 + 450;
+        s.first_submit = t0 + 500;
+        s.verify_end = t0 + 2500;
+        s.readback_ns = 1500;
+        s.decision_end = t0 + 2600;
+        s.commit_end = t0 + 2700;
+        s.output_start = t0 + 2700;
+        s.output_end = t0 + 2900;
+        s.step_end = t0 + 2950;
+        s.turn_end = t0 + 3000;
+        s.prompt_rows = prompt_rows;
+        s.rows = 64U;
+        s.lanes = 64U;
+        return s;
+    };
+    budget.add(row(1000, 0U));
+    budget.add(row(5000, 0U));
+    budget.add(row(9000, 0U));  // the third row flushes the window (every = 3)
+    check(budget.bucket(false).steps == 0U, "step budget: window cleared after its line");
+    budget.add(row(13000, 0U));
+    budget.add(row(17000, 8U));
+    const auto& d = budget.bucket(false);
+    const auto& p = budget.bucket(true);
+    using B = sv::StepBudgetBucket;
+    check(d.steps == 1U && p.steps == 1U, "step budget: prompt and decode steps in separate buckets");
+    check(d.ns[B::inter_turn] == 1000 && p.ns[B::inter_turn] == 1000, "step budget: gap from the previous turn end");
+    check(d.ns[B::submit_lead] == 50 && d.ns[B::verify_host] == 2000 && d.ns[B::wait] == 1500 &&
+          d.ns[B::output] == 200 && d.ns[B::finish] == 50 && d.ns[B::turn] == 3000, "step budget: host intervals");
+    const auto text = budget.line();
+    check(text.find("decode.verify_host_us=2.0") != std::string::npos && text.find("prompt.steps=1") != std::string::npos,
+          "step budget: line fields");
+    budget.idle_turn();
+    budget.flush();
+    budget.add(row(30000, 0U));
+    check(budget.bucket(false).ns[B::inter_turn] == 0, "step budget: an idle turn restarts the gap");
+    int idle = 0;
+    budget.hooks() = {&idle, [](void* c) { ++*static_cast<int*>(c); }, nullptr};
+    { const sv::CohortHostTimingScope::ReplyWait outside; }
+    {
+        const sv::StepBudget::Scope scope(&budget);
+        check(sv::StepBudget::active() == &budget && budget.step_id() == 1U, "step budget: scope names the step");
+        { const sv::CohortHostTimingScope::ReplyWait inside; }
+    }
+    { const sv::CohortHostTimingScope::ReplyWait after; }
+    check(idle == 1 && sv::StepBudget::active() == nullptr && sv::StepWaitHook::mark == nullptr,
+          "step budget: the wait hook runs only inside a step");
+}
+
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--bench-host-step") {
+            benchmark_steps();
+            return 0;
+        }
+        exercise_staged_ticket();
+        exercise_output_callback();
         exercise_session();
+        exercise_startup_owner();
         exercise_wide_session();
         exercise_token_cli();
         exercise_receipt_split();
@@ -921,6 +1150,7 @@ int main() {
         exercise_group_capabilities();
         exercise_arrival_gather();
         exercise_compatibility();
+        exercise_step_budget();
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";
         return 0;
     } catch (const std::exception& error) {

@@ -8,6 +8,7 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_replay.hpp"
 #include "strix/state/lane_view.hpp"
+#include "strix/serve/resident_decode_step.hpp"
 
 #include <array>
 #include <cstddef>
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -80,6 +82,118 @@ void width_classes() {
     const ex::CohortProgramPolicy classes{true, Mode::classes};
     CHECK(off.width(4, 32) == 0U && classes.width(3, 32) == 4U && ex::CohortProgramPolicy{}.width(3, 32) == 3U);
     CHECK(classes.width(5, 6) == 5U && classes.width(7, 6) == 0U);
+}
+
+void resident_decode_step() {
+    using strix::profile::Name;
+    using strix::serve::ResidentDecodeStepPlan;
+    using strix::serve::ResidentDecodeStepSettings;
+    const auto on = [](const char* key) -> const char* {
+        return std::string_view(key) == strix::serve::kResidentDecodeStepControl ? "1" : nullptr;
+    };
+    const ResidentDecodeStepSettings settings{"group", "block", "coda", "head", "attention", "draft", "pack", "split"};
+    const auto exact = ResidentDecodeStepPlan::resolve(Name::standard, true, on);
+    const auto hip = ResidentDecodeStepPlan::resolve(Name::fast, false, on);
+    CHECK(!exact.enabled && !hip.enabled);
+    CHECK(!exact.packed_decode(false) && !hip.packed_decode(false));
+    CHECK(exact.programs({}).decode_width(47U, 64U) == 47U);
+    const auto fast = ResidentDecodeStepPlan::resolve(Name::fast, true, on);
+    const auto fast_env = fast.bind(on, settings);
+    CHECK(fast.enabled && fast.moe && fast.attention && fast.draft && !fast.block_scaled());
+    CHECK(fast.packed_decode(false));
+    CHECK(std::string_view(fast_env("group")) == "all" && std::string_view(fast_env("block")) == "0");
+    CHECK(std::string_view(fast_env("head")) == "w8a8" && std::string_view(fast_env("split")) == "1");
+    CHECK(fast_env("coda") == nullptr);
+    const auto programs = fast.programs({});
+    for (unsigned rows : {1U, 8U, 32U, 64U, 128U, 256U, 512U})
+        CHECK(programs.decode_width(rows, 512U) == rows);
+    CHECK(programs.decode_width(47U, 64U) == 64U && programs.decode_width(65U, 512U) == 128U);
+    CHECK(programs.decode_width(47U, 63U) == 47U && programs.decode_width(513U, 512U) == 0U);
+    CHECK(programs.capture_decode_output(47U, 64U, true) && !programs.capture_decode_output(47U, 64U, false));
+    CHECK(programs.capture_decode_output(32U, 32U, false) && !programs.capture_decode_output(0U, 32U, true));
+
+    // A bucket key has two output consumers. Fill and drain reuse each one, even when the head
+    // uses the current TURBO A16 route and the epilogue has to execute after the graph.
+    for (unsigned rows = 1U; rows <= 512U; ++rows) {
+        const auto width = programs.decode_width(rows, 512U);
+        for (const bool tensor : {false, true}) {
+            const auto greedy = programs.decode_key(rows, width, tensor, false, false, false, true);
+            const auto scored = programs.decode_key(rows, width, tensor, false, true, false, false);
+            CHECK(greedy == programs.decode_key(width, width, tensor, false, false, false, false));
+            CHECK(scored == programs.decode_key(width, width, tensor, false, true, false, false));
+            CHECK(greedy.epilogue == ex::CohortEpilogue::picks && scored.epilogue == ex::CohortEpilogue::scores);
+            CHECK(greedy.capture_output == (tensor || width == 1U));
+        }
+    }
+    CHECK(programs.last_warm_bucket(33U, 64U) == 64U && programs.last_warm_bucket(64U, 16U) == 16U);
+    CHECK(programs.last_warm_bucket(5U, 6U) == 6U && hip.programs({}).last_warm_bucket(16U, 16U) == 0U);
+    const auto baseline = exact.programs({.capture_output = true});
+    CHECK(baseline.decode_key(4U, 4U, false, true, false, false, false) !=
+          baseline.decode_key(3U, 4U, false, true, false, false, false));
+
+    std::ostringstream conflicts;
+    const auto conflicting = [&](const char* key) -> const char* {
+        return std::string_view(key) == "head" ? "0" : on(key);
+    };
+    CHECK(std::string_view(fast.bind(conflicting, settings, &conflicts)("head")) == "w8a8");
+    CHECK(conflicts.str().find("lever=head requested=0 effective=w8a8 origin=conflict") != std::string::npos);
+
+    strix::serve::ResidentDecodeStepMembers members{};
+    members.scan = "contiguous-row-block64-split-bf16@2";
+    members.expert_bank = "checkpoint";
+    members.tensors.head = strix::lowprec::TensorWeight::int8_row;
+    members.tensors.head_activation = strix::lowprec::TensorActivationPolicy::fixed_int8;
+    members.tensors.qkvr = members.tensors.wo = strix::lowprec::TensorWeight::e4m3_row;
+    members.tensors.cuda_attention = true;
+    members.tensors.attention_activation = strix::lowprec::TensorActivationPolicy::fixed_bf16;
+    members.graphs = members.async = members.paged = true;
+    members.kv_form = strix::kv::Form::bf16;
+    std::ostringstream config, gate, ablation, inactive;
+    fast.report(config, members, "config");
+    fast.report(gate, members, "gate");
+    const auto digest = [](const std::string& receipt) {
+        const auto offset = receipt.find("digest=");
+        return offset == std::string::npos ? std::string{} : receipt.substr(offset + 7U, 16U);
+    };
+    CHECK(config.str().starts_with("strix-resident-decode-step/v2 plan=resident-cuda-batched-step@2"));
+    CHECK(!digest(config.str()).empty() && digest(config.str()) == digest(gate.str()));
+    CHECK(config.str().find("head=resident-int8-head-cuda-fixed-w8a8@1") != std::string::npos);
+    CHECK(config.str().find("attention_activation=bf16") != std::string::npos);
+    members.scan = "ordered-four-rows@1";
+    fast.report(ablation, members, "config");
+    CHECK(digest(config.str()) != digest(ablation.str()));
+    exact.report(inactive, members, "config");
+    hip.report(inactive, members, "config");
+    CHECK(inactive.str().empty());
+
+    const auto turbo = ResidentDecodeStepPlan::resolve(Name::turbo, true, on);
+    const auto turbo_env = turbo.bind(on, settings);
+    CHECK(turbo.block_scaled() && std::string_view(turbo_env("group")) == "0");
+    CHECK(std::string_view(turbo_env("block")) == "1" && std::string_view(turbo_env("coda")) == "optimal21");
+    CHECK(std::string_view(turbo_env("head")) == "w8a8");
+    using namespace strix::session::kv_precision;
+    Request request;
+    set(request, "nvfp4");
+    CHECK(fast.paged_default({}) && !fast.paged_default(request) && turbo.paged_default(request));
+    Resolution kv;
+    kv.precision = Precision::nvfp4;
+    kv.source = Source::explicit_option;
+    CHECK(throws([&] { fast.bind_kv(kv, true); }) && !turbo.compact_kv(kv, false));
+    turbo.bind_kv(kv, true);
+    CHECK(kv.form == strix::kv::name(strix::kv::Form::nvfp4_g16_paged));
+
+    const auto diagnose = [&](const char* key) -> const char* {
+        const std::string_view name = key;
+        if (name == "STRIX_RESIDENT_DECODE_STEP_GRAPHS" || name == "STRIX_RESIDENT_DECODE_STEP_ASYNC" ||
+            name == "STRIX_RESIDENT_DECODE_STEP_DRAFT" || name == "STRIX_RESIDENT_DECODE_STEP_MOE") return "0";
+        return on(key);
+    };
+    const auto diagnostic = ResidentDecodeStepPlan::resolve(Name::turbo, true, diagnose);
+    CHECK(!diagnostic.programs({}).enabled && !diagnostic.target_graphs(true) && !diagnostic.async_output(true));
+    CHECK(!diagnostic.block_scaled() && diagnostic.head && diagnostic.attention);
+    CHECK(std::string_view(diagnostic.bind(on, settings)("draft")) == "0");
+    // STEP_MOE=0 is the packed control: the plan binds the grouped setting to "0" (never a default or switch image).
+    CHECK(std::string_view(diagnostic.bind(on, settings)("group")) == "0");
 }
 
 void step_block() {
@@ -368,6 +482,7 @@ void wide_mixed_graph_rows() {
 
 int main() {
     width_classes();
+    resident_decode_step();
     step_block();
     lane_resolution();
     width_policy();

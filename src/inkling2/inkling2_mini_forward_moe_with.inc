@@ -2,7 +2,10 @@
         if (cold_load_) cold_load_(visit.physical_layer);
         namespace route = moe_core::device_grouped;
         const auto rows = rows_of(input);
-        const auto count = route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
+        // Descriptors launched for this chunk: the 64-row plan bound where STRIX_MOE_CUDA_PLAN_TILE cuts it (CUDA only).
+        const auto count = kBackendHip ? route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile)
+                                       : moe_core::grouped_plan_tile::chunk_capacity(moe_core::grouped_plan_tile::process_mode(),
+                                             rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
         const auto assignments = std::size_t{max_rows_} * kExpertsPerToken;
         auto bits = route_data_->span();
         const auto take = [&](std::size_t size) {
@@ -35,6 +38,7 @@
         route::Output planned{
             values.last(assignments).data(), combine, descriptors_->data(), descriptors_->data() + tiles_,
             tile_count, flags_.data() + kLogicalVisits + visit.logical_layer * route_flag_rows_, block_scaled_decode ? tiles_ : count,
+            route::prefill_publication(chunk_kind_ == MiniAppendKind::prefill),
         };
         const auto router = weights_.bf16(mini_layer_parameter(layer, "mlp.gate.weight"));
         const auto bias = weights_.f32(mini_layer_parameter(layer, "mlp.gate.bias"));
@@ -64,13 +68,21 @@
         const auto matrices = matrices_.span().subspan(std::size_t{image_layer} * kExperts, kExperts);
         const bool decode = integer_kind_ == MiniAppendKind::decode;
         const bool prefill_phase = chunk_kind_ == MiniAppendKind::prefill;
-        const bool grouped_decode = block_scaled_decode ||
-            (wide_grouped_decode_.uses_target_phase(decode, prefill_phase) &&
-             wide_grouped_decode_.admits(rows, format));
+        const bool incumbent_grouped = block_scaled_decode ||
+            wide_grouped_decode_.admits_target(rows, format, decode, prefill_phase);
 #if defined(__HIPCC__)
+        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
+        const auto program = mini_grouped::bind_pretile_program<MiniMoeConfig>(
+            moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_grouped_decode_.register_wmma),
+            rows, format, workspace, wide_grouped_decode_, prefill_phase,
+            iu4 || (wide_grouped_decode_.hip_fp16 && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
+        const auto schedule = program.schedule;
+        const bool grouped_decode = incumbent_grouped || program.fp16();
+        workspace.arithmetic = program.arithmetic;
         wide_grouped_width_receipt_.observe(wide_grouped_decode_, rows, decode, prefill_phase,
-                                            route_.packed_moe, grouped_decode);
+                                            route_.packed_moe, grouped_decode, program.fp16());
 #else
+        const bool grouped_decode = incumbent_grouped;
         if (!block_scaled_decode && !prefill_phase)
             mini_grouped::trace_incumbent_decode(layer, rows, route_.packed_moe && !grouped_decode);
 #endif
@@ -95,11 +107,6 @@
         }
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
 #if defined(__HIPCC__)
-        if (sparse_pretile_) workspace.sparse_pretile = sparse_pretile_->view(image_layer);
-        const auto schedule = mini_grouped::bind_pretile_schedule<MiniMoeConfig>(
-            moe_core::grouped_microscaled::hip_target_schedule(grouped_decode, wide_grouped_decode_.register_wmma),
-            rows, format, workspace, wide_grouped_decode_, prefill_phase,
-            iu4 || (integer_ && integer_->moe_active(integer_kind_)));
         if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
             planned.tile_capacity = tiles_;
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
@@ -134,17 +141,23 @@
                                                     : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer),
                                                 schedule, fused_route.has_value()));
 #else
+        // BF16 tile panel (STRIX_CUDA_MOE_BF16_PANEL=1, default off; moe_core grouped_dispatch bf16_panel_descriptor_rows):
+        // FAST decode / verify chunks on BF16 operands re-cut the plan by the mean rows per expert; same bits. The re-cut
+        // needs the whole descriptor reservation (as the block-scaled and HIP pretile cuts take it).
+        const bool bf16_panel = !block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill &&
+            dense_policy_.arithmetic.cuda_fast() && moe_core::grouped_dispatch::bf16_panel_requested();
+        if (bf16_panel) planned.tile_capacity = tiles_;
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(
                 moe_decode_, layer, rows, input, logits, bias, output, buffers, matrices, csr, planned, workspace, stream_,
                 gate_route_tap_, activations, moe_schedule_, false, integer_moe<MiniMoeNarrowConfig>(layer),
-                block_scaled_decode));
+                block_scaled_decode, narrow_decode_expert_tiles_, bf16_panel));
         else
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
                                                          chunk_w4a4_ && !dense_policy_.arithmetic.cuda_fast(),
                                                          integer_moe<MiniMoeConfig>(layer),
-                                                         block_scaled_decode));
+                                                         block_scaled_decode, narrow_decode_expert_tiles_, bf16_panel));
 #endif
     }

@@ -1060,7 +1060,7 @@ void test_steady_arm_reprobe() {
 void test_steady_probe_regret() {
     World world;
     Chain chain(world, 1.0, 1.0, 0U, 0.0, 0.0);
-    const auto first_probe = [&](double draft_ms, double timing_noise) {
+    const auto first_probe = [&](double draft_ms, double timing_noise, bool floor = false) {
         sp::BlockConfig config;
         config.max_block = 2U;
         config.chain_max_k = 1U;
@@ -1074,6 +1074,7 @@ void test_steady_probe_regret() {
         sp::ArmSelectorConfig policy;
         policy.steady_probe_tokens = 128U;
         policy.steady_probe_regret = true;
+        policy.steady_plain_floor = floor;
         sp::ArmSelector selector(policy);
         selector.add(plain, "plain");
         selector.add(challenger, "challenger");
@@ -1093,6 +1094,67 @@ void test_steady_probe_regret() {
              "a close candidate waits for credit and is indifferent to request wall time");
     AS_CHECK(first_probe(42.5, 0.01) == 256U,
              "a candidate whose expected regret exceeds the budget stays off");
+    AS_CHECK(first_probe(4.5, 0.01, true) == 256U,
+             "plain passes never finance a scheduled challenger under the floor");
+}
+
+void test_steady_plain_floor() {
+    const World world{};
+    Chain chain(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    sp::BlockConfig config;
+    config.max_block = 2U;
+    config.chain_max_k = 1U;
+    config.copy = false;
+    config.fixed_costs = true;
+    config.arbiter.windows = {1U, 2U};
+    config.arbiter.fixed_verify_ms = {25.0, 35.0};
+    config.arbiter.model_position_prior = {0.95};
+    config.fixed_chain_ms = {5.0};
+    const auto run = [&](bool floor, bool empty, bool start_with_win) {
+        sp::BlockDrafter model(config, &chain), plain(config);
+        sp::ArmSelectorConfig policy;
+        policy.steady_probe_tokens = 128U;
+        policy.steady_probe_regret = true;
+        policy.steady_plain_floor = floor;
+        sp::ArmSelector selector(policy);
+        selector.add(model, "model");
+        selector.set_base(selector.add(plain, "plain"));
+        sp::StepParams params;
+        params.remaining = params.max_rows = 2U;
+        const std::array<std::uint32_t, 2> ids{7U, 8U};
+        auto turn = selector.begin_steady_pass(params);
+        AS_CHECK(turn && turn->arm == 0U && turn->plan.block.decision.k == 1U,
+                 "buy the profitable prior at its priced depth");
+        if (start_with_win) {
+            selector.end_pass(turn->arm, ids, 300.0, {}, true, 40.0);
+            params.context += ids.size();
+            AS_CHECK(selector.plain_savings_ms() == 10.0, "fund the next pass with committed tokens");
+            turn = selector.begin_steady_pass(params);
+            AS_CHECK(turn && turn->arm == 0U, "a profitable model keeps running");
+        }
+        selector.end_pass(turn->arm, std::span(ids).first(1U), 0.1, {}, !empty, empty ? 30.0 : 40.0);
+        ++params.context;
+        AS_CHECK(selector.plain_floor_reached() == floor, "one loss can exhaust the floor");
+        if (!floor) {
+            turn = selector.begin_steady_pass(params);
+            AS_CHECK(turn && turn->arm == 0U, "off keeps the incumbent proposal policy");
+            return;
+        }
+        AS_CHECK(selector.plain_savings_ms() == (empty || start_with_win ? -5.0 : -15.0),
+                 "charge the actual priced work, including a paid empty draft");
+        for (unsigned pass = 0U; pass < 256U; ++pass) {
+            turn = selector.begin_steady_pass(params);
+            AS_CHECK(turn && turn->arm == 1U && turn->plan.block.decision.k == 0U,
+                     "the next pass and every later pass stay plain");
+            selector.end_pass(turn->arm, std::span(ids).first(1U), 25.0, {}, false, 25.0);
+            ++params.context;
+        }
+        AS_CHECK(selector.stats(0U).probe_passes == 0U, "waiting on plain cannot reopen the floor");
+    };
+    run(true, false, false);
+    run(true, true, false);
+    run(true, false, true);
+    run(false, false, false);
 }
 
 void test_steady_position_evidence() {
@@ -1113,6 +1175,7 @@ int main() {
     test_calibrated_padded_depths();
     test_steady_arm_reprobe();
     test_steady_probe_regret();
+    test_steady_plain_floor();
     test_steady_position_evidence();
     test_plain_skip_schedule();
     test_config_refused();

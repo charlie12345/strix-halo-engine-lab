@@ -31,11 +31,13 @@ inline constexpr unsigned kPairedDownColumns = kPairedDownGroups * kHipGeometry.
 STRIX_R1_GEOMETRY_HD constexpr unsigned paired_down_slot(unsigned wave) { return wave / kPairedDownGroups; }
 STRIX_R1_GEOMETRY_HD constexpr unsigned paired_down_group(unsigned wave) { return wave % kPairedDownGroups; }
 
-STRIX_R1_GEOMETRY_HD constexpr unsigned gate_blocks(unsigned intermediate, unsigned columns) {
-    return (intermediate - 1U) / (kWavesPerBlock * columns) + 1U;
+STRIX_R1_GEOMETRY_HD constexpr unsigned gate_blocks(unsigned intermediate, unsigned columns,
+                                                   unsigned waves = kWavesPerBlock) {
+    return (intermediate - 1U) / (waves * columns) + 1U;
 }
-STRIX_R1_GEOMETRY_HD constexpr unsigned gate_first_column(unsigned block, unsigned wave, unsigned columns) {
-    return (block * kWavesPerBlock + wave) * columns;
+STRIX_R1_GEOMETRY_HD constexpr unsigned gate_first_column(unsigned block, unsigned wave, unsigned columns,
+                                                         unsigned waves = kWavesPerBlock) {
+    return (block * waves + wave) * columns;
 }
 STRIX_R1_GEOMETRY_HD constexpr unsigned down_blocks(unsigned hidden, unsigned columns) { return (hidden - 1U) / columns + 1U; }
 // Grid of the rows launch (x = column blocks, y = CTAs over rows): gate_up has one CTA per (row, route slot),

@@ -1055,15 +1055,25 @@ void prefill_group_geometry() {
     CohortDevice device(slots);
     pr::Settings settings;
     settings.context = context;
-    auto local = std::make_unique<LocalSlots>(device, settings, slots, pr::FollowerDraft{});
-    sv::FixedKvCohort<LocalSlots> cohort(std::move(local), context, pr::kServeRows, slots);
     auto policy = sv::PrefillGroupPolicy::from_env([](std::string_view name) {
         return name == "STRIX_SERVE_PREFILL_GROUP_ROWS" ? std::string("8192") : std::string{};
     }, sv::PrefillGroupPolicy::Mode::automatic, pr::kMaxRows + 1U);
+    auto local = std::make_unique<LocalSlots>(device, settings, slots, pr::FollowerDraft{}, true,
+                                             std::vector<pr::FollowerDraft>{}, policy.requested_grouping());
+    const LocalSlots incumbent(device, settings, slots);
+    sv::FixedKvCohort<LocalSlots> cohort(std::move(local), context, pr::kServeRows, slots);
     std::array<sv::GroupCandidate, slots> candidates{};
     for (std::uint32_t slot = 0; slot < slots; ++slot)
         candidates[slot] = {slot, rows, slot, cohort.prompt_route_class(rows)};
     const auto capacity = cohort.prompt_group_capacity();
+    const auto ordinary = incumbent.prefill_group_capacity();
+    check(!ordinary.burst_requires_group_request && !ordinary.burst_requires_admission &&
+              capacity.rows == ordinary.rows && capacity.member_rows == ordinary.member_rows,
+          "the implicit route keeps the incumbent prompt geometry");
+    check(capacity.for_schedule(false, false, true, policy.max_rows).burst_rows == 0U &&
+              capacity.for_schedule(false, true, false, policy.max_rows).burst_rows == 0U &&
+              capacity.for_schedule(false, true, true, policy.max_rows).burst_rows == policy.max_rows,
+          "ERNIE cold burst honors the explicit environment row budget and its off switch");
     check(sv::plan_prefill_group(candidates, policy, {}, 1.0, capacity).size() == slots,
           "ERNIE single-rank groups eight 350-row prompts at a budget of 8192");
     policy.max_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;

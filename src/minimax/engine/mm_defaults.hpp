@@ -179,6 +179,8 @@ struct Cli {
     std::uint32_t max_rows = 4096;
     std::shared_ptr<const strix::weight::FamilyPlans> weight_plans{};
     std::optional<unsigned> rank{};
+    std::string model_dir, dspark_dir;
+    bool dspark_exl3 = false;
 };
 struct SessionConfig {
     bool enabled = true, disk = true;

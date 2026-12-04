@@ -45,7 +45,7 @@ void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted, const 
     std::span<const std::filesystem::path> assets, std::string_view program);
 // Default STRIX_SERVE_CHAIN_CALIBRATION_MS. The budget is a safety cap read only between whole stages (verify, then
 // one stage per draft arm): a published table always holds the fixed sample counts. 5 s fell back on a cold start
-// on cluster1 (4.69-4.78 s measured, tk_runner35 12-03); 20 s keeps the first start priced.
+// on a gfx1151 node (4.69-4.78 s measured, 2026-12-03); 20 s keeps the first start priced.
 inline constexpr unsigned kChainCalibrationBudgetMs = 20000U;
 void calibrate_lane_depth(CohortBackend&, CohortConfig::LaneSpeculation&, std::uint32_t max_rows,
                           std::uint32_t prompt_slice);
@@ -155,6 +155,7 @@ public:
     LaneSpeculator(CohortBackend& backend, std::uint32_t lane, const CohortConfig::LaneSpeculation& config,
                    std::uint32_t max_rows, TokenSampler* sampler = nullptr, bool use_startup_prices = false);
     [[nodiscard]] bool uses_startup_prices() const noexcept { return config_.startup_depth_costs != nullptr; }
+    [[nodiscard]] bool plain_floor_reached() const noexcept { return selector_ && selector_->plain_floor_reached(); }
     LaneSpeculator(const LaneSpeculator&) = delete;
     LaneSpeculator& operator=(const LaneSpeculator&) = delete;
 

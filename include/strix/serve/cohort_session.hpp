@@ -53,6 +53,12 @@ struct CohortSessionHooks {
     // the configured duration, including 0 to start immediately.
     static constexpr std::chrono::microseconds kArrivalGather{15000};
     std::chrono::microseconds arrival_gather{kArrivalGather};
+    // With a one-pass burst (CohortConfig::burst_one_pass) the gather is a quiet window: each arrival it admits
+    // restarts it, up to this total from the first arrival (the measured useful gather, 300 ms) or all slots
+    // full. A lone request still waits only arrival_gather. STRIX_SERVE_ARRIVAL_GATHER_MAX_MS=N (0..1000) overrides
+    // it; a cap at or below arrival_gather keeps the fixed window.
+    static constexpr std::chrono::microseconds kBurstArrivalGatherMax{300000};
+    std::chrono::microseconds arrival_gather_max{kBurstArrivalGatherMax};
     // Output selections the owner builds in prepare (CohortRequest::selection): response_format programs, thinking
     // budgets, logprobs, logit transforms. The session advertises them to the shared admission (session::Capabilities)
     // only when set; default false: such jobs are refused before prepare, as before.
@@ -75,6 +81,7 @@ public:
     CohortSession(GenerationQueue& queue, CohortBackend& backend, CohortConfig config, Validate&& validate)
         : CohortSession(queue, backend, std::move(config),
                         validate_hooks(std::function<void(const GenerationJob&)>(std::forward<Validate>(validate)))) {}
+    ~CohortSession() override;
     SessionRuntime& runtime() { return runtime_; }
     // Test hook: the decoder clock advances a fixed step (ms) per read instead of the wall clock; 0 = wall clock.
     void set_fake_clock(double ms_per_read) noexcept { cohort_.set_fake_clock(ms_per_read); }
@@ -121,6 +128,8 @@ private:
     mutable std::mutex route_snapshot_mutex_;
     RouteSnapshot route_snapshot_;
     SessionRuntime runtime_;
+    struct HostTiming;
+    std::unique_ptr<HostTiming> host_timing_;
     std::map<std::uint64_t, session::KvHandle> requests_;
     std::uint64_t next_request_ = 0;
     std::chrono::steady_clock::time_point last_idle_{};

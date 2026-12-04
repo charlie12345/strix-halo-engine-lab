@@ -1190,7 +1190,12 @@ KernelBinding bind(const GroupedProjection& a) {
     if (!grouped_mma::fits(a.args) || a.args.max_tile_rows != 1U ||
         (a.format != MatrixFormat::nvfp4 && a.format != MatrixFormat::mxfp8))
         throw std::invalid_argument("invalid CUDA R1 grouped projection");
-    const auto choice = grouped_mma::choose_projection(a.args, a.format == MatrixFormat::nvfp4, grouped_mma::detail::shared_budget);
+    // Same resolution as grouped_mma::launch (process narrow policy, device shared budget): the strict capture compares the
+    // bound grid with the launched one.
+    const auto narrow = grouped_mma::detail::narrow_mode();
+    grouped_mma::detail::SharedBudget budget;
+    if (grouped_mma::needs_tall_budget(a.args, narrow)) budget.load();
+    const auto choice = grouped_mma::detail::resolve_projection(a.args, a.format == MatrixFormat::nvfp4, budget, narrow);
     if (choice.kind == grouped_mma::ProjectionKind::unsupported)
         throw std::invalid_argument("unsupported CUDA R1 grouped projection schedule");
     const auto leaf = a.format == MatrixFormat::nvfp4 ? group_nvfp4 : group_mxfp8;

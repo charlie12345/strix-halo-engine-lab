@@ -331,29 +331,43 @@ void test_group() {
 }
 
 void test_opt_in_prefill_burst() {
-    auto cfg = config(8U, 0U);
-    cfg.group = {.members = 8U, .rows = 1024U, .member_rows = 512U};
-    cfg.group_policy = cfg.group_policy.sized_to_pass(1024U);
-    cfg.group_policy.explicit_mode = true;
-    FakeOps ops(8U);
-    auto backend = ds::make_ds41_cohort(ops, cfg);
-    const auto cap = backend->prompt_group_capacity();
-    check(cap.for_schedule(false, true).burst_rows == 0U &&
-          cap.for_schedule(false, true, cfg.group_policy.requested_grouping()).burst_rows == 1024U,
-          "DS41 burst uses the agreed device pass only when requested");
-    CohortDecoder dec(*backend, ds::ds41_cohort_scheduling(cfg));
-    std::vector<CohortRequest> reqs;
-    for (std::uint32_t i = 0; i < 8U; ++i) {
-        reqs.push_back(request(i, prompt_of(347U, i + 3U), 4U));
-        dec.submit(reqs.back());
-    }
-    dec.run();
-    const auto results = dec.take_finished();
-    check(results.size() == 8U && ops.group_passes == 4U && ops.group_members == 8U,
-          "DS41 C8 uses four passes with two 347-row prompts");
-    for (const auto& result : results)
-        check(result.error.empty() && result.ids == solo(reqs.at(result.id).prompt, 4U),
-              "DS41 opt-in C8 keeps the solo IDs");
+    const auto run = [](std::string_view mode) {
+        auto cfg = config(4U, 0U);
+        cfg.decode_route = strix::serve::DecodeRoute::automatic;
+        // The pair agreed this capacity before the scheduler received it.
+        cfg.group = {.members = 8U, .rows = 1024U, .member_rows = 512U};
+        cfg.group_policy = strix::serve::PrefillGroupPolicy::from_env(
+            [mode](const char* name) { return std::string_view(name) == "STRIX_SERVE_PREFILL_GROUP" ? std::string(mode) : std::string{}; })
+            .sized_to_pass(1024U);
+        FakeOps ops(4U);
+        auto backend = ds::make_ds41_cohort(ops, cfg);
+        auto schedule = ds::ds41_cohort_scheduling(cfg);
+        check(schedule.burst_admission && cfg.decode_route == strix::serve::DecodeRoute::automatic &&
+              cfg.group_policy.max_members == 8U && cfg.group_policy.max_rows == 1024U &&
+              cfg.group_policy.short_rows == 513U, "DS41 prefill knobs preserve the cohort defaults");
+        const auto cap = backend->prompt_group_capacity();
+        check(cap.for_schedule(false, true, schedule.prompt_group.requested_grouping()).burst_rows ==
+              (mode == "auto" ? 1024U : 0U), "DS41 burst window requires explicit grouping");
+        // Two groups each fit exactly. On the second pass the burst does not
+        // charge decode anchors to the lanes still waiting for their first step.
+        schedule.max_num_batched_tokens = 694U;
+        CohortDecoder dec(*backend, std::move(schedule));
+        std::vector<CohortRequest> reqs;
+        for (std::uint32_t i = 0; i < 4U; ++i) {
+            reqs.push_back(request(i, prompt_of(347U, i + 3U), 4U));
+            dec.submit(reqs.back());
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == reqs.size(), "DS41 opt-in burst completes every request");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(reqs.at(result.id).prompt, 4U),
+                  "DS41 group and burst modes preserve solo IDs");
+        return ops.group_members;
+    };
+    check(run("auto") == 4U, "DS41 explicitly requested cold burst groups both pairs under the token cap");
+    check(run("") < 4U, "DS41 implicit auto keeps the incumbent prompt/anchor budget");
+    check(run("0") == 0U, "DS41 policy off admits no group");
 }
 
 CohortRetention retention() {

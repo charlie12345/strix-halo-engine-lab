@@ -1010,28 +1010,50 @@ inline int greedy_prefix_probe() {
 }
 
 inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool wide, bool fast) {
-    constexpr unsigned context = 256U;
     const unsigned slots = wide ? 64U : 8U, physical = wide ? 128U : 16U;
+    MiniTensorWeights formats;
 #if defined(__HIPCC__)
     if (wide) throw std::invalid_argument("wide mixed windows require the CUDA row table");
     if (fast) throw std::invalid_argument("--fast-target requires CUDA");
+    constexpr bool row_split = false;
+#else
+    const auto attention = serve::resolve_resident_cuda_decode_attention(
+        fast ? profile::Name::fast : profile::Name::standard, true, {});
+    const bool row_split = attention.row_split;
 #endif
-    constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
-    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
-        MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
-        MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical);
-    auto& decoder = *owned;
+    const unsigned context = row_split ? 768U : 256U;
+    const auto frontier = [row_split](unsigned slot) { return row_split && slot == 0U ? 510U : 19U + slot; };
 #if !defined(__HIPCC__)
+    profile::Resolution tier;
     if (fast) {
         MiniWeightOptions options;
         options.tier.profile = profile::Name::fast;
         options.tier.backend = "cuda";
-        const auto tier = resolve_mini_profile(options, true);
+        tier = resolve_mini_profile(options, true);
+        formats = mini_tensor_weights(tier, false);
+    }
+#endif
+    constexpr unsigned depth = MiniResidentDecoder::kMaxVerifyRows;
+    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, wide ? 128U : 64U, true,
+        MiniForwardBackend::resolve_step_graphs(), storage, depth, false, slots, 0U, false, false, true,
+        MiniLowBitRows{}, slots, false, true, kv::Form::bf16, 0U, false, 0U, physical, false, formats);
+    auto& decoder = *owned;
+#if !defined(__HIPCC__)
+    if (fast) {
         decoder.bind_dense_profile(tier.profile, {}, {}, serve::ResidentArithmeticPolicy::served(tier.profile, false));
+        decoder.bind_mixed_verify_profile(tier.profile);
+        if (mini_cuda_fixed_grouped_moe(tier)) {
+            const auto caps = lowprec::grouped_decode_capability(
+                lowprec::capabilities(lowprec::Device::sm_120), true);
+            decoder.set_wide_grouped_decode(caps);
+        }
         if (mini_block_scaled_moe_decode(tier, "cuda")) decoder.enable_block_scaled_moe_decode();
     }
 #endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");
+#if !defined(__HIPCC__)
+    if (row_split) decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+#endif
     const auto round_rows = decoder.max_mixed_round_rows();
     MiniFixedCohort cohort(std::move(owned), context, physical, slots, {}, round_rows);
     std::vector<serve::CohortGroup> groups(slots);
@@ -1044,13 +1066,13 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
         keep[slot] = slot % (count + 1U);
         offsets[slot] = input.size();
         for (unsigned row = 0; row < count; ++row)
-            input.push_back(cohort_token(slot, 19U + slot + row));
+            input.push_back(cohort_token(slot, frontier(slot) + row));
     }
     expected.resize(input.size());
     actual.resize(input.size());
 
     const auto prefill = [&](unsigned slot) {
-        std::vector<unsigned> prompt(19U + slot);
+        std::vector<unsigned> prompt(frontier(slot));
         for (unsigned row = 0; row < prompt.size(); ++row) prompt[row] = cohort_token(slot, row);
         cohort.prefill(slot, prompt, true);
     };
@@ -1059,7 +1081,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     const auto observe = [&](unsigned slot) {
         LaneStep step;
         digest_state(decoder, slot, step, kv_row, history);
-        if (step.position + 1U != 19U + slot + keep[slot]) throw std::logic_error("mixed fixture frontier");
+        if (step.position + 1U != frontier(slot) + keep[slot]) throw std::logic_error("mixed fixture frontier");
         const serve::CohortGroup group{slot, 1U, true};
         const auto token = cohort_token(slot, step.position + 1U);
         cohort.verify(std::span(&group, 1U), std::span(&token, 1U), std::span(&step.top, 1U));
@@ -1134,6 +1156,159 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     return 0;
 }
 
+#if !defined(__HIPCC__)
+struct IdStabilityState {
+    std::vector<std::uint16_t> kv;
+    std::vector<float> history;
+    unsigned committed{};
+};
+
+inline IdStabilityState id_stability_state(MiniResidentDecoder& decoder, unsigned slot) {
+    const auto view = decoder.slot_view(slot);
+    IdStabilityState result;
+    result.committed = view.committed;
+    for (const auto visit : MiniSessionStatePlan::visits()) {
+        const auto& layout = view.plan.visit(visit);
+        for (unsigned pos = 0U; pos < view.committed; ++pos) {
+            const auto offset = static_cast<std::size_t>(layout.kv_offset + attn::cache_rows::row_offset(layout.kv, pos));
+            for (const auto plane : {view.kv.keys, view.kv.values}) {
+                const auto first = result.kv.size();
+                result.kv.resize(first + layout.kv.width);
+                mini_gpu::copy(result.kv.data() + first, plane.data() + offset,
+                               layout.kv.width * sizeof(std::uint16_t), mini_gpu::device_to_host, nullptr);
+                mini_gpu::synchronize(nullptr);
+            }
+        }
+    }
+    result.history.resize(view.history.size());
+    mini_gpu::copy(result.history.data(), view.history.data(), view.history.size_bytes(), mini_gpu::device_to_host, nullptr);
+    mini_gpu::synchronize(nullptr);
+    return result;
+}
+
+inline int id_stability(const char* checkpoint, unsigned lanes, unsigned neighbour_prompt, bool graphs) {
+    if (lanes < 2U || lanes > 64U || neighbour_prompt == 0U || neighbour_prompt > 9216U)
+        throw std::invalid_argument("id-stability fixture expects 2..64 lanes and 1..9216 neighbour prompt tokens");
+    constexpr unsigned anchor_prompt = 17U, physical = 128U;
+    const unsigned context = std::max(768U, neighbour_prompt + 1024U);
+    MiniWeightOptions options;
+    options.tier.profile = profile::Name::fast;
+    options.tier.backend = "cuda";
+    const auto tier = resolve_mini_profile(options, true);
+    const auto tensor = mini_tensor_weights(tier, false);
+    auto resident = std::make_unique<MiniResidentDecoder>(checkpoint, context, 512U, true, graphs,
+        weight::kBf16WeightStorage, MiniResidentDecoder::kMaxVerifyRows, false, lanes, 0U, false, false, true,
+        MiniLowBitRows{}, lanes, false, true, kv::Form::bf16, 0U, false, 0U, physical, false, tensor);
+    auto& decoder = *resident;
+    const auto arithmetic = serve::ResidentArithmeticPolicy::served(tier.profile, false);
+    decoder.bind_dense_profile(tier.profile, {}, {}, arithmetic);
+    decoder.bind_mixed_verify_profile(tier.profile);
+    decoder.set_sampling_profile(tier.profile);
+    (void)decoder.set_screened_head(true);
+    const auto attention = serve::resolve_resident_cuda_decode_attention(tier.profile, true, options.tier.env);
+    decoder.step_program_backend().bind_cuda_decode_attention(attention, true, physical, context);
+    if (!decoder.set_slot_windows(true) || !decoder.mixed_slot_scores_supported())
+        throw std::logic_error("id-stability requires windows and STRIX_SERVE_DEVICE_SAMPLED_WINDOWS=1");
+    const auto round_rows = decoder.max_mixed_round_rows();
+    MiniFixedCohort cohort(std::move(resident), context, physical, lanes, {}, round_rows);
+    const auto prefill = [&](unsigned slot, unsigned length) {
+        cohort.release(slot);
+        std::vector<unsigned> prompt(length);
+        for (unsigned row = 0U; row < length; ++row) prompt[row] = cohort_token(slot, row);
+        cohort.prefill(slot, prompt, true);
+    };
+    for (unsigned slot = 1U; slot < lanes; ++slot) prefill(slot, slot == 1U ? neighbour_prompt : 17U);
+    TokenSamplingPolicy sample_policy;
+    sample_policy.temperature = 0.7F;
+    TokenSampler sampler(sample_policy, TokenSamplerOptions{});
+    unsigned captures = 0U, replays = 0U;
+    for (const auto neighbour_depth : {0U, 1U, 7U}) {
+        const unsigned anchor_rows = neighbour_depth == 0U ? 1U : 2U;
+        const unsigned neighbour_rows = neighbour_depth + 1U;
+        if (neighbour_rows > decoder.max_slot_window())
+            throw std::logic_error("id-stability fixture needs an eight-row verify window");
+        std::vector<unsigned> anchor_ids(anchor_rows);
+        for (unsigned row = 0U; row < anchor_rows; ++row) anchor_ids[row] = cohort_token(0U, anchor_prompt + row);
+        std::vector<unsigned> expected_picks(anchor_rows);
+        std::vector<float> expected_logits;
+        prefill(0U, anchor_prompt);
+        const serve::CohortGroup alone{0U, anchor_rows, true};
+        cohort.verify(std::span(&alone, 1U), anchor_ids, expected_picks);
+        for (unsigned row = 0U; row < anchor_rows; ++row) {
+            const auto logits = cohort.read_row_logits(0U, row);
+            expected_logits.insert(expected_logits.end(), logits.begin(), logits.end());
+        }
+        const unsigned keep_one = 1U;
+        cohort.commit(std::span(&keep_one, 1U));
+        const auto expected_state = id_stability_state(decoder, 0U);
+
+        for (bool sample_neighbour : {false, true}) {
+            for (unsigned pos = 0U; pos < lanes; ++pos) {
+                prefill(0U, anchor_prompt);
+                std::vector<serve::CohortGroup> groups;
+                std::vector<unsigned> ids;
+                unsigned anchor_at = 0U;
+                for (unsigned i = 0U; i < lanes; ++i) {
+                    const unsigned slot = i == pos ? 0U : i < pos ? i + 1U : i;
+                    const auto rows = slot == 0U ? anchor_rows : slot == 1U ? neighbour_rows : 1U;
+                    // The verify control reads the anchor's score row only for comparison.
+                    const bool reader = slot == 1U && sample_neighbour;
+                    groups.push_back({slot, rows, reader});
+                    if (slot == 0U) {
+                        anchor_at = static_cast<unsigned>(ids.size());
+                        ids.insert(ids.end(), anchor_ids.begin(), anchor_ids.end());
+                    } else {
+                        const auto committed = decoder.slot_view(slot).committed;
+                        for (unsigned row = 0U; row < rows; ++row)
+                            ids.push_back(cohort_token(slot, committed + row));
+                    }
+                }
+                std::vector<unsigned> picks(ids.size()), keep(lanes, 1U);
+                const auto verify = [&] {
+                    cohort.verify(groups, ids, picks);
+                    const auto work = cohort.verify_work();
+                    captures += work.captures;
+                    replays += work.replays;
+                    if (!std::ranges::equal(std::span(picks).subspan(anchor_at, anchor_rows), expected_picks))
+                        throw std::runtime_error("anchor picks changed with request position, width or reader set");
+                };
+                verify();
+                if (sample_neighbour) {
+                    const auto position = decoder.slot_view(1U).committed;
+                    const auto sampled = cohort.sample_row(1U, 0U, sampler, position);
+                    if (sampled >= kOutputVocabulary) throw std::runtime_error("sampled neighbour emitted an invalid token");
+                }
+                cohort.commit(keep);
+                const auto state = id_stability_state(decoder, 0U);
+                if (state.committed != expected_state.committed || state.kv != expected_state.kv ||
+                    state.history.size() != expected_state.history.size() ||
+                    std::memcmp(state.history.data(), expected_state.history.data(), state.history.size() * sizeof(float)))
+                    throw std::runtime_error("anchor committed K/V or history differs from solo");
+
+                // Announce the same anchor as a reader, replay it from the same prompt and compare the entire row.
+                prefill(0U, anchor_prompt);
+                groups[pos].reads_scores = true;
+                verify();
+                for (unsigned row = 0U; row < anchor_rows; ++row) {
+                    const auto logits = cohort.read_row_logits(0U, row);
+                    if (expected_logits.size() != logits.size() * anchor_rows ||
+                        std::memcmp(logits.data(), expected_logits.data() + row * logits.size(), logits.size_bytes()))
+                        throw std::runtime_error("anchor raw score bytes differ from solo");
+                }
+                cohort.commit(keep);
+            }
+        }
+    }
+    if (graphs && (captures == 0U || replays == 0U))
+        throw std::logic_error("graph fixture did not capture and replay");
+    if (!graphs && (captures != 0U || replays != 0U))
+        throw std::logic_error("eager fixture unexpectedly captured or replayed");
+    std::cout << "PASS id-stability lanes=" << lanes << " neighbour_prompt=" << neighbour_prompt
+              << " captures=" << captures << " replays=" << replays << '\n';
+    return 0;
+}
+#endif
+
 }  // namespace strix::inkling2::test
 
 int main(int argc, char** argv) {
@@ -1150,7 +1325,8 @@ int main(int argc, char** argv) {
             return inkling2::test::decode_advance_identity(argv[1], session::head_gate_u32(argv[3]), argv[4]);
         }
 #if defined(__HIPCC__)
-        if (argc > 2 && std::string_view(argv[2]) == "--wide-moe-slot-gate") {
+        const bool fp16_moe_gate = argc > 2 && std::string_view(argv[2]) == "--moe-fp16-slot-gate";
+        if (fp16_moe_gate || (argc > 2 && std::string_view(argv[2]) == "--wide-moe-slot-gate")) {
             if (argc != 10)
                 throw std::invalid_argument("expected MODEL --wide-moe-slot-gate MANIFEST OUT ARM ROWS SLOTS WIDTH source|nvfp4");
             const std::string_view format = argv[9];
@@ -1158,7 +1334,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("grouped MoE slot gate weight format must be source or nvfp4");
             return inkling2::test::run_grouped_moe_slot_gate(argv[1], argv[3], argv[4], argv[5],
                 session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
-                format == "nvfp4");
+                format == "nvfp4", fp16_moe_gate);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-w6-gate") {
             if (argc != 8)
@@ -1176,6 +1352,12 @@ int main(int argc, char** argv) {
                 session::head_gate_u32(argv[6]), format == "int8" ? kv::Form::int8_token : kv::Form::bf16);
         }
 #else
+        if (argc > 2 && std::string_view(argv[2]) == "--id-stability") {
+            if (argc != 6 || (std::string_view(argv[5]) != "eager" && std::string_view(argv[5]) != "graph"))
+                throw std::invalid_argument("expected MODEL --id-stability WIDTH NEIGHBOUR_PROMPT eager|graph");
+            return inkling2::test::id_stability(argv[1], session::head_gate_u32(argv[3]),
+                                               session::head_gate_u32(argv[4]), std::string_view(argv[5]) == "graph");
+        }
         if (argc > 2 && std::string_view(argv[2]) == "--cuda-controller-router-gate") {
             if (argc != 9)
                 throw std::invalid_argument("expected MODEL --cuda-controller-router-gate LEVER MANIFEST OUT ARM ROWS LANES");
@@ -1192,6 +1374,13 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
             return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
                                                             session::head_gate_u32(argv[6]));
+        }
+        if (argc > 2 && std::string_view(argv[2]) == "--fixed-grouped-gate") {
+            if (argc != 8)
+                throw std::invalid_argument("expected MODEL --fixed-grouped-gate MANIFEST OUT ARM ROWS LANES");
+            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+                session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
+                inkling2::test::CudaCohortGate::fixed_grouped_moe);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-dense-gate") {
             if (argc != 8)

@@ -136,6 +136,19 @@ struct WideOperand : Nvfp4 {
         __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
         return tile;
     }
+    // One K16 tile (8 code bytes and its scale byte) of a physical column, k a multiple of 16: the reader that
+    // decodes a single fragment per K32 step (register_wmma pretile_m128) loads only those bytes.
+    STRIX_PRETILE_HD Tile16 load_tile16(unsigned physical_column, unsigned k) const {
+        const auto src = wide_address(image, static_cast<unsigned>(matrix.columns),
+                                      static_cast<unsigned>(matrix.rows), physical_column, k);
+        const auto fragment = static_cast<unsigned>(k % kInputs / kTileColumns);
+        Tile16 tile;
+        static_assert(sizeof(tile.codes) == kVectorBytes / 2U);
+        __builtin_memcpy(tile.codes, __builtin_assume_aligned(src.lo + fragment * sizeof(tile.codes), sizeof(tile.codes)),
+                         sizeof(tile.codes));
+        tile.scale_code = src.scales[fragment];
+        return tile;
+    }
 };
 
 template<bool Paired>

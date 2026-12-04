@@ -151,28 +151,32 @@ struct ImageOperand {
 };
 #endif
 
-template <class Operand>
+template <class Operand, bool Weighted = true>
 __device__ __forceinline__ void combine_column(const typename Operand::Args& args, typename Operand::State state,
                                                std::size_t row, std::size_t column) {
     float sum = 0.0F;
     for (unsigned slot = 0; slot < args.top_k; ++slot) {
         const std::size_t expert_row = args.combine_rows[row * args.top_k + slot];
-        const float term = weighted_bf16<true>(args.assignment_weights[expert_row],
-                                               Operand::load(args, state, expert_row * args.grouped_stride + column));
-        sum = __fadd_rn(sum, term);
+        const auto offset = expert_row * args.grouped_stride + column;
+        if constexpr (Weighted) {
+            const float term = weighted_bf16<true>(args.assignment_weights[expert_row], Operand::load(args, state, offset));
+            sum = __fadd_rn(sum, term);
+        } else {
+            sum = __fadd_rn(sum, rounded_bf16<true>(Operand::load(args, state, offset)));
+        }
     }
     args.output[row * args.output_stride + column] = rounded_bf16<true>(sum);
 }
 
 // The one combine: failure guard, grid traversal, expert order, weight-first product, adds and final round.
-template <class Operand>
+template <class Operand, bool Weighted = true>
 static __global__ __launch_bounds__(kThreads) void combine_kernel(typename Operand::Args args) {
     if (args.failure && *args.failure != 0U) return;
     const auto column = std::size_t(blockIdx.x) * kThreads + threadIdx.x;
     if (column >= args.width) return;
     const auto state = Operand::begin(args);
     for (std::size_t row = blockIdx.y; row < args.rows; row += gridDim.y)
-        combine_column<Operand>(args, state, row, column);
+        combine_column<Operand, Weighted>(args, state, row, column);
 }
 
 }  // namespace detail
@@ -210,33 +214,43 @@ inline detail::Error token_rows(const GatherArgs& args, detail::Stream stream) {
 // The plan keeps the route's original FP32 weights and orders its combine
 // by expert ID. Round each down operand to BF16, accumulate separate FP32
 // products and adds in plan order, and round the final output once to BF16.
-inline detail::Error combine(const CombineArgs& args, detail::Stream stream) {
+template <bool Weighted>
+inline detail::Error combine_down(const CombineArgs& args, detail::Stream stream) {
     if (args.rows == 0U) return detail::success;
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
-    if (!args.grouped || !args.combine_rows || !args.assignment_weights || !args.output ||
+    if (!args.grouped || !args.combine_rows || (Weighted && !args.assignment_weights) || !args.output ||
         args.top_k == 0U || args.width == 0U || args.grouped_stride < args.width || args.output_stride < args.width ||
         args.rows > std::numeric_limits<std::uint32_t>::max() / args.top_k ||
         args.rows > max_elements / args.top_k / args.grouped_stride ||
         args.rows > max_elements / args.output_stride) return detail::invalid;
     const auto shape = row_launch(args.width, args.rows);
-    detail::combine_kernel<detail::Fp32Operand><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
+    detail::combine_kernel<detail::Fp32Operand, Weighted><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
     return detail::launch_error();
+}
+
+inline detail::Error combine(const CombineArgs& args, detail::Stream stream) {
+    return combine_down<true>(args, stream);
 }
 
 #if defined(__HIPCC__)
 // combine() reading the BF16 image of the down rows: the same output bits for every down sum (see
 // ImageOperand). The caller's down launches store through core::f16_tile_gemm::Bf16NanExactStore on this stream.
-inline detail::Error combine_image(const CombineImageArgs& args, detail::Stream stream) {
+template <bool Weighted>
+inline detail::Error combine_down_image(const CombineImageArgs& args, detail::Stream stream) {
     if (args.rows == 0U) return detail::success;
     constexpr auto max_elements = std::numeric_limits<std::size_t>::max() / sizeof(float);
-    if (!args.grouped || !args.exact || !args.nan_seen || !args.combine_rows || !args.assignment_weights ||
+    if (!args.grouped || !args.exact || !args.nan_seen || !args.combine_rows || (Weighted && !args.assignment_weights) ||
         !args.output || args.top_k == 0U || args.width == 0U || args.grouped_stride < args.width ||
         args.output_stride < args.width || args.rows > std::numeric_limits<std::uint32_t>::max() / args.top_k ||
         args.rows > max_elements / args.top_k / args.grouped_stride ||
         args.rows > max_elements / args.output_stride) return detail::invalid;
     const auto shape = row_launch(args.width, args.rows);
-    detail::combine_kernel<detail::ImageOperand><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
+    detail::combine_kernel<detail::ImageOperand, Weighted><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
     return detail::launch_error();
+}
+
+inline detail::Error combine_image(const CombineImageArgs& args, detail::Stream stream) {
+    return combine_down_image<true>(args, stream);
 }
 #endif
 #endif

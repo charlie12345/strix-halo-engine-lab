@@ -117,7 +117,8 @@ public:
 
 Options parse_options(std::span<const std::string> arguments) {
     Options o;
-    o.lane_speculation = envcfg::flag("STRIX_HY4_LANE_SPEC", false);
+    o.mixed_rounds = sv::resolve_served_mixed_rounds("STRIX_HY4_LANE_SPEC", "STRIX_HY4_ROUND_PROPOSER");
+    o.lane_speculation = o.mixed_rounds.enabled;
     std::vector<std::string> args(arguments.begin(), arguments.end());
     const auto overrides = take_profile_options(args, o.profile);
     o.prompt_rows = overrides.prompt_rows;
@@ -305,8 +306,11 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     speculation.set("enabled", sv::Json(decision.enabled));
     speculation.set("source", sv::Json(std::string(decision.source)));
     speculation.set("exact", sv::Json(true));
-    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U;
-    speculation.set("shared_row_cost", sv::Json(wide));
+    const bool wide = options.lane_speculation && options.slots > 1U && options.pair_cut == 0U &&
+        (!options.mixed_rounds.requested || decision.enabled);
+    const bool price = wide && (!options.mixed_rounds.requested ||
+        (options.mixed_rounds.price_rows && resolved->resolution.profile != ::strix::profile::Name::standard));
+    speculation.set("shared_row_cost", sv::Json(price));
     speculation.set("verify_round_rows", sv::Json(std::uint64_t{
         wide ? hipbind::rows::serve_verify_rows(options.slots) : hipbind::rows::kMaxVerifyRows}));
     const auto block = ::strix::hy4::resolve_block_drafter(
@@ -321,6 +325,19 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     out.set("device", sv::Json("host inspection only"));
 #endif
     return out;
+}
+
+sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst) {
+    sv::CohortConfig schedule;
+    schedule.prompt_slice = hipbind::rows::kMaxVerifyRows;
+    schedule.prompt_share = 0;
+    schedule.prompt_group = grouping;
+    schedule.burst_admission = burst;
+    schedule.forward_prompts = true;
+    schedule.context_draft = false;
+    schedule.max_draft = 0;
+    schedule.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+    return schedule;
 }
 
 void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack) {

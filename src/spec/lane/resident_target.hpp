@@ -121,6 +121,11 @@ public:
         return target_->backend_.draft_projection_binding();
     }
 
+    [[nodiscard]] auto draft_launch_binding() const noexcept
+        requires requires(const Decoder& decoder) { decoder.backend_.draft_launch_binding(); } {
+        return target_->backend_.draft_launch_binding();
+    }
+
 private:
     Decoder* target_;
 };
@@ -172,7 +177,9 @@ public:
     template <class Fold>
     void with_fold_head(Fold run) const {
         using namespace core::markov_device;
-        if (target_.has_tensor_head()) {
+        // The fold stores one scalar projection for every predecessor. Bind
+        // the same head image as the shared one-row route.
+        if (target_.tensor_head_preferred(1U)) {
             const auto& head = *target_.tensor_weights_->head;
 #if defined(__HIPCC__)
             if (const auto view = head.w6_weights(); view.base) {

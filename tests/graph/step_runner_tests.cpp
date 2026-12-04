@@ -3,6 +3,7 @@
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/session/linear_verify_step.hpp"
+#include "strix/serve/speculative_replay.hpp"
 
 #include <algorithm>
 #include <array>
@@ -152,6 +153,30 @@ void replay_windows() {
     check(!rt.tapes[1] && runner.policy().failed(2), "partially recorded graph was retained");
 }
 
+void replay_cohort_epilogues() {
+    ex::StepGraphRunner<Runtime::Tape*, ex::BasicWidthReplayPolicy<4U>> runner;
+    Runtime rt;
+    Runtime::Tape picks{}, scores{};
+    auto* destination = &picks;
+    auto work = [&] { return destination; };
+    const std::array lanes{ex::CohortLane{0U, 1U, 2U}, ex::CohortLane{1U, 3U, 4U}};
+    const auto full = ex::make_cohort_step(lanes, 2U, 2U, 8U);
+    const auto padded = ex::make_cohort_step(std::span(lanes).first(1U), 2U, 2U, 8U);
+    check(runner.run(rt, 0, true, true, padded, destination, work), "padded picks capture");
+    destination = &scores;
+    check(runner.run(rt, 0, true, true, full, destination, work, 2U), "scored capture");
+    destination = &picks;
+    check(runner.run(rt, 0, true, true, full, destination, work) && picks == Runtime::Tape{3U, 7U},
+          "score entry evicted greedy picks from the bucket");
+    runner.erase(rt, 2U);
+    destination = &scores;
+    check(runner.run(rt, 0, true, true, padded, destination, work, 2U) && rt.records == 2U,
+          "dropping a bucket entry affected its peer");
+    destination = &picks;
+    check(runner.run(rt, 0, true, true, full, destination, work) && rt.records == 3U,
+          "dropped startup entry did not lazily capture again");
+}
+
 void replay_stream_programs() {
     ex::StepGraphRunner<Runtime::Tape*> runner{ex::StreamGraphPrograms{{2U, 1U}}};
     Runtime rt;
@@ -243,6 +268,49 @@ void replay_wide_table() {
           runtime.last_position == 740U, "metadata change recaptured or wrote padding");
 }
 
+void wide_round_replay() {
+    namespace serve = strix::serve;
+    using Result = serve::SpeculativeReplayResult;
+    struct Key {
+        unsigned width, draft_lanes;
+        bool operator==(const Key&) const = default;
+    };
+    struct Graph {
+        unsigned captures = 0U;
+        [[nodiscard]] unsigned instantiations() const noexcept { return captures; }
+    };
+    serve::SpeculativeReplayCache<Key, Graph, 9U> cache;
+    unsigned captures = 0U, replays = 0U;
+    const auto submit = [&](Key key, bool succeeds = true, bool recapture = false) {
+        return cache.submit_bound(key, [](const auto& a, const auto& b) { return a.width == b.width; },
+            [&](Graph& graph) {
+                if (graph.captures != 0U && !recapture) {
+                    ++replays;
+                    return true;
+                }
+                if (succeeds) {
+                    ++captures;
+                    ++graph.captures;
+                }
+                return succeeds;
+            });
+    };
+    for (const auto width : {16U, 64U, 128U, 256U, 512U}) {
+        check(submit({width, width / 8U}) == Result::capture, "one capture per wide verify bucket");
+        check(submit({width, width / 8U}) == Result::replay, "wide verify bucket replays");
+        check(submit({width, width / 4U}) == Result::binding_mismatch, "incompatible geometry preserves the capture");
+        check(submit({width, width / 8U}) == Result::replay, "first binding survives mismatched work");
+    }
+    check(captures == 5U && replays == 10U, "wide capture and replay counters");
+    check(submit({512U, 64U}, true, true) == Result::capture,
+          "an already-installed entry must report a backend recapture");
+    check(submit({32U, 4U}, false) == Result::capture_failed && submit({32U, 4U}, false) == Result::capture_failed &&
+          submit({32U, 4U}) == Result::unavailable,
+          "a failed width is retried once per launch epoch, then stays eager");
+    cache.reset(1U);
+    check(submit({32U, 4U}) == Result::capture, "new launch epoch discards the stale binding");
+}
+
 void keyed_widths() {
     using Kind = ex::WidthGraphKind;
     struct Key {
@@ -289,6 +357,13 @@ void keyed_widths() {
     const Key rebound{fewer_lanes.shape, 1U};
     check(submit(rebound, 13U) == 13U && submit(fewer_lanes, 99U) == 12U, "binding generation aliased");
     check(cache.size() == ex::kWidthGraphCacheEntries, "cache capacity grew on eviction");
+    // Selective erase (an evicted lane's bindings): only matching keys lose their programs; the others keep theirs
+    // and the freed entries are reused before any eviction.
+    check(cache.erase_if([](const Key& key) { return key.generation == 1U; }) == 1U &&
+          cache.size() == ex::kWidthGraphCacheEntries - 1U && submit(fewer_lanes, 99U) == 12U &&
+          submit(cohort, 99U) == 10U, "erase_if dropped a key it did not match");
+    check(submit(rebound, 14U) == 14U && cache.size() == ex::kWidthGraphCacheEntries && resident(fewer_lanes),
+          "an erased binding replayed a stale executable or its entry was not reused");
     cache.clear();
     check(cache.size() == 0U && submit(decode, 99U) == 99U, "clear retained an executable");
 
@@ -342,11 +417,19 @@ void wide_descriptor() {
     std::array<ex::CohortWindow, 64> windows{};
     std::array<std::uint32_t, 512> ids{};
     for (std::uint32_t i = 0; i < windows.size(); ++i) windows[i] = {i, 1U, 8U, true};
+    for (std::uint32_t i = 0; i < ids.size(); ++i) ids[i] = (i * 13U) % 97U;
     auto block = ex::make_cohort_window_step(windows, ids, 512U, 64U, 20U);
     ex::validate_graph_rows(block);
     check(ex::step_active_rows(block) == 512U, "wide step active rows");
     check(ex::step_row_valid(block, 31U) && ex::step_row_valid(block, 32U) && ex::step_row_valid(block, 511U), "wide step validity");
     check(block.row[511].slot == 63U && block.row[511].position == 8U && block.row[511].parent == 510U, "last wide window row");
+    for (unsigned row = 0U; row < ids.size(); ++row) {
+        const auto& wide = block.row[row];
+        const std::array solo_window{ex::CohortWindow{wide.slot, wide.position, 1U, true}};
+        const auto solo = ex::make_cohort_window_step(solo_window, std::span(ids).subspan(row, 1U), 1U, 64U, 20U);
+        check(wide.token == solo.row[0].token && wide.slot == solo.row[0].slot &&
+              wide.position == solo.row[0].position, "M512 and M1 bind the same slot, token and position");
+    }
     block = ex::make_cohort_window_step(std::span(windows).first(63), std::span(ids).first(504), 512U, 64U, 20U);
     ex::validate_graph_rows(block);
     check(ex::step_active_rows(block) == 504U && !ex::step_row_valid(block, 511U), "wide step padding");
@@ -356,8 +439,11 @@ int main() try {
     native_inventory();
     count_submissions();
     replay_windows();
+    replay_cohort_epilogues();
     replay_stream_programs();
     replay_wide_table();
+    wide_descriptor();
+    wide_round_replay();
     keyed_widths();
     dry_arguments();
     return 0;

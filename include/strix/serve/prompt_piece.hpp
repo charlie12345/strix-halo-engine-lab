@@ -1,7 +1,9 @@
 #pragma once
 // Bit-safe cuts of a backend prompt chunk: the shared rule of bounded prompt slices (serve::CohortConfig::
 // prompt_slice_decoding). Header-only and dependency-free so a decoder can state its rule.
+#include <algorithm>
 #include <cstdint>
+#include <numeric>
 
 namespace strix::serve {
 
@@ -48,6 +50,21 @@ struct PromptPieceChoice {
     if (fit > rule.short_rows) return {fit, false};
     const std::uint64_t least = (std::uint64_t{rule.short_rows} / rule.align + 1U) * rule.align;
     return {least <= top ? least : chunk_left, true};
+}
+
+// The mixed step may defer this piece. Its budget must never resize it.
+// Preserve the solo chunk boundary and both the backend and 32-row alignment.
+[[nodiscard]] constexpr std::uint64_t co_forward_piece_rows(std::uint64_t chunk_left, std::uint64_t target,
+                                                             PromptPieceRule rule) {
+    if (!rule.cuttable()) return chunk_left;
+    const auto alignment = std::lcm(std::uint64_t{rule.align}, std::uint64_t{32U});
+    if (alignment >= chunk_left) return chunk_left;
+    // The aligned target must fit the backend's physical row-count type.
+    if (alignment > UINT32_MAX) return chunk_left;
+    rule.align = static_cast<std::uint32_t>(alignment);
+    rule.short_rows = std::max(rule.short_rows, 16U);
+    const auto piece = prompt_piece_within(chunk_left, target, rule);
+    return piece.over ? chunk_left : piece.rows;
 }
 
 // Mixed service: the policy data a server binds into CohortConfig::prompt_slice_decoding. A prompt admitted while

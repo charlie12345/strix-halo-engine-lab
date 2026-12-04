@@ -1,3 +1,4 @@
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_serve.hpp"
@@ -10,11 +11,15 @@
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/replica_router.hpp"
+#include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/speculation_grant.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -707,7 +712,7 @@ void cuda_sp4_decode_band() {
     }
 }
 
-void profile_parity() {
+void profile_parity(const std::filesystem::path& source, bool local_assets_only = false) {
     {
         constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
         constexpr auto wide_switch = "STRIX_SERVE_WIDE_COHORT";
@@ -761,8 +766,10 @@ void profile_parity() {
         const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
         const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
         const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
-        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes) {
-            return sv::resolve_served_lane_policy(hip, block, lanes, true);
+        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes, bool exact = false,
+                                    bool sidecar = false) {
+            return sv::resolve_served_lane_policy(hip, block, strix::spec::resolve_block_route(block, !exact, !hip),
+                                                  lanes, true, exact, sidecar);
         };
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
@@ -777,18 +784,44 @@ void profile_parity() {
                 const auto policy = lane_policy(discovered, hip, slots);
                 require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == slots &&
                         policy.round_proposer == (slots > 1U) &&
-                        !policy.served_block && !policy.model_only && policy.automatic_block &&
+                        policy.served_block == !hip && policy.model_only == !hip && policy.automatic_block &&
                         policy.native_block_round == (slots > 1U),
-                        "auto DFlash defaults to measured batching and keeps the singleton chain");
+                        "FAST DFlash uses measured batching and the backend's singleton route");
+                const auto explicit_policy = lane_policy(named, hip, slots);
+                require(explicit_policy.max_live == policy.max_live &&
+                        explicit_policy.cost_policy == policy.cost_policy &&
+                        explicit_policy.served_block == policy.served_block &&
+                        explicit_policy.model_only == policy.model_only &&
+                        explicit_policy.round_proposer == policy.round_proposer &&
+                        explicit_policy.native_block_round == policy.native_block_round &&
+                        explicit_policy.wide_named_block == policy.wide_named_block,
+                        "FAST route and pricing are independent of the drafter source");
                 require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 1U) == 1U &&
                         policy.limit(true, slots, 2U) == slots,
                         "the physical pass must hold a window, and the logical budget prices its depth");
             }
         }
+        // FAST/TURBO keep the wide workspace protection and the explicit round
+        // switch on the block route, for either drafter source.
+        for (const auto hip : {false, true}) {
+            require(lane_policy(named, hip, 64U).wide_named_block && lane_policy(discovered, hip, 64U).wide_named_block &&
+                        !lane_policy(named, hip, 32U).wide_named_block,
+                    "FAST wide DFlash keeps its tap/slot protection on both sources");
+            set_env(block_switch, "0");
+            for (const auto* block : {&named, &discovered}) {
+                const auto off = lane_policy(*block, hip, 32U);
+                require(!off.native_block_round && !off.round_proposer && off.max_live == 1U,
+                        "the explicit round off arm removes FAST block rounds for either source");
+                require(lane_policy(*block, hip, 1U).served_block == !hip &&
+                            lane_policy(*block, hip, 1U).max_live == 1U,
+                        "the round off arm leaves the singleton route");
+            }
+            set_env(block_switch, nullptr);
+        }
         // A single request runs on the same loaded geometry as a busy cohort.
         constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;
         const auto singleton_taps = [&](bool exact) {
-            const auto policy = sv::resolve_served_lane_policy(true, discovered, slots, true, exact);
+            const auto policy = lane_policy(discovered, true, slots, exact);
             const auto spec_limit = policy.limit(true, slots);
             const auto plan = sv::plan_cohort_rows({slots, 16U, 64U, 16U, slots, true, false, true},
                                                   {}, spec_limit > 1U);
@@ -821,7 +854,7 @@ void profile_parity() {
             set_env(mixed_switch, "1");
             set_env(block_switch, "1");
             for (const auto exact : {false, true}) {
-                const auto policy = sv::resolve_served_lane_policy(true, named, 8U, true, exact);
+                const auto policy = lane_policy(named, true, 8U, exact);
                 require(policy.exact_schedule == exact && policy.max_live > 1U,
                         "a named drafter requests mixed rounds in every tier");
                 RoomBackend tight;
@@ -843,10 +876,19 @@ void profile_parity() {
         set_env(cost_switch, "0");
         require(singleton_taps(false) == sv::LaneCostPolicy::off,
                 "the plain multi-lane control keeps the singleton workspace");
-        const auto named_policy = lane_policy(named, true, 64U);
+        const auto exact_named = [&](bool hip, unsigned lanes) { return lane_policy(named, hip, lanes, true); };
+        const auto named_policy = exact_named(true, 64U);
         require(named_policy.cost_policy == sv::LaneCostPolicy::legacy &&
                 named_policy.served_block && named_policy.model_only,
-                "a named drafter preserves its explicit resident block route");
+                "EXACT preserves its named resident block route");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", "resident");
+        require(lane_policy(discovered, true, 32U).served_block && lane_policy(named, true, 32U).served_block,
+                "the resident control affects either HIP source");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", "chain");
+        require(!lane_policy(discovered, false, 32U).served_block && !lane_policy(named, false, 32U).served_block &&
+                exact_named(false, 32U).served_block,
+                "the chain control affects either CUDA source and leaves EXACT inert");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", nullptr);
         set_env(cost_switch, nullptr);
         set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
         const auto block_off = lane_policy(named, false, 32U);
@@ -854,21 +896,21 @@ void profile_parity() {
                 "the served-block off arm preserves multi-lane availability");
         set_env("STRIX_SERVE_BLOCK_VERIFY", nullptr);
         set_env(mixed_switch, "0");
-        const auto mixed_off = lane_policy(discovered, false, 32U);
+        const auto mixed_off = lane_policy(discovered, true, 32U);
         require(mixed_off.max_live == 1U && !mixed_off.served_block && !mixed_off.native_block_round,
-                "the mixed off arm keeps the foreground singleton chain");
+                "the HIP mixed off arm keeps the foreground singleton chain");
         set_env(mixed_switch, nullptr);
         set_env(block_switch, "0");
-        require(lane_policy(named, false, 32U).max_live == 1U,
+        require(exact_named(false, 32U).max_live == 1U,
                 "the explicit block round off arm preserves the incumbent live-lane limit");
-        require(lane_policy(named, false, 64U).wide_named_block,
+        require(exact_named(false, 64U).wide_named_block,
                 "explicit DFlash retains wide-cohort admission");
         set_env("STRIX_SERVE_C64_WIDE_ROWS", "0");
-        require(lane_policy(named, false, 64U).max_live == 1U,
+        require(exact_named(false, 64U).max_live == 1U,
                 "both off switches restore single-lane explicit DFlash admission at C64");
         set_env("STRIX_SERVE_C64_WIDE_ROWS", nullptr);
         set_env(block_switch, nullptr);
-        require(lane_policy(named, false, 128U).max_live == 128U,
+        require(exact_named(false, 128U).max_live == 128U,
                 "an explicit wide drafter retains the admitted cohort as its upper limit");
         set_env(mixed_switch, "1");
         require(lane_policy(absent, false, wide_pass.slots).max_live == wide_pass.slots,
@@ -880,7 +922,7 @@ void profile_parity() {
         require(lane_policy(discovered, false, wide_pass.slots).max_live == 4U,
                 "disabling the round proposer restores the prior live-lane override");
         set_env(proposer_switch, nullptr);
-        const auto dspark = sv::resolve_served_lane_policy(true, absent, 64U, true, false, true);
+        const auto dspark = lane_policy(absent, true, 64U, false, true);
         require(dspark.round_proposer && dspark.max_live == 64U && !dspark.served_block,
                 "a DSpark-only service offers the round proposer independently of served block verify");
         set_env(mixed_switch, nullptr);
@@ -928,6 +970,76 @@ void profile_parity() {
     sv::ServiceSelection selection;
     selection.model.name = "inkling2-mini";
     selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
+    {
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / "strix-inkling2-serve-layout";
+        const auto directory = root / "models" / "inkling2-mini";
+        const auto checkpoint = directory / "model-00001-of-00001.safetensors";
+        fs::remove_all(root);
+        fs::create_directories(directory);
+        std::ofstream(checkpoint).put('x');
+        fs::copy_file(source / "models/registry.toml", root / "models/registry.toml");
+        fs::copy_file(source / "models/inkling2-mini.toml", root / "models/inkling2-mini.toml");
+        fs::create_directories(directory / "dflash2");
+        std::ofstream(directory / "dflash2" / "config.json") << "{}";
+        std::ofstream(directory / "dflash2" / "model.safetensors").put('x');
+        const auto original_cwd = fs::current_path();
+        const auto cwd = root / "cwd";
+        fs::create_directories(cwd);
+        std::ofstream(cwd / "model.safetensors").put('y');
+        fs::current_path(cwd);
+        for (const auto* backend : {"hip", "cuda"}) {
+            sv::ServiceFactories native_factories;
+            mini::MiniServeBackends native;
+            (std::string_view(backend) == "hip" ? native.hip : native.cuda) = create;
+            mini::install_mini_service(native_factories, std::move(native),
+                [](const std::string&) {
+                    return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+                }, {});
+            for (const auto* tier : {"fast", "turbo"}) {
+                sv::ServeShell shell;
+                shell.registry_root = root.string();
+                bool listening = false;
+                shell.serve = [&](const auto&, auto, auto&) { listening = true; };
+                std::vector<std::string> arguments{"strix-serve", "--model", "inkling2-mini", "--profile", tier};
+                std::vector<char*> argv;
+                for (auto& argument : arguments) argv.push_back(argument.data());
+                std::ostringstream out, error;
+                loaded.reset();
+                const auto status = sv::run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
+                if (status != 0) throw std::runtime_error(error.str());
+                require(listening && loaded && loaded->checkpoint == checkpoint.string() &&
+                        loaded->tokenizer == (directory / "tokenizer.json").string() && loaded->speculation,
+                        "registry model selects its own checkpoint and tokenizer despite a generic CWD shard");
+                const auto block = strix::spec::resolve_drafter_dir({.speculating = loaded->speculation},
+                    loaded->checkpoint, "dflash2");
+                require(block.source == strix::spec::DrafterSource::beside_model &&
+                        fs::path(block.path) == directory / "dflash2",
+                        "the zero-flag shell reaches the checkpoint's installed drafter");
+                auto installed = selection;
+                installed.root = root.string();
+                installed.arguments = {"--backend", backend, "--profile", tier};
+                installed.arguments.insert(installed.arguments.end(),
+                    {"--checkpoint", directory.string(), "--dflash", "off", "--dspark", "sidecar.safetensors"});
+                require(factory->create(installed) && loaded && loaded->checkpoint == checkpoint.string() &&
+                        loaded->dflash_off && loaded->dflash.empty() && loaded->dspark == "sidecar.safetensors",
+                        "server binds a checkpoint directory and the drafter options");
+                std::vector<std::string> cli_arguments{"mini", directory.string(), "1", "--generate", "2",
+                    "--profile", tier, "--dflash", "off", "--dspark", "sidecar.safetensors"};
+                std::vector<char*> cli_argv;
+                for (auto& argument : cli_arguments) cli_argv.push_back(argument.data());
+                const auto cli = mini::cli::parse(static_cast<int>(cli_argv.size()), cli_argv.data(), family, backend);
+                require(cli.dflash_off == loaded->dflash_off && cli.dspark == loaded->dspark,
+                        "CLI and server parse the same explicit drafter controls");
+                installed.arguments.back() = "off";
+                require(factory->create(installed) && loaded && loaded->dspark_off && loaded->dspark.empty(),
+                        "server accepts --dspark off");
+            }
+        }
+        fs::current_path(original_cwd);
+        fs::remove_all(root);
+    }
+    if (local_assets_only) return;
     set_image_env("1");
     for (const auto* backend : {"hip", "cuda"}) {
         selection.arguments[3] = backend;
@@ -1301,7 +1413,7 @@ void profile_parity() {
     // command line (FAST and TURBO), and refuses it on CUDA.
     for (const auto* tier : {"exact", "fast", "turbo"}) {
         selection.arguments.back() = tier;
-        for (const auto* value : {static_cast<const char*>(nullptr), "0", "sp4t", "sp4t-attn"}) {
+        for (const auto* value : {static_cast<const char*>(nullptr), "0", "sp4t", "sp4t-attn", "sp4t-attn-gate"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", value);
             loaded.reset();
             const auto cli = parse_cli(tier, "hip");
@@ -1348,6 +1460,8 @@ void profile_parity() {
             {{32833U, 1U}, "gfx1151", true, false}, {{16384U, 16U}, "gfx1151", true, false},
             {{915U, 1U}, "gfx1151", true, true},   {{916U, 1U}, "gfx1151", true, true},
             {{2141U, 1U}, "gfx1151", true, true},  {{2142U, 1U}, "gfx1151", true, true},
+            {{2285U, 1U}, "gfx1151", true, true},  {{2286U, 1U}, "gfx1151", true, true},
+            {{8230U, 1U}, "gfx1151", true, true},  {{8231U, 1U}, "gfx1151", true, true},
             {{8320U, 1U}, "gfx1151", true, true},
             {{1500U, 8U}, "gfx1151", true, false}, {{1500U, 0U}, "gfx1151", true, false},
             {{1500U, 1U}, "sm_120", true, false},  {{1500U, 1U}, "", true, false},
@@ -1396,6 +1510,7 @@ void profile_parity() {
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
+                    // FAST sp4t and TURBO sp4t-attn share the decode band 175..32832 (one lane).
                     const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
                     require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
@@ -1421,94 +1536,80 @@ void profile_parity() {
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // Exercise both public parsers and the native server's load decision. The same request extends beyond the
-    // original timing band even when the server reserves more context than the entire measured interval.
+    // The serial SP4 receipt cannot qualify a resident server, even with one slot.
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
-            for (const auto& [capacity, slots] : {std::pair{"4096", 0U}, std::pair{"4096", 1U},
-                                                  std::pair{"4096", 8U}, std::pair{"4096", 64U},
-                                                  std::pair{"65536", 0U}, std::pair{"65536", 1U},
-                                                  std::pair{"65536", 8U}, std::pair{"65536", 64U}}) {
-                selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
-                                       "--context", capacity};
-                if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
-                loaded.reset();
-                require(factory->create(selection) && loaded, "create Inkling server for SP4 request parity");
-                const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
-                const auto extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
-                const auto admitted = mini::mini_serve_decode_weights(*loaded, "gfx1151", extent, run, true, true);
-                const bool fast = std::string_view(tier) != "exact";
-                const bool automatic = setting == nullptr && fast;
-                // FAST: the SP4 head instance (governed_head, never live-width); TURBO: SP4 attention + head, per request.
-                const bool live = automatic && std::string_view(tier) == "turbo";
-                require(admitted.per_request == live && admitted.options.governed_sp4 == live &&
-                            (std::string_view(tier) != "fast" || !admitted.options.governed_sp4),
-                        "automatic TURBO selects the governed live-width pack, FAST the head instance");
-                if (extent.context > 32832U)
-                    require(admitted.residency.resident == live,
-                            "a reservation beyond the band uses the same one-lane residency probe at every capacity "
-                            "(TURBO live-width; the FAST head instance is decided at the load extent)");
-                if (setting == nullptr) {
-                    std::ostringstream receipt;
-                    factory->inspect(selection, receipt);
-                    const bool pending = receipt.str().find("weight_status pending-device") != std::string::npos;
-                    if (pending != (live || admitted.options.governed_head))
-                        std::fprintf(stderr, "%s ctx %u slots %u head %d: %s%s", tier, extent.context, extent.lanes,
-                                     admitted.options.governed_head ? 1 : 0, receipt.str().c_str(), "\n");
-                    require(pending == (live || admitted.options.governed_head),
-                            "inspection leaves automatic SP4 pack admission pending on the device");
-                }
-                for (const unsigned positions : {174U, 175U, 915U, 916U, 2141U, 2142U, 8320U, 32832U, 32833U}) {
-                    if (positions > extent.context) continue;
-                    auto cli = parse_cli(tier, "hip").weights;
-                    const auto request = mini::mini_request_lowbit_head(cli, "gfx1151", run, positions - 64U, positions, true);
-                    auto server = admitted.options;
-                    if (admitted.per_request) {
-                        server = loaded->weight_options;
-                        const auto served = mini::mini_request_lowbit_head(server, "gfx1151", run, positions - 64U,
-                                                                          positions, true);
-                        require(served.value == request.value && served.status == request.status,
-                                "request receipts use the same resolver status in serving and CLI");
-                        using Format = strix::serve::ResidentCompactWeights;
-                        const auto compact = [&](unsigned width, bool batch, unsigned min_positions) {
-                            return mini::mini_serve_request_compact(loaded->weight_options, "gfx1151", run,
-                                {positions - 64U, positions, true, width, min_positions, positions}, true, {batch});
-                        };
-                        require(compact(1U, false, 0U) == (cli.governed_sp4 ? Format::all : Format::incumbent) &&
-                                compact(1U, true, 0U) == compact(1U, false, 0U) &&
-                                compact(8U, false, positions) == Format::incumbent,
-                                "one live request matches CLI SP4 in both arms");
-                        require(compact(8U, true, positions) ==
-                                    (cli.governed_sp4 ? Format::sp4_dense : Format::incumbent) &&
-                                compact(64U, true, positions) == compact(8U, true, positions) &&
-                                compact(64U, true, 174U) == Format::incumbent &&
-                                compact(65U, true, positions) == Format::incumbent,
-                                "wide HIP requests select the SP4 dense-only candidate within its width and context bands");
+            for (const auto* capacity : {"4096", "65536"}) {
+                for (const auto slots : {0U, 1U, 8U, 64U}) {
+                    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier,
+                                           "--context", capacity};
+                    if (slots) selection.arguments.insert(selection.arguments.end(), {"--slots", std::to_string(slots)});
+                    loaded.reset();
+                    require(factory->create(selection) && loaded, "create Inkling server for fixed decode weights");
+                    const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
+                    const strix::weight::WeightLoadExtent extent{loaded->context, mini::mini_hip_cohort_capacity(*loaded).slots};
+                    auto options = loaded->weight_options;
+                    const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true,
+                        mini::mini_serve_compact_head_leg(*loaded,
+                            mini::mini_serve_weight_extent(*loaded, extent.lanes).lanes));
+                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
+                                               std::string_view(tier) != "exact" && loaded->context <= 32832U;
+                    // Zero-flag FAST (TURBO inherits) may bind the SP4 head instance (sp4t, one lane) at load; the
+                    // serial sp4t-attn receipt never governs a server; an explicit sp4t-attn keeps its qualification.
+                    const bool head = options.governed_head;
+                    require(!head || (!setting && std::string_view(tier) != "exact" &&
+                                      options.qualify == &mini::kMiniSp4HeadPolicy && cell.value == "sp4t"),
+                            "only zero-flag FAST/TURBO binds the governed SP4 head instance");
+                    // Inside the head band the instance does not depend on the slot count: 1, 8 or 64 slots (or the
+                    // automatic target) bind the same sp4t head, TURBO included.
+                    require(head == (!setting && std::string_view(tier) != "exact" && loaded->context <= 32832U),
+                            "zero-flag FAST/TURBO binds the SP4 head instance at every slot count in its band");
+                    require(!options.governed_sp4 && (options.qualify != nullptr) == (explicit_pack || head) &&
+                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
+                            "the serial SP4 attention receipt never governs a server; explicit qualification is kept");
+                    if (!setting) {
+                        std::ostringstream receipt;
+                        factory->inspect(selection, receipt);
+                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == head,
+                                "only the governed head instance leaves server weights pending on the device");
                     }
-                    // FAST automatic serves one load-time SP4 head instance (no per-request image switch); the
-                    // command line's per-request regime is not that identity, so only its arm is compared.
-                    if (automatic && !live)
-                        require(!server.governed_sp4 &&
-                                    (server.qualify == nullptr || server.qualify == &mini::kMiniSp4HeadPolicy) &&
-                                    (cli.qualify == nullptr || cli.qualify == &mini::kMiniSp4HeadPolicy),
-                                "FAST serves the SP4 head instance image, never SP4 attention");
-                    else
-                        require(server.qualify == cli.qualify && server.governed_sp4 == cli.governed_sp4,
-                                "serving and CLI use the same effective image across both candidate edges");
-                    if (!fast) {
-                        const auto& scope = mini::kMiniLowBitDecisions.front().scope;
-                        const auto exact = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
-                                                                                  {}, scope, {positions, 1U});
-                        const auto served = mini::resolve_mini_resident_weight_load(strix::profile::Name::standard,
-                                                                                   server, scope, {positions, 1U});
-                        require(exact.storage == served.storage && exact.head_storage == served.head_storage &&
-                                    exact.gate_storage == served.gate_storage,
-                                "an installed or explicitly named FAST arm leaves the EXACT weight roles identical");
+                    using Format = strix::serve::ResidentCompactWeights;
+                    for (unsigned width = 1U; width <= 64U; ++width) {
+                        for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
+                                                mini::MiniAppendKind::verify}) {
+                            for (const auto physical : {width, 64U}) {
+                                const auto format = strix::serve::resident_compact_weight_pass(explicit_pack, true,
+                                    Format::all, explicit_pack, kind, physical, width, mini::kMiniLowBitStepBand);
+                                require((format == Format::all) == (explicit_pack && kind != mini::MiniAppendKind::prefill),
+                                        "the fixed head image survives cohort widths, verify and padding");
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+    // Compare the entry-point resolvers after startup, with a 64-slot server
+    // and a one-lane CLI using different extents inside the same pack band.
+    for (const char* setting : {"0", "sp4t-attn"}) {
+        set_env("STRIX_INK_LOWBIT_HEAD", setting);
+        selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast",
+                               "--context", "8192", "--slots", "64"};
+        loaded.reset();
+        require(factory->create(selection) && loaded, "64-slot HIP server for CLI decode parity");
+        auto cli = parse_cli("fast", "hip", {"1", "--generate", "256", "--speculation", "off"}).weights;
+        auto server = loaded->weight_options;
+        const mini::MiniPromptExecution run{"gfx1151 test product", 8192U, 128U, "hip"};
+        const auto cli_cell = mini::mini_request_lowbit_head(cli, "gfx1151", run, 1U, 257U, true);
+        const auto server_cell = mini::mini_serve_decode_weights(server, "gfx1151", {8192U, 64U}, run, true,
+                                                                 mini::mini_serve_compact_head_leg(*loaded, 64U));
+        const strix::weight::WeightLoadScope scope{strix::weight::Backend::hip, "gfx1151", {}, {}, {}, {}};
+        const auto cli_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, cli, scope, {257U, 1U});
+        const auto server_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, server, scope, {8192U, 64U});
+        require(cli_cell.value == server_cell.value && cli_load.storage == server_load.storage &&
+                    cli_load.head_storage == server_load.head_storage && cli_load.gate_storage == server_load.gate_storage,
+                "CLI and 64-slot server bind identical decode weight roles for the explicit arm");
     }
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     set_env("STRIX_HIP_SP4_BATCH_DENSE", "1");
@@ -1516,24 +1617,17 @@ void profile_parity() {
         for (const auto* backend : {"hip", "cuda"}) {
             selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
             loaded.reset();
-            require(factory->create(selection) && loaded &&
-                        loaded->sp4_cohort.batched == (std::string_view(backend) == "hip" &&
-                                                       std::string_view(tier) != "exact"),
-                    "SP4 cohort profile arms only HIP FAST/TURBO");
+            require(factory->create(selection) && loaded, "create server with the legacy SP4 trial setting");
+            std::ostringstream receipt;
+            strix::profile::process_declines().clear();
+            strix::serve::decline_live_sp4_batch(loaded->sp4_batch_requested, receipt);
+            require((receipt.str().find("sp4t-attention-cohort@1") != std::string::npos) ==
+                        (std::string_view(backend) == "hip" && std::string_view(tier) != "exact"),
+                    "the live SP4 trial has a named decline only on HIP FAST/TURBO");
         }
     }
     set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
-    // Per-request (live-width) SP4 routing is the TURBO sp4t-attn arm; FAST serves the SP4 head instance.
-    selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "turbo",
-                           "--context", "65536", "--prefill-rows", "1"};
-    loaded.reset();
-    require(factory->create(selection) && loaded && loaded->slots == 0U, "create an implicit one-lane server");
-    const auto implicit_extent = mini::mini_serve_weight_extent(*loaded, mini::mini_serve_lane_rows(*loaded));
-    const mini::MiniPromptExecution implicit_run{"gfx1151 test product", 65536U, 1U, "hip"};
-    require(implicit_extent.lanes == 1U &&
-                mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, true).per_request &&
-                !mini::mini_serve_decode_weights(*loaded, "gfx1151", implicit_extent, implicit_run, true, false).per_request,
-            "an effective one-lane cap can route per request without --slots, subject to the request-routing switch");
+    strix::profile::process_declines().clear();
     selection.arguments = previous_arguments;
     // The CUDA decode split runs in the decode regime of its sealed promotion row only (sm_120, one lane, the band of
     // resident positions, the request-sized command-line key on the sealed device product and pack): FAST and TURBO
@@ -1910,6 +2004,8 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
+        // FAST binds the SP4 head instance (sp4t, the one-lane compact leg, 175..32,832 positions) on the served
+        // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
         const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
         const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
@@ -1931,13 +2027,15 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        // A one-slot instance whose whole extent lies below the SP4 decode bands (175 positions, kMiniLadder) can
-        // never select the governed pack: nothing is deferred and the BF16 default is reported.
+        // FAST binds the SP4 head instance (sp4t, one lane, 175..32,832 positions) at the native load: a one-slot
+        // instance defers its pack admission to the device; one whose whole extent lies below the band reports BF16.
         const bool below_bands = shape.context && *shape.context < 175U;
-        require(one_rc == 0 && !created &&
-                    one.str().find(below_bands ? "weight_storage plain.bf16@1 weight_status pending"
-                                               : "weight_status pending-device") != std::string::npos,
-                "one-slot FAST inspection defers governed pack admission to the native load");
+        const auto* one_expected = below_bands ? "weight_storage plain.bf16@1 weight_status pending"
+                                               : "weight_status pending-device";
+        if (one.str().find(one_expected) == std::string::npos)
+            std::fprintf(stderr, "%s%s%s", one.str().c_str(), one_error.str().c_str(), "\n");
+        require(one_rc == 0 && !created && one.str().find(one_expected) != std::string::npos,
+                "one-slot FAST inspection defers the SP4 head instance to the native load");
     };
     inspect();
 
@@ -2193,6 +2291,25 @@ void hip_refuses(const char* root, W4a4 selected) {
                 error.str().find("CUDA only") != std::string::npos,
             "HIP refusal does not name the W4A4 class");
 }
+void test_resident_screen_identity() {
+    using strix::serve::ResidentHeadScreenPolicy;
+    constexpr ResidentHeadScreenPolicy policy{.require_matching_screen = true};
+    static_assert(policy.screen_matches(false, false, false));
+    static_assert(!policy.screen_matches(true, false, false));
+    static_assert(!policy.screen_matches(false, true, true));
+    static_assert(!policy.screen_matches(false, true, false));
+    static_assert(ResidentHeadScreenPolicy{}.screen_matches(false, true, true));
+    for (unsigned width = 1U; width <= 64U; ++width) {
+        for (const bool sampled_neighbor : {false, true}) {
+            const bool tensor = mini::mini_served_pass_screened(true, sampled_neighbor,
+                !policy.screen_matches(false, true, true), width, width, 64U);
+            const bool bf16 = mini::mini_served_pass_screened(true, sampled_neighbor,
+                !policy.screen_matches(false, false, false), width, width, 64U);
+            require(!tensor && bf16 == (width > 1U && !sampled_neighbor), "served screens keep one head reduction");
+        }
+    }
+}
+
 // Zero-flag served FAST on HIP: the options strix-serve hands to the HIP cohort carry no grouped MoE (the startup row
 // cannot match before the device is bound); the load-time binding with the bound device (mini_bind_hip_startup_device,
 // as make_mini_hip_cohort and the HIP command line call it) turns on the grouped MoE FAST default on gfx1151, keeps it
@@ -2287,12 +2404,168 @@ void test_packed_head_role_arbitration() {
             "TURBO W6 head and attention start without the inherited SP4 pack");
 }
 
+// The incumbent served lane policy (main before the measured cohort route): the oracle the CUDA server must keep.
+// A discovered drafter never takes the served block route; served block and model-only only for a named drafter.
+sv::ServedLanePolicy incumbent_served_lane_policy(bool hip, const strix::spec::ResolvedDrafter& block,
+                                                  std::uint32_t slots, bool wide_enabled, bool exact, bool sidecar) {
+    const bool named = block.enabled() && block.source == strix::spec::DrafterSource::explicit_file;
+    const bool automatic = block.enabled() && strix::spec::is_auto_drafter(block.source);
+    const bool explicit_round = sv::explicit_block_rounds_requested(named, slots);
+    const bool wide_named = named && sv::wide_cohort_admits(slots, wide_enabled);
+    const bool proposer = !exact && slots > 1U &&
+        strix::envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, strix::EnvFlagMatch::exact);
+    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool mixed = sv::mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
+    auto cost_policy = sv::LaneCostPolicy::legacy;
+    if (automatic_round) {
+        const auto requested = strix::envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
+        cost_policy = requested == 0U ? sv::LaneCostPolicy::off
+                                      : exact ? sv::LaneCostPolicy::exact : sv::LaneCostPolicy::measured;
+    }
+    const bool round_proposer = mixed && proposer && automatic_round && cost_policy == sv::LaneCostPolicy::measured;
+    const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
+    const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, sv::lane_speculation_max_live(candidate));
+    const bool served_block = strix::spec::served_block_verify_enabled(named);
+    return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
+            .native_block_round = live > 1U && (automatic_round || explicit_round), .automatic_block = automatic,
+            .wide_named_block = wide_named, .exact_schedule = exact, .cost_policy = cost_policy,
+            .round_proposer = round_proposer};
+}
+
+bool same_lane_policy(const sv::ServedLanePolicy& a, const sv::ServedLanePolicy& b) {
+    return a.max_live == b.max_live && a.served_block == b.served_block && a.model_only == b.model_only &&
+           a.native_block_round == b.native_block_round && a.automatic_block == b.automatic_block &&
+           a.wide_named_block == b.wide_named_block && a.exact_schedule == b.exact_schedule &&
+           a.cost_policy == b.cost_policy && a.round_proposer == b.round_proposer &&
+           a.admission_first == b.admission_first;
+}
+
+// CUDA zero-flag FAST/TURBO serve: the route, the lane policy, the startup chain calibration gate and the floor
+// resolve as the incumbent server did; HIP keeps the measured cohort route and the floor.
+void cuda_served_route_incumbent() {
+    namespace spec = strix::spec;
+    constexpr const char* switches[] = {"STRIX_SERVE_MIXED_ROUNDS", "STRIX_SERVE_LANE_SPEC_MAX_LIVE",
+        "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", "STRIX_SERVE_LANE_COST_GATE", "STRIX_SERVE_ROUND_PROPOSER",
+        "STRIX_SERVE_BLOCK_ROUTE", "STRIX_SERVE_SPEC_FLOOR", "STRIX_SERVE_SCHEDULED_SPECULATION",
+        "STRIX_SERVE_WIDE_VERIFY"};
+    for (const auto* name : switches) set_env(name, nullptr);
+    const spec::ResolvedDrafter absent{{}, spec::DrafterSource::absent, {}};
+    const spec::ResolvedDrafter discovered{"dflash2", spec::DrafterSource::beside_model, {}};
+    const spec::ResolvedDrafter sibling{"dflash2", spec::DrafterSource::sibling_directory, {}};
+    const spec::ResolvedDrafter named{"dflash2", spec::DrafterSource::explicit_file, {}};
+    const auto served_route = [](const spec::ResolvedDrafter& block, bool hip, bool production) {
+        return spec::resolve_block_route(block, production, mini::mini_resident_block_default(hip),
+                                         mini::mini_served_measured_cohort(hip));
+    };
+    require(!mini::mini_served_measured_cohort(false) && mini::mini_served_measured_cohort(true),
+            "the measured cohort route is bound on the HIP server only");
+    for (const auto* block : {&absent, &discovered, &sibling, &named}) {
+        const bool is_named = block->source == spec::DrafterSource::explicit_file;
+        const bool installed = block->enabled() && spec::is_auto_drafter(block->source);
+        const auto cuda = served_route(*block, false, true);
+        if (installed) {
+            // rf_cudac1: an installed drafter has no incumbent route; it takes the measured cohort route (resident
+            // block, model-only) = the cs + floor0 route (C1 decode 95.5 vs 68.9 tok/s as a chain arm, same ids).
+            require(cuda == spec::resolve_block_route(*block, true, true, true) && cuda.measured_cohort &&
+                        cuda.resident == spec::served_block_verify_enabled(true) && cuda.model_only == cuda.resident &&
+                        !cuda.legacy_named,
+                    "CUDA serve: an installed drafter takes the measured cohort route, never a chain arm by default");
+            // EXACT stays on the incumbent branch.
+            require(served_route(*block, false, false) == spec::resolve_block_route(*block, false, true) &&
+                        !served_route(*block, false, false).resident,
+                    "CUDA EXACT keeps the incumbent route for an installed drafter");
+        } else {
+            // CUDA: the production tiers resolve the incumbent route (= the EXACT branch).
+            require(cuda == spec::resolve_block_route(*block, false, true) && !cuda.measured_cohort &&
+                        cuda.model_only == (block->enabled() && is_named && cuda.resident),
+                    "CUDA serve keeps the named-only served block route for a named drafter");
+        }
+        // HIP: unchanged against the measured cohort binding (75141c6122).
+        require(served_route(*block, true, true) == spec::resolve_block_route(*block, true, false),
+                "HIP serve keeps the measured cohort route");
+        for (const bool exact : {false, true}) {
+            for (const bool wide : {false, true}) {
+                for (const bool sidecar : {false, true}) {
+                    for (const auto slots : {1U, 2U, 4U, 8U, 16U, 32U, 63U, 64U, 128U}) {
+                        const auto policy = sv::resolve_served_lane_policy(false, *block,
+                            served_route(*block, false, !exact), slots, wide, exact, sidecar);
+                        if (installed && !exact) {
+                            // The cs + floor0 lane policy: the measured cohort route resolved as on d7d79ed187.
+                            require(same_lane_policy(policy, sv::resolve_served_lane_policy(false, *block,
+                                        spec::resolve_block_route(*block, true, true, true), slots, wide, exact,
+                                        sidecar)),
+                                    "CUDA served lane policy of an installed drafter = the measured cohort route");
+                            continue;
+                        }
+                        require(same_lane_policy(policy,
+                                    incumbent_served_lane_policy(false, *block, slots, wide, exact, sidecar)),
+                                "CUDA served lane policy equals the incumbent at every slot count");
+                        // The startup chain calibration needs model_only off (lane_speculation calibrate_lane_depth).
+                        require(is_named || !policy.model_only,
+                                "CUDA without an installed drafter: model-only stays off, the chain calibration runs");
+                    }
+                }
+            }
+        }
+    }
+    // An explicit route switch selects the measured cohort route on CUDA as well.
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "resident");
+    require(served_route(discovered, false, true) == spec::resolve_block_route(discovered, true, true) &&
+                served_route(discovered, false, true).measured_cohort,
+            "STRIX_SERVE_BLOCK_ROUTE=resident selects the measured cohort route on CUDA");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "chain");
+    require(served_route(discovered, false, true).measured_cohort && !served_route(discovered, false, true).resident,
+            "STRIX_SERVE_BLOCK_ROUTE=chain selects the measured cohort chain on CUDA");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "auto");
+    require(!served_route(named, false, true).measured_cohort && served_route(named, true, true).measured_cohort &&
+                served_route(discovered, false, true).measured_cohort,
+            "STRIX_SERVE_BLOCK_ROUTE=auto is the engine binding (an installed drafter: measured cohort route)");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", nullptr);
+    {
+        const auto route = served_route(discovered, false, true);
+        const std::string resident = route.resident ? "1" : "0";
+        require(spec::block_route_receipt(route, true, false) ==
+                    "strix-block-route/v1 production=1 engine_measured_cohort=0 measured_cohort=1 resident=" +
+                        resident + " model_only=" + resident + " named=0 source=engine",
+                "the CUDA zero-flag startup route receipt");
+        require(spec::block_route_receipt(served_route(named, false, true), true, false).find(" measured_cohort=0 ") !=
+                    std::string::npos,
+                "the CUDA named route receipt");
+    }
+
+    // The speculation floor: the incumbent CUDA server had none; HIP FAST/TURBO keep it; the switch overrides both.
+    using strix::profile::Name;
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        const bool production = tier == Name::fast || tier == Name::turbo;
+        for (const bool windows : {false, true}) {
+            require(!sv::speculation_floor_enabled(mini::mini_served_speculation_floor(false, windows, tier), false),
+                    "CUDA serve binds no speculation floor");
+            require(sv::speculation_floor_enabled(mini::mini_served_speculation_floor(true, windows, tier), false) ==
+                        (windows && production),
+                    "HIP FAST/TURBO keep the floor");
+        }
+    }
+    set_env("STRIX_SERVE_SPEC_FLOOR", "1");
+    require(sv::speculation_floor_enabled(mini::mini_served_speculation_floor(false, true, Name::fast), false),
+            "STRIX_SERVE_SPEC_FLOOR=1 forces the floor on CUDA");
+    set_env("STRIX_SERVE_SPEC_FLOOR", "0");
+    require(!sv::speculation_floor_enabled(mini::mini_served_speculation_floor(true, true, Name::fast), false),
+            "STRIX_SERVE_SPEC_FLOOR=0 removes it on HIP");
+    set_env("STRIX_SERVE_SPEC_FLOOR", nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    test_resident_screen_identity();
     test_packed_head_role_arbitration();
+    cuda_served_route_incumbent();
     if (argc == 3 && std::string_view(argv[2]) == "--profile-parity") {
-        profile_parity();
+        profile_parity(argv[1]);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--local-assets") {
+        profile_parity(argv[1], true);
         return 0;
     }
     if (argc == 3 && std::string_view(argv[2]) == "--controller-planes-only") {
@@ -2313,13 +2586,14 @@ int main(int argc, char** argv) try {
     const auto co_forward_off = [](const char*) { return "0"; };
     const auto co_forward_unset = [](const char*) -> const char* { return nullptr; };
     using Profile = strix::profile::Name;
-    require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
+    require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_unset) &&
+            !strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
             !strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_unset) &&
             !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_off) &&
             strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_on) &&
             strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_on),
-            "co-forward must be opt-in pending quality and timing, and inactive in EXACT");
+            "co-forward phase programs are opt-in in FAST/TURBO and refused in EXACT until the byte-identity receipt");
     prompt_group_policy();
     admission();
     sampling();

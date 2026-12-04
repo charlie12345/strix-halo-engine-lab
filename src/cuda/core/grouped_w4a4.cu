@@ -106,28 +106,30 @@ bool decode_weight_evict_first_enabled() {
     return enabled;
 }
 
-template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false>
+template <unsigned Terms, unsigned Outputs, unsigned Rows, unsigned Stages, bool MxFp8 = false, bool Activate = false,
+          unsigned Panels = 1U>
 cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
-    using Layout = sm120::TileLayout<Outputs, Rows>;
-    constexpr unsigned smem = sm120::tile_smem_bytes(Outputs, Rows, Stages, Terms);
+    constexpr auto threads = sm120::transfer_threads<Outputs, Rows, Panels>;
+    constexpr unsigned smem = sm120::tile_smem_bytes(Outputs, Rows, Stages, Terms, Panels);
     if constexpr (smem > sm120::kMaxSharedBytes) {
         return cudaErrorNotSupported;
     } else {
         const unsigned slices = ::strix::moe_core::grouped_microscaled::tile_row_slices(
             args.tiles.max_tile_rows, contract::kMaxTileRows, Rows);
         const dim3 grid(args.tiles.outputs / Outputs, slices, args.tiles.count);
-        auto kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate>;
+        auto kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate, false, Panels>;
         bool evict_first = false;
-        if constexpr (Terms == 1U && Outputs == contract::kTileOutputs && Stages == contract::decode_tile_stages(Rows)) {
+        if constexpr (Terms == 1U && ((Outputs == contract::kTileOutputs && Stages == contract::decode_tile_stages(Rows)) ||
+                                        Panels == 2U)) {
             evict_first = args.adaptive_decode_rows && decode_weight_evict_first_enabled();
             if (evict_first)
-                kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate, true>;
+                kernel = sm120::projection<Terms, Outputs, Rows, Stages, MxFp8, Activate, true, Panels>;
         }
         if (smem > sm120::kDefaultSharedBytes || !args.adaptive_decode_rows) {
             const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem));
             if (attr != cudaSuccess) return attr;
         }
-        const auto status = step::launch_step(kernel, grid, Layout::threads, smem, stream, args);
+        const auto status = step::launch_step(kernel, grid, threads, smem, stream, args);
         static const bool trace = ::strix::env_flag_default_off("STRIX_DECODE_GRAPH_STATS");
         if (trace && args.adaptive_decode_rows && status == cudaSuccess) {
             static thread_local bool reported = false;
@@ -139,6 +141,18 @@ cudaError_t launch_projection(const contract::Args& args, cudaStream_t stream) {
             }
         }
         return status;
+    }
+}
+
+template <bool Activate>
+cudaError_t launch_narrow_decode_tile(const contract::Args& args, cudaStream_t stream) {
+    if constexpr (!Activate) {
+        if (args.tile.outputs == 32U) return launch_projection<1U, 32U, 16U, 3U, false, false, 2U>(args, stream);
+    }
+    switch (args.tile.rows) {
+        case 16U: return launch_projection<1U, 64U, 16U, 3U, false, Activate, 2U>(args, stream);
+        case 64U: return launch_projection<1U, 64U, 64U, 3U, false, Activate, 2U>(args, stream);
+        default: return launch_projection<1U, 64U, 128U, 3U, false, Activate, 2U>(args, stream);
     }
 }
 
@@ -186,6 +200,9 @@ cudaError_t launch(const contract::Args& args, cudaStream_t stream) {
     if (!contract::fits(args)) return cudaErrorInvalidValue;
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
     const auto submit = [&](const contract::Args& work) {
+        if (work.tile.input_panels == 2U)
+            return work.store_bf16_activation ? launch_narrow_decode_tile<true>(work, stream)
+                                              : launch_narrow_decode_tile<false>(work, stream);
         if (work.store_bf16_activation) return launch_block_scaled_tile<false, true>(work, stream);
         return work.terms == 2U ? launch_tile<2U>(work, stream) : launch_tile<1U>(work, stream);
     };

@@ -397,7 +397,7 @@ raw-getenv src/minimax/moe/mmx_prefill_iu4.inc 3
 raw-getenv src/minimax/serve/minimax_lead.hpp 2
 raw-getenv src/minimax/serve/serve_runner.hpp 1
 raw-getenv src/minimax/serve/serve_runtime.cpp 9
-raw-getenv src/minimax/serve/session_service.cpp 6
+raw-getenv src/minimax/serve/session_service.cpp 5
 raw-getenv src/minimax/session/runtime.cpp 1
 raw-getenv src/model_content_hash.cpp 4
 raw-getenv src/model_copy_residency_layout.cpp 1

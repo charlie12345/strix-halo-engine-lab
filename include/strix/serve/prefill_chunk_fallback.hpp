@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "strix/device_allocation_error.hpp"
+#include "strix/serve/row_budget.hpp"
 
 namespace strix::serve {
 
@@ -147,6 +148,8 @@ auto load_with_chunk_ladder(std::span<const std::uint32_t> chunks, std::uint32_t
                 return admitted;
             }
         } catch (const DeviceAllocationError&) {
+            slots[i] = 0U;
+        } catch (const ResidentKvCapacityError&) {
             slots[i] = 0U;
         }
         return std::nullopt;

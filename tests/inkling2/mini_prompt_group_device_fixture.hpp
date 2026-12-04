@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -20,6 +20,7 @@
 #include "inkling2/inkling2_mini_serve_options.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/resident_plan.hpp"
 
 #include <algorithm>
 #include <array>
@@ -133,6 +134,23 @@ inline std::string difference(const MemberImage& a, const MemberImage& b) {
     return {};
 }
 
+inline std::uint64_t prefill_digest(const MemberImage& image) {
+    auto digest = serve::resident::kFnv64Offset;
+    const auto add = [&](auto values) {
+        const auto bytes = std::as_bytes(values);
+        if (!bytes.empty())
+            digest = serve::resident::fnv1a64({reinterpret_cast<const char*>(bytes.data()), bytes.size()}, digest);
+    };
+    add(std::span(&image.top, 1U));
+    add(std::span(&image.committed, 1U));
+    add(std::span(image.scores));
+    add(std::span(image.kv));
+    add(std::span(image.history));
+    add(std::span(image.taps));
+    add(std::span(image.draft));
+    return digest;
+}
+
 inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
     std::vector<unsigned> rows;
     unsigned value = 0;
@@ -156,11 +174,83 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
     return rows;
 }
 
+inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder& decoder,
+                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps) {
+    decoder.set_co_forward(true);
+    if (!cohort.forward_prompt_rows().phase_programs) throw std::logic_error("phase programs refused");
+    const auto members = static_cast<unsigned>(prompts.size());
+    std::vector<std::uint64_t> cuts(members);
+    for (unsigned i = 1U; i < members; ++i)
+        cuts[i] = serve::co_forward_piece_rows(prompts[i].size(), 96U, decoder.prefill_piece_rule());
+    const auto run = [&](bool mixed) {
+        const unsigned base = mixed ? members : 0U;
+        cohort.prefill(base, prompts.front(), true);
+        unsigned pending = cohort.prefill_top(base);
+        std::vector<MemberImage> images(members + 1U);
+        bool grouped = false;
+        const auto read_prompt = [&](unsigned slot) {
+            auto image = image_of(cohort, decoder, slot);
+            if (lane_taps) {
+                const MiniDFlashTarget target{decoder};
+                image.taps = copy_taps(decoder, target.lane_taps(slot, image.committed), image.committed);
+            }
+            images[slot - base] = std::move(image);
+        };
+        for (const bool first : {true, false}) {
+            std::vector<serve::CohortPrompt> chunks;
+            for (unsigned i = 1U; i < members; ++i) {
+                const auto ids = std::span(prompts[i]);
+                const auto tokens = first ? ids.first(cuts[i]) : ids.subspan(cuts[i]);
+                if (!tokens.empty())
+                    chunks.push_back({base + i, tokens, first, 0U, !first || tokens.size() == ids.size(), ids.size(), true});
+            }
+            auto& anchor = images[first ? 0U : members];
+            const serve::CohortGroup groups[] = {{base, 1U, true}};
+            const unsigned tokens[] = {pending}, keep[] = {1U};
+            unsigned top[1] = {};
+            if (mixed && !chunks.empty()) {
+                std::ranges::reverse(chunks);
+                cohort.verify_with_prompts(chunks, groups, tokens, top);
+                grouped = grouped || cohort.verify_work().passes < chunks.size() + 1U;
+                for (const auto& member : chunks)
+                    if (member.final) read_prompt(member.lane);
+            } else {
+                for (const auto& member : chunks) {
+                    cohort.prefill_request(member.lane, member.tokens, member.first,
+                                           {member.prompt_rows, member.positions, member.final});
+                    if (member.final) read_prompt(member.lane);
+                }
+                cohort.verify(groups, tokens, top);
+            }
+            anchor.top = pending = top[0];
+            const auto scores = cohort.read_final_logits(base);
+            anchor.scores.assign(scores.begin(), scores.end());
+            cohort.commit(keep);
+            copy_image(decoder, base, anchor);
+        }
+        if (mixed && !grouped) throw std::logic_error("test did not share prompt launches");
+        return images;
+    };
+    const auto separate = run(false);
+    const auto together = run(true);
+    for (unsigned i = 0U; i <= members; ++i) {
+        if (const auto why = difference(separate[i], together[i]); !why.empty()) {
+            std::cerr << "FAIL phase programs member " << i << ": " << why << '\n';
+            return 1;
+        }
+    }
+    std::cout << "phase programs: identical picks, logits, KV, histories and bound prompt taps\n";
+    return 0;
+}
+
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
-                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback) {
+                         const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention,
+                         bool phase_programs, bool prefill_replay) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
+    if (prefill_replay && !serve::resident_prefill_graph())
+        throw std::invalid_argument("--prefill-replay requires STRIX_RESIDENT_PREFILL_GRAPH=1");
     chunk = std::min(chunk, context);
 #if defined(__HIPCC__)
     constexpr bool hip = true;
@@ -176,30 +266,67 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     const auto schedule = mini_prefill_schedule(hip, profile::Name::standard);
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
-    auto owned = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-        MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
-        lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
-        kv::Form::bf16, 0U, false, 0U, 0U, paged, MiniResidentDecoder::TensorFormats{}, pack);
-    auto& decoder = *owned;
+    const auto load = [&](MiniTensorWeights formats) {
+        auto decoder_owner = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
+            MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
+            lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
+            kv::Form::bf16, 0U, false, 0U, 0U, paged, formats, pack);
+        auto& decoder = *decoder_owner;
 #if defined(__HIPCC__)
-    if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
-        const auto& device = strix::hip::arch::detail::current_device_caps();
-        decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
-            lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
-    }
+        if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
+            const auto& device = strix::hip::arch::detail::current_device_caps();
+            decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
+                lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
+        }
 #endif
-    if (iu4_fallback) {
-        using enum moe_core::grouped_w4a4::Activations;
-        decoder.set_moe_w4a4(iu4_rot);
-        if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
-            throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+        if (iu4_fallback) {
+            using enum moe_core::grouped_w4a4::Activations;
+            decoder.set_moe_w4a4(iu4_rot);
+            if (decoder.prefill_group_expert_operands(iu4_rot) != bf16)
+                throw std::logic_error("IU4 request did not retain the narrow BF16 operands");
+        }
+        if (lane_taps) decoder.set_cohort_draft_taps(context);
+        // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
+        if (screened_head) (void)decoder.set_screened_head(true);
+        decoder.set_sliced_prefill_group(sliced);
+        return decoder_owner;
+    };
+
+    std::vector<std::vector<unsigned>> prompts;
+    for (unsigned i = 0; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
+
+    MiniTensorWeights formats;
+    std::vector<MemberImage> bf16;
+    if (tensor_attention) {
+        if (hip) throw std::invalid_argument("--tensor-attention requires CUDA");
+        profile::Inputs inputs;
+        inputs.profile = profile::Name::fast;
+        inputs.env = [](const char* name) -> const char* {
+            return std::string_view{name} == "STRIX_INK_TENSOR_ATTENTION" ? "1" : nullptr;
+        };
+        formats = mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+        if (!formats.attention()) throw std::logic_error("E4M3 attention fixture requires its tensor image");
+        auto reference = load({});
+        auto& reference_decoder = *reference;
+        GroupFixtureCohort baseline(std::move(reference), context, lanes, lanes);
+        bf16.reserve(n);
+        for (unsigned i = 0; i < n; ++i) {
+            baseline.prefill(i, prompts[i], true);
+            bf16.push_back(image_of(baseline, reference_decoder, i));
+        }
     }
-    if (lane_taps) decoder.set_cohort_draft_taps(context);
-    // CUDA: the screened greedy head is a lever (HIP builds its own); the served pick runs it when selected.
-    if (screened_head) (void)decoder.set_screened_head(true);
-    decoder.set_sliced_prefill_group(sliced);
+
+    auto owned = load(formats);
+    auto& decoder = *owned;
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
+    if (phase_programs) {
+        if (sliced || slot0_taps || !dflash.empty() || n < 3U)
+            throw std::invalid_argument("phase programs need at least three prompts and optional lane taps");
+        std::vector<std::vector<unsigned>> prompts;
+        for (unsigned i = 0U; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
+        return phase_program_parity(cohort, decoder, prompts, lane_taps);
+    }
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
                                                                        policy.max_rows);
@@ -230,20 +357,37 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         return image;
     };
 
-    std::vector<std::vector<unsigned>> prompts;
-    for (unsigned i = 0; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
+    std::vector<std::vector<unsigned>> capture_prompts;
+    if (prefill_replay)
+        for (unsigned i = 0; i < n; ++i) capture_prompts.push_back(group_prompt(i + n, lengths[i]));
 
     // Solo arm: every prompt alone through the adapter.
     std::vector<MemberImage> solo(n);
     for (unsigned i = 0; i < n; ++i) {
         cohort.prefill(i, prompts[i], true);
         solo[i] = read_member(i);
+        if (tensor_attention) {
+            if (const auto why = difference(bf16[i], solo[i]); !why.empty())
+                throw std::runtime_error("E4M3 attention changed prefill rows " + std::to_string(lengths[i]) + ": " + why);
+        }
+        if (!prefill_replay) continue;
+        const auto before = decoder.prefill_graph_replays();
+        cohort.prefill(i, capture_prompts[i], true);
+        cohort.prefill(i, prompts[i], true);
+        const auto replays = decoder.prefill_graph_replays() - before;
+        if (lengths[i] > 1U && lengths[i] <= serve::kResidentPrefillGraphMaxRows && replays == 0U)
+            throw std::runtime_error("no singleton prefill graph replay for rows " + std::to_string(lengths[i]));
+        if (const auto why = difference(solo[i], read_member(i)); !why.empty())
+            throw std::runtime_error("singleton prefill replay differs in " + why);
+        std::cout << "prefill graph solo rows " << lengths[i] << " replays " << replays << ": identical\n";
     }
     std::vector<std::uint16_t> solo0;
     if (slot0_taps) {
         if (!decoder.slot0_taps_complete()) throw std::logic_error("solo slot zero did not capture taps");
         solo0 = copy_taps(decoder, decoder.committed_taps(), lengths.front());
     }
+
+    if (tensor_attention) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
     std::vector<serve::GroupCandidate> candidates;
@@ -286,6 +430,20 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     cohort.prefill_group(members);
     std::vector<MemberImage> group(n);
     for (const auto id : grouped) group[id] = read_member(static_cast<unsigned>(n + id));
+    if (prefill_replay) {
+        std::vector<serve::CohortPrompt> capture_members;
+        for (const auto id : grouped)
+            capture_members.push_back({static_cast<std::uint32_t>(n + id), capture_prompts[id], true});
+        const auto before = decoder.prefill_graph_replays();
+        cohort.prefill_group(capture_members);
+        cohort.prefill_group(members);
+        const auto replays = decoder.prefill_graph_replays() - before;
+        if (replays == 0U) throw std::runtime_error("no grouped prefill graph replay");
+        for (const auto id : grouped)
+            if (const auto why = difference(group[id], read_member(static_cast<unsigned>(n + id))); !why.empty())
+                throw std::runtime_error("grouped prefill replay differs in " + why);
+        std::cout << "prefill graph grouped members " << members.size() << " replays " << replays << ": identical\n";
+    }
     // The refused prompts run alone on the group arm's slots (the scheduler's solo prefill).
     for (unsigned i = 0; i < n; ++i) {
         if (std::ranges::find(grouped, i) != grouped.end()) continue;
@@ -361,7 +519,42 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         std::cout << "slot-zero-only capture: identical tap bytes\n";
     }
 
+    if (prefill_replay && paged && serve::resident_prefill_live_positions()) {
+        constexpr unsigned continuation_rows = 192U;
+        if (context < 256U || chunk < continuation_rows)
+            throw std::invalid_argument("the live-position fixture needs at least 256 context and a 192-row chunk");
+        const auto continuation = [&](unsigned slot, unsigned prefix_rows, unsigned variant) {
+            const auto prefix = group_prompt(variant, prefix_rows);
+            const auto suffix = group_prompt(variant + 1U, continuation_rows);
+            (void)decoder.prefill_slot_piece(slot, prefix, true, false);
+            MemberImage image;
+            image.top = decoder.prefill_slot_piece(slot, suffix, false, true);
+            image.scores.resize(decoder.logit_width());
+            decoder.read_slot_logits(0U, image.scores);
+            copy_image(decoder, slot, image);
+            if (lane_taps) image.taps = copy_taps(decoder, target.lane_taps(slot, image.committed), image.committed);
+            return image;
+        };
+        // The shape repeats while the device's live position and IDs change.
+        // Another slot runs the same split through a cold, eager binding.
+        const auto reference = continuation(n, 37U, n);
+        (void)continuation(0U, 11U, n + 1U);
+        (void)continuation(0U, 23U, n + 2U);
+        const auto before = decoder.prefill_graph_replays();
+        const auto replay = continuation(0U, 37U, n);
+        if (decoder.prefill_graph_replays() == before)
+            throw std::runtime_error("no replay across changed absolute prefill positions");
+        if (const auto why = difference(reference, replay); !why.empty())
+            throw std::runtime_error("live-position paged prefill differs in " + why);
+        std::cout << "prefill graph paged continuation at a changed position: identical\n";
+    }
+
     if (failures != 0) return 1;
+    for (unsigned i = 0; i < n; ++i) {
+        std::cout << "prefill graph identity member " << i << " rows " << lengths[i] << " top " << solo[i].top
+                  << " next " << solo_steps[0].top[i] << ' ' << solo_steps[1].top[i]
+                  << " digest " << std::hex << prefill_digest(solo[i]) << std::dec << '\n';
+    }
     std::cout << "prompt-group members " << grouped.size() << ": identical (first ids, last-row scores, K/V rows, "
               << "histories; " << n << " prompts, " << (n - grouped.size()) << " refused into solo)\n";
     return 0;
@@ -373,12 +566,12 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced] [--paged] [--nvfp4 | --coda] [--iu4-fallback]"
-                                        " [--taps | --slot0-taps | --dflash PATH]");
+                                        " [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
+                                        " [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
-        bool screened = false, sliced = false;
-        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false;
+        bool screened = false, sliced = false, tensor_attention = false, phase_programs = false;
+        bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false, prefill_replay = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
         std::string dflash;
@@ -388,12 +581,15 @@ int main(int argc, char** argv) {
             else if (option == "--context" && i + 1 < argc) context = static_cast<unsigned>(std::stoul(argv[++i]));
             else if (option == "--screened") screened = true;
             else if (option == "--sliced") sliced = true;
+            else if (option == "--tensor-attention") tensor_attention = true;
+            else if (option == "--co-forward") phase_programs = true;
             else if (option == "--paged") paged = true;
             else if (option == "--nvfp4" || option == "--coda") {
                 if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
                 image = option == "--nvfp4" ? ExpertImage::nvfp4 : ExpertImage::coda;
             }
             else if (option == "--iu4-fallback") iu4_fallback = true;
+            else if (option == "--prefill-replay") prefill_replay = true;
             else if (option == "--taps") lane_taps = true;
             else if (option == "--slot0-taps") slot0_taps = true;
             else if (option == "--dflash" && i + 1 < argc) { dflash = argv[++i]; lane_taps = true; }
@@ -403,7 +599,8 @@ int main(int argc, char** argv) {
         }
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
-                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback);
+                                                  paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention,
+                                                  phase_programs, prefill_replay);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

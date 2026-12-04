@@ -5,15 +5,18 @@
 #include "serve/speculative_graph.hpp"
 #include "spec/lane/resident_block_replies.hpp"
 #include "strix/serve/async_decode.hpp"
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
+#include "strix/serve/speculative_replay.hpp"
 #include "strix/spec/round_frontier.hpp"
 #include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -85,6 +88,10 @@ struct AdvanceRoundDrafts {
 
     __device__ void operator()(std::size_t lane) const {
         const auto& seed = seeds[lane];
+        if (seed.width == 0U) {
+            next[lane] = {{}, {}, seed.slot};
+            return;
+        }
         const auto accepted = usable && usable[seed.window] != seed.width ? 0U : keep[seed.window];
         const auto id = accepted > 0U && accepted <= seed.width
             ? picks(seed.row + accepted - 1U) : vocabulary;
@@ -203,6 +210,7 @@ struct ResidentRoundInputs {
     unsigned vocabulary;
     std::size_t next_lanes = 0U;
     bool reuses_prepared = false;
+    const spec::resident_block_detail::Pick* foreground_picks = nullptr;
     bool operator==(const ResidentRoundInputs&) const = default;
 };
 
@@ -243,13 +251,18 @@ struct ApplyResidentRoundInputs {
     std::size_t capacity;
 
     __device__ void operator()(std::size_t lane) const {
+        if (lane >= windows->active_lanes) {
+            usable[lane] = 0U;
+            return;
+        }
         const auto start = windows->rows[lane];
         const auto depth = windows->rows[lane + 1U] - start - 1U;
         unsigned used = 0U;
         if (depth != 0U) {
             const auto& take = inputs.take_by_slot[table[start].slot];
+            const bool foreground = inputs.foreground_picks && !take.use_prepared;
             if (depth <= inputs.stride && depth <= take.expected.depth &&
-                (!inputs.frontiers || spec::matches_round_draft(inputs.frontiers[take.index].frontier, take.expected, depth)) &&
+                (foreground || !inputs.frontiers || spec::matches_round_draft(inputs.frontiers[take.index].frontier, take.expected, depth)) &&
                 table[start].position == take.expected.position && table[start].token == take.expected.anchor) {
                 if (prepared && take.use_prepared && take.index < capacity && depth < exec::kResidentDraftVerifyRows) {
                     const auto& ready = prepared[take.index];
@@ -260,7 +273,8 @@ struct ApplyResidentRoundInputs {
                         return;
                     }
                 }
-                const auto* picks = inputs.picks + std::size_t{take.index} * inputs.stride;
+                const auto* picks = (foreground ? inputs.foreground_picks : inputs.picks) +
+                    std::size_t{take.index} * inputs.stride;
                 for (; used < depth; ++used) {
                     const auto& pick = picks[used];
                     if (pick.failure != 0U || pick.token >= inputs.vocabulary) break;
@@ -278,13 +292,17 @@ class SpeculativeRoundDraft {
 public:
     virtual ~SpeculativeRoundDraft() = default;
     // A nonzero value identifies the launch bindings for this whole round.
-    virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>, bool resident) = 0;
+    virtual std::uint64_t prepare(std::span<const session::SlotRows>, std::span<const std::uint32_t>, bool resident,
+                                  unsigned wide_lanes) = 0;
+    [[nodiscard]] virtual bool supports_wide_verify() const { return false; }
     [[nodiscard]] virtual ResidentRoundInputs resident_inputs() const = 0;
     [[nodiscard]] virtual ResidentRoundInputs enqueue_sampled_inputs() { return {}; }
     virtual void finish_sampled_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>) noexcept {}
     virtual void enqueue(const core::CohortGreedyPrefix&, const core::ResidentGreedy&, bool resident) = 0;
     virtual void enqueue_draft(bool capturing, bool resident) = 0;
     virtual void submitted(bool resident) noexcept = 0;
+    virtual void observe_wide_reply(std::span<const unsigned>, std::span<const unsigned>,
+                                    std::span<const unsigned>, std::span<const std::span<const unsigned>>) {}
     virtual void finish_resident_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>,
                                         bool consumed) = 0;
 };
@@ -303,10 +321,11 @@ struct SnapshotChainedRound {
     const unsigned* usable;
     unsigned* prefixes;
     unsigned lanes;
+    const core::GreedyPrefixPass* live;
 
     __device__ void operator()(std::size_t row) const {
-        picks(row);
-        if (row < lanes) {
+        if (!live || row < live->active_rows) picks(row);
+        if (row < lanes && (!live || row < live->active_lanes)) {
             prefixes[row] = keep[row];
             prefixes[lanes + row] = usable[row];
         }
@@ -341,6 +360,20 @@ struct SpeculativeFullStepBinding {
 };
 #endif
 
+struct SpeculativeContinuationBinding {
+    SpeculativeForwardBinding forward;
+    exec::CohortProgramKey continuation;
+
+    bool operator==(const SpeculativeContinuationBinding&) const = default;
+};
+
+struct SpeculativeWideStepBinding {
+    unsigned width;
+    std::uint64_t arithmetic;
+    unsigned tape_rows;
+    bool operator==(const SpeculativeWideStepBinding&) const = default;
+};
+
 class SpeculativeRoundGraph {
     struct Bucket {
         unsigned rows;
@@ -373,6 +406,7 @@ public:
         bool continuation_captured = false;
         bool full_step = false;
         bool chained = false;
+        std::optional<SpeculativeReplayResult> wide_result{};
     };
 
     struct ChainedReply {
@@ -384,10 +418,11 @@ public:
         foreground_begin, foreground_end, verify_begin, accept_begin, successor_begin, successor_end, count
     };
 
-    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false)
+    SpeculativeRoundGraph(device::native::Stream stream, unsigned capacity, bool chain_candidate = false,
+                          bool async_reply = decode_advance_enabled())
         : stream_(stream), table_(capacity), staging_(capacity), status_(1U), host_status_(1U) {
         reply_.reserve();
-        if (decode_advance_enabled() || chain_candidate) {
+        if (async_reply || chain_candidate) {
             try {
                 auto native = std::make_unique<NativeReply>(capacity, chain_candidate);
                 device::native::clear(native->prepared.data(), native->prepared.span().size_bytes(), stream_);
@@ -483,11 +518,35 @@ public:
         }
         submit_native_reply();
         const bool captured = bucket.full_step.instantiations() != captures;
+        trace_continuation("speculative_full_step", {binding.target, binding.continuation},
+                           captured ? "capture:new-key" : "replay");
         if (captured)
             HipFullStepReceipt::capture(route_name, width, reply_rows, bucket.full_step.submissions().nodes - nodes);
         return {.launched = true, .captured = captured, .full_step = true};
     }
 #endif
+
+    template <class Work>
+    Submission submit_wide(std::span<const exec::CohortTableRow> rows,
+                           const SpeculativeWideStepBinding& binding, Work&& work) {
+        const auto width = binding.width;
+        const auto capacity_lanes = width / WideVerifyPlan::lane_rows;
+        prepare_submission(rows, width, width, capacity_lanes);
+        wide_steps_.reset(serve::launch_epoch());
+        const exec::GraphRouteScope route(exec::GraphRoute::speculative_round);
+        const auto result = wide_steps_.submit_bound(binding, [](const auto& a, const auto& b) {
+                return a.width == b.width;
+            }, [&](auto& graph) {
+                return graph.try_launch_resident(stream_, width, [&] {
+                    work(table_.data(), graph.capturing());
+                }, static_cast<unsigned>(table_.span().size()));
+            });
+        const bool eager = !speculative_replay_launched(result);
+        if (eager) work(table_.data(), false);
+        submit_native_reply();
+        return {.launched = true, .captured = result == SpeculativeReplayResult::capture,
+                .eager_target = eager, .chained = true, .wide_result = result};
+    }
 
     template <class Before, class Forward, class Finish, class Draft>
     Submission submit_bucket(std::span<const exec::CohortTableRow> rows, const SpeculativeForwardBinding& binding,
@@ -495,6 +554,7 @@ public:
                              Before&& before, Forward&& forward, Finish&& finish, Draft&& draft) {
         const auto width = static_cast<unsigned>(rows.size());
         prepare_submission(rows, width, reply_rows);
+        const bool indirect = continuation_binding && is_indirect_draft_shape(continuation_binding->arena_epoch);
         auto& target = forward_bucket(width);
         const auto capacity = static_cast<unsigned>(table_.span().size());
         const auto complete = [&](bool capturing) {
@@ -513,14 +573,34 @@ public:
             const exec::GraphRouteScope route(exec::GraphRoute::speculative_target);
             if (!target.graph.try_launch_resident(stream_, width, [&] { forward(table_.data()); }, capacity)) {
                 device::native::synchronize(stream_);
+                if (continuation_binding)
+                    trace_continuation("speculative_continuation", {binding, *continuation_binding}, "eager:target-unavailable");
                 return {};
+            }
+        }
+        if (indirect) {
+            const SpeculativeContinuationBinding key{binding, *continuation_binding};
+            indirect_continuations_.reset(serve::launch_epoch());  // the epoch forward_bucket() just applied
+            const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
+            const auto result = indirect_continuations_.submit(*continuation_binding, [&](auto& graph) {
+                return graph.try_launch_resident(stream_, width, [&] { complete(graph.capturing()); }, capacity);
+            });
+            trace_continuation("speculative_continuation", key, speculative_replay_result(result));
+            // ladder=0: this key names live target geometry, not a bounded ladder.
+            if (indirect_continuations_.receipt_due())
+                print_speculative_replay_receipt("speculative_continuation", indirect_continuations_.counts(), 0U,
+                                                 indirect_continuations_.limit());
+            if (speculative_replay_launched(result)) {
+                submit_native_reply();
+                return {true, target.graph.instantiations() != captures, !compatible,
+                        result == SpeculativeReplayResult::capture};
             }
         }
         // A full bucket can retain its first compatible head and draft. A
         // change in live geometry runs the exact continuation without evicting
         // the program or recording another graph for this width.
         const auto initial_continuations = target.continuation.instantiations();
-        if (compatible && continuation_binding && reply_rows == width) {
+        if (!indirect && compatible && continuation_binding && reply_rows == width) {
             if (!target.continuation_binding) target.continuation_binding = continuation_binding;
             const exec::GraphRouteScope route(exec::GraphRoute::speculative_continuation);
             if (target.continuation_binding == continuation_binding &&
@@ -528,8 +608,21 @@ public:
                     complete(target.continuation.capturing());
                 }, capacity)) {
                 submit_native_reply();
-                return {true, target.graph.instantiations() != captures, false,
-                    target.continuation.instantiations() != initial_continuations};
+                const bool captured = target.continuation.instantiations() != initial_continuations;
+                trace_continuation("speculative_continuation", {binding, *continuation_binding},
+                                   captured ? "capture:legacy-key" : "replay");
+                return {true, target.graph.instantiations() != captures, false, captured};
+            }
+        }
+        if (!indirect) {
+            if (continuation_binding) {
+                const char* reason = !compatible ? "eager:target-binding" : reply_rows != width ? "eager:legacy-padding"
+                    : target.continuation_binding != continuation_binding ? "eager:legacy-key-mismatch" : "eager:key-unavailable";
+                trace_continuation("speculative_continuation", {binding, *continuation_binding}, reason);
+            } else if (speculative_replay_trace()) {
+                std::fprintf(stderr,
+                    "strix-speculative-replay/v1 route=speculative_continuation width=%u rows=%u result=eager:no-binding\n",
+                    width, reply_rows);
             }
         }
         finish(table_.data(), false);
@@ -555,10 +648,13 @@ public:
     }
 #endif
 
-    void stage_history(std::span<const RoundHistoryView> views) {
-        if (views.size() > table_.span().size()) throw std::invalid_argument("speculative history exceeds capacity");
-        std::ranges::copy(views, histories_.staging());
-        histories_.enqueue(stream_, views.size());
+    void stage_history(std::span<const RoundHistoryView> views, std::size_t capacity = 0U) {
+        if (capacity == 0U) capacity = views.size();
+        if (views.size() > capacity || capacity > table_.span().size())
+            throw std::invalid_argument("speculative history exceeds capacity");
+        auto* const end = std::ranges::copy(views, histories_.staging()).out;
+        std::fill_n(end, capacity - views.size(), RoundHistoryView{});
+        histories_.enqueue(stream_, capacity);
     }
 
     void enqueue_history(const core::CohortGreedyPrefix& prefix, std::size_t lanes, std::size_t elements_per_lane) {
@@ -586,7 +682,8 @@ public:
     }
 
     void enqueue_reply(std::span<const unsigned> flags, bool capturing, core::ResidentGreedy::DevicePicks picks,
-                       unsigned rows, const core::CohortGreedyPrefix* prefix = nullptr, unsigned lanes = 0U) {
+                       unsigned rows, const core::CohortGreedyPrefix* prefix = nullptr, unsigned lanes = 0U,
+                       bool padded = false) {
         auto* status = native_reply_ ? native_reply_->device.data() : status_.data();
         device::native::clear(status, sizeof(unsigned), stream_);
         if (!flags.empty())
@@ -594,7 +691,8 @@ public:
                                  stream_), "collect speculative round status");
         if (prefix) {
             device::native::check(core::pointwise::elements(rows, SnapshotChainedRound{
-                {picks, status + 1U}, prefix->device_keeps(), prefix->device_usable(), status + 1U + rows, lanes},
+                {picks, status + 1U}, prefix->device_keeps(), prefix->device_usable(), status + 1U + rows, lanes,
+                padded ? prefix->device_batch() : nullptr},
                 stream_), "snapshot chained speculative reply");
             return;
         }
@@ -632,10 +730,12 @@ public:
 
     void read_chained_prefixes(std::span<const session::SlotRows> groups, std::span<const unsigned> top,
                               std::span<unsigned> accepted, std::span<unsigned> keep,
-                              std::span<unsigned> usable) const {
-        const auto prefix = native_reply_->host.host().subspan(1U + top.size(), 2U * groups.size());
+                              std::span<unsigned> usable, unsigned wide_bucket = 0U) const {
+        const auto rows = wide_bucket == 0U ? top.size() : wide_bucket;
+        const auto lanes = wide_bucket == 0U ? groups.size() : wide_bucket / WideVerifyPlan::lane_rows;
+        const auto prefix = native_reply_->host.host().subspan(1U + rows, 2U * lanes);
         std::ranges::copy(prefix.first(groups.size()), keep.begin());
-        std::ranges::copy(prefix.last(groups.size()), usable.begin());
+        std::ranges::copy(prefix.subspan(lanes, groups.size()), usable.begin());
         core::CohortGreedyPrefix::restore_resident_inputs(groups, top, accepted, keep, usable);
     }
 
@@ -657,6 +757,19 @@ public:
     }
 
 private:
+    static void trace_continuation(const char* route, const SpeculativeContinuationBinding& binding, const char* result) {
+        if (!speculative_replay_trace()) return;
+        const auto& key = binding.continuation;
+        std::fprintf(stderr,
+            "strix-speculative-replay/v1 route=%s width=%u lanes=%llu cohort=%u rows=%llu history=%u tape=%u "
+            "arithmetic=%llx epilogue=%u format=%llx draft=%llx epoch=%llu result=%s\n",
+            route, key.width, static_cast<unsigned long long>(key.layout >> 32U), binding.forward.cohort_width,
+            static_cast<unsigned long long>(key.profile >> 32U), static_cast<unsigned>(key.profile), binding.forward.tape_rows,
+            static_cast<unsigned long long>(binding.forward.arithmetic), static_cast<unsigned>(key.epilogue),
+            static_cast<unsigned long long>(key.format), static_cast<unsigned long long>(key.arena_epoch),
+            static_cast<unsigned long long>(serve::launch_epoch()), result);
+    }
+
     ForwardBucket& forward_bucket(unsigned width) {
         const auto epoch = serve::launch_epoch();
         if (epoch != launch_epoch_) {
@@ -737,6 +850,8 @@ private:
     SpeculativeReplyFence reply_;
     ForwardGraphInput<RoundHistoryView> histories_{table_.span().size()};
     exec::WidthGraphLru<unsigned, ForwardBucket, 16U> forwards_;
+    SpeculativeReplayCache<exec::CohortProgramKey, device::native::StepGraph, 16U> indirect_continuations_;
+    SpeculativeReplayCache<SpeculativeWideStepBinding, device::native::StepGraph, 9U> wide_steps_;
     std::uint64_t launch_epoch_ = 0U;
 #if defined(__HIPCC__)
     HipFullStepReceipt full_step_receipt_;

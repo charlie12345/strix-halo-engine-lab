@@ -42,12 +42,9 @@ __global__ void prepared_kv_convolution_kernel(const PreparedKvConvolution args)
         // and reduces with all 256 threads, including its zero padding.
         __shared__ float warp_squares[8];
         const float input = lane < width ? rows.output[channel] : 0.0F;
-        const float square = __fadd_rn(0.0F, __fmul_rn(input, input));
-        const float sum = block_sum256<false>(square, warp_squares);
-        const float inverse = STRIX_CUDA_RMS_INVERSE_RN(sum, static_cast<float>(width), args.epsilon);
+        const float value = cuda::core::row_math::rms_bf16_head128(input, args.epsilon, warp_squares);
         if (lane < width) {
-            const auto value = __float2bfloat16_rn(__fmul_rn(input, inverse));
-            rows.output[channel] = __bfloat162float(value);
+            rows.output[channel] = value;
             args.destination.values[slot + channel] = __bfloat16_as_ushort(__float2bfloat16_rn(rows.output[channel]));
         }
     }

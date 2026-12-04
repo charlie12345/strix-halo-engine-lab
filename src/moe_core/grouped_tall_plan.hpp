@@ -49,9 +49,15 @@ inline constexpr unsigned kPadBytes = 16U;   // per staged row: 16-byte row pitc
 inline constexpr unsigned kChunkBytes = 16U; // activation copy chunk
 inline constexpr unsigned kShiftCodes = 128U;  // NVFP4 block-scale codes with a possible exponent-shift table (0x00 .. 0x7f)
 
+// Narrow launches (every tile holds at most kNarrowRows rows: one-request verify windows, C1/C2) take the 16-row form
+// r16_k32_s6 when the narrow policy is on (NarrowMode below); the default keeps the incumbent decode body there.
+inline constexpr unsigned kNarrowRows = 16U;
+
 // Instantiated forms. Selection (resolve()) uses r128_k32_s4, its direct-scale twin r128_k32_s4_direct and r64_k32_s4;
-// explicit wide descriptors select r256_k32_s3.
-enum class FormId : std::uint8_t { r128_k32_s4, r128_k32_s3, r128_w16_k32_s4, r64_k32_s4, r128_n4_k32_s4, r128_k32_s4_direct, r256_k32_s3 };
+// explicit wide descriptors select r256_k32_s3; the narrow policy selects r16_k32_s6 (select_narrow()).
+enum class FormId : std::uint8_t {
+    r128_k32_s4, r128_k32_s3, r128_w16_k32_s4, r64_k32_s4, r128_n4_k32_s4, r128_k32_s4_direct, r256_k32_s3, r16_k32_s6
+};
 
 struct Form {
     unsigned rows;     // routed rows per CTA (M)
@@ -68,6 +74,8 @@ struct Form {
     // ring stages per output sit in two chunk buffers, refilled asynchronously one chunk ahead ("block scales" below). A 256-row
     // CTA has no shared memory for whole-K scales (95 KiB with chunks, 109 KiB with the whole K at K = 2304).
     bool chunked_scales = false;
+    // Minimum resident CTAs per SM the body is compiled for (launch bounds; bit-neutral). 1 = the incumbent forms.
+    unsigned min_blocks = 1U;
 
     STRIX_TALL_HD constexpr unsigned threads() const { return 32U * warps_m * warps_n; }
     STRIX_TALL_HD constexpr unsigned warps() const { return warps_m * warps_n; }
@@ -88,6 +96,12 @@ STRIX_TALL_HD constexpr Form form(FormId id) {
     // 16 warps (8 along M x 2 along N), warp tile 32 x 64 as r128_k32_s4: every decoded weight slab feeds 256 rows, so the
     // decode instructions per MMA drop by 42 %. 3 slots and chunked scales fit 99 KiB.
     case FormId::r256_k32_s3: return {256U, 32U, 3U, 8U, 2U, true, true};
+    // 8 warps along N, warp tile 16 x 16: one m16 block (the incumbent decode body's row positions), 6 ring slots so a
+    // CTA keeps 5 stages (10 KiB of NVFP4 codes) in flight, direct scales, two CTAs per SM (42,624 B NVFP4 shared memory).
+    // Plain code copies: an L2 evict-first cache-hinted 8-byte cp.async here faulted on sm_120 ("illegal instruction"): ptxas
+    // (CUDA 13.0) encodes it as LDGSTS [R+UR] with uniform registers the function never writes (desc[UR1]), in the
+    // exponent-shift instance only. The copies are the same bytes every proven form issues.
+    case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, false, false, 2U};
     }
     return {128U, 32U, 4U, 4U, 2U, true};
 }
@@ -101,6 +115,7 @@ STRIX_TALL_HD constexpr const char* name(FormId id) {
     case FormId::r128_n4_k32_s4: return "r128.n4.k32.s4";
     case FormId::r128_k32_s4_direct: return "r128.k32.s4.direct";
     case FormId::r256_k32_s3: return "r256.k32.s3";
+    case FormId::r16_k32_s6: return "r16.k32.s6";
     }
     return "?";
 }
@@ -141,7 +156,12 @@ STRIX_TALL_HD constexpr Layout layout(Form f, bool nvfp4) {
 // ---- copy plan of one stage (thread, j) -> chunk ----
 STRIX_TALL_HD constexpr unsigned act_parts(Form f) { return 2U * f.k_slab / kChunkBytes; }  // chunks per activation row
 STRIX_TALL_HD constexpr unsigned act_chunks(Form f) { return f.rows * act_parts(f); }
-STRIX_TALL_HD constexpr unsigned act_chunks_per_thread(Form f) { return act_chunks(f) / f.threads(); }
+// Per-thread copies of a stage (ceil): a form with fewer chunks than threads (r16) leaves the rest idle (act_chunk_live).
+STRIX_TALL_HD constexpr unsigned act_chunks_per_thread(Form f) { return (act_chunks(f) + f.threads() - 1U) / f.threads(); }
+STRIX_TALL_HD constexpr bool act_chunks_whole(Form f) { return act_chunks(f) % f.threads() == 0U; }
+STRIX_TALL_HD constexpr bool act_chunk_live(Form f, unsigned thread, unsigned j) {
+    return j * f.threads() + thread < act_chunks(f);
+}
 struct ActChunk {
     unsigned row;
     unsigned part;  // 16-byte part: inputs 8 part .. 8 part + 7 of the stage
@@ -292,7 +312,8 @@ STRIX_TALL_HD constexpr bool valid(Form f, bool nvfp4) {
     return f.stages >= 3U && (!f.chunked_scales || f.staged_scales) && f.k_slab % 32U == 0U && f.warps_m >= 1U && f.warps_n >= 1U &&
            f.rows % (16U * f.warps_m) == 0U && kOutputs % (8U * f.warps_n) == 0U && f.warp_n_blocks() % 2U == 0U &&
            f.threads() % kOutputs == 0U && per_output >= 1U && f.k_slab % per_output == 0U &&
-           (decode_columns(f) == 8U || decode_columns(f) == 16U) && act_chunks(f) % f.threads() == 0U &&
+           (decode_columns(f) == 8U || decode_columns(f) == 16U) && (act_chunks_whole(f) || act_chunks(f) < f.threads()) &&
+           f.min_blocks >= 1U &&
            (l.act_pitch / 16U) % 2U == 1U && (l.slab_pitch / 16U) % 2U == 1U && l.act_pitch % 16U == 0U &&
            l.act_bytes % 16U == 0U && l.code_row % 16U == 0U && l.stage_bytes % 16U == 0U && l.slab_bytes % 16U == 0U &&
            l.table % 16U == 0U && l.smem % 16U == 0U && (!nvfp4 || f.threads() >= kShiftCodes);
@@ -322,6 +343,25 @@ STRIX_TALL_HD constexpr FormId select(unsigned max_tile_rows) {
     return max_tile_rows > kMaxRows ? FormId::r256_k32_s3
            : max_tile_rows != 0U && max_tile_rows <= 64U ? FormId::r64_k32_s4 : FormId::r128_k32_s4;
 }
+
+// Narrow policy (process switch, default off; every value stores the incumbent bits):
+//   off        launches whose tiles hold <= kNarrowRows rows keep the backend's decode body;
+//   narrow     they take r16_k32_s6 (when it fits), ordered launches;
+//   narrow_pdl as narrow, and every tall projection launch waits on its predecessor with a programmatic dependency (entry
+//              wait before any global read; the launch overlaps the predecessor's tail, nothing else).
+enum class NarrowMode : std::uint8_t { off, narrow, narrow_pdl };
+STRIX_TALL_HD constexpr NarrowMode narrow_mode(int value) {
+    return value == 1 ? NarrowMode::narrow : value == 2 ? NarrowMode::narrow_pdl : NarrowMode::off;
+}
+STRIX_TALL_HD constexpr const char* narrow_name(NarrowMode mode) {
+    return mode == NarrowMode::narrow ? "narrow" : mode == NarrowMode::narrow_pdl ? "narrow+pdl" : "off";
+}
+STRIX_TALL_HD constexpr bool tall_pdl(NarrowMode mode) { return mode == NarrowMode::narrow_pdl; }
+// Whether a launch with this host row bound is narrow: a known bound of 1 .. kNarrowRows rows (0 = unknown: never narrow).
+STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_rows) {
+    return mode != NarrowMode::off && max_tile_rows != 0U && max_tile_rows <= kNarrowRows;
+}
+STRIX_TALL_HD constexpr FormId select_narrow(unsigned) { return FormId::r16_k32_s6; }
 
 // Whether the tall body takes a launch: shape, row bound, and a shared-memory budget the backend reads from the device.
 inline bool fits(const grouped_microscaled::Args& args, FormId id, bool nvfp4, std::size_t shared_budget) {

@@ -10,6 +10,7 @@
 #include "minimax/engine/mm_defaults.hpp"
 #include "minimax/rtxpf/fp32_identity.hpp"
 #include "strix/session/prefill_session.hpp"
+#include "strix/serve/pair_lane_spec.hpp"
 #include "moe_core/grouped_policy.hpp"
 
 #include <array>
@@ -91,6 +92,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/serve/pair_lane_spec.hpp",
     "include/strix/serve/prefill_group.hpp",
     "include/strix/serve/proposal_depth.hpp",
+    "include/strix/serve/speculation_grant.hpp",
     "include/strix/serve/replicated_cohort.hpp",
     "include/strix/serve/slot_windows.hpp",
     "src/spec/dspark/device/markov_cand_kernels.hpp",
@@ -114,6 +116,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/spec/lane/propose_round.hpp",
     "include/strix/spec/lane/round_depth.hpp",
     "src/serve/cohort_decode.cpp",
+    "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "src/core/trellis_tile_policy.hpp",
@@ -460,6 +463,50 @@ void config_receipts() {
         require(config.find(plain ? "serve.lane_spec=plain\n" : "serve.lane_spec=on\n") != std::string::npos &&
                     config.find(plain ? "serve.dspark_inflight=0\n" : "serve.dspark_inflight=32\n") != std::string::npos,
                 "32-slot serve prints the same DSpark admission policy as runtime");
+    }
+    {
+        namespace sv = strix::serve;
+        auto pair = parse_cli("serve", {"MODEL", "--slots", "4", "--dspark-mode", "on", "--dspark", "DRAFT"});
+        std::map<std::string, std::string> options;
+        const Lookup env = [&](const char* key) -> const char* {
+            const auto it = options.find(key);
+            return it == options.end() ? nullptr : it->second.c_str();
+        };
+        const auto legacy = effective_config(pair, empty);
+        options = {{sv::kPairLaneSpecRegimeEnv, "0"}, {sv::kDrafterInflightEnv, "0"}};
+        require(effective_config(pair, env) == legacy, "explicit OFF preserves MiniMax effective config byte for byte");
+        options[sv::kPairLaneSpecRegimeEnv] = "1";
+        options[sv::kDrafterInflightEnv] = "2";
+        const auto on = effective_config(pair, env);
+        require(on.find("serve.lane_spec_policy=regime\n") != std::string::npos &&
+                on.find("serve.dspark_inflight=2\n") != std::string::npos,
+                "the explicit MiniMax regime and context cap use the same startup resolver");
+        pair.slots = 1U;
+        const auto singleton = effective_config(pair, env);
+        require(singleton.find("serve.lane_spec=") == std::string::npos &&
+                singleton.find("serve.lane_spec_reason=native-single-slot\n") != std::string::npos &&
+                singleton.find("serve.drafter_inflight_cap_reason=native-single-slot\n") != std::string::npos,
+                "both controls preserve MiniMax native C1");
+        pair.slots = 4U;
+        options["STRIX_MM_SERVE_COHORT"] = "0";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=cohort-disabled\n") != std::string::npos,
+                "regime preserves an explicit native route");
+        options.erase("STRIX_MM_SERVE_COHORT");
+        options["STRIX_MM_SERVE_LANE_SPEC"] = "plain";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=explicit-lane-spec\n") != std::string::npos,
+                "explicit MiniMax lane mode takes precedence over opt-in default");
+        options.erase("STRIX_MM_SERVE_LANE_SPEC");
+        pair.dspark_dir.clear();
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-assets-missing\n") != std::string::npos,
+                "a missing drafter keeps the existing lane policy");
+        pair.dspark_mode = "off";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-disabled\n") != std::string::npos,
+                "server draft opt-out keeps the existing lane policy");
+        pair.dspark_mode = "auto";
+        pair.dspark_dir = "DRAFT";
+        pair.dspark_prior = "unqualified-v1";
+        require(effective_config(pair, env).find("serve.lane_spec_reason=drafter-disabled\n") != std::string::npos,
+                "the unqualified automatic prior cannot select a new lane policy");
     }
     for (const char* asked : {static_cast<const char*>(nullptr), "", "adaptive", "invariant"}) {
         const Lookup order_env = [asked](const char* key) -> const char* {

@@ -10,6 +10,8 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/resident_q8_rows.hpp"
+#include "core/hip_screened_head.hpp"
+#include "strix/numeric/bf16_bits.hpp"
 #include "strix/weight/host_lowbit_gptq.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 
@@ -159,8 +161,72 @@ void check_rows(std::mt19937& rng) {
     dy1.download(row);
     if (std::memcmp(got.data(), row.data(), n * sizeof(float)) != 0)
         throw std::runtime_error("SP4 softcap head differs from softcap(rows)");
+    // Move the same head row across launches, with zero, large and random neighbours.
+    std::vector<float> batch_input(x.size());
+    for (const unsigned rows : {1U, 2U, 7U, 8U, 9U, 15U, 16U, 17U, 31U, 32U, 33U, 64U}) {
+        for (unsigned position = 0U; position < rows; ++position) {
+            if (rows == 64U && position != 0U && position != 15U && position != 16U &&
+                position != 31U && position != 32U && position != rows - 1U) continue;
+            for (unsigned r = 0U; r < rows; ++r) {
+                auto input = std::span(batch_input).subspan(r * k, k);
+                if (r == position) std::ranges::copy(std::span(x).first(k), input.begin());
+                else if (r % 3U == 0U) std::ranges::fill(input, 0.0F);
+                else if (r % 3U == 1U) std::ranges::fill(input, 512.0F);
+                else std::ranges::copy(std::span(x).subspan(r * k, k), input.begin());
+            }
+            dx.upload(std::span(batch_input).first(rows * k));
+            hip_check(core::enqueue_resident_q8_softcap_head_rows(v, n, n, dx.data, rows,
+                std::span(dy.data, rows * n), cap, nullptr, core::LowBitArithmetic::f16_group_scale), "sp4 pitched head");
+            dy.download(std::span(got).first(rows * n));
+            if (std::memcmp(got.data() + position * n, row.data(), n * sizeof(float)) != 0)
+                throw std::runtime_error("SP4 head bytes depend on width, row position or neighbours");
+        }
+    }
     std::cout << "sp4 rows check PASS (n " << n << ", k " << k << ", base " << int{m.header.base}
               << ", worst err/bound " << worst << ", rows 1..17, 32 and 33 bitwise per row)\n";
+}
+
+void check_wide_head(std::mt19937& rng) {
+    constexpr unsigned pitch = 2624U, live = pitch - 3U, k = 64U, max_rows = 64U;
+    constexpr float cap = 30.0F;
+    constexpr auto arithmetic = core::LowBitArithmetic::f16_group_scale;
+    const auto m = make_sp4(pitch, k, rng, 0.02F);
+    Buffer<std::uint8_t> weights(m.bytes.size());
+    weights.upload(m.bytes);
+    const auto matrix = view(weights.data, m.bytes.size(), weight::kSP4TWeightStorage, pitch, k,
+                             S::row_bytes(k), m.header.base);
+    std::normal_distribution<float> dist(0.0F, 1.0F);
+    std::vector<std::uint16_t> bf16(live * k);
+    for (auto& value : bf16) value = strix::numeric::bf16_bits::float_to_bf16(dist(rng) * 0.02F);
+    Buffer<std::uint16_t> exact(bf16.size());
+    exact.upload(bf16);
+    const core::hip_screened_head::ResidentRescore rescore(exact.data, live, k, cap, 8U);
+    if (!rescore.usable()) throw std::runtime_error("SP4 head rescore admission");
+    std::vector<float> x(max_rows * k), expected(max_rows * pitch), got(expected.size());
+    for (auto& value : x) value = dist(rng);
+    Buffer<float> input(x.size()), solo(expected.size()), scores(got.size());
+    input.upload(x);
+    for (unsigned row = 0U; row < max_rows; ++row) {
+        const auto* row_input = input.data + row * k;
+        auto* row_scores = solo.data + row * pitch;
+        hip_check(core::enqueue_resident_q8_softcap_head(matrix, pitch, row_input, 1U,
+            std::span(row_scores, pitch), cap, nullptr, arithmetic), "SP4 M1 head reference");
+        hip_check(rescore.enqueue(row_input, 1U, k, row_scores, pitch, nullptr), "SP4 M1 head rescore");
+    }
+    solo.download(expected);
+    for (const unsigned rows : {1U, 15U, 16U, 17U, 31U, 32U, 33U, 64U}) {
+        const auto limit = core::resident_sp4_head_launch_limit(matrix.storage, pitch, rows);
+        if (core::detail::sp4_m32_requested() && rows > 16U &&
+            strix::hip::arch::current_device_arch_name() == "gfx1151" && limit != rows)
+            throw std::runtime_error("SP4 head M32 arm did not admit its full launch");
+        hip_check(core::enqueue_resident_q8_softcap_head_rows(matrix, live, pitch, input.data, rows,
+            std::span(scores.data, rows * pitch), cap, nullptr, arithmetic), "SP4 batched head");
+        hip_check(rescore.enqueue(input.data, rows, k, scores.data, pitch, nullptr), "SP4 batched head rescore");
+        scores.download(std::span(got).first(rows * pitch));
+        if (std::memcmp(expected.data(), got.data(), rows * pitch * sizeof(float)) != 0)
+            throw std::runtime_error("SP4 rescored head depends on width");
+    }
+    std::cout << "SP4 pitched softcap + rescore M1..64: byte identity PASS\n";
 }
 
 // Attention projections of one input as one grouped launch (core::enqueue_resident_q8_projections): q / k / v of
@@ -566,6 +632,10 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
 int main(int argc, char** argv) {
     try {
         std::mt19937 rng(20261125U);
+        if (argc == 2 && std::string_view(argv[1]) == "--check-wide-head") {
+            check_wide_head(rng);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--bench-split") {
             bench_projections(rng, ProjectionBench::split);
             return 0;

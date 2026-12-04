@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -125,6 +127,123 @@ struct CoForwardDecoder : LogitsDecoder {
     }
 };
 
+// A phase-sensitive decoder with byte-addressable state and score rows.
+// A total-row-based or wrong-phase dispatch changes the modeled payloads.
+struct PhaseProgramDecoder : LogitsDecoder {
+    struct State {
+        std::array<std::uint32_t, 4> kv{};
+        std::array<std::uint32_t, 2> history{};
+        friend bool operator==(const State&, const State&) = default;
+    };
+    std::array<State, 4> states{};
+    std::vector<std::array<float, 4>> scores;
+    unsigned prompt_groups = 0;
+    std::uint64_t prompt_scope_rows = 0;
+
+    [[nodiscard]] strix::serve::ForwardPromptRows co_forward_limits() const {
+        return {.rows = 72U, .lane_rows = 64U, .prompt_rows = 256U, .co_forward_rows = 74U,
+                .members = 4U, .phase_programs = true};
+    }
+    [[nodiscard]] bool co_forward_prompt_eligible(const strix::serve::CohortPrefillScope&) const { return true; }
+    [[nodiscard]] bool can_group_co_forward_piece(std::size_t rows) const { return rows > 16U; }
+    [[nodiscard]] strix::serve::PrefillGroupCapacity prefill_group_capacity() const {
+        return {.members = 3U, .rows = 72U, .member_rows = 64U, .max_rows_per_pass = 72U, .max_members_per_pass = 3U};
+    }
+    [[nodiscard]] std::uint32_t prefill_route_class(std::uint64_t, std::uint64_t = 0U) const { return 0U; }
+    void prefill_group_first(std::span<const strix::serve::CohortPrompt> chunks, std::span<unsigned> top) {
+        prefill_group_chunks(chunks, top);
+    }
+    unsigned append(unsigned lane, unsigned id, unsigned phase) {
+        auto& state = states.at(lane);
+        const auto row = state.kv[3]++;
+        state.kv[row % 3U] = phase * 1234U + id + row;
+        state.history[0] = state.history[1];
+        state.history[1] = state.kv[row % 3U];
+        return state.history[1] ^ state.history[0];
+    }
+    unsigned prefill_slot_piece(unsigned lane, std::span<const unsigned> tokens, bool first, bool final) {
+        if (first) states.at(lane) = {};
+        unsigned pick = 0U;
+        for (const auto id : tokens) pick = append(lane, id, 2U);
+        if (final) scores.push_back({static_cast<float>(pick), -0.0F, static_cast<float>(prompt_scope_rows), 2.0F});
+        return pick;
+    }
+    unsigned prefill_slot_first(unsigned lane, std::span<const unsigned> tokens, bool first) {
+        scores.clear();
+        return prefill_slot_piece(lane, tokens, first, true);
+    }
+    void prefill_group_chunks(std::span<const strix::serve::CohortPrompt> chunks, std::span<unsigned> top) {
+        ++prompt_groups;
+        scores.clear();
+        unsigned row = 0U;
+        for (const auto& member : chunks) {
+            const auto pick = prefill_slot_piece(member.lane, member.tokens, member.first, member.final);
+            if (member.final) top[row++] = pick;
+        }
+    }
+    void decode_slots(std::span<const unsigned> slots, std::span<const unsigned> tokens, std::span<unsigned> top) {
+        scores.clear();
+        for (std::size_t row = 0; row < slots.size(); ++row) {
+            top[row] = append(slots[row], tokens[row], 1U);
+            scores.push_back({static_cast<float>(top[row]), 0.0F, 0.0F, 1.0F});
+        }
+    }
+    void read_slot_logits(unsigned row, std::span<float> out) const { std::ranges::copy(scores.at(row), out.begin()); }
+};
+
+void test_phase_programs() {
+    using strix::serve::CohortPrompt;
+    const auto run = [](bool mixed) {
+        auto decoder = std::make_unique<PhaseProgramDecoder>();
+        auto& engine = *decoder;
+        FixedKvCohort<PhaseProgramDecoder> cohort(std::move(decoder), 128U, 4U, 4U,
+            [](auto& resident, const auto& scope, bool) {
+                resident.prompt_scope_rows = scope.prompt_rows;
+                resident.scores.clear();
+            });
+        std::array<unsigned, 32> a{}, b{};
+        a.fill(5U);
+        b.fill(7U);
+        const unsigned short_prompt[] = {13U, 17U};
+        const unsigned anchor[] = {101U, 102U}, initial_pending[] = {103U};
+        cohort.prefill(0U, anchor, true);
+        const CohortGroup groups[] = {{0U, 1U, true}};
+        const unsigned keep[] = {1U};
+        unsigned top[1] = {};
+        std::vector<std::uint32_t> bytes;
+        const auto copy = [&](unsigned lane, unsigned pick) {
+            bytes.push_back(pick);
+            for (const auto v : cohort.read_final_logits(lane)) bytes.push_back(std::bit_cast<std::uint32_t>(v));
+        };
+        for (const bool first : {true, false}) {
+            const CohortPrompt prompts[] = {
+                {2U, b, first, 80U, !first, 64U, true},
+                {1U, a, first, 80U, !first, 64U, true},
+                {3U, short_prompt, true, 80U, true, 2U, true}};
+            const auto work = first ? std::span(prompts).first(2U) : std::span<const CohortPrompt>(prompts);
+            const unsigned pending[] = {first ? initial_pending[0] : top[0]};
+            if (mixed) {
+                cohort.verify_with_prompts(work, groups, pending, top);
+                for (const auto& member : work)
+                    if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
+                check(cohort.verify_work().physical_rows == (first ? 65U : 67U), "both phase widths are counted");
+            } else {
+                for (const auto& member : work) {
+                    cohort.prefill_request(member.lane, member.tokens, member.first,
+                        {member.prompt_rows, member.positions, member.final});
+                    if (member.final) copy(member.lane, cohort.prefill_top(member.lane));
+                }
+                cohort.verify(groups, pending, top);
+            }
+            copy(0U, top[0]);
+            cohort.commit(keep);
+        }
+        check(engine.prompt_groups == (mixed ? 2U : 0U), "only compatible long chunks share prompt work");
+        return std::pair{engine.states, bytes};
+    };
+    check(run(false) == run(true), "mixed and separate phase programs preserve per-lane logits, picks, KV and history");
+}
+
 void test_co_forward() {
     auto decoder = std::make_unique<CoForwardDecoder>();
     auto& engine = *decoder;
@@ -193,6 +312,54 @@ void test_geometry() {
     check(raw->allocated == 3U, "slots allocated once for every lane");
     check(cohort.lanes() == 3U && cohort.rows_per_forward() == 4U && cohort.max_positions() == 64U,
           "geometry reported");
+}
+
+// Lazy lanes: the startup calibration backed lanes and bound their drafter contexts; settling returns both.
+struct LazyEvictDecoder : GreedyDecoder {
+    std::vector<bool> backed;
+    unsigned discards = 0U, evicts = 0U;
+    bool staged = false;
+    void discard_decode_advance() { ++discards; }
+    [[nodiscard]] bool startup_slot_evictable(unsigned slot) const {
+        return !staged && slot != 0U && slot < backed.size() && backed[slot];
+    }
+    unsigned evict_startup_slots() {
+        ++evicts;
+        if (staged) return 0U;
+        unsigned evicted = 0U;
+        for (std::size_t slot = 1U; slot < backed.size(); ++slot)
+            if (backed[slot]) {
+                backed[slot] = false;
+                ++evicted;
+            }
+        return evicted;
+    }
+};
+
+struct ReleaseRecordingBinding : strix::serve::FixedKvLaneBinding {
+    std::vector<std::uint32_t> released;
+    strix::spec::ChainDrafter* chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override { return nullptr; }
+    [[nodiscard]] bool ready(std::uint32_t) const override { return false; }
+    void release_round_draft_lane(std::uint32_t lane) override { released.push_back(lane); }
+};
+
+void test_settle_releases_startup_drafter_lanes() {
+    auto decoder = std::make_unique<LazyEvictDecoder>();
+    auto* raw = decoder.get();
+    raw->backed = {true, true, false, true};
+    FixedKvCohort<LazyEvictDecoder> cohort(std::move(decoder), 64U, 4U, 4U);
+    auto binding = std::make_unique<ReleaseRecordingBinding>();
+    auto* lanes = binding.get();
+    cohort.bind_lanes(std::move(binding));
+    check(cohort.settle_startup_lanes() == 2U && raw->evicts == 1U, "startup lanes evicted once");
+    check(lanes->released == std::vector<std::uint32_t>{1U, 3U}, "drafter contexts of the evicted lanes released");
+    check(raw->discards != 0U, "the lookahead is discarded before the drafter lanes are released");
+    lanes->released.clear();
+    check(cohort.settle_startup_lanes() == 0U && lanes->released.empty(), "nothing grown: nothing released");
+    raw->backed = {true, true, true, true};
+    raw->staged = true;
+    check(cohort.settle_startup_lanes() == 0U && lanes->released.empty(),
+          "a staged window keeps lanes and drafter contexts together");
 }
 
 struct SharedScratchDecoder : GreedyDecoder {
@@ -696,7 +863,7 @@ void test_window_prewarm_budget() {
         raw->primary_bytes = primary_bytes;
         FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
         Memory memory{ready_free, 1000U};
-        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, admission_free, {100U, 0U}, memory, [&] {
+        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, Memory{admission_free, 1000U}, {100U, 0U}, memory, [&] {
             return Memory{ready_free - raw->resident_bytes, memory.total};
         });
         check(result.captures == captures && (result.decline == nullptr) == (captures != 0U),
@@ -708,6 +875,35 @@ void test_window_prewarm_budget() {
     test(50U, 20U, 8U, 50U, {true});
     test(120U, 20U, 4U, 20U, {true, false});
     test(120U, 110U, 0U, 0U, {true, false});
+}
+
+void test_cohort_prewarm_budget() {
+    struct Decoder : GreedyDecoder {
+        strix::exec::CohortProgramPolicy policy{.stable_decode_epilogue = true};
+        unsigned attempts = 0U;
+        std::uint64_t retained = 0U;
+        [[nodiscard]] const auto& cohort_programs() const { return policy; }
+        strix::exec::CohortProgramPreparation prewarm_cohort_programs(
+            unsigned lanes, const std::function<bool(std::uint64_t)>& fits) {
+            check(lanes == 4U, "warm capture ran before slot admission");
+            ++attempts;
+            check(fits(0U) && fits(49U) && !fits(51U), "warm capture did not charge existing verify graphs");
+            retained = 49U;
+            return {.buckets = {1U, 2U}, .count = 2U, .bytes = retained, .ms = 0.1,
+                    .decline = "resident slot or prefix capacity"};
+        }
+    };
+    struct Memory { std::uint64_t free, total; };
+    auto decoder = std::make_unique<Decoder>();
+    auto* raw = decoder.get();
+    FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
+    Memory memory{100U, 1000U};
+    const auto read_memory = [&] { return Memory{100U - raw->retained, 1000U}; };
+    cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, read_memory);
+    check(raw->attempts == 1U && memory.free == 51U && cohort.lanes() == 4U, "cohort warm budget shrank the slots");
+    raw->policy.stable_decode_epilogue = false;
+    cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, read_memory);
+    check(raw->attempts == 1U, "incumbent decoder tried to warm the opt-in programs");
 }
 
 struct ScoredWindowDecoder : WindowDecoder {
@@ -1371,6 +1567,56 @@ void test_mixed_scores() {
     check(throws([&] { (void)cohort.read_final_logits(2U); }), "mixed scores: commit withdraws scores");
 }
 
+struct RequestScoreDecoder : MixedScoreDecoder {
+    std::vector<std::uint8_t> decode_readers, verify_readers;
+
+    void decode_slots_with_score_readers(std::span<const std::uint32_t> slots,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::uint8_t> readers) {
+        decode_readers.assign(readers.begin(), readers.end());
+        MixedDecoder::decode_slots(slots, tokens, top);
+    }
+
+    void stage_slot_rows_with_score_readers(std::span<const strix::serve::SlotRows> lanes,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::uint8_t> readers, std::span<const std::span<const std::uint32_t>>,
+        std::span<std::uint32_t>) {
+        verify_readers.assign(readers.begin(), readers.end());
+        MixedScoreDecoder::stage_slot_rows(lanes, tokens, top, true);
+    }
+};
+
+void test_request_score_readers() {
+    auto owner = std::make_unique<RequestScoreDecoder>();
+    auto& decoder = *owner;
+    FixedKvCohort<RequestScoreDecoder> cohort(std::move(owner), 64U, 12U, 3U);
+    for (unsigned lane = 0U; lane < 3U; ++lane) {
+        constexpr std::array prompt{31U, 32U, 33U};
+        cohort.prefill(lane, prompt, true);
+    }
+    const std::array keep{1U, 1U, 1U};
+    const std::array singles{CohortGroup{2U, 1U, false}, CohortGroup{0U, 1U, true}, CohortGroup{1U, 1U, false}};
+    std::array<unsigned, 3> top{};
+    const std::array tokens{41U, 42U, 43U};
+    cohort.verify(singles, tokens, top);
+    check(decoder.decode_readers == std::vector<std::uint8_t>{0, 1, 0}, "decode carries the reader at its request position");
+    cohort.commit(keep);
+
+    const std::array mixed{CohortGroup{1U, 2U, false}, CohortGroup{2U, 1U, false}, CohortGroup{0U, 1U, true}};
+    const std::array verify_tokens{51U, 52U, 53U, 54U};
+    std::array<unsigned, 4> picks{};
+    cohort.verify(mixed, verify_tokens, picks);
+    check(decoder.verify_readers == std::vector<std::uint8_t>{0, 0, 1} &&
+          cohort.read_final_logits(0U).front() == static_cast<float>(picks[3]),
+          "mixed verify preserves both per-request readers and their packed row offsets");
+    cohort.commit(keep);
+
+    const std::array greedy{CohortGroup{1U, 1U, false}, CohortGroup{0U, 1U, false}, CohortGroup{2U, 1U, false}};
+    cohort.verify(greedy, tokens, top);
+    check(decoder.decode_readers == std::vector<std::uint8_t>{0, 0, 0}, "the next round carries only its own readers");
+    cohort.commit(keep);
+}
+
 struct RetainedScoreDecoder : MixedScoreDecoder {
     [[nodiscard]] std::uint32_t max_mixed_rows() const { return 4U; }
     [[nodiscard]] std::uint32_t max_mixed_round_rows() const { return 12U; }
@@ -1831,6 +2077,18 @@ void test_optional_slot_hooks() {
     check(raw->discarded == 2U, "propose discards an unresolved staged window first");
     check(throws([&] { cohort.commit(keep_window); }), "no commit after the window was discarded");
 
+    // Reading the already-bound weight identity preserves tentative state.
+    cohort.bind_fixed_request_weights("sp4t");
+    cohort.verify(window, window_tokens, window_top);
+    check(std::string_view(cohort.request_weight_route(1U, 1U)) == "sp4t" && raw->discarded == 2U,
+          "fixed weight route reports its image without discarding the staged window");
+    cohort.commit(keep_window);
+
+    cohort.bind_request_weights([](auto&, const auto&) { return "live"; }, true);
+    cohort.verify(window, window_tokens, window_top);
+    check(std::string_view(cohort.request_weight_route(1U, 1U)) == "live" && raw->discarded == 3U,
+          "mutable weight route still retires the staged window before rebinding");
+
     // Emits-first: the group pass is not offered.
     FixedKvCohort<EmitsGroupDecoder> emits(std::make_unique<EmitsGroupDecoder>(), 64U, 4U, 2U);
     check(emits.prompt_group_capacity().members < 2U, "emits-first route: no grouped prompts");
@@ -1865,6 +2123,7 @@ void test_generation_and_split_capacity() {
 }
 
 int main() {
+    test_settle_releases_startup_drafter_lanes();
     test_prefill_arena_fence_error();
     test_shared_prefill_arena();
     test_group_prefill_arena();
@@ -1874,6 +2133,7 @@ int main() {
     test_prompt_tail();
     test_geometry();
     test_co_forward();
+    test_phase_programs();
     test_greedy_window();
     test_sampled_logits();
     test_score_reads();
@@ -1883,11 +2143,13 @@ int main() {
     test_prompt_group();
     test_verify_windows();
     test_window_prewarm_budget();
+    test_cohort_prewarm_budget();
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();
     test_mixed_pass();
     test_mixed_scores();
+    test_request_score_readers();
     test_retained_scores();
     test_selective_scored_verify();
     if (failures != 0) {

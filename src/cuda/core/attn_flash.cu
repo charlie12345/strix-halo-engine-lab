@@ -9,6 +9,7 @@
 // permutation on the K side, so a thread reads its 4 K values with one LDS.64). S = Q K^T; online softmax in FP32 (exp2); P (bf16) feeds
 // O += P V with V B-fragments from ldmatrix.trans. K rows are padded to 544 B (conflict-free LDS.64), V rows to 528 B (conflict-free ldmatrix).
 #include "strix/device/decode_geometry.hpp"
+#include "strix/exec/cohort_limits.hpp"
 #include "attn_decode.cuh"
 #include <cuda_fp16.h>
 #include "attn_lanes.cuh"
@@ -36,6 +37,7 @@
 #include <cstdio>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace strix::cuda_core {
 
@@ -318,10 +320,22 @@ struct DecodeLanePartials {
     unsigned pitch_rows = 0U;
     unsigned tile_row = 0U;
     unsigned active_splits = 1U;
+    unsigned shard = 0U;  // read only by the compact row split (flash_body WorkShard)
 };
 
 bool packed_decode_lanes() {
     static const bool enabled = envcfg::flag("STRIX_CUDA_PACKED_DECODE_ATTENTION", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Launch geometry of the row split only (attn::RowSplitWork): the arithmetic and
+// the attention identity are those of the row grid. Default off until timed.
+bool row_split_compact_grid() {
+    static const bool enabled = [] {
+        const bool on = envcfg::flag("STRIX_CUDA_ROW_SPLIT_COMPACT", false, EnvFlagMatch::exact);
+        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n", on ? "compact" : "rows");
+        return on;
+    }();
     return enabled;
 }
 
@@ -335,7 +349,8 @@ template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = f
           bool Projected = false, bool BiasAhead = false, bool Fp16 = false, bool QueryTwo = false, bool HeadRows = false,
           bool LongestFirst = false, bool RowWindow = false, bool SplitKeys = false, bool DecodeLanes = false,
           bool SplitDecodeLanes = false, unsigned DecodeLaneThreads = paged_decode_lane_threads,
-          unsigned DecodeQueryGroup = 0U, bool StridedDecodeKeys = false, unsigned DecodeQueryPanels = 2U, bool DirectDecodeBf16 = false>
+          unsigned DecodeQueryGroup = 0U, bool StridedDecodeKeys = false, unsigned DecodeQueryPanels = 2U, bool DirectDecodeBf16 = false,
+          bool RowSplitDecode = false, bool WorkShard = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
@@ -349,6 +364,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     constexpr bool PackDecodeQueries = DecodeQueryGroup != 0U;
     static_assert(!PackDecodeQueries || DecodeLanes);
     static_assert(!StridedDecodeKeys || (SplitDecodeLanes && PackDecodeQueries));
+    static_assert(!RowSplitDecode || (StridedDecodeKeys && LY::keys == attn::DecodeRowSplit::key_block));
     static_assert(!DirectDecodeBf16 || (PackDecodeQueries && !SplitDecodeLanes));
     using QueryPanel = attn_core::DecodeQueryPanel<PackDecodeQueries ? DecodeQueryGroup : 1U, 16U>;
     constexpr unsigned threads = DecodeLanes ? DecodeLaneThreads : 256U;
@@ -425,9 +441,12 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     std::uint32_t key_step = KT;
     if constexpr (StridedDecodeKeys) {
         const auto key_blocks = attn::DecodeKeyBlocks::cover(first_key, nkeys, KT);
-        shard = blockIdx.z;
-        tile_start = key_blocks.begin + shard * KT;
-        ntiles = key_blocks.for_split(shard, lane_partials.active_splits);
+        // The compact row split takes the shard from its work item.
+        if constexpr (WorkShard) shard = lane_partials.shard;
+        else shard = blockIdx.z;
+        const auto offset = RowSplitDecode ? attn::DecodeRowSplit::at(pos0, prepared.window).block_offset(shard) : shard;
+        tile_start = key_blocks.begin + offset * KT;
+        ntiles = key_blocks.for_split(offset, lane_partials.active_splits);
         key_step = KT * lane_partials.active_splits;
     }
     const auto* kbase = Prepared ? kc : kc + static_cast<std::size_t>(kvh) * d.max_positions * D;
@@ -723,12 +742,15 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
             }
             // scale (log2 domain) and causal mask
             const bool need_mask = key0 + KT - 1 > pos0 + wrow0;
-            [[maybe_unused]] bool has_tile_bias = true;
+            [[maybe_unused]] bool bias0 = true, bias1 = true;
             if constexpr (PackDecodeQueries && KT > 32) {
-                const auto earliest = pos0 + panel_first;
                 const auto last_key = key0 + KT - 1U;
-                has_tile_bias = prepared.relative_bias != nullptr && prepared.relative_extent != 0U &&
-                    (earliest < last_key || earliest - last_key < prepared.relative_extent);
+                const auto has_bias = [&](unsigned position) {
+                    return prepared.relative_bias != nullptr && prepared.relative_extent != 0U &&
+                        (position < last_key || position - last_key < prepared.relative_extent);
+                };
+                bias0 = has_bias(RowSplitDecode ? qpos0 : pos0 + panel_first);
+                bias1 = RowSplitDecode ? has_bias(qpos1) : bias0;
             }
 #pragma unroll
             for (int nt = 0; nt < KT / 8; ++nt)
@@ -763,7 +785,7 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
                                 v += b * log2e;
                             } else if constexpr (kTileBias) {
                                 v += bias_tile[nt][j] * log2e;
-                            } else if (has_tile_bias) {
+                            } else if (j < 2 ? bias0 : bias1) {
                                 v += bias.score_bias(qr, j < 2 ? h0 : h1, qp, kp) * log2e;
                             }
                         }
@@ -994,7 +1016,7 @@ __device__ __forceinline__ void flash_decode_lane_tile(AttentionDims d, Prepared
 }
 
 template <class Lanes>
-__device__ __forceinline__ bool decode_lane_writes(const Lanes& block, unsigned row) {
+__host__ __device__ __forceinline__ bool decode_lane_writes(const Lanes& block, unsigned row) {
     if constexpr (requires { block.writes(row); }) return block.writes(row);
     return true;
 }
@@ -1346,10 +1368,30 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
         d, prepared, q, keys, values, first, rows, out, tiles, failure, tail);
 }
 
+struct PagedRowRange {
+    attn::kv_grouped_rows::Pages pages;
+    unsigned position;
+    const unsigned* device_position;
+    unsigned first_row = 0U;
+    unsigned count;
+
+    __device__ attn::kv_grouped_rows::Lane operator[](unsigned row) const {
+        return {pages, (device_position ? *device_position : position) + row};
+    }
+};
+
+template <class Block>
+cudaError_t launch_paged_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& images, const Block& block, kv::Form form, const unsigned* failure,
+    cudaStream_t stream, PreparedPagedRowSplit row_split);
+
 cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                                       attn::kv_grouped_rows::Pages pages, kv::Form form, std::uint32_t first,
                                       std::uint32_t rows, float* out, const unsigned* failure, cudaStream_t stream,
-                                      const std::uint32_t* device_position) {
+                                      const std::uint32_t* device_position, PreparedPagedRowSplit row_split) {
+    if (!row_split.workspace.empty())
+        return launch_paged_row_split(d, prepared, {q, nullptr, nullptr, prepared.relative_bias, prepared.sinks, out},
+            PagedRowRange{pages, first, device_position, 0U, rows}, form, failure, stream, row_split);
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
     const auto tiles = (rows + QB - 1U) / QB;
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
@@ -1386,7 +1428,10 @@ template <class Lanes>
 static cudaError_t launch_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                      const PreparedBf16LaneImages& images, const Lanes& block,
                                      kv::Form form, const unsigned* failure, cudaStream_t stream,
-                                     float* split_records = nullptr, unsigned split_grid = 1U) {
+                                     float* split_records = nullptr, unsigned split_grid = 1U,
+                                     PreparedPagedRowSplit row_split = {}) {
+    if (!row_split.workspace.empty())
+        return launch_paged_row_split(d, shape, images, block, form, failure, stream, row_split);
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         if (packed_decode_lanes()) {
@@ -1416,22 +1461,23 @@ cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf1
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::LaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream, float* split_records,
-                                       unsigned split_grid) {
-    return launch_paged_lanes(d, shape, images, block, form, failure, stream, split_records, split_grid);
+                                       unsigned split_grid, PreparedPagedRowSplit row_split) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream, split_records, split_grid, row_split);
 }
 
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images,
                                        const attn::kv_grouped_rows::DeviceLaneBlock& block, kv::Form form,
                                        const unsigned* failure, cudaStream_t stream, float* split_records,
-                                       unsigned split_grid) {
-    return launch_paged_lanes(d, shape, images, block, form, failure, stream, split_records, split_grid);
+                                       unsigned split_grid, PreparedPagedRowSplit row_split) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream, split_records, split_grid, row_split);
 }
 
 cudaError_t flash_prepared_paged_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images, const attn::PagedStepLanes& block,
-                                       kv::Form form, const unsigned* failure, cudaStream_t stream) {
-    return launch_paged_lanes(d, shape, images, block, form, failure, stream);
+                                       kv::Form form, const unsigned* failure, cudaStream_t stream,
+                                       PreparedPagedRowSplit row_split) {
+    return launch_paged_lanes(d, shape, images, block, form, failure, stream, nullptr, 1U, row_split);
 }
 
 cudaError_t attention_prefill_flash(const AttentionDims& d, const float* q, const GroupedView& qv, const float* gate, const GroupedView& gv,
@@ -2036,6 +2082,215 @@ __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages
         attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
 }
 
+// The shared tile planner is host/device, so its continuation must be too.
+template <class Lanes>
+struct RowSplitContinuation {
+    const Lanes& lanes;
+    attn::DecodeRowSplit plan;
+    unsigned first;
+    unsigned window;
+
+    __host__ __device__ bool operator()(unsigned local) const {
+        const unsigned next = first + local;
+        return lanes.continues(next) && plan.shares_key_scan(attn::DecodeRowSplit::at(lanes.position(next), window)) &&
+               plan.shares_key_scan(attn::DecodeRowSplit::at(lanes.position(next - 1U), window));
+    }
+};
+
+// These CTAs can pack adjacent rows only when each row would visit the
+// identical key blocks in isolation. Runtime width never chooses S or N.
+template <kv::Form Form, class Block>
+struct PagedCanonicalLanes {
+    static constexpr auto format = Form;
+    Block block;
+    const unsigned* failure;
+
+    __host__ __device__ bool writes(unsigned row) const { return decode_lane_writes(block, row); }
+    __host__ __device__ unsigned position(unsigned row) const { return block[row].position; }
+    __device__ unsigned image_row(unsigned row) const { return block.first_row + row; }
+    __device__ auto pages(unsigned row) const { return block[row].pages; }
+
+    __host__ __device__ bool continues(unsigned row) const {
+        if (row == 0U || !writes(row - 1U) || !writes(row)) return false;
+        const auto current = block[row];
+        const auto previous = block[row - 1U];
+        return current.pages.blocks == previous.pages.blocks && current.pages.key_offset == previous.pages.key_offset &&
+            current.pages.value_offset == previous.pages.value_offset && current.position == previous.position + 1U;
+    }
+};
+
+template <class Lanes>
+__global__ void __launch_bounds__(128, 1)
+flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                             Lanes lanes, unsigned first, unsigned width, bool pack, float* records) {
+    if constexpr (requires { lanes.failure; })
+        if (*lanes.failure != 0U) return;
+    using Row = attn::DecodeRowSplit;
+    using LY = PlannedDecodeLayout<Row::key_block>;
+    const unsigned row = first + blockIdx.y;
+    if (!lanes.writes(row)) {
+        if (blockIdx.z == 0U) clear_decode_lane(d, images.out, lanes.image_row(row), packed_decode_query_group);
+        return;
+    }
+    const auto plan = Row::at(lanes.position(row), shape.window);
+    if (blockIdx.z >= plan.splits) return;
+    const RowSplitContinuation<Lanes> continues{lanes, plan, first, shape.window};
+    const unsigned rows = attn::row_split_tile_rows(blockIdx.y, width, pack, continues);
+    if (rows == 0U) return;
+    const DecodeLanePartials partials{{}, records, width, blockIdx.y, plan.splits};
+    extern __shared__ __align__(16) unsigned char storage[];
+    const auto submit = [&](const auto& keys, const auto& dims, const auto& prepared, const float* q,
+                            const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned position, float* out) {
+        using Keys = std::remove_cvref_t<decltype(keys)>;
+        flash_body<LY, true, false, false, Keys, false, false, false, false, false, false, false, false,
+                   true, true, 128U, packed_decode_query_group, true, 2U, false, true>(
+            dims, q, {rows, d.heads, d.head_dim}, nullptr, {}, k, v, position,
+            rows, out, 1U, d.kv_heads, 8U, prepared, keys, {}, storage, partials);
+    };
+    if constexpr (requires { lanes.pages(row); }) {
+        const auto image_row = std::size_t{lanes.image_row(row)};
+        if (images.relative_bias) shape.relative_bias = images.relative_bias + image_row * d.heads * shape.relative_extent;
+        if (images.sinks) shape.sinks = images.sinks + image_row * d.heads;
+        const auto offset = image_row * d.heads * d.head_dim;
+        const FlashPagedRows<Lanes::format, true> keys{lanes.pages(row), d.max_positions, shape.wrapped};
+        submit(keys, d, shape, images.q + offset, nullptr, nullptr, lanes.position(row), images.out + offset);
+    } else {
+        const auto b = lanes_detail::bind_lane(d, shape, images, lanes.read(row), lanes.image_row(row));
+        submit(ContiguousFlashKeys{}, b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, b.out);
+    }
+}
+
+// The same row split on a compact grid (kv head, Y): attn::RowSplitWork lists
+// the CTAs of flash_row_split_decode_tiles that do work (tile heads x shards,
+// and the clears of non-writing rows), and CTA y runs items y, y + Y, ... with
+// the body, rows, shard and record slot of that row-grid CTA. Same bits for any
+// Y; the empty CTAs of the row grid (followers, shards past a row's splits) are
+// not launched.
+constexpr unsigned row_split_work_threads = 128U;
+
+template <class Lanes>
+__global__ void __launch_bounds__(row_split_work_threads, 1)
+flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                            Lanes lanes, unsigned first, unsigned width, unsigned bound, bool pack, float* records) {
+    if constexpr (requires { lanes.failure; })
+        if (*lanes.failure != 0U) return;
+    using Row = attn::DecodeRowSplit;
+    using Work = attn::RowSplitWork;
+    using LY = PlannedDecodeLayout<Row::key_block>;
+    constexpr unsigned warps = row_split_work_threads / 32U;
+    constexpr unsigned all = 0xffffffffU;
+    __shared__ unsigned words[Work::max_rows];
+    __shared__ unsigned prefix[Work::max_rows];
+    __shared__ unsigned run_carry[warps];
+    __shared__ unsigned item_carry[warps];
+    const unsigned lane = threadIdx.x & 31U, warp = threadIdx.x >> 5U;
+    const unsigned per = Work::chunk_rows(width, row_split_work_threads);
+    const unsigned lo = min(threadIdx.x * per, width), hi = min(lo + per, width);
+    // 1. One word per row of the slice (the inputs of the row-grid CTA).
+    for (unsigned y = lo; y < hi; ++y) {
+        const unsigned row = first + y;
+        const bool writes = lanes.writes(row);
+        unsigned splits = 0U;
+        bool joins = false;
+        if (writes) {
+            const auto plan = Row::at(lanes.position(row), shape.window);
+            splits = plan.splits;
+            joins = y != 0U && lanes.continues(row) &&
+                plan.shares_key_scan(Row::at(lanes.position(row - 1U), shape.window));
+        }
+        words[y] = Work::word(writes, joins, splits, bound);
+    }
+    __syncthreads();
+    // 2. Run start before this chunk: max over earlier chunks of (last break + 1).
+    unsigned mark = 0U;
+    for (unsigned y = lo; y < hi; ++y)
+        if (!Work::continues(words[y])) mark = y + 1U;
+    unsigned inclusive = mark;
+    for (unsigned offset = 1U; offset < 32U; offset <<= 1U) {
+        const unsigned other = __shfl_up_sync(all, inclusive, offset);
+        if (lane >= offset) inclusive = max(inclusive, other);
+    }
+    if (lane == 31U) run_carry[warp] = inclusive;
+    unsigned exclusive = __shfl_up_sync(all, inclusive, 1U);
+    if (lane == 0U) exclusive = 0U;
+    __syncthreads();
+    for (unsigned w = 0U; w < warp; ++w) exclusive = max(exclusive, run_carry[w]);
+    // 3. Items per row and their inclusive prefix.
+    unsigned start = exclusive == 0U ? 0U : exclusive - 1U, sum = 0U;
+    for (unsigned y = lo; y < hi; ++y) {
+        if (!Work::continues(words[y])) start = y;
+        sum += Work::items(words[y], y - start, pack);
+        prefix[y] = sum;
+    }
+    unsigned total = sum;
+    for (unsigned offset = 1U; offset < 32U; offset <<= 1U) {
+        const unsigned other = __shfl_up_sync(all, total, offset);
+        if (lane >= offset) total += other;
+    }
+    if (lane == 31U) item_carry[warp] = total;
+    __syncthreads();
+    unsigned before = total - sum;
+    for (unsigned w = 0U; w < warp; ++w) before += item_carry[w];
+    for (unsigned y = lo; y < hi; ++y) prefix[y] += before;
+    __syncthreads();
+    const unsigned items = width == 0U ? 0U : prefix[width - 1U];
+    // 4. The row-grid bodies.
+    extern __shared__ __align__(16) unsigned char storage[];
+    for (unsigned k = blockIdx.y; k < items; k += gridDim.y) {
+        const unsigned y = Work::find(prefix, width, k);
+        const unsigned shard = k - (y == 0U ? 0U : prefix[y - 1U]);
+        const unsigned row = first + y;
+        __syncthreads();  // the previous item is done with `storage`
+        if (!Work::writes(words[y])) {
+            clear_decode_lane(d, images.out, lanes.image_row(row), packed_decode_query_group);
+            continue;
+        }
+        const unsigned rows = Work::tile_rows(words, y, width, pack);
+        const auto plan = Row::at(lanes.position(row), shape.window);
+        DecodeLanePartials partials{{}, records, width, y, plan.splits};
+        partials.shard = shard;
+        auto item = shape;
+        const auto submit = [&](const auto& keys, const auto& dims, const auto& prepared, const float* q,
+                                const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, unsigned position,
+                                float* out) {
+            using Keys = std::remove_cvref_t<decltype(keys)>;
+            flash_body<LY, true, false, false, Keys, false, false, false, false, false, false, false, false,
+                       true, true, 128U, packed_decode_query_group, true, 2U, false, true, true>(
+                dims, q, {rows, d.heads, d.head_dim}, nullptr, {}, k_cache, v_cache, position,
+                rows, out, 1U, d.kv_heads, 8U, prepared, keys, {}, storage, partials);
+        };
+        if constexpr (requires { lanes.pages(row); }) {
+            const auto image_row = std::size_t{lanes.image_row(row)};
+            if (images.relative_bias) item.relative_bias = images.relative_bias + image_row * d.heads * item.relative_extent;
+            if (images.sinks) item.sinks = images.sinks + image_row * d.heads;
+            const auto offset = image_row * d.heads * d.head_dim;
+            const FlashPagedRows<Lanes::format, true> keys{lanes.pages(row), d.max_positions, item.wrapped};
+            submit(keys, d, item, images.q + offset, nullptr, nullptr, lanes.position(row), images.out + offset);
+        } else {
+            const auto b = lanes_detail::bind_lane(d, item, images, lanes.read(row), lanes.image_row(row));
+            submit(ContiguousFlashKeys{}, b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, b.out);
+        }
+    }
+}
+
+template <class Lanes>
+__global__ void merge_row_split_decode_tiles(AttentionDims d, unsigned window, PreparedBf16LaneImages images,
+                                             Lanes lanes, unsigned first, unsigned width, const float* workspace) {
+    if constexpr (requires { lanes.failure; })
+        if (*lanes.failure != 0U) return;
+    const unsigned row = first + blockIdx.y, head = blockIdx.x, component = threadIdx.x;
+    if (!lanes.writes(row)) return;
+    const unsigned stride = d.head_dim + 2U;
+    const auto query = std::size_t{lanes.image_row(row)} * d.heads + head;
+    const auto* record = workspace + (std::size_t{blockIdx.y} * d.heads + head) * stride;
+    const auto plan = attn::DecodeRowSplit::at(lanes.position(row), window);
+    const attn_core::dense::BlockSplitRecords records{record, std::size_t{width} * d.heads * stride, plan.splits};
+    constexpr float log2e = 1.4426950408889634f;
+    const float sink = images.sinks ? images.sinks[query] * log2e : attn_core::mask::excluded_score;
+    images.out[query * d.head_dim + component] =
+        attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+}
+
 bool decode_plan_receipt_enabled() {
     static const bool enabled = envcfg::flag("STRIX_CUDA_DECODE_PLAN_RECEIPT", false, EnvFlagMatch::exact);
     return enabled;
@@ -2089,6 +2344,19 @@ __global__ void receipt_decode_step(state::LaneView lanes, attn::DecodePlan plan
                       static_cast<unsigned long long>(tiles4) * kv_heads, sms, used_s);
 }
 
+__global__ void receipt_row_split_decode(lanes_detail::RowSplitLanes lanes, unsigned count, unsigned window,
+                                         unsigned split_bound, bool pack) {
+    unsigned live = 0U, used = 0U;
+    for (unsigned row = 0U; row < count; ++row) {
+        if (!lanes.writes(row)) continue;
+        ++live;
+        used = max(used, attn::DecodeRowSplit::at(lanes.position(row), window).splits);
+    }
+    printf("cuda_decode_plan path=row-split route=%s rows=%u physical=%u window=%u N=%u S=%u used_S=%u rows8=%u\n",
+           lanes.indirect() ? "step-lanes" : lanes.device_position ? "scalar-position" : "eager-lanes",
+           live, count, window, attn::DecodeRowSplit::key_block, split_bound, used, unsigned{pack});
+}
+
 template <int KeyBlock, unsigned Panels>
 cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16Flash& shape,
                                        const PreparedBf16LaneImages& images, const PreparedBf16StepLanes& lanes,
@@ -2134,14 +2402,16 @@ __global__ void __launch_bounds__(256, 1)
 }
 
 // Each y slice runs the incumbent unsplit bidirectional block body.
-template <bool RowWindow>
+template <bool RowWindow, bool Indirect>
 __global__ void __launch_bounds__(256, 1)
 flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, PreparedBf16LaneImages image,
                              attn::lanes::LaneBlock block, unsigned rows, unsigned tiles,
-                             attn::lanes::DeviceLanePositions positions, bool overlap) {
+                             attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches,
+                             bool overlap) {
     resident_tail::enter_if(overlap);
     const auto index = std::size_t{block.first_row} + blockIdx.y;
-    auto b = lanes_detail::bind_lane(dims, shape, image, block.lane[blockIdx.y], index * rows);
+    const auto lane = Indirect ? caches.resolve(index) : block.lane[blockIdx.y];
+    auto b = lanes_detail::bind_lane(dims, shape, image, lane, index * rows);
     b.pos0 = positions.resolve(index, b.pos0);
     flash_body<PadLayoutShape<128>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
                false, RowWindow>(
@@ -2347,6 +2617,95 @@ attn::DecodePlan lanes_detail::plan_prepared_bf16_step_lanes(const AttentionDims
                              requested, max_key_block);
 }
 
+unsigned lanes_detail::row_split_slice_rows(const AttentionDims& d, std::span<float> workspace, unsigned splits) {
+    if (d.head_dim != 128U || d.kv_heads == 0U || d.heads / d.kv_heads != packed_decode_query_group ||
+        reinterpret_cast<std::uintptr_t>(workspace.data()) % alignof(float2) != 0U)
+        return 0U;
+    const auto per_row = attn::DecodeRowSplit::workspace_floats(1U, splits, d.heads, d.head_dim);
+    return static_cast<unsigned>(std::min<std::size_t>(workspace.size() / per_row, exec::kCohortTableMaxRows));
+}
+
+template <class Lanes>
+cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& images, Lanes lanes, unsigned count, std::span<float> workspace,
+    unsigned split_bound, bool pack, cudaStream_t stream) {
+    const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
+    if (slice == 0U) return cudaErrorInvalidValue;
+    constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
+    if (row_split_compact_grid()) {
+        if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
+        if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
+            return status;
+        // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.
+        static const auto resident = [] {
+            int device = 0, sms = 0, per_sm = 0;
+            if (cudaGetDevice(&device) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_row_split_decode_work<Lanes>,
+                    static_cast<int>(row_split_work_threads), bytes) != cudaSuccess) {
+                static_cast<void>(cudaGetLastError());
+                return std::pair<unsigned, unsigned>{1U, 1U};
+            }
+            return std::pair<unsigned, unsigned>{static_cast<unsigned>(std::max(sms, 1)),
+                                                 static_cast<unsigned>(std::max(per_sm, 1))};
+        }();
+        const unsigned compact_slice = std::min(slice, attn::RowSplitWork::max_rows);
+        for (unsigned first = 0U; first < count;) {
+            const unsigned width = std::min(compact_slice, count - first);
+            const unsigned ctas = attn::RowSplitWork::grid(width, split_bound, resident.second, resident.first,
+                                                           d.kv_heads);
+            flash_row_split_decode_work<Lanes><<<dim3(d.kv_heads, ctas), row_split_work_threads, bytes, stream>>>(
+                d, shape, images, lanes, first, width, split_bound, pack, workspace.data());
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+            merge_row_split_decode_tiles<Lanes><<<dim3(d.heads, width), d.head_dim, 0, stream>>>(
+                d, shape.window, images, lanes, first, width, workspace.data());
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+            first += width;
+        }
+        return cudaSuccess;
+    }
+    if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_tiles<Lanes>); status != cudaSuccess)
+        return status;
+    for (unsigned first = 0U; first < count;) {
+        const unsigned width = std::min(slice, count - first);
+        flash_row_split_decode_tiles<Lanes><<<dim3(d.kv_heads, width, split_bound), 128U, bytes, stream>>>(
+            d, shape, images, lanes, first, width, pack, workspace.data());
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        merge_row_split_decode_tiles<Lanes><<<dim3(d.heads, width), d.head_dim, 0, stream>>>(
+            d, shape.window, images, lanes, first, width, workspace.data());
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        first += width;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t lanes_detail::launch_prepared_bf16_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& images, RowSplitLanes lanes, std::span<float> workspace,
+    unsigned split_bound, bool pack, cudaStream_t stream) {
+    const unsigned count = lanes.indirect() ? lanes.step.lanes.lanes : lanes.eager.count;
+    pack = pack && packed_decode_lanes();
+    const auto status = launch_canonical_row_split(d, shape, images, lanes, count, workspace, split_bound, pack, stream);
+    if (status != cudaSuccess || !decode_plan_receipt_enabled()) return status;
+    receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack);
+    return cudaGetLastError();
+}
+
+template <class Block>
+cudaError_t launch_paged_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
+    const PreparedBf16LaneImages& images, const Block& block, kv::Form form, const unsigned* failure,
+    cudaStream_t stream, PreparedPagedRowSplit row_split) {
+    const unsigned splits = attn::DecodeRowSplit::capacity(shape.window == 0U ? d.max_positions : shape.window);
+    const auto launch = [&]<kv::Form Form>() {
+        return launch_canonical_row_split(d, shape, images, PagedCanonicalLanes<Form, Block>{block, failure},
+            block.count, row_split.workspace, splits, row_split.pack_queries, stream);
+    };
+    switch (form) {
+        case kv::Form::bf16: return launch.template operator()<kv::Form::bf16>();
+        case kv::Form::nvfp4_g16_paged: return launch.template operator()<kv::Form::nvfp4_g16_paged>();
+        default: return cudaErrorNotSupported;
+    }
+}
+
 cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionDims& d, const PreparedBf16Flash& shape,
                                                                 const PreparedBf16LaneImages& images,
                                                                 const PreparedBf16StepLanes& lanes,
@@ -2401,7 +2760,7 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
 
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
-    cudaStream_t stream, attn::lanes::DeviceLanePositions positions) {
+    cudaStream_t stream, attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches) {
     if (!shape.bidirectional || rows == 0U || lanes.empty() || lanes.size() > UINT_MAX / rows ||
         !image.q || !image.out || image.relative_bias || image.sinks) return cudaErrorInvalidValue;
     for (std::size_t i = 0; i < lanes.size(); ++i) {
@@ -2410,14 +2769,16 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
                                            FlashPipe::pad2)) return cudaErrorInvalidValue;
     }
     using Layout = PadLayoutShape<128>;
-    const auto kernel = shape.row_window ? flash_prepared_blocks_kernel<true> : flash_prepared_blocks_kernel<false>;
+    const auto kernel = caches.directory
+        ? (shape.row_window ? flash_prepared_blocks_kernel<true, true> : flash_prepared_blocks_kernel<false, true>)
+        : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);
     if (const auto status = flash_smem::reserve<smem_bytes<Layout>()>(kernel); status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
     const auto launches = attn::lanes::launch_count(lanes.size());
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
         if (const auto status = resident_tail::launch_step(kernel, dim3(tiles * dims.heads, block.count), 256, smem_bytes<Layout>(), stream,
-            dims, shape, image, block, rows, tiles, positions); status != cudaSuccess) return status;
+            dims, shape, image, block, rows, tiles, positions, caches); status != cudaSuccess) return status;
     }
     return cudaSuccess;
 }

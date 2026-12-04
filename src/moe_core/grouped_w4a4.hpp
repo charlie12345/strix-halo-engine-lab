@@ -32,20 +32,26 @@ inline constexpr unsigned kTileRows = 128U;     // routed rows per CTA
 // size gives the bits of any other.
 inline constexpr unsigned kMaxTileRows = 128U;
 inline constexpr unsigned kTileOutputs = 128U;
-inline constexpr unsigned kInputBlock = 128U;   // inputs per pipeline stage (two 64-input MMA blocks)
+inline constexpr unsigned kInputBlock = 128U;   // inputs per transfer panel (two 64-input MMA blocks)
 inline constexpr unsigned kGroup = 16U;
 
 // Scheduling only. Stage zero resolves the depth from the tile geometry
-// and activation terms. K panels and the reduction order are fixed.
+// and activation terms. A stage can transfer two K128 panels together,
+// preserving the ascending K64 reduction order.
 struct Tile {
     unsigned rows = kTileRows;
     unsigned outputs = kTileOutputs;
     unsigned stages = 0U;
+    unsigned input_panels = 1U;
 
     constexpr bool operator==(const Tile&) const = default;
 };
 
 constexpr bool valid_tile(Tile tile) {
+    if (tile.input_panels != 1U)
+        return tile.input_panels == 2U && tile.stages == 3U &&
+            ((tile.rows == 16U && (tile.outputs == 32U || tile.outputs == 64U)) ||
+             ((tile.rows == 64U || tile.rows == 128U) && tile.outputs == 64U));
     if (tile.rows == 16U || tile.rows == 32U)
         return tile.outputs == kTileOutputs && (tile.stages == 0U || tile.stages == 2U);
     return (tile.rows == 64U || tile.rows == kTileRows) &&
@@ -60,9 +66,21 @@ constexpr unsigned decode_tile_rows(unsigned max_tile_rows) {
     return max_tile_rows <= 16U ? 16U : 64U;
 }
 
+// The down projection with few live rows exposes more CTAs using a
+// shorter output panel. A fused gate/up panel still has room for both halves.
+constexpr Tile narrow_decode_tile(unsigned max_tile_rows, bool gate_up) {
+    const auto rows = decode_tile_rows(max_tile_rows);
+    return {rows, !gate_up && rows == 16U ? 32U : 64U, 3U, 2U};
+}
+
 constexpr unsigned decode_tile_stages(unsigned rows) {
     if (rows <= 32U) return 2U;
     return rows == 64U ? 3U : 4U;
+}
+
+constexpr bool fused_gate_tile(Tile tile) {
+    return (tile.outputs == kTileOutputs && (tile.stages == 0U || tile.stages == decode_tile_stages(tile.rows))) ||
+        (tile.outputs == 64U && tile.input_panels == 2U);
 }
 
 // Resolve the automatic native decode form. The launchers may still accept
@@ -295,8 +313,8 @@ inline bool fits(const Args& args) {
            args.tiles.max_tile_rows <= kMaxTileRows &&
            valid_terms(args.terms) && args.tiles.inputs <= ~0U / args.terms &&
            fits_image(args.input, args.tiles.inputs * args.terms) &&
-           (!args.store_bf16_activation || (args.tiles.rebase_to && args.terms == 1U && args.tile.outputs == kTileOutputs &&
-             (args.tile.stages == 0U || args.tile.stages == decode_tile_stages(args.tile.rows)) &&
+           ((args.tile.outputs >= 64U && args.tile.input_panels == 1U) || args.terms == 1U) &&
+           (!args.store_bf16_activation || (args.tiles.rebase_to && args.terms == 1U && fused_gate_tile(args.tile) &&
              std::isfinite(args.tiles.gate_cap) && args.tiles.gate_cap > 0.F &&
              std::isfinite(args.tiles.up_cap) && args.tiles.up_cap > 0.F));
 }

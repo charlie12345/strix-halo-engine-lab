@@ -23,6 +23,7 @@
 //     the path follows the chosen predecessor: greedy = argmax per step, sampled = a draw from softmax(s / T) per step
 //     (its probability is returned: the lossless acceptance rule needs q of the drafted token and q's support).
 
+#include "strix/spec/verify/resident_block_policy.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/draft/drafter_source.hpp"
 #include "strix/token_sampling.hpp"
@@ -31,6 +32,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -67,7 +69,37 @@ inline constexpr std::string_view embedded_config_key = weight::dflash_config_me
 inline constexpr std::string_view embedded_prefix = weight::dflash_tensor_namespace;
 [[nodiscard]] Config load_config(const std::filesystem::path& path);
 [[nodiscard]] ResolvedDrafter resolve_asset(const DrafterRequest&, const std::filesystem::path& checkpoint,
-                                            std::string_view directory_name);
+                                            std::string_view directory_name, std::string_view model_name = {},
+                                            std::string_view published_name = {}, std::string_view hub_repo = {});
+
+struct DrafterPairRequest {
+    std::string_view dflash{};
+    bool dflash_off = false;
+    std::string_view dspark{};
+    bool dspark_off = false;
+    bool speculating = false;
+    bool block_by_default = false;
+    bool resident_block_by_default = false;
+    bool serving = false;
+    bool production_tier = false;
+    bool sidecar_for_scl = false;
+    // The backend binds the measured cohort block route in FAST/TURBO (resident_block_policy.hpp resolve_block_route);
+    // false keeps the incumbent named-only contract for a named drafter unless STRIX_SERVE_BLOCK_ROUTE names a route;
+    // an installed drafter takes the measured cohort route either way.
+    bool measured_cohort_route = true;
+};
+
+struct DrafterPair {
+    ResolvedDrafter block, dspark;
+    BlockRoutePolicy route;
+};
+
+using DrafterProblem = std::function<std::string(const std::filesystem::path&)>;
+
+[[nodiscard]] DrafterPair resolve_drafter_pair(const DrafterPairRequest& request,
+    const std::filesystem::path& checkpoint, std::string_view block_name, std::string_view sidecar_name,
+    std::string_view model_name, std::string_view published_name, std::string_view hub_repo,
+    const DrafterProblem& block_problem, const DrafterProblem& sidecar_problem);
 // The checked schema of model.safetensors (every inventory() tensor, BF16), shared by the host and device loaders.
 // weight::TensorSchema is a view (a span of specs): this owns the specs; view() is valid while the Schema lives.
 struct Schema {

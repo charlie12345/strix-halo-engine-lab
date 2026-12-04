@@ -32,6 +32,7 @@ struct ServePreparation final : strix::serve::ServicePreparation {
     dspark::Prior dspark_prior = dspark::Prior::structural_v1;
     std::uint32_t dspark_inflight = 1;
     strix::serve::PairLaneSpec lane_spec = strix::serve::PairLaneSpec::legacy;
+    bool lane_spec_regime = false;
     std::vector<std::string> session_arguments;
     std::optional<strix::deploy::Spec> deploy_spec;
     std::shared_ptr<engine::FootprintProvider> deploy_provider;

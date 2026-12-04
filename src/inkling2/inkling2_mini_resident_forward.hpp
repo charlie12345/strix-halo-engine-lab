@@ -7,6 +7,7 @@
 #include "inkling2_mini_messages.hpp"
 #include "inkling2_mini_state.hpp"
 #include "strix/lowprec/contract.hpp"
+#include "strix/serve/step_stage_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -157,10 +158,10 @@ public:
     // commits. It receives the enqueue-ordered final hidden rows. The optional
     // validator consumes the completed reply after finish() and before commit.
     template <class Finalize = std::nullptr_t, class Validate = std::nullptr_t,
-              class Prepare = std::nullptr_t, class AfterSubmit = std::nullptr_t>
+              class Prepare = std::nullptr_t, class AfterSubmit = std::nullptr_t, class Submit = std::nullptr_t>
     void append(MiniResidentChunk chunk, MiniConstRows embeddings, MiniMutableRows output,
                 Finalize finalize = nullptr, Validate validate = nullptr,
-                Prepare prepare = nullptr, AfterSubmit after_submit = nullptr, bool stage = false) {
+                Prepare prepare = nullptr, AfterSubmit after_submit = nullptr, bool stage = false, Submit submit = nullptr) {
         if (!session_) throw std::logic_error("Mini contiguous append needs a session");
         session_->require_append(chunk);
         const auto activation_elements = mini_resident_activation_elements(chunk.rows);
@@ -186,14 +187,17 @@ public:
         auto& runtime = append_runtime(backend_);
         session_->append(runtime, chunk, workspace_.convolution_checkpoint, workspace_.kv_checkpoint, [&] {
             if constexpr (!std::is_same_v<Prepare, std::nullptr_t>) prepare();
-            // A captured chunk (the one-row step, a verify window program) stores the DSpark taps at its device position
-            // (MiniForwardBackend::store_draft_tap): it takes the tap plane from position 0, not the capture's row.
-            bool capturing = false;
-            if constexpr (requires { runtime.capture_position(); }) capturing = runtime.capture_position() != nullptr;
-            else if constexpr (requires { runtime.capture_descriptor(); })
-                capturing = runtime.capture_descriptor() != nullptr;
-            ChunkForward<false> forward(*this, chunk, image_elements, capturing ? plane : taps);
-            forward.run(embeddings, output, visit_first_, visit_last_);
+            const auto work = [&] {
+                // A captured chunk with a device position binds the whole tap plane.
+                bool positioned = false;
+                if constexpr (requires { runtime.capture_position(); }) positioned = runtime.capture_position() != nullptr;
+                else if constexpr (requires { runtime.capture_descriptor(); })
+                    positioned = runtime.capture_descriptor() != nullptr;
+                ChunkForward<false> forward(*this, chunk, image_elements, positioned ? plane : taps);
+                forward.run(embeddings, output, visit_first_, visit_last_);
+            };
+            if constexpr (std::is_same_v<Submit, std::nullptr_t>) work();
+            else submit(work);
             if constexpr (!std::is_same_v<Finalize, std::nullptr_t>) finalize(chunk, MiniConstRows(output));
         }, [&] {
             if constexpr (!std::is_same_v<Validate, std::nullptr_t>) validate();
@@ -337,7 +341,13 @@ private:
             block_count_ = entry_blocks_;
         }
 
+        // Binding of the shared step-budget clock (STRIX_SERVE_STEP_BUDGET; a null load when off).
+        void stage(serve::StepStage at) {
+            if constexpr (requires { backend_.stream(); }) serve::step_stage(at, backend_.stream());
+        }
+
         void run_layer(LayerVisit visit) {
+            stage(serve::StepStage::controller);
             capture_draft_tap(visit.logical_layer, hidden_);
             const auto physical = visit.physical_layer;
             const bool full = is_full_attention(physical);
@@ -385,6 +395,7 @@ private:
             } else {
                 capture_calibration(MiniCalibrationInput::query, physical, query, true);
             }
+            stage(serve::StepStage::attention);
             const bool block_start = starts_residual_block(visit);
             // One decode row with no convolution tape: the backend may run the output projection, its round, the
             // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
@@ -402,6 +413,7 @@ private:
                 if constexpr (Batched) backend_.attention_batch(visit, visit_groups_, query, key, value, operator_output_);
                 else backend_.attention(visit, chunk_, query, key, value, visit_state_, operator_output_);
             }
+            stage(serve::StepStage::convolution);
             if (block_start) {
                 if (!tailed) convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
                 const auto block = block_storage_[block_count_];
@@ -412,12 +424,14 @@ private:
                              residual_, true, false);
             }
 
+            stage(serve::StepStage::controller);
             // Attention has retired its reads before these scratch images are reused.
             const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
             if (!try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
                 residual_read(residual_, mlp_site, 1U);
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
             }
+            stage(serve::StepStage::moe);
             if constexpr (!Batched && requires { backend_.moe_tail_enabled(); }) {
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::moe);
                 if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.moe_tail_enabled()) {
@@ -427,6 +441,7 @@ private:
                 }
             }
             backend_.moe(visit, MiniConstRows(attention_input_[0]), operator_output_);
+            stage(serve::StepStage::convolution);
             convolve_add(visit, MiniConvolutionStream::moe, operator_output_, readout_[0], residual_, hidden_,
                          false, true);
         }

@@ -16,8 +16,11 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::weight {
@@ -130,5 +133,43 @@ private:
     std::size_t header_bytes_{};
     Digest256 identity_{}, checkpoint_{};
 };
+
+struct CalibratedPackSource {
+    std::string path;
+    const Digest256* identity{};
+};
+
+struct CalibratedPackBinding {
+    std::string_view file;
+    const Digest256* identity;
+
+    [[nodiscard]] CalibratedPackSource source(std::string_view checkpoint, const char* supplied = nullptr,
+                                             bool pin_override = true) const;
+};
+
+// Keep one open source from admission through staging. A measured binding
+// always requires a content identity, including when the file is relocated.
+[[nodiscard]] std::string admit_calibrated_pack(const CalibratedPackSource& source, const Digest256& checkpoint,
+                                                std::shared_ptr<const LowbitPack>& admitted);
+
+template <class Load, class Decline>
+auto load_calibrated_pack(std::span<const CalibratedPackSource> sources, const Digest256& checkpoint,
+                          bool required, const Load& load, const Decline& decline) {
+    using Result = std::invoke_result_t<Load, const std::shared_ptr<const LowbitPack>&, std::size_t>;
+    for (std::size_t index = 0; index < sources.size(); ++index) {
+        try {
+            std::shared_ptr<const LowbitPack> pack;
+            if (const auto reason = admit_calibrated_pack(sources[index], checkpoint, pack); !reason.empty())
+                throw std::runtime_error("calibrated low-bit pack refused: " + reason);
+            auto loaded = load(pack, index);
+            if (const auto checked = pack->verify_identity(); !checked) throw std::runtime_error(checked.detail);
+            return std::optional<Result>(std::move(loaded));
+        } catch (const std::runtime_error& error) {
+            if (required) throw;
+            decline(error.what(), index + 1U < sources.size());
+        }
+    }
+    return std::optional<Result>{};
+}
 
 }  // namespace strix::weight

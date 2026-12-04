@@ -17,6 +17,7 @@ namespace strix::core {
 // decisions on the ordinary readback.
 struct GreedyPrefixPass {
     static constexpr unsigned max_rows = ResidentGreedy::max_device_pick_rows, max_stops = max_rows * 4U;
+    std::uint32_t active_lanes = 0U, active_rows = 0U;
     std::uint32_t tokens[max_rows]{};
     std::uint32_t rows[max_rows + 1U]{};
     std::uint32_t stop_offsets[max_rows + 1U]{};
@@ -25,6 +26,8 @@ struct GreedyPrefixPass {
     bool pack(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
               std::span<const std::span<const std::uint32_t>> stop_sets) {
         if (ids.size() > max_rows || groups.size() > max_rows) return false;
+        active_lanes = static_cast<std::uint32_t>(groups.size());
+        active_rows = static_cast<std::uint32_t>(ids.size());
         std::ranges::copy(ids, tokens);
         for (std::size_t i = 0; i < groups.size(); ++i) {
             const auto stop = stop_sets[i];
@@ -45,6 +48,10 @@ struct GreedyPrefixTransform {
     const std::uint32_t* usable;
 
     __device__ void operator()(std::size_t lane) const {
+        if (lane >= batch->active_lanes) {
+            keep[lane] = 0U;
+            return;
+        }
         const auto start = batch->rows[lane];
         auto row = start + 1U;
         const auto stop_begin = batch->stop_offsets[lane], stop_end = batch->stop_offsets[lane + 1U];

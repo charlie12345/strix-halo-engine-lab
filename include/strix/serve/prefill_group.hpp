@@ -1,16 +1,20 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/short_first.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <iostream>
 #include <span>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 // Which waiting short prompts share ONE device prefill pass.
@@ -82,15 +86,14 @@ struct PrefillGroupFacts {
     return nullptr;
 }
 
-template <class Env>
-[[nodiscard]] bool group_taps_refused(bool fallback, Env env) {
-    const char* value = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
-    if (value == nullptr) value = env("STRIX_INKLING_GROUP_TAPS_REFUSE");
-    return envcfg::parse_flag(value, fallback);
+template<class Env>
+[[nodiscard]] bool group_taps_refused(bool fallback, const char* bound_setting, Env env) {
+    const char* generic = env("STRIX_SERVE_GROUP_TAPS_REFUSE");
+    return envcfg::parse_flag(generic != nullptr ? generic : bound_setting, fallback);
 }
 
-[[nodiscard]] inline bool group_taps_refused(bool fallback) {
-    return group_taps_refused(fallback, [](const char* name) { return envcfg::text(name); });
+[[nodiscard]] inline bool group_taps_refused(bool fallback, const char* bound_setting = nullptr) {
+    return group_taps_refused(fallback, bound_setting, [](const char* name) { return envcfg::text(name); });
 }
 
 // The explicit draft-tap switch: -1 unset (the bound default decides), 1 refuse, 0 admit.
@@ -108,8 +111,8 @@ template <class Env>
 
 // Default draft-tap refusal of a bound resident: the native prompt-group fixtures prove grouped tap rows,
 // K/V, histories and DFlash proposals identical to solo on the BF16 tile route (CUDA --dflash/--paged/
-// --slot0-taps, tk_runner31 t31-pgfx) and on the HIP NVFP4 expert route (--taps on checkpoint/nvfp4/coda/
-// iu4, tk_runner33 fx_pfnarrow). The sliced route has no such fixture and keeps refusing (reason draft-taps).
+// --slot0-taps) and on the HIP NVFP4 expert route (--taps on checkpoint/nvfp4/coda/
+// iu4). The sliced route has no such fixture and keeps refusing (reason draft-taps).
 [[nodiscard]] constexpr bool group_taps_default_refused(int explicit_switch, bool bound, bool sliced) noexcept {
     if (explicit_switch >= 0) return explicit_switch == 1;
     return !bound || sliced;
@@ -139,8 +142,27 @@ inline constexpr std::uint32_t kResidentGroupRejected = kGroupSoloShape | kGroup
     return "tight-prefill-rows";
 }
 
-inline void report_prefill_group_refusal(const char* reason) {
+// The literal auto arm opts in to new arithmetic/geometry bindings. Legacy aliases retain their behavior.
+[[nodiscard]] inline bool prefill_group_auto_requested() {
+    const auto* value = envcfg::lookup_unrecorded("STRIX_SERVE_PREFILL_GROUP");
+    return value != nullptr && std::string_view(value) == "auto";
+}
+
+inline void report_prefill_group_opt_in_refusal(const char* reason, profile::DeclineOrigin origin) {
+    if (profile::record_decline({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", origin, {}, reason}, std::cerr))
+        std::fprintf(stderr, "strix-prefill-group/v1 members=1 reason=%s\n", reason);
+}
+
+inline void report_prefill_group_refusal(const char* reason, bool requested = false) {
     std::fprintf(stderr, "strix-prefill-group/v1 members=1 reason=%s\n", reason);
+    if (requested || prefill_group_auto_requested())
+        std::cerr << profile::decline_line({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", profile::DeclineOrigin::request,
+                                            "phase=prefill", reason}) << '\n';
+}
+
+inline void report_prefill_group_dispatch(std::size_t members, std::size_t rows) {
+    std::fprintf(stderr, "strix-prefill-group/v1 members=%zu rows=%zu passes=1 burst_rows=0 burst=0 reason=admitted\n",
+        members, rows);
 }
 
 // Physical limits supplied by the execution owner, after resolving its options.
@@ -218,6 +240,16 @@ struct PrefillGroupCapacity {
         return capacity;
     }
 
+    // Explicit one-pass burst bindings can fall back to their regular group
+    // window. Record why the larger cold window was declined.
+    [[nodiscard]] constexpr const char* burst_refusal(bool admit_burst, bool requested_grouping,
+                                                       std::uint32_t policy_rows) const noexcept {
+        if (!burst_requires_group_request || !requested_grouping) return nullptr;
+        if (!admit_burst) return "burst-admission-off";
+        if (std::min(burst_rows, policy_rows) < 2U) return "burst-row-budget";
+        return nullptr;
+    }
+
     [[nodiscard]] const char* candidate_refusal(std::uint32_t route) const noexcept {
         if (members < 2U || window_rows == 0U) return reason != nullptr ? reason : "backend-has-no-group-pass";
         if ((route & rejected_class_mask) != 0U)
@@ -280,6 +312,28 @@ struct PrefillGroupPolicy {
         return groups() && (explicit_mode || explicit_rows || explicit_short_rows || explicit_members);
     }
     [[nodiscard]] constexpr const char* name() const noexcept { return mode == Mode::off ? "off" : "auto"; }
+    // One-pass burst (CohortConfig::burst_one_pass): while no lane decodes, waiting prompts may fill the executor's
+    // certified physical pass (max_members_per_pass members, max_rows_per_pass rows) instead of the decode-side member
+    // default: the fixed cost of a pass (every weight read once) is then paid once for the whole burst. The rows stay
+    // within ONE physical pass (also where the executor offers several sub-passes); explicit _MEMBERS / _ROWS stay
+    // binding; members never exceed the policy range. A capacity without one-pass limits keeps the policy.
+    static constexpr std::uint32_t kBurstMaxMembers = 64;
+    static constexpr std::uint32_t kBurstRouteLookahead = 4;  // differently routed prompts a burst may bypass
+    [[nodiscard]] constexpr PrefillGroupPolicy widened_for_burst(const PrefillGroupCapacity& c) const noexcept {
+        PrefillGroupPolicy p = *this;
+        if (!groups() || c.max_members_per_pass < 2U || c.max_rows_per_pass < 2U) return p;
+        if (!explicit_members)
+            p.max_members = std::max(max_members, static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(c.max_members_per_pass, kBurstMaxMembers)));
+        if (!explicit_rows)
+            p.max_rows = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(c.max_rows_per_pass, std::numeric_limits<std::uint32_t>::max()));
+        // A burst mixes route classes (a <= short-shape prompt among long ones): bypass a few differently routed
+        // prompts instead of ending the group at the first one. Bypassed prompts are charged an overtake
+        // (kMaxQueueOvertakes bounds the wait) and run in their own class's pass.
+        p.route_lookahead = std::max(route_lookahead, kBurstRouteLookahead);
+        return p;
+    }
     [[nodiscard]] constexpr std::uint32_t storage_rows(std::uint32_t context) const noexcept {
         return groups() ? std::min({context, short_rows - 1U, max_rows}) : 0U;
     }
@@ -301,6 +355,14 @@ struct PrefillGroupPolicy {
     [[nodiscard]] constexpr PrefillGroupPolicy sized_to_pass_if_requested(std::uint32_t rows) const noexcept {
         return requested_grouping() ? sized_to_pass(rows) : *this;
     }
+    [[nodiscard]] static PrefillGroupPolicy from_process_env(Mode family_default = Mode::automatic,
+                                                             std::uint32_t short_rows_limit = kDefaultShortRows) {
+        return from_env([](const char* name) {
+            const auto* value = envcfg::text(name);
+            return std::string(value ? value : "");
+        }, family_default, short_rows_limit);
+    }
+
     [[nodiscard]] std::string describe() const {
         return std::string("prefill_group: ") + name() + " (members " + std::to_string(max_members) +
             ", rows " + std::to_string(max_rows) + ", short below " + std::to_string(short_rows) +
@@ -352,16 +414,29 @@ inline void report_prefill_group(const PrefillGroupPolicy& policy, const Prefill
                                  std::uint64_t slots, bool burst = false) {
     const auto members = std::min<std::uint64_t>({capacity.members, policy.max_members, slots});
     const auto rows = std::min<std::uint64_t>(capacity.rows, policy.max_rows);
-    const char* reason = capacity.reason;
+    const char* reason = capacity.reason != nullptr ? capacity.reason : "backend-has-no-group-pass";
     if (!policy.groups()) reason = "policy-solo";
-    else if (capacity.members >= 2U && slots < 2U) reason = "one-slot";
+    else if (capacity.members != 0U && slots < 2U) reason = "one-slot";
     else if (capacity.members >= 2U && (rows < 2U || capacity.member_rows == 0U)) reason = "group-row-budget";
     const bool grouped = policy.groups() && members >= 2U && rows >= 2U && capacity.member_rows != 0U;
+    if (!grouped && policy.requested_grouping())
+        profile::record_decline({"STRIX_SERVE_PREFILL_GROUP", "auto", "solo", profile::DeclineOrigin::backend,
+                                 "phase=prefill", reason}, std::cerr);
     std::fprintf(stderr,
         "strix-prefill-group/v1 members=%llu rows=%llu passes=%u burst_rows=%u burst=%u reason=%s\n",
         static_cast<unsigned long long>(grouped ? members : std::min<std::uint64_t>(members, 1U)),
         static_cast<unsigned long long>(grouped ? rows : 0U), capacity.passes,
-        grouped ? capacity.burst_rows : 0U, static_cast<unsigned>(burst), reason);
+        grouped ? capacity.burst_rows : 0U, static_cast<unsigned>(grouped && burst), reason);
+}
+
+// Serial service routes have no cohort constructor to publish capability refusals.
+inline void report_serial_prefill_group(const PrefillGroupPolicy& policy, std::uint32_t slots, const char* reason) {
+    const bool burst = env_flag_default_off("STRIX_SERVE_BURST_ADMISSION");
+    if (policy.explicit_mode || policy.requested_grouping() || burst)
+        report_prefill_group(policy, PrefillGroupCapacity::refused(reason), slots);
+    if (burst)
+        profile::record_decline({"STRIX_SERVE_BURST_ADMISSION", "1", "0", profile::DeclineOrigin::backend,
+                                 "phase=prefill", reason}, std::cerr);
 }
 
 // FAST qualification of a family's group pass (the identity fixture "every member of a FAST group == its solo FAST run",
@@ -383,14 +458,25 @@ public:
                      capacity.accepts(first.route_class)) {}
 
     bool try_join(const GroupCandidate& member, const PrefillGroupCapacity& capacity,
-                  const PrefillGroupCost& cost = {}, double gap_ms = std::numeric_limits<double>::infinity()) {
-        if (!groupable_ || members_ >= capacity.members || member.image_rows || member.rows == 0U ||
-            member.rows > capacity.member_rows || member.route_class != route_) return false;
+                  const PrefillGroupCost& cost = {}, double gap_ms = std::numeric_limits<double>::infinity(),
+                  const char** refusal = nullptr) {
+        if (refusal != nullptr) *refusal = nullptr;
+        const auto reject = [refusal](const char* why) {
+            if (refusal != nullptr) *refusal = why;
+            return false;
+        };
+        if (members_ == 0U) return false;  // no current pass
+        if (!groupable_) return reject("unqualified-prefill-member");
+        if (members_ >= capacity.members) return reject("group-member-budget");
+        if (member.image_rows) return reject(kGroupImageDecline);
+        if (member.rows == 0U || member.rows > capacity.member_rows) return reject("prefill-member-row-budget");
+        if (member.route_class != route_) return reject("prefill-route-class-mismatch");
         const auto rows = rows_ + member.rows;
         const auto windows = windows_ + capacity.window_count(member.rows);
         const auto local_rows = local_rows_ + capacity.local_count(member.rows, member.route_class);
-        if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows ||
-            !(cost.ms(rows, members_ + 1U) <= gap_ms)) return false;
+        if (rows > capacity.rows || windows > capacity.windows || local_rows > capacity.local_rows)
+            return reject("group-row-budget");
+        if (!(cost.ms(rows, members_ + 1U) <= gap_ms)) return reject("decode-gap-budget");
         rows_ = rows;
         windows_ = windows;
         local_rows_ = local_rows;

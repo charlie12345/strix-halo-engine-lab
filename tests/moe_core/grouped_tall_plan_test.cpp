@@ -17,12 +17,17 @@
 //     (r256) does the same per 8-stage chunk in two buffers (partial last chunk included) and its chunk refills are ordered by
 //     the ring schedule (6: no chunk is read before it landed or overwritten while a decode may still read it);
 //  9. the wide cut: runs of an expert cut at 256 rows, the cut chosen by the mean rows per expert (threshold, both sides), the
-//     256-row form chosen for a wide cut and its 128-row fallback, admission of the 256-row form's shapes and shared bytes.
+//     256-row form chosen for a wide cut and its 128-row fallback, admission of the 256-row form's shapes and shared bytes;
+// 10. the narrow form (r16_k32_s6, fewer activation chunks than threads: idle copies) through 1-6 like every form, and the
+//     narrow policy: mode parsing, the 1..16 known-row window, Inkling's R8 gate-up / down admitted, two CTAs per SM of
+//     shared memory, the incumbent forms' copy counts unchanged (whole chunks per thread).
 #include "core/f16_tile_gemm.hpp"
 #include "cuda/core/mma_tile.cuh"
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_tall_plan.hpp"
+#include "moe_core/grouped_plan_tile.hpp"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -43,7 +48,7 @@ void check(bool ok, const char* what, tall::FormId id, bool nvfp4) {
 
 constexpr tall::FormId kForms[] = {tall::FormId::r128_k32_s4, tall::FormId::r128_k32_s3, tall::FormId::r128_w16_k32_s4,
                                    tall::FormId::r64_k32_s4, tall::FormId::r128_n4_k32_s4,
-                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3};
+                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3, tall::FormId::r16_k32_s6};
 constexpr std::size_t kSm120OptinShared = 99U * 1024U;
 
 static_assert(tall::valid(tall::form(tall::FormId::r128_k32_s4), true));
@@ -72,6 +77,7 @@ void plans(tall::FormId id, bool nvfp4) {
     std::vector<unsigned> stage(l.stage_bytes, 0U);
     for (unsigned t = 0; t < f.threads(); ++t) {
         for (unsigned j = 0; j < tall::act_chunks_per_thread(f); ++j) {
+            if (!tall::act_chunk_live(f, t, j)) continue;
             const auto c = tall::act_chunk(f, t, j);
             const unsigned o = tall::act_offset(l, c.row, c.part);
             if (c.row >= f.rows || c.part >= tall::act_parts(f) || o % 16U != 0U || o + 16U > l.act_bytes) {
@@ -131,6 +137,7 @@ void operands(tall::FormId id, bool nvfp4, unsigned live) {
     std::vector<std::uint32_t> act(l.act_bytes / 2U, kPad), slab(l.slab_bytes / 2U, kPad);
     for (unsigned t = 0; t < f.threads(); ++t) {
         for (unsigned j = 0; j < tall::act_chunks_per_thread(f); ++j) {
+            if (!tall::act_chunk_live(f, t, j)) continue;
             const auto c = tall::act_chunk(f, t, j);
             for (unsigned h = 0; h < 8U; ++h)
                 act[tall::act_offset(l, c.row, c.part) / 2U + h] = c.row < live ? 1U + c.row * 4096U + 8U * c.part + h : kZero;
@@ -627,7 +634,197 @@ void wide_cut() {
           "wide budget fallback retains the staged and direct two-slice forms", none, true);
 }
 
+void csr_publication() {
+    namespace csr = strix::moe_core::device_grouped;
+    constexpr unsigned top_k = 3U, assignments = 6U, tiles = 5U;
+    const unsigned ids[] = {2U, 0U, 3U, 2U, 1U, 3U};
+    const float weights[] = {1.F, 2.F, 3.F, 4.F, 5.F, 6.F};
+    unsigned offsets[] = {0U, 1U, 2U, 4U, 6U};
+    unsigned experts[] = {0U, 1U, 2U, 2U, 3U};
+    unsigned begins[] = {0U, 1U, 2U, 3U, 4U, 6U};
+    unsigned rows[] = {0U, 1U, 0U, 1U, 0U, 1U};
+    unsigned slots[] = {1U, 1U, 0U, 0U, 2U, 2U};
+    std::array<float, assignments> ordered{};
+    std::array<unsigned, assignments> combine{};
+    csr::ExpertWeights matrices[4]{};
+    view::TileRows gate[tiles]{}, down[tiles]{};
+    std::uint16_t bf16[assignments * 8U]{};
+    float fp32[assignments * 8U]{};
+    for (unsigned expert = 0U; expert < 4U; ++expert) {
+        matrices[expert].gate_up.outer_scale = float(expert + 1U);
+        matrices[expert].down.outer_scale = float(expert + 5U);
+    }
+    const auto args = [&](unsigned panel) {
+        return csr::Args{ids, weights, nullptr, 2U, top_k, 4U, panel, matrices,
+            {offsets, nullptr, experts, begins, rows, slots},
+            {ordered.data(), combine.data(), gate, down, nullptr, nullptr, tiles}, {bf16, fp32, 8U, 3U}};
+    };
+    // Visit assignments in reverse CSR order to emulate independent scatter
+    // owners. The inverse follows ascending expert ID within each token.
+    const auto a = args(1U);
+    for (unsigned at = assignments; at > 0U; --at) {
+        const unsigned row = rows[at - 1U], slot = slots[at - 1U];
+        csr::publish_assignment<top_k>(a, at - 1U, row, slot, ids[row * top_k + slot]);
+    }
+    constexpr auto label = tall::FormId::r128_k32_s4;
+    check(ordered == std::array{2.F, 5.F, 1.F, 4.F, 3.F, 6.F} &&
+          combine == std::array{0U, 2U, 4U, 1U, 3U, 5U}, "CSR weight and inverse permutation", label, true);
+
+    // A one-row panel needs two descriptors for expert 2. A two-row panel
+    // at the last descriptor reads only the scan tables, even with no scatter data.
+    for (unsigned tile = 0U; tile < tiles - 1U; ++tile) csr::publish_tile(a, tile);
+    csr::publish_tile(args(2U), tiles - 1U);
+    bool ok = true;
+    for (unsigned tile = 0U; tile < tiles; ++tile) {
+        const auto first = begins[tile];
+        const auto live = tile == tiles - 1U ? 2U : 1U;
+        ok = ok && gate[tile].input == bf16 + first * 8U && gate[tile].output == fp32 + first * 6U &&
+             gate[tile].input_row == 8U && gate[tile].output_row == 6U && gate[tile].rows == live &&
+             gate[tile].weights.outer_scale == float(experts[tile] + 1U) &&
+             down[tile].input == bf16 + first * 3U && down[tile].output == fp32 + first * 8U &&
+             down[tile].input_row == 3U && down[tile].output_row == 8U && down[tile].rows == live &&
+             down[tile].weights.outer_scale == float(experts[tile] + 5U);
+    }
+    check(ok, "CSR publication preserves panel slices and operand addresses", label, true);
+    check(csr::prefill_publication(false) == csr::Publication::separate, "decode keeps separate CSR", label, true);
+}
+
 }  // namespace
+
+// Plan tile (grouped_plan_tile.hpp, STRIX_MOE_CUDA_PLAN_TILE): Inkling top-8 of 128. Off and chunks of <= 64 rows keep the
+// incumbent panel; 65 .. 1024 rows (mean <= 64) take 64-row panels and the existing r64 form; never the narrow window.
+void plan_tile() {
+    namespace pt = strix::moe_core::grouped_plan_tile;
+    using strix::moe_core::device_grouped::tile_bound;
+    constexpr unsigned top_k = 8U, experts = 128U, incumbent = mma::microscaled::kRowsPerTile;
+    const tall::FormId id = tall::FormId::r64_k32_s4;
+    bool ok = incumbent == 128U && pt::mode_of(0) == pt::Mode::off && pt::mode_of(1) == pt::Mode::plan &&
+              pt::mode_of(2) == pt::Mode::plan_pdl && pt::mode_of(3) == pt::Mode::off && pt::mode_of(-1) == pt::Mode::off &&
+              !pt::pdl(pt::Mode::plan) && pt::pdl(pt::Mode::plan_pdl) && !pt::plans(pt::Mode::off) &&
+              pt::plan_rows_limit(top_k, experts) == 1024U && pt::mean_rows(512U, top_k, experts) == 32U &&
+              pt::mean_rows(0U, top_k, experts) == 0U && pt::mean_rows(1U, top_k, experts) == 1U;
+    check(ok, "plan tile: modes, mean rows, 1024-row limit", id, true);
+    ok = true;
+    for (unsigned rows = 1; rows <= 4096U; ++rows) {
+        const unsigned roomy = tile_bound(rows, top_k, experts, 16U);
+        const unsigned off = pt::descriptor_rows(pt::Mode::off, rows, top_k, experts, roomy, incumbent);
+        for (const auto mode : {pt::Mode::plan, pt::Mode::plan_pdl}) {
+            const unsigned on = pt::descriptor_rows(mode, rows, top_k, experts, roomy, incumbent);
+            const unsigned want = rows > 64U && rows <= 1024U ? 64U : incumbent;
+            ok = ok && on == want && on > tall::kNarrowRows;  // never the narrow window (NARROW untouched)
+            // The launched capacity holds the bound of the cut it takes; the reservation for any max_rows holds every chunk.
+            const unsigned chunk = pt::chunk_capacity(mode, rows, top_k, experts, incumbent);
+            ok = ok && chunk == tile_bound(rows, top_k, experts, want) &&
+                 pt::descriptor_rows(mode, rows, top_k, experts, chunk, incumbent) == want;
+            // A capacity sized for the incumbent cut only keeps the incumbent (no reallocation under a captured graph).
+            const unsigned tight = tile_bound(rows, top_k, experts, incumbent);
+            if (rows > 64U && rows <= 1024U && tile_bound(rows, top_k, experts, 64U) > tight)
+                ok = ok && pt::descriptor_rows(mode, rows, top_k, experts, tight, incumbent) == incumbent;
+        }
+        ok = ok && off == incumbent && pt::chunk_capacity(pt::Mode::off, rows, top_k, experts, incumbent) ==
+                                         tile_bound(rows, top_k, experts, incumbent);
+        ok = ok && pt::descriptor_rows(pt::Mode::plan, rows, top_k, experts, roomy, 64U) == 64U;  // incumbent <= 64: kept
+    }
+    check(ok, "plan tile: 65..1024 rows -> 64-row panel, else incumbent; capacity fallback", id, true);
+    ok = true;
+    for (const unsigned max_rows : {1U, 64U, 65U, 512U, 1024U, 1025U, 2048U, 8192U}) {
+        const unsigned reserved = pt::tile_capacity(pt::Mode::plan, max_rows, top_k, experts, incumbent);
+        ok = ok && pt::tile_capacity(pt::Mode::off, max_rows, top_k, experts, incumbent) ==
+                       tile_bound(max_rows, top_k, experts, incumbent) &&
+             reserved <= strix::moe_core::grouped_microscaled::kMaxTiles;
+        for (unsigned rows = 1; rows <= max_rows; ++rows)
+            ok = ok && pt::chunk_capacity(pt::Mode::plan, rows, top_k, experts, incumbent) <= reserved;
+    }
+    ok = ok && pt::tile_capacity(pt::Mode::plan, 1024U, top_k, experts, incumbent) == 255U &&
+         pt::tile_capacity(pt::Mode::off, 1024U, top_k, experts, incumbent) == 191U;
+    check(ok, "plan tile: reservation holds every chunk (1024 rows: 255 vs 191 descriptors)", id, true);
+    // The launch form: Inkling gate-up 2304 -> 2304 and down 1152 -> 2304 at 512 rows take r64 (one slice) with the plan
+    // panel and r128 with the incumbent panel; both forms store the same bits (device fixture grouped_tall_cuda).
+    const auto budget = [] { return kSm120OptinShared; };
+    view::Args args{};
+    args.outputs = 2304U;
+    args.count = pt::chunk_capacity(pt::Mode::plan, 512U, top_k, experts, incumbent);
+    args.schedule = view::Schedule::automatic;
+    ok = args.count == tile_bound(512U, top_k, experts, 64U);
+    for (const bool nvfp4 : {true, false})
+        for (const unsigned inputs : {2304U, 1152U}) {
+            args.inputs = inputs;
+            args.max_tile_rows = std::min(512U, pt::descriptor_rows(pt::Mode::plan, 512U, top_k, experts, args.count, incumbent));
+            const auto on = mma::microscaled::choose_projection(args, nvfp4, budget);
+            args.max_tile_rows = std::min(512U, incumbent);
+            const auto off = mma::microscaled::choose_projection(args, nvfp4, budget);
+            ok = ok && on.kind == mma::microscaled::ProjectionKind::tall && on.tall_id == id && on.geometry.blocks[1] == 1U &&
+                 off.kind == mma::microscaled::ProjectionKind::tall &&
+                 (off.tall_id == tall::FormId::r128_k32_s4 || off.tall_id == tall::FormId::r128_k32_s4_direct) &&
+                 tall::layout(tall::form(id), nvfp4).smem < tall::layout(tall::form(tall::FormId::r128_k32_s4), nvfp4).smem;
+        }
+    check(ok, "plan tile: 512-row Inkling launches take r64 (one slice), incumbent r128", id, true);
+}
+
+// 10: the narrow form and policy.
+void narrow() {
+    const tall::FormId id = tall::FormId::r16_k32_s6;
+    const tall::Form f = tall::form(id);
+    bool ok = f.rows == tall::kNarrowRows && f.warps_m == 1U && f.threads() == 256U && f.min_blocks == 2U &&
+              !f.staged_scales && tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
+              !tall::act_chunks_whole(f) && tall::act_chunk_live(f, 63U, 0U) && !tall::act_chunk_live(f, 64U, 0U);
+    check(ok, "r16: one m16 block, 256 threads, 64 activation chunks on threads 0..63", id, true);
+    // Incumbent forms: whole chunks per thread, so their copy loops are unchanged (no guard compiled in).
+    for (const auto other : kForms) {
+        if (other == id) continue;
+        const tall::Form g = tall::form(other);
+        if (!tall::act_chunks_whole(g) || tall::act_chunks_per_thread(g) * g.threads() != tall::act_chunks(g) ||
+            g.min_blocks != 1U)
+            check(false, "incumbent forms: whole activation chunks, one CTA bound", other, true);
+    }
+    // Two CTAs per SM (sm_120: 100 KiB per SM, 1 KiB reserved per CTA) for NVFP4, one for MXFP8.
+    const unsigned nv = tall::layout(f, true).smem, mx = tall::layout(f, false).smem;
+    ok = nv == 42624U && 2U * (nv + 1024U) <= 100U * 1024U && mx == 52736U && mx <= kSm120OptinShared;
+    check(ok, "r16 shared bytes: NVFP4 42,624 (two CTAs per SM), MXFP8 52,736", id, true);
+    // Policy: 0 / 1 / 2 and anything else = off; a known bound of 1..16 rows is narrow.
+    ok = tall::narrow_mode(0) == tall::NarrowMode::off && tall::narrow_mode(1) == tall::NarrowMode::narrow &&
+         tall::narrow_mode(2) == tall::NarrowMode::narrow_pdl && tall::narrow_mode(3) == tall::NarrowMode::off &&
+         tall::narrow_mode(-1) == tall::NarrowMode::off && !tall::tall_pdl(tall::NarrowMode::narrow) &&
+         tall::tall_pdl(tall::NarrowMode::narrow_pdl);
+    for (const auto mode : {tall::NarrowMode::off, tall::NarrowMode::narrow, tall::NarrowMode::narrow_pdl})
+        for (unsigned rows = 0; rows <= 300U; ++rows)
+            ok = ok && tall::narrow_takes(mode, rows) == (mode != tall::NarrowMode::off && rows >= 1U && rows <= 16U);
+    check(ok, "narrow policy: modes and the 1..16 known-row window", id, true);
+    // Inkling R8: gate-up 2304 -> 2304, down 1152 -> 2304, one row slice; the choice keeps the decode body when off.
+    view::Args args{};
+    args.inputs = 2304U;
+    args.outputs = 2304U;
+    args.max_tile_rows = 8U;
+    args.count = 64U;
+    args.schedule = view::Schedule::automatic;
+    const auto budget = [] { return kSm120OptinShared; };
+    for (const bool nvfp4 : {true, false}) {
+        for (const unsigned inputs : {2304U, 1152U}) {
+            args.inputs = inputs;
+            const auto on = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::narrow);
+            const auto off = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::off);
+            ok = tall::fits(args, id, nvfp4, kSm120OptinShared) && on.kind == mma::microscaled::ProjectionKind::tall &&
+                 on.tall_id == id && on.geometry.blocks[0] == 18U && on.geometry.blocks[1] == 1U &&
+                 on.geometry.blocks[2] == 64U && on.geometry.threads[0] == 256U &&
+                 off.kind == mma::microscaled::ProjectionKind::decode &&
+                 mma::microscaled::needs_tall_budget(args, tall::NarrowMode::narrow) &&
+                 !mma::microscaled::needs_tall_budget(args, tall::NarrowMode::off);
+            check(ok, "Inkling R8 gate-up / down: r16 when narrow, decode body when off", id, nvfp4);
+        }
+    }
+    // Rows above 16 keep the incumbent selection; an explicit staged schedule or no shared budget keeps the decode body.
+    args.inputs = 2304U;
+    args.max_tile_rows = 17U;
+    ok = mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).tall_id == tall::FormId::r64_k32_s4;
+    args.max_tile_rows = 8U;
+    args.schedule = view::Schedule::staged;
+    ok = ok && mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).kind ==
+                   mma::microscaled::ProjectionKind::decode;
+    args.schedule = view::Schedule::automatic;
+    ok = ok && mma::microscaled::choose_projection(args, true, [] { return std::size_t{0}; }, tall::NarrowMode::narrow).kind ==
+                   mma::microscaled::ProjectionKind::decode;
+    check(ok, "narrow window only: 17 rows r64, staged and zero budget keep the decode body", id, true);
+}
 
 int main() {
     for (const auto id : kForms) {
@@ -646,11 +843,14 @@ int main() {
     }
     selection();
     wide_cut();
+    csr_publication();
+    narrow();
+    plan_tile();
     if (failures != 0) {
         std::printf("grouped_tall_plan_test: FAIL (%d)\n", failures);
         return 1;
     }
-    std::printf("grouped_tall_plan_test: PASS (7 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
-                "chunked scales, wide cut)\n");
+    std::printf("grouped_tall_plan_test: PASS (8 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
+                "chunked scales, wide cut, CSR publication, narrow policy, plan tile)\n");
     return 0;
 }

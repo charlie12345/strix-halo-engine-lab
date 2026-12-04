@@ -9,6 +9,7 @@
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/serve/resident_decode_step.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -37,7 +38,7 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
-    serve::ResidentSp4CohortPolicy sp4_cohort;
+    bool sp4_batch_requested = false;
     bool co_forward_requested = false;
     bool sliced_prefill = false;
     bool fp8_attention = false;
@@ -53,8 +54,12 @@ struct MiniServeOptions {
     bool packed_decode_flag = false;
     bool grouped_decode_flag = false;
     bool wide_grouped_moe = false;
+    bool cuda_fixed_grouped_moe = false;
+    bool cuda_fixed_grouped_bound = false;  // the switch (1, or the regime) bound the fixed image: policy fact
     bool hip_register_moe = false;
+    bool hip_moe_fp16 = false;
     bool block_scaled_moe_decode = false;
+    serve::ResidentDecodeStepPlan decode_step;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;
     std::optional<double> prompt_share;
@@ -92,8 +97,8 @@ struct MiniServeOptions {
     // Speculation (kMiniSpeculation, or an explicit --speculation off|auto): requested, and admitted. An admitted
     // speculation runs the shared lone-lane speculator on either backend (mini_served_lane_speculation: the command
     // line's speculator step while one lane is live, the model's DSpark sidecar on slot 0's taps).
-    // An explicit --dflash DIR selects only that block drafter for the served lane.
-    std::string dflash;
+    std::string dflash, dspark;
+    bool dflash_off = false, dspark_off = false;
     bool speculation_requested = false;
     bool speculation = false;
     // The resolved backend's [drafter.policy.probe_loss] row (mini_probe_loss), the command line's value for that backend.
@@ -157,54 +162,28 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
     return {opt.context, opt.slots || slot_cap == 1U ? slot_cap : 0U};
 }
 
-struct MiniServeWeightSelection {
-    MiniWeightOptions options;
-    profile::Entry instance;
-    profile::Residency residency;
-    bool per_request{};
-};
-
-inline MiniServeWeightSelection mini_serve_decode_weights(const MiniServeOptions& opt, std::string_view device,
-                                                         weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                                         bool hip, bool request_routing) {
-    MiniServeWeightSelection selected;
-    selected.options = opt.weight_options;
+// The served request route resolves the SP4 head column in its measured compact decode leg (one lane): the CLI
+// prefill route with one slot, explicit slots above one or the automatic slot target, in FAST or TURBO.
+[[nodiscard]] inline bool mini_serve_compact_head_leg(const MiniServeOptions& opt, unsigned extent_lanes) noexcept {
     const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.grouped_decode_flag);
-    const bool request_route = hip && request_routing && opt.served_cli_route &&
-        (extent.lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
-    if (request_route) extent.lanes = 1U;  // the measured compact decode leg
-    selected.instance = mini_decode_lowbit_head(selected.options, device, extent, run, hip);
-    if (!request_route || selected.instance.lever == nullptr || mini_lowbit_head_explicit(selected.instance))
-        return selected;
-
-    // The dual image belongs to the instance. Probe the pack's qualified
-    // context band even when the reservation is wider than the CLI's.
-    if (!selected.options.governed_sp4) {
-        selected.residency = profile::may_select(kMiniProfile, kMiniLowBitHead, "sp4t-attn", profile::Phase::decode,
-            device, extent.context, extent.lanes, [&](std::uint64_t context, std::uint32_t lanes) {
-                auto resolution = mini_resolve_decode_weights(opt.weight_options, device,
-                    {static_cast<std::uint32_t>(context), lanes}, run);
-                const auto* entry = resolution.find(kMiniLowBitHead);
-                if (entry != nullptr && entry->value == "sp4t-attn")
-                    apply_mini_lowbit_head(selected.options, resolution, hip);
-                return resolution;
-            });
-    }
-    selected.per_request = selected.options.governed_sp4;
-    return selected;
+    return opt.served_cli_route && (extent_lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
 }
 
-inline serve::ResidentCompactWeights mini_serve_request_compact(const MiniWeightOptions& options, std::string_view device,
-    const MiniPromptExecution& run, const serve::CohortPrefillScope& request, bool hip,
-    serve::ResidentSp4CohortPolicy policy) {
-    return policy.select(request.live_lanes, request.positions, request.min_decode_positions,
-        request.max_decode_positions, [&](std::uint64_t positions) {
-            const auto context = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(positions, std::numeric_limits<std::uint32_t>::max()));
-            auto selected = options;
-            mini_request_lowbit_head(selected, device, run, request.prompt_rows, context, hip);
-            return selected.governed_sp4;
-        });
+// On HIP that leg is resolved as a resident cohort: zero-flag FAST binds the SP4 head-only instance (sp4t) with 1
+// or 64 slots, TURBO inherits it (the sp4t-attn row is serial-only), and the loader binds that pack as one fixed
+// image so ids do not depend on the live width (serve::fixed_weight_image_requested).
+inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
+                                                weight::WeightLoadExtent extent, const MiniPromptExecution& run,
+                                                bool hip, bool compact_leg) {
+    if (hip && compact_leg) extent.lanes = 1U;
+    auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfileWithoutSerialGate, hip);
+    if (hip && options.qualify == &weight::kAttentionHeadSP4TPolicy &&
+        !serve::admit_resident_sp4_capacity(cell, kMiniLadder, device, extent.context)) {
+        options.qualify = nullptr;
+        options.qualify_decode_only = false;
+        options.governed_sp4 = false;
+    }
+    return cell;
 }
 
 // The served_route field of the startup and inspection lines: off, declined (requested, the backend does not run it)

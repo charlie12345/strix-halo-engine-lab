@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -56,8 +57,11 @@ enum class Decode : std::uint8_t { reference, shift };
 // is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
 // short_wmma uses the same sparse CSR and BF16 identity with an N128 panel, shared A and interleaved W13.
 // pretile_m32/m64 use that N128 image with up to two/four M16 fragments from one expert per descriptor.
+// pretile_m128: the same image and BF16 words; a 128-row descriptor runs on one 8-wave CTA (WideM128Layout) that
+// decodes each K32 step of its column panel once into LDS (same bits as pretile_m64 per row).
 enum class Schedule : std::uint8_t {
-    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64
+    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64,
+    pretile_m128
 };
 
 constexpr bool is_sparse_decode(Schedule schedule) {
@@ -67,41 +71,114 @@ constexpr bool is_sparse_decode(Schedule schedule) {
 inline constexpr unsigned kSparseDecodeRows = 8U;
 inline constexpr unsigned kPretileDecodeRows = 64U;
 inline constexpr unsigned kPretileM64MinRows = 256U;
+// 128-row descriptors from 1,024 pass rows: at top-8 of 128 experts that is >= 64 rows per expert on average,
+// so most experts fill both M64 halves of the shared-decode CTA.
+inline constexpr unsigned kPretileM128MinRows = 1024U;
 
 constexpr unsigned pretile_descriptor_rows(Schedule schedule) {
     if (schedule == Schedule::pretile_m32) return 32U;
     if (schedule == Schedule::pretile_m64) return 64U;
+    if (schedule == Schedule::pretile_m128) return 128U;
     return 0U;
 }
 
-constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
+// m128: the BF16 program's shared-decode form is admitted (default off, register_wmma::pretile_m128_enabled).
+constexpr Schedule pretile_schedule(unsigned rows, bool prefill, bool m128 = false) {
     if (rows <= kSparseDecodeRows) return Schedule::short_wmma;
+    if (prefill && m128 && rows >= kPretileM128MinRows) return Schedule::pretile_m128;
     return prefill && rows >= kPretileM64MinRows ? Schedule::pretile_m64 : Schedule::pretile_m32;
 }
+
+// pretile_m128 CTA: 8 waves over a 128-row descriptor and one column panel, N128 (gate/up and fused programs) or N256
+// (plain down programs). Per K32 step every thread stages kLoads A vectors (BF16 U4) and decodes kDecodes
+// (column, K16) weight tiles, once per CTA, into a [column][K32] stage; after the publish barrier wave w runs
+// kRowTiles x kColumnTiles WMMA per K16 from rows wave_row(w) and columns wave_column(w); a second barrier retires
+// the readers. Both stages keep one spare vector per row (80-byte stride). The K16 chain of every output stays
+// ascending from +0, so the bits equal pretile_m64's.
+template<unsigned PanelColumns>
+struct WideM128Layout {
+    static_assert(PanelColumns == 128U || PanelColumns == 256U);
+    static constexpr unsigned kRows = 128U;
+    static constexpr unsigned kWaves = 8U;
+    static constexpr unsigned kThreads = kWaves * 32U;
+    static constexpr unsigned kStageK = 32U;
+    static constexpr unsigned kRowWaves = PanelColumns == 128U ? 4U : 2U;
+    static constexpr unsigned kColumnWaves = kWaves / kRowWaves;
+    static constexpr unsigned kWaveRows = kRows / kRowWaves;
+    static constexpr unsigned kWaveColumns = PanelColumns / kColumnWaves;
+    static constexpr unsigned kRowTiles = kWaveRows / 16U;
+    static constexpr unsigned kColumnTiles = kWaveColumns / 16U;
+    static constexpr unsigned kStageVectors = kStageK / 8U;
+    static constexpr unsigned kRowVectors = kStageVectors + 1U;
+    static constexpr unsigned kLdsBytes = (kRows + PanelColumns) * kRowVectors * 16U;
+    static constexpr unsigned kLoads = kRows * kStageVectors / kThreads;
+    static constexpr unsigned kDecodes = PanelColumns * (kStageK / 16U) / kThreads;
+    static_assert(kLoads * kThreads == kRows * kStageVectors && kDecodes * kThreads == PanelColumns * 2U);
+
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned load_row(unsigned thread, unsigned load) {
+        return (load * kThreads + thread) / kStageVectors;
+    }
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned load_vector(unsigned thread, unsigned load) {
+        return (load * kThreads + thread) % kStageVectors;
+    }
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned decode_column(unsigned thread, unsigned decode) {
+        return (decode * kThreads + thread) / 2U;
+    }
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned decode_k16(unsigned thread, unsigned decode) {
+        return (decode * kThreads + thread) % 2U;
+    }
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned wave_row(unsigned wave) { return wave / kColumnWaves * kWaveRows; }
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned wave_column(unsigned wave) {
+        return wave % kColumnWaves * kWaveColumns;
+    }
+    // Live M16 fragments of a wave: descriptor rows are contiguous from 0, so the fragment mask is a uniform count.
+    STRIX_GROUPED_ROWS_HD static constexpr unsigned live_row_tiles(unsigned rows, unsigned wave) {
+        const unsigned first = wave_row(wave);
+        if (rows <= first) return 0U;
+        const unsigned tiles = (rows - first + 15U) / 16U;
+        return tiles < kRowTiles ? tiles : kRowTiles;
+    }
+};
 
 #if defined(__HIPCC__)
 namespace register_wmma {
 // An explicit STRIX_HIP_MOE_PRETILE_WIDE wins ("1" on, anything else off). Unset, the wide program follows the
 // serve's single load-time pretile decision (serve::hip_pretile_load, admitted by memory): the wide program reads
-// the same pretile image and its ids equal W2 in every measured cell (fx_pretilewide), so it rides the image.
+// the same pretile image and its ids equal W2 in every measured cell, so it rides the image.
 inline bool wide_pretile_enabled() {
     static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
     return forced >= 0 ? forced == 1 : ::strix::serve::hip_pretile_load::enabled();
 }
 
-// What the image is sized for before the load decision exists: an explicit switch, else the wide program
-// (it runs whenever the image is admitted).
+// Both the wide and short programs use the expanded image. Price either
+// explicit arm before binding the load-time decision.
 inline bool wide_pretile_planned() {
     const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
     return forced >= 0 ? forced == 1 : true;
 }
 
 // The <= 8-row WMMA program on the pretile image. An explicit STRIX_HIP_MOE_SHORT_WMMA wins ("1" on, anything else
-// off); unset, it follows the wide program, i.e. the same memory-admitted load-time pretile decision (tk_runner37
+// off); unset, it follows the wide program, i.e. the same memory-admitted load-time pretile decision (the
 // ladder S3 measured SHORT_WMMA=1 + PRETILE_WIDE=1: C1 +3.7 %, C8/C32/C64 +20 %, ids == W2).
 inline bool short_wmma_enabled() {
     static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SHORT_WMMA"));
     return forced >= 0 ? forced == 1 : wide_pretile_enabled();
+}
+
+// Schedule::pretile_m128 binds where the BF16 wide program binds pretile_m64 (STRIX_HIP_MOE_PRETILE_M128=0 disables).
+// Default ON (12-04: b8 prefill -5.8 %, C1/C32/C64 tie, ids equal). EXACT: each row keeps the pretile_m64 operand words and K16 chain. One startup receipt; down
+// programs on N % 256 outputs take the N256 panel (register_wmma::launch_wide_pretile).
+inline bool pretile_m128_enabled() {
+    static const bool enabled = [] {
+        const bool on = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_M128")) != 0;
+        using N128 = WideM128Layout<128U>;
+        using N256 = WideM128Layout<256U>;
+        std::fprintf(stderr, "strix-hip-moe-pretile-m128/v2 enabled=%d rows=128 waves=8 k=%u w13=n128:%ux%u lds=%u "
+                     "w2=n256:%ux%u lds=%u class=exact\n", on ? 1 : 0, N128::kStageK, N128::kRowWaves,
+                     N128::kColumnWaves, N128::kLdsBytes, N256::kRowWaves, N256::kColumnWaves, N256::kLdsBytes);
+        return on;
+    }();
+    return enabled;
 }
 
 }  // namespace register_wmma
@@ -177,6 +254,13 @@ STRIX_GROUPED_ROWS_HD constexpr SmallRows small_rows(unsigned max_tile_rows) {
     return {row_tiles, max_tile_rows / block + (max_tile_rows % block != 0U ? 1U : 0U)};
 }
 
+// Grouped N128 keeps its schedule and packed bank when changing arithmetic.
+enum class Arithmetic : std::uint8_t { bf16, pretile_fp16 };
+
+STRIX_GROUPED_ROWS_HD constexpr unsigned pretile_fp16_k16(unsigned step) {
+    return 2U * (step % 2U) + step / 2U;
+}
+
 struct Args {
     const TileRows* tiles{};
     unsigned count{};
@@ -205,6 +289,9 @@ struct Args {
     const unsigned* descriptor_experts{};
     const core::Nvfp4Bf16ScaleCache* nvfp4_scales{};  // Indexed by expert, optional.
     const std::uint8_t* nvfp4_pretile{};  // Same expert order, K64 and N from the selected schedule.
+    Arithmetic arithmetic{Arithmetic::bf16};
+    const float* activation_weights{};  // FP16 W13 only, indexed by expert-major assignment.
+    const unsigned* activation_begins{};  // CSR descriptor -> first expert-major assignment.
 };
 
 // Args of a gate-up whose tiles read their input rows in place: a tile whose input is gather_from + first x input_row

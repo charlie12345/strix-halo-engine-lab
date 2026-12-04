@@ -1,7 +1,9 @@
 #pragma once
 
 #include "strix/core/rows.hpp"
+#include "strix/engine_profile.hpp"
 #include "strix/logit_rows.hpp"
+#include "strix/lowprec/tensor_projection.hpp"
 
 #include <string_view>
 
@@ -9,7 +11,85 @@ namespace strix::serve {
 
 inline constexpr unsigned kResidentWideHeadRows = 64U;
 inline constexpr std::string_view kResidentWideBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded@2";
-inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-head-cuda-wide-w8a8@3";
+inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-head-cuda-wide-w8a8@4";
+
+inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-int8-head-cuda-fixed-a16@1";
+
+inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int8-head-cuda-fixed-w8a8@1";
+
+enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
+
+// One choice for the live score rows of an epilogue. Forward padding and
+// other resident projection images are outside the head's contract.
+struct ResidentHeadPolicy {
+    lowprec::TensorWeight weight{};
+    bool cuda_int8{};
+    bool all_rows{};
+    lowprec::TensorActivationPolicy activation{};
+
+    [[nodiscard]] constexpr bool fixed_int8() const noexcept {
+        return weight == lowprec::TensorWeight::int8_row && activation != lowprec::TensorActivationPolicy::by_rows;
+    }
+
+    [[nodiscard]] constexpr bool banded_cuda() const noexcept {
+        return cuda_int8 && weight == lowprec::TensorWeight::int8_row && !fixed_int8();
+    }
+
+    [[nodiscard]] constexpr bool retain_bf16() const noexcept {
+        return banded_cuda() && !all_rows;
+    }
+
+    [[nodiscard]] constexpr unsigned workspace_rows(unsigned rows) const noexcept {
+        // The drafter can present more score rows than the target's forward
+        // budget. Reserve the entire admitted band from the head image alone.
+        return retain_bf16() ? lowprec::kTensorCudaHeadW8A8MaxRows : rows;
+    }
+
+    [[nodiscard]] constexpr bool packed_screen() const noexcept {
+        return weight != lowprec::TensorWeight::bf16 && !retain_bf16() && !fixed_int8();
+    }
+
+    [[nodiscard]] constexpr ResidentHeadChoice choose(unsigned rows) const noexcept {
+        using enum ResidentHeadChoice;
+        if (rows == 0U || weight == lowprec::TensorWeight::bf16) return incumbent;
+        if (fixed_int8()) return activation == lowprec::TensorActivationPolicy::fixed_int8 ? w8a8 : w8a16;
+        if (!banded_cuda()) return tensor;
+        switch (lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head, rows, all_rows)) {
+            case lowprec::CudaRowWeightRoute::w8a16: return w8a16;
+            case lowprec::CudaRowWeightRoute::w8a8: return w8a8;
+            case lowprec::CudaRowWeightRoute::incumbent: return incumbent;
+        }
+        return incumbent;
+    }
+
+    [[nodiscard]] constexpr std::string_view fixed_identity() const noexcept {
+        if (!fixed_int8()) return {};
+        return activation == lowprec::TensorActivationPolicy::fixed_int8
+            ? kResidentFixedInt8HeadIdentity : kResidentCudaFixedA16HeadIdentity;
+    }
+
+    [[nodiscard]] constexpr bool prefers_batched_bf16(unsigned rows) const noexcept {
+        return retain_bf16() && rows > lowprec::kTensorCudaHeadW8A8MaxRows;
+    }
+
+    [[nodiscard]] constexpr bool screen_matches(unsigned rows) const noexcept {
+        return rows != 0U && !fixed_int8() && packed_screen() == (choose(rows) != ResidentHeadChoice::incumbent);
+    }
+};
+
+// A served screen may choose a pick only when its rescore uses the head's
+// reduction. Packed candidate screens currently rescore with a scalar wave dot.
+struct ResidentHeadScreenPolicy {
+    bool require_matching_screen = false;
+
+    [[nodiscard]] static constexpr ResidentHeadScreenPolicy served(profile::Name tier, bool hip) noexcept {
+        return {hip && (tier == profile::Name::fast || tier == profile::Name::turbo)};
+    }
+
+    [[nodiscard]] constexpr bool screen_matches(bool compact, bool tensor, bool packed_screen) const noexcept {
+        return !compact && (!require_matching_screen || (!tensor && !packed_screen));
+    }
+};
 
 [[nodiscard]] constexpr bool resident_screened_pick(bool built, bool pick_next, bool multi_pick,
                                                     bool needs_scores) noexcept {

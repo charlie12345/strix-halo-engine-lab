@@ -1,7 +1,8 @@
+#include "core/resident_projection_workspace.hpp"
 #include "strix/lowprec/row_weight.hpp"
 #include "strix/lowprec/row_weight_plan.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
-#include "strix/profile/tensor_weights.hpp"
+#include "strix/profile/tensor_w6.hpp"
 
 #include <array>
 #include <cmath>
@@ -105,6 +106,40 @@ void source_and_sizes() {
     require(!lp::weight_storage_total(overflow, total) && total == 100U, "budget failure does not publish");
 }
 
+void stage_large_image() {
+    // Cross the staging boundary with an odd width and output count. The
+    // serial encoder is the reference for codes and little-endian scales.
+    constexpr std::size_t rows = 1073U, columns = 2001U;
+    std::vector<std::uint16_t> input(rows * columns);
+    std::vector<w::Byte> source(input.size() * sizeof(std::uint16_t));
+    for (std::size_t i = 0U; i < input.size(); ++i) {
+        const auto bits = static_cast<std::uint16_t>(0x3c00U + (i * 37U + i / columns) % 0x640U);
+        input[i] = static_cast<std::uint16_t>(bits | (i % 3U == 0U ? 0x8000U : 0U));
+        source[2U * i] = static_cast<w::Byte>(input[i] & 0xffU);
+        source[2U * i + 1U] = static_cast<w::Byte>(input[i] >> 8U);
+    }
+    for (const auto operand : {lp::int8_row_weight, lp::e4m3_row_weight}) {
+        const auto expected = lp::pack_row_weights(operand, std::span<const std::uint16_t>(input), rows, columns);
+        const auto layout = lp::row_weight_image_layout(operand, rows, columns);
+        std::vector<w::Byte> staged(layout.bytes, w::Byte{0xff});
+        const auto upload = [&](std::size_t offset, std::span<const w::Byte> bytes) {
+            std::ranges::copy(bytes, staged.data() + offset);
+            return w::Status{w::Error::ok, {}};
+        };
+        const w::Slice slice{w::memory_source(source), {0U, source.size()}};
+        require(static_cast<bool>(lp::stage_bf16_row_weights(operand, slice, rows, columns, upload)),
+                "stage multiple chunks");
+        require(std::ranges::equal(std::as_bytes(std::span(expected.codes)), std::span(staged).first(input.size())),
+                "parallel staging preserves every code");
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto scale = std::bit_cast<std::uint32_t>(expected.scales[row]);
+            for (unsigned i = 0; i < sizeof(float); ++i)
+                require(staged[layout.scale_offset + row * sizeof(float) + i] ==
+                        static_cast<w::Byte>((scale >> (8U * i)) & 0xffU), "parallel staging preserves scales");
+        }
+    }
+}
+
 void plans_and_resolution() {
     constexpr auto plan = lp::row_weight_plan(2U, 3U, 17U, 3U);
     static_assert(plan.scratch_bytes == 72U && plan.range(0U).first == 0U && plan.range(0U).end == 6U &&
@@ -181,6 +216,11 @@ void tensor_projection_capabilities() {
     require(lp::tensor_projection_activation(f8, 0U, true) == small &&
             lp::tensor_projection_activation(f8, 1U, true) == f8 &&
             lp::tensor_projection_activation(f8, 64U, true) == f8, "native FP8 attention uses one A format across M");
+    for (const auto rows : {1U, 16U, 17U, 32U, 33U, 64U, 65U, lp::kTensorW8A8MaxRows + 1U}) {
+        require(lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_int8) == i8 &&
+                lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_bf16) == small,
+                "resident activation policies bind one operand type across all widths");
+    }
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");
@@ -189,30 +229,142 @@ void tensor_projection_capabilities() {
 void cuda_head_width_bands() {
     using enum lp::CudaRowWeightRoute;
     using enum lp::CudaRowWeightRole;
+    using Choice = strix::serve::ResidentHeadChoice;
     constexpr strix::profile::TensorWeights cuda{.head = lp::TensorWeight::int8_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights combined{.head = lp::TensorWeight::int8_row,
+        .qkvr = lp::TensorWeight::e4m3_row, .wo = lp::TensorWeight::e4m3_row, .cuda_head_activation8 = true};
+    constexpr strix::profile::TensorWeights attention_only{.qkvr = lp::TensorWeight::e4m3_row,
+        .wo = lp::TensorWeight::e4m3_row};
     constexpr strix::profile::TensorWeights all_rows{.head = lp::TensorWeight::int8_row,
         .cuda_head_activation8 = true, .cuda_head_all_rows = true};
     constexpr strix::profile::TensorWeights hip{.head = lp::TensorWeight::int8_row};
     constexpr strix::profile::TensorWeights exact{};
+    auto fast = combined;
+    fast.head_activation = lp::TensorActivationPolicy::fixed_bf16;
+    require(!fast.head_policy().retain_bf16() && !fast.head_policy().packed_screen(),
+            "fixed INT8 full head does not load or screen the BF16 matrix");
     require(cuda.retain_bf16_head() && !all_rows.retain_bf16_head() && !hip.retain_bf16_head(),
             "only the banded CUDA head keeps the incumbent weights");
-    require(!cuda.tensor_head_rows(0U) && !all_rows.tensor_head_rows(0U), "zero rows have no tensor route");
+    require(cuda.head_policy().workspace_rows(1U) == 32U &&
+            combined.head_policy().workspace_rows(64U) == 32U && hip.head_policy().workspace_rows(8U) == 8U,
+            "head workspace covers the full admitted band independently of attention");
+    require(cuda.head_policy().choose(0U) == Choice::incumbent &&
+            all_rows.head_policy().choose(0U) == Choice::incumbent &&
+            !combined.head_policy().screen_matches(0U), "zero rows have no tensor or screened launch");
     constexpr strix::profile::TensorWeights fixed{.head = lp::TensorWeight::int8_row,
-        .cuda_head_activation8 = true, .fixed_cuda_a16 = true};
+        .cuda_head_activation8 = true, .head_activation = lp::TensorActivationPolicy::fixed_bf16};
     require(!fixed.banded_cuda_head() && !fixed.retain_bf16_head() && !fixed.head_activation8(),
             "FAST CUDA fixed A16 binds the INT8 head without the width band");
-    for (unsigned rows : {1U, 16U, 17U, 32U, 33U})
-        require(fixed.tensor_head_rows(rows), "fixed A16 head takes one route at every width");
-    for (unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U, std::numeric_limits<unsigned>::max()}) {
+    auto wide_fixed = fixed;
+    wide_fixed.head_activation = lp::TensorActivationPolicy::fixed_int8;
+    require(!wide_fixed.banded_cuda_head() && !wide_fixed.retain_bf16_head() && wide_fixed.head_activation8(),
+            "explicit fixed W8A8 reserves only its tensor image");
+    for (unsigned rows = 1U; rows <= 512U; ++rows) {
+        const auto a16 = fixed.head_policy();
+        const auto a8 = wide_fixed.head_policy();
+        require(a16.choose(rows) == Choice::w8a16 && a8.choose(rows) == Choice::w8a8 &&
+                !a16.screen_matches(rows) && !a8.screen_matches(rows) &&
+                lp::tensor_projection_activation(lp::TensorActivation::int8_row, rows, false, a16.activation) ==
+                    lp::TensorActivation::bf16 &&
+                lp::tensor_projection_activation(lp::TensorActivation::int8_row, rows, false, a8.activation) ==
+                    lp::TensorActivation::int8_row, "one activation and no screen for either fixed head");
+    }
+    // Consecutive epilogues can leave and reenter the band on a single load.
+    for (unsigned rows : {1U, 32U, 64U, 8U, 16U, 17U, 33U, std::numeric_limits<unsigned>::max(), 1U}) {
         const bool wide = rows > lp::kTensorW8A16MaxRows;
         const bool band = wide && rows <= lp::kTensorCudaHeadW8A8MaxRows;
         require(lp::tensor_cuda_row_weight_route(dense, rows) == (wide ? w8a8 : w8a16) &&
                 lp::tensor_cuda_row_weight_route(head, rows) == (band ? w8a8 : incumbent) &&
                 lp::tensor_cuda_row_weight_route(head, rows, true) == (wide ? w8a8 : w8a16),
                 "dense and head width bands");
-        require(cuda.tensor_head_rows(rows) == band && all_rows.tensor_head_rows(rows) &&
-                hip.tensor_head_rows(rows) && !exact.tensor_head_rows(rows), "resident head admission by backend and width");
+        const auto choice = band ? Choice::w8a8 : Choice::incumbent;
+        require(cuda.head_policy().choose(rows) == choice && combined.head_policy().choose(rows) == choice &&
+                cuda.head_policy().screen_matches(rows) == !band &&
+                combined.head_policy().screen_matches(rows) == !band, "head route and screen are independent of attention");
+        require(fast.head_policy().choose(rows) == Choice::w8a16 &&
+                !fast.head_policy().screen_matches(rows), "fixed FAST head across cohort widths");
+        require(cuda.head_policy().prefers_batched_bf16(rows) == (rows > 32U) &&
+                !fast.head_policy().prefers_batched_bf16(rows) && !exact.head_policy().prefers_batched_bf16(rows),
+                "legacy CUDA band prefers the pitched head above 32 score rows");
+        require(all_rows.head_policy().choose(rows) == (wide ? Choice::w8a8 : Choice::w8a16) &&
+                hip.head_policy().choose(rows) == Choice::tensor && hip.head_policy().screen_matches(rows) &&
+                exact.head_policy().choose(rows) == Choice::incumbent &&
+                attention_only.head_policy().choose(rows) == Choice::incumbent &&
+                combined.head_policy(false).choose(rows) == Choice::incumbent, "head OFF, missing image and backend rules");
     }
+}
+
+void cuda_attention_projection_phases() {
+    using enum lp::TensorWeight;
+    namespace profile = strix::profile;
+    constexpr profile::TensorWeights formats{.qkvr = e4m3_row, .wo = e4m3_row};
+    constexpr profile::TensorWeightLevers levers{"head", "attention", "drafter", "a8"};
+    constexpr auto lever = profile::tensor_weight_lever("attention", "TEST_ATTENTION",
+        lp::kTensorCudaW8AttentionIdentity, {});
+    profile::Resolution tier;
+    tier.profile = profile::Name::fast;
+    auto& attention = tier.entries.emplace_back();
+    attention.lever = &lever;
+    attention.value = "1";
+    const auto cuda = profile::resolve_tensor_weights(tier, levers, formats, false);
+    const auto hip = profile::resolve_tensor_weights(tier, levers, formats, true);
+    auto cuda_w6 = cuda;
+    cuda_w6.qkvr = cuda_w6.wo = w6_group32;
+    tier.profile = profile::Name::standard;
+    attention.value = "0";
+    const auto exact = profile::resolve_tensor_weights(tier, levers, formats, false);
+    const auto phase = cuda.attention_policy();
+    require(phase.retain_bf16() && !phase.replaces_bf16() && hip.attention_policy().replaces_bf16() &&
+            cuda_w6.attention_policy().replaces_bf16() && !exact.attention_policy().replaces_bf16(),
+            "CUDA E4M3 prefill retains the native BF16 images");
+    using enum strix::serve::ResidentAppendKind;
+    for (unsigned rows : {0U, 1U, 8U, 16U, 17U, 32U, 33U, 64U, 512U, 1U}) {
+        require(!phase.use_tensor(prefill, rows) && phase.use_tensor(decode, rows) == (rows != 0U) &&
+                phase.use_tensor(verify, rows) == (rows != 0U), "CUDA E4M3 takes one route per append phase");
+        require(hip.attention_policy().use_tensor(prefill, rows) == (rows != 0U) &&
+                cuda_w6.attention_policy().use_tensor(prefill, rows) == (rows != 0U) &&
+                !exact.attention_policy().use_tensor(decode, rows), "HIP, W6 and EXACT projection routes");
+    }
+    strix::profile::TensorW6Weights activation{cuda};
+    require((activation.attention_activation_policy() == lp::TensorActivationPolicy::fixed_bf16) && !activation.attention_native_candidate(),
+            "standard E4M3 attention uses fixed A16");
+    activation.attention_activation = lp::TensorActivationPolicy::by_rows;
+    activation.activation8 = true;
+    require(activation.attention_activation_policy() != lp::TensorActivationPolicy::fixed_bf16 && activation.attention_native_candidate(),
+            "explicit CUDA native-FP8 binds one activation format");
+    activation.attention_activation = lp::TensorActivationPolicy::fixed_bf16;
+    require((activation.attention_activation_policy() == lp::TensorActivationPolicy::fixed_bf16), "CUDA FAST retains fixed A16");
+}
+
+void resident_projection_workspaces() {
+    namespace rp = lp::resident_projection;
+    constexpr unsigned width = 1024U, head_outputs = 257U, attention_outputs = 31U, splits = 8U;
+    constexpr unsigned head_rows = 4U, attention_rows = lp::kTensorW8A16MaxRows;
+    constexpr auto head_plan = lp::row_weight_plan(head_rows, head_outputs, width, splits);
+    constexpr auto attention_plan = lp::row_weight_plan(attention_rows, attention_outputs, width, splits);
+    constexpr rp::WorkspaceShape head{
+        head_rows * width, head_plan.scratch_bytes / sizeof(float)};
+    constexpr rp::WorkspaceShape attention{
+        attention_rows * width, attention_plan.scratch_bytes / sizeof(float)};
+    constexpr rp::TargetWorkspaceShapes both{head, attention};
+    using lp::TensorActivation;
+    require(both.head.chunk_rows(TensorActivation::bf16, width) == head_rows &&
+            both.attention.chunk_rows(TensorActivation::bf16, width) == attention_rows,
+            "loading attention must not widen a staged head chunk");
+    // The old max-of-both arena grew the head's activation chunk to 16
+    // without growing its Split-K plane to 16 * head_outputs * splits.
+    constexpr rp::WorkspaceShape merged{attention.activations, head.partials};
+    const auto legacy_rows = merged.chunk_rows(TensorActivation::bf16, width);
+    require(lp::row_weight_plan(legacy_rows, head_outputs, width, splits).scratch_bytes >
+                merged.partials * sizeof(float), "fixture exercises the old undersized head scratch");
+
+    constexpr rp::WorkspaceShape banded_head{attention.activations, head.partials,
+        lp::kTensorCudaHeadW8A8MaxRows * width, lp::kTensorCudaHeadW8A8MaxRows};
+    constexpr rp::TargetWorkspaceShapes banded{banded_head, attention};
+    require(banded.head.chunk_rows(TensorActivation::int8_row, width) == lp::kTensorCudaHeadW8A8MaxRows &&
+            banded.attention.chunk_rows(TensorActivation::e4m3_row, width) == 0U &&
+            banded.bytes() == banded_head.bytes() + attention.bytes(),
+            "resident head activation storage belongs only to the head");
 }
 
 void nvfp4_outer_pitches() {
@@ -253,9 +405,12 @@ int main() try {
     pack_cases();
     e4m3_scaled_midpoints();
     source_and_sizes();
+    stage_large_image();
     plans_and_resolution();
     tensor_projection_capabilities();
     cuda_head_width_bands();
+    cuda_attention_projection_phases();
+    resident_projection_workspaces();
     nvfp4_outer_pitches();
     interleaved_operands();
     return 0;

@@ -5,6 +5,7 @@
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bitset>
 #include <cstddef>
@@ -24,8 +25,19 @@ inline bool hip_moe_round_trace_enabled() {
 class HipGroupedWidthReceipt {
 public:
     void observe(lowprec::GroupedDecodeCapability capability, unsigned rows, bool decode, bool prefill,
-                 bool packed, bool grouped) {
-        if (!enabled_ || prefill || rows > exec::kCohortTableMaxRows) return;
+                 bool packed, bool grouped, bool fp16 = false) {
+        if (!enabled_) return;
+        if (fp16) {
+            const unsigned phase = prefill ? 2U : decode ? 0U : 1U;
+            const auto width = std::min(rows, exec::kCohortTableMaxRows + 1U);
+            if (fp16_widths_[phase].test(width)) return;
+            fp16_widths_[phase].set(width);
+            std::fprintf(stderr, "strix-wide-moe-width/v1 phase=%s rows=%u arithmetic=%s grouped_min_rows=1\n",
+                         prefill ? "prefill" : decode ? "decode" : "verify", rows,
+                         lowprec::kHipGroupedFp16DecodeIdentity.data());
+            return;
+        }
+        if (prefill || rows > exec::kCohortTableMaxRows) return;
         const auto path = grouped ? 2U : packed ? 1U : 0U;
         auto& seen = widths_[decode ? 0U : 1U][path];
         if (seen.test(rows)) return;
@@ -38,6 +50,7 @@ public:
 
 private:
     bool enabled_ = hip_moe_round_trace_enabled();
+    std::array<std::bitset<exec::kCohortTableMaxRows + 2U>, 3> fp16_widths_{};
     std::array<std::array<std::bitset<exec::kCohortTableMaxRows + 1U>, 3>, 2> widths_{};
 };
 

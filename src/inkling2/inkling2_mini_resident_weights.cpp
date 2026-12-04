@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -82,6 +83,26 @@ bool is_attention_gate_tensor(std::string_view name) {
     const auto dot = name.find('.', layers.size());
     return dot != std::string_view::npos &&
            name.substr(dot + 1U) == mini_attention_projection_spec(MiniAttentionProjection::output_gate).tensor_suffix;
+}
+
+// binding: the shared weight::AttentionScope of a policy reads the tagged role and the layer class; Inkling names its
+// global (full-context) layers (is_full_attention) and maps its projection roles.
+weight::Role attention_weight_role(MiniAttentionProjection role) {
+    using Role = MiniAttentionProjection;
+    return role == Role::query ? weight::Role::attention_q : role == Role::key ? weight::Role::attention_k
+         : role == Role::value ? weight::Role::attention_v : role == Role::output ? weight::Role::attention_o
+         : weight::Role::auxiliary;
+}
+
+// The physical layer of a "layers.<n>.<suffix>" tensor (nullopt: not a layer tensor).
+std::optional<unsigned> layer_of(std::string_view name) {
+    constexpr std::string_view layers = "layers.";
+    if (!name.starts_with(layers)) return std::nullopt;
+    std::size_t i = layers.size();
+    if (i >= name.size() || name[i] < '0' || name[i] > '9') return std::nullopt;
+    unsigned layer = 0U;
+    for (; i < name.size() && name[i] >= '0' && name[i] <= '9'; ++i) layer = layer * 10U + unsigned(name[i] - '0');
+    return i < name.size() && name[i] == '.' ? std::optional(layer) : std::nullopt;
 }
 
 bool is_compact_q8_attention_tensor(std::string_view name) {
@@ -174,8 +195,12 @@ MiniResidentWeightPlan MiniResidentWeightPlan::make(const MiniTextWeights& weigh
         // The output gate has no tagged role: it takes the policy's gate storage when one is named (else, as before, the
         // attention-only Q8_0 row's).
         const bool gate = storage.gate != weight::kBf16WeightStorage && is_attention_gate_tensor(name);
-        const auto role_storage = gate ? storage.gate
-                                : spec.load_matrix_role == weight::Role::head ? storage.head : storage.attention;
+        const bool head = spec.load_matrix_role == weight::Role::head;
+        const auto layer = head ? std::nullopt : layer_of(name);
+        const auto role_storage = head ? storage.head
+            : layer ? storage.attention_role(spec.load_matrix_role.value_or(weight::Role::auxiliary),
+                                             is_full_attention(*layer), gate)
+            : gate ? storage.gate : storage.attention;
         const bool compact = role_storage != weight::kBf16WeightStorage &&
             (spec.load_matrix_role || gate || (attention_only_q8(storage) && is_compact_q8_attention_tensor(name)));
         const auto pitch = !compact && spec.load_matrix_role == weight::Role::attention_o ? output_pitch : 0U;
@@ -325,7 +350,8 @@ MiniResidentWeights MiniResidentWeights::bind(const MiniResidentWeightPlan& plan
                 if (!is_full_attention(layer) && (role == Role::key_taps || role == Role::value_taps)) continue;
                 const auto name = prefix + std::string(mini_attention_projection_spec(role).tensor_suffix);
                 if (compact_attention_projection(role, attention_only_q8(plan.storage_),
-                                                 plan.storage_.gate != weight::kBf16WeightStorage))
+                                                 plan.storage_.gate != weight::kBf16WeightStorage) &&
+                    plan.storage_.scope.covers(attention_weight_role(role), is_full_attention(layer)))
                     attention.matrix[i] = bound.slices_.matrix(compact_name(name));
                 else
                     attention.matrix[i] = bound.bf16(name).data();

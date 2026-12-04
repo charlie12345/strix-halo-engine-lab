@@ -1,0 +1,48 @@
+#pragma once
+
+// Output-major raster of the shared FP32 softcap score rows (cuda_core::dense_bf16_fp32_softcap_rows): one DRAM read
+// of the head per pass at any row count instead of one per 4-row tile (decode_geometry::head_raster). Schedule and
+// cache-hint trait only: every (output, row) keeps its one-row chain, so EXACT and FAST bits are unchanged and do
+// not depend on the live width. Default OFF until its device identity and timing receipts exist.
+
+#include "strix/env_flags.hpp"
+
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+namespace strix::serve {
+
+inline constexpr auto kHeadRasterControl = "STRIX_CUDA_HEAD_RASTER";
+inline constexpr std::string_view kHeadRasterIdentity = "dense-bf16-fp32-softcap-raster@1";
+
+[[nodiscard]] inline bool head_raster_parse(const char* raw) {
+    return envcfg::parse_flag(raw, false, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool head_raster_enabled() {
+    static const bool enabled = envcfg::flag(kHeadRasterControl, false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+[[nodiscard]] inline std::string head_raster_receipt(bool on, unsigned rows_per_tile, unsigned min_rows) {
+    std::string out = "strix-head-raster/v1 state=";
+    out += on ? "on" : "off";
+    out += " identity=";
+    out += kHeadRasterIdentity;
+    out += " rows_per_tile=" + std::to_string(rows_per_tile) + " min_rows=" + std::to_string(min_rows);
+    out += " outputs_per_warp=2|1 order=output-major cache=default bits=identical";
+    return out;
+}
+
+// One line at the first head launch of the process whenever the switch was set (also "1" -> on, other -> off).
+inline void report_head_raster_once(unsigned rows_per_tile, unsigned min_rows) {
+    static const bool printed = [&] {
+        if (envcfg::lookup_unrecorded(kHeadRasterControl) != nullptr)
+            std::fprintf(stderr, "%s\n", head_raster_receipt(head_raster_enabled(), rows_per_tile, min_rows).c_str());
+        return true;
+    }();
+    (void)printed;
+}
+
+}  // namespace strix::serve

@@ -33,6 +33,16 @@ struct TensorW6Weights : TensorWeights {
     bool w6_tiled_attention{};
     lowprec::TensorSchedule draft_schedule{};
     bool w6_draft_head{};
+
+    [[nodiscard]] constexpr bool attention_native_candidate() const noexcept {
+        return attention_candidate || (attention_policy().retain_bf16() && activation8);
+    }
+
+    [[nodiscard]] constexpr lowprec::TensorActivationPolicy attention_activation_policy() const noexcept {
+        if (attention_policy().retain_bf16() && !attention_native_candidate())
+            return lowprec::TensorActivationPolicy::fixed_bf16;
+        return attention_activation;
+    }
 };
 
 struct HipTensorW6Levers {
@@ -57,7 +67,8 @@ struct HipTensorW6Levers {
     };
     weights.w6_tiled_attention = select_hip(hip.tiled_attention);
     weights.w6_attention = tensor_w6_selected(tier, attention) || weights.w6_tiled_attention;
-    if (weights.activation8 && (weights.w6_head || weights.w6_attention))
+    if ((weights.activation8 && (weights.w6_head || weights.w6_attention)) ||
+        (weights.head_activation_policy() == lowprec::TensorActivationPolicy::fixed_int8 && weights.w6_head))
         throw std::invalid_argument("8-bit activation images conflict with W6 target weights");
     constexpr auto w6 = lowprec::TensorWeight::w6_group32;
     if (weights.w6_head) weights.head = w6;

@@ -82,24 +82,40 @@ void resident_refusals() {
     check(capacity.accepts(resident_prefill_group_route(0U, true, {.identity = 1U, .fp8_attention = true})) &&
           !capacity.accepts(resident_prefill_group_route(0U, false, {.identity = 1U, .fp8_attention = true})),
           "the experimental FP8 route still relies on the sliced arithmetic identity");
-    std::map<std::string, const char*> env;
-    const auto read = [&](const char* key) { const auto it = env.find(key); return it == env.end() ? nullptr : it->second; };
-    check(group_taps_refused(true, read) && !group_taps_refused(false, read), "tap defaults follow the binding");
-    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "0";
-    check(!group_taps_refused(true, read), "the Inkling tap alias is still read");
-    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "1";
-    check(group_taps_refused(true, read), "the shared tap name takes precedence over the alias");
-    env["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
-    env["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
-    check(!group_taps_refused(true, read), "the shared off value overrides the old on value");
-    check(group_taps_switch(read) == 0, "the explicit tap switch reads the shared name first");
-    env.clear();
-    check(group_taps_switch(read) == -1, "an unset tap switch leaves the bound default");
-    check(!group_taps_default_refused(-1, true, false), "bound BF16 / NVFP4 expert groups admit draft taps (fixtures)");
-    check(group_taps_default_refused(-1, true, true), "the sliced group keeps refusing draft taps (no fixture)");
-    check(group_taps_default_refused(-1, false, false), "an unbound resident keeps refusing draft taps");
-    check(group_taps_default_refused(1, true, false) && !group_taps_default_refused(0, true, true),
-          "the explicit switch wins either way");
+    const char* generic = nullptr;
+    const auto env = [&](const char* name) -> const char* {
+        return std::string_view(name) == "STRIX_SERVE_GROUP_TAPS_REFUSE" ? generic : nullptr;
+    };
+    check(group_taps_refused(true, nullptr, env) && !group_taps_refused(false, nullptr, env),
+          "tap defaults follow the binding");
+    check(!group_taps_refused(true, "0", env) && group_taps_refused(false, "1", env),
+          "an adapter can supply its legacy setting");
+    generic = "1";
+    check(group_taps_refused(false, "0", env), "the generic switch wins over the bound alias");
+    generic = "0";
+    check(!group_taps_refused(true, "1", env), "generic off also wins over the bound alias");
+    {
+        // The explicit tap switch and the bound draft-tap default of a resident.
+        std::map<std::string, const char*> vars;
+        const auto read = [&](const char* key) { const auto it = vars.find(key); return it == vars.end() ? nullptr : it->second; };
+        vars["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
+        vars["STRIX_SERVE_GROUP_TAPS_REFUSE"] = "0";
+        check(group_taps_switch(read) == 0, "the explicit tap switch reads the shared name first");
+        vars.clear();
+        check(group_taps_switch(read) == -1, "an unset tap switch leaves the bound default");
+        check(!group_taps_default_refused(-1, true, false), "bound BF16 / NVFP4 expert groups admit draft taps (fixtures)");
+        check(group_taps_default_refused(-1, true, true), "the sliced group keeps refusing draft taps (no fixture)");
+        check(group_taps_default_refused(-1, false, false), "an unbound resident keeps refusing draft taps");
+        check(group_taps_default_refused(1, true, false) && !group_taps_default_refused(0, true, true),
+              "the explicit switch wins either way");
+    }
+    constexpr auto burst_capacity = PrefillGroupCapacity{.members = 4U, .rows = 512U}.with_opt_in_burst(384U);
+    static_assert(burst_capacity.for_schedule(true, true, false).burst_rows == 0U);
+    static_assert(burst_capacity.for_schedule(true, true, true, 256U).burst_rows == 256U);
+    static_assert(burst_capacity.burst_refusal(true, false, 256U) == nullptr);
+    static_assert(burst_capacity.burst_refusal(true, true, 256U) == nullptr);
+    static_assert(std::string_view(burst_capacity.burst_refusal(false, true, 256U)) == "burst-admission-off");
+    static_assert(std::string_view(burst_capacity.burst_refusal(true, true, 1U)) == "burst-row-budget");
 }
 
 void qwen_cuda_group_rules() {
@@ -110,6 +126,18 @@ void qwen_cuda_group_rules() {
     const auto dense = requested.sized_to_pass_if_requested(1024U);
     check(dense.short_rows == 513U && dense.max_rows == 1024U, "dense CUDA offers two 512-row members with a 1024-row pass");
     check(requested.sized_to_pass_if_requested(256U).short_rows == 129U, "dense CUDA sizes to the actual packed width");
+    const auto dense_off = baseline.sized_to_pass_if_requested(1024U);
+    check(dense_off.describe() == baseline.describe(), "dense CUDA unset keeps the serialized policy");
+    check(plan_prefill_group(burst({80U, 80U}), dense_off, {}, kInf) == ids({100}) &&
+          plan_prefill_group(burst({80U, 80U}), dense, {}, kInf) == ids({100, 101}),
+          "dense CUDA held-back grouped geometry requires the explicit arm");
+    const auto off = PrefillGroupPolicy::from_env([](const char* key) {
+        return std::string(key == std::string_view("STRIX_SERVE_PREFILL_GROUP") ? "0" : "");
+    }).sized_to_pass_if_requested(1024U);
+    check(off.mode == PrefillGroupPolicy::Mode::off && off.max_rows == baseline.max_rows &&
+          off.short_rows == baseline.short_rows &&
+          plan_prefill_group(burst({32U, 32U}), off, {}, kInf) == ids({100}),
+          "explicit group off preserves the row limits and singleton geometry");
     const auto tall = padded_prefill_group_capacity(8U, 1024U, 16U, 8U, 512U, {}, {});
     const auto offers = burst({512U, 512U});
     auto moe = dense;
@@ -134,10 +162,81 @@ void qwen_cuda_group_rules() {
           "a global refusal also applies to fixed padded groups");
 }
 
+// One-pass burst: the C64 shape, 64 waiting ~50-row prompts on a resident executor that certifies 64
+// members x 8,192 rows in one physical pass, as the Inkling policy sizes it (short below chunk + 1, 8 sub-passes).
+void one_pass_burst() {
+    const auto env = [](const char*) { return std::string(); };
+    const auto policy = PrefillGroupPolicy::from_env(env, PrefillGroupPolicy::Mode::automatic, 8193U)
+                            .sized_to_pass(8192U, 8U);
+    PrefillGroupCapacity cap;
+    cap.members = 64U;
+    cap.passes = 8U;
+    cap.rows = 8U * 8192U;
+    cap.member_rows = 8192U;
+    cap.max_rows_per_pass = 8192U;
+    cap.max_members_per_pass = 64U;
+    const auto wide = policy.widened_for_burst(cap);
+    check(policy.max_members == 8U && wide.max_members == 64U && wide.max_rows == 8192U && wide.short_rows == 8193U,
+          "burst widens members to the certified pass and rows to ONE physical pass");
+    std::vector<std::uint32_t> rows(64U, 50U);
+    std::vector<std::uint64_t> got;
+    check(plan_prefill_group(burst(rows), policy, {}, kInf, cap, got) == nullptr && got.size() == 8U,
+          "the decode-side policy groups 8 of 64");
+    check(plan_prefill_group(burst(rows), wide, {}, kInf, cap, got) == nullptr && got.size() == 64U,
+          "the burst policy groups all 64");
+    check(plan_prefill_group_rows(std::vector<unsigned>(64U, 50U), 8192U).size() == 1U, "64 x 50 rows = one pass");
+    // Medium prompts: rows bind before members; a prompt that overflows is skipped (bounded lookahead), not a stop.
+    std::vector<std::uint32_t> mixed(40U, 100U);
+    mixed[10] = 3000U;
+    check(plan_prefill_group(burst(mixed), wide, {}, kInf, cap, got, 4U) == nullptr && got.size() == 40U,
+          "40 medium prompts (one 3,000-row) fit one 8,192-row pass");
+    std::vector<std::uint32_t> heavy(12U, 700U);
+    heavy[2] = 7000U;
+    check(plan_prefill_group(burst(heavy), wide, {}, kInf, cap, got, 4U) == nullptr && got.size() == 11U &&
+              got[2] == 103U,
+          "the overflowing member is skipped and the rest packs the pass");
+    std::uint64_t packed = 0U;
+    for (const auto id : got) packed += heavy[id - 100U];
+    check(packed <= 8192U, "a burst never exceeds one physical pass");
+    // Explicit limits bind; an executor without one-pass limits keeps the policy.
+    const std::map<std::string, std::string> e{{"STRIX_SERVE_PREFILL_GROUP_MEMBERS", "4"},
+                                               {"STRIX_SERVE_PREFILL_GROUP_ROWS", "300"}};
+    const auto explicit_env = [&e](const char* name) {
+        const auto it = e.find(name);
+        return it == e.end() ? std::string() : it->second;
+    };
+    const auto pinned = PrefillGroupPolicy::from_env(explicit_env).widened_for_burst(cap);
+    check(pinned.max_members == 4U && pinned.max_rows == 300U, "explicit members and rows survive the burst");
+    PrefillGroupCapacity legacy = cap;
+    legacy.max_rows_per_pass = 0U;
+    const auto kept = policy.widened_for_burst(legacy);
+    check(kept.max_members == policy.max_members && kept.max_rows == policy.max_rows, "no one-pass limits: unchanged");
+    PrefillGroupPolicy off = policy;
+    off.mode = PrefillGroupPolicy::Mode::off;
+    check(!off.widened_for_burst(cap).groups(), "off stays off");
+    cap.max_members_per_pass = 128U;
+    check(policy.widened_for_burst(cap).max_members == PrefillGroupPolicy::kBurstMaxMembers, "members capped at 64");
+    // Class mix: a differently routed prompt (e.g. a <= 16-row solo shape) no longer ends the burst's group.
+    cap.max_members_per_pass = 64U;
+    auto classes = burst(std::vector<std::uint32_t>(10U, 50U));
+    classes[1].route_class = 1U;
+    check(wide.route_lookahead == PrefillGroupPolicy::kBurstRouteLookahead && policy.route_lookahead == 0U,
+          "the burst bypasses differently routed prompts; the decode-side policy does not");
+    plan_prefill_group(classes, policy, {}, kInf, cap, got);
+    check(got.size() == 1U, "decode-side: the first other class ends the group");
+    plan_prefill_group(classes, wide, {}, kInf, cap, got, 4U);
+    check(got.size() == 9U && std::find(got.begin(), got.end(), 101U) == got.end(),
+          "burst: the other class is bypassed (it runs in its own pass) and the rest still group");
+    for (std::size_t i = 2; i < 7; ++i) classes[i].route_class = 1U;
+    plan_prefill_group(classes, wide, {}, kInf, cap, got, 4U);
+    check(got.size() == 1U, "more than kBurstRouteLookahead other-class prompts in a row: the group stops (bounded)");
+}
+
 }  // namespace
 
 int main() {
     resident_refusals();
+    one_pass_burst();
     qwen_cuda_group_rules();
     {
         const std::vector<unsigned> lengths(8U, 4096U);

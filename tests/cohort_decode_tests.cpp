@@ -1,3 +1,4 @@
+#include "strix/profile/decline.hpp"
 // Host-only tests for the shared multi-request decoder (strix/serve/cohort_decode.hpp) over a fake engine.
 // Invariant: every request's ids equal its solo greedy run, whatever joins, leaves, drafts or row plans happen.
 #include "strix/serve/cohort_decode.hpp"
@@ -15,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <functional>
@@ -572,6 +574,7 @@ void test_named_block_lane() {
         config.context_draft = true;
         config.lane_speculation.enabled = true;
         config.lane_speculation.model_only = true;
+        config.exact_schedule = true;
         CohortDecoder decoder(backend, config);
         decoder.submit(request);
         decoder.run();
@@ -1501,7 +1504,28 @@ private:
     std::vector<std::pair<std::uint32_t, std::uint32_t>> window_;
 };
 
+class RollingPrefillTestOverride {
+public:
+    explicit RollingPrefillTestOverride(const char* setting) {
+        if (const char* prior = std::getenv("STRIX_SERVE_ROLLING_PREFILL")) previous_ = prior;
+        set(setting);
+    }
+    ~RollingPrefillTestOverride() { set(previous_ ? previous_->c_str() : nullptr); }
+
+private:
+    static void set(const char* value) {
+#ifdef _WIN32
+        _putenv_s("STRIX_SERVE_ROLLING_PREFILL", value ? value : "");
+#else
+        if (value) setenv("STRIX_SERVE_ROLLING_PREFILL", value, 1);
+        else unsetenv("STRIX_SERVE_ROLLING_PREFILL");
+#endif
+    }
+    std::optional<std::string> previous_;
+};
+
 void test_group_gap_room(bool rolling) {
+    const RollingPrefillTestOverride setting(rolling ? "1" : "0");
     for (const double gap : {46.0, 100.0}) {
         const std::string at = " (target " + std::to_string(gap) + " ms)";
         GroupGapBackend be;
@@ -1579,6 +1603,8 @@ public:
         capacity.rows = 3U * 4096U;
         capacity.member_rows = 4096;
         capacity.passes = passes_;
+        capacity.max_members_per_pass = one_pass_members;  // 0: no certified one-pass limits (the default fake)
+        capacity.max_rows_per_pass = one_pass_members != 0U ? 4096U : 0U;
         return capacity;
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -1613,6 +1639,7 @@ public:
     }
     void release(std::uint32_t) override {}
     unsigned solo_prefills = 0;
+    std::uint64_t one_pass_members = 0;
     bool track_weights = false;
     bool track_weight_widths = false;
     std::vector<std::uint32_t> weight_turns;
@@ -1634,6 +1661,44 @@ CohortConfig passes_config() {
     cfg.prompt_group.short_rows = 4097;  // whole prompts of up to one slice group
     cfg.prompt_group.max_rows = 3U * 4096U;
     return cfg;
+}
+
+// One-pass burst (CohortConfig::burst_one_pass): nine 50-row prompts waiting on an executor that certifies nine members
+// x 4,096 rows in one physical pass. Off: the policy's 8-member group, the ninth later. On: ONE pass of all nine.
+// Ids equal solo either way (scheduling only).
+void test_burst_one_pass() {
+    for (const bool on : {false, true}) {
+        GroupPassesBackend be(1U);
+        be.one_pass_members = 9U;
+        auto cfg = passes_config();
+        cfg.burst_one_pass = on;
+        CohortDecoder dec(be, cfg);
+        check(dec.burst_one_pass() == on, "burst one pass: the engine data resolves");
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 9; ++i) {
+            CohortRequest r;
+            r.id = i + 1U;
+            r.max_tokens = 3;
+            for (std::uint32_t k = 0; k < 50U; ++k)
+                r.prompt.push_back((k * 5U + static_cast<std::uint32_t>(i) * 3U) % GroupPassesBackend::kVocab);
+            burst.push_back(std::move(r));
+        }
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 9U, "burst one pass: all nine finish");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                  "burst one pass: ids == solo");
+        if (on)
+            check(be.group_members == std::vector<std::size_t>{9U} && be.group_rows == std::vector<std::uint64_t>{450U} &&
+                      be.solo_prefills == 0U,
+                  "burst one pass: the whole burst is ONE pass of nine members");
+        else
+            check(!be.group_members.empty() && be.group_members.front() == 8U,
+                  "burst one pass off: the policy's 8-member group");
+    }
+    std::cout << "burst one pass: nine members in one pass, ids == solo\n";
 }
 
 void test_group_passes() {
@@ -2536,6 +2601,52 @@ PrefillReplayResult replay_prefill(std::span<const TimedPrompt> arrivals, const 
     return stats;
 }
 
+void test_rolling_prefill_defaults_and_tail() {
+    const RollingPrefillTestOverride unset(nullptr);
+    RollingPrefillBackend backend(3U, 3U, 23U);
+    backend.model = {{60.0, 0.06, 19.0}, 17.0, 1.5};
+    CohortConfig cfg;
+    cfg.rolling_prefill = true;
+    cfg.unified_token_budget = cfg.burst_admission = true;
+    cfg.forward_prompts = cfg.context_draft = false;
+    cfg.prompt_slice = 4096U;
+    cfg.prompt_slice_decoding = 1024U;
+    cfg.prompt_group.max_rows = 4096U;
+    cfg.prompt_group.short_rows = 2049U;
+    {
+        strix::profile::process_declines().clear();
+        CohortDecoder unpriced(backend, cfg);
+        const auto declines = strix::profile::process_declines().snapshot();
+        check(std::ranges::any_of(declines, [](const auto& entry) {
+            return entry.lever == "STRIX_SERVE_ROLLING_PREFILL" && entry.effective == "off";
+        }), "unpriced configured rolling default has a refusal receipt");
+    }
+    cfg.rolling_prefill_cost = backend.model;
+    CohortDecoder decoder(backend, cfg);
+    decoder.set_fake_clock(1e-6);
+    backend.clock = &decoder;
+    const auto request = [](std::uint32_t id) {
+        return CohortRequest{id, std::vector<std::uint32_t>(398U, id + 29U), 8U, {}};
+    };
+    decoder.submit(request(1U));
+    decoder.submit(request(2U));
+    decoder.step();
+    check(backend.passes == std::vector<std::size_t>{796U} && backend.widths.empty(),
+          "a cold group carries its pass across the next boundary");
+    decoder.submit(request(3U));
+    backend.advance(450.0);
+    decoder.step();
+    check(backend.passes.size() == 1U && backend.widths == std::vector<std::size_t>{2U},
+          "an overdue singleton tail yields to the two waiting anchors");
+    decoder.run();
+    const auto done = decoder.take_finished();
+    check(done.size() == 3U && backend.passes == std::vector<std::size_t>{796U, 398U},
+          "the deferred tail gets its pass on a refreshed deadline");
+    for (const auto& result : done)
+        check(result.error.empty() && result.ids == solo(request(static_cast<std::uint32_t>(result.id)), 23U),
+              "tail deferral keeps the complete solo continuation");
+}
+
 void test_rolling_prefill_deadline() {
     const RollingPrefillCost cost{{60.0, 0.06, 19.0}, 17.0, 1.5};
     const TimedPrompt arrivals[] = {{0.0, 398U}, {140.0, 398U}};
@@ -3238,6 +3349,95 @@ private:
     std::array<std::uint32_t, 2> pick_{};
 };
 
+class WindowOverlapBackend final : public FakeBackend {
+public:
+    WindowOverlapBackend() : FakeBackend(2U, 8U, 23U) {}
+    bool supports_decode_overlap() const override { return true; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        overlap.bind(current_, forward);
+    }
+    bool device_drafts() const override { return true; }
+    void propose(std::uint32_t lane, std::uint32_t room, std::vector<std::uint32_t>& ids,
+                 std::vector<double>& probability) override {
+        auto sequence = ctx_.at(lane);
+        check(!sequence.empty(), "window has a prompt");
+        sequence.push_back(pending_.at(lane));
+        for (std::uint32_t r = 0; r < room; ++r) {
+            const auto greedy = next_id(sequence, 23U);
+            const auto id = r < lane + 1U ? greedy : (greedy + 1U) % 23U;
+            ids.push_back(id);
+            probability.push_back(1.0);
+            sequence.push_back(id);
+        }
+    }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> picks) override {
+        if (current_) current_->prepare_next();
+        for (const auto& group : groups) {
+            check(group.position == ctx_.at(group.lane).size(), "window reuse keeps the committed frontier");
+            window_rows.at(group.lane) = group.rows;
+        }
+        FakeBackend::verify(groups, tokens, picks);
+        for (const auto& group : groups)
+            std::ranges::copy(picks.subspan(group.offset, group.rows), staged_.at(group.lane).begin());
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        for (std::size_t k = 0; k < keep.size(); ++k) {
+            const auto lane = window_.at(k).first;
+            pending_.at(lane) = staged_.at(lane).at(keep[k] - 1U);
+            if (keep[k] > 1U && keep[k] < window_rows.at(lane)) ++partial;
+        }
+        FakeBackend::commit(keep);
+    }
+    void release(std::uint32_t lane) override {
+        committed.at(lane) = ctx_.at(lane);
+        FakeBackend::release(lane);
+    }
+
+    std::array<std::uint32_t, 2> pending_{2U, 8U};
+    std::array<std::vector<std::uint32_t>, 2> committed;
+    unsigned partial = 0;
+
+private:
+    DecodeOverlap* current_ = nullptr;
+    std::array<std::uint32_t, 2> window_rows{};
+    std::array<std::array<std::uint32_t, 8>, 2> staged_{};
+};
+
+void test_window_overlap() {
+    WindowOverlapBackend backend;
+    CohortConfig config;
+    config.max_draft = 3U;
+    config.uniform_verify_windows = true;
+    config.context_draft = false;
+    config.learn_cost = false;
+    CohortDecoder decoder(backend, config);
+    const std::array<CohortRequest, 2> requests{CohortRequest{1U, {1U, 2U}, 25U, {}},
+                                                CohortRequest{2U, {3U, 8U}, 25U, {}}};
+    for (const auto& request : requests) decoder.submit(request);
+    bool previous_window = false, reused_window = false;
+    while (!decoder.idle()) {
+        CohortHostStep timing;
+        decoder.step(0U, &timing);
+        if (previous_window && timing.reused != 0U) reused_window = true;
+        previous_window = timing.rows > timing.lanes;
+        if (timing.prepared)
+            check(timing.verify_start <= timing.first_submit && timing.first_submit <= timing.verify_end,
+                  "window receipt timestamps bracket submission");
+    }
+    const auto results = decoder.take_finished();
+    check(results.size() == requests.size() && backend.partial != 0U, "window fixture verified partial prefixes");
+    check(reused_window == (host_pipeline_enabled() && strix::env_flag_default_on("STRIX_SERVE_ASYNC_DECODE")),
+          "reuse metadata after a partial prefix");
+    for (const auto& result : results) {
+        const auto lane = static_cast<std::size_t>(result.id - 1U);
+        const auto expected = solo(requests.at(lane), 23U);
+        auto state = requests.at(lane).prompt;
+        state.insert(state.end(), expected.begin(), expected.end() - 1);
+        check(result.ids == expected && backend.committed.at(lane) == state, "window overlap keeps IDs and state");
+    }
+}
+
 void test_decode_overlap() {
     OverlapBackend backend;
     CohortConfig config;
@@ -3305,6 +3505,23 @@ void test_spec_round_receipt() {
         receipt.find("\"slot\":3,\"generation\":17,\"position\":82,\"offered\":4,\"verified\":3,\"accepted\":2,\"emitted\":3") != std::string::npos &&
         receipt.find("\"slot\":7,\"generation\":22,\"position\":51,\"offered\":2,\"verified\":2,\"accepted\":0,\"emitted\":0") != std::string::npos,
         "spec round receipt preserves both lane frontiers and the verified and accepted drafts");
+
+    // A native C1 round reports its in-graph split; host phases stay null.
+    const auto split = strix::spec::round_device_times(6.5, 0.25, 1.75);
+    check(split && split->verify_ms == 6.5 && split->accept_repair_ms == 0.25 && split->draft_ms == 1.75,
+        "device split maps verify, accept and draft intervals in order");
+    check(!strix::spec::round_device_times(std::nullopt, 0.25, 1.75) &&
+              !strix::spec::round_device_times(6.5, std::nullopt, 1.75) &&
+              !strix::spec::round_device_times(6.5, 0.25, std::nullopt) &&
+              !strix::spec::round_device_times(6.5, -0.01, 1.75),
+        "an unfinished or reordered mark gives no device split");
+    const auto solo = strix::spec::format_round_receipt({.step = 4U, .route = "solo",
+        .lanes = std::span(lanes).first(1U), .passes = 1U, .physical_rows = 8U, .pass_rows = 8U,
+        .draft_ms = {}, .verify_ms = {}, .accept_repair_ms = {}, .host_ms = {}, .total_ms = 9.0, .device = split});
+    check(solo.find("\"route\":\"solo\"") != std::string::npos && solo.find("\"draft_ms\":null") != std::string::npos &&
+              solo.find("\"device\":{\"draft_ms\":1.750000,\"verify_ms\":6.500000,\"accept_repair_ms\":0.250000}") !=
+                  std::string::npos,
+        "solo receipt carries the device split of a native round");
 }
 
 }  // namespace
@@ -3316,6 +3533,7 @@ int main(int argc, char** argv) {
     }
     test_spec_round_receipt();
     test_decode_overlap();
+    test_window_overlap();
     test_lane_spec_regime();
     test_deterministic_mixed_rounds();
     test_proposal_depth();
@@ -3351,6 +3569,7 @@ int main(int argc, char** argv) {
     test_group_gap_room(false);
     test_group_gap_room(true);
     test_group_passes();
+    test_burst_one_pass();
     test_group_gap_cold();
     test_gap_forward_price();
     test_bounded_slices_keep_forms();
@@ -3359,6 +3578,7 @@ int main(int argc, char** argv) {
     test_grouped_burst_before_decode();
     test_rolling_prefill();
     test_rolling_prefill_deadline();
+    test_rolling_prefill_defaults_and_tail();
     test_rolling_prefill_packing();
     test_sliced_integer_prompts_run_solo();
     test_gap_debt();

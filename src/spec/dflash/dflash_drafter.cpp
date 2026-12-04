@@ -236,8 +236,10 @@ weight::TensorLookup embedded_lookup(const Config& config, weight::TensorIndex i
 }  // namespace
 
 ResolvedDrafter resolve_asset(const DrafterRequest& request, const std::filesystem::path& checkpoint,
-                              std::string_view directory_name) {
-    auto found = resolve_drafter_dir(request, checkpoint, directory_name, directory_name);
+                              std::string_view directory_name, std::string_view model_name,
+                              std::string_view published_name, std::string_view hub_repo) {
+    auto found = resolve_drafter_dir(request, checkpoint, directory_name, directory_name, model_name, published_name,
+                                    hub_repo);
     if (found.source != DrafterSource::absent && !is_auto_drafter(found.source)) return found;
     static const bool enabled = envcfg::flag("STRIX_DFLASH_EMBEDDED", false, EnvFlagMatch::exact);
     if (!enabled || checkpoint.extension() != ".safetensors") return found;
@@ -245,6 +247,42 @@ ResolvedDrafter resolve_asset(const DrafterRequest& request, const std::filesyst
     if (index_asset_file(checkpoint, index) && weight::tensor_metadata(index, embedded_config_key))
         return {checkpoint.string(), DrafterSource::embedded, {}};
     return found;
+}
+
+DrafterPair resolve_drafter_pair(const DrafterPairRequest& request,
+    const std::filesystem::path& checkpoint, std::string_view block_name, std::string_view sidecar_name,
+    std::string_view model_name, std::string_view published_name, std::string_view hub_repo,
+    const DrafterProblem& block_problem, const DrafterProblem& sidecar_problem) {
+    const auto validate = [](ResolvedDrafter found, const DrafterProblem& problem, std::string_view option) {
+        if (!found.enabled() || !problem) return found;
+        auto reason = problem(found.path);
+        if (reason.empty()) return found;
+        if (found.source == DrafterSource::explicit_file)
+            throw std::invalid_argument(std::string(option) + " " + found.path + ": " + reason);
+        return decline_drafter(found, found.path + ": " + reason);
+    };
+    const bool block_named = !request.dflash.empty(), sidecar_named = !request.dspark.empty();
+    DrafterPair result;
+    if (!request.speculating) {
+        if (request.sidecar_for_scl && sidecar_named)
+            result.dspark = validate(resolve_drafter_file({.file = request.dspark, .off = request.dspark_off},
+                checkpoint, sidecar_name), sidecar_problem, "--dspark");
+        return result;
+    }
+    result.block = validate(resolve_asset(
+        {.file = request.dflash,
+         .off = request.dflash_off ||
+                 (!block_named && (!request.block_by_default || request.dspark_off || sidecar_named)),
+         .speculating = true},
+        checkpoint, block_name, model_name, published_name, hub_repo), block_problem, "--dflash");
+    result.route = resolve_block_route(result.block, request.production_tier, request.resident_block_by_default,
+                                       request.measured_cohort_route);
+    // Keep an installed fallback available if the resident window is refused.
+    const bool block_only = !request.production_tier && block_named && (request.serving || !request.block_by_default);
+    result.dspark = validate(resolve_drafter_file(
+        {.file = request.dspark, .off = request.dspark_off || (block_only && !sidecar_named), .speculating = true},
+        checkpoint, sidecar_name), sidecar_problem, "--dspark");
+    return result;
 }
 
 Config load_config(const std::filesystem::path& path) {

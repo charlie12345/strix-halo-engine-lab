@@ -159,6 +159,23 @@ public:
             if (!context) context = std::make_unique<Context>(context_rows, weights_);
     }
 
+    [[nodiscard]] bool has_round_lane(unsigned slot) const {
+        return slot == 0U || (slot <= slot_contexts_.size() && slot_contexts_[slot - 1U] != nullptr);
+    }
+
+    [[nodiscard]] unsigned resident_round_contexts() const {
+        return static_cast<unsigned>(std::ranges::count_if(slot_contexts_, [](const auto& owner) {
+            return owner != nullptr;
+        }));
+    }
+
+    void release_round_lane(unsigned slot) {
+        if (slot == 0U || !has_round_lane(slot)) return;
+        device::native::synchronize(stream_);
+        round_jobs_.clear();
+        slot_contexts_[slot - 1U].reset();
+    }
+
     bool reserve_round_inputs(std::span<serve::CohortProposal> lanes) {
         if (failed_ || resident_inputs_declined_ || lanes.empty() || lanes.size() > lane_slots_ ||
             std::ranges::any_of(lanes, [&](const auto& lane) { return lane.lane >= lane_slots_; })) return false;

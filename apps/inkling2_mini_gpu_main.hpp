@@ -53,46 +53,115 @@ inline constexpr bool kMiniHipSchedule = false;
 struct CliGroupedMoeRequest {
     bool wide = false;          // tier row STRIX_INK_WIDE_GROUPED_MOE (FAST default on HIP RDNA3)
     bool register_arm = false;  // =wmma
+    bool fp16 = false;          // TURBO FP16 trait (STRIX_HIP_MOE_FP16=1)
     std::string_view device;
+    // CUDA: the tier and its `all` request, for the shared rule (serve::ResidentArithmeticPolicy::bind_cuda_grouped_switch).
+    profile::Name profile = profile::Name::standard;
+    bool cuda_fixed = false;
+    bool cuda_fixed_bound = false;  // the switch / regime bound it (cli::Options::cuda_fixed_grouped_bound)
+    bool step = false;          // the decode-step gate already bound its grouped capability
+    bool route_ok = true;       // no MoE route override (route prune, integer MoE decode)
 };
 
-inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, std::string_view device) {
-    return {.wide = mini_wide_grouped_moe(tier), .register_arm = mini_hip_register_grouped_moe(tier), .device = device};
+inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, bool fp16, std::string_view device,
+                                                    bool cuda_fixed_bound) {
+    return {.wide = mini_wide_grouped_moe(tier), .register_arm = mini_hip_register_grouped_moe(tier), .fp16 = fp16,
+            .device = device, .profile = tier.profile, .cuda_fixed = mini_cuda_fixed_grouped_moe(tier),
+            .cuda_fixed_bound = cuda_fixed_bound, .step = false,
+            .route_ok = !mini_route_prune(tier) && mini_integer_selection(tier).decode_moe == MiniIntegerMode::off};
 }
 
-inline void bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder, const CliGroupedMoeRequest& request,
-                                     bool packed_decode) {
+// The command line runs strix-serve's fixed CUDA FAST image (the resolution holds `all` after
+// mini_bind_cuda_fixed_grouped and the command line kept it): every row goes through the resident decoder (no step
+// program, no plain-row program: their MoE is packed R1), the arithmetic policy is the served one.
+inline bool mini_cli_binds_fixed_grouped_moe(const profile::Resolution& tier, bool cuda_fixed_bound) {
+    return !kMiniHipSchedule && mini_cuda_fixed_grouped_moe(tier) && cuda_fixed_bound;
+}
+
+inline serve::ResidentArithmeticPolicy mini_cli_arithmetic(const profile::Resolution& tier, bool cuda_fixed_bound) {
+    return mini_cli_binds_fixed_grouped_moe(tier, cuda_fixed_bound)
+        ? serve::ResidentArithmeticPolicy::bound(tier.profile, false, true)
+                                                  : serve::ResidentArithmeticPolicy{};
+}
+
+inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDecodeCapability grouped,
+        bool requested, std::string_view device) {
 #if defined(__HIPCC__)
-    if (!request.wide) return;
-    const auto* bound = device::hip_bound();
-    const auto arch = bound ? bound->visible.arch : request.device;
-    const auto grouped = request.register_arm ? lowprec::hip_register_decode_capability(arch)
-        : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
-    if (request.register_arm && !grouped.register_wmma)
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
-    const char* wide_text = envcfg::text(serve::kHipWideGroupedSwitch.data());
-    const auto decision = serve::resolve_hip_grouped_switch(true, wide_text,
-        {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed_decode});
-    if (!decision.grouped)
-        serve::report_hip_grouped_decision(decision, std::cerr);
-    if (decision.grouped && grouped.min_rows == 0U)
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
-    if (decision.grouped && !packed_decode)
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
-    if (decision.grouped) {
-        // The command line's one session slot is resident before the image: nothing left to reserve.
-        const auto slot = decoder.slot_bytes();
-        decoder.set_wide_grouped_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
-    }
-    std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
-                                            serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
-              << '\n';
-    if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+    if (!requested) return grouped;
+    const auto* bound = strix::device::hip_bound();
+    return lowprec::bind_hip_grouped_fp16(grouped, requested, bound ? bound->visible.arch : device, std::cerr);
 #else
-    (void)decoder;
-    (void)request;
-    (void)packed_decode;
+    (void)requested;
+    (void)device;
+    return grouped;
 #endif
+}
+
+inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder,
+        const CliGroupedMoeRequest& request, bool packed_decode) {
+    lowprec::GroupedDecodeCapability bound_grouped{};
+#if defined(__HIPCC__)
+    if (request.wide) {
+        const auto* bound = device::hip_bound();
+        const auto arch = bound ? bound->visible.arch : request.device;
+        const auto grouped = request.register_arm ? lowprec::hip_register_decode_capability(arch)
+            : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
+        if (request.register_arm && !grouped.register_wmma)
+            throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
+        const char* wide_text = envcfg::text(serve::kHipWideGroupedSwitch.data());
+        const auto decision = serve::resolve_hip_grouped_switch(true, wide_text,
+            {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed_decode});
+        if (!decision.grouped)
+            serve::report_hip_moe_default(decision, serve::kHipWideGroupedSwitch, "fast-default",
+                                          profile::DeclineOrigin::backend, std::cerr);
+        if (decision.grouped && grouped.min_rows == 0U)
+            throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
+        if (decision.grouped && !packed_decode)
+            throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
+        if (decision.grouped) {
+            // The command line's one session slot is resident before the image: nothing left to reserve.
+            const auto slot = decoder.slot_bytes();
+            decoder.set_wide_grouped_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+        }
+        std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
+                                                serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
+                  << '\n';
+        if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+        if (decision.grouped) bound_grouped = grouped;
+    }
+#else
+    (void)packed_decode;
+    // CUDA FAST with STRIX_CUDA_FAST_GROUPED_MOE=1: the plain command line binds the same width-independent image as
+    // strix-serve (serve == CLI identity). Switch off: unchanged (no grouped binding outside the decode-step gate).
+    const auto arithmetic = serve::ResidentArithmeticPolicy::bound(request.profile, false, request.cuda_fixed_bound);
+    if (!request.step && request.cuda_fixed && arithmetic.cuda_fixed_grouped) {
+        auto grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(request.wide,
+            request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), request.route_ok,
+            mini_integer::device_caps(), kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
+        if (grouped.min_rows != 0U) {
+            const auto& weights = decoder.step_program_weights();
+            grouped = lowprec::bind_resident_grouped_decode(grouped,
+                std::max({1U, decoder.max_slot_window(), decoder.max_mixed_rows()}),
+                kPhysicalLayers * (weights.has_alternate_experts() ? 2U : 1U),
+                [&](unsigned image) { return weights.expert_format(image % kPhysicalLayers, image >= kPhysicalLayers); },
+                kMiniWideGroupedMoe, std::cerr);
+        }
+        if (grouped.min_rows != 0U) {
+            decoder.set_wide_grouped_decode(grouped);
+            // As strix-serve: a one-row prompt chunk or tail stays on the same tile (no packed R1 prefill row).
+            if (grouped.cuda_fixed) decoder.keep_prefill_grouped();
+            std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+            bound_grouped = grouped;
+        }
+    }
+#endif
+    // TURBO FP16 trait (off by default): rebinds the bound grouped capability.
+    if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, request.fp16, request.device); fp16.hip_fp16) {
+        const auto slot = decoder.slot_bytes();
+        decoder.set_wide_grouped_decode(fp16, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+        return fp16;
+    }
+    return bound_grouped;
 }
 
 class DeviceCliDecoder final : public serve::SerialGenerationDecoder {
@@ -110,7 +179,7 @@ public:
                      MiniTensorWeights tensor_formats = {},
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
-                     bool block_scaled_moe_decode = false, bool named_block_verify = false,
+                     bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
@@ -120,12 +189,16 @@ public:
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
-          named_block_verify_(named_block_verify), tier_(tier) {
+          served_block_verify_(served_block_verify), tier_(tier) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
-        decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
+        // The fixed CUDA FAST image binds strix-serve's arithmetic policy (a width-dependent dense band declines).
+        decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device,
+            !kMiniHipSchedule && grouped_moe.cuda_fixed
+                ? serve::ResidentArithmeticPolicy::bound(tier, false, grouped_moe.cuda_fixed_bound)
+                                                        : serve::ResidentArithmeticPolicy{});
         bind_cli_hip_grouped_moe(decoder_, grouped_moe, load.packed_decode);
 #if defined(__HIPCC__)
         decoder_.step_program_backend().bind_hip_attention_profile(tier);
@@ -148,8 +221,6 @@ public:
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
-            if (auto problem = mini_dflash_asset_problem(dflash); !problem.empty())
-                throw std::invalid_argument("--dflash " + std::string(dflash) + ": " + problem);
             dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
@@ -284,7 +355,7 @@ public:
 
     [[nodiscard]] bool admits_resident_speculation(const TokenSampler* sampler) const override {
         if ((!dflash_ && !drafter_) || !spec::resident_block_pass_requested(sampler, mini_resident_sampling_tier(tier_),
-                                                                           named_block_verify_ && can_resident_dflash()))
+                                                                           served_block_verify_ && can_resident_dflash()))
             return false;
         const bool admitted = (can_resident_dflash() || (drafter_ && !drafter_->failed())) &&
                               decoder_.admits_resident_draft_verify();
@@ -297,7 +368,7 @@ public:
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
         if (can_resident_dflash())
             return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler,
-                                        named_block_verify_);
+                                        served_block_verify_);
         return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
     }
 
@@ -399,7 +470,7 @@ private:
     std::vector<std::uint32_t> prompt_ids_;
     bool projected_bias_ = false;
     bool block_wins_ties_ = false;
-    bool named_block_verify_ = false;
+    bool served_block_verify_ = false;
     profile::Name tier_;
 };
 
@@ -422,7 +493,8 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
 
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
                      weight::WeightLoadExtent extent, weight::WeightLoadPlan& weights,
-                     const weight::WeightLoadScope& scope, std::string_view device, std::string_view product
+                     const weight::WeightLoadScope& scope, std::string_view device, std::string_view product,
+                     bool hip_moe_fp16
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      , bool step_program, bool epilogue_fusion, unsigned latency_forms
 #endif
@@ -436,9 +508,32 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     auto tensor_formats = mini_tensor_weights(options.weights, kMiniHipSchedule, device, extent, tensor_run);
     if (!options.dflash && tensor_formats.w6_draft_head)
         throw std::invalid_argument("the W6 draft head gate requires --dflash DIR");
+    const auto arithmetic = options.decode_step.enabled
+        ? serve::ResidentArithmeticPolicy::served(options.tier.profile, kMiniHipSchedule, false,
+                                                  serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced())
+        : mini_cli_arithmetic(options.tier, options.cuda_fixed_grouped_bound);
+    lowprec::GroupedDecodeCapability step_grouped;
+    if (options.decode_step.enabled) {
+        const auto caps = mini_integer::device_caps();
+        options.decode_step.require_native(caps.device == lowprec::Device::sm_120);
+        // Head / attention arithmetic is the shared served policy (tensor_formats carries
+        // head_activation / attention_activation); the step only binds the width-dependent trials.
+        tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(
+            tensor_formats.wide_bf16_head, kMiniWideBf16Head, std::cerr);
+        // The shared CUDA rule (strix-serve binds the same): `all`, or the FAST default / 1 under
+        // STRIX_CUDA_FAST_GROUPED_MOE=1; switch off and no explicit setting bind nothing.
+        const auto step_request = cli_grouped_moe_request(options.tier, false, {}, options.cuda_fixed_grouped_bound);
+        step_grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(step_request.wide,
+            step_request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), step_request.route_ok, caps,
+            kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+        if (step_program) throw std::invalid_argument("the resident decode-step gate requires the resident decoder");
+#endif
+    }
     if (!options.dflash && tensor_formats.drafter != lowprec::TensorWeight::bf16) {
         const auto* draft = options.tier.find(kMiniTensorDraft);
-        if (tensor_formats.drafter != lowprec::TensorWeight::int8_row || !draft || draft->status != profile::Status::set)
+        if (!options.decode_step.enabled && (tensor_formats.drafter != lowprec::TensorWeight::int8_row ||
+            !draft || draft->status != profile::Status::set))
             throw std::invalid_argument("the tensor draft gate requires --dflash DIR");
         tensor_formats.drafter = lowprec::TensorWeight::bf16;
     }
@@ -479,6 +574,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     const auto max_rows = std::min(options.generation.prefill_chunk, prefix_positions);
     const auto load_start = session::CliClock::now();
     MiniDecoderLevers levers;
+    serve::ResidentDensePolicy step_dense;
     auto resident = load_mini_weights(checkpoint, weights, options.tier.profile, options.weights, scope, extent, "cli",
                                      [&](MiniLowBitRows lowbit) {
         bind_startup_expert_image(options, device);
@@ -493,10 +589,16 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             mini_expert_nvfp4_policy(options.tier).value_or(weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
             mini_expert_affine4_dir(options.tier, checkpoint), false, false, mini_expert_width_trial(options.tier));
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
+        if (options.decode_step.enabled) {
+            decoder->bind_decode_step(options.decode_step);
+            decoder->set_wide_grouped_decode(step_grouped);
+            decoder->keep_prefill_grouped();
+        }
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
-        decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product);
-        bind_cli_hip_grouped_moe(*decoder, cli_grouped_moe_request(options.tier, device),
-                                 options.generation.packed_decode);
+        step_dense = decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product, arithmetic);
+        auto grouped_request = cli_grouped_moe_request(options.tier, hip_moe_fp16, device, options.cuda_fixed_grouped_bound);
+        grouped_request.step = options.decode_step.enabled;
+        bind_cli_hip_grouped_moe(*decoder, grouped_request, options.generation.packed_decode);
 #if defined(__HIPCC__)
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif
@@ -505,6 +607,29 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         return decoder;
     });
     auto& decoder = *resident;
+#if !defined(__HIPCC__)
+    const auto form = mini_kv_form(options.kv);
+    const bool host_tail = options.kv_host_tail_rows != 0U;
+    const bool row_split = serve::resident_cuda_row_split_kv(form, options.kv_paged, host_tail,
+                                                            options.decode_step.attention);
+    const auto attention = serve::resolve_resident_cuda_decode_attention(options.tier.profile, row_split,
+        options.weights.tier.env, options.decode_step.attention, &std::cerr);
+    if (options.decode_step.enabled || (mode == session::HeadGateMode::decode && attention.row_split)) {
+#if defined(STRIX_INKLING2_STEP_PROGRAM)
+        if (step_program) throw std::invalid_argument("row-split decode gate requires --step-graph or --no-step-graph");
+#endif
+        decoder.step_program_backend().bind_cuda_decode_attention(attention, row_split, 1U, positions);
+    }
+    const auto* expert_bank = options.tier.find(kMiniExpertsNvfp4);
+    const serve::ResidentDecodeStepMembers step_members{tensor_formats, form, attention.identity(),
+        mini_experts_nvfp4(options.tier) && expert_bank ? std::string_view(expert_bank->value) : "checkpoint",
+        serve::controller_fusion_enabled() ? step_dense.cuda_controller : serve::ResidentCudaControllerBand::off,
+        options.kv_paged, host_tail, options.generation.packed_decode,
+        mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend), step_grouped,
+        decoder.cohort_programs().enabled && decoder.step_program_backend().programs().cohort_step_graphs(),
+        false, options.dflash != nullptr};
+    if (options.decode_step.enabled) options.decode_step.report(std::cerr, step_members, "gate");
+#endif
     if (calibration) {
         serve::capture_expert_windows(decoder, windows, calibration, std::cerr);
         return;
@@ -607,6 +732,9 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
             routes = cli::gate_null_receipt(std::move(routes), decoder.gate_null_applications(), window.name);
         std::ofstream receipt(log);
         cli::write_gate_receipt(receipt, weights, routes);
+#if !defined(__HIPCC__)
+        if (options.decode_step.enabled) options.decode_step.report(receipt, step_members, "gate");
+#endif
         receipt.close();
         if (!receipt) throw std::runtime_error("could not write gate route receipt: " + log.string());
     }
@@ -694,7 +822,7 @@ int main(int argc, char** argv) {
     constexpr bool packed_decode_default = kMiniPackedDecodeDefault;
     if (argc < 3) {
         std::cerr << "usage: " << executable
-                  << " MODEL.safetensors (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
+                  << " MODEL_FILE_OR_DIR (TOKEN [TOKEN ...] | --prompt TEXT | --messages FILE) [--tokenizer FILE]"
                      " [--prefill-chunk N] [--packed-decode | --grouped-decode] [--generate N] [--logits FILE]"
                      " [--speculation off|auto|verify|lookup] [--dspark FILE|off] [--dflash DIR|off]"
                      " [--step-graph | --no-step-graph"
@@ -720,12 +848,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
+        const auto checkpoint = strix::weight::resolve_local_checkpoint(argv[1], kMiniCheckpointLayout).string();
         if (argc == 3 && std::string_view(argv[2]) == "--prepare-expert-nvfp4-cache") {
             const char* directory = strix::envcfg::text("STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
             if (!directory || !*directory)
                 throw std::invalid_argument("--prepare-expert-nvfp4-cache requires STRIX_MOE_EXPERTS_NVFP4_CACHE_DIR");
             MiniTextWeights source;
-            if (const auto status = source.open(argv[1]); !status) throw std::runtime_error(status.detail);
+            if (const auto status = source.open(checkpoint.c_str()); !status) throw std::runtime_error(status.detail);
             const auto plan = MiniResidentWeightPlan::make(source, {}, {}, true, nullptr, false,
                                                           strix::weight::microscaled::Nvfp4ScaleSearch::mse_optimal21);
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -769,6 +898,7 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
+        const bool hip_moe_fp16 = strix::lowprec::request_hip_grouped_fp16(options.tier, kMiniBuildBackend, std::cerr);
         const auto emit_kv = [&options](const serve::ResidentKvMode& mode) {
             strix::session::kv_precision::emit_receipt(mode.precision);
             std::cerr << "kv_layout=" << serve::resident_kv_layout_name(mode.precision, mode.paged) << '\n';
@@ -791,7 +921,7 @@ int main(int argc, char** argv) {
 #if !defined(__HIPCC__)
         if (options.forced_verify_rows) {
             if (integer.active()) throw std::invalid_argument("integer projection measurement uses --gate-mode decode");
-            cli::run_forced_verify(argv[1], options);
+            cli::run_forced_verify(checkpoint.c_str(), options);
             return 0;
         }
 #endif
@@ -822,7 +952,7 @@ int main(int argc, char** argv) {
         }
         if (speculation_policy.requested && !speculation_policy.admitted)
             options.generation.speculation = serve::CliSpeculation::off;
-        const auto resolve_weights = [&options, &weight_options, model = std::string(argv[1])](strix::weight::WeightLoadExtent extent) {
+        const auto resolve_weights = [&options, &weight_options, model = checkpoint](strix::weight::WeightLoadExtent extent) {
             auto scope = mini_weight_scope(model, options.tier.profile, weight_options, extent);
             const auto plan = resolve_mini_resident_weight_load(options.tier.profile, weight_options, scope.view(), extent);
             return ResolvedWeights{std::move(scope), plan};
@@ -850,7 +980,9 @@ int main(int argc, char** argv) {
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
-        const bool needs_resident = block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+        // The fixed CUDA FAST grouped image (STRIX_CUDA_FAST_GROUPED_MOE=1): strix-serve's route, every row resident.
+        const bool needs_resident = options.decode_step.enabled || block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+            cli::mini_cli_binds_fixed_grouped_moe(options.tier, options.cuda_fixed_grouped_bound) ||
             tensor_formats.target() || (options.gate_manifest && tensor_formats.wide_bf16_head) ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {
@@ -871,21 +1003,7 @@ int main(int argc, char** argv) {
         plain_program = route.plain_program;
         options.generation.speculation = route.speculation;
 #endif
-        // The resident route's drafter (strix/spec/drafter_source.hpp), resolved after the CUDA step route (which may
-        // turn speculation off) and alive for the whole run: --dspark FILE|off, else the model's MTP block beside the
-        // checkpoint when this run speculates (auto, greedy). A sidecar found beside the model is validated against the
-        // MTP block schema before anything is reserved for it: a file the loader would refuse is declined with its
-        // reason and the run keeps its context drafts (source absent / rejected = context drafts only); an explicit
-        // --dspark file is never declined (its loader error stands).
-        // The block-diffusion drafter first (--dflash DIR|off, else the registry's directory beside the checkpoint,
-        // models/inkling2-mini.toml [drafter.policy].block_drafter, validated against this target before anything is
-        // reserved for it; a directory it refuses is declined with its reason). When both bind, both run under the
-        // shared per-regime selector (DeviceCliDecoder::chain_arms). An explicit --dspark FILE / off excludes the
-        // registry's block drafter; --dflash off keeps the MTP sidecar alone, --dflash DIR --dspark off the block alone.
-        // The block drafter beside the checkpoint binds by default in the tiers of the model data, each with its own
-        // tie declaration (mini_block_arm, models/inkling2-mini.toml [drafter.policy.block_by_default] / block_wins_ties):
-        // on HIP, and on CUDA through its [drafter.policy.block_lead] row (the block arm leads there; mini_block_by_default).
-        // A backend without either binds the block drafter only when named, and --dflash DIR alone runs it alone.
+        // Resolve the same local drafter assets and route as the service.
         const auto block_arm = mini_block_arm(options.tier.profile);
         const bool block_by_default = mini_block_by_default(options.tier.profile, kMiniBuildBackend == "hip");
         const bool may_draft = options.generation.speculation == serve::CliSpeculation::automatic &&
@@ -898,16 +1016,23 @@ int main(int argc, char** argv) {
              .dspark = options.dspark ? std::string_view(options.dspark) : std::string_view{},
              .dspark_off = options.dspark_off,
              .speculating = may_draft,
-             .block_by_default = block_by_default},
-            argv[1], strix::inkling2::mini_dflash_asset_problem,
+             .block_by_default = block_by_default,
+             .resident_block_by_default = mini_resident_block_default(cli::kMiniHipSchedule),
+             .production_tier = mini_resident_sampling_tier(options.tier.profile),
+             .sidecar_for_scl = options.generation.scl.on && !options.generation.tokenize_file &&
+                 !options.gate_manifest && !token_sampling_enabled(options.generation.sampling)},
+            checkpoint, strix::inkling2::mini_dflash_asset_problem,
             [](const std::filesystem::path& file) {
                 return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
             });
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
-        const bool named_block_verify = strix::spec::served_block_verify_enabled(options.dflash && block_drafter.enabled());
+        const bool served_block_verify = drafters.route.resident;
+        if (mini_resident_sampling_tier(options.tier.profile))
+            if (const auto warning = strix::spec::missing_block_drafter_warning(block_drafter); !warning.empty())
+                std::cerr << warning << '\n';
         const bool resident_candidate = resident_sampling ||
-            (auto_speculation && strix::exec::resident_draft_verify_requested(named_block_verify));
+            (auto_speculation && strix::exec::resident_draft_verify_requested(served_block_verify));
         family.sampled_speculation = resident_sampling && (block_drafter.enabled() || drafter.enabled());
         const bool speculating = options.generation.speculation != serve::CliSpeculation::off;
         mini_record_verify_rows_idle(mini_verify_rows(options.tier), speculating, std::cerr);
@@ -939,16 +1064,13 @@ int main(int argc, char** argv) {
                                         loaded->plan.roles(), lowbit, mini_expert_nvfp4_policy(options.tier),
                                         mini_prompt_fp8_attention(options.tier));
                 });
-                const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
-                    loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
-                mini_record_decode_entry(options.tier, selected,
-                                         pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+                mini_record_loaded_decode_entry(options.tier, selected, weight_options, loaded->plan);
                 return decoder;
             };
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, &emit_kv, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, named_block_verify, parsed_weights = weight_options, device = early.scope.device_class,
+                       block_arm, integer, resident_candidate, served_block_verify, hip_moe_fp16, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -971,8 +1093,11 @@ int main(int argc, char** argv) {
             const auto promotion = strix::profile::promotion_scope(kMiniBuildBackend == "cuda"
                 ? mini_promotion_key_wanted() : mini_tensor_promotion_key_wanted(), product, load.checkpoint, "cli", 1U);
             const MiniPromptExecution run{product, load.positions, load.prefill_chunk, kMiniBuildBackend, &promotion};
+            const bool serial_greedy = load.speculation == serve::CliSpeculation::off && !load.scl &&
+                !token_sampling_enabled(options.generation.sampling);
             const auto lowbit_head = mini_request_lowbit_head(weight_options, device, run, load.prompt_tokens,
-                load.positions, kMiniWeightBackend == strix::weight::Backend::hip);
+                load.positions, kMiniWeightBackend == strix::weight::Backend::hip,
+                serial_greedy ? kMiniProfile : kMiniProfileWithoutSerialGate);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
             if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
@@ -988,7 +1113,7 @@ int main(int argc, char** argv) {
                                                      load.prompt_tokens, load.positions));
             const auto draft_verify_rows = strix::spec::served_block_verify_rows(
                 verify_rows, cli::kMiniHipSchedule && resident_candidate && (dflash || dspark),
-                named_block_verify, options.tier.profile != strix::profile::Name::standard);
+                served_block_verify, options.tier.profile != strix::profile::Name::standard);
             serve::ResidentKvMode effective{options.kv, options.kv_paged};
             auto decoder = load_mini_weights(load.checkpoint, loaded->plan, options.tier.profile, weight_options,
                                               loaded->scope.view(), extent, "cli", [&](MiniLowBitRows lowbit) {
@@ -1007,19 +1132,17 @@ int main(int argc, char** argv) {
                             mini_tensor_weights(options.weights, cli::kMiniHipSchedule, loaded->scope.device_class, extent, run),
                             mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                             mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
-                            block_scaled_moe_decode, named_block_verify, expert_width_route,
+                            block_scaled_moe_decode, served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
-                            cli::cli_grouped_moe_request(options.tier, loaded->scope.device_class));
+                            cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
+                                options.cuda_fixed_grouped_bound));
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });
                 return std::move(admitted.service);
             });
             if (options.kv_capacity) emit_kv(effective);
-            const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
-                                       loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
-            mini_record_decode_entry(options.tier, lowbit_head,
-                                     pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
+            mini_record_loaded_decode_entry(options.tier, lowbit_head, weight_options, loaded->plan);
             return decoder;
         };
         // The rows the decoder was loaded with once the shared load fell back (strix-prefill-chunk line): a second load
@@ -1058,6 +1181,9 @@ int main(int argc, char** argv) {
             if (options.generation.speculation != serve::CliSpeculation::off) {
                 std::cerr << strix::spec::drafter_receipt("resident", drafter) << '\n';
                 std::cerr << strix::spec::drafter_receipt("resident-block", block_drafter) << '\n';
+                if (block_drafter.enabled())
+                    std::cerr << "DFlash singleton route "
+                              << (resident_candidate ? "resident" : "chain") << '\n';
             }
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
             if (!route.speculation_reason.empty())
@@ -1077,8 +1203,8 @@ int main(int argc, char** argv) {
                 std::cerr << strix::weight::weight_load_scope_receipt(scope.view()) << '\n';
         };
         if (options.gate_manifest) {
-            cli::run_gate(argv[1], options, gate_windows, gate_extent, weights, early.scope.view(), early.scope.device_class,
-                          early.scope.cost_device
+            cli::run_gate(checkpoint.c_str(), options, gate_windows, gate_extent, weights, early.scope.view(), early.scope.device_class,
+                          early.scope.cost_device, hip_moe_fp16
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                           , step_program, program_options.epilogue_fusion, program_options.latency_forms
 #endif
@@ -1087,7 +1213,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (options.generation.tokenize_file) cli::write_profile(options.tier, std::cerr, true);
-        serve::run_serial_generation(argv[1], std::move(options.generation), family, std::cout, write_profile);
+        serve::run_serial_generation(checkpoint.c_str(), std::move(options.generation), family, std::cout, write_profile);
     } catch (const std::exception& error) {
         std::cerr << "Inkling 2 Mini " << backend << ": " << error.what() << '\n';
         return 1;

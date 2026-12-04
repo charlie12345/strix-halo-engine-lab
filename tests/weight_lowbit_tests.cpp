@@ -784,6 +784,38 @@ void check_lowbit_policies() {
               wei::find_weight_load_policy("weights.head.sp4t@1") == &wei::kHeadSP4TPolicy &&
               wei::find_weight_load_policy("weights.attention_head.sp4@1") == &wei::kAttentionHeadSP4Policy,
           "SP4 keys find their shared rows");
+    // Attention scope rows: same pack format, a subset of the attention + head arm's roles; one load identity each.
+    using R = wei::Role;
+    check(wei::find_weight_load_policy("weights.attention.sp4t@1") == &wei::kAttentionSP4TPolicy &&
+              wei::find_weight_load_policy("weights.attention_value_head.sp4t@1") == &wei::kAttentionValueHeadSP4TPolicy &&
+              wei::find_weight_load_policy("weights.attention_local_head.sp4t@1") == &wei::kAttentionLocalHeadSP4TPolicy,
+          "SP4 scope keys find their shared rows");
+    check(wei::kAttentionSP4TPolicy.head_target() == wei::kBf16WeightStorage &&
+              wei::kAttentionSP4TPolicy.target == wei::kSP4TWeightStorage && wei::kAttentionSP4TPolicy.scope.full(),
+          "attention-only SP4 keeps the head BF16");
+    for (const auto* policy : {&wei::kAttentionValueHeadSP4TPolicy, &wei::kAttentionLocalHeadSP4TPolicy})
+        check(policy->head_target() == wei::kSP4TWeightStorage && policy->target == wei::kSP4TWeightStorage &&
+                  policy->gate_target() == wei::kBf16WeightStorage && !policy->scope.full(),
+              "scoped SP4 rows keep the SP4 head and a partial attention scope");
+    for (const auto* policy : wei::kWeightLoadPolicies)
+        check(policy == &wei::kAttentionValueHeadSP4TPolicy || policy == &wei::kAttentionLocalHeadSP4TPolicy ||
+                  policy->scope.full(),
+              "every other shared row covers every attention role and layer (bits of existing arms unchanged)");
+    const auto vo = wei::kAttentionValueHeadSP4TPolicy.scope;
+    check(!vo.covers(R::attention_q, false) && !vo.covers(R::attention_k, true) && vo.covers(R::attention_v, true) &&
+              vo.covers(R::attention_o, false) && vo.covers(R::auxiliary, true),
+          "value-path scope: query/key BF16, value/output SP4 in every layer");
+    const auto local = wei::kAttentionLocalHeadSP4TPolicy.scope;
+    for (const auto role : {R::attention_q, R::attention_k, R::attention_v, R::attention_o, R::auxiliary})
+        check(local.covers(role, false) && !local.covers(role, true), "local scope: every role, local layers only");
+    const wei::RoleStorage roles{wei::kSP4TWeightStorage, wei::kSP4TWeightStorage, wei::kBf16WeightStorage, local};
+    check(roles.attention_role(R::attention_q, false) == wei::kSP4TWeightStorage &&
+              roles.attention_role(R::attention_q, true) == wei::kBf16WeightStorage &&
+              roles.attention_role(R::auxiliary, false, true) == wei::kBf16WeightStorage,
+          "role storage applies the scope (gate role reads the gate storage)");
+    const auto plan = resolve(wei::kAttentionLocalHeadSP4TPolicy, strix::profile::Name::fast, sp4t);
+    check(plan.roles().scope == local && plan.storage == wei::kSP4TWeightStorage,
+          "an admitted scoped plan carries its scope to the resident roles");
 }
 
 

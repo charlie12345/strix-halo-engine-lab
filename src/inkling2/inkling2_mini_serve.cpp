@@ -1,9 +1,13 @@
+#include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
+#include "inkling2_mini_drafters.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
 
 #include "core/gemv_rows.hpp"
+#include "serve/resident_attention_layout.hpp"
+#include "strix/serve/async_decode.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/startup_phases.hpp"
@@ -13,6 +17,7 @@
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/model_sampling.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
 #include <algorithm>
@@ -60,7 +65,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
-        if (name == "--dspark") throw std::invalid_argument("Inkling serving does not support --dspark");
         const auto next = [&]() -> const std::string& {
             if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
             return args[i];
@@ -117,8 +121,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--kv-host-tail")
             out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
         else if (name == "--dflash") {
-            if (value.empty()) throw std::invalid_argument("Inkling --dflash requires a directory");
-            out.dflash = value;
+            out.dflash_off = spec::drafter_option_off(name, value);
+            out.dflash = out.dflash_off ? std::string{} : value;
+        } else if (name == "--dspark") {
+            out.dspark_off = spec::drafter_option_off(name, value);
+            out.dspark = out.dspark_off ? std::string{} : value;
         } else if (name == "--speculation") {
             if (value != "off" && value != "auto") throw std::invalid_argument("Inkling --speculation must be off or auto");
             explicit_speculation = value == "auto";
@@ -126,39 +133,64 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else throw std::invalid_argument("unknown Inkling argument " + std::string(name));
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
+    out.weight_options.tier.backend = resolved.backend;
+    if (!out.weight_options.tier.profile)
+        out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
+    out.decode_step = serve::ResidentDecodeStepPlan::resolve(*out.weight_options.tier.profile,
+        resolved.backend == "cuda", out.weight_options.tier.env);
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
+    // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
+    const unsigned configured_lanes =
+        out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
     if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
-        const auto slots = out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
-        out.packed_decode_flag = mini_packed_decode_for_slots(resolved.backend == "hip", slots);
+        out.packed_decode_flag =
+            out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
         out.grouped_decode_flag = !out.packed_decode_flag;
     }
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
         profile::request_variant(kMiniProfile, out.weight_options.tier, kMiniPackedVariant, profile::VariantOrigin::serve);
     }
-    out.weight_options.tier.backend = resolved.backend;
-    if (!out.weight_options.tier.profile)
-        out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
-    const auto resolution = resolve_mini_profile(out.weight_options, true);
+    out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
+        kMiniDecodeStepSettings, &std::cerr);
+    auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    // STRIX_SERVE_FIXED_ROUND: bound with the backend fact before any switch it implies is read (receipt when set).
+    (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
-    out.sp4_cohort = serve::sp4_batch_dense_policy(resolution,
+    out.sp4_batch_requested = serve::live_sp4_batch_requested(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request);
+    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request,
+                                out.decode_step.paged_default(kv_request));
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
+    out.decode_step.bind_kv(out.kv, out.kv_paged);
     out.kv_capacity = mini_kv_capacity_candidate(resolved.backend, out.tier, kv_request);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
+    // STRIX_CUDA_FAST_GROUPED_MOE=1, or unset in a winning regime (CUDA FAST): the resolution holds `all` from here on
+    // (receipts, fingerprint, the cohort binding); the command line rewrites its resolution with the same function.
+    // The regime is the startup speculation decision (the same pure rule as below; the low-bit head arm, explicit
+    // only, may still decline speculation later: then the bound image stays, a receipt says so) and the lanes.
+    const bool regime_speculation =
+        !no_mtp && !session::speculation_environment_requested_off() &&
+        mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
+                                explicit_speculation.has_value(), mini_lowbit_turbo(resolution)).admitted;
+    out.cuda_fixed_grouped_bound = mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda",
+        out.grouped_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
+    out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
+    if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=all requires CUDA SM120");
     out.hip_register_moe = mini_hip_register_grouped_moe(resolution);
+    out.hip_moe_fp16 = lowprec::request_hip_grouped_fp16(resolution, resolved.backend, std::cerr);
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
@@ -187,7 +219,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
     out.controller_one_plane = mini_controller_one_plane(resolution);
     out.dense_a4w4 = mini_dense_a4w4(resolution);
-    if (out.checkpoint.empty()) throw std::invalid_argument("Inkling requires --checkpoint FILE");
+    out.checkpoint = weight::resolve_local_checkpoint(out.checkpoint, kMiniCheckpointLayout, selection.root).string();
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();
     if (out.context < 3U) throw std::invalid_argument("Inkling context must hold a prompt and a reply");
@@ -211,6 +243,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.weight_options.lowbit_turbo = out.speculation_policy.lowbit;
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
+    using GroupedMode = serve::ResidentArithmeticPolicy::CudaFixedGroupedMode;
+    if (resolved.backend == "cuda" && profile::includes_fast(out.tier) && out.speculation != regime_speculation &&
+        serve::ResidentArithmeticPolicy::cuda_fixed_grouped_mode() == GroupedMode::regime)
+        std::cerr << "strix-cuda-grouped-moe/v1 note: the MoE image was chosen for speculation="
+                  << (regime_speculation ? "on" : "off") << ", admitted speculation=" << (out.speculation ? "on" : "off")
+                  << " (the image stays: one identity per process)\n";
     out.probe_loss = mini_probe_loss(resolved.backend == "hip");
     mini_record_verify_rows_idle(mini_verify_rows(resolution), out.speculation, std::cerr);
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);
@@ -315,25 +353,40 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), full_round_depth);
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
-        hip && windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo), kMiniProbeDrafts);
+        hip && windows && profile::includes_fast(opt.tier), kMiniProbeDrafts);
     config.lane_speculation.batch_verify = mixed_rounds;
+    // TURBO nests FAST: without the depth prices and the startup calibration the lane selector loses its priced plain
+    // arm and steady probes (spec::LaneSpeculator::build_arms), so TURBO C1 drafted below FAST on the same target.
+    const bool fast_family = profile::includes_fast(opt.tier);
     serve::bind_lane_depth_costs(config.lane_speculation,
-        windows && opt.tier == profile::Name::fast && (!mixed_rounds || native_drafts || device.scalar_depth_calibration),
+        windows && fast_family && (!mixed_rounds || native_drafts || device.scalar_depth_calibration),
         hip ? &config.prior : nullptr);
-    config.lane_speculation.startup_depth_calibration = device.scalar_depth_calibration;
+    if (fast_family)
+        config.lane_speculation.startup_depth_calibration = device.scalar_depth_calibration;
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round,
         serve::cheap_mixed_verify(opt.tier));
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
+    // HIP FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard.
+    // CUDA keeps the price per width without a floor (mini_served_speculation_floor, RTX receipts 12-04).
+    config.speculation_floor = mini_served_speculation_floor(hip, windows, opt.tier);
+    // CUDA keeps the fixed cohort plan (one target row per lane above one lane): zero-flag FAST without it drafted at
+    // every width and lost C8 -25 % / C32 -33 % against the plan (RTX receipts 12-04, ids equal). HIP drafts at the
+    // floor at every width (its rows hold without the plan).
+    config.fixed_cohort_plan = !hip;
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;
     config.exact_schedule = opt.tier == profile::Name::standard;
-    config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
+    config.width_dependent_mixed_arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, hip).width_dependent_mixed_kind();
+    config.deterministic_mixed_rounds = mixed_rounds && fast_family;
+    config.admission_first_drafts = lane_policy.admission_first;
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
-    if (mixed_rounds && serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast())
+    const bool wide_verify = backend.wide_verify_plan().rows != 0U;
+    if (wide_verify) config.wide_verify_calibration = device.scalar_depth_calibration;
+    if (mixed_rounds && (wide_verify || serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fixed_family()))
         config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {
         config.context_draft = native_drafts;
@@ -496,6 +549,30 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
         [backends](const auto& selection, std::ostream& out) {
             const auto resolved = resolve(selection, backends);
             const auto& opt = resolved.options;
+            if (opt.decode_step.enabled) {
+                const auto tier = resolve_mini_weight_profile(opt.weight_options, opt.weight_options.tier);
+                auto tensors = mini_tensor_weights(tier, false);
+                const auto form = mini_kv_form(opt.kv);
+                const bool tail = opt.kv_host_tail_rows != 0U;
+                const bool row_split = serve::resident_cuda_row_split_kv(form, opt.kv_paged, tail,
+                                                                       opt.decode_step.attention);
+                const auto attention = serve::resolve_resident_cuda_decode_attention(opt.tier, row_split,
+                    opt.weight_options.tier.env, opt.decode_step.attention, &out);
+                const auto* experts = tier.find(kMiniExpertsNvfp4);
+                const auto controller = serve::controller_fusion_enabled()
+                    ? opt.decode_step.controller_band(serve::resident_cuda_controller_band())
+                    : serve::ResidentCudaControllerBand::off;
+                const bool graphs = opt.decode_step.target_graphs(exec::resolve_cohort_programs().enabled &&
+                    serve::forward_graphs_enabled() && !tail && (!opt.kv_paged || serve::resident_kv_windows_supported(form, true, false)));
+                const bool advance = opt.decode_step.async_output(serve::decode_advance_enabled() && !tail &&
+                    (!opt.kv_paged || serve::extended_decode_advance_enabled()));
+                opt.decode_step.report(out, {tensors, form, attention.identity(), opt.experts_nvfp4 && experts
+                        ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
+                    opt.packed_decode_flag, opt.block_scaled_moe_decode,
+                    opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
+                        opt.cuda_fixed_grouped_moe)
+                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
+            }
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';
             if (opt.kv_host_tail_rows != 0U)
@@ -505,7 +582,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
                 << " chunk_slot_floor " << mini_serve_geometry(opt).chunk_slot_floor
                 << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
-                << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
+                << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt)
+                << " checkpoint " << opt.checkpoint;
             if (opt.conversation_cache_bytes != 0U)
                 out << " conversation_cache_bytes " << opt.conversation_cache_bytes;
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
@@ -518,19 +596,21 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
-                    << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
+                    << " wide_moe_requested " << (opt.cuda_fixed_grouped_moe ? lowprec::kCudaFixedGroupedBf16DecodeIdentity
+                                                  : opt.wide_grouped_moe ? std::string_view("on") : std::string_view("off"));
+            if (opt.hip_moe_fp16)
+                out << " hip_moe_requested " << lowprec::kHipGroupedFp16DecodeIdentity;
             if (opt.hip_register_moe)
                 out << " wide_moe_requested " << lowprec::kHipGroupedBf16DecodeIdentity << " wide_moe_schedule_requested histogram";
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);
             const bool sp4_pending = backend == weight::Backend::hip && std::ranges::any_of(kMiniLadder, [&](const auto& row) {
                 if (row.lever != kMiniLowBitHead) return false;
-                const auto sp4_extent = mini_serve_weight_extent(opt, mini_serve_lane_rows(opt));
-                // A hypothetical listed device can make inspection pending. The native load checks the actual product
-                // and pack before it reports an applied image.
-                const auto selected = mini_serve_decode_weights(opt, row.device, sp4_extent,
-                           {row.device, opt.context, opt.prefill_rows, "hip"}, true,
-                           serve::request_weight_routing_enabled());
-                return selected.options.governed_sp4 || selected.options.governed_head;
+                auto weights = opt.weight_options;
+                // The native load checks the actual product and pack for applicable cohort receipts.
+                (void)mini_serve_decode_weights(weights, row.device, {opt.context, capacity.slots},
+                                               {row.device, opt.context, opt.prefill_rows, "hip"}, true,
+                                               mini_serve_compact_head_leg(opt, extent.lanes));
+                return weights.governed_sp4 || weights.governed_head;
             });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
                 (sp4_pending || (opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
@@ -568,6 +648,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             });
         }
     };
+    factory.asset_option = "--checkpoint";
     factory.serves_cuda = serves_cuda;  // the CUDA backend runs in process, not through the shell launcher
     factories.install("inkling2", std::move(factory));
 }

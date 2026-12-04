@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/cohort_host_timing.hpp"
 #include "strix/device/runtime.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -76,6 +77,7 @@ public:
 
     [[nodiscard]] std::span<const std::uint32_t> receive() {
         if (count_ == 0U) throw std::logic_error("decode mailbox has no pending reply");
+        const CohortHostTimingScope::ReplyWait timing(true);
         device::native::check(STRIX_MAILBOX_RT(EventSynchronize)(done_), "receive decode copy");
         const std::span<const std::uint32_t> result{static_cast<const std::uint32_t*>(host_), count_};
         count_ = 0U;

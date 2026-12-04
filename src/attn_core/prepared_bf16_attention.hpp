@@ -288,7 +288,8 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
         // A request can move between a singleton submission and a cohort.
         // On this trial, both use packed flash below the same live crossover.
-        const bool filter_short = wmma.enabled && device_position && args.rows == 1U;
+        const bool filter_short = wmma.enabled && (device_position ||
+            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window)));
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
                                                       workspace.data(), lane_ws, wmma, filter_short);
     }
@@ -758,7 +759,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         const auto rest = lanes.subspan(begin);
         const auto remaining = static_cast<unsigned>(rest.size());
         const auto continues = [&](unsigned i) { return PreparedBf16LaneTable::shares_window(rest[i - 1U], rest[i]); };
-        const auto count = may_pack ? hip_decode_wmma_chunk(step, remaining, continues) : std::min(step, remaining);
+        const auto count = may_pack && !wmma.row_schedule ? hip_decode_wmma_chunk(step, remaining, continues) : std::min(step, remaining);
         const auto chunk = rest.first(count);
         PreparedBf16LaneTable table{};
         attn_core::cache_rows::LaneStores stores{};
@@ -852,7 +853,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             const auto continues = [&](unsigned i) {
                 return PreparedPagedLaneTable<grouped::LaneBlock>::shares_window(rest[i - 1U], rest[i]);
             };
-            const auto width = may_pack ? hip_decode_wmma_chunk(capacity, count - first, continues) :
+            const auto width = may_pack && !wmma.row_schedule ? hip_decode_wmma_chunk(capacity, count - first, continues) :
                 std::min(capacity, count - first);
             unsigned splits = 1U;
             const auto chunk = rest.first(width);

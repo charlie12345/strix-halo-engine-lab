@@ -17,12 +17,14 @@
 // - Admission hooks: named sessions, oversize prompts and unagreed sampling are refused; prepare sets context_tokens.
 #include "strix/serve/proposal_depth.hpp"
 #include "minimax/serve/minimax_cohort.hpp"
+#include "minimax/serve/minimax_dspark_policy.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -40,6 +42,8 @@ namespace sv = strix::serve;
 namespace sd = strix::dist;
 namespace mc = strix::minimax::serve::cohort;
 namespace mm = strix::minimax::engine;
+namespace ms = strix::minimax::serve;
+namespace ds = strix::minimax::dspark;
 
 namespace {
 int failures = 0;
@@ -49,6 +53,29 @@ void check(bool value, const std::string& label) {
         std::cerr << "FAIL: " << label << '\n';
     }
 }
+
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* prior = std::getenv(name)) previous_ = prior;
+        set(value);
+    }
+    ~ScopedEnv() { set(previous_ ? previous_->c_str() : nullptr); }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+
+private:
+    void set(const char* value) const {
+#ifdef _WIN32
+        _putenv_s(name_, value ? value : "");
+#else
+        if (value) setenv(name_, value, 1);
+        else unsetenv(name_);
+#endif
+    }
+    const char* name_;
+    std::optional<std::string> previous_;
+};
 
 // Two-sided in-process exchange (Engine::exchange_bytes between the ranks): each side posts its message and takes
 // the peer's; different sizes fail as a broken pair would.
@@ -361,7 +388,7 @@ void collect(sv::CohortDecoder& decoder, std::vector<sv::CohortResult>& results)
 // Both ranks through the production assembly (make_lead / follow) over one pipe.
 void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Options& options, bool windows = false,
               unsigned group_width = 0, bool slot_owner = false, bool sample_greedy_logits = false,
-              bool group_requested = false, bool rolling = false) {
+              std::optional<std::uint32_t> lane_spec_cap = std::nullopt) {
     const std::uint64_t cap = options.capacity;
     Pipe pipe;
     const auto slots = options.lane_spec == sv::PairLaneSpec::legacy ? kSlots : static_cast<std::uint32_t>(reqs.size());
@@ -381,10 +408,7 @@ void run_pair(Run& run, const std::vector<sv::CohortRequest>& reqs, const mc::Op
     });
     try {
         auto lead = mc::make_lead(run.rank0, run.rank0, slots, options);
-        auto config = mc::config(cap, windows, slots, options.lane_spec);
-        if (group_requested) config.prompt_group.explicit_mode = true;
-        config.rolling_prefill = rolling;
-        if (rolling) config.unified_token_budget = true;
+        auto config = mc::config(cap, windows, slots, options.lane_spec, options.step_rows, lane_spec_cap);
         if (options.lane_spec != sv::PairLaneSpec::legacy) config.context_draft = false;
         sv::CohortDecoder decoder(*lead.replica, std::move(config));
         for (const auto& r : reqs) decoder.submit(r);
@@ -448,6 +472,40 @@ void wide_pair_drafts() {
                   band + ": lane " + std::to_string(r.id) + " ids == solo in both arms");
         }
     }
+}
+
+void pair_lane_regime() {
+    constexpr std::uint64_t capacity = 256;
+    const ScopedEnv live_limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", nullptr);
+    const auto legacy = mc::config(capacity, true, 4U);
+    check(legacy.max_draft_by_live == std::vector<std::uint32_t>{legacy.max_draft, legacy.max_draft, 0U} &&
+          !legacy.exact_schedule, "unset uses the incumbent MiniMax schedule");
+    const auto opt_in = [](const char* name) -> const char* {
+        return std::string_view(name) == sv::kPairLaneSpecRegimeEnv ? "1" : nullptr;
+    };
+    for (const auto n : {2U, 4U}) {
+        auto reqs = requests(n, 0U, false);
+        for (auto& r : reqs) {
+            r.traits = {1U};
+            r.max_tokens = 24U;
+        }
+        const auto policy = ms::pair_draft_policy(opt_in, n, ds::Mode::on, ds::Prior::structural_v1, true);
+        auto options = opts(capacity, false, policy.inflight, true);
+        options.lane_spec = policy.lanes.mode;
+        Run on;
+        run_pair(on, reqs, options, true, 0U, false, false, 2U);
+        check(policy.lanes.regime && on.follower_error.empty() && on.rank0.trace == on.rank1.trace,
+              "opt-in shared lane regime follows the same pair program on both ranks");
+        check(n == 2U ? on.rank0.largest_draft_batch == 2U : on.rank0.largest_draft_batch == 0U,
+              "configured cap buys packed proposals at C2 and leaves C4 plain");
+        check(on.results.size() == reqs.size(), "shared lane regime finishes all lanes");
+        for (std::size_t i = 0; i < on.results.size(); ++i)
+            check(on.results[i].ids == solo_greedy(reqs[i], capacity), "lane regime keeps solo IDs");
+    }
+    const ScopedEnv override_cap("STRIX_SERVE_LANE_SPEC_MAX_LIVE", "1");
+    const auto capped = mc::config(capacity, true, 4U, sv::PairLaneSpec::speculate, mc::kStepRows, 2U);
+    check(capped.exact_schedule && capped.max_draft_by_live.size() == 2U && capped.max_draft_by_live.back() == 0U,
+          "the shared live-width environment override takes precedence over the binding parameter");
 }
 
 void wide_score_rows() {
@@ -929,7 +987,9 @@ void pair_grouped() {
         options.lane_spec = sv::PairLaneSpec::plain;
         for (bool rolling : {false, true}) {
             Run burst;
-            run_pair(burst, reqs, options, false, 4U, false, false, true, rolling);
+            const ScopedEnv groups("STRIX_SERVE_PREFILL_GROUP", "auto");
+            const ScopedEnv rolling_flag("STRIX_SERVE_ROLLING_PREFILL", rolling ? "1" : "0");
+            run_pair(burst, reqs, options, false, 4U);
             const auto expected = rolling ? std::vector<std::uint32_t>{4U, 4U} : std::vector<std::uint32_t>{8U};
             check(burst.follower_error.empty() && burst.rank0.trace == burst.rank1.trace &&
                   burst.rank0.groups == expected, "MiniMax C8 rolling dispatches at most one unit of four per call");
@@ -937,6 +997,26 @@ void pair_grouped() {
             for (std::size_t i = 0; i < std::min(reqs.size(), burst.results.size()); ++i)
                 check(burst.results[i].error.empty() && burst.results[i].ids == solo_greedy(reqs[i], 256),
                       "MiniMax opt-in C8 keeps the solo IDs");
+        }
+    }
+    {
+        const auto reqs = requests(8U, 0U, false);
+        const ScopedEnv mode("STRIX_SERVE_PREFILL_GROUP", "auto");
+        const ScopedEnv members("STRIX_SERVE_PREFILL_GROUP_MEMBERS", "3");
+        const ScopedEnv rolling("STRIX_SERVE_ROLLING_PREFILL", "0");
+        for (const bool burst : {false, true}) {
+            const ScopedEnv option("STRIX_SERVE_BURST_ADMISSION", burst ? "1" : "0");
+            Run run;
+            run_pair(run, reqs, opts(256U, false), false, 4U);
+            const auto first_step = std::ranges::find_if(run.rank0.trace, [](const auto& call) { return call[0] == 'S'; });
+            const auto groups_before_decode = std::count_if(run.rank0.trace.begin(), first_step,
+                [](const auto& call) { return call[0] == 'G'; });
+            check(first_step != run.rank0.trace.end() && (burst ? groups_before_decode == 3 : groups_before_decode < 3),
+                  "all-arrived C8 burst opens every group before its first decode step");
+            check(run.rank1.trace == run.rank0.trace && run.results.size() == reqs.size(),
+                  "C8 burst produces matching pair calls and completes every lane");
+            for (std::size_t i = 0; i < run.results.size(); ++i)
+                check(run.results[i].ids == solo_greedy(reqs[i], 256U), "C8 burst keeps solo IDs");
         }
     }
     {  // sampled lanes read their member row: the same ids as the ungrouped route
@@ -952,12 +1032,25 @@ void pair_grouped() {
         check(grouped.rank1.trace == grouped.rank0.trace, "pair grouped sampled: rank 1 makes rank 0's calls");
     }
     {  // drafter: one live context at most (the default) groups and retires every context; two offer no groups
+        const ScopedEnv requested("STRIX_SERVE_PREFILL_GROUP", "auto");
         const auto reqs = requests(4, 0U, false);
         Run one, two;
-        run_pair(one, reqs, opts(256, false, 1U), false, 4U);
-        run_pair(two, reqs, opts(256, false, 2U), false, 4U);
+        for (const bool capped : {false, true}) {
+            const auto env = [capped](const char* name) -> const char* {
+                const std::string_view key(name);
+                if (key == "STRIX_MM_SERVE_DSPARK_INFLIGHT") return "2";
+                if (key == sv::kDrafterInflightEnv) return capped ? "1" : "0";
+                return nullptr;
+            };
+            const auto policy = ms::pair_draft_policy(env, 4U, ds::Mode::on, ds::Prior::structural_v1, true);
+            check(policy.cap_refusal == nullptr && policy.inflight == (capped ? 1U : 2U), "drafter cap bounds the two-rank context count");
+            run_pair(capped ? one : two, reqs, opts(256, false, policy.inflight), false, 4U);
+        }
         check(!one.rank0.groups.empty(), "pair grouped drafter 1: grouped");
         check(two.rank0.groups.empty(), "pair grouped drafter 2: no groups (contexts may live on two lanes)");
+        check(std::ranges::any_of(strix::profile::process_declines().snapshot(), [](const auto& decline) {
+            return decline.lever == "STRIX_SERVE_PREFILL_GROUP" && decline.reason == "minimax: drafter contexts on >= 2 lanes";
+        }), "explicit grouping refused for two retained contexts emits a decline receipt");
         for (std::size_t i = 0; i < std::min<std::size_t>(4U, one.results.size()); ++i)
             check(one.results[i].ids == solo_greedy(reqs[i], 256), "pair grouped drafter 1: ids == solo");
         check(one.rank1.trace == one.rank0.trace && !one.rank0.mismatch, "pair grouped drafter 1: ranks agree");
@@ -1013,6 +1106,9 @@ void decoder_contract() {
     check(decoder.prefill_group_capacity().members == 0U, "decoder: no engine unit, no groups");
     engine.width = 4U;
     const auto capacity = decoder.prefill_group_capacity();
+    const auto physical = capacity.single_pass();
+    check(physical.members == 2U && physical.rows == 2U * engine.member_rows,
+          "the scheduler receives the native row and member limits for one physical pass");
     check(capacity.members == 2U && capacity.passes == 1U,
           "decoder: group capacity = the lanes, units of the engine width");
     check(capacity.for_schedule(false, true).burst_rows == 0U &&
@@ -1052,6 +1148,7 @@ void default_route_by_slots() {
 
 int main() {
     wide_target();
+    pair_lane_regime();
     wide_score_rows();
     default_route_by_slots();
     decoder_contract();

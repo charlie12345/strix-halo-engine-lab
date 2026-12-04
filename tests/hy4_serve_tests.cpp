@@ -6,6 +6,8 @@
 #include "hy4/hy4_speculation.hpp"
 #include "hy4/serve/session_service.hpp"
 #include "strix/hy4/profile_options.hpp"
+#include "strix/env_arms.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/model_family_registry.hpp"
 #include "strix/serve/engine.hpp"
@@ -65,6 +67,53 @@ struct ByteTokenizer final : sv::ApiTokenizer {
 const char* kTools =
     R"([{"type":"function","function":{"name":"get_weather","description":"Weather of a city","parameters":{"type":"object",)"
     R"("properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"]}}}])";
+
+void mixed_round_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("off:STRIX_SERVE_MIXED_ROUNDS=0+STRIX_SERVE_MIXED_ROW_COST=0+"
+        "STRIX_HY4_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
+        "STRIX_HY4_ROUND_PROPOSER=1;family:STRIX_HY4_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
+    env::apply(arms, arms.arms[2]);
+    for (std::size_t i = 0; i < 3U; ++i) env::set_env(arms.arms[0].kv[i].first, std::nullopt);
+    const auto schedule = h::layer_pair_schedule({}, true);
+    sv::validate_prompt_pieces(schedule, {1U, 0U}, schedule.prompt_slice);
+    check(schedule.prompt_slice == 8U && schedule.prompt_slice_decoding == 0U &&
+              schedule.forward_prompts && schedule.burst_admission,
+          "the paired producer's ordinary eight-row pass is a valid unsplit prompt binding");
+    const h::PackFacts mtp{.next_token_block = true};
+    const std::vector<std::string> args{"--slots", "8", "--profile", "exact"};
+    const auto baseline = h::effective_config(h::parse_options(args), mtp).dump();
+    env::apply(arms, arms.arms[0]);
+    check(h::effective_config(h::parse_options(args), mtp).dump() == baseline,
+          "mixed rounds off has byte-identical Hy4 config");
+    env::apply(arms, arms.arms[1]);
+    const auto options = h::parse_options(args);
+    sv::CohortConfig incumbent;
+    incumbent.lane_speculation.enabled = true;
+    incumbent.max_draft = 7U;
+    auto config = incumbent;
+    declines.clear();
+    check(options.lane_speculation &&
+              sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots, false) &&
+              config.lane_speculation.batch_verify && config.price_mixed_rows &&
+              sv::max_draft_for_live(config, 4U) == 7U && sv::max_draft_for_live(config, 8U) == 0U,
+          "Hy4 admits shared mixed row pricing and batched MTP in the supported live regime");
+    config = incumbent;
+    check(!sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots, true,
+              nullptr, "hy4-mtp-weights-unavailable") && !config.price_mixed_rows,
+          "missing MTP and EXACT timing policy decline independently");
+    config = incumbent;
+    check(!sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots, true,
+              "hy4-layer-pair-no-drafter") && !config.lane_speculation.batch_verify,
+          "Hy4 pair refusal keeps the incumbent verification geometry");
+    const auto rows = declines.snapshot();
+    check(std::ranges::any_of(rows, [](const auto& row) { return row.reason == "hy4-layer-pair-no-drafter"; }) &&
+              std::ranges::any_of(rows, [](const auto& row) { return row.reason == "hy4-mtp-weights-unavailable"; }),
+          "both Hy4 capability refusals are published");
+    env::restore(arms);
+    declines.clear();
+}
 
 void option_tests() {
     const std::vector<std::string> args{"--gguf", "p.gguf", "--ctx", "8192", "--max-tokens", "512", "--model-id", "hy"};
@@ -403,6 +452,7 @@ int main(int argc, char** argv) {
         check(argc == 2, "source fixture root passed");
         if (argc == 2) placement_tests(argv[1]);
         option_tests();
+        mixed_round_binding();
         shell_tests(root);
         request_tests();
         admission_tests();

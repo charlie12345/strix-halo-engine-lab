@@ -7,6 +7,8 @@
 // with pair::cohort_config) on a host pair-slot fixture, with and without lone-lane speculation.
 #include "ernie/serve/session_service.hpp"
 #include "strix/ernie/pair_speculation.hpp"
+#include "strix/env_arms.hpp"
+#include "strix/profile/decline.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -280,6 +282,40 @@ std::vector<std::uint32_t> served_ids(const std::vector<std::uint32_t>& prompt, 
     return all.empty() ? std::vector<std::uint32_t>{} : all[0];
 }
 
+void mixed_round_binding() {
+    namespace env = strix::env_arms;
+    auto& declines = strix::profile::process_declines();
+    const auto arms = env::parse("off:STRIX_SERVE_MIXED_ROUNDS=0+STRIX_SERVE_MIXED_ROW_COST=0+"
+        "STRIX_ERNIE_ROUND_PROPOSER=0;on:STRIX_SERVE_MIXED_ROUNDS=1+STRIX_SERVE_MIXED_ROW_COST=1+"
+        "STRIX_ERNIE_ROUND_PROPOSER=1;family:STRIX_ERNIE_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
+    env::apply(arms, arms.arms[2]);
+    for (std::size_t i = 0; i < 3U; ++i) env::set_env(arms.arms[0].kv[i].first, std::nullopt);
+    const std::vector<std::string> args{"--slots", "8", "--draft", "auto"};
+    const auto baseline = e::effective_config(e::parse_options(args)).dump();
+    env::apply(arms, arms.arms[0]);
+    check(e::effective_config(e::parse_options(args)).dump() == baseline,
+          "mixed rounds off has byte-identical ERNIE config");
+    env::apply(arms, arms.arms[1]);
+    for (const auto world : {1U, 2U}) {
+        auto launch = args;
+        launch.insert(launch.end(), {"--world", std::to_string(world)});
+        const auto options = e::parse_options(launch);
+        auto config = pr::cohort_config(options.pair.context, "auto", 3U, options.slots, options.lane_speculation);
+        declines.clear();
+        const bool batch = sv::bind_served_mixed_rounds(config, options.mixed_rounds, options.slots, world == 1U,
+            nullptr, world == 1U ? "dspark-serial-proposal-executor" : "dspark-serial-pair-proposal-executor");
+        check(options.lane_speculation && config.lane_speculation.batch_verify && !batch &&
+                  sv::max_draft_for_live(config, 4U) == 3U && sv::max_draft_for_live(config, 5U) == 0U,
+              "mixed verify admits four live lanes and refuses a nonexistent DSpark proposal batch");
+        check(config.price_mixed_rows == (world == 2U), "EXACT refuses measured row prices and FAST admits them");
+        const auto rows = declines.snapshot();
+        check(rows.size() == (world == 1U ? 2U : 1U) && rows.back().lever == "STRIX_ERNIE_ROUND_PROPOSER",
+              "unsupported requests publish their decline");
+    }
+    env::restore(arms);
+    declines.clear();
+}
+
 void parity_tests() {
     const std::vector<std::uint32_t> prompt{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, 2, 3, 8, 4};
     for (const std::string mode : {"off", "lookup", "auto"}) {
@@ -301,6 +337,7 @@ int main() {
         std::filesystem::remove_all(root, ignored);
         shell_tests(root);
         parity_tests();
+        mixed_round_binding();
         std::filesystem::remove_all(root, ignored);
     } catch (const std::exception& ex) {
         std::cerr << "FAIL: exception " << ex.what() << '\n';

@@ -312,6 +312,86 @@ bool refusals() {
     return pass;
 }
 
+// Prefill rows (STRIX_HIP_PREFILL_READ_NORM): the leaves on a chunk ([rows][width] banks; launch_mix's serial schedule
+// above two rows, enqueue_rms_bf16_rows (parallel) over the rows) and the row-grid transition
+// (try_launch_residual_read_norm with max_rows = rows) store the same bits in every raw and normalized row.
+bool run_rows_case(unsigned width, unsigned banks, unsigned queries, unsigned rows, bool specials, std::uint32_t seed,
+                   hipStream_t stream) {
+    std::mt19937 random(seed);
+    const std::size_t n = std::size_t{rows} * width;
+    std::vector<float*> bank(banks);
+    for (auto& b : bank) b = upload(values(n, random, 2.0F, specials));
+    auto* query = upload(values(std::size_t{queries} * width, random, 0.25F, specials));
+    auto* gain = upload(gains(std::size_t{queries} * width, random));
+    std::vector<float*> raw[2], normed[2];
+    for (unsigned arm = 0; arm < 2U; ++arm)
+        for (unsigned q = 0; q < queries; ++q) {
+            raw[arm].push_back(upload(std::vector<float>(n, -3.0F)));
+            normed[arm].push_back(upload(std::vector<float>(n, -3.0F)));
+        }
+    bool allocated = query && gain;
+    for (auto* b : bank) allocated = allocated && b;
+    for (unsigned arm = 0; arm < 2U; ++arm)
+        for (unsigned q = 0; q < queries; ++q) allocated = allocated && raw[arm][q] && normed[arm][q];
+    if (!allocated) {
+        std::printf("residual transition hip rows %u: FAIL (allocation)\n", rows);
+        return false;
+    }
+    mix::MixArgs leaf{};
+    leaf.bank_count = banks;
+    for (unsigned b = 0; b < banks; ++b) leaf.banks[b] = bank[b];
+    leaf.queries = query;
+    leaf.rows = rows;
+    leaf.width = width;
+    leaf.query_count = queries;
+    leaf.epsilon = 1e-6F;
+    for (unsigned q = 0; q < queries; ++q) leaf.output[q] = raw[0][q];
+    bool launched = ok(mix::launch_mix(leaf, stream));
+    for (unsigned q = 0; q < queries; ++q) {
+        const norm::Bf16RmsRows rows_args{raw[0][q], gain + std::size_t{q} * width, normed[0][q], rows, width, width,
+                                          width};
+        launched = launched && ok(norm::enqueue_rms_bf16_rows(rows_args, 1e-6F, norm::RmsRowsReduction::parallel, stream));
+    }
+    mix::ConstRows previous[mix::kMaxBanks]{};
+    mix::MutableRows raw_rows[mix::kMaxQueries]{}, normed_rows[mix::kMaxQueries]{};
+    const std::uint16_t* gain_rows[mix::kMaxQueries]{};
+    for (unsigned b = 0; b + 1U < banks; ++b) previous[b] = {bank[b], n};
+    for (unsigned q = 0; q < queries; ++q) {
+        raw_rows[q] = {raw[1][q], n};
+        normed_rows[q] = {normed[1][q], n};
+        gain_rows[q] = gain + std::size_t{q} * width;
+    }
+    const auto fused = mix::try_launch_residual_read_norm(
+        std::span(previous).first(banks - 1U), {bank[banks - 1U], n}, {query, std::size_t{queries} * width},
+        std::span(raw_rows).first(queries), std::span(normed_rows).first(queries), std::span(gain_rows).first(queries),
+        width, 1e-6F, 1e-6F, stream, rows);
+    // One row more than max_rows is declined (nothing launched): the caller keeps its leaves.
+    const auto declined = mix::try_launch_residual_read_norm(
+        std::span(previous).first(banks - 1U), {bank[banks - 1U], n}, {query, std::size_t{queries} * width},
+        std::span(raw_rows).first(queries), std::span(normed_rows).first(queries), std::span(gain_rows).first(queries),
+        width, 1e-6F, 1e-6F, stream, rows - 1U);
+    if (!launched || !fused || !ok(*fused) || declined || !ok(hipStreamSynchronize(stream))) {
+        std::printf("residual transition hip rows %u: FAIL (launch)\n", rows);
+        return false;
+    }
+    std::size_t bad = 0;
+    for (unsigned q = 0; q < queries; ++q) {
+        bad += mismatches(download(raw[0][q], n), download(raw[1][q], n));
+        bad += mismatches(download(normed[0][q], n), download(normed[1][q], n));
+    }
+    std::printf("residual transition hip rows %u width %u banks %u queries %u specials %d: %s (%zu mismatching values)\n",
+                rows, width, banks, queries, specials ? 1 : 0, bad == 0 ? "ok" : "FAIL", bad);
+    for (auto* b : bank) (void)hipFree(b);
+    (void)hipFree(query);
+    (void)hipFree(gain);
+    for (unsigned arm = 0; arm < 2U; ++arm)
+        for (unsigned q = 0; q < queries; ++q) {
+            (void)hipFree(raw[arm][q]);
+            (void)hipFree(normed[arm][q]);
+        }
+    return bad == 0;
+}
+
 }  // namespace
 
 int main() {
@@ -339,6 +419,10 @@ int main() {
     for (const unsigned width : {512U, 2304U})
         for (const int shift : {128, -128, 1, -1})
             for (const bool rhs_aliases : {false, true}) pass = shifted_alias(width, shift, rhs_aliases, seed++, stream) && pass;
+    // Prefill chunks: the Inkling visit heights (398 / 934), 2 / 3 rows (both readout schedules), 3 queries, specials.
+    for (const unsigned rows : {2U, 3U, 65U, 398U, 934U}) pass = run_rows_case(2304U, 3U, 1U, rows, false, seed++, stream) && pass;
+    pass = run_rows_case(2304U, 4U, 3U, 398U, true, seed++, stream) && pass;
+    pass = run_rows_case(2304U, 8U, 1U, 129U, true, seed++, stream) && pass;
     std::printf("residual transition hip: %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

@@ -114,6 +114,15 @@ struct MiniResidentGqaBackend : Base {
         return !null_applications && !integer_dense && !tensor_layer && Base::decode_glue_admitted();
     }
 
+#if !defined(__HIPCC__)
+    std::optional<Status> try_prologue(const attn_core::PreparedGqaGlueArgs& glue, unsigned rows,
+        std::span<const attn_core::PreparedGqaGroup> windows, const attn_core::PreparedGqaStepLanes* lanes,
+        attn_core::PreparedKvWrite* write) const {
+        if (null_applications) return std::nullopt;
+        return Base::try_prologue(glue, rows, windows, lanes, write);
+    }
+#endif
+
     Status relative_logits(const float* input, const std::uint16_t* weights, float* output, unsigned rows,
                            unsigned* failure) const {
         if (!null_applications) return Base::relative_logits(input, weights, output, rows, failure);

@@ -5,6 +5,7 @@
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
+#include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/hip_tp_gather.hpp"
 #include "strix/serve/packed_layer_stage.hpp"
@@ -61,6 +62,7 @@ std::uint32_t number(std::string_view text, std::string_view option) {
 
 Options parse(int argc, char** argv) {
     Options o;
+    bool explicit_packed_rows = false;
     constexpr auto group_rows = sv::PrefillGroupPolicy::kDefaultMaxRows;
     o.prompt_groups = sv::PrefillGroupPolicy::from_env([](const char* name) {
         const char* value = strix::envcfg::text(name);
@@ -80,7 +82,10 @@ Options parse(int argc, char** argv) {
             o.max_tokens = number(next(), flag);
             if (o.max_tokens == 0U) throw std::invalid_argument("--max-tokens must be positive");
         } else if (flag == "--slots") o.slots = number(next(), flag);
-        else if (flag == "--packed-rows") o.engine.packed_rows = number(next(), flag);
+        else if (flag == "--packed-rows") {
+            o.engine.packed_rows = number(next(), flag);
+            explicit_packed_rows = true;
+        }
         else if (flag == "--context") o.engine.max_positions = number(next(), flag);
         else if (flag == "--tp-pair") o.tensor_pair = true;
         else if (flag == "--tp-rates") o.tp_rates = sv::serial_tp_rates(next());
@@ -112,6 +117,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
+    o.engine.packed_rows = sv::bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", o.engine.packed_rows, 64U, explicit_packed_rows,
+        o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))
         throw std::invalid_argument("--packed-rows expects 16, 32 or 64");
     if (o.model.empty() || o.engine.max_positions == 0 ||
@@ -173,6 +180,9 @@ sv::CohortConfig schedule(Backend& backend, const q::HipEngine& engine, const Op
     config.sampled_drafts = !spec.speculation_off;
     if (spec.speculation_off) config.max_draft = 0;
     config.price_mixed_rows = !spec.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
+    // The Qwen 27B receipt kept C16 and favored plain at C32 (42.7 vs 41.0 tok/s, same IDs).
+    sv::bind_lane_spec_regime(config, 16U, spec.speculation_off ? "drafts-disabled" :
+        !engine.has_mtp() ? "no-resident-mtp" : nullptr);
     config.trace_steps = o.trace;
     return config;
 }
@@ -298,6 +308,7 @@ void serve_pair(const Options& options) {
     config.context_draft = !spec.speculation_off;
     if (spec.speculation_off) config.max_draft = 0;
     config.price_mixed_rows = !spec.speculation_off && strix::envcfg::flag("STRIX_QWEN_LANE_SPEC", false);
+    sv::bind_lane_spec_regime(config, 16U, "no-resident-mtp-on-layer-pair");
     config.trace_steps = options.trace;
 
     const auto tokenizer = sv::BpeTokenizer::load_gguf(options.model);
@@ -386,6 +397,7 @@ void serve_tensor_pair(const Options& options) {
     }
 
     auto config = sv::serial_tp_schedule(prompt_rows);
+    sv::bind_lane_spec_regime(config, 16U, "no-resident-mtp-on-tensor-pair");
     config.trace_steps = options.trace;
     const auto tokenizer = sv::BpeTokenizer::load_gguf(options.model);
     sv::ApiConfig api;

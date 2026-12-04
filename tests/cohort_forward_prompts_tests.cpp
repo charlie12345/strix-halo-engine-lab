@@ -537,6 +537,45 @@ void mixed_terminal_score_budget() {
                 check(result.error.empty() && result.ids == solo(*q), "compact score caps preserve the solo IDs");
 }
 
+void phase_program_fixed_pieces() {
+    const auto run = [](unsigned anchors, unsigned budget) {
+        MixBackend be(5U, 5U, {.rows = 192U, .lane_rows = 192U, .prompt_rows = 4096U,
+            .co_forward_rows = 197U, .members = 5U, .phase_programs = true}, true);
+        be.pieces = {16U, 16U};
+        CohortConfig cfg;
+        cfg.prompt_slice = 192U;
+        cfg.prompt_slice_decoding = 96U;
+        cfg.max_num_batched_tokens = budget;
+        cfg.short_first_rows = 0U;
+        cfg.prompt_share = 0.0;
+        CohortDecoder dec(be, cfg);
+        for (unsigned i = 0; i < anchors; ++i) dec.submit(request(i + 1U, 20U, 32U, i + 1U));
+        while (be.prompt_pass_rows + be.riding_rows < 20U * anchors) dec.step();
+        auto prompt = request(10U, 145U, 2U, 19U);
+        auto tail = request(11U, 112U, 2U, 23U);
+        std::vector<std::uint64_t> cuts, tail_cuts;
+        prompt.prefilled = [&](std::uint64_t rows) { cuts.push_back(rows); };
+        tail.prefilled = [&](std::uint64_t rows) { tail_cuts.push_back(rows); };
+        dec.submit(prompt);
+        dec.submit(tail);
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == anchors + 2U && be.mixed_with_groups != 0U, "mixed and deferred phase programs finish");
+        check(be.max_mixed_rows <= budget, "phase programs share the physical row budget");
+        for (const auto& result : results) {
+            check(result.error.empty(), "phase programs finish without errors");
+            if (result.id == prompt.id) check(result.ids == solo(prompt), "fixed long-prompt ids match solo");
+            if (result.id == tail.id) check(result.ids == solo(tail), "fixed short-tail ids match solo");
+        }
+        return std::pair{cuts, tail_cuts};
+    };
+    const auto ample = run(1U, 192U);
+    check(ample == run(2U, 97U) && ample == run(0U, 192U),
+          "cold admission, anchor width and neighbour budget do not change per-prompt cuts");
+    check(ample.first == std::vector<std::uint64_t>{96U, 145U} &&
+          ample.second == std::vector<std::uint64_t>{64U, 112U}, "cuts stay 32-aligned and avoid a 16-row tail");
+}
+
 void chunked_sampled_identity() {
     auto anchor = request(1U, 5U, 36U, 1U);
     auto prompt = request(2U, 17U, 7U, 2U);
@@ -827,6 +866,7 @@ int main() {
         for (bool on : {false, true}) chunked_burst(whole, on);
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
+    phase_program_fixed_pieces();
     for (bool whole : {false, true}) {
         pressure_recomputes_committed_rows(whole);
         pressure_recomputes_committed_rows(whole, true);

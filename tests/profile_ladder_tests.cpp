@@ -146,6 +146,9 @@ void verdicts() {
     require(p::ladder_defect(engine).empty(), "fixture ladder is well formed: " + p::ladder_defect(engine));
 
     static_assert(p::ladder_gain(1.008, 0.002), "a measured sub-percent gain is enough");
+    static_assert(p::includes_fast(p::Name::fast) && p::includes_fast(p::Name::turbo) &&
+                      !p::includes_fast(p::Name::standard) && !p::includes_fast(p::Name::quality),
+                  "TURBO nests FAST for runtime policy; EXACT and QUALITY do not");
     static_assert(!p::ladder_gain(1.015, 0.02) && p::ladder_gain(1.021, 0.02), "stated margin");
     static_assert(!p::ladder_gain(std::numeric_limits<double>::infinity(), 0.02));
     static_assert(!p::ladder_gain(1.2, std::numeric_limits<double>::quiet_NaN()));
@@ -2326,6 +2329,53 @@ void residency_split() {
             "a device without rows keeps nothing resident: " + other.reason);
 }
 
+void resident_arithmetic_band() {
+    namespace mini = strix::inkling2;
+    const auto& engine = mini::kMiniProfile;
+    const auto row = std::ranges::find(engine.ladder, mini::kMiniLowBitHead, &p::LadderRow::lever);
+    require(row != engine.ladder.end(), "the serial SP4 receipt is retained");
+    auto partial = *row;
+    partial.serial_only = false;
+    partial.min_lanes = 2U;
+    partial.max_lanes = 64U;
+    auto complete = partial;
+    complete.min_lanes = 1U;
+    auto narrow = complete;
+    narrow.max_lanes = 16U;
+    p::Inputs inputs{};
+    inputs.env = [](const char*) -> const char* { return nullptr; };
+    for (const auto tier : {p::Name::standard, p::Name::fast, p::Name::turbo}) {
+        inputs.profile = tier;
+        for (unsigned width = 1U; width <= 64U; ++width) {
+            const auto execution = p::ladder_execution(
+                {"hip", "fixture", {2000U, 2000U, width, 128U, 0U, width, 0U, 0U}});
+            inputs.regime = {p::Phase::decode, 2000U, width, "gfx1151", execution};
+            require(p::ladder_covers_band(partial, inputs.regime) == (width >= 2U),
+                    "live schedule bands can match subranges");
+            inputs.regime.resident_cohort = true;
+            auto fixture = engine;
+            for (const auto* band : {&partial, &narrow, &complete}) {
+                fixture.ladder = std::span<const p::LadderRow>(band, 1U);
+                const auto resolved = p::resolve(fixture, inputs);
+                const auto* entry = resolved.find(mini::kMiniLowBitHead);
+                const bool covered = band == &complete || (band == &narrow && width <= 16U);
+                require(entry && (entry->value == partial.value) == (tier != p::Name::standard && covered),
+                        "arithmetic selection requires a cohort receipt covering every width up to capacity");
+            }
+            for (const bool pending : {false, true}) {
+                inputs.allow_pending = pending;
+                const auto resolved = p::resolve(engine, inputs);
+                // The serial sp4t-attn receipt supplies nothing; the FAST sp4t head row is a served one-lane
+                // instance receipt (main decision 2026-12-03 22:51), so it binds a one-lane resident server only.
+                const auto value = resolved.find(mini::kMiniLowBitHead)->value;
+                require(value == "0" || (value == "sp4t" && tier != p::Name::standard && width == 1U),
+                        "a serial receipt cannot supply arithmetic at any served width");
+            }
+            inputs.allow_pending = false;
+        }
+    }
+}
+
 void sp4_split_k_profile() {
     namespace w = strix::weight;
     const auto& engine = strix::inkling2::kMiniProfile;
@@ -2468,6 +2518,7 @@ int main(int argc, char** argv) try {
     for (const auto& engine : engines) declines_recorded(engine);
     decline_record();
     residency_split();
+    resident_arithmetic_band();
     sp4_split_k_profile();
     // Review r63 D: every engine table the ladder reads, the custom adapters' tables through their shared row view.
     EnumerationCount count;

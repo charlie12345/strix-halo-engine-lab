@@ -941,6 +941,22 @@ bool SessionRuntime::publish(session::KvHandle h, std::span<const std::uint32_t>
     }
     throw std::invalid_argument("stale session publication");
 }
+SessionRuntime::RawOutput SessionRuntime::bind_raw_output(session::KvHandle h) {
+    if (!impl_->hooks.control_turn) throw std::logic_error("raw output requires a native planner");
+    for (auto& l : impl_->lanes) if (!l->done && l->handle == h) {
+        (void)impl_->store.consumed(h);
+        if (l->taken.job.output) return {nullptr, nullptr, nullptr};
+        return {l->taken.ticket.get(), &l->stats, &l->publication_error};
+    }
+    throw std::invalid_argument("stale raw output binding");
+}
+bool SessionRuntime::RawOutput::publish(std::uint64_t prompt_tokens, std::span<const std::uint32_t> ids) const {
+    stats_->generated_tokens += ids.size();
+    try { return ticket_->publish_decode(prompt_tokens, ids); }
+    catch (const std::exception& e) { *error_ = e.what(); }
+    catch (...) { *error_ = "session output callback failed"; }
+    return false;
+}
 void SessionRuntime::invalidate_residents() noexcept {
     if (impl_->cache) impl_->cache->invalidate_residents();
     impl_->store.invalidate_residents();

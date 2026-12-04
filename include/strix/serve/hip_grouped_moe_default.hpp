@@ -13,16 +13,19 @@
 // reason. An explicit setting (environment or CLI) always wins over the profile default; EXACT never
 // reaches this resolver (the profile row has no default column there).
 
-#include "strix/profile/decline.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <iostream>
 #include <ostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/serve/row_budget.hpp"
 
 namespace strix::serve {
 
@@ -38,6 +41,11 @@ struct HipGroupedMoeInputs {
     std::uint64_t pretile_bytes = 0;  // resident bytes the pretile image needs (0: unknown / not eligible)
     std::uint64_t free_bytes = 0;     // free device bytes when the image would be allocated
     std::uint64_t reserve_bytes = 0;  // bytes the KV/slot plan still needs after the image
+    // CUDA: ResidentArithmeticPolicy::binds_cuda_fixed_grouped("") (STRIX_CUDA_FAST_GROUPED_MOE=1 under FAST): the
+    // default binds the width-independent image; grouped_device is then the SM120 target and packed_route means
+    // no MoE route override (route prune, grouped decode flag, integer MoE decode).
+    bool cuda_fixed = false;
+    bool lazy_budget = false;         // STRIX_SERVE_KV_LAZY: serving headroom, explicit on is budgeted too
 };
 
 struct HipGroupedMoeDecision {
@@ -51,6 +59,13 @@ struct HipGroupedMoeDecision {
 [[nodiscard]] inline HipGroupedMoeDecision resolve_hip_grouped_moe(const HipGroupedMoeInputs& in) {
     HipGroupedMoeDecision out;
     if (!in.profile_default) return out;
+    if (in.backend == "cuda" && in.cuda_fixed) {
+        if (!in.grouped_device) out.decline = "device has no grouped BF16 decode target";
+        else if (!in.packed_route) out.decline = "served route has a MoE override (route prune, grouped or integer decode)";
+        out.grouped = out.decline.empty();
+        out.identity = out.grouped ? std::string(lowprec::kCudaFixedGroupedBf16DecodeIdentity) : "packed-r1";
+        return out;
+    }
     if (in.backend != "hip") out.decline = "fast default is HIP-only (no CUDA gate v2 receipt)";
     else if (!in.grouped_device) out.decline = "device has no grouped BF16 decode target";
     else if (!in.packed_route) out.decline = "served route is not packed decode";
@@ -64,15 +79,24 @@ struct HipGroupedMoeDecision {
                                                                HipGroupedMoeDecision grouped) {
     grouped.pretile = false;
     if (!grouped.grouped && in.explicit_pretile != 1) return grouped;
+    const auto usable = in.free_bytes - resident_memory_headroom(in.free_bytes);
+    const auto reserve = in.explicit_pretile == 1 ? 0U : in.reserve_bytes;
     if (in.explicit_pretile == 0) {
         grouped.decline = "pretile forced off";
-    } else if (in.explicit_pretile == 1) {
-        grouped.pretile = true;
+    } else if (!in.lazy_budget && in.explicit_pretile == 1) {
+        grouped.pretile = true;  // eager incumbent: explicit on is not budgeted
     } else if (in.pretile_bytes == 0U) {
         grouped.decline = "pretile image not eligible (no NVFP4 expert bank)";
-    } else if (in.free_bytes < in.pretile_bytes || in.free_bytes - in.pretile_bytes < in.reserve_bytes) {
-        grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, free " +
-                          std::to_string(in.free_bytes) + " B, KV/slot reserve " + std::to_string(in.reserve_bytes) + " B";
+    } else if (!in.lazy_budget) {
+        // Eager incumbent (def3g): the whole free figure, no serving headroom.
+        if (in.free_bytes < in.pretile_bytes || in.free_bytes - in.pretile_bytes < in.reserve_bytes)
+            grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, free " +
+                std::to_string(in.free_bytes) + " B, KV/slot reserve " + std::to_string(in.reserve_bytes) + " B";
+        else
+            grouped.pretile = true;
+    } else if (usable < in.pretile_bytes || usable - in.pretile_bytes < reserve) {
+        grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, usable " +
+            std::to_string(usable) + " B after headroom, slot reserve " + std::to_string(reserve) + " B";
     } else {
         grouped.pretile = true;
     }
@@ -107,6 +131,35 @@ struct Rebind {
 }
 }  // namespace hip_pretile_load
 
+// A refused image is never allocated, even if an earlier load candidate
+// enabled pretile or the caller requested the arm explicitly. `rebound` carries the process identity: when it is
+// bound on but this candidate's memory verdict is off (on->off), the caller must refuse the candidate as a device
+// allocation failure (the kernels read the bound image); off->on simply declines here.
+struct HipPretileBinding {
+    HipGroupedMoeDecision decision;
+    hip_pretile_load::Rebind rebound;
+    [[nodiscard]] bool bound_image_refused() const { return !rebound.agrees && rebound.bound; }
+};
+[[nodiscard]] inline HipPretileBinding bind_hip_pretile_budget(const HipGroupedMoeInputs& in) {
+    HipPretileBinding out{resolve_hip_pretile(in, {.grouped = true, .identity = "grouped-bf16", .decline = {}}), {}};
+    auto& decision = out.decision;
+    out.rebound = hip_pretile_load::rebind(decision.pretile);
+    if (!out.rebound.agrees) {
+        profile::record_decline({std::string{kHipPretileSwitch}, decision.pretile ? "1" : "0",
+            out.rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
+            "process-pretile-identity-bound-earlier"}, std::cerr);
+        if (decision.pretile) {
+            decision.pretile = false;
+            decision.identity = "grouped-bf16";
+            decision.decline = "an earlier load candidate declined pretile";
+        }
+    }
+    if (in.lazy_budget && in.explicit_pretile != 0 && !decision.decline.empty())
+        profile::record_decline({std::string{kHipPretileSwitch}, in.explicit_pretile == 1 ? "1" : "auto",
+            "off", profile::DeclineOrigin::memory, "resident MoE memory budget", decision.decline}, std::cerr);
+    return out;
+}
+
 [[nodiscard]] inline int explicit_switch(const char* text) {
     if (text == nullptr || *text == '\0') return -1;
     return std::string_view{text} == "1" ? 1 : 0;  // EnvFlagMatch::exact: only "1" is on
@@ -132,14 +185,16 @@ struct Rebind {
 
 // KV/slot bytes the slot plan still needs after the pretile image: the promise of `slots` slots minus what the free
 // snapshot already holds (slot zero's resident part), capped by an explicit KV budget (`kv_limit`, 0: none).
+[[nodiscard]] inline std::uint64_t hip_pretile_kv_reserve(ResidentSlotFootprint footprint,
+                                                          std::uint32_t slots, std::uint64_t kv_limit) {
+    const auto promise = footprint.reserved_bytes(slots);
+    const auto admitted = kv_limit == 0U ? promise : std::min(promise, kv_limit);
+    return admitted - std::min(admitted, footprint.first_resident);
+}
+
 [[nodiscard]] inline std::uint64_t hip_pretile_kv_reserve(std::uint64_t slot_bytes, std::uint64_t first_resident,
                                                           std::uint32_t slots, std::uint64_t kv_limit) {
-    if (slots == 0U || slot_bytes == 0U) return 0U;
-    constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-    const std::uint64_t promise = slot_bytes > max / slots ? max : slot_bytes * slots;
-    std::uint64_t need = promise - std::min(promise, first_resident);
-    if (kv_limit != 0U) need = std::min(need, kv_limit);
-    return need;
+    return hip_pretile_kv_reserve({slot_bytes, first_resident}, slots, kv_limit);
 }
 
 // What actually runs after the decoder bound its grouped decode: one strict receipt line per load.
@@ -185,6 +240,21 @@ inline void report_hip_grouped_decision(const HipGroupedMoeDecision& decision, s
     if (!decision.decline.empty())
         profile::record_decline({std::string{kHipWideGroupedSwitch}, "1", decision.identity,
                                  profile::DeclineOrigin::load, {}, decision.decline}, out);
+}
+
+// The load-time receipt line of a grouped/pretile decision ("strix-hip-moe-default identity=..."); a declined default is
+// also recorded in the strix-decline/v1 form (process log, /v1/capabilities). `lever`: the switch the decision gates;
+// `requested`: what asked for it (the FAST column or the explicit setting text); `detail`: extra key=value fields.
+inline void report_hip_moe_default(const HipGroupedMoeDecision& d, std::string_view lever, std::string_view requested,
+                                   profile::DeclineOrigin origin, std::ostream& out, std::string_view detail = {}) {
+    out << "strix-hip-moe-default identity=" << d.identity;
+    if (!detail.empty()) out << ' ' << detail;
+    if (!d.decline.empty()) out << " decline=" << d.decline;
+    out << '\n';
+    if (!d.decline.empty())
+        profile::record_decline({.lever = std::string(lever), .requested = std::string(requested),
+                                 .effective = d.identity, .origin = origin, .regime = {}, .reason = d.decline},
+                                out);
 }
 
 }  // namespace strix::serve

@@ -2,9 +2,11 @@
 
 #include "core/resident_row_plan.hpp"
 #include "serve/paged_attention_device.hpp"
+#include "serve/resident_prefill_programs.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
+#include "strix/serve/step_stage_clock.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -21,6 +23,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
@@ -77,7 +80,8 @@ public:
     template <class Group>
     void prepare_paged_attention(std::span<const Group> groups, ResidentAppendKind kind, bool one_row_body,
                                  unsigned rows, unsigned capacity) {
-        if (groups.empty() || !groups.front().state->plan().paged() || capture_position() || cohort_capturing()
+        if (groups.empty() || !groups.front().state->plan().paged() ||
+            (!prefill_.capturing() && capture_position()) || cohort_capturing()
 #if !defined(__HIPCC__)
             || cohort_lanes_
 #endif
@@ -90,7 +94,41 @@ public:
                            kind == ResidentAppendKind::verify ? verify : decode;
         const bool pack = rows > 1U && (one_row_body ||
             std::ranges::all_of(groups, [](const auto& group) { return group.chunk.rows == 1U; }));
+        if (prefill_.capturing()) {
+            // Inline lane images may upload or bind current page allocations.
+            // The multi-row path below uses the physical slot's live device
+            // directory, with no affine run tied to an allocator generation.
+            if (pack) throw std::logic_error("packed page metadata in resident prefill capture");
+            clear_paged_attention();
+            return;
+        }
         paged_attention_.prepare(groups, phase, pack, capacity, stream_);
+    }
+
+    [[nodiscard]] ResidentPrefillPrograms::Pass prefill_pass(unsigned rows, unsigned members,
+                                                           const char* model, bool active = true,
+                                                           const char* segment = "forward") {
+        return {prefill_, stream_, rows, members, model, active &&
+            (resident_prefill_graph() || resident_prefill_pinned() ||
+             resident_prefill_receipt() || resident_prefill_events()), segment};
+    }
+
+    [[nodiscard]] bool prefill_active() const noexcept { return prefill_.active(); }
+    [[nodiscard]] std::uint64_t prefill_graph_replays() const noexcept { return prefill_.replays(); }
+
+    [[nodiscard]] std::optional<unsigned> prefill_program_format() const noexcept {
+        if (!prefill_.active() || !resident_prefill_graph() || !model_.host_taps_off() || !model_.stable_weights())
+            return std::nullopt;
+        return model_.prefill_program_format();
+    }
+
+    template <class Work>
+    void run_prefill_body(const ResidentPrefillProgramKey* key, const std::uint32_t* positions, Work&& work) {
+        prefill_.run(stream_, key, positions, std::forward<Work>(work));
+    }
+
+    [[nodiscard]] const std::uint32_t* prefill_capture_position(unsigned offset = 0U) const noexcept {
+        return prefill_.capture_position(offset);
     }
 
     void set_step_token(std::optional<unsigned> token) { step_token_ = token; }
@@ -104,6 +142,19 @@ public:
     void invalidate_width_graphs() noexcept;
 
     void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
+    // Cohort-width programs only (cohort, wide, mixed): window programs stay installed.
+    void invalidate_cohort_width_graphs() noexcept;
+    // Window programs of the matching bindings only (one evicted lane's history/tape/taps); the other slots keep their
+    // prewarmed windows. Without a keyed window cache every window program is dropped.
+    template <class Predicate>
+    std::size_t invalidate_window_graphs_if([[maybe_unused]] Predicate matches) noexcept {
+#if defined(__HIPCC__)
+        return window_graphs_.invalidate_if(matches);
+#else
+        window_graphs_.invalidate();
+        return 0U;
+#endif
+    }
     void release_window_graphs() noexcept {
         invalidate_window_graphs();
         window_graphs_.release_input();
@@ -120,6 +171,11 @@ public:
 #endif
     // Served HIP replays only the bindings priced in the startup slot budget.
     void use_prewarmed_window_graphs() noexcept { prewarmed_windows_only_ = true; }
+    // A lazy slot's first growth captures its planned keys outside any decode step, then closes capture again.
+    void allow_window_capture(bool on) noexcept {
+        if (on) window_capture_suspended_ = std::exchange(prewarmed_windows_only_, false);
+        else prewarmed_windows_only_ = std::exchange(window_capture_suspended_, false) || prewarmed_windows_only_;
+    }
     [[nodiscard]] const auto& step_graph() const noexcept { return graph_; }
     [[nodiscard]] bool step_replayed() const noexcept { return step_replayed_; }
 
@@ -183,31 +239,57 @@ public:
     template <class Graphs, class Submission, class MakeLanes, class Work>
     bool try_bound_cohort_graph(Graphs& graphs, bool enabled, const Submission& block, MakeLanes make_lanes,
                                 Work& work, const exec::CohortProgramKey& key,
-                                bool full_step = false) {
+                                bool full_step = false, bool scored = false) {
         const exec::GraphRouteScope route(full_step ? exec::GraphRoute::decode_full_step :
             key.step == exec::CohortStepClass::mixed ? exec::GraphRoute::mixed :
-            std::is_same_v<Graphs, exec::CohortTableGraphs> ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
-        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block,
-            [&] {
-                struct Leave {
-                    std::optional<ResidentCohortLanes>& active;
-                    ~Leave() { active.reset(); }
-                } leave{cohort_lanes_};
-                cohort_lanes_ = make_lanes();
-                model_.clear_flags();
-                work();
-            }, key);
+            std::is_same_v<typename Graphs::DeviceRow, exec::CohortTableRow>
+                ? exec::GraphRoute::cohort_wide : exec::GraphRoute::cohort);
+        const auto capture = [&] {
+            struct Leave {
+                std::optional<ResidentCohortLanes>& active;
+                ~Leave() { active.reset(); }
+            } leave{cohort_lanes_};
+            cohort_lanes_ = make_lanes();
+            model_.clear_flags();
+            work();
+        };
+#if defined(__HIPCC__)
+        (void)scored;
+        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block, capture, key);
+#else
+        return graphs.try_launch(stream_, enabled && cohort_step_graphs_, model_.host_taps_off(), block, capture, key, scored);
+#endif
     }
 
     [[nodiscard]] auto& decode_cohort_graphs() noexcept { return cohort_graphs_; }
 
+#if defined(__HIPCC__)
+    using WideCohortGraphs = exec::CohortTableGraphs;
+#else
+    using WideCohortGraphs = exec::BoundWidthStepGraphs<exec::CohortProgramKey, true, true>;
+#endif
     [[nodiscard]] auto& wide_cohort_graphs(unsigned capacity) {
         if (!wide_cohort_graphs_) {
-            wide_cohort_graphs_ = std::make_unique<exec::CohortTableGraphs>(capacity);
+            wide_cohort_graphs_ = std::make_unique<WideCohortGraphs>(capacity);
             if (decode_advance_enabled()) wide_cohort_graphs_->use_external_upload();
         }
         return *wide_cohort_graphs_;
     }
+
+#if !defined(__HIPCC__)
+    void drop_warm_cohort_program(unsigned width, unsigned largest_retained) noexcept {
+        if (width > exec::kStepMaskRows) {
+            if (largest_retained <= exec::kStepMaskRows) wide_cohort_graphs_.reset();
+            else wide_cohort_graphs_->erase(width);
+        } else {
+            cohort_graphs_.erase(width);
+            if (largest_retained == 0U) {
+                cohort_graphs_.release_input();
+                graph_.release_input();
+            }
+        }
+    }
+#endif
 
     [[nodiscard]] const auto* wide_cohort_programs() const noexcept { return wide_cohort_graphs_.get(); }
     [[nodiscard]] const auto* mixed_programs() const noexcept { return mixed_graphs_.get(); }
@@ -226,7 +308,7 @@ public:
     [[nodiscard]] const std::uint32_t* capture_position() const noexcept {
         if (const auto* step = graph_.capture_descriptor()) return &step->position;
         if (window_lanes_) return window_position_;
-        return nullptr;
+        return prefill_capture_position();
     }
 
     // Verify window program: the K rows of one staged verify window of one sequence (StepBlock row r = the window's row r:
@@ -447,6 +529,8 @@ public:
 
     [[nodiscard]] serve::DeviceSideStream& side_stream() noexcept { return decode_readback_.side_stream(); }
 
+    [[nodiscard]] bool has_decode_overlap() const noexcept { return decode_overlap_ != nullptr; }
+
     [[nodiscard]] bool advances_greedy() const {
 #if defined(__HIPCC__)
         if (!hip_resident_decode_advance_enabled()) return false;
@@ -486,6 +570,7 @@ public:
         if constexpr (std::is_same_v<Head, DeviceDecodeReadback::NoMainWork>) {
             if (const auto* advance = std::exchange(step_advance_, nullptr); advance && (*advance)()) return;
         }
+        step_stage(StepStage::head, stream_);  // head and status reply (budget clock only)
         if (window_program_ && window_program_->resident_finish) {
             head();
             (*window_program_->resident_finish)();
@@ -499,13 +584,25 @@ public:
                 [&](auto staging, auto copy) {
                     copy(staging.first(active), status.data());
                     if (auxiliary) copy(staging.last(1U), auxiliary);
-                }, head);
+                }, head, [&] { prefill_.mark_status(); });
             decode_overlap_->prepare_next();
             const auto reply = decode_readback_.receive();
             model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
             return;
         }
         head();
+        if (prefill_.active() && resident_prefill_pinned()) {
+            const auto* auxiliary = model_.auxiliary_status();
+            if (decode_readback_.reserve(model_.status_capacity() + 1U)) {
+                decode_readback_.submit(stream_, active + (auxiliary != nullptr), [&](auto staging, auto copy) {
+                    copy(staging.first(active), status.data());
+                    if (auxiliary) copy(staging.last(1U), auxiliary);
+                }, DeviceDecodeReadback::NoMainWork{}, [&] { prefill_.mark_status(); });
+                const auto reply = decode_readback_.receive();
+                model_.validate_finish(reply.first(active), auxiliary ? reply.back() : 0U);
+                return;
+            }
+        }
         std::array<unsigned, Model::inline_status_words> storage{};
         if (active > storage.size() && host_flags_.size() < active) host_flags_.resize(active);
         const auto flags = active > storage.size() ? std::span<unsigned>(host_flags_).first(active) : std::span<unsigned>(storage).first(active);
@@ -514,6 +611,7 @@ public:
         if (const auto* auxiliary = model_.auxiliary_status())
             device::native::copy(&auxiliary_failure, auxiliary, sizeof(auxiliary_failure),
                                  device::native::device_to_host, stream_);
+        prefill_.mark_status();
         device::native::synchronize(stream_);
         model_.validate_finish(flags, auxiliary_failure);
     }
@@ -536,15 +634,16 @@ private:
     std::optional<unsigned> step_token_;
     std::vector<unsigned> host_flags_;
     DeviceDecodeReadback decode_readback_;
+    ResidentPrefillPrograms prefill_;
     ResidentPagedAttention paged_attention_;
     DecodeOverlap* decode_overlap_ = nullptr;
     const Advance* step_advance_ = nullptr;
 #if defined(__HIPCC__)
     exec::KeyedWidthStepGraphs<exec::CohortProgramKey, exec::kWidthGraphCacheEntries> cohort_graphs_;
 #else
-    exec::BoundWidthStepGraphs<exec::CohortProgramKey> cohort_graphs_;
+    exec::BoundWidthStepGraphs<exec::CohortProgramKey, false, true> cohort_graphs_;
 #endif
-    std::unique_ptr<exec::CohortTableGraphs> wide_cohort_graphs_;
+    std::unique_ptr<WideCohortGraphs> wide_cohort_graphs_;
     std::unique_ptr<exec::CohortTableGraphs> mixed_graphs_;
     std::optional<ResidentCohortLanes> cohort_lanes_;  // set while a cohort is captured or submitted eagerly
     bool speculative_round_lanes_ = false;
@@ -556,6 +655,7 @@ private:
 #endif
     const WindowProgram* window_program_{};        // set by the decoder around a staged verify append
     bool prewarmed_windows_only_{};
+    bool window_capture_suspended_{};
 #if !defined(__HIPCC__)
     device::Profile resident_verify_profile_{};
 #if !defined(__HIPCC__)

@@ -15,14 +15,24 @@
 
 namespace strix::device::native {
 
+struct GraphNodeCounts {
+    std::size_t kernels{};
+    std::size_t copies{};
+    std::size_t clears{};
+};
+
 // Opaque single-stream decode captures have no independently bound list of leaves. Validate
 // their physical node vocabulary before installation. Declared programs additionally compare
 // each kernel against its bound geometry and check the edges in their program executor.
-inline bool inspect_raw_step_graph(STRIX_GRAPH_RT(Graph_t) graph, std::size_t& count, bool allow_events = false) noexcept {
+inline bool inspect_raw_step_graph(STRIX_GRAPH_RT(Graph_t) graph, std::size_t& count, bool allow_events = false,
+                                   GraphNodeCounts* breakdown = nullptr) noexcept {
     if (STRIX_GRAPH_RT(GraphGetNodes)(graph, nullptr, &count) != STRIX_GRAPH_RT(Success) || count == 0U)
         return false;
-#if !defined(NDEBUG) || defined(STRIX_STRICT_GRAPH_CAPTURE)
+#if defined(NDEBUG) && !defined(STRIX_STRICT_GRAPH_CAPTURE)
+    if (!breakdown) return true;
+#endif
     const auto allocated = count;
+    GraphNodeCounts kinds;
     using Node = STRIX_GRAPH_RT(GraphNode_t);
     std::unique_ptr<Node[]> nodes{new (std::nothrow) Node[count]};
     if (!nodes || STRIX_GRAPH_RT(GraphGetNodes)(graph, nodes.get(), &count) != STRIX_GRAPH_RT(Success) ||
@@ -31,7 +41,14 @@ inline bool inspect_raw_step_graph(STRIX_GRAPH_RT(Graph_t) graph, std::size_t& c
         const auto node = nodes[i];
         STRIX_GRAPH_RT(GraphNodeType) kind{};
         if (STRIX_GRAPH_RT(GraphNodeGetType)(node, &kind) != STRIX_GRAPH_RT(Success)) return false;
-        if (kind == STRIX_GRAPH_RT(GraphNodeTypeMemcpy) || kind == STRIX_GRAPH_RT(GraphNodeTypeMemset)) continue;
+        if (kind == STRIX_GRAPH_RT(GraphNodeTypeMemcpy)) {
+            ++kinds.copies;
+            continue;
+        }
+        if (kind == STRIX_GRAPH_RT(GraphNodeTypeMemset)) {
+            ++kinds.clears;
+            continue;
+        }
         if (allow_events && (kind == STRIX_GRAPH_RT(GraphNodeTypeEmpty) ||
                              kind == STRIX_GRAPH_RT(GraphNodeTypeEventRecord) ||
                              kind == STRIX_GRAPH_RT(GraphNodeTypeWaitEvent))) continue;
@@ -40,10 +57,9 @@ inline bool inspect_raw_step_graph(STRIX_GRAPH_RT(Graph_t) graph, std::size_t& c
         if (STRIX_GRAPH_RT(GraphKernelNodeGetParams)(node, &args) != STRIX_GRAPH_RT(Success) || !args.func ||
             !args.gridDim.x || !args.gridDim.y || !args.gridDim.z ||
             !args.blockDim.x || !args.blockDim.y || !args.blockDim.z) return false;
+        ++kinds.kernels;
     }
-#else
-    (void)allow_events;
-#endif
+    if (breakdown) *breakdown = kinds;
     return true;
 }
 

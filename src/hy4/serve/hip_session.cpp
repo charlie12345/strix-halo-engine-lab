@@ -317,10 +317,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
     hello.contract[0] = layers;
     hello.contract[1] = local->forward.seam_row_bytes();
     (void)sv::agree_pair_cohort(local->backend, *link, hello);
-    const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
-        const auto* value = envcfg::text(name);
-        return std::string(value ? value : "");
-    }, sv::PrefillGroupPolicy::Mode::automatic);
+    const auto grouping = sv::PrefillGroupPolicy::from_process_env();
     const auto width = rows::kMaxVerifyRows;
     const auto group_policy = sv::bind_pair_packed_prompts(local->backend, *link, grouping,
         sv::packed_short_prompt_passes(width, width, 0U, true, true, {1U, 0U}));
@@ -331,16 +328,7 @@ SessionAssets load_pair_service(const Options& options, const PackFacts& pack, h
         assets.pair = std::make_unique<sv::PairCohortFollower>(local->backend, *link, replica, local);
         return assets;
     }
-    sv::CohortConfig schedule;
-    schedule.prompt_slice = rows::kMaxVerifyRows;
-    schedule.prompt_slice_decoding = rows::kMaxVerifyRows;
-    schedule.prompt_share = 0;
-    schedule.prompt_group = group_policy;
-    schedule.burst_admission = local->backend.prompt_group_capacity().burst_rows != 0U;
-    schedule.forward_prompts = true;
-    schedule.context_draft = false;
-    schedule.max_draft = 0;
-    schedule.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+    const auto schedule = layer_pair_schedule(group_policy, local->backend.prompt_group_capacity().burst_rows != 0U);
     sv::CohortSessionHooks hooks;
     hooks.validate = [vocab = local->stage.vocab()](const sv::GenerationJob& job) {
         if (job.copy_rows || job.window_rows || job.prompt.size() < 2U ||
@@ -478,11 +466,20 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.decode_iu4 = load_profile.decode_iu4;
     native.decode_q6 = load_profile.decode_q6;
     native.prefill_expert_a8 = resolved->prefill_expert_a8;
+    const bool exact = resolved->resolution.profile == ::strix::profile::Name::standard;
     if (options.pair_cut != 0U) {
+        sv::CohortConfig pair_schedule;
+        (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
+                                          "hy4-layer-pair-no-drafter");
         ::strix::profile::apply(resolved->resolution);
         return load_pair_service(options, pack, std::move(native), resolved->resolution.fingerprint());
     }
     if (options.tensor_pair) {
+        sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots,
+                                       "hy4-tensor-pair-one-slot");
+        sv::CohortConfig pair_schedule;
+        (void)sv::bind_served_mixed_rounds(pair_schedule, options.mixed_rounds, options.slots, exact,
+                                          "hy4-tensor-pair-one-slot");
         ::strix::profile::apply(resolved->resolution);
         return load_tensor_service(options, pack, std::move(native), resolved->resolution.fingerprint());
     }
@@ -502,14 +499,11 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     ::strix::profile::apply(resolved->resolution);
     auto tokenizer = std::make_shared<sv::BpeApiTokenizer>(sv::BpeTokenizer::load_gguf(options.gguf));
     if (options.slots > 1U) {  // DFly2's rows alias one sequence's caches: the slots draft with the MTP chain per lane
-        native.wide_cohort = options.lane_speculation;
+        native.wide_cohort = options.lane_speculation && (!options.mixed_rounds.requested || enabled);
         if (native.wide_cohort) native.verify_rows = rows::serve_verify_rows(options.slots);
         // a whole prompt is one piece (the lone serve's Forward::prefill over the same windows: ids equal per lane)
         const std::uint32_t prefill_rows = native.context;
-        const auto grouping = sv::PrefillGroupPolicy::from_env([](const char* name) {
-            const auto* value = envcfg::text(name);
-            return std::string(value ? value : "");
-        });
+        const auto grouping = sv::PrefillGroupPolicy::from_process_env();
         auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
         SessionAssets assets;
@@ -520,19 +514,28 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         // round (one rows pass for every lane) or lanes (each lane's own speculator step) per live count, measured
         assets.cohort_config.lane_speculation.select_by_live =
             enabled && !options.lane_speculation && slots->backend.select_by_live();
-        if (options.lane_speculation) {
+        if (slots->options.wide_cohort) {
             assets.cohort_config.max_draft = enabled ? rows::kMaxVerifyRows - 1U : 0U;
             assets.cohort_config.price_mixed_rows = true;
         }
         assets.cohort_config.prompt_slice = prefill_rows;
+        const auto* proposal_refusal = !slots->options.nextn ? "hy4-mtp-weights-unavailable"
+            : !slots->backend.supports_round_drafts() ? "hy4-mtp-round-unavailable" : nullptr;
+        const bool batch = sv::bind_served_mixed_rounds(assets.cohort_config, options.mixed_rounds, options.slots,
+                                                      exact, nullptr, proposal_refusal);
         assets.cohort_config.prompt_group = grouping;
         assets.cohort_config.burst_admission = assets.cohort->prompt_group_capacity().members > 1U;
         assets.cohort_config.trace_steps = envcfg::flag("STRIX_COHORT_TRACE_STEPS", false);
+        if (options.mixed_rounds.requested)
+            slots->backend.set_round_drafts(batch, assets.cohort_config.trace_steps);
         assets.context_tokens = slots->options.context;
         assets.vocab = slots->forward.config().vocab;
         assets.owner = std::move(slots);
         return assets;
     }
+    sv::report_serial_prefill_group(sv::PrefillGroupPolicy::from_process_env(), options.slots, "one-slot");
+    sv::CohortConfig solo_schedule;
+    (void)sv::bind_served_mixed_rounds(solo_schedule, options.mixed_rounds, options.slots, exact, "one-slot");
     SessionAssets assets;
     assets.tokenizer = std::move(tokenizer);
     assets.engine = std::make_unique<Engine>(std::move(native), enabled, std::string(spec::drafter_source_name(drafter.source)));

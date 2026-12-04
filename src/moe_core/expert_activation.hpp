@@ -54,14 +54,18 @@ inline bool fits_form(Form form, float gate_cap, float up_cap) {
 }
 
 // Fixed storage contract of the microscaled BF16 down path.
-template <Form Activation, class Math>
-STRIX_EXPERT_ACT_HD inline std::uint16_t encode(float gate, float up, float gate_cap, float up_cap) {
+template <Form Activation, class Math, bool Weighted = false>
+STRIX_EXPERT_ACT_HD inline std::uint16_t encode(float gate, float up, float gate_cap, float up_cap,
+                                               float gamma = 1.0F) {
     using namespace weight::scalar_float;
-    if constexpr (Activation == Form::gelu_tanh) {
-        return bf16_encode(moe::GeluTanh<Math>{}(gate, up));
-    } else {
-        return bf16_encode(moe::SoftcappedSwiglu<Math>{gate_cap, up_cap}(bf16_round(gate), bf16_round(up)));
-    }
+    const auto value = [&] {
+        if constexpr (Activation == Form::gelu_tanh)
+            return moe::GeluTanh<Math>{}(gate, up);
+        else
+            return moe::SoftcappedSwiglu<Math>{gate_cap, up_cap}(bf16_round(gate), bf16_round(up));
+    }();
+    if constexpr (Weighted) return bf16_encode(value * gamma);
+    return bf16_encode(value);
 }
 
 inline bool fits(const Args& args, float gate_cap, float up_cap) {

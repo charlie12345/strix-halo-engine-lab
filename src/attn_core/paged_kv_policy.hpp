@@ -7,6 +7,10 @@
 
 namespace strix::attn_core::paged_kv {
 
+constexpr bool can_fuse_store(kv::Form form) {
+    return form == kv::Form::int8_token || form == kv::Form::int4_g16 || form == kv::Form::nvfp4_g16_paged;
+}
+
 inline bool fused_store_enabled() {
     static const bool enabled = envcfg::flag("STRIX_PAGED_KV_FUSED_STORE", true, EnvFlagMatch::exact);
     return enabled;

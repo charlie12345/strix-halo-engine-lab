@@ -9,6 +9,7 @@
 #include "moe_core/grouped_calibration.hpp"
 #endif
 #include "moe_core/grouped_iu4a4_plan.hpp"
+#include "moe_core/grouped_plan_tile.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
@@ -118,6 +119,10 @@ struct HipBackend {
 #if !defined(__HIPCC__)
 struct CudaBackend {
     static constexpr unsigned rows_per_tile = cuda::core::mma::microscaled::kRowsPerTile;
+    // The tall body takes the plan tile (grouped_plan_tile.hpp): a 64-row panel runs its r64 form.
+    static constexpr bool tall_plan_tile = true;
+    // BF16 tile forms 16 (decode body) / 64 / 128 (tall) store the same bits: bf16_panel_descriptor_rows may re-cut.
+    static constexpr bool bf16_panel = true;
     static constexpr auto fits = cuda::core::mma::microscaled::fits;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = cuda::core::mma::microscaled::fits_tile<Format>;
@@ -233,20 +238,22 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
            (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U && sparse_scale_cache() && sparse_device());
 }
 
-inline bool uses_wide_pretile() {
+inline bool uses_wide_pretile(lowprec::GroupedDecodeCapability caps = {}) {
     using namespace grouped_microscaled::register_wmma;
-    return wide_pretile_enabled() || short_wmma_enabled();
+    return caps.hip_fp16 || wide_pretile_enabled() || short_wmma_enabled();
 }
 
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
     using namespace grouped_microscaled::register_wmma;
-    return stable_weights && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
-           (uses_wide_pretile() || sparse_pretile()) && sparse_device();
+    return stable_weights && (caps.hip_fp16 ||
+        (caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U &&
+         (uses_wide_pretile() || sparse_pretile()))) && sparse_device();
 }
 
-inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready) {
+inline unsigned pretile_tile_capacity(unsigned rows, unsigned top_k, unsigned experts, bool image_ready,
+                                     lowprec::GroupedDecodeCapability caps = {}) {
     using namespace grouped_microscaled;
-    if (!image_ready || !register_wmma::wide_pretile_enabled()) return 0U;
+    if (!image_ready || (!caps.hip_fp16 && !register_wmma::wide_pretile_enabled())) return 0U;
     const unsigned short_rows = std::min(rows, kPretileM64MinRows - 1U);
     const unsigned paired = device_grouped::tile_bound(short_rows, top_k, experts,
                                                         pretile_descriptor_rows(Schedule::pretile_m32));
@@ -353,6 +360,22 @@ private:
     std::size_t device_bytes_ = 0U;
 };
 
+inline lowprec::GroupedDecodeCapability bind_resident_fp16_pretile(lowprec::GroupedDecodeCapability caps,
+        const SparsePretileBank* bank, unsigned banks, std::ostream& receipt) {
+    if (!caps.hip_fp16) return caps;
+    for (unsigned i = 0U; bank && i < banks; ++i) {
+        const auto image = bank->view(i);
+        if (image.wide && image.gate_up && image.down) {
+            std::fprintf(stderr, "strix-hip-moe-pretile arithmetic=%s\n", lowprec::kHipGroupedFp16DecodeIdentity.data());
+            return caps;
+        }
+    }
+    profile::record_decline({std::string(lowprec::kHipGroupedFp16DecodeIdentity), "1", "0",
+        profile::DeclineOrigin::load, {}, "requires a resident N128 NVFP4 pretile"}, receipt);
+    caps.hip_fp16 = false;
+    return caps;
+}
+
 #endif
 
 struct Workspace {
@@ -374,6 +397,7 @@ struct Workspace {
     const ExpertCalibration* calibration{};
     RegisterScales register_scales{};
     SparsePretile sparse_pretile{};
+    grouped_microscaled::Arithmetic arithmetic{};
 };
 
 struct WorkspaceElements {
@@ -553,7 +577,8 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
     // STRIX_HIP_MOE_SHORT_WMMA=0 keeps the <= 8-row passes on the sparse program even when the wide program runs.
     const bool short_off = pretile_schedule(rows, prefill) == Schedule::short_wmma && !register_wmma::short_wmma_enabled();
     if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4 && !short_off) {
-        const auto candidate = pretile_schedule(rows, prefill);
+        // BF16 program only: the FP16 trait (bind_pretile_program) keeps pretile_m64.
+        const auto candidate = pretile_schedule(rows, prefill, register_wmma::pretile_m128_enabled());
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
         if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);
@@ -563,6 +588,34 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
         return schedule;
     }
     return bind_short_schedule<Config, Backend>(schedule, rows, format, workspace, has_projection_override);
+}
+
+// The pretile program binds one arithmetic for both projections of a visit. TURBO's FP16 trait
+// (lowprec::GroupedDecodeCapability::hip_fp16) reuses the incumbent pretile geometry and its refusals.
+struct PretileProgram {
+    grouped_microscaled::Schedule schedule;
+    grouped_microscaled::Arithmetic arithmetic;
+
+    [[nodiscard]] constexpr bool fp16() const {
+        return arithmetic == grouped_microscaled::Arithmetic::pretile_fp16;
+    }
+};
+
+template<class Config, class Backend = HipBackend>
+inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedule,
+        unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
+        lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
+    using namespace grouped_microscaled;
+    if (caps.hip_fp16 && rows != 0U && (prefill || rows <= kPretileDecodeRows) &&
+        format == weight::microscaled::MatrixFormat::nvfp4) {
+        const auto candidate = pretile_schedule(rows, prefill);
+        const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
+        if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
+        if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);
+        if (!reason) return {candidate, Arithmetic::pretile_fp16};
+    }
+    return {bind_pretile_schedule<Config, Backend>(schedule, rows, format, workspace, caps, prefill,
+                                                   has_projection_override), Arithmetic::bf16};
 }
 
 #endif
@@ -799,19 +852,53 @@ struct BlockScaledDecodeBinding {
     unsigned nvfp4_layers = 0U, mxfp8_layers = 0U;
 };
 
-// Pick a row panel from the mean routed rows per expert. The device CSR
+// Pick a row panel (16 / 64 / 128) from the mean routed rows per expert times `headroom`. The device CSR
 // splits each expert's actual count into panels of this height, so dispatch
 // needs one row slice per descriptor regardless of how hot an expert is.
 // A narrow reservation can lift the panel height without reallocating.
-constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
-                                                unsigned capacity, unsigned incumbent) {
-    if (rows == 0U || top_k == 0U || experts == 0U) return incumbent;
+constexpr unsigned panel_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                         unsigned capacity, unsigned incumbent, unsigned headroom = 1U) {
+    if (rows == 0U || top_k == 0U || experts == 0U || headroom == 0U) return incumbent;
     const auto mean = 1U + (std::uint64_t{rows} * top_k - 1U) / experts;
-    unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(std::min<std::uint64_t>(rows, mean)));
+    const auto want = std::min<std::uint64_t>(rows, mean * headroom);
+    unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(want));
     while (panel < std::min(incumbent, grouped_w4a4::kTileRows) &&
            device_grouped::tile_bound(rows, top_k, experts, panel) > capacity)
         panel = grouped_w4a4::decode_tile_rows(panel + 1U);
     return std::min(panel, incumbent);
+}
+
+// Block-scaled (W4A4 / MXFP8) decode: the panel of the mean itself.
+constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                                unsigned capacity, unsigned incumbent) {
+    return panel_descriptor_rows(rows, top_k, experts, capacity, incumbent);
+}
+
+// BF16 tile panel (backend trait `bf16_panel`, CUDA): the same rule with 4x the mean, so an expert's run fits one panel
+// almost always (no duplicated weight bytes) while 1..64 routed rows of top-8 over 128 experts take the 16-row decode body
+// instead of a 64-row tall CTA holding ~4 live rows. The incumbent cut is min(rows, Backend::rows_per_tile). Bits: an
+// output element is one thread's MMA chain over K in ascending order; tile, slice and form do not enter
+// (grouped_w4a4::kMaxTileRows note), so the FAST identity is unchanged and does not depend on the live width.
+inline constexpr unsigned kBf16PanelHeadroom = 4U;
+constexpr unsigned bf16_panel_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                              unsigned capacity, unsigned incumbent) {
+    return panel_descriptor_rows(rows, top_k, experts, capacity, incumbent, kBf16PanelHeadroom);
+}
+
+// Process switch STRIX_CUDA_MOE_BF16_PANEL (default off; exactly "1" binds). Read once; one startup receipt when bound.
+inline constexpr const char* kBf16PanelControl = "STRIX_CUDA_MOE_BF16_PANEL";
+constexpr bool bf16_panel_requested(const char* text) noexcept {
+    return text != nullptr && text[0] == '1' && text[1] == '\0';
+}
+inline bool bf16_panel_requested() {
+    static const bool on = [] {
+        const bool bound = bf16_panel_requested(envcfg::text(kBf16PanelControl));
+        if (bound)
+            std::fprintf(stderr, "strix-moe-bf16-panel/v1 switch=1 rule=panel(min(rows,%u*ceil(rows*top_k/experts)))"
+                         " panels=16/64/128 scope=cuda-fast-decode-verify identity=unchanged\n", kBf16PanelHeadroom);
+        return bound;
+    }();
+    return on;
 }
 
 // Bind the resident banks once. The binder provides the stored format and
@@ -1080,9 +1167,7 @@ inline typename Backend::Status enqueue_visit(
             if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
                 if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
                     plan.block_scaled_decode && plan.activations == grouped_w4a4::Activations::nvfp4 &&
-                    plan.gate_up_tile.outputs == grouped_w4a4::kTileOutputs &&
-                    (plan.gate_up_tile.stages == 0U ||
-                     plan.gate_up_tile.stages == grouped_w4a4::decode_tile_stages(plan.gate_up_tile.rows)) &&
+                    grouped_w4a4::fused_gate_tile(plan.gate_up_tile) &&
                     expert_activation::fits_form(expert_activation::Form::softcapped_swiglu,
                                                  Config::Activation::gate_cap, Config::Activation::up_cap)) {
                     gate_args.tiles.gate_cap = Config::Activation::gate_cap;
@@ -1200,10 +1285,13 @@ inline typename Backend::Status enqueue_visit(
                 imaged.nan_seen = workspace.nan_seen;
                 status = project_image<Config, Backend>(plan.physical_layer, imaged, stream);
                 if (status != Backend::success) return status;
-                return Backend::combine_image(
-                    {workspace.bf16.data(), workspace.fp32.data(), workspace.nan_seen, Config::hidden,
-                     plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows, Config::top_k, Config::hidden,
-                     output.data(), Config::hidden, plan.failure}, stream);
+                const grouped_rows::CombineImageArgs combine{
+                    workspace.bf16.data(), workspace.fp32.data(), workspace.nan_seen, Config::hidden,
+                    plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows, Config::top_k, Config::hidden,
+                    output.data(), Config::hidden, plan.failure};
+                if (gate_up.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16)
+                    return grouped_rows::combine_down_image<false>(combine, stream);
+                return Backend::combine_image(combine, stream);
             }
         }
 #endif
@@ -1222,9 +1310,14 @@ inline typename Backend::Status enqueue_visit(
         status = project_rows(down);
         if (status != Backend::success) return status;
     }
-    return Config::Combine::launch(
-        {workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
-         plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+    const grouped_rows::CombineArgs combine{
+        workspace.fp32.data(), Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(),
+        plan.rows, Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure};
+#if defined(__HIPCC__)
+    if (gate_up.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16)
+        return grouped_rows::combine_down<false>(combine, stream);
+#endif
+    return Config::Combine::launch(combine, stream);
 }
 
 }  // namespace detail
@@ -1235,7 +1328,8 @@ template<class Config, class Backend>
 inline typename Backend::Status enqueue(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, typename Backend::Stream stream) {
-    if (plan.schedule == grouped_microscaled::Schedule::short_wmma ||
+    if (workspace.arithmetic != grouped_microscaled::Arithmetic::bf16 ||
+        plan.schedule == grouped_microscaled::Schedule::short_wmma ||
         grouped_microscaled::pretile_descriptor_rows(plan.schedule) != 0U) return Backend::invalid_value;
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit)) return Backend::invalid_value;
@@ -1283,7 +1377,8 @@ inline typename Backend::Status enqueue_resident(
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
     ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false,
-    std::span<const ExpertWeights> small_host_matrices = {}) {
+    std::span<const ExpertWeights> small_host_matrices = {}, bool narrow_decode_tiles = false,
+    bool bf16_panel = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
@@ -1298,14 +1393,34 @@ inline typename Backend::Status enqueue_resident(
         return status_at("small projection bank admission", Backend::invalid_value);
     unsigned descriptor_rows = Backend::rows_per_tile;
     const unsigned pretile_rows = grouped_microscaled::pretile_descriptor_rows(schedule);
-    if (pretile_rows != 0U) {
+    const bool fp16 = workspace.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16;
+    if (fp16 && schedule != grouped_microscaled::Schedule::short_wmma && pretile_rows == 0U)
+        return Backend::invalid_value;
+    if (fp16 || pretile_rows != 0U) {
         if constexpr (!requires { Backend::register_decode; }) return Backend::invalid_value;
         if (iu4.images || native_mxfp8 || block_scaled_decode || activations != grouped_w4a4::Activations::bf16 ||
             form != grouped_microscaled::Form::bf16_tile)
             return Backend::invalid_value;
+    }
+    if (pretile_rows != 0U) {
         descriptor_rows = pretile_rows;
         out.tile_capacity = std::min(out.tile_capacity,
             device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+    }
+    // Plan tile of the BF16 tall body (grouped_plan_tile.hpp; backend opt-in, process switch, bits unchanged): panels of
+    // 64 rows while the mean routed rows per expert fit them, on the plain automatic/tall BF16 tile route only.
+    if constexpr (requires { Backend::tall_plan_tile; }) {
+        bool overridden = false;
+        if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
+            overridden = static_cast<bool>(projection_override);
+        if (!overridden && !block_scaled_decode && !native_mxfp8 && !iu4.images && !fp16 && pretile_rows == 0U &&
+            form == grouped_microscaled::Form::bf16_tile && activations == grouped_w4a4::Activations::bf16 &&
+            (schedule == grouped_microscaled::Schedule::automatic || schedule == grouped_microscaled::Schedule::tall)) {
+            const unsigned panel = grouped_plan_tile::descriptor_rows(grouped_plan_tile::process_mode(), rows, Config::top_k,
+                                                                      Config::experts, out.tile_capacity, descriptor_rows);
+            grouped_plan_tile::bind_receipt(rows, Config::top_k, Config::experts, panel, descriptor_rows);
+            descriptor_rows = panel;
+        }
     }
     if (block_scaled_decode) {
         using Format = weight::microscaled::MatrixFormat;
@@ -1326,6 +1441,18 @@ inline typename Backend::Status enqueue_resident(
         out.tile_capacity = std::min(out.tile_capacity,
             device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
     }
+    // BF16 tile panel (engine-bound, default off): only the plain BF16 tile of the automatic schedule on a backend with the
+    // trait; any other operand, image or schedule keeps the incumbent cut.
+    if constexpr (requires { Backend::bf16_panel; }) {
+        if (bf16_panel && Backend::bf16_panel && !block_scaled_decode && pretile_rows == 0U && !fp16 && !iu4.images &&
+            !native_mxfp8 && activations == grouped_w4a4::Activations::bf16 &&
+            form == grouped_microscaled::Form::bf16_tile && schedule == grouped_microscaled::Schedule::automatic) {
+            descriptor_rows = bf16_panel_descriptor_rows(rows, Config::top_k, Config::experts, out.tile_capacity,
+                                                         descriptor_rows);
+            out.tile_capacity = std::min(out.tile_capacity,
+                device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+        }
+    }
     device_grouped::Args args{};
     if (!prepare_resident<Config, Backend>(layer, rows, route, device_matrices, csr, out, workspace, args, descriptor_rows)) {
         return status_at("CSR buffers, descriptor capacity or row geometry", Backend::invalid_value);
@@ -1344,6 +1471,15 @@ inline typename Backend::Status enqueue_resident(
     plan.native_mxfp8 = native_mxfp8;
     plan.block_scaled_decode = block_scaled_decode;
     plan.descriptor_rows = descriptor_rows;
+    if (narrow_decode_tiles && block_scaled_decode && activations == grouped_w4a4::Activations::nvfp4) {
+        const auto tile_rows = std::min(rows, descriptor_rows);
+        const auto gate = grouped_w4a4::narrow_decode_tile(tile_rows, true);
+        const auto down = grouped_w4a4::narrow_decode_tile(tile_rows, false);
+        if ((2U * Config::intermediate) % gate.outputs == 0U && Config::hidden % down.outputs == 0U) {
+            plan.gate_up_tile = gate;
+            plan.down_tile = down;
+        }
+    }
     detail::Visit visit{};
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
@@ -1371,7 +1507,7 @@ inline typename Backend::Status enqueue_resident(
         }
         using enum weight::microscaled::MatrixFormat;
         const auto format = Config::format(layer);
-        if (pretile_rows != 0U) {
+        if (pretile_rows != 0U || fp16) {
             if constexpr (!activation_epilogue<Config, Backend>) return Backend::invalid_value;
             const auto& image = workspace.sparse_pretile;
             constexpr unsigned n128 = core::microscaled_pretile::kWideColumns;
@@ -1385,6 +1521,11 @@ inline typename Backend::Status enqueue_resident(
             visit.gate_up.descriptor_experts = visit.down.descriptor_experts = csr.experts;
             visit.gate_up.nvfp4_pretile = image.gate_up;
             visit.down.nvfp4_pretile = image.down;
+            if (fp16) {
+                visit.gate_up.arithmetic = visit.down.arithmetic = workspace.arithmetic;
+                visit.gate_up.activation_weights = plan.assignment_weights.data();
+                visit.gate_up.activation_begins = csr.begins;
+            }
         }
         if (args.register_selected || schedule == grouped_microscaled::Schedule::register_decode ||
             (sparse_plan && !short_wmma && format == nvfp4 &&
@@ -1449,8 +1590,8 @@ inline typename Backend::Status enqueue_resident(
                      layer, rows, assignments, visit.gate_up.mean_tile_rows, descriptor_rows, tiles, gate.rows,
                      visit.gate_up.outputs, visit.gate_up.inputs, visit.down.outputs, visit.down.inputs,
                      grouped_w4a4::identity(activations), adaptive ? "on" : "off", visit.gate_up.max_tile_rows,
-                     gate.rows, gate.outputs, grouped_w4a4::decode_tile_stages(gate.rows),
-                     down.rows, down.outputs, grouped_w4a4::decode_tile_stages(down.rows));
+                     gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
+                     down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
     }
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status_at("expert routing", status);

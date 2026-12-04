@@ -168,6 +168,19 @@ hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsig
     if constexpr (packed_decode::wmma_supported<PackedPolicy>) {
         const auto last = image.first_position + image.count - 1U;
         const auto visible = last - mask::window_lo(last, window) + 1U;
+        // Row mode uses the common per-query crossover and split combine,
+        // even on the contiguous cache table used by the shared-KV launcher.
+        if (packed && wmma.row_schedule && wmma.admits(kv::Form::bf16)) {
+            const auto route = wmma.for_window(image.count, visible);
+            const auto status = launch_prepared_lane_attention<PackedPolicy>(args,
+                PreparedBf16CohortLaneTable{pages.selection}, image.count,
+                lane_key_splits(last, window), stream, workspace.data(), row_ws, route,
+                route.enabled && hip_decode_wmma_short(image.first_position, window));
+            if (status != hipSuccess) return status;
+            if constexpr (!ProducersCheckBiasAndSinks)
+                return enqueue_validate_prepared_finite(image, heads, kv_heads, dim, relative_extent, failure, stream);
+            return hipSuccess;
+        }
         wmma = wmma.for_window(image.count, visible);
         used_wmma = packed && wmma.admits(kv::Form::bf16);
         if (used_wmma) {

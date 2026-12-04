@@ -1,6 +1,10 @@
 schema = "strix-model/v1"
 name = "inkling2-mini"
 
+[assets]
+checkpoint_repo = "thinkingmachines/Inkling-2-Mini"
+checkpoint_shard = "model-00001-of-00001.safetensors"
+
 # Checkpoint generation_config.json at revision ed40e7d.
 [sampling]
 temperature = 1.0
@@ -75,6 +79,10 @@ file = "inkling2-mini-sp4t-attn.lowbit-pack"
 identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef"
 cuda_arithmetic = "sp4t-bf16-mma1-v1"
 
+[weights.sp4_gate_decode]
+file = "inkling2-mini-sp4t-attn-gate.lowbit-pack"
+identity = "dbcf04aac796533562976d3551e775c8e920654b49ef0e49c7374c3e31ae7786"
+
 [fusion]
 groups = ["qkv", "conv4.clip.kv_append"]
 
@@ -106,6 +114,7 @@ drafter = "mtp.safetensors"
 # [drafter.policy.block_lead] has its row, else only when named (--dflash DIR).
 # Never fetched by the engine.
 block_drafter = "dflash2"
+block_drafter_repo = "incoai/Inkling-2-Mini-DFlash2"
 max_draft_by_live = [7, 2]
 lookup = true
 # A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
@@ -150,6 +159,11 @@ cuda = 0.015
 exact = true
 fast = true
 turbo = true
+
+# FAST and TURBO singleton greedy route on either entry point.
+[drafter.policy.resident_block]
+cuda = true
+hip = false
 
 [drafter.policy.block_wins_ties]
 exact = true

@@ -9,6 +9,10 @@
 
 namespace strix::model_data::inkling2_mini {
 
+namespace assets {
+inline constexpr std::string_view checkpoint_repo = "thinkingmachines/Inkling-2-Mini";
+inline constexpr std::string_view checkpoint_shard = "model-00001-of-00001.safetensors";
+} // namespace assets
 namespace catalogue {
 inline constexpr std::string_view engines[] = {"inkling2-mini"};
 } // namespace catalogue
@@ -45,6 +49,7 @@ inline constexpr bool fast = true;
 inline constexpr bool turbo = true;
 } // namespace block_by_default
 inline constexpr std::string_view block_drafter = "dflash2";
+inline constexpr std::string_view block_drafter_repo = "incoai/Inkling-2-Mini-DFlash2";
 namespace block_lead {
 inline constexpr double cuda = 0x1p+1 /* 2 */;
 } // namespace block_lead
@@ -60,6 +65,10 @@ inline constexpr bool probe_drafts = true;
 namespace probe_loss {
 inline constexpr double cuda = 0x1.eb851eb851eb8p-7 /* 0.015 */;
 } // namespace probe_loss
+namespace resident_block {
+inline constexpr bool cuda = true;
+inline constexpr bool hip = false;
+} // namespace resident_block
 namespace served_hip_acceptance {
 inline constexpr double dflash2[] = {0x1.a3d70a3d70a3dp-1 /* 0.82 */, 0x1.8f5c28f5c28f6p-1 /* 0.78 */,
     0x1.8p-1 /* 0.75 */, 0x1.6666666666666p-1 /* 0.7 */, 0x1.4cccccccccccdp-1 /* 0.65 */,
@@ -170,6 +179,10 @@ inline constexpr std::string_view cuda_arithmetic = "sp4t-bf16-mma1-v1";
 inline constexpr std::string_view file = "inkling2-mini-sp4t-attn.lowbit-pack";
 inline constexpr std::string_view identity = "ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef";
 } // namespace sp4_decode
+namespace sp4_gate_decode {
+inline constexpr std::string_view file = "inkling2-mini-sp4t-attn-gate.lowbit-pack";
+inline constexpr std::string_view identity = "dbcf04aac796533562976d3551e775c8e920654b49ef0e49c7374c3e31ae7786";
+} // namespace sp4_gate_decode
 namespace tensor_formats {
 namespace cuda {
 inline constexpr std::string_view drafter = "int8-row";

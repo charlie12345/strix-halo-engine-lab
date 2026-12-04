@@ -68,10 +68,10 @@ public:
 
     template <class Runtime, class Stream, class Work>
     bool run(Runtime& runtime, Stream stream, bool enabled, bool stable, const StepBlock& block,
-             const Binding& binding, Work& work) {
+             const Binding& binding, Work& work, std::uint32_t variant_offset = 0U) {
         if (stream_programs_ || ReplayPolicy::index(block.h.rows) >= ReplayPolicy::kWidths) return false;
         if (enabled && stable) validate_graph_rows(block, layout_);
-        return run_program(runtime, stream, enabled, stable, block, binding, work, block.h.rows);
+        return run_program(runtime, stream, enabled, stable, block, binding, work, block.h.rows + variant_offset);
     }
 
     template <class Runtime, class Stream, class Work>
@@ -100,7 +100,7 @@ public:
 
     template <class Runtime, class Stream, class Work>
     bool run_table(Runtime& runtime, Stream stream, bool enabled, bool stable, const CohortTableSubmission& table,
-                   const Binding& binding, Work& work) {
+                   const Binding& binding, Work& work, std::uint32_t variant_offset = 0U) {
         if (stream_programs_ || table.header.width != binding.width ||
             ReplayPolicy::index(binding.width) >= ReplayPolicy::kWidths)
             return false;
@@ -109,7 +109,7 @@ public:
              table.header.active_rows == 0U || table.header.active_rows > table.header.width ||
              table.header.windows == 0U || table.header.windows > table.header.active_rows))
             throw std::invalid_argument("invalid cohort graph table");
-        return run_program(runtime, stream, enabled, stable, table, binding, work, binding.width);
+        return run_program(runtime, stream, enabled, stable, table, binding, work, binding.width + variant_offset);
     }
 
     [[nodiscard]] bool uses_stream_programs() const noexcept { return stream_programs_.has_value(); }
@@ -130,6 +130,15 @@ public:
         invalidate(runtime);
         bindings_ = {};
         policy_.reset();
+    }
+
+    template <class Runtime>
+    void erase(Runtime& runtime, std::uint32_t key) noexcept {
+        if (const auto at = ReplayPolicy::index(key); at < ReplayPolicy::kWidths) {
+            runtime.discard(at);
+            bindings_[at].reset();
+            policy_.invalidate_width(key);
+        }
     }
 
     // The replay policy is indexed by physical width in width mode and by active streams in stream mode.

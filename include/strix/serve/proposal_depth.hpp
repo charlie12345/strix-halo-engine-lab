@@ -4,11 +4,14 @@
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -81,6 +84,42 @@ struct ProposalPrefixEstimate {
     return prefix;
 }
 
+// Fixed-K depth of one lane: min(room, K) rows, untrimmed, when the lane's estimated accepted prefix at that depth
+// reaches min_accept (0 admits every lane); depth 0 when the switch is off or the lane is not admitted, and the
+// lane then keeps the incumbent priced depth. A function of the lane's own tried/kept counts only: it never
+// depends on how many lanes are live, and emitted ids never depend on depth (greedy verify keeps target tokens).
+[[nodiscard]] inline ProposalPrefixEstimate fixed_lane_prefix(const ProposalDepthLane& lane, std::uint32_t room,
+                                                              std::uint32_t fixed, double min_accept, double prior,
+                                                              double weight) noexcept {
+    ProposalPrefixEstimate prefix;
+    const auto depth = std::min(room, fixed);
+    if (depth == 0U) return prefix;
+    double estimated = 1.0;
+    for (std::uint32_t d = 0; d < depth; ++d) {
+        estimated *= proposal_depth_acceptance(lane, d, prior, weight);
+        prefix.accepted += estimated;
+    }
+    if (prefix.accepted < min_accept) return {};
+    prefix.depth = depth;
+    return prefix;
+}
+
+// Next depth of the served candidate ladder (1, 2, 4, ... or every depth when calibrated), with the fixed depth
+// always offered when it lies inside the ladder's range.
+[[nodiscard]] constexpr std::uint32_t next_candidate_depth(std::uint32_t depth, std::uint32_t max_room, bool every,
+                                                           std::uint32_t fixed) noexcept {
+    const auto next = depth + (every ? 1U : std::min(depth, max_room - depth));
+    return fixed > depth && fixed < next ? fixed : next;
+}
+
+// The prefix a served round drafts for one lane: the admitted fixed-K prefix, else the trimmed measured prefix.
+[[nodiscard]] inline ProposalPrefixEstimate served_proposal_prefix(const ProposalDepthLane& lane, std::uint32_t room,
+                                                                   double prior, double weight, std::uint32_t fixed,
+                                                                   double min_accept) noexcept {
+    if (const auto f = fixed_lane_prefix(lane, room, fixed, min_accept, prior, weight); f.depth != 0U) return f;
+    return measured_proposal_prefix(lane, room, prior, weight);
+}
+
 // Each lane's acceptance is conditional on reaching that depth. Keep the
 // history responsive to changes in the request without aging unobserved tails.
 inline void observe_proposal_depth(double& tried, double& kept, bool accepted, bool after_plain) noexcept {
@@ -126,20 +165,157 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
         padded_verify_width(tail * window, capacity);
 }
 
+// `ms` is the steady round: every lane reuses the block prepared by the
+// previous round. `foreground_ms` is the same round entered from a plain
+// round, where every lane drafts in the foreground (0 = not measured).
 struct RoundWorkQuote {
     std::uint32_t depth, verify_rows, verify_passes;
     double ms;
+    double foreground_ms = 0.0;
 };
 
+// `foreground_share` is the part of the one-time foreground surcharge this
+// round pays: foreground lanes / width / amortising rounds, in [0, 1].
 struct MeasuredRoundWorkBand {
     double plain_ms = 0.0;
     std::span<const RoundWorkQuote> drafts{};
+    double foreground_share = 0.0;
 };
+
+// Steady price plus the share of the foreground surcharge actually incurred.
+[[nodiscard]] inline double round_work_quote_ms(const RoundWorkQuote& quote, double foreground_share) noexcept {
+    const double share = foreground_share > 0.0 ? (foreground_share < 1.0 ? foreground_share : 1.0) : 0.0;
+    const double surcharge = quote.foreground_ms > quote.ms ? quote.foreground_ms - quote.ms : 0.0;
+    return quote.ms + surcharge * share;
+}
+
+// Rounds over which a lane that enters the wide schedule now repays its
+// foreground draft: remaining tokens over expected tokens per round, 1..16.
+[[nodiscard]] inline double foreground_amortising_rounds(double remaining_tokens, double tokens_per_round) noexcept {
+    if (!(tokens_per_round > 0.0) || !(remaining_tokens > 0.0)) return 1.0;
+    const double rounds = remaining_tokens / tokens_per_round;
+    return rounds < 1.0 ? 1.0 : rounds > 16.0 ? 16.0 : rounds;
+}
 
 [[nodiscard]] inline double plain_round_work_ms(const CycleCost& prior, std::uint32_t width,
                                                  std::uint32_t passes) noexcept {
     return prior.fixed_ms * passes + (prior.row_ms + prior.lane_ms) * width;
 }
+
+// Served wide rounds per (mean-context class, bucket). Once both sides have
+// samples they replace the startup quote, and a K declined by price is
+// retried with backoff (two rounds: the foreground entry, then one steady
+// round that is observed), so a plain decision cannot latch for the lifetime.
+struct WideLivePrice {
+    static constexpr unsigned first_backoff = 8U, max_backoff = 64U, min_samples = 2U;
+    double plain_ms = 0.0, steady_ms = 0.0;
+    unsigned plain_samples = 0U, steady_samples = 0U;
+    unsigned declined = 0U, backoff = first_backoff, probe_rounds = 0U;
+    // While K keeps winning, plain is re-measured every `period` won
+    // rounds by two plain rounds; only the second is a price (the first still
+    // pays the prior K round's successor draft).
+    static constexpr unsigned default_refresh_period = 256U;
+    unsigned since_plain = 0U, refresh_rounds = 0U;
+    bool after_draft = false;
+
+    // Every served wide round, in order. `priced` = the round is a clean
+    // price sample (decode turn, no capture, steady or plain).
+    void observe_round(bool drafted, double ms, bool priced) noexcept {
+        if (priced && (drafted || !after_draft)) observe(drafted, ms);
+        after_draft = drafted;
+        if (!drafted) since_plain = 0U;
+    }
+    // Called on a won K round; true = run this round plain instead.
+    [[nodiscard]] bool plain_refresh_due(unsigned period = default_refresh_period) noexcept {
+        if (refresh_rounds != 0U) {
+            --refresh_rounds;
+            return true;
+        }
+        if (++since_plain < period) return false;
+        since_plain = 0U;
+        refresh_rounds = 1U;
+        return true;
+    }
+    // Served prices replace the startup quote only on both sides at once:
+    // the same statistic (served mean) at the same live width.
+    [[nodiscard]] bool priced() const noexcept { return priced_plain() && priced_steady(); }
+
+    void observe(bool drafted, double ms) noexcept {
+        if (!(ms > 0.0) || !std::isfinite(ms)) return;
+        auto& mean = drafted ? steady_ms : plain_ms;
+        auto& samples = drafted ? steady_samples : plain_samples;
+        // Running mean for the first samples, then an EWMA (alpha 1/4).
+        mean = samples == 0U ? ms : mean + (ms - mean) / static_cast<double>(std::min(samples + 1U, 4U));
+        if (samples < std::numeric_limits<unsigned>::max()) ++samples;
+    }
+    [[nodiscard]] bool priced_plain() const noexcept { return plain_samples >= min_samples; }
+    [[nodiscard]] bool priced_steady() const noexcept { return steady_samples >= min_samples; }
+    void won() noexcept {
+        declined = probe_rounds = 0U;
+        backoff = first_backoff;
+    }
+    // Called on a declined round; true = run K anyway (a probe).
+    [[nodiscard]] bool probe_due() noexcept {
+        if (probe_rounds != 0U) {
+            --probe_rounds;
+            return true;
+        }
+        if (++declined < backoff) return false;
+        declined = 0U;
+        backoff = std::min(backoff * 2U, max_backoff);
+        probe_rounds = 1U;
+        return true;
+    }
+};
+
+// Wide-verify route arbiter (STRIX_SERVE_WIDE_ARBITER = 1, default 0). The wide round and the incumbent narrow
+// priced round of the same key (context class, live width) compete on realized yield: committed ids per decode ms
+// of clean served rounds. The wide price alone compares K against plain only, so a width whose narrow priced depth
+// beats both used to lose to "wide wins against plain" (rf_refaudit SPEC item 1). Order: wide until it has
+// min_samples, then narrow until it has min_samples, then the higher yield serves and the other route is re-measured
+// by probe_rounds rounds every probe_period served rounds. The first round after a route switch pays the previous
+// route's tail (successor draft) and is not a sample. Emitted ids never depend on the route: wide admission requires
+// the fixed (width-independent) arithmetic both routes run; only the rows per round change.
+struct WideRouteArbiter {
+    // A probe yields probe_rounds - 1 samples (its first round is a switch round): 3 keeps two per period.
+    static constexpr unsigned min_samples = 2U, default_probe_period = 64U, probe_rounds = 3U;
+    std::array<double, 2> yield{};       // [narrow, wide] committed ids per ms
+    std::array<unsigned, 2> samples{};
+    unsigned served = 0U, probing = 0U;
+    bool have_last = false, last_wide = false;
+
+    // The route of this round; called once per eligible round.
+    [[nodiscard]] bool take_wide(unsigned period = default_probe_period) noexcept {
+        if (samples[1] < min_samples) return true;
+        if (samples[0] < min_samples) return false;
+        const bool best = yield[1] >= yield[0];
+        if (probing != 0U) {
+            --probing;
+            return !best;
+        }
+        if (++served >= std::max(period, 2U * probe_rounds)) {
+            served = 0U;
+            probing = probe_rounds - 1U;
+            return !best;
+        }
+        return best;
+    }
+    // Every eligible served round, in order. `clean` = a decode turn without capture, prompt rows or riders.
+    void observe(bool wide, double ids, double ms, bool clean) noexcept {
+        const bool switched = have_last && last_wide != wide;
+        have_last = true;
+        last_wide = wide;
+        if (switched || !clean || !(ids > 0.0) || !(ms > 0.0) || !std::isfinite(ms)) return;
+        const auto route = static_cast<std::size_t>(wide);
+        const double y = ids / ms;
+        auto& mean = yield[route];
+        auto& n = samples[route];
+        // Running mean for the first samples, then an EWMA (alpha 1/4), as WideLivePrice.
+        mean = n == 0U ? y : mean + (y - mean) / static_cast<double>(std::min(n + 1U, 4U));
+        if (n < std::numeric_limits<unsigned>::max()) ++n;
+    }
+    [[nodiscard]] bool settled() const noexcept { return samples[0] >= min_samples && samples[1] >= min_samples; }
+};
 
 // Price deterministic work with the configured coefficients. The marginal
 // cost of a speculative verify row can differ from that of a plain anchor.
@@ -149,15 +325,24 @@ struct MeasuredRoundWorkBand {
     const spec::RoundWorkHistory& history, const CycleCost& prior,
     std::uint32_t width, std::uint32_t plain_passes,
     std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0,
-    const MeasuredRoundWorkBand* measured = nullptr) {
+    const MeasuredRoundWorkBand* measured = nullptr, std::uint32_t fixed_depth = spec::draft::fixed_depth(),
+    bool fixed_priced = spec::draft::fixed_depth_priced()) {
     const auto anchors = static_cast<double>(width);
     const double plain = measured ? measured->plain_ms : plain_round_work_ms(prior, width, plain_passes);
     spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
     if (!(plain > 0.0)) return best;
+    // Fixed-K rounds take the deepest offered shape within K, whatever its price. Priced (fixed_priced): the
+    // fixed shape is offered by the caller's ladder and competes on the same price as every other depth.
+    std::uint32_t fixed = 0U;
+    if (const auto forced = spec::draft::forced_fixed_depth(fixed_depth, fixed_priced); forced != 0U)
+        for (const auto& candidate : candidates)
+            if (candidate.verify_passes != 0U && candidate.shape.depth <= forced)
+                fixed = std::max(fixed, candidate.shape.depth);
     auto probe = best;
     for (const auto& candidate : candidates) {
         if (candidate.verify_passes == 0U) continue;
         const auto& shape = candidate.shape;
+        if (fixed != 0U && shape.depth != fixed) continue;
         const auto quote = history.quote(shape);
         const auto passes = std::max(candidate.verify_passes, quote.verify_passes);
         const auto physical_rows = std::max({width + shape.draft_rows, candidate.verify_rows,
@@ -167,7 +352,7 @@ struct MeasuredRoundWorkBand {
             const auto price = std::ranges::find(measured->drafts, shape.depth, &RoundWorkQuote::depth);
             if (price == measured->drafts.end() || physical_rows > price->verify_rows ||
                 passes > price->verify_passes) continue;
-            cost = price->ms;
+            cost = round_work_quote_ms(*price, measured->foreground_share);
         } else {
             const auto extra_row_ms = verify_row_ms > 0.0 ? verify_row_ms : prior.row_ms;
             const double row_cost = verify_row_ms > 0.0
@@ -176,6 +361,8 @@ struct MeasuredRoundWorkBand {
             cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
                 row_cost + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
         }
+        if (fixed != 0U && cost > 0.0)
+            return {shape, false, cost, candidate.expected, plain * candidate.expected / (anchors * cost)};
         if (!(cost > 0.0) || !(plain * candidate.expected > anchors * cost)) continue;
         const double local = candidate.expected - anchors;
         // Two prior rounds keep very short previous periods from dominating
@@ -197,8 +384,25 @@ class ProposalDepthPlanner {
 public:
     void plan(std::span<std::uint32_t> rooms, std::span<const ProposalDepthLane> lanes,
               std::uint32_t spare, std::uint64_t round, const CycleCost& cost,
-              double prior, double prior_weight) {
+              double prior, double prior_weight, std::uint32_t fixed_depth = spec::draft::fixed_depth(),
+              double fixed_min_accept = 0.0) {
         if (rooms.empty()) return;
+        if (fixed_depth != 0U) {
+            // Fixed-K rounds: every admitted lane drafts min(K, room) rows untrimmed, a lane below the admission
+            // keeps its measured prefix, both while the forward has spare rows, in the same rotating order the
+            // priced planner uses.
+            const auto first = round % rooms.size();
+            const auto weight = std::max(1.0, prior_weight);
+            auto unreserved = spare;
+            for (std::size_t at = 0; at < rooms.size(); ++at) {
+                const auto i = (first + at) % rooms.size();
+                auto& room = rooms[i];
+                room = std::min(served_proposal_prefix(lanes[i], room, prior, weight, fixed_depth, fixed_min_accept).depth,
+                                unreserved);
+                unreserved -= room;
+            }
+            return;
+        }
         std::size_t entries = 0;
         for (const auto room : rooms) entries += std::size_t{room} + 1U;
         probabilities_.resize(entries);

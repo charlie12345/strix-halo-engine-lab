@@ -4,6 +4,7 @@
 #include "strix/serve/cohort_decode.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <span>
@@ -31,11 +32,52 @@ enum class PairLaneSpec { legacy, plain, speculate };
 
 // The lane-speculation regime default (kLaneSpecRegimeMaxLive, cohort_decode.hpp): unset speculates when the engine
 // can draft (legacy otherwise); 0, plain and 1 stay explicit. The cohort decoder keeps rounds wider than the regime plain.
-[[nodiscard]] inline PairLaneSpec pair_lane_spec_default(const char* setting, bool drafts_available) {
-    const char* value = envcfg::text(setting);
+[[nodiscard]] inline PairLaneSpec pair_lane_spec_default(const char* setting, const char* value, bool drafts_available) {
     if (!value || std::string_view(value).empty())
         return drafts_available ? PairLaneSpec::speculate : PairLaneSpec::legacy;
     return pair_lane_spec(setting, value);
+}
+
+[[nodiscard]] inline PairLaneSpec pair_lane_spec_default(const char* setting, bool drafts_available) {
+    return pair_lane_spec_default(setting, envcfg::text(setting), drafts_available);
+}
+
+inline constexpr char kPairLaneSpecRegimeEnv[] = "STRIX_SERVE_MIXED_ROUNDS";
+inline constexpr char kDrafterInflightEnv[] = "STRIX_SERVE_DRAFTER_INFLIGHT";
+
+struct PairLaneSpecSelection {
+    PairLaneSpec mode = PairLaneSpec::legacy;
+    bool regime = false;
+    const char* refusal = nullptr;
+};
+
+// A server can trial the shared default without changing the incumbent value of its own switch.
+[[nodiscard]] inline PairLaneSpecSelection opt_in_pair_lane_spec(
+    const char* setting, const char* value, const char* opt_in, const char* unavailable) {
+    if (!envcfg::parse_flag(opt_in, false)) return {pair_lane_spec(setting, value)};
+    if (value && *value) return {pair_lane_spec(setting, value), false, "explicit-lane-spec"};
+    return {pair_lane_spec_default(setting, value, unavailable == nullptr), unavailable == nullptr, unavailable};
+}
+
+// Zero leaves the backend's context policy in place. A positive cap can only reduce it.
+[[nodiscard]] inline std::uint32_t pair_drafter_inflight_cap(const char* value) {
+    if (!value || !*value) return 0U;
+    const std::string_view text(value);
+    std::uint32_t cap = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), cap);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || cap > kPairLaneSpecSlots)
+        throw std::invalid_argument(std::string(kDrafterInflightEnv) + " expects 0.." + std::to_string(kPairLaneSpecSlots));
+    return cap;
+}
+
+[[nodiscard]] inline const char* pair_drafter_refusal(std::uint32_t slots, bool cohort_requested,
+                                                     bool drafter_enabled, bool assets, bool context_capacity) {
+    if (slots < 2U) return "native-single-slot";
+    if (!cohort_requested) return "cohort-disabled";
+    if (!drafter_enabled) return "drafter-disabled";
+    if (!assets) return "drafter-assets-missing";
+    if (!context_capacity) return "drafter-context-capacity-zero";
+    return nullptr;
 }
 
 [[nodiscard]] inline const char* pair_lane_spec_name(PairLaneSpec mode) {

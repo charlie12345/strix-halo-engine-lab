@@ -3,6 +3,7 @@
 #include "strix/serve/controller_fusion.hpp"
 #include "strix/serve/resident_expert_route.hpp"
 
+#include "serve/resident_attention_weights.hpp"
 #include "serve/resident_forward_programs.hpp"
 
 #include "strix/lowprec/moe_projection.hpp"
@@ -10,6 +11,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
+#include "moe_core/grouped_plan_tile.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
@@ -142,7 +144,11 @@ public:
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), cold_load_(std::move(cold_load)),
-          tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
+          // CUDA: room for the 64-row plan panels when STRIX_MOE_CUDA_PLAN_TILE is on (grouped_plan_tile.hpp).
+          tiles_(kBackendHip ? moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)
+                             : moe_core::grouped_plan_tile::tile_capacity(moe_core::grouped_plan_tile::process_mode(),
+                                                                         max_rows_, kExpertsPerToken, kExperts,
+                                                                         Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
@@ -210,7 +216,10 @@ public:
         }
     }
 
-    void bind_tensor_weights(const MiniTargetTensorWeights& images) { tensor_weights_ = &images; }
+    void bind_tensor_weights(const MiniTargetTensorWeights& images, serve::ResidentAttentionWeightPolicy policy) {
+        tensor_weights_ = &images;
+        attention_weights_.bind(policy);
+    }
     [[nodiscard]] mini_gpu::Stream stream() const { return stream_; }
 #if !defined(__HIPCC__)
     // The attention linears' backend (what attention() prepares with): the operand class the staged attention weights'
@@ -311,21 +320,25 @@ public:
     }
 
 #if defined(__HIPCC__)
-    bool bind_hip_attention_profile(profile::Name tier) {
-        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier);
+    bool bind_hip_attention_profile(profile::Name tier, serve::ResidentArithmeticPolicy arithmetic = {}) {
+        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier, arithmetic);
         return hip_attention_wmma_.enabled;
+    }
+    [[nodiscard]] std::string_view hip_decode_wmma_identity(kv::Form form) const {
+        return hip_attention_wmma_.admits(form) && attn_core::dense::packed_hip_decode_attention_enabled()
+            ? hip_attention_wmma_.active_identity() : "off";
     }
 #else
     void set_packed_paged_attention_split(bool selected) {
         packed_paged_attention_.configure(selected, kQueryHeads, kHeadWidth);
     }
 
-    void bind_cuda_decode_attention(cuda_core::PreparedDecodeLanes layout, bool split, bool contiguous_bf16,
+    void bind_cuda_decode_attention(serve::ResidentCudaDecodeAttention choice, bool supported_kv,
                                     unsigned mixed_rows, unsigned context) {
-        cuda_decode_lanes_ = layout;
+        cuda_decode_lanes_ = choice.layout;
         programs_.set_decode_attention_planning(
-            step_attention_split_.configure(contiguous_bf16, split, layout, kQueryHeads, kKvHeads, kHeadWidth,
-                                             mixed_rows, context));
+            step_attention_split_.configure(supported_kv, choice.row_split, choice.layout, kQueryHeads, kHeadWidth,
+                                             mixed_rows, context, choice.workspace_rows));
     }
 #endif
 
@@ -372,6 +385,8 @@ public:
         if (selection.active()) integer_.emplace(selection, tier, weights_, matrices_.data(), max_rows_, stream_);
 #if defined(__HIPCC__)
         force_wide_verify_ = core::fma_rows::wide_bf16_verify_candidate(tier);
+#else
+        cuda_small_moe_union_ = moe_core::grouped_decode::cuda_small_union_selected(tier);
 #endif
     }
 
@@ -551,17 +566,13 @@ public:
 #endif
     }
 
-    // Request turns can change the weight bindings of previously captured graphs.
-    void set_request_compact_weights(serve::ResidentCompactWeights format) noexcept {
-        if (request_compact_weights_ == format) return;
-        programs_.reset_step_graph();
-        request_compact_weights_ = format;
+    [[nodiscard]] bool sp4_decode_bound() const noexcept {
+        return weights_.bf16_bound() && weights_.compact_head_bound() &&
+               weights_.compact_head().storage == weight::kSP4TWeightStorage;
     }
 
-    // CUDA binds the SP4 image once for the instance, including verification and split cohort passes.
     [[nodiscard]] bool cuda_sp4_decode_bound() const noexcept {
-        return !kBackendHip && weights_.compact() && weights_.bf16_bound() && weights_.compact_head_bound() &&
-               weights_.compact_head().storage == weight::kSP4TWeightStorage;
+        return !kBackendHip && weights_.compact() && sp4_decode_bound();
     }
 
     [[nodiscard]] bool lowbit_applies(MiniAppendKind kind, unsigned rows,
@@ -572,8 +583,15 @@ public:
     [[nodiscard]] serve::ResidentCompactWeights compact_weight_format(MiniAppendKind kind, unsigned rows,
         unsigned decode_cohort_width = 0U) const noexcept {
         static_assert(kMiniWideVerifyRows <= kMiniLowBitStepBand);
+        bool fixed_sp4 = kBackendHip ? sp4_decode_bound() : cuda_sp4_decode_bound();
+        if (kBackendHip && weights_.compact() && weights_.bf16_bound()) {
+            // The SP4 gate pack keeps the fixed SP4 accumulator for every row count.
+            const auto& gate = weights_.compact_attention(0U).matrix[static_cast<unsigned>(MiniAttentionProjection::output_gate)];
+            const auto* compact = std::get_if<weight::ResidentMatrixView>(&gate);
+            if (compact && compact->storage == weight::kSP4TWeightStorage) fixed_sp4 = true;
+        }
         return serve::resident_compact_weight_pass(weights_.compact() || weights_.compact_head_bound(),
-            weights_.bf16_bound(), request_compact_weights_, cuda_sp4_decode_bound(), kind, rows,
+            weights_.bf16_bound(), serve::ResidentCompactWeights::all, fixed_sp4, kind, rows,
             decode_cohort_width, kMiniLowBitStepBand);
     }
     // The current chunk reads the compact roles (attention projections here, the head in the decoder).
@@ -588,21 +606,22 @@ public:
         lowbit_arithmetic_ = arithmetic;
     }
 
-    void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
+    void start_chunk(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
         // Route capture/replay reads or writes host data synchronously. The step graph itself is
         // decided by try_step_graph; the route only picks the row geometry here.
-        select_route(rows, kind, decode_cohort_width);
+        select_route(rows, kind, decode_cohort_width, live_rows);
         clear_paged_attention();
         clear_flags();
     }
 
-    void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
-        select_route(rows, kind, decode_cohort_width);
+    void prepare_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U, unsigned live_rows = 0U) {
+        select_route(rows, kind, decode_cohort_width, live_rows);
     }
 
-    // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
+    // Bind resident expert images and resize the shared CSR arena at startup.
     // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U) {
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps,
+        [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U, [[maybe_unused]] std::uint64_t device_budget = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;
@@ -614,39 +633,46 @@ public:
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
-        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load.
+        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load. The image is
+        // sized for the wide program it is planned for or for the TURBO FP16 trait.
+        bool pretile_budgeted = true;  // false only when this decoder's memory verdict refused the image
+        const bool lazy_budget = device::served_kv_lazy();
         if (caps.min_rows != 0U && !caps.register_wmma) {
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts, moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                banks, bank, kExperts,
+                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
-            in.free_bytes = memory.free;
-            serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
-            grouped = serve::resolve_hip_pretile(in, grouped);
-            const auto rebound = serve::hip_pretile_load::rebind(grouped.pretile);
-            if (rebound.agrees) {
-                std::fprintf(stderr, "strix-hip-moe-default identity=%s pretile_wide=%d short_wmma=%d%s%s\n",
-                             grouped.identity.c_str(),
-                             moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? 1 : 0,
-                             moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? 1 : 0,
-                             grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
-            } else {
-                // The process identity was decided by an earlier candidate; this one's memory verdict differs.
-                profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",
-                    rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
-                    "process-pretile-identity-bound-earlier"}, std::cerr);
-                // The kernels read the bound image, which no longer fits: refuse this candidate as a device
-                // allocation failure so the chunk ladder tries fewer rows (never run on a stale memory verdict).
-                if (rebound.bound)
-                    throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
-            }
+            in.lazy_budget = lazy_budget;
+            in.free_bytes = lazy_budget ? serve::resident_device_free(memory.free, memory.total, device_budget)
+                                        : memory.free;
+            const auto binding = serve::bind_hip_pretile_budget(in);
+            // Kept from def3g: the kernels read the bound image, which no longer fits this candidate: refuse it as
+            // a device allocation failure so the chunk ladder tries fewer rows (never a stale memory verdict).
+            if (binding.bound_image_refused())
+                throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
+            const auto& decision = binding.decision;
+            pretile_budgeted = decision.pretile;
+            // OFF prints the receipt only when this candidate agrees with the process identity (def3g).
+            if (lazy_budget || binding.rebound.agrees)
+                serve::report_hip_moe_default(decision, serve::kHipPretileSwitch,
+                                              in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
+                                              profile::DeclineOrigin::memory, std::cerr,
+                                              std::string("pretile_wide=") +
+                                                  (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
+                                                  " short_wmma=" +
+                                                  (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
         }
-        if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
+        // Lazy: a refused image is never allocated. OFF: the eager incumbent's process-identity rule alone.
+        if ((pretile_budgeted || !lazy_budget) && !sparse_pretile_ &&
+            mini_grouped::needs_sparse_pretile(caps, stable_weights()))
+            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
+        caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
+                                                      banks, std::cerr);
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
-                                                                  sparse_pretile_.has_value());
+                                                                  sparse_pretile_.has_value(), caps);
         // Serve setup binds capacity before a caller borrows StepProgramBuffers.
         // Graph invalidation cannot refresh an already returned route_ids pointer.
         if (capacity > tiles_) {
@@ -660,9 +686,13 @@ public:
             tiles_ = capacity;
         }
 #endif
+        if (wide_grouped_decode_.hip_fp16 != caps.hip_fp16)
+            programs_.invalidate_step_graph();
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
     }
+
+    void bind_narrow_decode_expert_tiles(bool selected) noexcept { narrow_decode_expert_tiles_ = selected; }
 
     // Binding: what the bound grouped decode runs, for the shared strict receipt (serve and command line).
     [[nodiscard]] serve::HipGroupedMoeReceipt hip_moe_receipt() const {
@@ -715,6 +745,17 @@ public:
         };
     }
 
+    [[nodiscard]] serve::ResidentDraftLaunchBinding draft_launch_binding() const noexcept {
+#if defined(__HIPCC__)
+        return {.dense = static_cast<unsigned>(dense_policy_.hip_fixed_wmma()),
+                .packed = route_.packed_moe,
+                .wide = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_),
+                .forced = force_wide_verify_, .packed_window = programs_.packs_resident_verify_dense()};
+#else
+        return {.dense = static_cast<unsigned>(cuda_dense_rows())};
+#endif
+    }
+
     // Served held-back route on a chunk-invariant backend (CUDA): every prefill row keeps the grouped tile, a one-row
     // prefill chunk included (mini_resident_chunk_route grouped_prefill), so a served prompt row's bits do not depend
     // on the admitted chunk or the pieces. Set once before any append; the command line keeps its one-row route.
@@ -734,12 +775,6 @@ public:
     template <class T>
     void copy(std::span<const T> input, std::span<T> output) { programs_.copy(input, output); }
 
-    void reset_prompt_operands_for_mixed_forward() {
-        set_moe_w4a4(moe_core::grouped_w4a4::Activations::bf16);
-        set_prompt_fp8_attention(false);
-        static_cast<void>(set_dense_a4w4(0U));
-    }
-
     void set_wide_served_rows(bool enabled) noexcept { wide_served_rows_ = enabled; }
 
     void bind_dense_policy(serve::ResidentDensePolicy policy) noexcept { dense_policy_ = policy; }
@@ -752,14 +787,9 @@ public:
                mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_);
-        const auto plan = core::fma_rows::plan_wide_bf16_verify(
-            input, width, rows, projections, kVocabulary, route_.packed_moe, wide_decode, force_wide_verify_,
-            dense_policy_.prefers_candidate(rows));
-        using enum core::fma_rows::WideBf16Verify;
-        if (plan == refused)
-            throw std::invalid_argument("Inkling packed decode: wide dense rows require disjoint projections");
-        check(enqueue_mini_hip_dense_rows(input, width, rows, projections, stream, plan == tight,
-                                         programs_.packs_resident_verify_dense()));
+        check(serve::enqueue_resident_hip_dense(dense_policy_, input, width, rows, projections, kVocabulary, stream,
+                                               route_.packed_moe, wide_decode, force_wide_verify_,
+                                               programs_.packs_resident_verify_dense()));
 #else
         const auto route = cuda_dense_rows();
         check(enqueue_mini_cuda_dense_rows(input, width, rows, projections, stream,
@@ -784,7 +814,7 @@ public:
 
     // Projections on a BF16 operand image (the shared tile's image rows: same bits as dense on the FP32 rows).
     bool admits_dense_bf16_image(unsigned width, unsigned rows, std::span<const Projection> projections) const {
-        return controller_rows().allow_tiled(rows) &&
+        return controller_rows().allow_tiled() &&
                core::fma_rows::admits_bf16_image_projections(width, rows, projections, kVocabulary);
     }
     void dense_bf16_image(const std::uint16_t* input, unsigned width, unsigned rows,
@@ -795,7 +825,7 @@ public:
     // Low-rank controller gate pair with the controller as the shared tile's epilogue; false = not admitted.
     bool dense_controller(const float* input, unsigned width, unsigned rows, std::span<const Projection> gates,
                           const core::residual_mix::ControllerArgs& control) {
-        if (!controller_rows().allow_tiled(rows)) return false;
+        if (!controller_rows().allow_tiled()) return false;
         const auto status = core::fma_rows::enqueue_bf16_controller_rows(input, width, rows, gates, control.current,
                                                                          control.message, control.output, stream_);
         if (status == hipErrorNotSupported) return false;
@@ -807,7 +837,7 @@ public:
     // launch writing the normalized rows to control.output; false = not admitted (the caller keeps the launches).
     bool dense_controller_rms(const float* input, unsigned width, unsigned rows, std::span<const Projection> gates,
                               const core::residual_mix::ControllerArgs& control, const std::uint16_t* scale) {
-        if (rows > kMaxContext || !controller_rows().allow_tiled(rows)) return false;
+        if (rows > kMaxContext || !controller_rows().allow_tiled()) return false;
         const auto status = core::fma_rows::enqueue_bf16_controller_rms_rows(
             input, width, rows, gates, control.current, control.message, scale, kMiniHipRmsEpsilon, control.output,
             stream_);
@@ -824,7 +854,7 @@ public:
         if (!serve::controller_fusion_enabled()) return false;
 #if defined(__HIPCC__)
         args.norm_epsilon = kMiniHipRmsEpsilon;
-        const auto row_limit = controller_rows().fused_row_limit(args.rows);
+        const auto row_limit = controller_rows().fused_row_limit();
         if (!core::controller_block::admits(args, row_limit)) return false;
         check(core::controller_block::enqueue(args, stream_, row_limit));
 #else
@@ -1004,16 +1034,21 @@ public:
 private:
 #if defined(__HIPCC__)
     bool residual_read_norm_enabled(MiniConstRows current) const {
-        return exec::hip_decode::residual_fusion_admitted(chunk_kind_ == serve::ResidentAppendKind::prefill,
-                                                          current.size() == kHiddenWidth);
+        const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
+        return exec::hip_decode::residual_fusion_admitted(prefill, current.size() == kHiddenWidth) ||
+               exec::hip_decode::prefill_read_norm_admitted(
+                   prefill, !current.empty() && current.size() % kHiddenWidth == 0U &&
+                                current.size() / kHiddenWidth <= core::residual_mix::kTransitionMaxRows);
     }
 
     bool try_residual_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                                 std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                                 std::span<const std::uint16_t* const> gains) {
+        // A prefill chunk binds all its rows (one transition block per row); decode keeps its one row.
+        const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
         const auto result = core::residual_mix::try_launch_residual_read_norm(
             blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
-            stream_);
+            stream_, rows);
         if (!result) return false;
         check(*result);
         return true;
@@ -1082,6 +1117,18 @@ public:
                                                        convolution_first, round_sum));
         return true;
     }
+#else
+    bool try_convolve_add(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                          MiniMutableRows history, MiniMutableRows, MiniConstRows residual,
+                          MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        const auto* weights = mini_post_convolution_weights(lag_weights_.data(), visit, path == MiniConvolutionStream::moe);
+        const auto status = attn_core::try_prepared_gqa_prefill_post_residual<MiniPreparedGqaShape>(
+            chunk_kind_ == MiniAppendKind::prefill, weights, input, history, residual, sum, convolution_first,
+            round_sum, stream_);
+        if (!status) return false;
+        check(*status);
+        return true;
+    }
 #endif
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
@@ -1125,7 +1172,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool moe_tail_enabled() const noexcept {
-        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U &&
+        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U && !wide_grouped_decode_.hip_fp16 &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }
@@ -1403,11 +1450,12 @@ private:
     // The row geometry of a chunk and the prompt-row rule of the bound W4A4 class (mini_resident_chunk_route). The class
     // quantises each token row on its own and sums each (row, output) in a fixed K order, so a prompt row's bits do not
     // depend on how the prompt is chunked.
-    void select_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width = 0U) {
+    void select_route(unsigned rows, MiniAppendKind kind, unsigned decode_cohort_width, unsigned live_rows) {
         // Cohorts may schedule independent decode lanes with the verify kernel form. The receipt still names
         // the full decode cohort and the active width of this pass.
         const auto weight_kind = decode_cohort_width ? MiniAppendKind::decode : kind;
         integer_kind_ = weight_kind;
+        attention_weights_.select(weight_kind, rows, rows);
         compact_chunk_ = compact_weight_format(weight_kind, rows, decode_cohort_width);
         bool grouped_low_bit = moe_w4a4_bound();
 #if !defined(__HIPCC__)
@@ -1426,6 +1474,7 @@ private:
                               rows > 1U && rows <= moe::expert_union::max_rows;
         route_flag_rows_ = route_.packed_moe ? rows : 1U;
         chunk_rows_ = rows;
+        attention_weights_.select(weight_kind, rows, live_rows ? live_rows : rows);
     }
 
     void clear_flags() {
@@ -1532,6 +1581,7 @@ private:
 #endif
     unsigned paged_attention_group_{};
     const MiniTargetTensorWeights* tensor_weights_{};
+    serve::ResidentAttentionWeights attention_weights_;
     const MiniResidentWeights& weights_;
     mini_gpu::Stream stream_;
     unsigned max_rows_;
@@ -1540,6 +1590,9 @@ private:
     serve::ResidentDensePolicy dense_policy_{};
 #if defined(__HIPCC__)
     attn::HipDecodeWmma hip_attention_wmma_{};
+    static constexpr bool cuda_small_moe_union_ = false;
+#else
+    bool cuda_small_moe_union_{};
 #endif
     bool cohort_rows_;  // packed cohort decode passes of up to max_rows_ lanes (mini_packed_cohort_rows)
     bool grouped_prefill_ = false;  // keep_prefill_grouped (served held-back route, CUDA)
@@ -1616,13 +1669,13 @@ private:
     std::uint64_t null_applications_{};
     strix::moe::RouteTap* gate_route_tap_{};
     serve::ResidentCompactWeights compact_chunk_{};
-    serve::ResidentCompactWeights request_compact_weights_{serve::ResidentCompactWeights::all};
     weight::calib::MomentSet* calibration_{};
     bool expert_calibration_{};
     std::optional<std::size_t> calibration_window_;
     std::vector<float> calibration_rows_;
     [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }
     unsigned tiles_;
+    bool narrow_decode_expert_tiles_ = false;
     mini_gpu::Buffer<float> controller_, attention_;
 #if defined(__HIPCC__)
     mini_gpu::Buffer<float> attention_partials_;
@@ -1657,6 +1710,21 @@ private:
     friend Programs;
     static constexpr std::size_t inline_status_words = (1U + kMiniMaxVerifyRows) * kLogicalVisits;
     static constexpr const char* name = "inkling2";
+    // Bind only the resident incumbent images. Request-scoped alternate
+    // projections keep their own eager launch and arithmetic selection.
+    [[nodiscard]] std::optional<unsigned> prefill_program_format() const noexcept {
+        if (lowbit_chunk() || integer_prefill() || moe_w4a4_bound() || dense_a4w4_selected() ||
+            weights_.has_alternate_experts() || route_prune_) return std::nullopt;
+#if defined(__HIPCC__)
+        const bool extra_image = moe_nan_seen_.has_value();
+#else
+        if (prompt_fp8_chunk()) return std::nullopt;
+        const bool extra_image = attention_projected_bias_;
+#endif
+        return unsigned{grouped_prefill_} | (unsigned{prepared_round_fold_} << 1U) |
+               (unsigned{wide_served_rows_} << 2U) | (unsigned{packed_prompt_projections_} << 3U) |
+               (unsigned{extra_image} << 4U);
+    }
     [[nodiscard]] bool stable_weights() const noexcept { return !cold_load_; }
     [[nodiscard]] bool admits_window_rows([[maybe_unused]] unsigned rows, bool taped) const noexcept {
 #if defined(__HIPCC__)

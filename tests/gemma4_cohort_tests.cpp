@@ -13,6 +13,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -134,7 +135,13 @@ public:
     }
     [[nodiscard]] std::size_t prefill_chunk_rows() const override { return chunk_; }
     [[nodiscard]] bool prefill_matches_decode() const override { return matches_; }
-    bool prefill_batch_supported() const override { return true; }
+    bool prefill_batch_supported() const override {
+        return !experimental_prefill || strix::serve::prefill_group_auto_requested();
+    }
+    std::uint32_t prefill_batch_class(std::size_t rows, HiddenDemand hidden) const override {
+        if (experimental_prefill && hidden != HiddenDemand::none) return 0U;
+        return Backend::prefill_batch_class(rows, hidden);
+    }
     engine::PrefillRows prefill_rows(KvTxn& transaction, std::span<const std::uint32_t> tokens, HiddenDemand hidden,
                                      bool taps) override {
         auto& tx = dynamic_cast<FakeTxn&>(transaction);
@@ -187,6 +194,7 @@ public:
     [[nodiscard]] strix::serve::Json identity() const override {
         return strix::serve::Json(strix::serve::Json::Object{{"backend", strix::serve::Json("fake")}});
     }
+    bool experimental_prefill = false;
     void reset_counts() { forward_calls = forward_rows_total = prefill_calls = prefill_rows_total = batch_calls = 0; }
     std::uint64_t forward_calls = 0, forward_rows_total = 0, prefill_calls = 0, prefill_rows_total = 0, batch_calls = 0;
 
@@ -203,7 +211,8 @@ struct DraftLog {
 };
 class FakeDraft final : public engine::DraftSession {
 public:
-    explicit FakeDraft(DraftLog& log) : log_(log) {}
+    explicit FakeDraft(DraftLog& log, HiddenDemand hidden = HiddenDemand::none) : log_(log), hidden_(hidden) {}
+    HiddenDemand hidden_demand() const override { return hidden_; }
     std::array<std::uint32_t, 7> propose(std::uint32_t anchor, std::uint64_t position) override {
         return propose_window(anchor, position, 7U);
     }
@@ -237,6 +246,7 @@ public:
 
 private:
     DraftLog& log_;
+    HiddenDemand hidden_;
     std::vector<std::uint64_t> staged_;
     std::uint64_t published_ = 0;
     std::uint32_t k_ = 0;
@@ -431,6 +441,61 @@ void test_work() {
     check((run.grouped > 0U) == (inc.batch_calls > 0U), "prompts are grouped exactly when the Coordinator batches them");
 }
 
+void test_opt_in_prefill() {
+    constexpr auto setting = "STRIX_SERVE_PREFILL_GROUP";
+    std::string saved;
+    if (const auto* current = std::getenv(setting)) saved = current;
+    const auto set = [](const char* value) {
+#ifdef _WIN32
+        return _putenv_s(setting, value ? value : "");
+#else
+        return value ? setenv(setting, value, 1) : unsetenv(setting);
+#endif
+    };
+    FakeBackend backend(64U, false, false);
+    backend.experimental_prefill = true;
+    const auto requests = cases(4U, false);
+    const auto run = [&](const char* value, const engine::DraftFactory& drafts = {}) {
+        check(set(value) == 0, "set Gemma4 group mode");
+        backend.reset_counts();
+        engine::Coordinator coordinator(backend, drafts);
+        for (const auto& c : requests) coordinator.submit(incumbent_request(c, {}));
+        coordinator.run();
+        std::vector<std::vector<std::uint32_t>> ids;
+        for (std::size_t i = 0U; i < requests.size(); ++i) {
+            check(coordinator.result(i).error.empty(), "Gemma4 group mode completes each request");
+            ids.push_back(coordinator.result(i).ids);
+        }
+        return std::tuple{ids, backend.prefill_rows_total, backend.forward_rows_total,
+                          backend.prefill_calls, backend.batch_calls};
+    };
+    const auto baseline = run(nullptr);
+    check(run("0") == baseline && run("1") == baseline, "Gemma4 unset, off and alias keep identical calls and IDs");
+    const auto grouped = run("auto");
+    check(std::get<4>(grouped) > 0U && std::get<3>(grouped) < std::get<3>(baseline) &&
+          std::get<0>(grouped) == std::get<0>(baseline) && std::get<1>(grouped) == std::get<1>(baseline),
+          "Gemma4 auto groups compatible chunks with the same per-request IDs and prompt rows");
+    auto previous_hook = std::exchange(engine::prompt_prefill_hook, {
+        [](std::span<const std::uint32_t>) { return true; }, {}, [] { return false; }});
+    check(run("auto") == baseline, "Gemma4 pair prompt hook keeps solo geometry");
+    engine::prompt_prefill_hook = std::move(previous_hook);
+
+    DraftLog log;
+    const engine::DraftFactory drafts = [&log] { return std::make_unique<FakeDraft>(log, HiddenDemand::all_rows); };
+    const auto group_hidden = run("auto", drafts);
+    check(group_hidden == run("0", drafts), "Gemma4 retains the drafter's hidden rows on solo passes");
+    check(set("auto") == 0, "opt in on the Gemma4 shared cohort route");
+    backend.reset_counts();
+    const auto cohort_grouped = cohort(backend, {}, requests, {});
+    check(backend.batch_calls != 0U && cohort_grouped.ids == std::get<0>(baseline),
+          "Gemma4 shared cohort groups compatible prompts");
+    backend.reset_counts();
+    const auto cohort_hidden = cohort(backend, drafts, requests, {});
+    check(backend.batch_calls == 0U && cohort_hidden.ids == std::get<0>(group_hidden),
+          "Gemma4 shared cohort sends hidden demand to the original solo route");
+    check(set(saved.empty() ? nullptr : saved.c_str()) == 0, "restore Gemma4 group mode");
+}
+
 void test_traits() {
     const std::uint32_t prompt[] = {3U, 4U, 5U};
     const auto words = engine::cohort_traits(prompt, 9U, true, engine::DraftMode::off);
@@ -457,6 +522,7 @@ int main() {
     test_drafted();
     test_solo_regime();
     test_work();
+    test_opt_in_prefill();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

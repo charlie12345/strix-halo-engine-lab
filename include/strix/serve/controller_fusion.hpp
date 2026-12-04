@@ -1,10 +1,11 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/exec/cohort_limits.hpp"
 
 namespace strix::serve {
 
-enum class ResidentCudaControllerBand { off, all, rows17_to32, rows33_to64, rows65_to128 };
+enum class ResidentCudaControllerBand { off, all, rows17_to32, rows33_to64, rows65_to128, verify_to512 };
 
 inline constexpr unsigned kCudaControllerMinRows = 17U;
 inline constexpr unsigned kCudaControllerMaxRows = 128U;
@@ -17,6 +18,8 @@ inline constexpr auto kCudaControllerIdentity = "resident-cuda-controller-split-
 }
 
 [[nodiscard]] constexpr bool cuda_controller_band_admits(ResidentCudaControllerBand band, unsigned rows) {
+    if (band == ResidentCudaControllerBand::verify_to512)
+        return rows >= kCudaControllerMinRows && rows <= exec::kWideVerifyMaxRows;
     if (rows < kCudaControllerMinRows || rows > kCudaControllerMaxRows) return false;
     if (band == ResidentCudaControllerBand::all) return true;
     if (rows <= 32U) return band == ResidentCudaControllerBand::rows17_to32;

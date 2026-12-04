@@ -80,10 +80,11 @@ private:
     serve::ForwardGraphInput<DeviceRow> input_;
 };
 
-template <class Binding, bool Table = false>
+template <class Binding, bool Table = false, bool ScoreVariant = false>
 class BoundWidthStepGraphs : public WidthStepStorage<Table> {
 public:
-    using Policy = std::conditional_t<Table, BasicWidthReplayPolicy<kCohortTableMaxRows>, WidthReplayPolicy>;
+    static constexpr auto kProgramWidths = Table ? kCohortTableMaxRows : kStepMaskRows;
+    using Policy = BasicWidthReplayPolicy<kProgramWidths * (ScoreVariant ? 2U : 1U)>;
     using typename WidthStepStorage<Table>::DeviceRow;
     using typename WidthStepStorage<Table>::Input;
     using typename WidthStepStorage<Table>::Stream;
@@ -91,7 +92,7 @@ public:
     explicit BoundWidthStepGraphs(GraphRows layout = GraphRows::cohort) requires (!Table) : runner_(layout) {}
     explicit BoundWidthStepGraphs(const StreamGraphPrograms& programs) requires (!Table) : runner_(programs) {}
     explicit BoundWidthStepGraphs(std::uint32_t capacity) requires Table : WidthStepStorage<Table>(capacity) {
-        if (capacity == 0U || capacity > Policy::kWidths) throw std::invalid_argument("invalid graph table capacity");
+        if (capacity == 0U || capacity > kProgramWidths) throw std::invalid_argument("invalid graph table capacity");
     }
     ~BoundWidthStepGraphs() { invalidate(); }
 
@@ -101,7 +102,8 @@ public:
     // stream (which also retires the staging copy) before the next call.
     template <class Work>
     bool try_launch(Stream stream, bool enabled, bool stable_layout, const Input& input,
-                    Work&& work, const Binding& binding = {}) {
+                    Work&& work, const Binding& binding = {}, bool scored = false) {
+        const auto offset = variant_offset(scored);
         last_launch_ = Policy::kWidths;
         const auto capture = [&] {
             if (!this->external_upload_) this->enqueue_upload(stream, input);
@@ -109,11 +111,12 @@ public:
         };
         if constexpr (Table) {
             if (input.header.width > this->capacity_) return false;
-            if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, capture)) return false;
-            submissions_.submitted(nodes_for_key(binding.width), input.header.active_rows);
+            if (!runner_.run_table(*this, stream, enabled, stable_layout, input, binding, capture, offset)) return false;
+            submissions_.submitted(nodes_for_key(binding.width + offset), input.header.active_rows);
         } else {
-            if (!runner_.run(*this, stream, enabled, stable_layout, input, binding, capture)) return false;
-            submissions_.submitted(nodes_for_key(input.h.rows), step_active_rows(input));
+            if (input.h.rows > kProgramWidths ||
+                !runner_.run(*this, stream, enabled, stable_layout, input, binding, capture, offset)) return false;
+            submissions_.submitted(nodes_for_key(input.h.rows + offset), step_active_rows(input));
         }
         return true;
     }
@@ -138,13 +141,24 @@ public:
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] const StepGraphSubmissions& submissions() const noexcept { return submissions_; }
     // Kernel/copy/memset nodes of the installed program of `width`; 0 when none is installed.
-    [[nodiscard]] std::size_t nodes(std::uint32_t width) const noexcept {
-        return runner_.uses_stream_programs() ? 0U : nodes_for_key(width);
+    [[nodiscard]] std::size_t nodes(std::uint32_t width, bool scored = false) const noexcept {
+        if (runner_.uses_stream_programs() || width == 0U || width > kProgramWidths) return 0U;
+        return nodes_for_key(width + variant_offset(scored));
     }
     [[nodiscard]] std::size_t nodes_for_streams(std::uint32_t active_streams) const noexcept {
         return runner_.rows_per_stream(active_streams) ? nodes_for_key(active_streams) : 0U;
     }
     [[nodiscard]] const Policy& policy() const noexcept { return runner_.policy(); }
+
+    [[nodiscard]] bool failed(std::uint32_t width, bool scored = false) const noexcept {
+        return width != 0U && width <= kProgramWidths && policy().failed(width + variant_offset(scored));
+    }
+
+    void erase(std::uint32_t width, bool scored = false) noexcept {
+        if (width == 0U || width > kProgramWidths) return;
+        last_launch_ = Policy::kWidths;
+        runner_.erase(*this, width + variant_offset(scored));
+    }
 
     void replay_device_descriptor(Stream stream, unsigned rows) {
         if (!this->external_upload_ || last_launch_ >= Policy::kWidths)
@@ -157,6 +171,10 @@ public:
     void reset() noexcept { last_launch_ = Policy::kWidths; runner_.reset(*this); }
 
 private:
+    [[nodiscard]] static constexpr std::uint32_t variant_offset(bool scored) noexcept {
+        return ScoreVariant && scored ? kProgramWidths : 0U;
+    }
+
     friend class StepGraphRunner<Binding, Policy>;
 
     void publish(Stream stream, const Input& input) {
@@ -274,6 +292,12 @@ public:
     void reset_limit(std::size_t limit) noexcept {
         last_program_ = nullptr;
         graphs_.reset_limit(limit);
+    }
+    // Drop only the programs bound to matching bindings (e.g. one evicted slot's buffers); the rest stay installed.
+    template <class Predicate>
+    std::size_t invalidate_if(Predicate matches) noexcept {
+        last_program_ = nullptr;
+        return graphs_.erase_if([&](const Key& key) { return matches(key.binding); });
     }
 
 private:

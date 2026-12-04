@@ -103,10 +103,15 @@ void GenerationTicket::notify() {
 
 std::vector<std::uint32_t> GenerationTicket::wait(std::chrono::milliseconds timeout, bool& done, bool wake_on_cancel) {
     std::unique_lock lock(mutex_);
-    changed_.wait_for(lock, timeout, [&] { return done_ || woken_ || !pending_.empty() || (wake_on_cancel && cancelled_.load()); });
+    changed_.wait_for(lock, timeout, [&] { return done_ || woken_ || has_tokens() || (wake_on_cancel && cancelled_.load()); });
     woken_ = false;
     std::vector<std::uint32_t> out;
-    out.swap(pending_);
+    if (staged_count_ != 0U) {
+        out.assign(staged_ids_.data(), staged_ids_.data() + staged_count_);
+        staged_count_ = 0;
+    } else {
+        out.swap(pending_);
+    }
     done = done_;
     return out;
 }
@@ -119,7 +124,7 @@ void GenerationTicket::wake() {
 
 bool GenerationTicket::wait_admission(std::chrono::milliseconds timeout) {
     std::unique_lock lock(mutex_);
-    return changed_.wait_for(lock, timeout, [&] { return admitted_ || done_ || !pending_.empty(); });
+    return changed_.wait_for(lock, timeout, [&] { return admitted_ || done_ || has_tokens(); });
 }
 void GenerationTicket::admit() {
     const std::lock_guard lock(mutex_);
@@ -146,14 +151,34 @@ std::string GenerationTicket::error() const {
 }
 
 bool GenerationTicket::publish(std::span<const std::uint32_t> tokens) {
+    return publish_impl(tokens, std::nullopt);
+}
+
+bool GenerationTicket::publish_decode(std::uint64_t prompt_tokens, std::span<const std::uint32_t> tokens) {
+    return publish_impl(tokens, prompt_tokens);
+}
+
+bool GenerationTicket::publish_impl(std::span<const std::uint32_t> tokens, std::optional<std::uint64_t> prompt_tokens) {
     {
         const std::lock_guard lock(mutex_);
-        if (!tokens.empty() && progress_.phase == GenerationPhase::prefill) progress_.phase = GenerationPhase::decode;
+        if (prompt_tokens) progress_ = {GenerationPhase::decode, *prompt_tokens, 0U, *prompt_tokens};
+        else if (!tokens.empty() && progress_.phase == GenerationPhase::prefill) progress_.phase = GenerationPhase::decode;
         if (trace_emissions_ && !tokens.empty()) {
             const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count();
             token_emissions_.push_back({ns, static_cast<std::uint64_t>(tokens.size())});
         }
-        pending_.insert(pending_.end(), tokens.begin(), tokens.end());
+        if (prompt_tokens && pending_.empty() && tokens.size() <= staged_ids_.size() - staged_count_) {
+            std::ranges::copy(tokens, staged_ids_.data() + staged_count_);
+            staged_count_ += tokens.size();
+        } else {
+            // Reserve before moving inline IDs so a failed allocation leaves them readable.
+            if (staged_count_ != 0U) {
+                pending_.reserve(staged_count_ + tokens.size());
+                pending_.insert(pending_.end(), staged_ids_.data(), staged_ids_.data() + staged_count_);
+                staged_count_ = 0;
+            }
+            pending_.insert(pending_.end(), tokens.begin(), tokens.end());
+        }
         if (!tokens.empty()) record_startup_first_token();
         changed_.notify_all();
     }

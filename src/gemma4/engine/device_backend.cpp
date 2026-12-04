@@ -1,4 +1,5 @@
 #include "strix/env_flags.hpp"
+#include "strix/serve/prefill_group.hpp"
 #include "runtime.hpp"
 #include "pair.hpp"
 #include "gemma4/kernels/device.hpp"
@@ -190,9 +191,13 @@ public:
                          (wmma_route ? route == "v1" || route == "v2" : linears == prefill::Linears::exact);
         // Experimental grouping for the canonical a8 and EXL3 exact-core paths. A group keeps each
         // segment on its own attention geometry and every grouped linear on its many-row form.
-        const char* groups = strix::envcfg::lookup_unrecorded("STRIX_SERVE_PREFILL_GROUP");
+        const bool groups = strix::serve::prefill_group_auto_requested();
         const bool wide_candidate = (a8_route && !exl3_pack) || (exl3_pack && linears == prefill::Linears::exact);
-        wide_prefill_batch_ = prefill_ && wide_candidate && groups && std::string_view(groups) == "auto";
+        wide_prefill_batch_ = prefill_ && wide_candidate && !low_bit_requested && groups;
+        if (groups && !inspect && !prefill_batch_supported())
+            strix::serve::report_prefill_group_opt_in_refusal(!prefill_ ? "no-many-row-prefill" :
+                low_bit_requested ? "row-dependent-lowbit-prefill" : "unqualified-prefill-arithmetic",
+                strix::profile::DeclineOrigin::backend);
         // Verify the executor's actual resolved arithmetic before exposing support.
         input_continuation_ = continuation == NativeInputContinuation::exact_g4_v1 && target_ &&
             target_->stats().identity == arithmetic_id && !target_->stats().a8 && prefill_matches_decode_;

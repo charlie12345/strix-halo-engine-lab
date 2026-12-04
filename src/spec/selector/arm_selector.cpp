@@ -191,7 +191,8 @@ bool ArmSelector::available(std::size_t arm, std::uint64_t context, std::uint32_
 }
 
 std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const StepParams& params) {
-    if (cfg_.steady_probe_tokens == 0U || arms_.size() < 2U || params.live_lanes != 1U || params.tree_rows != 0U ||
+    if (cfg_.steady_probe_tokens == 0U || arms_.empty() || (arms_.size() == 1U && !cfg_.steady_plain_floor) ||
+        params.live_lanes != 1U || params.tree_rows != 0U ||
         std::ranges::any_of(arms_, [](const Arm& arm) {
             return !arm.drafter || arm.drafter->arbiter().config().fixed_verify_ms.empty();
         }))
@@ -199,7 +200,11 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
 
     expire_arms(params.context);
     set_probing(kNone);
-    if (!steady_start_) steady_start_ = params.context;
+    if (!steady_start_) {
+        steady_start_ = params.context;
+        // The configured base is the first incumbent of a calibrated request (probe regret or plain floor).
+        if (cfg_.steady_probe_regret || cfg_.steady_plain_floor) active_ = base_;
+    }
     const auto age = [&](const Arm& arm) {
         const auto last = arm.last_offer.value_or(*steady_start_);
         return params.context >= last ? params.context - last : 0U;
@@ -208,6 +213,11 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
     const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, params.context);
     BlockDrafter::Plan plain;
     plain.block.decision.expected_ms = plain_ms;
+    if (steady_plain_floor_reached_) {
+        steady_context_ = params.context;
+        steady_offer_ = plain.block.decision;
+        return SteadyPass{base_, std::move(plain)};
+    }
     auto best = kNone;
     double best_rate = 1.0 / plain_ms;
     steady_plans_.resize(arms_.size());
@@ -224,7 +234,12 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         const auto& decision = plan.block.decision;
         if (decision.k == 0U) continue;
         const auto score = decision.expected_tokens / decision.expected_ms;
-        if (arm.empty_retry_tokens == 0U && score > best_rate) {
+        // A calibrated challenger needs a margin over the incumbent. Its
+        // incumbent still loses immediately when its rate falls below plain.
+        const auto threshold = (cfg_.steady_probe_regret || cfg_.steady_plain_floor) && index != active_
+                                   ? best_rate * cfg_.switch_in
+                                   : best_rate;
+        if (arm.empty_retry_tokens == 0U && score > threshold) {
             best_rate = score;
             best = index;
         }
@@ -239,11 +254,14 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         if (index == best || steady_plans_[index].block.decision.k == 0U) continue;
         const auto& arm = arms_[index];
         if (incumbent_tokens < arm.min_tokens || incumbent_tokens > arm.max_tokens) continue;
+        const auto& offer = steady_plans_[index].block.decision;
+        // A scheduled recheck may only spend savings already earned against
+        // plain. Budget for an immediate rejection, which emits one token.
+        if (cfg_.steady_plain_floor && offer.expected_ms - plain_ms > steady_plain_savings_ms_) continue;
         const auto elapsed = age(arm);
         auto interval = arm.empty_retry_tokens == 0U ? cfg_.steady_probe_tokens : arm.empty_retry_tokens;
         double debit = 0.0;
         if (cfg_.steady_probe_regret) {
-            const auto& offer = steady_plans_[index].block.decision;
             const double replacement_ms = offer.expected_tokens * steady_incumbent_ms_per_token_;
             debit = std::max(replacement_ms * cfg_.probe_loss, offer.expected_ms - replacement_ms);
             if (cfg_.probe_loss <= 0.0 || debit > steady_probe_credit_ms_) continue;
@@ -270,6 +288,10 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         ledger_ += probe_debit;
         ++arms_[probe].stats.probes;
     }
+    // A real K=0 decision hands control back to ordinary decode. Merely
+    // reaching the last legal token is not evidence against drafting.
+    if (cfg_.steady_plain_floor && best == kNone && probe == kNone && room > 1U)
+        steady_plain_floor_reached_ = true;
     const auto selected = probe == kNone ? incumbent : probe;
     auto plan = best == kNone && probe == kNone ? std::move(plain) : std::move(steady_plans_[selected]);
     steady_context_ = params.context;
@@ -341,6 +363,7 @@ void ArmSelector::end_timed_pass(std::size_t arm, std::span<const std::uint32_t>
 void ArmSelector::follow_pass(std::size_t arm, std::span<const std::uint32_t> emitted,
                               std::span<const std::uint32_t> path) {
     validate_pass(arm);
+    if (steady_plain_floor_reached_) return;
     for (std::size_t j = 0; j < arms_.size(); ++j) {
         auto& other = arms_[j];
         if (j != arm && other.drafter && !(cfg_.quiesce_retired && other.retired))
@@ -370,12 +393,27 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     x.stats.tokens += emitted;
     x.stats.ms += wall_ms;
     if (steady_offer_) {
+        const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, steady_context_);
         if (cfg_.steady_probe_regret && arm != probing_) {
-            const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, steady_context_);
             steady_probe_credit_ms_ = std::min(plain_ms, steady_probe_credit_ms_ +
                 cfg_.probe_loss * steady_incumbent_ms_per_token_ * n);
         }
         if (steady_offer_->k != 0U) {
+            if (cfg_.steady_plain_floor) {
+                // Pay for the offer even when it came back empty. Only verified
+                // output can cover that cost. The crossing pass is the sole
+                // unpaid round, and plain never replenishes its balance.
+                const auto paid_ms = modeled_ms > 0.0 ? modeled_ms : steady_offer_->expected_ms;
+                steady_plain_savings_ms_ += plain_ms * n - paid_ms;
+                if (steady_plain_savings_ms_ < -plain_ms * 1e-9) {
+                    steady_plain_floor_reached_ = true;
+                    if (active_ != base_) {
+                        active_ = base_;
+                        ++switches_;
+                        ++arms_[base_].stats.wins;
+                    }
+                }
+            }
             x.last_offer = steady_context_ + emitted;
             if (proposed) {
                 x.empty_retry_tokens = 0U;
@@ -538,6 +576,9 @@ std::string selector_receipt(const ArmSelector& selector) {
                 << " ms " << static_cast<std::uint64_t>(st.ms);
     }
     if (selector.config().steady_probe_regret) receipt << " | expected_probe_regret_ms " << selector.probe_ledger_ms();
+    if (selector.config().steady_plain_floor)
+        receipt << " | plain_floor " << (selector.plain_floor_reached() ? "reached" : "open")
+                << " savings_ms " << selector.plain_savings_ms();
     if (selector.active() < selector.size()) receipt << " | active " << selector.stats(selector.active()).name;
     return receipt.str();
 }

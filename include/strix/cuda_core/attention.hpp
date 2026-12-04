@@ -251,11 +251,19 @@ cudaError_t append_attention_prepared_fp8(const AttentionDims& dims, const Prepa
                                          cudaStream_t stream, unsigned* failure, PreparedKvTail tail = {});
 
 // Same prepared flash tile family, with page-addressed BF16 or compact K/V.
+struct PreparedPagedRowSplit {
+    std::span<float> workspace;
+    bool pack_queries{};
+};
+
+// A device position supplies the first live row of this fixed-width page
+// append. The owner must validate that the entire live range is mapped.
 cudaError_t append_attention_prepared_paged(const AttentionDims& dims, const PreparedBf16Flash& prepared,
                                            const float* q, const float* k, const float* v,
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
-                                           cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr);
+                                           cudaStream_t stream, unsigned* failure, const std::uint32_t* device_position = nullptr,
+                                           PreparedPagedRowSplit row_split = {}, bool kv_written = false);
 
 // DECODE schedule of the prepared D128 GQA binding (FAST class, NOT bitwise equal to attention_prefill_prepared_bf16):
 // one row at the DEVICE position *device_position, same operands, mask, relative bias and sink as the prepared flash.
@@ -393,7 +401,7 @@ private:
                                                     const float*, __nv_bfloat16*, __nv_bfloat16*, std::uint32_t,
                                                     std::uint32_t, float*, FlashPipe, unsigned*,
                                                     PreparedProjectedAppend&, bool&);
-    friend cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend&, cudaStream_t);
+    friend cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend&, cudaStream_t, bool);
     PreparedProjectedLaunch launch_;
     AttentionDims dims_{};
     const float* q_ = nullptr;
@@ -416,7 +424,8 @@ private:
                                                        __nv_bfloat16* v_cache, std::uint32_t pos0, std::uint32_t rows,
                                                        float* out, FlashPipe pipe, unsigned* failure,
                                                        PreparedProjectedAppend& append, bool& declined);
-cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream);
+cudaError_t submit_append_prepared_bf16(const PreparedProjectedAppend& append, cudaStream_t stream,
+                                         bool kv_written = false);
 cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                             const PreparedBf16Projection& projection, const float* q,
                                             const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
@@ -428,6 +437,14 @@ cudaError_t append_attention_prepared_bf16(const AttentionDims& d, const Prepare
                                            __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, std::uint32_t pos0,
                                            std::uint32_t rows, float* out, cudaStream_t stream,
                                            FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr);
+
+// A resident FAST split image, exclusive to this stream. An empty span
+// selects the caller's incumbent arithmetic. The optional device position
+// replaces the host placeholder for a captured one-row append.
+struct PreparedBf16EagerRowSplit {
+    std::span<float> workspace{};
+    const std::uint32_t* position = nullptr;
+};
 
 // Decode lanes (strix/attn/prepared_lanes.hpp, the backend-neutral lane contract): lane l is packed
 // row l of these images, with its own cache and position. Row widths: queries/output heads x dim,
@@ -448,7 +465,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& dims, con
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
                                                  attn::kv_grouped_rows::DeviceLaneBlock metadata = {},
-                                                 std::span<float> split_records = {});
+                                                 std::span<float> split_records = {}, PreparedPagedRowSplit row_split = {}, bool kv_written = false);
 
 // Lane-batched prepared append + attend: for every lane, the result of append_attention_prepared_bf16
 // on that lane's row alone (rows = 1 at its first_position, its cache_slots and wrapped), issued as one
@@ -472,12 +489,13 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
                                                  cudaStream_t stream, FlashPipe pipe = FlashPipe::pad2,
                                                  unsigned* failure = nullptr,
                                                  PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
-                                                 unsigned multiprocessors = 0U);
+                                                 unsigned multiprocessors = 0U,
+                                                 PreparedBf16EagerRowSplit row_split = {}, bool kv_written = false);
 // Unsplit bidirectional blocks with one width and an independent prepared
 // ring per lane. The caller enqueues each block's K/V store before the flash.
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& image, unsigned rows, std::span<const attn::lanes::PreparedBf16Lane> lanes,
-    cudaStream_t stream, attn::lanes::DeviceLanePositions positions = {});
+    cudaStream_t stream, attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {});
 // Launch plan of attention_prefill_flash (host arithmetic; exposed for tests and the effective-config print).
 struct FlashPlan {
     std::uint32_t tiles = 0, full = 0, tail_tiles = 0, tail_warps = 8, jobs = 0;

@@ -38,7 +38,7 @@ public:
     RoundProposer(Decoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
                          bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward)
-        : decoder_(decoder), admitted_(cohort_forward ? lane_slots : 0U),
+        : decoder_(decoder), positions_(positions), resident_lanes_(lane_slots), admitted_(cohort_forward ? lane_slots : 0U),
           block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
           price_round_drafts_(serve::cohort_schedule_calibration_enabled(tier == profile::Name::standard) &&
                               serve::mixed_row_cost_enabled()),
@@ -47,11 +47,16 @@ public:
         const auto cohort_rows = cohort_forward ? exec::kCohortTableMaxRows : 0U;
         if (!dspark.empty())
             dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U, cohort_rows);
+        const auto plan = decoder_.configured_wide_verify();
+        const auto wide_lanes = cohort_forward && mixed_dflash
+            ? plan.reserve(0U, lane_slots, WideVerifyPlan::lane_rows) / WideVerifyPlan::lane_rows : 0U;
         if (!dflash.empty())
             dflash_.emplace(DFlashTarget{decoder}, dflash, tier, typename Binding::BlockSplit{},
-                            mixed_dflash ? lane_slots : 1U, cohort_rows);
+                            mixed_dflash ? lane_slots : 1U, cohort_rows, wide_lanes);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
         const bool block_round = mixed_dflash_ && dflash_ && dflash_->batches_lane_drafts();
+        if (block_round && wide_lanes != 0U)
+            wide_round_ = dflash_->bind_wide_verify(wide_lanes);
         if ((block_round && (!mixed_dspark_ || cohort_forward)) ||
             (serve::resident_round_inputs_enabled() && (block_round || (mixed_dspark_ && dspark_))))
             decoder_.bind_speculative_round(this);
@@ -116,6 +121,10 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> resident_round_device_times() const override {
+        return resident_owner_.round_device_times();
+    }
+
     [[nodiscard]] bool round_drafts() const override {
         return decoder_.cohort_draft_tap_rows() != 0U &&
                (block_round_available() || sidecar_round_available());
@@ -126,6 +135,7 @@ public:
 
     void prepare_round_drafts(unsigned slots) override {
         if (admitted_.empty() || !round_drafts()) return;
+        slots = std::min(slots, decoder_.cohort_draft_slots());
         try {
             if (block_round_available()) dflash_->reserve_round_lanes(slots);
             if (sidecar_round_available()) dspark_->reserve_round_lanes(slots, decoder_.cohort_draft_tap_rows());
@@ -135,28 +145,51 @@ public:
         }
     }
 
+    void set_resident_lane_count(unsigned lanes) override { resident_lanes_ = lanes; }
+
+    void report_round_draft_memory(std::string_view event) const override {
+        const auto draft_slots = std::min(resident_lanes_, decoder_.cohort_draft_slots());
+        const auto tap_rows = decoder_.cohort_draft_tap_rows();
+        const auto singleton = (dspark_ ? Binding::sidecar_context_bytes(positions_) : 0U) +
+            (dflash_ ? dflash_->lane_context_bytes() : 0U);
+        const auto sidecar_bytes = mixed_dspark_ && dspark_ ? Binding::sidecar_context_bytes(tap_rows) : 0U;
+        const auto sidecar_used = sidecar_bytes * (dspark_ ? dspark_->resident_round_contexts() : 0U);
+        const auto block_used = dflash_ ? dflash_->resident_round_context_bytes() : 0U;
+        const auto bound = (dflash_ && mixed_dflash_ ? dflash_->lane_context_bytes() * draft_slots : 0U) +
+            sidecar_bytes * (draft_slots == 0U ? 0U : draft_slots - 1U);
+        std::cerr << "strix-resident-draft-memory/v1 event=" << event << " draft_slots=" << draft_slots
+                  << " context_reserved=" << singleton + bound
+                  << " context_used=" << singleton + sidecar_used + block_used << '\n';
+    }
+
     void admit_round_draft_lane(std::uint32_t lane) override {
-        auto& slot = admitted_.at(lane);
-        slot = {};
-        const auto reserve = [&](auto&& work) {
-            try {
-                work();
-                return true;
-            } catch (const std::runtime_error& error) {
-                profile::record_decline({"STRIX_SERVE_ROUND_PROPOSER", "1", "unavailable",
-                    profile::DeclineOrigin::backend, std::string(Binding::model) + " slot=" + std::to_string(lane),
-                    error.what()}, std::cerr);
-                return false;
-            }
-        };
-        if (block_round_available()) slot.block = reserve([&] { dflash_->admit_round_lane(lane); });
-        if (sidecar_round_available()) slot.sidecar = reserve([&] {
-            dspark_->admit_round_lane(lane, decoder_.cohort_draft_tap_rows());
-        });
+        if (lane >= admitted_.size() || lane >= decoder_.cohort_draft_slots()) return;
+        const bool block_backed = dflash_ && dflash_->has_round_lane(lane);
+        const bool sidecar_backed = dspark_ && dspark_->has_round_lane(lane);
+        auto& slot = admitted_[lane];
+        slot.block = block_round_available() && admit_draft_context(lane, block_backed, dflash_->lane_context_bytes(),
+            [&] { dflash_->admit_round_lane(lane); });
+        slot.sidecar = sidecar_round_available() && admit_draft_context(lane, sidecar_backed,
+            Binding::sidecar_context_bytes(decoder_.cohort_draft_tap_rows()),
+            [&] { dspark_->admit_round_lane(lane, decoder_.cohort_draft_tap_rows()); });
+        if ((slot.block && !block_backed) || (slot.sidecar && !sidecar_backed))
+            report_round_draft_memory("grow");
+    }
+
+    void release_round_draft_lane(std::uint32_t lane) override {
+        if (lane >= decoder_.cohort_draft_slots()) return;
+        resident_owner_.discard_lookahead();
+        finish_block_round();
+        if (dflash_) dflash_->release_round_lane(lane);
+        if (dspark_) dspark_->release_round_lane(lane);
+        if (lane < admitted_.size()) admitted_[lane] = {};
+        if (lane < block_offer_by_slot_.size()) block_offer_by_slot_[lane] = kNoOffer;
+        report_round_draft_memory("idle-release");
     }
 
     [[nodiscard]] bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
-        return decoder_.cohort_draft_ready(lane, position) &&
+        return (!wide_round_ || position < decoder_.cohort_draft_tap_rows()) &&
+               decoder_.cohort_draft_ready(lane, position) &&
                ((block_round_available() && has_block_slot(lane)) ||
                 (sidecar_round_available() && has_sidecar_slot(lane)));
     }
@@ -166,14 +199,33 @@ public:
         if (block_reply_pending_) return false;
         const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
         if (block_round_available() && reserve_block_inputs(lanes, sampled)) return true;
-        if (sampled) return false;
+        if (sampled || wide_round_) return false;
         resident_sidecar_ = sidecar_round_available() &&
-            std::ranges::all_of(lanes, [&](const auto& lane) { return has_sidecar_slot(lane.lane); }) &&
+            std::ranges::all_of(lanes, [&](const auto& lane) { return prepare_sidecar_slot(lane); }) &&
             dspark_->reserve_round_inputs(lanes);
         return resident_sidecar_;
     }
 
 private:
+    template <class Work>
+    bool admit_draft_context(unsigned lane, bool backed, std::uint64_t bytes, Work allocate) {
+        try {
+            // The headroom check is the lazy budget; OFF admits as the eager incumbent (the allocation decides).
+            if (!backed && device::served_kv_lazy()) {
+                const auto memory = device::native::memory_info();
+                if (bytes > memory.free - resident_memory_headroom(memory.free))
+                    throw std::runtime_error("insufficient free memory for round draft context");
+            }
+            allocate();
+            return true;
+        } catch (const std::runtime_error& error) {
+            profile::record_decline({"STRIX_SERVE_ROUND_PROPOSER", "1", "unavailable",
+                profile::DeclineOrigin::backend, std::string(Binding::model) + " slot=" + std::to_string(lane),
+                error.what()}, std::cerr);
+            return false;
+        }
+    }
+
     [[nodiscard]] bool block_round_available() const {
         return mixed_dflash_ && dflash_ && !dflash_->failed() && !block_declined_;
     }
@@ -181,17 +233,37 @@ private:
         return mixed_dspark_ && dspark_ && !dspark_->failed();
     }
     [[nodiscard]] bool has_block_slot(std::uint32_t lane) const {
-        return admitted_.empty() || admitted_.at(lane).block;
+        return lane < decoder_.cohort_draft_slots() && (admitted_.empty() || admitted_.at(lane).block);
     }
     [[nodiscard]] bool has_sidecar_slot(std::uint32_t lane) const {
-        return admitted_.empty() || admitted_.at(lane).sidecar;
+        return lane < decoder_.cohort_draft_slots() && (admitted_.empty() || admitted_.at(lane).sidecar);
     }
+    bool prepare_legacy_block_slot(unsigned lane) {
+        if (!admitted_.empty() || dflash_->has_round_lane(lane)) return true;
+        const auto ready = admit_draft_context(lane, false, dflash_->lane_context_bytes(),
+            [&] { dflash_->admit_round_lane(lane); });
+        if (ready) report_round_draft_memory("grow");
+        return ready;
+    }
+
+    bool prepare_sidecar_slot(const CohortProposal& lane) {
+        if (!has_sidecar_slot(lane.lane) || !decoder_.cohort_draft_ready(lane.lane, lane.position)) return false;
+        if (!admitted_.empty() || dspark_->has_round_lane(lane.lane)) return true;
+        const auto tap_rows = decoder_.cohort_draft_tap_rows();
+        const auto ready = admit_draft_context(lane.lane, false, Binding::sidecar_context_bytes(tap_rows),
+            [&] { dspark_->admit_round_lane(lane.lane, tap_rows); });
+        if (ready) report_round_draft_memory("grow");
+        return ready;
+    }
+
     bool reserve_block_inputs(std::span<serve::CohortProposal> lanes, bool sampled) {
         block_lanes_.clear();
         const DFlashTarget target{decoder_};
         for (const auto& lane : lanes) {
-            if (!has_block_slot(lane.lane) || !decoder_.cohort_draft_ready(lane.lane, lane.position) ||
-                (lane.output != serve::CohortOutput::greedy && (!lane.sampler || !dflash_->samples_lane_draft(*lane.sampler))))
+            if (!has_block_slot(lane.lane) || (wide_round_ && lane.position >= decoder_.cohort_draft_tap_rows()) ||
+                !decoder_.cohort_draft_ready(lane.lane, lane.position) ||
+                (lane.output != serve::CohortOutput::greedy && (!lane.sampler || !dflash_->samples_lane_draft(*lane.sampler))) ||
+                !prepare_legacy_block_slot(lane.lane))
                 return false;
             const auto position = static_cast<unsigned>(lane.position);
             block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),
@@ -221,7 +293,8 @@ public:
             for (const auto& lane : lanes) {
                 if ((lane.output != serve::CohortOutput::greedy && !decoder_.samples_windows_in_round()) ||
                     lane.room == 0U || !has_block_slot(lane.lane) ||
-                    !decoder_.cohort_draft_ready(lane.lane, lane.position)) continue;
+                    !decoder_.cohort_draft_ready(lane.lane, lane.position) ||
+                    !prepare_legacy_block_slot(lane.lane)) continue;
                 const auto position = static_cast<unsigned>(lane.position);
                 const auto* sampler = lane.sampler && dflash_->samples_lane_draft(*lane.sampler) ? lane.sampler : nullptr;
                 block_lanes_.push_back({lane.lane, position, lane.pending, std::min(lane.room, dflash_->max_drafts()),
@@ -253,7 +326,7 @@ public:
         if (!sidecar_round_available()) return;
         sidecar_lanes_.clear();
         for (const auto& lane : lanes)
-            if (has_sidecar_slot(lane.lane) && block_offer(lane.lane) == nullptr) sidecar_lanes_.push_back(lane);
+            if (block_offer(lane.lane) == nullptr && prepare_sidecar_slot(lane)) sidecar_lanes_.push_back(lane);
         if (sidecar_lanes_.empty()) return;
         try {
             dspark_->draft_slots(sidecar_lanes_, sidecar_proposals_, price_round_drafts_);
@@ -291,18 +364,23 @@ public:
 
 private:
     std::uint64_t prepare(std::span<const ::strix::session::SlotRows> windows,
-                          std::span<const std::uint32_t> ids, bool resident) override {
+                          std::span<const std::uint32_t> ids, bool resident, unsigned wide_lanes) override {
         // A managed cohort grants draft work at its next scheduler boundary.
         // A verify tail would draft before pricing that round's live shape.
-        if (!admitted_.empty()) return 0U;
+        if (!admitted_.empty() && (!wide_round_ || !resident)) return 0U;
         if (resident && resident_sidecar_) {
             dspark_->enqueue_resident_round();
             return std::uint64_t{1} << 63U;  // DSpark binds no next-draft graph tail.
         }
         if (!block_round_available() || block_reply_pending_ ||
             (!resident && mixed_dspark_ && admitted_.empty())) return 0U;
-        if (!std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); })) return 0U;
-        return dflash_->prepare_round_lookahead(windows, ids, decoder_.cohort_draft_tap_rows(), resident);
+        if (!wide_round_ && !std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); }))
+            return 0U;
+        return dflash_->prepare_round_lookahead(windows, ids, decoder_.cohort_draft_tap_rows(), resident, wide_lanes);
+    }
+
+    [[nodiscard]] bool supports_wide_verify() const override {
+        return wide_round_ && block_round_available();
     }
 
     [[nodiscard]] serve::ResidentRoundInputs resident_inputs() const override {
@@ -324,6 +402,10 @@ private:
     }
     void submitted(bool resident) noexcept override {
         if (!resident || !resident_sidecar_) dflash_->round_drafts_submitted(resident);
+    }
+    void observe_wide_reply(std::span<const unsigned> top, std::span<const unsigned> keep,
+                            std::span<const unsigned> usable, std::span<const std::span<const unsigned>> stops) override {
+        dflash_->observe_wide_reply(top, keep, usable, stops);
     }
     void finish_resident_inputs(std::span<const ::strix::session::SlotRows> windows,
                                 std::span<const std::uint32_t> usable, bool consumed) override {
@@ -388,6 +470,8 @@ private:
     }
 
     Decoder& decoder_;
+    unsigned positions_;
+    unsigned resident_lanes_;
     std::vector<AdmittedSlot> admitted_;
     std::optional<DSpark> dspark_;
     std::optional<DFlash> dflash_;
@@ -397,7 +481,7 @@ private:
     static constexpr auto kNoOffer = std::numeric_limits<std::size_t>::max();
     std::vector<std::size_t> block_offer_by_slot_;
     std::vector<serve::CohortProposal> sidecar_lanes_;
-    // Measured round prices only under explicit schedule calibration (fx_schedcost).
+    // Measured round prices only under explicit schedule calibration.
     const bool price_round_drafts_;
     bool block_wins_ties_;
     bool mixed_dspark_;
@@ -405,6 +489,7 @@ private:
     profile::Name tier_;
     bool served_block_;
     spec::ResidentBlockOwner resident_owner_;
+    bool wide_round_ = false;
     bool resident_sidecar_ = false;
     bool block_reply_pending_ = false;
     bool block_declined_ = false;

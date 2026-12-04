@@ -1,9 +1,13 @@
 #pragma once
 
 #include "strix/exec/draft_graph.hpp"
+#include "strix/spec/drafter_source.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace strix::spec {
 
@@ -20,6 +24,55 @@ namespace strix::spec {
 [[nodiscard]] inline bool served_block_verify_enabled(bool bound_block) {
     return bound_block && exec::resident_draft_verify_requested(true) &&
         envcfg::flag("STRIX_SERVE_BLOCK_VERIFY", true, EnvFlagMatch::exact);
+}
+
+struct BlockRoutePolicy {
+    bool resident = false;
+    bool model_only = false;
+    bool measured_cohort = false;
+    bool legacy_named = false;
+
+    bool operator==(const BlockRoutePolicy&) const = default;
+};
+
+// FAST and TURBO use the bound backend schedule for either source.
+// Sampled windows use the shared resident admission above.
+//
+// measured_cohort: the backend binds the measured cohort route in FAST/TURBO (one route and pricing for a named and
+// a discovered drafter). A backend that does not bind it keeps the incumbent named-only contract (the EXACT branch:
+// the served block route and model-only drafting only for a named drafter) unless STRIX_SERVE_BLOCK_ROUTE names
+// `chain` or `resident`, which selects the measured cohort route explicitly. The incumbent contract covers only the
+// sources the incumbent had (a named file): an installed drafter (is_auto_drafter) has no incumbent route and takes
+// the measured cohort route, so it never runs as a non-resident chain arm by default (CUDA zero-flag FAST C1: chain
+// 68.9 tok/s decode vs resident 95.5, RTX receipts 12-04, same ids). Scheduling only: the ids do not depend on the
+// route.
+[[nodiscard]] inline BlockRoutePolicy resolve_block_route(const ResolvedDrafter& block, bool production_tier,
+                                                           bool resident_by_default, bool measured_cohort = true) {
+    if (!block.enabled()) return {};
+    const auto incumbent = [&block]() -> BlockRoutePolicy {
+        const bool named = block.source == DrafterSource::explicit_file;
+        const bool resident = served_block_verify_enabled(named);
+        return {resident, resident && named, false, named};
+    };
+    if (!production_tier) return incumbent();
+    const auto* setting = envcfg::text("STRIX_SERVE_BLOCK_ROUTE");
+    const std::string_view mode = setting ? setting : "";
+    if (!mode.empty() && mode != "auto" && mode != "chain" && mode != "resident")
+        throw std::invalid_argument("STRIX_SERVE_BLOCK_ROUTE requires auto, chain or resident");
+    if (!measured_cohort && !is_auto_drafter(block.source) && (mode.empty() || mode == "auto")) return incumbent();
+    const bool resident = served_block_verify_enabled(mode == "resident" || (mode != "chain" && resident_by_default));
+    return {resident, resident, true, false};
+}
+
+// The startup receipt of the resolved route: which contract, and whether the engine binding or the switch chose it.
+[[nodiscard]] inline std::string block_route_receipt(const BlockRoutePolicy& route, bool production_tier,
+                                                     bool measured_cohort) {
+    const bool env = envcfg::text("STRIX_SERVE_BLOCK_ROUTE") != nullptr;
+    return std::string("strix-block-route/v1 production=") + (production_tier ? "1" : "0") +
+           " engine_measured_cohort=" + (measured_cohort ? "1" : "0") +
+           " measured_cohort=" + (route.measured_cohort ? "1" : "0") +
+           " resident=" + (route.resident ? "1" : "0") + " model_only=" + (route.model_only ? "1" : "0") +
+           " named=" + (route.legacy_named ? "1" : "0") + " source=" + (env ? "env" : "engine");
 }
 
 // The cohort scheduler admits adaptive depth for wide decode batches. A

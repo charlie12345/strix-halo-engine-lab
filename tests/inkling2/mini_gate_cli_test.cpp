@@ -102,6 +102,43 @@ cli::Options parse(const std::vector<std::string>& arguments, std::string_view b
     return options;
 }
 
+void test_resident_decode_step_gate() {
+    const auto set_step = [](const char* value) {
+        constexpr auto key = strix::serve::kResidentDecodeStepControl;
+#if defined(_WIN32)
+        require(_putenv_s(key, value ? value : "") == 0, "cannot set resident step control");
+#else
+        require((value ? setenv(key, value, 1) : unsetenv(key)) == 0, "cannot set resident step control");
+#endif
+    };
+    const auto gate = [](const char* tier, std::string_view backend = "cuda") {
+        return parse({"--gate-manifest", "missing.tsv", "--gate-out", "out", "--gate-arm", "CAND",
+                      "--gate-rows", "2", "--gate-mode", "decode", "--profile", tier}, backend);
+    };
+    const auto* original = strix::envcfg::text(strix::serve::kResidentDecodeStepControl);
+    const auto restore = original ? std::optional<std::string>{original} : std::nullopt;
+    set_step("0");
+    const auto exact_before = gate("exact");
+    const auto hip_before = gate("fast", "hip");
+    set_step("1");
+    const auto candidate = gate("fast");
+    require(candidate.decode_step.enabled && candidate.generation.packed_decode && candidate.kv_paged,
+            "FAST gate did not bind the resident STEP route and paged KV");
+    const auto formats = strix::inkling2::mini_tensor_weights(candidate.tier, false);
+    require(formats.head_activation != strix::lowprec::TensorActivationPolicy::by_rows && formats.attention() &&
+            strix::inkling2::mini_cuda_fixed_grouped_moe(candidate.tier), "FAST gate did not bind STEP arithmetic");
+    const auto turbo = gate("turbo");
+    require(turbo.decode_step.enabled && strix::inkling2::mini_block_scaled_moe_decode(turbo.tier, "cuda"),
+            "TURBO gate did not bind the block-scaled STEP MoE");
+    const auto exact = gate("exact");
+    const auto hip = gate("fast", "hip");
+    require(!exact.decode_step.enabled && exact.tier.fingerprint() == exact_before.tier.fingerprint() &&
+            exact.kv_paged == exact_before.kv_paged, "STEP changed the EXACT gate configuration");
+    require(!hip.decode_step.enabled && hip.tier.fingerprint() == hip_before.tier.fingerprint() &&
+            hip.kv_paged == hip_before.kv_paged, "STEP changed the HIP gate configuration");
+    set_step(restore ? restore->c_str() : nullptr);
+}
+
 void test_native_w4a4_admission() {
     namespace w4a4 = strix::moe_core::grouped_w4a4;
     using A = w4a4::Activations;
@@ -733,6 +770,7 @@ int main() {
         test_weight_receipt_once();
 #if defined(STRIX_INKLING2_APP_CLI_TEST)
         test_options();
+        test_resident_decode_step_gate();
         test_projected_bias_lever();
         test_screened_head_lever();
         test_native_w4a4_admission();

@@ -19,10 +19,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <cmath>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -32,12 +34,15 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                       bool activation8 = false,
                                       lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
                                       unsigned k = 1152U, bool candidate = false, bool local_split = false,
-                                      bool fixed_cuda_a16 = false) {
+                                      lowprec::TensorActivationPolicy policy = lowprec::TensorActivationPolicy::by_rows,
+                                      bool group_attention_rows = false) {
     namespace lp = lowprec;
     namespace rp = lp::resident_projection;
     namespace gpu = device::native;
+    const bool fixed_bf16 = policy == lp::TensorActivationPolicy::fixed_bf16;
+    const bool fixed_int8 = policy == lp::TensorActivationPolicy::fixed_int8;
     constexpr unsigned n = 71U, pitch = 76U;
-    const unsigned m = activation8 ? lp::kTensorW8A8MaxRows + 1U : 65U;
+    const unsigned m = activation8 || fixed_int8 ? lp::kTensorW8A8MaxRows + 1U : 65U;
     constexpr float canary = -999.0F, cap = 4.0F;
     const auto weight_for_row = [](unsigned col) {
         return static_cast<float>(static_cast<int>(col % 3U) - 1) *
@@ -75,12 +80,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, fixed_cuda_a16);
+                                 std::nullopt, candidate, policy, group_attention_rows);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
-    const bool native = !fixed_cuda_a16 && candidate && a8 == lp::TensorActivation::e4m3_row;
-    const bool automatic_fp8 = !fixed_cuda_a16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
-    const bool wide_a8 = native || automatic_fp8 || (activation8 && !fixed_cuda_a16);
-    if (image->activation(16U) != (native ? a8 : lp::TensorActivation::bf16) ||
+    const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
+    const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
+    const bool wide_a8 = native || fixed_int8 || automatic_fp8 || (activation8 && !fixed_bf16);
+    if (image->activation(16U) != (native || fixed_int8 ? a8 : lp::TensorActivation::bf16) ||
         image->activation(17U) != (wide_a8 ? a8 : lp::TensorActivation::bf16))
         throw std::runtime_error("tensor projection selected the wrong activation format");
     if (schedule == lp::TensorSchedule::w6_attention_output) {
@@ -180,7 +185,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             }
         }
     }
-    if (!candidate && !automatic_fp8 && !tiled_candidate && !fixed_cuda_a16) return;
+    if (policy == lp::TensorActivationPolicy::by_rows && !candidate && !automatic_fp8 && !tiled_candidate) return;
     // Exercise the arithmetic order with cancellation and values that do not
     // lie on the BF16 or E4M3 grids. Reuse the same workspace across widths.
     std::uint32_t seed = 0xffc2472cU;
@@ -212,7 +217,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             })) throw std::runtime_error("attention projection replay changed bits with M");
         }
     }
-    if (fixed_cuda_a16) {
+    if (fixed_bf16) {
         for (const auto row : {7U, 16U, 31U, 32U, 63U}) {
             gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), pitch,
                                       lp::TensorEpilogue::raw, work, stream), "project the same activation alone");
@@ -225,30 +230,48 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         }
     }
 
+    if (fixed_int8) {
+        if (shape.activations != 0U || shape.partials != 0U || shape.a8_scales != lp::kTensorW8A8MaxRows ||
+            image->activation(1U) != lp::TensorActivation::int8_row)
+            throw std::runtime_error("fixed W8A8 must use the same narrow-only workspace at every width");
+        for (const auto epilogue : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16_softcap}) {
+            gpu::check(image->project(x.data(), m, y.data(), pitch, epilogue, work, stream, cap),
+                       "run fixed W8A8 across tiles and chunk tail");
+            gpu::copy(output.data(), y.data(), output.size() * sizeof(float), gpu::device_to_host, stream);
+            gpu::synchronize(stream);
+            for (const auto row : {0U, 15U, 16U, 31U, 32U, 63U, 64U, m - 2U, m - 1U}) {
+                gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), n,
+                                          epilogue, work, stream, cap), "run fixed W8A8 singleton head");
+                gpu::copy(raw_output.data(), y.data(), n * sizeof(float), gpu::device_to_host, stream);
+                gpu::synchronize(stream);
+                if (std::memcmp(output.data() + std::size_t{row} * pitch, raw_output.data(), n * sizeof(float)) != 0)
+                    throw std::runtime_error("fixed W8A8 changed bits between singleton and co-batched head rows");
+            }
+        }
+        return;
+    }
+
     constexpr unsigned batch_rows = 8U;
 #if defined(__HIPCC__)
     const unsigned group_rows = tiled ? lp::kTensorProjectionMaxRows : batch_rows;
 #else
-    constexpr unsigned group_rows = batch_rows;
+    const unsigned group_rows = group_attention_rows ||
+            (format == lp::TensorWeight::e4m3_row && schedule == lp::TensorSchedule::attention)
+        ? lp::kTensorProjectionMaxRows : batch_rows;
 #endif
     const unsigned other_outputs = other_image->outputs();
     const gpu::Buffer<float> other(std::size_t{group_rows} * other_outputs);
     const auto matrix = image->matrix();
     const std::array<core::ResidentRowProjection, 2U> projections{{
         {matrix, n, y.data()}, {other_image->matrix(), other_outputs, other.data()}}};
-    const auto forward = [&] {
-        gpu::check(rp::dispatch<2U>(x.data(), k, batch_rows, projections,
+    const auto forward = [&](unsigned rows) {
+        gpu::check(rp::dispatch<2U>(x.data(), k, rows, projections,
             [&](const weight::ResidentMatrixView& view) {
                 return view.bytes.data() == matrix.bytes.data() ? image.get() : other_image;
             }, work, stream,
             [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; }),
             "run grouped attention projection");
     };
-    forward();
-    gpu::BasicStepGraph<> graph;
-    for (unsigned replay = 0U; replay < 2U; ++replay)
-        if (!graph.try_launch_resident(stream, batch_rows, forward))
-            throw std::runtime_error("could not capture grouped attention projections");
     std::vector<float> second(std::size_t{group_rows} * other_outputs);
     const auto check_group = [&](unsigned rows) {
         gpu::copy(output.data(), y.data(), std::size_t{rows} * n * sizeof(float), gpu::device_to_host, stream);
@@ -266,7 +289,22 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                 throw std::runtime_error("grouped projection changed bits from independent replay");
         }
     };
-    check_group(batch_rows);
+    const auto check_graph = [&](unsigned rows) {
+        const auto project = [&] { forward(rows); };
+        project();
+        check_group(rows);
+        gpu::BasicStepGraph<> graph;
+        for (unsigned replay = 0U; replay < 2U; ++replay) {
+            gpu::clear(y.data(), std::size_t{rows} * n * sizeof(float), stream);
+            gpu::clear(other.data(), std::size_t{rows} * other_outputs * sizeof(float), stream);
+            if (!graph.try_launch_resident(stream, rows, project, group_rows))
+                throw std::runtime_error("could not capture grouped attention projections rows=" + std::to_string(rows));
+            check_group(rows);
+        }
+        if (graph.instantiations() != 1U || graph.submissions().launches != 2U || graph.submissions().nodes == 0U)
+            throw std::runtime_error("grouped attention graph did not replay");
+    };
+    check_graph(batch_rows);
 #if defined(__HIPCC__)
     if (tiled) {
         for (const unsigned rows : {17U, 32U, 33U, 64U}) {
@@ -277,7 +315,133 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             check_group(rows);
         }
     }
+#else
+    if (group_rows > batch_rows)
+        for (const unsigned rows : {17U, 32U, 33U, 64U}) check_graph(rows);
 #endif
+}
+
+inline void resident_projection_composition_fixture(device::native::Stream stream) {
+    namespace lp = lowprec;
+    namespace rp = lp::resident_projection;
+    namespace gpu = device::native;
+    constexpr unsigned width = 1024U, head_outputs = 2305U, head_pitch = 2308U, max_rows = 32U;
+    constexpr float canary = -999.0F, softcap = 4.0F;
+    auto device = rp::Device::current();
+    if (!lp::tensor_projection_capability(lp::TensorWeight::int8_row, device.caps, width) ||
+        !lp::tensor_projection_capability(lp::TensorWeight::e4m3_row, device.caps, width))
+        return;
+    device.units = 128U; // Force both plans to reserve Split-K independently of the test GPU's SM/CU count.
+    const auto load = [&](lp::TensorWeight format, unsigned outputs, lp::TensorSchedule schedule, bool activation8) {
+        std::vector<weight::Byte> source(std::size_t{outputs} * width * sizeof(std::uint16_t));
+        for (std::size_t i = 0; i < source.size() / sizeof(std::uint16_t); ++i) {
+            const auto code = static_cast<int>((i * 13U + i / width * 29U) % 37U) - 18;
+            const auto bits = weight::scalar_float::bf16_encode(static_cast<float>(code) / 64.0F);
+            source[2U * i] = static_cast<weight::Byte>(bits & 0xffU);
+            source[2U * i + 1U] = static_cast<weight::Byte>(bits >> 8U);
+        }
+        return rp::Image::load(format, device, {weight::memory_source(source), {0U, source.size()}},
+                               outputs, width, stream, activation8, schedule);
+    };
+    const auto head = load(lp::TensorWeight::int8_row, head_outputs, lp::TensorSchedule::incumbent, true);
+    const auto attention = load(lp::TensorWeight::e4m3_row, width, lp::TensorSchedule::attention, false);
+    std::vector<float> input(std::size_t{max_rows} * width);
+    for (std::size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<float>(static_cast<int>((i * 11U + i / width * 17U) % 53U) - 26) / 29.0F;
+    const gpu::Buffer<float> x(input.size()), attention_y(input.size()), head_x(input.size()), head_y(max_rows * head_pitch);
+    gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
+
+    // At M16, a head with four staged rows has to split M even though the
+    // attention is allowed to stage all 16. The merged arena used 16 for
+    // the head and its Split-K enqueue exceeded the reserved partials.
+    for (const unsigned reserved_head_rows : {4U, max_rows}) {
+        rp::TargetWorkspaceShapes shapes;
+        head->include_workspace(shapes.head, reserved_head_rows);
+        attention->include_workspace(shapes.attention, lp::kTensorW8A16MaxRows);
+        rp::Workspace solo_head(shapes.head), solo_attention(shapes.attention);
+        rp::TargetWorkspaces both(shapes);
+        if (head->chunk_rows(lp::TensorActivation::bf16, both.head) !=
+            head->chunk_rows(lp::TensorActivation::bf16, solo_head))
+            throw std::runtime_error("attention changed the live head chunk width");
+        if (reserved_head_rows == 4U) {
+            auto merged = shapes.head;
+            attention->include_workspace(merged, lp::kTensorW8A16MaxRows);
+            rp::Workspace legacy(merged);
+            if (head->project(x.data(), 16U, head_y.data(), head_pitch, lp::TensorEpilogue::bf16_softcap,
+                              legacy, stream, softcap) != core::row_transforms::invalid)
+                throw std::runtime_error("legacy head chunk unexpectedly fit the combined Split-K workspace");
+            gpu::synchronize(stream);
+        }
+        const auto append_attention = [&](unsigned rows, rp::Workspace& work) {
+            gpu::check(attention->project(x.data(), rows, attention_y.data(), width,
+                lp::TensorEpilogue::raw, work, stream), "project resident attention");
+        };
+        const auto append_head = [&](unsigned attention_rows, unsigned score_rows, rp::Workspace& work) {
+            // Some score rows come from the narrow attention pass. Supply
+            // the other rows up front as if they were scored in a separate pass.
+            const auto attention_bytes = std::size_t{attention_rows} * width * sizeof(float);
+            gpu::copy(head_x.data(), attention_y.data(), attention_bytes, gpu::device_to_device, stream);
+            const auto tail = std::size_t{attention_rows} * width;
+            gpu::copy(head_x.data() + tail, x.data() + tail, std::size_t{score_rows - attention_rows} * width * sizeof(float),
+                      gpu::device_to_device, stream);
+            const auto epilogue = score_rows == 17U ? lp::TensorEpilogue::raw : lp::TensorEpilogue::bf16_softcap;
+            gpu::check(head->project(head_x.data(), score_rows, head_y.data(), head_pitch,
+                epilogue, work, stream, softcap), "project resident head");
+        };
+        const auto fill = [&](const auto& buffer) {
+            const std::vector<float> initial(buffer.span().size(), canary);
+            gpu::copy(buffer.data(), initial.data(), initial.size() * sizeof(float), gpu::host_to_device, stream);
+            gpu::synchronize(stream);
+        };
+        const auto read = [&](const auto& buffer) {
+            std::vector<std::uint32_t> bits(buffer.span().size());
+            gpu::copy(bits.data(), buffer.data(), bits.size() * sizeof(float), gpu::device_to_host, stream);
+            gpu::synchronize(stream);
+            return bits;
+        };
+        const auto validate = [&](const auto& bits, unsigned rows, unsigned pitch, unsigned outputs) {
+            for (unsigned row = 0; row < max_rows; ++row)
+                for (unsigned col = 0; col < pitch; ++col) {
+                    const auto value = std::bit_cast<float>(bits[std::size_t{row} * pitch + col]);
+                    const bool live = row < rows && col < outputs;
+                    const bool valid = live ? std::isfinite(value) && value != canary : value == canary;
+                    if (!valid)
+                        throw std::runtime_error("invalid live projection or padding overwrite");
+                }
+        };
+        for (const unsigned attention_rows : {8U, 9U, 16U}) {
+            const unsigned score_rows = reserved_head_rows == 4U ? 16U : attention_rows == 8U ? 17U : max_rows;
+            fill(attention_y);
+            append_attention(attention_rows, solo_attention);
+            const auto attention_reference = read(attention_y);
+            validate(attention_reference, attention_rows, width, width);
+            fill(head_y);
+            append_head(attention_rows, score_rows, solo_head);
+            const auto head_reference = read(head_y);
+            validate(head_reference, score_rows, head_pitch, head_outputs);
+
+            fill(attention_y);
+            fill(head_y);
+            const auto composed = [&] {
+                append_attention(attention_rows, both.attention);
+                append_head(attention_rows, score_rows, both.head);
+            };
+            const auto compare = [&] {
+                if (read(attention_y) != attention_reference || read(head_y) != head_reference)
+                    throw std::runtime_error("co-resident W8 head and attention differ from standalone projections");
+            };
+            composed();
+            compare();
+            gpu::BasicStepGraph<> graph;
+            for (unsigned replay = 0U; replay < 2U; ++replay) {
+                fill(attention_y);
+                fill(head_y);
+                if (!graph.try_launch_resident(stream, attention_rows, composed, max_rows))
+                    throw std::runtime_error("could not capture co-resident W8 projections");
+                compare();
+            }
+        }
+    }
 }
 
 inline void projection_bench(std::string_view order, device::native::Stream stream, bool row_w8 = false) {

@@ -27,6 +27,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/spec/draft/draft_runner.hpp"
 #include "serve/speculative_round.hpp"
+#include "strix/serve/speculative_replay.hpp"
 #include "strix/spec/lane/block_batch.hpp"
 #include "strix/spec/lane/draft_width.hpp"
 #include "strix/exec/draft_graph.hpp"
@@ -205,6 +206,7 @@ struct RotateStoreTapBlock {
     }
 };
 
+template <bool Indirect>
 struct StoreRoundContext {
     struct Ring {
         std::uint16_t* keys;
@@ -217,6 +219,7 @@ struct StoreRoundContext {
     const float* values;
     unsigned rows, slots;
     unsigned* failure;
+    attn::lanes::DeviceLaneCaches caches{};
 
     __device__ void operator()(std::size_t i) const {
         const auto half = rotary.head_width / 2U;
@@ -235,11 +238,33 @@ struct StoreRoundContext {
         rotate(pair);
 
         const auto channel = head * rotary.head_width + pair % half;
-        const auto ring = rings[lane];
+        const auto ring = [&] {
+            if constexpr (Indirect) {
+                const auto view = caches.resolve(lane);
+                return Ring{view.keys, view.values};
+            } else {
+                return rings[lane];
+            }
+        }();
         const StoreIndirectKv store{rotate.rows, values + offset, ring.keys, ring.values,
             &input.tap_begin, &input.tap_rows, width, slots, failure};
         store(channel);
         store(channel + half);
+    }
+};
+
+struct StoreRoundContextLane {
+    const float* keys;
+    const float* values;
+    const RoundDraftNext* next;
+    attn::lanes::DeviceLaneCaches caches;
+    unsigned width;
+    unsigned* failure;
+
+    __device__ void operator()(std::size_t i) const {
+        const auto ring = caches.resolve(0U);
+        StoreIndirectKv{keys, values, ring.keys, ring.values, &next->context.tap_begin,
+            &next->context.tap_rows, width, ring.cache_slots, failure}(i);
     }
 };
 
@@ -357,28 +382,33 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
 #endif
 }
 
+template <bool Indirect>
 struct StoreBlockLanes {
     const float* keys;
     const float* values;
     attn::lanes::LaneBlock block;
     attn::lanes::DeviceLanePositions positions;
+    attn::lanes::DeviceLaneCaches caches;
     unsigned rows, width;
     unsigned* failure;
+    const LaneInput* inputs;  // optional: per-lane store_rows (padded lanes store nothing)
     __device__ void operator()(std::size_t i) const {
         const auto stride = std::size_t{rows} * width;
-        const auto lane = block.lane[i / stride];
         const auto index = block.first_row + i / stride;
+        const auto lane = Indirect ? caches.resolve(index) : block.lane[i / stride];
         const auto first = index * stride;
         const auto position = positions.resolve(index, lane.first_position);
         StoreIndirectKv{keys + first, values + first, lane.keys, lane.values,
-                         &position, nullptr, width, lane.cache_slots, failure}(i % stride);
+                         &position, inputs ? &inputs[index].store_rows : nullptr, width, lane.cache_slots,
+                         failure}(i % stride);
     }
 };
 
 inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bool row_window, unsigned rows,
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
-    attn::lanes::DeviceLanePositions positions = {}) {
+    attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
+    const LaneInput* inputs = nullptr) {
     const auto launches = attn::lanes::launch_count(lanes.size());
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
@@ -388,8 +418,14 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
 #endif
     for (unsigned i = 0; i < launches; ++i) {
         const auto block = attn::lanes::make_block(lanes, i);
-        transform(std::size_t{block.count} * rows * width, StoreBlockLanes{k, v, block, positions, rows, width, store_failure},
-                  stream, "store DFlash block lanes");
+        const auto elements = std::size_t{block.count} * rows * width;
+        if (caches.directory) {
+            transform(elements, StoreBlockLanes<true>{k, v, block, positions, caches, rows, width, store_failure, inputs},
+                      stream, "store DFlash block lanes");
+        } else {
+            transform(elements, StoreBlockLanes<false>{k, v, block, positions, {}, rows, width, store_failure, inputs},
+                      stream, "store DFlash block lanes");
+        }
     }
 #if defined(__HIPCC__)
     (void)heads;
@@ -397,14 +433,14 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
         0U, window, 0U, true, {}, {}};
     const auto status = row_window
-        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions)
-        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions);
+        ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions, caches)
+        : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions, caches);
     check(status, "attend DFlash block lanes");
 #else
     (void)zeros;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
-    check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions),
+    check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions, caches),
           "attend DFlash block lanes");
     check(attn_core::enqueue_validate_prepared_finite(
         {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
@@ -454,6 +490,12 @@ lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Nam
     return lowprec::TensorSchedule::incumbent;
 }
 
+// Opt-in on every backend: no measured receipt decides a default yet (drafter only; target ids do not depend on it).
+[[nodiscard]] inline bool context_bf16_requested(profile::Name tier) {
+    return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
+        envcfg::flag("STRIX_DFLASH_CONTEXT_BF16", false, EnvFlagMatch::exact);
+}
+
 // The drafter's config.json + model.safetensors, with optional packed layer linears.
 class ResidentWeights {
 private:
@@ -466,7 +508,8 @@ private:
     };
 
     static TensorLayers pack_tensor_layers(const Config& config, const weight::TensorLookup& lookup,
-        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule) {
+        device_ops::gpu::Stream stream, lowprec::TensorWeight format, lowprec::TensorSchedule schedule,
+        bool keep_context_kv) {
         if (format == lowprec::TensorWeight::bf16) return {};
         const auto device = tensor_projection::Device::current();
         TensorLayers packed;
@@ -491,7 +534,8 @@ private:
                     ++packed.split_k4;
                 packed.bytes += image->bytes();
                 packed.linears[layer][i] = std::move(image);
-                packed.replaced.push_back(std::move(name));
+                if (!keep_context_kv || !is_context_kv(static_cast<LayerLinear>(i)))
+                    packed.replaced.push_back(std::move(name));
             }
 #if defined(__HIPCC__)
             const auto image = [&](LayerLinear role) {
@@ -515,7 +559,7 @@ private:
     };
 
     static PackedLayers pack_layers(const Config& config, const weight::TensorLookup& lookup,
-                                    device_ops::gpu::Stream stream, bool requested) {
+                                    device_ops::gpu::Stream stream, bool requested, bool keep_context_kv) {
         if (!requested || !lowprec::w6::rows_admitted(config.block) || !device_ops::w6::available()) return {};
         PackedLayers packed;
         packed.linears.resize(config.layers);
@@ -529,7 +573,8 @@ private:
                     static_cast<unsigned>(tensor->shape.dims[0]), static_cast<unsigned>(tensor->shape.dims[1]), stream);
                 if (!image) return {};
                 packed.linears[layer][index] = std::move(image);
-                packed.replaced.push_back(std::move(name));
+                if (!keep_context_kv || !is_context_kv(static_cast<LayerLinear>(index)))
+                    packed.replaced.push_back(std::move(name));
             }
         }
         return packed;
@@ -539,17 +584,19 @@ private:
 public:
     ResidentWeights(Asset asset, device_ops::gpu::Stream stream, bool layer_w6,
                     lowprec::TensorWeight format = lowprec::TensorWeight::bf16,
-                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent)
+                    lowprec::TensorSchedule schedule = lowprec::TensorSchedule::incumbent,
+                    bool keep_context_kv = false)
         : config_(std::move(asset.config)), lookup_(std::move(asset.tensors)),
-          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule)),
+          tensor_(pack_tensor_layers(config_, lookup_, stream, format, schedule, keep_context_kv)),
           tensor_workspace_(tensor_.scratch),
 #if defined(__HIPCC__)
-          packed_(pack_layers(config_, lookup_, stream, layer_w6 && tensor_.replaced.empty())),
-          plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced.empty() ? packed_.replaced : tensor_.replaced)),
+          packed_(pack_layers(config_, lookup_, stream, layer_w6 && !tensor_bound(), keep_context_kv)),
+          plan_(resident_plan(config_, lookup_, 256U, tensor_bound() ? tensor_.replaced : packed_.replaced)),
 #else
           plan_(resident_plan(config_, lookup_, 256U, tensor_.replaced)),
 #endif
-          storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())) {
+          storage_(plan_.bytes()), tensors_(weight::ResidentSlices::bind(plan_, storage_.span())),
+          bf16_context_kv_(keep_context_kv && packed_layer_weights()) {
 #if defined(__HIPCC__)
         core::HipWeightUploader uploader;
 #else
@@ -559,12 +606,20 @@ public:
         core::WeightSliceLoader loader(uploader, {});
         loader.load_resident(plan_, storage_.span());
         device_ops::gpu::synchronize(stream);
+        if (keep_context_kv || packed_layer_weights()) {
+            const auto bytes = bf16_context_kv_ ? context_kv_weight_bytes(
+                config_.layers, config_.kv_heads * config_.head_dim, config_.hidden) : 0U;
+            const auto format_name = bf16_context_kv_ || !packed_layer_weights() ? "bf16" : "packed";
+            std::fprintf(stderr, "strix-dflash-context-kv/v1 weights=%s extra_bytes=%llu\n",
+                         format_name, static_cast<unsigned long long>(bytes));
+        }
         if (tensor_bound()) {
             std::fprintf(stderr, "strix-tensor-draft/v1 format %u packed_bytes %zu replaced %zu\n",
                          static_cast<unsigned>(format), tensor_.bytes, tensor_.replaced.size());
             if (schedule == lowprec::TensorSchedule::w6_draft_split_k4)
                 std::fprintf(stderr, "strix-tensor-draft-schedule/v1 %s split_k4 %zu/%zu workspace_bytes %zu\n",
-                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4, tensor_.replaced.size(),
+                             lowprec::kW6DraftSplitK4Identity.data(), tensor_.split_k4,
+                             tensor_.linears.size() * kLayerLinearNames.size(),
                              tensor_.scratch.bytes());
         }
     }
@@ -576,6 +631,7 @@ public:
     }
 #endif
     [[nodiscard]] bool tensor_bound() const noexcept { return !tensor_.linears.empty(); }
+    [[nodiscard]] bool bf16_context_kv() const noexcept { return bf16_context_kv_; }
 
     template <class Projection, std::size_t Count>
     void tensor_project(unsigned layer, unsigned width, const float* input, unsigned rows,
@@ -603,6 +659,14 @@ public:
     }
 
 private:
+    [[nodiscard]] bool packed_layer_weights() const noexcept {
+#if defined(__HIPCC__)
+        return tensor_bound() || w6_bound();
+#else
+        return tensor_bound();
+#endif
+    }
+
     Config config_;
     weight::TensorLookup lookup_;
     TensorLayers tensor_;
@@ -613,6 +677,7 @@ private:
     weight::ResidentSlicePlan plan_;
     device_ops::gpu::Buffer<std::uint8_t> storage_;
     weight::ResidentSlices tensors_;
+    bool bf16_context_kv_;
 };
 
 // Measurement and gate-v2 evidence for one device and window regime.
@@ -655,8 +720,9 @@ public:
     using ResidentProposals = ResidentBlockProposals;
 
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
-             BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U)
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows) {}
+             BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U,
+             unsigned wide_lanes = 0U)
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -664,22 +730,31 @@ private:
     struct LaneContext {
         Rings rings;
         ResidentTapFrontier frontier;
+        bool replay_published = false;
+    };
+
+    using ReplayLane = attn::lanes::PreparedBf16Lane;
+    struct ReplayDirectory {
+        explicit ReplayDirectory(std::size_t entries) : host(entries), device(entries) {}
+        resident_block_detail::PinnedRows<ReplayLane> host;
+        device_ops::gpu::Buffer<ReplayLane> device;
     };
 
     Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
-             unsigned cohort_rows)
+             unsigned cohort_rows, unsigned wide_lanes)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
                 envcfg::flag("STRIX_DFLASH_ROW_WINDOW", false, EnvFlagMatch::exact)),
           w6_options_(device_ops::w6_options(target_, tier)),
           weights_(std::move(asset), stream_, w6_options_.layers, draft_tensor_format(target_, tier),
-                   draft_tensor_schedule(target_, tier)), c_(weights_.config()),
+                   draft_tensor_schedule(target_, tier), context_bf16_requested(tier)), c_(weights_.config()),
 #if defined(__HIPCC__)
           w6_head_(selector_w6()), w6_activations_(w6_scratch_elements()),
 #endif
-          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity(cohort_rows)),
+          lane_slots_(std::max(lane_slots, 1U)), batch_lanes_(batch_capacity(cohort_rows, wide_lanes)),
           managed_round_(cohort_rows != 0U), early_lane_reply_(serve::cheap_mixed_verify(tier)),
+          indirect_replay_(serve::speculative_replay_enabled(tier)),
           sampled_batches_(batched_proposals_ && (tier == profile::Name::fast || tier == profile::Name::turbo) &&
                            envcfg::flag("STRIX_DFLASH_BATCH_SAMPLED", true, EnvFlagMatch::exact)),
           draft_runner_({.id = "dflash", .kind = DraftKind::block, .graph = "dflash.block",
@@ -732,10 +807,15 @@ private:
 
 public:
     ~Resident() override {
-        if (round_drafts_ && (round_drafts_->pending || round_drafts_->foreground)) {
-            try { device_ops::gpu::synchronize(stream_); } catch (...) {}
+        if (replay_directory_ || (round_drafts_ && (round_drafts_->pending || round_drafts_->foreground))) {
+            try { device_ops::gpu::synchronize(stream_); } catch (...) {
+                if (replay_directory_) replay_directory_->host.abandon();
+            }
         }
         if (pending_lanes_ != 0U) discard_lane_drafts();
+        if (indirect_lane_graphs_.counts().submissions() != 0U)
+            serve::print_speculative_replay_receipt("draft_staged_lanes:final", indirect_lane_graphs_.counts(),
+                                                    replay_ladder_, indirect_lane_graphs_.limit());
         if (!graph_trace_) return;
         std::fprintf(stderr, "dflash solo readback pinned_replies=%llu pageable_replies=%llu\n",
                      static_cast<unsigned long long>(pinned_replies_),
@@ -752,14 +832,24 @@ public:
                              "staged_lane_captures=%u staged_lane_launches=%llu passes=%llu digest=%016llx\n",
                      captures, static_cast<unsigned long long>(launches),
                      lane_graphs_.instantiations(), static_cast<unsigned long long>(lane_graphs_.submissions().launches),
-                     staged_lane_graphs_.instantiations(), static_cast<unsigned long long>(staged_lane_graphs_.runs()),
+                     staged_captures(), static_cast<unsigned long long>(staged_runs()),
                      static_cast<unsigned long long>(passes_), static_cast<unsigned long long>(proposal_digest_));
     }
 
     [[nodiscard]] const Config& config() const noexcept { return c_; }
+    [[nodiscard]] std::uint64_t context_identity(std::uint64_t target) const noexcept {
+        return context_graph_identity(target, weights_.bf16_context_kv());
+    }
     [[nodiscard]] unsigned max_drafts() const noexcept { return plan_.max_drafts(); }
     [[nodiscard]] unsigned projected_tap_frontier() const noexcept { return projected_; }
     [[nodiscard]] unsigned batch_lanes() const noexcept { return batch_lanes_; }
+    bool bind_wide_verify(unsigned lanes) {
+        if (!round_lookahead_ || !supports_captured_context() || !split_workspace_.span().empty() ||
+            lanes < 2U || lanes > batch_lanes_ || !serve::resident_round_inputs_enabled()) return false;
+        wide_round_ = true;
+        return true;
+    }
+
     [[nodiscard]] bool batches_lane_drafts() const noexcept { return batched_proposals_; }
     [[nodiscard]] std::uint64_t lane_context_bytes() const noexcept {
         return std::uint64_t{c_.layers} * plan_.ring_slots() * plan_.kv_width * 2U * sizeof(std::uint16_t);
@@ -813,6 +903,40 @@ public:
         auto& context = lane_contexts_[slot];
         if (context.rings.empty()) context.rings = make_rings();
         context.frontier.reset();
+        if (wide_round_ && round_drafts_)
+            round_drafts_->offer_index[slot] = RoundDrafts::kMissing;
+    }
+
+    [[nodiscard]] bool has_round_lane(unsigned slot) const {
+        return slot < lane_contexts_.size() && !lane_contexts_[slot].rings.empty();
+    }
+
+    [[nodiscard]] std::uint64_t resident_round_context_bytes() const {
+        if (round_ring_storage_) return round_ring_storage_->span().size_bytes();
+        const auto count = std::ranges::count_if(lane_contexts_, [](const auto& context) {
+            return !context.rings.empty();
+        });
+        return lane_context_bytes() * static_cast<std::uint64_t>(count);
+    }
+
+    void release_round_lane(unsigned slot) {
+        if (!has_round_lane(slot) || round_ring_storage_) return;
+        // The target has settled its speculative reply before retiring the
+        // lane. Clear drafter graphs that captured the old physical rings.
+        device_ops::gpu::synchronize(stream_);
+        lane_graphs_.invalidate();
+        staged_lane_graphs_.clear();
+        last_round_lanes_.clear();
+        if (round_drafts_) {
+            round_drafts_->binding = 0U;
+            round_drafts_->resident_shapes.clear();
+            round_drafts_->pending = false;
+            round_drafts_->foreground = false;
+            round_drafts_->lanes.clear();
+            std::ranges::fill(round_drafts_->offer_index, RoundDrafts::kMissing);
+            for (auto& context : lane_contexts_) context.frontier.reset();
+        }
+        lane_contexts_[slot] = {};
     }
 
     struct LaneRequest {
@@ -825,8 +949,8 @@ public:
 
 private:
     struct RoundDrafts {
-        explicit RoundDrafts(unsigned capacity)
-            : seeds(capacity), next(capacity), input(capacity), host(capacity), offer_index(capacity, kMissing) {
+        RoundDrafts(unsigned slots, unsigned capacity)
+            : seeds(capacity), next(capacity), input(capacity), host(capacity), offer_index(slots, kMissing) {
             ready.reserve();
         }
 
@@ -837,9 +961,17 @@ private:
         resident_block_detail::PinnedRows<RoundDraftNext> host;
         std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> takes;
         ResidentBlockReplies replies;
+        ResidentBlockReplies foreground_replies;
+        std::vector<LaneRequest> foreground_lanes;
+        std::vector<RoundFrontier> successors;
         serve::SpeculativeReplyFence ready;
         std::vector<LaneRequest> lanes;
+        std::vector<LaneRequest> padded_lanes;
         std::vector<std::uint32_t> offer_index;
+
+        [[nodiscard]] std::span<const LaneRequest> launch_lanes() const noexcept {
+            return padded_lanes.empty() ? std::span(lanes) : std::span(padded_lanes);
+        }
         using Shape = std::vector<std::pair<unsigned, unsigned>>;
         struct BoundShape {
             Shape lanes;
@@ -851,6 +983,7 @@ private:
         bool pending = false;
         bool host_reply_enqueued = false;
         bool foreground = false;
+        bool indirect = false;
     };
 
     [[nodiscard]] bool covers_round_inputs(const RoundDrafts& round, std::span<const LaneRequest> lanes) const {
@@ -869,13 +1002,35 @@ public:
             return false;
         check_lanes(lanes);
         try {
-            if (!round_drafts_) round_drafts_.emplace(lane_slots_);
+            if (!round_drafts_) round_drafts_.emplace(lane_slots_, std::max(lane_slots_, batch_lanes_));
             if (!round_drafts_->takes) round_drafts_->takes.emplace(lane_slots_);
+            if (wide_round_) round_drafts_->foreground_replies.start_device(lanes.size(), max_drafts(), lane_slots_);
         } catch (const std::runtime_error&) {
             resident_inputs_declined_ = true;
             return false;
         }
         auto& round = *round_drafts_;
+        if (wide_round_) {
+            // Foreground proposals have their own storage. Joining or
+            // advancing one lane leaves every other prepared block intact.
+            auto takes = round.takes->host();
+            std::ranges::fill(takes, RoundDraftTake{});
+            round.foreground_lanes.clear();
+            for (const auto& lane : lanes) {
+                const auto prior = round.offer_index[lane.slot];
+                const RoundFrontier expected{lane.sequence, lane.position, lane.anchor, lane.count, true};
+                const bool covered = round.pending && prior < round.successors.size() &&
+                    round.lanes[prior].taps.data() == lane.taps.data();
+                const auto take = take_wide_round_draft(expected, covered ? round.successors[prior] : RoundFrontier{},
+                    prior, static_cast<unsigned>(round.foreground_lanes.size()));
+                takes[lane.slot] = take;
+                if (!take.use_prepared) round.foreground_lanes.push_back(lane);
+            }
+            last_round_lanes_.assign(lanes.begin(), lanes.end());
+            round.pending = false;
+            round.foreground = !round.foreground_lanes.empty();
+            return true;
+        }
         const bool reuse = covers_round_inputs(round, lanes);
         last_round_lanes_.assign(lanes.begin(), lanes.end());  // retain the full next-round request
         const auto takes = round.takes->host();
@@ -902,7 +1057,24 @@ public:
     [[nodiscard]] serve::ResidentRoundInputs resident_round_inputs() const {
         const auto& round = *round_drafts_;
         return {round.takes->device(), round.next.data(), round.replies.device_rows().data(), max_drafts(), vocab_out_,
-                round.lanes.size(), !round.foreground};
+                round.launch_lanes().size(), !round.foreground,
+                wide_round_ ? round.foreground_replies.device_rows().data() : nullptr};
+    }
+
+    void observe_wide_reply(std::span<const unsigned> top, std::span<const unsigned> keep,
+                            std::span<const unsigned> usable, std::span<const std::span<const unsigned>> stops) {
+        auto& round = *round_drafts_;
+        const auto seeds = round.seeds.host().first(round.lanes.size());
+        round.successors.resize(seeds.size());
+        for (std::size_t i = 0; i < seeds.size(); ++i) {
+            const auto& seed = seeds[i];
+            const auto accepted = usable[seed.window] == seed.width ? keep[seed.window] : 0U;
+            const auto id = accepted > 0U && accepted <= seed.width ? top[seed.row + accepted - 1U] : vocab_out_;
+            const bool stopped = std::ranges::find(stops[seed.window], id) != stops[seed.window].end();
+            const auto next = advance_round_draft(seed, accepted, id, stopped, vocab_out_).frontier;
+            round.successors[i] = next;
+            if (next.ready) lane_contexts_[seed.slot].frontier.publish(next.position);
+        }
     }
 
     void finish_resident_round_inputs(std::span<const ::strix::session::SlotRows> windows,
@@ -918,20 +1090,21 @@ public:
             // A stale or bad prior reply may have skipped some tap stores.
             // The foreground fallback will rebuild this lane from its taps.
             if (window.slot < lane_contexts_.size()) lane_contexts_[window.slot].frontier.reset();
-            indices[window.slot] = RoundDrafts::kMissing;
+            if (!wide_round_) indices[window.slot] = RoundDrafts::kMissing;
         }
     }
 
     [[nodiscard]] std::uint64_t prepare_round_lookahead(
         std::span<const ::strix::session::SlotRows> windows, std::span<const std::uint32_t> ids, unsigned tap_limit,
-        bool resident) {
+        bool resident, unsigned wide_lanes = 0U) {
         if (!round_lookahead_ || !supports_captured_context() || windows.size() < 2U ||
             last_round_lanes_.empty() || last_round_lanes_.size() > windows.size() || tap_limit < c_.block || tap_limit > UINT32_MAX - c_.block)
             return 0U;
 
-        if (!round_drafts_) round_drafts_.emplace(lane_slots_);
+        if (!round_drafts_) round_drafts_.emplace(lane_slots_, std::max(lane_slots_, batch_lanes_));
         auto& round = *round_drafts_;
-        if (round.pending) return 0U;
+        if (round.pending || (wide_lanes != 0U && (!wide_round_ || max_drafts() < serve::WideVerifyPlan::max_drafts ||
+            wide_lanes < windows.size() || wide_lanes > batch_lanes_))) return 0U;
         const bool foreground = resident && round.foreground;
 
         unsigned row = 0U;
@@ -942,22 +1115,55 @@ public:
             if (next < last_round_lanes_.size() && window.slot == last_round_lanes_[next].slot) {
                 const auto& lane = last_round_lanes_[next];
                 if (lane.sampler || window.rows > c_.block || row >= ids.size() || ids[row] != lane.anchor ||
-                    lane.position > tap_limit || target_.lane_sequence(lane.slot) != lane.sequence ||
+                    (wide_lanes == 0U && lane.position > tap_limit) || target_.lane_sequence(lane.slot) != lane.sequence ||
                     (!foreground && lane_contexts_[lane.slot].frontier.position(lane.sequence) != lane.position))
                     return 0U;
                 seeds[next++] = {{lane.taps.data(), lane.position, 0U, lane.position, lane.anchor},
-                    {lane.sequence, lane.position, lane.anchor, lane.count, false}, tap_limit, row, window.rows, i};
+                    {lane.sequence, lane.position, lane.anchor, lane.count, false}, tap_limit, row, window.rows, i, lane.slot};
             }
             row += window.rows;
         }
         if (row != ids.size() || next != last_round_lanes_.size()) return 0U;
-        round.replies.start_device(next, max_drafts(), lane_slots_);
+        const auto capacity = std::max(lane_slots_, batch_lanes_);
+        round.replies.start_device(wide_lanes != 0U ? wide_lanes : next, max_drafts(), capacity);
         if (!resident) round.replies.reserve_pinned();
-        if (foreground) enqueue_foreground_round(round, last_round_lanes_);
+        if (foreground) enqueue_foreground_round(round,
+            wide_round_ ? std::span<const LaneRequest>(round.foreground_lanes) : std::span<const LaneRequest>(last_round_lanes_));
         round.lanes.assign(last_round_lanes_.begin(), last_round_lanes_.end());
         std::ranges::fill(round.offer_index, RoundDrafts::kMissing);
         for (std::uint32_t i = 0; i < round.lanes.size(); ++i) round.offer_index[round.lanes[i].slot] = i;
 
+        round.padded_lanes.clear();
+        round.indirect = false;
+        if (wide_lanes != 0U) {
+            if (!publish_replay_rings(round.lanes)) return 0U;
+            // Padded blocks can resolve a valid ring but have no tap writes,
+            // proposal depth or prior context. Packed replies mask them.
+            const auto& first = round.lanes.front();
+            RoundDraftSeed inactive{};
+            inactive.slot = first.slot;
+            auto padding = seeds.first(wide_lanes).subspan(next);
+            std::ranges::fill(padding, inactive);
+            round.padded_lanes.assign(round.lanes.begin(), round.lanes.end());
+            round.padded_lanes.resize(wide_lanes, {first.slot, 0U, 0U, 0U, 0U, {}});
+            round.indirect = true;
+            constexpr std::array depth{serve::WideVerifyPlan::max_drafts};
+            return serve::indirect_draft_shape(wide_lanes, depth);
+        }
+        if ((indirect_replay_ || wide_round_) && split_workspace_.span().empty()) {
+            std::array<unsigned, serve::kReplayDraftPasses> depths{};
+            std::size_t passes = 0U;
+            for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto batch, std::size_t) {
+                if (passes < depths.size()) depths[passes] = std::ranges::max(batch, {}, &LaneRequest::count).count;
+                ++passes;
+            });
+            const auto shape = passes <= depths.size() ? serve::indirect_draft_shape(
+                static_cast<unsigned>(round.lanes.size()), std::span(depths).first(passes)) : 0U;
+            if (shape != 0U && publish_replay_rings(round.lanes)) {
+                round.indirect = true;
+                return shape;
+            }
+        }
         round.next_shape.clear();
         for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto batch, std::size_t) {
             const auto depth = std::ranges::max(batch, {}, &LaneRequest::count).count;
@@ -970,7 +1176,7 @@ public:
                                  bool resident) {
         auto& round = *round_drafts_;
         const auto* batch = prefix.device_batch();
-        device_ops::transform(round.lanes.size(), serve::AdvanceRoundDrafts{
+        device_ops::transform(round.launch_lanes().size(), serve::AdvanceRoundDrafts{
             round.seeds.device(), prefix.device_keeps(), batch->stops, batch->stop_offsets,
             greedy.device_picks(), round.next.data(), vocab_out_, resident ? prefix.device_usable() : nullptr},
             stream_, "advance DFlash round frontiers");
@@ -980,9 +1186,10 @@ public:
     struct PrepareRoundInput {
         const RoundDraftNext* next;
         device_ops::LaneInput* input;
+        bool padded;
+        std::size_t live;
         __device__ void operator()(std::size_t i) const {
-            const auto& lane = next[i];
-            input[i] = {lane.context.anchor, lane.context.frontier, lane.frontier.depth};
+            input[i] = device_ops::round_lane_input(next[i], padded, i < live);
         }
     };
     struct SeedRoundForeground {
@@ -992,28 +1199,31 @@ public:
         __device__ void operator()(std::size_t slot) const {
             const auto& take = takes[slot];
             const auto& offer = take.expected;
-            if (offer.depth == 0U) return;
-            next[take.index] = {{}, offer};
-            inputs[take.index] = {offer.anchor, offer.position, offer.depth};
+            if (offer.depth == 0U || take.use_prepared) return;
+            if (next) next[take.index] = {{}, offer, static_cast<unsigned>(slot)};
+            inputs[take.index] = {offer.anchor, offer.position, offer.depth, 0.0, 0U, false, static_cast<unsigned>(slot)};
         }
     };
 
     void enqueue_round_drafts(bool capturing, bool resident) {
         auto& round = *round_drafts_;
-        device_ops::transform(round.lanes.size(), PrepareRoundInput{round.next.data(), round.input.data()},
+        const auto physical = round.launch_lanes();
+        device_ops::transform(physical.size(), PrepareRoundInput{round.next.data(), round.input.data(), !round.padded_lanes.empty(),
+                              round.padded_lanes.empty() ? physical.size() : round.lanes.size()},
                               stream_, "prepare resident round proposals");
-        for_each_block_batch(std::span<const LaneRequest>(round.lanes), batch_lanes_, [&](auto lanes, std::size_t first) {
+        for_each_block_batch(physical, batch_lanes_, [&](auto lanes, std::size_t first) {
             device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
-            project_round_context(lanes, round.next.data() + first);
-            const auto depth = std::ranges::max(lanes, {}, &LaneRequest::count).count;
-            forward_lane_blocks(lanes, depth, nullptr, false, round.input.data() + first, false, true);
+            project_round_context(lanes, round.next.data() + first, round.indirect);
+            const auto depth = round.padded_lanes.empty() ? std::ranges::max(lanes, {}, &LaneRequest::count).count
+                                                          : serve::WideVerifyPlan::max_drafts;
+            forward_lane_blocks(lanes, depth, nullptr, false, round.input.data() + first, false, true, round.indirect);
             round.replies.enqueue(first, lanes.size(), depth, picks_.data(), confidence_.data(), failure_.data(), stream_);
         });
         if (!resident) enqueue_round_readback(round, capturing);
     }
 
     void round_drafts_submitted(bool resident) noexcept {
-        round_drafts_->pending = true;
+        round_drafts_->pending = !wide_round_ || !round_drafts_->padded_lanes.empty();
         round_drafts_->host_reply_enqueued = !resident;
     }
 
@@ -1021,6 +1231,7 @@ public:
         if (!round_drafts_ || !round_drafts_->pending) return false;
         auto& round = *round_drafts_;
         round.pending = false;
+        if (wide_round_) return false;
         // The target may have returned at the earlier event. Wait for the
         // proposal and its frontier together before exposing either.
         if (!round.host_reply_enqueued) enqueue_round_readback(round, false);
@@ -1105,8 +1316,8 @@ public:
             const auto start = draft_trace_stamp();
             lane_context_rows_ = 0U;
             lane_context_batches_ = 0U;
-            const auto captures_before = staged_lane_graphs_.instantiations();
-            const auto runs_before = staged_lane_graphs_.runs();
+            const auto captures_before = staged_captures();
+            const auto runs_before = staged_runs();
             lane_contexts_.resize(lane_slots_);
             lane_replies_.start_device(lanes.size(), max_drafts(), lane_slots_);
             if (readback) lane_replies_.reserve_pinned();
@@ -1116,6 +1327,7 @@ public:
             for (std::size_t i = 0; i < lanes.size(); ++i) {
                 const auto& lane = lanes[i];
                 input[i] = {lane.anchor, lane.position, lane.count};
+                input[i].slot = lane.slot;
                 if (lane.sampler) {
                     const auto& policy = lane.sampler->policy();
                     input[i].temperature = policy.temperature;
@@ -1138,8 +1350,8 @@ public:
             last_round_lanes_.assign(lanes.begin(), lanes.end());
             if (trace_lane_drafts_) {
                 lane_submit_ms_ = draft_trace_ms(draft_trace_stamp() - start);
-                lane_graph_captures_ = staged_lane_graphs_.instantiations() - captures_before;
-                lane_graph_runs_ = staged_lane_graphs_.runs() - runs_before;
+                lane_graph_captures_ = staged_captures() - captures_before;
+                lane_graph_runs_ = staged_runs() - runs_before;
             }
             return lane_replies_.device_rows();
         }, [&] { discard_lane_drafts(); });
@@ -1481,10 +1693,11 @@ private:
     void enqueue_foreground_round(RoundDrafts& round, std::span<const LaneRequest> lanes) {
         resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
-            device_ops::transform(lane_slots_, SeedRoundForeground{round.takes->device(), round.next.data(), round.input.data()},
+            device_ops::transform(lane_slots_, SeedRoundForeground{round.takes->device(), wide_round_ ? nullptr : round.next.data(), round.input.data()},
                                   stream_, "seed resident draft proposals");
             for_each_block_batch(lanes, batch_lanes_, [&](auto batch, std::size_t first) {
-                draft_lane_pass(batch, first, false, round.input.data() + first, false, &round.replies);
+                draft_lane_pass(batch, first, false, round.input.data() + first, false,
+                                wide_round_ ? &round.foreground_replies : &round.replies);
             });
         }, [&] { discard_lane_drafts(); });
     }
@@ -1523,6 +1736,7 @@ private:
             device_ops::gpu::synchronize(stream_);
         } catch (...) {
             if (lane_input_host_) lane_input_host_->abandon();
+            if (replay_directory_) replay_directory_->host.abandon();
             lane_replies_.abandon_pinned();
             failed_ = true;
         }
@@ -1532,13 +1746,51 @@ private:
         pending_lanes_ = 0U;
     }
 
-    [[nodiscard]] unsigned batch_capacity(unsigned cohort_rows) const noexcept {
+    bool publish_replay_rings(std::span<const LaneRequest> lanes) {
+        if (replay_directory_failed_) return false;
+        if (!replay_directory_) {
+            try {
+                replay_directory_.emplace(std::size_t{lane_slots_} * c_.layers);
+            } catch (const std::runtime_error&) {
+                replay_directory_failed_ = true;
+                return false;
+            }
+        }
+        for (const auto& lane : lanes) {
+            auto& context = lane_contexts_[lane.slot];
+            if (context.replay_published) continue;
+            const auto first = std::size_t{lane.slot} * c_.layers;
+            auto entries = replay_directory_->host.span().subspan(first, c_.layers);
+            for (unsigned layer = 0; layer < c_.layers; ++layer) {
+                const auto& ring = *context.rings[layer];
+                entries[layer] = {ring.keys.data(), ring.values.data(), 0U, ring.slots, 1U};
+            }
+            // The pinned rows are immutable while the slot's rings exist.
+            // Error recovery drains the stream before retiring/rebinding them.
+            device_ops::gpu::copy(replay_directory_->device.data() + first, entries.data(), entries.size_bytes(),
+                                  device_ops::gpu::host_to_device, stream_);
+            context.replay_published = true;
+        }
+        return true;
+    }
+
+    template <class Input>
+    [[nodiscard]] attn::lanes::DeviceLaneCaches replay_caches(unsigned layer, const Input* rows, bool indirect) const {
+        if (!indirect) return {};
+        return {replay_directory_->device.data() + layer,
+                reinterpret_cast<const unsigned char*>(rows) + offsetof(Input, slot), sizeof(Input), c_.layers};
+    }
+
+    [[nodiscard]] unsigned staged_captures() const { return staged_lane_graphs_.instantiations() + replay_captures_; }
+    [[nodiscard]] std::uint64_t staged_runs() const { return staged_lane_graphs_.runs() + replay_runs_; }
+
+    [[nodiscard]] unsigned batch_capacity(unsigned cohort_rows, unsigned wide_lanes) const noexcept {
         auto rows = std::max(cohort_rows, target_.max_rows());
 #if defined(__HIPCC__)
         if (cohort_rows == 0U && (weights_.w6_bound() || w6_head_.base))
             rows = std::min(rows, lowprec::w6::kMaxRows);
 #endif
-        return block_batch_capacity(lane_slots_, rows, c_.block);
+        return block_batch_capacity(std::max(lane_slots_, wide_lanes), rows, c_.block);
     }
 
     using DraftTraceClock = std::chrono::steady_clock;
@@ -1701,7 +1953,14 @@ private:
         for (unsigned l = 0; l < c_.layers; ++l) {
             const std::array kv{LayerProjection{LayerLinear::k, plan_.kv_width, ck_.data()},
                                 LayerProjection{LayerLinear::v, plan_.kv_width, cv_.data()}};
-            layer_dense(fused_.data(), c_.hidden, rows, l, kv);
+            if (weights_.bf16_context_kv()) {
+                const std::array context_kv{
+                    Projection{weights_.get(layer_linear_name(l, LayerLinear::k)), plan_.kv_width, ck_.data(), true},
+                    Projection{weights_.get(layer_linear_name(l, LayerLinear::v)), plan_.kv_width, cv_.data(), true}};
+                target_.dense(fused_.data(), c_.hidden, rows, context_kv, stream_);
+            } else {
+                layer_dense(fused_.data(), c_.hidden, rows, l, kv);
+            }
             store(l, weights_.layer(l, "self_attn.k_norm.weight"));
         }
     }
@@ -1877,21 +2136,15 @@ private:
     struct LaneGraphInputs {
         device_ops::LaneGraphInput rows[exec::kCohortTableMaxRows];
     };
-    struct LaneGraphKey {
-        unsigned blocks;
-        unsigned depth;
-        std::uint64_t target;
-        std::uint64_t weights = 0U;
-        std::uint64_t launch = 0U;
-        bool sampled = false;
-        serve::ResidentDraftProjectionBinding projection{};
+    struct LaneGraphKey : serve::StagedDraftReplayKey {
         std::array<unsigned, exec::kCohortTableMaxRows> slots{};
         bool operator==(const LaneGraphKey&) const = default;
     };
 
     void run_layer(unsigned l, unsigned anchor, const std::uint32_t* device_anchor,
                    std::span<const LaneRequest> lanes = {}, const device_ops::LaneGraphInput* device_lanes = nullptr,
-                   const device_ops::LaneInput* inputs = nullptr, bool resident_positions = false) {
+                   const device_ops::LaneInput* inputs = nullptr, bool resident_positions = false,
+                   bool indirect = false) {
         const auto blocks = lanes.empty() ? 1U : static_cast<unsigned>(lanes.size());
         const auto R = c_.block * blocks;
         device_ops::rms(x_.data(), weights_.layer(l, "input_layernorm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
@@ -1918,7 +2171,8 @@ private:
                 reinterpret_cast<const unsigned char*>(inputs), sizeof(device_ops::LaneInput),
                 offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
-                attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(), stream_, positions);
+                attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
+                stream_, positions, replay_caches(l, inputs, indirect), inputs);
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;
@@ -2103,7 +2357,7 @@ private:
     void forward_lane_blocks(std::span<const LaneRequest> lanes, unsigned depth,
                              const device_ops::LaneGraphInput* device_lanes = nullptr, bool embedded = false,
                              const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
-                             bool resident_positions = false) {
+                             bool resident_positions = false, bool indirect = false) {
         const auto blocks = static_cast<unsigned>(lanes.size());
         const auto rows = blocks * c_.block;
         const auto hidden_elements = std::size_t{c_.block} * c_.hidden;
@@ -2111,7 +2365,7 @@ private:
         // One rotary launch covers every block of a batched pass (each lane at its own position).
         const auto* rotary_inputs = blocks > 1U || resident_positions ? inputs : nullptr;
         for (unsigned l = 0U; l < c_.layers; ++l)
-            run_layer(l, 0U, nullptr, lanes, device_lanes, rotary_inputs, resident_positions);
+            run_layer(l, 0U, nullptr, lanes, device_lanes, rotary_inputs, resident_positions, indirect);
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), rows, c_.hidden, c_.eps, stream_);
 
         const auto head_elements = std::size_t{depth} * c_.hidden;
@@ -2147,7 +2401,7 @@ private:
         if constexpr (requires(const Target& target) { target.graph_identity(); }) {
             if (!lane_graph_eligible(lanes.size())) return false;
             LaneGraphInputs input{};
-            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
+            LaneGraphKey key{{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())}};
             for (std::size_t lane = 0U; lane < lanes.size(); ++lane) {
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
@@ -2164,8 +2418,11 @@ private:
         if constexpr (requires(const Target& target) { target.graph_identity(); target.draft_projection_binding(); }) {
             // This is the same batched, unsplit attention route as the eager
             // path, with each position supplied by its staged input.
+            // The indirect replay graph runs the batched lanes kernels for any
+            // lane count, so a lane alone takes the same route as in a batch.
             return staged_graph_enabled_ && graph_enabled_ && !staged_graph_allocation_failed_ &&
-                lanes > 1U && lanes <= exec::kCohortTableMaxRows / c_.block && split_workspace_.span().empty();
+                (lanes > 1U || indirect_replay_ || wide_round_) && lanes <= exec::kCohortTableMaxRows / c_.block &&
+                split_workspace_.span().empty();
         }
         return false;
     }
@@ -2173,35 +2430,234 @@ private:
     bool try_staged_lane_graph(std::span<const LaneRequest> lanes, unsigned depth,
                                const device_ops::LaneInput* inputs, bool sampled) {
         if constexpr (requires(const Target& target) { target.graph_identity(); target.draft_projection_binding(); }) {
-            if (!staged_graph_input_) {
-                try {
-                    staged_graph_input_.emplace(batch_lanes_);
-                } catch (const std::runtime_error&) {
-                    staged_graph_allocation_failed_ = true;
-                    return false;
-                }
-            }
-            LaneGraphKey key{static_cast<unsigned>(lanes.size()), depth, target_.graph_identity()};
+            LaneGraphKey key{{static_cast<unsigned>(lanes.size()), depth, context_identity(target_.graph_identity())}};
 #if !defined(__HIPCC__)
             key.weights = row_weight_graph_identity();
 #endif
             key.launch = serve::launch_epoch();
             key.sampled = sampled;
             key.projection = target_.draft_projection_binding();
-            for (std::size_t lane = 0U; lane < lanes.size(); ++lane) key.slots[lane] = lanes[lane].slot;
-            auto* programs = staged_lane_graphs_.programs(key);
-            if (!programs) return false;
+            if constexpr (requires(const Target& target) { target.draft_launch_binding(); }) {
+                if (indirect_replay_ || wide_round_) {
+                    key.native_projection = target_.draft_launch_binding();
+                    key.projection = {};
+                }
+            }
+            if (!staged_graph_input_) {
+                try {
+                    staged_graph_input_.emplace(batch_lanes_);
+                } catch (const std::runtime_error&) {
+                    staged_graph_allocation_failed_ = true;
+                    trace_staged_replay(key, lanes, "eager:input-allocation");
+                    return false;
+                }
+            }
             const auto* staged = staged_graph_input_->data();
-            const exec::GraphRouteScope route(exec::GraphRoute::draft_staged_lanes);
-            return staged_lane_graphs_.try_launch(*programs, 0U, stream_, [&] {
-                forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true);
-            }, [&] {
+            const auto publish = [&] {
                 device_ops::gpu::copy(staged_graph_input_->data(), inputs, lanes.size() * sizeof(*inputs),
                                       device_ops::gpu::device_to_device, stream_);
                 return true;
-            });
+            };
+            const exec::GraphRouteScope route(exec::GraphRoute::draft_staged_lanes);
+            if (indirect_replay_ || wide_round_) {
+                if (!publish_replay_rings(lanes)) {
+                    trace_staged_replay(key, lanes, "eager:directory-allocation");
+                    return false;
+                }
+                const auto capacity = replay_lane_capacity();
+                const auto live = static_cast<unsigned>(lanes.size());
+                const auto rung = serve::replay_lane_rung(live, capacity);
+                if (rung == 0U) {
+                    trace_staged_replay(key, lanes, "eager:width-limit");
+                    return false;
+                }
+                bind_replay_ladder(capacity);
+                indirect_lane_graphs_.reset(key.launch);
+                if (indirect_replay_ && serve::speculative_replay_warm() && replay_warmed_epoch_ != key.launch)
+                    warm_replay_ladder(key, lanes, inputs, sampled, capacity);
+                // The rung names the executable. Filler lanes repeat live lane 0
+                // (slot and position) with store_rows 0: they read its rings but
+                // never store their block rows there; their other writes are
+                // row-local and the replies below consume the live lanes only.
+                key.blocks = rung;
+                const auto padded = pad_replay_lanes(lanes, rung);
+                const char* cause = "none";
+                const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
+                    publish();
+                    fill_replay_lanes(live, rung);
+                    const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
+                        forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
+                    }, exec::kCohortTableMaxRows);
+                    if (!ran) cause = graph.capture_failure();
+                    return ran;
+                });
+                indirect_lane_graphs_.count_lanes(live, rung);
+                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, live, cause);
+                trace_staged_replay(key, lanes, serve::speculative_replay_result(result));
+                if (indirect_lane_graphs_.receipt_due())
+                    serve::print_speculative_replay_receipt("draft_staged_lanes", indirect_lane_graphs_.counts(),
+                        replay_ladder_, indirect_lane_graphs_.limit());
+                replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
+                if (serve::speculative_replay_launched(result)) {
+                    ++replay_runs_;
+                    return true;
+                }
+                return false;
+            }
+            for (std::size_t lane = 0U; lane < lanes.size(); ++lane) key.slots[lane] = lanes[lane].slot;
+            auto* programs = staged_lane_graphs_.programs(key);
+            if (!programs) {
+                trace_staged_replay(key, lanes, "eager:program-allocation");
+                return false;
+            }
+            const auto before = staged_lane_graphs_.instantiations();
+            const bool ran = staged_lane_graphs_.try_launch(*programs, 0U, stream_, [&] {
+                forward_lane_blocks(lanes, depth, nullptr, false, staged, sampled, true);
+            }, publish);
+            trace_staged_replay(key, lanes, !ran ? "eager:legacy-key-unavailable" :
+                                 before == staged_lane_graphs_.instantiations() ? "replay" : "capture:legacy-slot-key");
+            return ran;
         }
         return false;
+    }
+
+    void trace_staged_replay(const serve::StagedDraftReplayKey& key, std::span<const LaneRequest> lanes, const char* result) const {
+        if (!serve::speculative_replay_trace()) return;
+        auto slots = speculation_rng_detail::offset;
+        auto positions = speculation_rng_detail::offset;
+        for (const auto& lane : lanes) {
+            speculation_rng_detail::hash_word(slots, lane.slot);
+            speculation_rng_detail::hash_word(positions, lane.position);
+        }
+        const auto& proj = key.projection;
+        const auto& native = key.native_projection;
+        std::fprintf(stderr,
+            "strix-speculative-replay/v1 route=draft_staged_lanes indirect=%u blocks=%u live=%zu depth=%u target=%llx weights=%llx "
+            "epoch=%llu sampled=%u projection=%u/%u/%u/%u/%u dense=%u/%u/%u/%u/%u slots=%llx positions=%llx result=%s\n",
+            unsigned{indirect_replay_ || wide_round_}, key.blocks, lanes.size(), key.depth, static_cast<unsigned long long>(key.target),
+            static_cast<unsigned long long>(key.weights), static_cast<unsigned long long>(key.launch),
+            unsigned{key.sampled}, static_cast<unsigned>(proj.kind), proj.rows,
+            unsigned{proj.packed}, unsigned{proj.wide}, unsigned{proj.force_wide}, native.dense,
+            unsigned{native.packed}, unsigned{native.wide}, unsigned{native.forced}, unsigned{native.packed_window},
+            static_cast<unsigned long long>(slots), static_cast<unsigned long long>(positions), result);
+    }
+
+    [[nodiscard]] unsigned replay_lane_capacity() const noexcept {
+        return std::min<unsigned>(batch_lanes_, static_cast<unsigned>(exec::kCohortTableMaxRows / c_.block));
+    }
+
+    // The key also names the dense projection binding (0 or 2) and greedy
+    // or sampled drafting: up to four bindings of every (rung, depth). The
+    // limit holds all of them unless the compile-time ceiling cuts it, which
+    // the ladder line reports (capacity misses are then possible).
+    static constexpr unsigned kReplayBindings = 4U;
+    void bind_replay_ladder(unsigned capacity) {
+        if (replay_ladder_ != 0U) return;
+        replay_ladder_ = serve::replay_draft_ladder(capacity, max_drafts());
+        indirect_lane_graphs_.bound(kReplayBindings * replay_ladder_);
+        std::fprintf(stderr,
+            "strix-speculative-replay-ladder/v1 route=draft_staged_lanes lane_capacity=%u rungs=%u max_depth=%u "
+            "ladder=%zu bindings=%u limit=%zu capacity_misses_possible=%u warm=%u\n", capacity,
+            serve::replay_lane_rungs(capacity), max_drafts(), replay_ladder_, kReplayBindings,
+            indirect_lane_graphs_.limit(), unsigned{indirect_lane_graphs_.limit() < kReplayBindings * replay_ladder_},
+            unsigned{indirect_replay_ && serve::speculative_replay_warm()});
+    }
+
+    // One line per failed capture (at most two per key: one retry).
+    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause) const {
+        std::fprintf(stderr, "strix-speculative-replay-capture-failed/v1 route=draft_staged_lanes blocks=%u live=%u "
+            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu\n", key.blocks, live, key.depth,
+            unsigned{key.sampled}, key.native_projection.dense, cause,
+            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed));
+    }
+
+public:  // a device kernel template argument must not name a private type
+    struct MaskReplayLanes {
+        device_ops::LaneInput* inputs;
+        __device__ void operator()(std::size_t i) const { inputs[i].store_rows = 0U; }
+    };
+private:
+
+    // Live lanes first, then copies of live lane 0 up to the rung (host view).
+    [[nodiscard]] std::span<const LaneRequest> pad_replay_lanes(std::span<const LaneRequest> lanes, unsigned rung) {
+        const auto live = std::min<std::size_t>(lanes.size(), rung);
+        replay_lanes_.assign(lanes.begin(), lanes.begin() + static_cast<std::ptrdiff_t>(live));
+        replay_lanes_.resize(rung, lanes.front());
+        return replay_lanes_;
+    }
+
+    // Device view: entries [live, rung) of the staged input repeat entry 0,
+    // written by doubling copies after the live inputs were published.
+    void fill_replay_lanes(unsigned live, unsigned rung) {
+        auto* staged = staged_graph_input_->data();
+        if (live < rung)
+            device_ops::gpu::copy(staged + live, staged, sizeof(*staged), device_ops::gpu::device_to_device, stream_);
+        for (unsigned filled = live + 1U; filled < rung;) {
+            const auto count = std::min(filled - live, rung - filled);
+            device_ops::gpu::copy(staged + filled, staged + live, count * sizeof(*staged),
+                                  device_ops::gpu::device_to_device, stream_);
+            filled += count;
+        }
+        if (live < rung)
+            device_ops::transform(rung - live, MaskReplayLanes{staged + live}, stream_, "mask replay filler lanes");
+    }
+
+    // Records every rung and depth of the ladder for the current binding on
+    // the first eligible pass of a launch epoch. The warm launches run filler
+    // work into row-local scratch that the live pass overwrites afterwards.
+    void warm_replay_ladder(serve::StagedDraftReplayKey key, std::span<const LaneRequest> lanes,
+                            const device_ops::LaneInput* inputs, bool sampled, unsigned capacity) {
+        replay_warmed_epoch_ = key.launch;
+        const auto started = std::chrono::steady_clock::now();
+        const auto free_before = device_ops::gpu::memory_info().free;
+        const auto counts_before = indirect_lane_graphs_.counts();
+        // The pending failure word (context projection of this pass) survives
+        // the warm: saved here, restored after the filler launches.
+        if (!warm_failure_) warm_failure_.emplace(1U);
+        device_ops::gpu::copy(warm_failure_->data(), failure_.data(), sizeof(unsigned),
+                              device_ops::gpu::device_to_device, stream_);
+        auto* staged = staged_graph_input_->data();
+        const auto live = static_cast<unsigned>(std::min<std::size_t>(lanes.size(), capacity));
+        device_ops::gpu::copy(staged, inputs, live * sizeof(*inputs), device_ops::gpu::device_to_device, stream_);
+        fill_replay_lanes(live, capacity);
+        // Warm output is discarded: no warm lane stores into a ring.
+        device_ops::transform(live, MaskReplayLanes{staged}, stream_, "mask warm replay lanes");
+        for (unsigned count = 1U, last = 0U; count <= capacity; ++count) {
+            const auto rung = serve::replay_lane_rung(count, capacity);
+            if (rung == last) continue;
+            last = rung;
+            const auto padded = pad_replay_lanes(lanes, rung);
+            for (unsigned depth = 1U; depth <= max_drafts(); ++depth) {
+                key.blocks = rung;
+                key.depth = depth;
+                if (indirect_lane_graphs_.contains(key) || indirect_lane_graphs_.size() >= indirect_lane_graphs_.limit())
+                    continue;
+                const char* cause = "none";
+                const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
+                    const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
+                        forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
+                    }, exec::kCohortTableMaxRows);
+                    if (!ran) cause = graph.capture_failure();
+                    return ran;
+                });
+                replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
+                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, rung, cause);
+            }
+        }
+        // Filler work may raise the shared failure flag; the live pass
+        // resumes with the word it had before the warm.
+        device_ops::gpu::copy(failure_.data(), warm_failure_->data(), sizeof(unsigned),
+                              device_ops::gpu::device_to_device, stream_);
+        serve::print_speculative_replay_receipt("draft_staged_lanes:warm", indirect_lane_graphs_.counts(),
+                                                replay_ladder_, indirect_lane_graphs_.limit());
+        const auto free_after = device_ops::gpu::memory_info().free;
+        const auto& counts = indirect_lane_graphs_.counts();
+        std::fprintf(stderr, "strix-speculative-replay-warm/v1 route=draft_staged_lanes live=%u host_ms=%.1f "
+            "graph_mib=%.1f captures=%llu failed=%llu startup=%u\n", live,
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+            static_cast<double>(free_before > free_after ? free_before - free_after : 0U) / (1024.0 * 1024.0),
+            static_cast<unsigned long long>(counts.capture - counts_before.capture),
+            static_cast<unsigned long long>(counts.failed - counts_before.failed), unsigned{serve::speculative_replay_startup()});
     }
 
     // inputs points at the batched proposal image for the pass.
@@ -2216,6 +2672,14 @@ private:
         const auto depth = std::ranges::max(lanes, {}, &LaneRequest::count).count;
         const bool graphed = inputs ? staged_lane_graph_eligible(lanes.size())
                                     : can_reuse_staging && lane_graph_eligible(lanes.size());
+        if (inputs && !graphed && serve::speculative_replay_trace()) {
+            const char* reason = lanes.size() <= 1U && !indirect_replay_ ? "eager:single-lane" :
+                !staged_graph_enabled_ || !graph_enabled_ ? "eager:disabled" :
+                staged_graph_allocation_failed_ ? "eager:input-unavailable" :
+                !split_workspace_.span().empty() ? "eager:split-kv" :
+                lanes.size() > exec::kCohortTableMaxRows / c_.block ? "eager:width-limit" : "eager:unbound";
+            trace_staged_replay({static_cast<unsigned>(lanes.size()), depth, 0U}, lanes, reason);
+        }
         // An eager pass embeds its blocks beside the committed-context projection
         // (shared side stream). A replayable pass projects first, then replays.
         const auto embed = [&] { embed_lane_blocks(lanes, nullptr, inputs); };
@@ -2246,7 +2710,7 @@ private:
                                            unary_.data(), edges_.data());
     }
 
-    void project_round_context(std::span<const LaneRequest> lanes, const RoundDraftNext* next) {
+    void project_round_context(std::span<const LaneRequest> lanes, const RoundDraftNext* next, bool indirect) {
         const auto chunk = context_chunk();
         const auto block = c_.block;
         const auto tap_width = c_.tap_width();
@@ -2258,18 +2722,27 @@ private:
                 project_context_rows(rows, [&](unsigned layer, const std::uint16_t* gain) {
                     device_ops::rms(ck_.data(), gain, ck_.data(), rows * c_.kv_heads,
                                     device_ops::kHeadDim, c_.eps, stream_);
-                    for_each_block_batch(part, device_ops::StoreRoundContext::capacity, [&](auto slice, std::size_t begin) {
+                    const auto store = [&]<bool Indirect>(auto slice, std::size_t begin) {
                         const auto offset = begin * block * plan_.kv_width;
-                        device_ops::StoreRoundContext operation{{}, next + first + begin,
+                        device_ops::StoreRoundContext<Indirect> operation{{}, next + first + begin,
                             {ck_.data() + offset, device_ops::kHeadDim, c_.kv_heads, 0U, c_.rope_theta},
                             cv_.data() + offset, block, plan_.ring_slots(), failure_.data()};
-                        for (std::size_t lane = 0; lane < slice.size(); ++lane) {
-                            const auto& ring = *lane_contexts_[slice[lane].slot].rings[layer];
-                            operation.rings[lane] = {ring.keys.data(), ring.values.data()};
+                        if constexpr (Indirect) {
+                            operation.caches = replay_caches(layer, next + first + begin, true);
+                        } else {
+                            for (std::size_t lane = 0; lane < slice.size(); ++lane) {
+                                const auto& ring = *lane_contexts_[slice[lane].slot].rings[layer];
+                                operation.rings[lane] = {ring.keys.data(), ring.values.data()};
+                            }
                         }
                         device_ops::transform(slice.size() * block * plan_.kv_width / 2U, operation,
                                               stream_, "rotate and store DFlash round context batch");
-                    });
+                    };
+                    for_each_block_batch(part, device_ops::StoreRoundContext<false>::capacity,
+                        [&](auto slice, std::size_t begin) {
+                            if (indirect) store.template operator()<true>(slice, begin);
+                            else store.template operator()<false>(slice, begin);
+                        });
                 });
                 return;
             }
@@ -2284,9 +2757,15 @@ private:
                     auto* keys = ck_.data() + offset;
                     device_ops::norm_rotary(keys, gain, block, c_.kv_heads, 0U, c_.eps, c_.rope_theta,
                                             stream_, &input.tap_begin);
-                    auto& ring = *lane_contexts_[part[i].slot].rings[layer];
-                    ring.store_indirect(keys, cv_.data() + offset, block, &input.tap_begin, &input.tap_rows,
-                                             failure_.data(), stream_);
+                    if (indirect) {
+                        device_ops::transform(std::size_t{block} * plan_.kv_width, device_ops::StoreRoundContextLane{
+                            keys, cv_.data() + offset, next + first + i, replay_caches(layer, next + first + i, true),
+                            plan_.kv_width, failure_.data()}, stream_, "store indirect DFlash round context");
+                    } else {
+                        const auto& ring = *lane_contexts_[part[i].slot].rings[layer];
+                        ring.store_indirect(keys, cv_.data() + offset, block, &input.tap_begin, &input.tap_rows,
+                                            failure_.data(), stream_);
+                    }
                 }
             });
         });
@@ -2351,7 +2830,8 @@ private:
 #endif
             if (!exact_width && !supports_captured_context()) return false;
             const auto metadata = stage_context(anchor, token, true, exact_width);
-            const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block, target_.graph_identity(),
+            const auto key = solo_context_graph_key(proposals, metadata.tap_rows, c_.block,
+                                                    context_identity(target_.graph_identity()),
                                                     row_weights, exact_width ? serve::launch_epoch() : 0U);
             const exec::GraphRouteScope route(exec::GraphRoute::draft);
             const auto capture = [&](const exec::DraftGraphInput* input) {
@@ -2471,6 +2951,8 @@ private:
     const unsigned batch_lanes_;
     const bool managed_round_;
     const bool early_lane_reply_;
+    const bool indirect_replay_;
+    bool wide_round_ = false;
     const bool trace_lane_drafts_ = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
     double lane_submit_ms_ = 0.0;
     std::size_t lane_context_rows_ = 0U;
@@ -2529,8 +3011,20 @@ private:
     std::optional<SoloGraphs> fused_top_k_graphs_;
 #endif
     serve::DescriptorForwardGraphs<LaneGraphInputs, LaneGraphKey, exec::kWidthGraphCacheEntries> lane_graphs_;
+    std::optional<ReplayDirectory> replay_directory_;
+    bool replay_directory_failed_ = false;
     std::optional<device_ops::gpu::Buffer<device_ops::LaneInput>> staged_graph_input_;
     serve::ForwardGraphs<LaneGraphKey, exec::kWidthGraphCacheEntries> staged_lane_graphs_;
+    // Bounded at first use to the (rung, depth) ladder (bind_replay_ladder).
+    serve::SpeculativeReplayCache<serve::StagedDraftReplayKey, device::native::StepGraph,
+        serve::kSpeculativeReplayLadderCeiling>
+        indirect_lane_graphs_;
+    std::size_t replay_ladder_ = 0U;
+    std::optional<std::uint64_t> replay_warmed_epoch_;
+    std::optional<device_ops::gpu::Buffer<unsigned>> warm_failure_;
+    std::vector<LaneRequest> replay_lanes_;
+    unsigned replay_captures_ = 0U;
+    std::uint64_t replay_runs_ = 0U;
     bool staged_graph_allocation_failed_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;

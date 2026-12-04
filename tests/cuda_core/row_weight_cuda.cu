@@ -1,14 +1,21 @@
 #include "cuda/core/lowprec/row_weight.cuh"
 
 #include "../lowprec_tensor_projection_device.hpp"
+#include "attn_core/prepared_gqa.hpp"
+#include "strix/model_data/inkling2_mini.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -216,6 +223,14 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
             check(cudaStreamSynchronize(graph.stream));
             out.get(expected);
             out.put(initial);
+            gpu::RowWeightLaunch incumbent;
+            check(gpu::prepare_row_weight(staged, plan, false, incumbent));
+            check(gpu::enqueue_row_weight(incumbent, resolution, args, partials, graph.stream, tail, softcap));
+            check(cudaStreamSynchronize(graph.stream));
+            out.get(actual);
+            require(std::memcmp(expected.data(), actual.data(), expected.size() * sizeof(float)) == 0,
+                    "tight A16 matches the original staged producer");
+            out.put(initial);
             check(cudaStreamBeginCapture(graph.stream, cudaStreamCaptureModeThreadLocal));
             const auto status = gpu::enqueue_fused_a16_row_weight(b, fused_args, partials, graph.stream, tail, softcap);
             check(cudaStreamEndCapture(graph.stream, &graph.capture));
@@ -235,8 +250,9 @@ void exercise_fused_a16(lp::Operand weights, lp::DeviceCaps caps) {
 
 // Compare the staged W8A8 tile to the incumbent warp tile with the same
 // quantized operands. M=33 and N=71 cover both live tails, K=96 the K32 tail.
-void exercise_wide_tile(lp::Operand weights, const Graph& graph) {
-    constexpr std::size_t m = 33U, n = 71U, k = 96U, pitch = n + 5U;
+void exercise_wide_tile(lp::Operand weights, const Graph& graph, bool full_negative = false) {
+    constexpr std::size_t m = 33U, n = 71U, pitch = n + 5U;
+    const unsigned k = full_negative ? 2304U : 96U;
     const bool int8 = weights == lp::int8_row_weight;
     const auto fill = [int8](auto& bytes, unsigned salt) {
         for (std::size_t i = 0U; i < bytes.size(); ++i) {
@@ -245,14 +261,15 @@ void exercise_wide_tile(lp::Operand weights, const Graph& graph) {
             bytes[i] = code;
         }
     };
-    std::array<std::uint8_t, m * k> a;
-    std::array<std::uint8_t, n * k> b;
-    fill(a, 29U);
-    fill(b, 61U);
+    std::vector<std::uint8_t> a(m * k, 0x80U), b(n * k, 0x80U);
+    if (!full_negative) {
+        fill(a, 29U);
+        fill(b, 61U);
+    }
     std::array<float, m> a_scales;
     std::array<float, n> b_scales;
-    for (std::size_t i = 0U; i < a_scales.size(); ++i) a_scales[i] = 0.001F * static_cast<float>(i + 1U);
-    for (std::size_t i = 0U; i < b_scales.size(); ++i) b_scales[i] = 0.002F * static_cast<float>(i + 1U);
+    for (std::size_t i = 0U; i < a_scales.size(); ++i) a_scales[i] = full_negative ? 1.0F : 0.001F * static_cast<float>(i + 1U);
+    for (std::size_t i = 0U; i < b_scales.size(); ++i) b_scales[i] = full_negative ? 1.0F : 0.002F * static_cast<float>(i + 1U);
     Device<std::uint8_t> da(a.size()), db(b.size());
     Device<float> sa(a_scales.size()), sb(b_scales.size()), dy(m * pitch);
     da.put(a);
@@ -285,8 +302,246 @@ void exercise_wide_tile(lp::Operand weights, const Graph& graph) {
                 require(std::bit_cast<std::uint32_t>(actual[cell]) == std::bit_cast<std::uint32_t>(expected[cell]),
                         "staged and warp W8A8 dot parity");
                 if (col >= n) require(actual[cell] == canary, "staged W8A8 wrote beyond live vocabulary");
+                else if (full_negative && epilogue == lp::RowWeightEpilogue::raw)
+                    require(actual[cell] == static_cast<float>(k * 128U * 128U), "full-negative K2304 INT32 dot");
             }
     }
+}
+
+constexpr unsigned kFixtureWidth = 2304U;
+constexpr unsigned kFixedFixtureOutputs = 71U;
+constexpr unsigned kFixedFixtureRows = lp::kTensorW8A8MaxRows + 1U;
+constexpr std::array kFixedWidths{1U, 2U, 8U, 16U, 17U, 33U, 64U, 65U, 512U, 513U};
+constexpr unsigned kCanaryBits = 0xa5a5a5a5U;
+
+template <class Visit>
+void move_fixed_row(unsigned rows, std::span<float> input, std::span<const float> anchor, Visit visit) {
+    constexpr std::array wide_positions{0U, 7U, 15U, 16U, 31U, 32U};
+    const auto width = static_cast<unsigned>(anchor.size());
+    std::uint32_t seed = 0x7f4a7c15U + rows;
+    for (unsigned pos = 0U; pos < rows; ++pos) {
+        if (rows > 64U && pos + 1U != rows && std::ranges::find(wide_positions, pos) == wide_positions.end())
+            continue;
+        for (auto& value : input.first(std::size_t{rows} * width)) {
+            seed = seed * 1664525U + 1013904223U;
+            value = static_cast<float>(static_cast<int>(seed >> 16U) - 32768) / 16384.0F;
+        }
+        const unsigned poison = rows == 1U ? rows : (pos + 1U) % rows;
+        if (rows > 1U) input[std::size_t{poison} * width] = std::numeric_limits<float>::quiet_NaN();
+        if (rows > 2U) std::ranges::fill(input.subspan(std::size_t{(pos + 2U) % rows} * width, width), 0.0F);
+        if (rows > 3U) input[std::size_t{(pos + 3U) % rows} * width] = 0x1p20F;
+        std::ranges::copy(anchor, input.data() + std::size_t{pos} * width);
+        // The extra row always contains NaNs and must not enter the launch.
+        std::ranges::fill(input.subspan(std::size_t{rows} * width, width), std::numeric_limits<float>::quiet_NaN());
+        visit(pos, poison);
+    }
+}
+
+std::unique_ptr<lp::resident_projection::Image> fixed_image(lp::TensorWeight format, lp::TensorActivationPolicy policy,
+    lp::resident_projection::Device device, unsigned k, unsigned n, unsigned salt, cudaStream_t stream) {
+    const std::size_t cells = std::size_t{k} * n;
+    std::vector<strix::weight::Byte> packed_source(2U * cells);
+    for (std::size_t i = 0U; i < cells; ++i) {
+        const auto code = static_cast<int>((i * 13U + i / k * 17U + salt * 29U) % 97U) - 48;
+        const auto bits = scalar::bf16_encode(static_cast<float>(code) / 512.0F);
+        packed_source[2U * i] = static_cast<strix::weight::Byte>(bits & 0xffU);
+        packed_source[2U * i + 1U] = static_cast<strix::weight::Byte>(bits >> 8U);
+    }
+    const auto schedule = format == lp::TensorWeight::e4m3_row ? lp::TensorSchedule::attention :
+                                                              lp::TensorSchedule::incumbent;
+    return lp::resident_projection::Image::load(format, device,
+        {strix::weight::memory_source(packed_source), {0U, packed_source.size()}},
+        n, k, stream, false, schedule, std::nullopt, false, policy);
+}
+
+std::vector<float> projection_anchor(unsigned width) {
+    std::vector<float> anchor(width);
+    for (unsigned j = 0U; j < width; ++j)
+        anchor[j] = static_cast<float>(static_cast<int>((j * 171U + j / 3U) % 2729U) - 1403) / 1487.0F;
+    return anchor;
+}
+
+void fixed_heads(cudaStream_t stream, lp::resident_projection::Device device) {
+    namespace rp = lp::resident_projection;
+    namespace native = strix::device::native;
+    constexpr unsigned n = kFixedFixtureOutputs, k = kFixtureWidth;
+    constexpr auto vocab = static_cast<unsigned>(strix::model_data::inkling2_mini::dims::vocab_out);
+    constexpr auto served_pitch = static_cast<unsigned>(strix::serve::resident_logit_pitch(false, k, vocab,
+        static_cast<unsigned>(strix::model_data::inkling2_mini::dims::vocab)));
+    device.units = 1U; // The served vocabulary already has enough CTAs to use S=1.
+    const auto anchor = projection_anchor(k);
+    std::vector<float> input(std::size_t{kFixedFixtureRows + 1U} * k);
+    native::Buffer<float> x(input.size()), output(std::size_t{kFixedFixtureRows + 1U} * served_pitch);
+    native::Buffer<float> alone(n);
+    std::vector<float> expected(n), actual(n);
+    for (const auto policy : {lp::TensorActivationPolicy::fixed_bf16, lp::TensorActivationPolicy::fixed_int8}) {
+        auto image = fixed_image(lp::TensorWeight::int8_row, policy, device, k, n, 0U, stream);
+        rp::WorkspaceShape shape;
+        image->include_workspace(shape, kFixedFixtureRows);
+        if (policy == lp::TensorActivationPolicy::fixed_bf16)
+            require(image->fused_w8a16() == strix::envcfg::flag("STRIX_CUDA_ROW_WEIGHT_FUSE_A16", true,
+                                                               strix::EnvFlagMatch::exact),
+                    "fixed A16 binds its selected fused producer");
+        if (policy == lp::TensorActivationPolicy::fixed_int8)
+            require(shape.activations == 0U && shape.partials == 0U && shape.a8_scales == 512U,
+                    "fixed INT8 uses only row codes and scales");
+        rp::Workspace work(shape);
+        for (const auto tail : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16_softcap}) {
+            check(cudaMemcpyAsync(x.data(), anchor.data(), k * sizeof(float), cudaMemcpyHostToDevice, stream));
+            check(image->project(x.data(), 1U, alone.data(), n, tail, work, stream, 7.0F));
+            check(cudaMemcpyAsync(expected.data(), alone.data(), n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            for (const auto rows : kFixedWidths) {
+                for (const auto pitch : {n, n + 5U, served_pitch}) {
+                    native::BasicStepGraph<> graph;
+                    check(cudaMemsetAsync(output.data(), 0xa5, std::size_t{rows + 1U} * pitch * sizeof(float), stream));
+                    const auto project = [&] { check(image->project(x.data(), rows, output.data(), pitch, tail, work, stream, 7.0F)); };
+                    move_fixed_row(rows, input, anchor, [&](unsigned pos, unsigned poison) {
+                        auto* row = output.data() + std::size_t{pos} * pitch;
+                        check(cudaMemcpyAsync(x.data(), input.data(), std::size_t{rows + 1U} * k * sizeof(float),
+                                              cudaMemcpyHostToDevice, stream));
+                        const auto compare = [&] {
+                            std::uint32_t padding = kCanaryBits;
+                            std::uint32_t after_rows{};
+                            float poisoned = std::numeric_limits<float>::quiet_NaN();
+                            check(cudaMemcpyAsync(actual.data(), row, n * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                            if (pitch > n)
+                                check(cudaMemcpyAsync(&padding, row + n, sizeof(padding), cudaMemcpyDeviceToHost, stream));
+                            check(cudaMemcpyAsync(&after_rows, output.data() + std::size_t{rows} * pitch,
+                                                  sizeof(after_rows), cudaMemcpyDeviceToHost, stream));
+                            if (poison != rows)
+                                check(cudaMemcpyAsync(&poisoned, output.data() + std::size_t{poison} * pitch,
+                                                      sizeof(poisoned), cudaMemcpyDeviceToHost, stream));
+                            check(cudaStreamSynchronize(stream));
+                            require(std::memcmp(actual.data(), expected.data(), n * sizeof(float)) == 0,
+                                    "fixed head changed bytes with width, position or neighbours");
+                            require(padding == kCanaryBits && after_rows == kCanaryBits, "head wrote into padding");
+                            require(std::isnan(poisoned), "fixed head failed to propagate a NaN within its row");
+                        };
+                        project();
+                        compare();
+                        check(cudaMemsetAsync(row, 0xa5, n * sizeof(float), stream));
+                        if (!graph.try_launch_resident(stream, rows, project, kFixedFixtureRows))
+                            throw std::runtime_error("capture fixed head rows=" + std::to_string(rows));
+                        compare();
+                    });
+                    require(graph.instantiations() == 1U && graph.submissions().nodes != 0U &&
+                            graph.submissions().launches >= (rows > 1U ? 2U : 1U), "fixed head graph reuse");
+                }
+            }
+        }
+    }
+}
+
+void fixed_attention(cudaStream_t stream, lp::resident_projection::Device device) {
+    namespace rp = lp::resident_projection;
+    namespace native = strix::device::native;
+    constexpr unsigned n = kFixedFixtureOutputs;
+    using Role = strix::attn_core::PreparedGqaProjection;
+    constexpr std::array roles{Role::query, Role::key, Role::value, Role::relative, Role::sink, Role::output_gate};
+    device.units = 8U; // Exercise the fixed split-K fold and a local Q/K/V/rel/sink/gate batch.
+    const auto test_group = [&]<std::size_t Count>(const std::array<Role, Count>& group, unsigned k) {
+        const auto anchor = projection_anchor(k);
+        std::vector<float> input(std::size_t{kFixedFixtureRows + 1U} * k);
+        native::Buffer<float> x(input.size()), out(std::size_t{Count} * (kFixedFixtureRows + 1U) * n);
+        rp::WorkspaceShape shape;
+        std::array<std::unique_ptr<rp::Image>, Count> images;
+        std::array<const rp::Image*, Count> pointers{};
+        std::array<strix::core::ResidentRowProjection, Count> projections{};
+        for (unsigned i = 0U; i < Count; ++i) {
+            images[i] = fixed_image(lp::TensorWeight::e4m3_row, lp::TensorActivationPolicy::fixed_bf16, device,
+                                    k, n, static_cast<unsigned>(group[i]) + 1U, stream);
+            images[i]->include_workspace(shape, lp::kTensorProjectionMaxRows);
+            pointers[i] = images[i].get();
+            projections[i] = {images[i]->matrix(), n, out.data() + std::size_t{i} * (kFixedFixtureRows + 1U) * n};
+        }
+        rp::Workspace work(shape);
+        check(cudaMemcpyAsync(x.data(), anchor.data(), k * sizeof(float), cudaMemcpyHostToDevice, stream));
+        std::array<std::array<float, kFixedFixtureOutputs>, Count> expected{}, actual{};
+        for (unsigned i = 0U; i < Count; ++i) {
+            check(images[i]->project(x.data(), 1U, projections[i].output, n, lp::TensorEpilogue::raw, work, stream));
+            check(cudaMemcpyAsync(expected[i].data(), projections[i].output, n * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream));
+        }
+        check(cudaStreamSynchronize(stream));
+        bool launched_local = false;
+        for (const auto rows : kFixedWidths) {
+            native::BasicStepGraph<> graph;
+            const auto group_project = [&] {
+                for (unsigned first = 0U; first < rows;) {
+                    const auto live = std::min(rows - first, lp::kTensorProjectionMaxRows);
+                    const auto* batch = x.data() + std::size_t{first} * k;
+                    const auto local = rp::Image::project_group(batch, first, live, pointers, projections,
+                        lp::TensorEpilogue::raw, work, stream, rows);
+                    if (local) {
+                        check(*local);
+                        launched_local = true;
+                    } else {
+                        for (unsigned i = 0U; i < Count; ++i)
+                            check(images[i]->project(batch, live, projections[i].output + std::size_t{first} * n,
+                                                     n, lp::TensorEpilogue::raw, work, stream));
+                    }
+                    first += live;
+                }
+            };
+            move_fixed_row(rows, input, anchor, [&](unsigned pos, unsigned poison) {
+                check(cudaMemcpyAsync(x.data(), input.data(), std::size_t{rows + 1U} * k * sizeof(float),
+                                      cudaMemcpyHostToDevice, stream));
+                const auto compare = [&] {
+                    std::array<std::uint32_t, Count> canaries{};
+                    std::array<float, Count> poison_values;
+                    poison_values.fill(std::numeric_limits<float>::quiet_NaN());
+                    for (unsigned i = 0U; i < Count; ++i) {
+                        const auto* y = projections[i].output;
+                        check(cudaMemcpyAsync(actual[i].data(), y + std::size_t{pos} * n, n * sizeof(float),
+                                              cudaMemcpyDeviceToHost, stream));
+                        check(cudaMemcpyAsync(&canaries[i], y + std::size_t{rows} * n, sizeof(std::uint32_t),
+                                              cudaMemcpyDeviceToHost, stream));
+                        if (poison != rows)
+                            check(cudaMemcpyAsync(&poison_values[i], y + std::size_t{poison} * n, sizeof(float),
+                                                  cudaMemcpyDeviceToHost, stream));
+                    }
+                    check(cudaStreamSynchronize(stream));
+                    for (unsigned i = 0U; i < Count; ++i) {
+                        require(std::memcmp(actual[i].data(), expected[i].data(), n * sizeof(float)) == 0,
+                                "fixed attention changed bits across widths or projection placement");
+                        require(canaries[i] == kCanaryBits && std::isnan(poison_values[i]),
+                                "attention wrote padding or failed to isolate a NaN");
+                    }
+                };
+                for (unsigned i = 0U; i < Count; ++i) {
+                    auto* y = projections[i].output;
+                    check(cudaMemsetAsync(y + std::size_t{rows} * n, 0xa5, n * sizeof(float), stream));
+                    check(images[i]->project(x.data(), rows, y, n, lp::TensorEpilogue::raw, work, stream));
+                }
+                compare();
+                for (const auto& projection : projections)
+                    check(cudaMemsetAsync(projection.output + std::size_t{pos} * n, 0xa5, n * sizeof(float), stream));
+                if (!graph.try_launch_resident(stream, rows, group_project, kFixedFixtureRows))
+                    throw std::runtime_error("capture fixed attention group rows=" + std::to_string(rows));
+                compare();
+            });
+            require(graph.instantiations() == 1U && graph.submissions().nodes != 0U &&
+                    graph.submissions().launches >= (rows > 1U ? 2U : 1U), "fixed attention graph reuse");
+        }
+        if constexpr (Count > 1U) require(launched_local, "fixture did not admit a local attention batch");
+    };
+    test_group(roles, kFixtureWidth);
+    test_group(std::array{Role::output}, 3072U);
+}
+
+void fixed_policy_matrix(const Graph& graph) {
+    const auto device = lp::resident_projection::Device::current();
+    auto& pdl = strix::cuda_core::pdl_enabled();
+    const auto saved = pdl;
+    for (const bool enabled : {false, true}) {
+        pdl = enabled;
+        exercise_wide_tile(lp::int8_row_weight, graph, true);
+        fixed_heads(graph.stream, device);
+        fixed_attention(graph.stream, device);
+    }
+    pdl = saved;
+    std::cout << "PASS CUDA fixed head and attention bytes (PDL off/on)\n";
 }
 
 } // namespace
@@ -301,6 +556,10 @@ int main(int argc, char** argv) try {
         const Graph fixture;
         if (argc > 1) {
             const std::string_view mode(argv[1]);
+            if (mode == "--fixed-policy-matrix") {
+                fixed_policy_matrix(fixture);
+                return 0;
+            }
             const bool row_w8 = mode == "--projection-bench-w8";
             if ((mode == "--projection-bench" || row_w8) && argc == 3) {
                 strix::test::projection_bench(argv[2], fixture.stream, row_w8);
@@ -311,7 +570,7 @@ int main(int argc, char** argv) try {
             const bool bench = mode == "--packed-head-bench" || w8a8_head;
             if (!q6 && !bench && mode != "--packed-head")
                 throw std::invalid_argument("expected --packed-head[-q6|-bench|-w8a8-bench] or "
-                                            "--projection-bench[-w8] smoke|ab|ba");
+                                            "--projection-bench[-w8] smoke|ab|ba or --fixed-policy-matrix");
             const auto format = q6 ? lp::TensorWeight::w6_group32 : lp::TensorWeight::int8_row;
             strix::test::packed_head_fixture(format, fixture.stream, bench, w8a8_head);
             return 0;
@@ -320,6 +579,8 @@ int main(int argc, char** argv) try {
         exercise_fused_a16(lp::e4m3_row_weight, caps);
         exercise_wide_tile(lp::int8_row_weight, fixture);
         exercise_wide_tile(lp::e4m3_row_weight, fixture);
+        strix::test::resident_projection_composition_fixture(fixture.stream);
+        std::cout << "TENSOR_PROJECTION RESIDENT W8 COMPOSITION CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
                                                lp::TensorSchedule::attention);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
@@ -330,15 +591,20 @@ int main(int argc, char** argv) try {
                                                lp::TensorSchedule::w6_attention_output, 1152U, true, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
                                                lp::TensorSchedule::w6_attention_output, 1184U, true);
+        for (const auto policy : {lp::TensorActivationPolicy::fixed_bf16, lp::TensorActivationPolicy::by_rows})
+            strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
+                lp::TensorSchedule::attention, 2304U, false, true, policy, true);
         std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true,
-            lp::TensorSchedule::incumbent, 2304U, false, false, true);
+            lp::TensorSchedule::incumbent, 2304U, false, false, lp::TensorActivationPolicy::fixed_bf16);
+        strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true,
+            lp::TensorSchedule::incumbent, 2304U, false, false, lp::TensorActivationPolicy::fixed_int8);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, true,
-            lp::TensorSchedule::attention, 2304U, true, true, true);
+            lp::TensorSchedule::attention, 2304U, true, true, lp::TensorActivationPolicy::fixed_bf16);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,
                                                lp::TensorSchedule::w6_attention_output);
         strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, fixture.stream, false,

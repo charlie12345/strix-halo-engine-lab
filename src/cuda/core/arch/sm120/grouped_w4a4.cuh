@@ -195,21 +195,22 @@ __device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, 
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
           unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false,
-          bool EvictFirst = false>
-__global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) projection(const contract::Args a, bool overlap) {
+          bool EvictFirst = false, unsigned Panels = 1U>
+__global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) projection(const contract::Args a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
-    static_assert(!Activate || (Terms == 1U && Outputs == kOutputs));
+    static_assert(!Activate || (Terms == 1U && Outputs >= 64U));
+    static_assert(Panels == 1U || (Panels == 2U && Terms == 1U && !MxFp8));
     constexpr auto kInputsPerStage = MxFp8 ? contract::kMxStageInputs : kStageInputs;
     constexpr auto kScaleGroup = MxFp8 ? contract::kMxGroup : contract::kGroup;
     using Layout = TileLayout<Outputs, Rows>;
-    constexpr unsigned kStageBytesT = Layout::stage_size(Terms), kStagesT = Stages;
+    constexpr unsigned kThreadsT = transfer_threads<Outputs, Rows, Panels>;
+    constexpr unsigned kPanelBytes = Layout::stage_size(Terms), kStageBytesT = Panels * kPanelBytes, kStagesT = Stages;
     constexpr unsigned kStageRows = Outputs + Terms * Rows;
-    constexpr unsigned kCodeChunksT = 4U * kStageRows / Layout::threads;
-    constexpr unsigned kScaleChunksT = (kStageRows + Layout::threads - 1U) / Layout::threads;
-    constexpr unsigned kN = Layout::row_fragments;
-    static_assert(4U * kStageRows % Layout::threads == 0U);
+    constexpr unsigned kCodeChunksT = (4U * kStageRows + kThreadsT - 1U) / kThreadsT;
+    constexpr unsigned kScaleChunksT = (kStageRows + kThreadsT - 1U) / kThreadsT;
+    constexpr unsigned kN = Layout::row_fragments, kM = Layout::column_fragments;
     const auto& args = a.tiles;
     if ((args.failure && *args.failure != 0U) || (args.tile_count && blockIdx.z >= *args.tile_count)) return;
     contract::TileRows tile = args.tiles[blockIdx.z];
@@ -241,7 +242,9 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     bool code_ok[kCodeChunksT], code_issue[kCodeChunksT];
 #pragma unroll
     for (unsigned j = 0; j < kCodeChunksT; ++j) {
-        const Chunk c = code_chunk<Outputs, Rows>(thread, j);
+        code_issue[j] = thread + kThreadsT * j < 4U * kStageRows;
+        if (!code_issue[j]) continue;
+        const Chunk c = code_chunk<Outputs, Rows, kThreadsT>(thread, j);
         if (c.activation) {
             const unsigned r = c.row % Rows, term = c.row / Rows;
             code_ok[j] = r < rows;
@@ -259,9 +262,9 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     bool scale_ok[kScaleChunksT], scale_issue[kScaleChunksT];
 #pragma unroll
     for (unsigned j = 0; j < kScaleChunksT; ++j) {
-        scale_ok[j] = scale_issue[j] = thread + Layout::threads * j < kStageRows;
+        scale_ok[j] = scale_issue[j] = thread + kThreadsT * j < kStageRows;
         if (!scale_issue[j]) continue;
-        const Chunk sc = scale_chunk<Outputs, Rows>(thread, j);
+        const Chunk sc = scale_chunk<Outputs, Rows, kThreadsT>(thread, j);
         if (sc.activation) {
             const unsigned r = sc.row % Rows, term = sc.row / Rows;
             scale_ok[j] = scale_ok[j] && r < rows;
@@ -277,13 +280,13 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     // scales. Activation copies retain their ordinary cache and zero-fill policy.
     const bool stream_weights = EvictFirst || (overlap && !a.adaptive_decode_rows);
     const std::uint64_t weight_policy = stream_weights ? ptx::cp_async_streaming_policy() : 0U;
-    const auto load = [&](unsigned stage, unsigned slot) {
+    const auto load_panel = [&](unsigned stage, unsigned offset) {
 #pragma unroll
         for (unsigned j = 0; j < kCodeChunksT; ++j) {
             if (!code_issue[j]) continue;
-            const auto dst = code_dst[j] + slot * kStageBytesT;
+            const auto dst = code_dst[j] + offset;
             const auto* src = code_src[j] + std::size_t{kCodeBytes} * stage;
-            const bool weight = !code_chunk<Outputs, Rows>(thread, j).activation;
+            const bool weight = !code_chunk<Outputs, Rows, kThreadsT>(thread, j).activation;
             if (stream_weights && weight)
                 ptx::cp_async16_streaming(dst, src, weight_policy);
             else
@@ -292,12 +295,12 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
 #pragma unroll
         for (unsigned j = 0; j < kScaleChunksT; ++j) {
             if (!scale_issue[j]) continue;
-            const auto dst = scale_dst[j] + slot * kStageBytesT;
+            const auto dst = scale_dst[j] + offset;
             // Both MXFP8 K64 stages in a pair read the same aligned four
             // UE8M0 bytes. The MMA selects the two bytes for its own stage.
             const auto* src = scale_src[j] + (MxFp8 ? 4U * (stage / 2U) : std::size_t{kScaleBytes} * stage);
             if constexpr (EvictFirst) {
-                if (!scale_chunk<Outputs, Rows>(thread, j).activation) {
+                if (!scale_chunk<Outputs, Rows, kThreadsT>(thread, j).activation) {
                     ptx::cp_async_small_streaming<MxFp8 ? 4U : kScaleBytes>(dst, src, weight_policy);
                     continue;
                 }
@@ -309,9 +312,9 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
 
     // Fragment offsets inside a stage (64-input block kb adds 32 B to codes, 4 B to scales; term t: stage rows + 128 t, t kXBytes).
     const unsigned live = live_blocks<Outputs, Rows>(warp, rows);
-    unsigned a_off[4], sa_off[4], b_off[kN / 2U], sb_off[kN];
+    unsigned a_off[kM], sa_off[kM], b_off[kN / 2U], sb_off[kN];
 #pragma unroll
-    for (unsigned mt = 0; mt < 4U; ++mt) {
+    for (unsigned mt = 0; mt < kM; ++mt) {
         a_off[mt] = stage_offset<Outputs>(false, ldsm_a_row<Outputs>(warp, mt, lane), ldsm_a_byte(0U, lane));
         sa_off[mt] = stage_offset<Outputs>(false, a_scale_row<Outputs>(warp, mt, lane), scale_byte(0U));
     }
@@ -322,8 +325,15 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
     for (unsigned nt = 0; nt < kN; ++nt)
         sb_off[nt] = stage_offset<Outputs>(true, b_scale_row<Outputs, Rows>(warp, nt, lane), scale_byte(0U));
 
-    const unsigned stages = args.inputs / kInputsPerStage;
-    float acc[4][kN][4]{};
+    const unsigned panels = args.inputs / kInputsPerStage;
+    const unsigned stages = (panels + Panels - 1U) / Panels;
+    const auto load = [&](unsigned stage, unsigned slot) {
+#pragma unroll
+        for (unsigned panel = 0U; panel < Panels; ++panel)
+            if (stage * Panels + panel < panels)
+                load_panel(stage * Panels + panel, slot * kStageBytesT + panel * kPanelBytes);
+    };
+    float acc[kM][kN][4]{};
 #pragma unroll
     for (unsigned s = 0; s < kStagesT - 1U; ++s) {
         if (s < stages) load(s, s);
@@ -337,32 +347,37 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
         if (live == 0U) continue;  // warp-uniform: no live row in this warp's quarter
         const std::uint8_t* stage = smem + (s % kStagesT) * kStageBytesT;
 #pragma unroll
-        for (unsigned kb = 0; kb < 2U; ++kb) {
-            unsigned af[4][4], sa[4];
-            const unsigned scale_off = MxFp8 ? 0U : 4U * kb;
-            const unsigned shift = MxFp8 ? 8U * (2U * (s & 1U) + kb) : 0U;
+        for (unsigned panel = 0U; panel < Panels; ++panel) {
+            if (s * Panels + panel >= panels) break;
+            const auto* panel_data = stage + panel * kPanelBytes;
 #pragma unroll
-            for (unsigned mt = 0; mt < 4U; ++mt) {
-                ::strix::cuda::core::ptx::ldsm_x4(af[mt], stage + a_off[mt] + 32U * kb);
-                sa[mt] = *reinterpret_cast<const unsigned*>(stage + sa_off[mt] + scale_off) >> shift;
-            }
+            for (unsigned kb = 0; kb < 2U; ++kb) {
+                unsigned af[kM][4], sa[kM];
+                const unsigned scale_off = MxFp8 ? 0U : 4U * kb;
+                const unsigned shift = MxFp8 ? 8U * (2U * (s & 1U) + kb) : 0U;
 #pragma unroll
-            for (unsigned t = 0; t < Terms; ++t) {  // the weight fragments af / sa feed every term
-                unsigned bq[kN / 2U][4], sb[kN];
-                const std::uint8_t* xs = stage + t * Layout::input_bytes;
+                for (unsigned mt = 0; mt < kM; ++mt) {
+                    ::strix::cuda::core::ptx::ldsm_x4(af[mt], panel_data + a_off[mt] + 32U * kb);
+                    sa[mt] = *reinterpret_cast<const unsigned*>(panel_data + sa_off[mt] + scale_off) >> shift;
+                }
 #pragma unroll
-                for (unsigned p = 0; p < kN / 2U; ++p)
-                    if (2U * p < live) ::strix::cuda::core::ptx::ldsm_x4(bq[p], xs + b_off[p] + 32U * kb);
+                for (unsigned t = 0; t < Terms; ++t) {  // the weight fragments af / sa feed every term
+                    unsigned bq[kN / 2U][4], sb[kN];
+                    const std::uint8_t* xs = panel_data + t * Layout::input_bytes;
 #pragma unroll
-                for (unsigned nt = 0; nt < kN; ++nt) {
-                    if (nt >= live) continue;
-                    sb[nt] = *reinterpret_cast<const unsigned*>(xs + sb_off[nt] + scale_off) >> shift;
-                    const unsigned* bf = bq[nt >> 1U] + 2U * (nt & 1U);
+                    for (unsigned p = 0; p < kN / 2U; ++p)
+                        if (2U * p < live) ::strix::cuda::core::ptx::ldsm_x4(bq[p], xs + b_off[p] + 32U * kb);
 #pragma unroll
-                    for (unsigned mt = 0; mt < 4U; ++mt) {
-                        if constexpr (MxFp8) mma_mxfp8(acc[mt][nt], af[mt], bf, sa[mt], sb[nt]);
-                        else ::strix::cuda::core::nvfp4::mma_detail::m16n8k64(
-                            acc[mt][nt], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[0], bf[1], sa[mt], sb[nt]);
+                    for (unsigned nt = 0; nt < kN; ++nt) {
+                        if (nt >= live) continue;
+                        sb[nt] = *reinterpret_cast<const unsigned*>(xs + sb_off[nt] + scale_off) >> shift;
+                        const unsigned* bf = bq[nt >> 1U] + 2U * (nt & 1U);
+#pragma unroll
+                        for (unsigned mt = 0; mt < kM; ++mt) {
+                            if constexpr (MxFp8) mma_mxfp8(acc[mt][nt], af[mt], bf, sa[mt], sb[nt]);
+                            else ::strix::cuda::core::nvfp4::mma_detail::m16n8k64(
+                                acc[mt][nt], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[0], bf[1], sa[mt], sb[nt]);
+                        }
                     }
                 }
             }
@@ -388,7 +403,7 @@ __global__ void __launch_bounds__((TileLayout<Outputs, Rows>::threads), 1) proje
             if (row >= rows) continue;
             const float rs = MxFp8 ? 1.0F : a.input.row_scale[image_row(row)];
 #pragma unroll
-            for (unsigned mt = 0; mt < 4U; ++mt)
+            for (unsigned mt = 0; mt < kM; ++mt)
                 tile.output[std::size_t{row} * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z)] =
                     MxFp8 ? acc[mt][nt][z] : __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
         }

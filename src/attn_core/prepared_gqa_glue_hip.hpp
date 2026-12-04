@@ -1,6 +1,6 @@
 #pragma once
 
-#include "prepared_gqa_glue.hpp"
+#include "prepared_gqa_glue_device.hpp"
 #include "paged_prepared_kv.hpp"
 
 #include "core/row_transforms.hpp"
@@ -51,8 +51,6 @@ __device__ __forceinline__ void store_paged_head(const PagedGlueArgs<Form>& args
     paged_kv::store_hip_head128<Form>({src}, layout.codes(row, head), layout.scales(row, head), args.kv.failure);
 }
 
-// The thread count of ops::norm::l2_clip_bf16 for a head of this width (device::decode_geometry::head_clip).
-constexpr unsigned lane_tree(unsigned width) { return width <= 32U ? 32U : width <= 128U ? 128U : 256U; }
 // The J of ops::norm::enqueue_rms_bf16_rows' wave-per-row form for a row of this width.
 constexpr unsigned rms_waves(unsigned width) { return width <= 32U ? 1U : width <= 64U ? 2U : width <= 128U ? 4U : 8U; }
 
@@ -60,29 +58,20 @@ template <class Shape, bool Full, bool Check, class Args = PreparedGqaGlueArgs>
 __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared_gqa_glue_kernel(
     const Args args, const bool wide) {
     using Plan = PreparedGqaGluePlan<Shape>;
-    namespace rt = core::row_transforms;
-    static_assert(lane_tree(Shape::kHeadWidth) == Plan::kThreads && lane_tree(Shape::kRelativeWidth) == 32U);
+    static_assert(kClipLanes<Shape::kHeadWidth> == Plan::kThreads && kClipLanes<Shape::kRelativeWidth> == 32U);
     static_assert(rms_waves(Shape::kHeadWidth) <= 4U);
     constexpr bool Paged = requires { Args::form; };
     __shared__ float reductions[Plan::kThreads];
     const unsigned lane = threadIdx.x;
     const auto block = Plan::block(blockIdx.x);
     const unsigned head = block.head;
-    const ops::norm::LogPositionScale scale = Full
-        ? ops::norm::LogPositionScale{args.device_position ? *args.device_position : args.position,
-                                     Shape::kPositionFloor, Shape::kPositionAlpha}
-        : ops::norm::LogPositionScale{};
+    const unsigned position = args.device_position ? *args.device_position : args.position;
     const core::ShortConvolution conv_plan{Shape::kKvWidth, Shape::kConvTaps, Full ? Shape::kKvHeads : 0U, 1.0F,
                                            Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
 
     if (block.role == PreparedGqaGlueRole::query_clip) {
-        const ops::norm::Bf16HeadClipArgs clip{args.query, args.query_gain, args.query, 1U, Shape::kQueryHeads,
-                                               Shape::kHeadWidth, Shape::kAttentionEpsilon, Shape::kQkClip, scale};
-        ops::norm::clip_head_lanes<lane_tree(Shape::kHeadWidth)>(clip, head, 0U, reductions, lane);
-        if (lane == 0U) {  // the sinks round, one element per query head
-            if constexpr (Check) rt::CheckedBf16Round{args.sinks, args.failure}(head);
-            else rt::Bf16Round{args.sinks}(head);
-        }
+        clip_projected_head<Shape, false>(args, 0U, position, head, reductions, lane);
+        if (lane == 0U) round_sink<Shape, Check>(args, head);
     } else if (block.role == PreparedGqaGlueRole::key_chain) {
         const core::causal_conv::Args conv{1U, args.raw_keys, args.key_convolution, Full ? args.dynamic_keys : nullptr,
                                            args.key_history, args.key};
@@ -91,7 +80,7 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
                 conv_plan, conv, Shape::kHeadWidth, std::size_t{head} * Shape::kHeadWidth + lane, 0U, 1U);
         const ops::norm::Bf16HeadClipArgs clip{args.key, nullptr, args.key, 1U, Shape::kKvHeads, Shape::kHeadWidth,
                                                Shape::kAttentionEpsilon, Shape::kQkClip, {}};
-        ops::norm::clip_head_lanes<lane_tree(Shape::kHeadWidth)>(clip, head, 0U, reductions, lane);
+        ops::norm::clip_head_lanes<kClipLanes<Shape::kHeadWidth>>(clip, head, 0U, reductions, lane);
         if constexpr (Paged) {
             __syncthreads();  // the packing wave reads all clipped channels
             store_paged_head<Shape>(args, head, true);
@@ -118,42 +107,15 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
             store_prepared_head<Shape>(args, head, lane, false);
         }
     } else {
-        const ops::norm::Bf16HeadClipArgs clip{args.relative_features, args.relative_gain, args.relative_features, 1U,
-                                               Shape::kQueryHeads, Shape::kRelativeWidth, Shape::kAttentionEpsilon,
-                                               Shape::kRelativeClip, scale};
-        ops::norm::clip_head_lanes<lane_tree(Shape::kRelativeWidth)>(clip, head, 0U, reductions, lane);
+        clip_projected_head<Shape, true>(args, 0U, position, head, reductions, lane);
         if (args.relative_image) {
             __syncthreads();  // the logits of this head read all its clipped features
-            constexpr unsigned outputs = Shape::kRelativeExtent;
-            if constexpr (Shape::kRelativeWidth % 4U == 0U) {
-                if (wide) {  // four adjacent outputs per element: the same per-output chain
-                    using Wide = rt::ShortBf16Projection<Shape::kRelativeWidth, Check, 4U>;
-                    const Wide body{args.relative_features, args.relative_bias, args.relative_logits, outputs,
-                                    args.failure};
-                    for (unsigned e = lane; e < outputs / 4U; e += Plan::kThreads)
-                        body(std::size_t{head} * (outputs / 4U) + e);
-                    return;
-                }
-            }
-            using Narrow = rt::ShortBf16Projection<Shape::kRelativeWidth, Check, 1U>;
-            const Narrow body{args.relative_features, args.relative_bias, args.relative_logits, outputs, args.failure};
-            for (unsigned e = lane; e < outputs; e += Plan::kThreads) body(std::size_t{head} * outputs + e);
+            project_relative_head<Shape, Check>(args, head, wide);
         }
     }
 }
 
 }  // namespace glue_detail
-
-// Alignment and layout the wide logits form needs (the same test as the separate launch).
-template <class Shape>
-bool prepared_gqa_glue_wide(const PreparedGqaGlueArgs& args) {
-    if constexpr (Shape::kRelativeWidth % 4U != 0U) {
-        return false;
-    } else {
-        using Wide = core::row_transforms::ShortBf16Projection<Shape::kRelativeWidth, false, 4U>;
-        return Wide::fits(args.relative_features, args.relative_bias, args.relative_logits, Shape::kRelativeExtent);
-    }
-}
 
 template <class Shape>
 hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_t stream,

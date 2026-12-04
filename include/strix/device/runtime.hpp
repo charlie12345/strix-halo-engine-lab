@@ -3,18 +3,26 @@
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #if defined(__HIPCC__)
 #include "strix/hip_check.hpp"
+#if defined(__linux__)
+#include "strix/host_memory.hpp"
+#endif
 #define STRIX_DEVICE_RT(name) hip##name
 #elif defined(__CUDACC__)
 #include <cuda_runtime.h>
 #define STRIX_DEVICE_RT(name) cuda##name
 #endif
 
+#include <array>
+#include <chrono>
 #include <cstddef>
+#include <utility>
 #include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "strix/device/graph_inspection.hpp"
+#include "strix/device/memory_budget.hpp"
 #include "strix/exec/graph_submission.hpp"
 #include "strix/exec/route_counters.hpp"
 
@@ -85,6 +93,8 @@ inline void check_device_allocation(Status status, const char* operation) {
                           out_of_memory, RuntimeOperation::device_allocation);
 }
 
+inline Status take_last_error() noexcept { return STRIX_DEVICE_RT(GetLastError)(); }
+
 inline int current_device() {
     int device{};
     check(STRIX_DEVICE_RT(GetDevice)(&device), "get device");
@@ -93,20 +103,110 @@ inline int current_device() {
 
 inline void select(int device) { check(STRIX_DEVICE_RT(SetDevice)(device), "set device"); }
 
-struct MemoryInfo {
-    std::size_t free;
-    std::size_t total;
-};
+using MemoryInfo = MemoryBudgetSnapshot;
 
 inline MemoryInfo memory_info() {
-    MemoryInfo result{};
-    check(STRIX_DEVICE_RT(MemGetInfo)(&result.free, &result.total), "read free device memory");
-    return result;
+    std::size_t free = 0U, total = 0U;
+    check(STRIX_DEVICE_RT(MemGetInfo)(&free, &total), "read free device memory");
+#if defined(__HIPCC__) && defined(__linux__)
+    // Host-clamped free memory belongs to the lazy KV budget; OFF reads the native figure as before.
+    int integrated = 0;
+    if (served_kv_lazy())
+        check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, current_device()),
+              "query integrated device");
+    if (integrated != 0) {
+        const auto host = host_memory::read_meminfo();
+        if (host.ok)
+            return memory_budget_snapshot(free, total, static_cast<std::size_t>(std::min<std::uint64_t>(
+                host.available, std::numeric_limits<std::size_t>::max())));
+    }
+#endif
+    return memory_budget_snapshot(free, total);
 }
 
+// The backend fact the lazy resident KV default reads: true only on HIP/Linux for an integrated gfx1151 device
+// (the KV lives in host memory and memory_info() clamps to it). CUDA, discrete HIP and other HIP archs: false.
+inline bool served_kv_hip_integrated_device() {
+#if defined(__HIPCC__) && defined(__linux__)
+    const int device = current_device();
+    int integrated = 0;
+    check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device), "query integrated device");
+    if (integrated == 0) return false;
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, device), "read device properties");
+    const std::string_view arch(prop.gcnArchName);
+    return arch.substr(0, arch.find(':')) == "gfx1151";
+#else
+    return false;
+#endif
+}
+
+// Serve load entry: bind the current device's fact and print the one receipt line (value and origin).
+inline ServedKvLazy bind_served_kv_lazy(std::ostream& receipt) {
+    return device::bind_served_kv_lazy(served_kv_hip_integrated_device(), receipt);
+}
+
+// Optional host-side work accounting for a serial submission scope. The time
+// inside MemcpyAsync includes any implicit blocking done by the runtime.
+struct TransferStats {
+    using Clock = std::chrono::steady_clock;
+    enum Direction : unsigned { upload, download, local, other, directions };
+    struct Copies {
+        std::size_t calls{};
+        std::size_t bytes{};
+        Clock::duration host_time{};
+    };
+    std::array<Copies, directions> copies{};
+    std::size_t waits{};
+    Clock::duration wait_time{};
+};
+
+namespace transfer_detail {
+inline thread_local TransferStats* current{};
+}
+
+class TransferScope {
+public:
+    explicit TransferScope(TransferStats* stats) noexcept
+        : previous_(std::exchange(transfer_detail::current, stats)) {}
+    ~TransferScope() { transfer_detail::current = previous_; }
+    TransferScope(const TransferScope&) = delete;
+    TransferScope& operator=(const TransferScope&) = delete;
+private:
+    TransferStats* previous_;
+};
+
+class TransferWait {
+public:
+    TransferWait() noexcept : stats_(transfer_detail::current) {
+        if (stats_) start_ = TransferStats::Clock::now();
+    }
+    ~TransferWait() {
+        if (!stats_) return;
+        ++stats_->waits;
+        stats_->wait_time += TransferStats::Clock::now() - start_;
+    }
+private:
+    TransferStats* stats_;
+    TransferStats::Clock::time_point start_{};
+};
+
 inline void copy(void* destination, const void* source, std::size_t bytes, CopyKind kind, Stream stream) {
-    if (bytes != 0U)
-        check(STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream), "device copy");
+    if (bytes == 0U) return;
+    if (auto* stats = transfer_detail::current) {
+        const auto start = TransferStats::Clock::now();
+        const auto status = STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream);
+        const auto direction = kind == host_to_device ? TransferStats::upload :
+            kind == device_to_host ? TransferStats::download :
+            kind == device_to_device ? TransferStats::local : TransferStats::other;
+        auto& copy = stats->copies[direction];
+        ++copy.calls;
+        copy.bytes += bytes;
+        copy.host_time += TransferStats::Clock::now() - start;
+        check(status, "device copy");
+        return;
+    }
+    check(STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream), "device copy");
 }
 
 inline void clear(void* destination, std::size_t bytes, Stream stream) {
@@ -124,14 +224,22 @@ private:
     Stream stream_{};
 };
 
-inline void synchronize(Stream stream) { check(STRIX_DEVICE_RT(StreamSynchronize)(stream), "synchronize stream"); }
+inline void synchronize(Stream stream) {
+    const TransferWait wait;
+    check(STRIX_DEVICE_RT(StreamSynchronize)(stream), "synchronize stream");
+}
 
 // Record without submitting. A declined recording always exits capture mode and destroys
 // its unfinished graph before the serial owner may enter the eager path.
 template <class Work>
-STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work& work) {
+STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work& work,
+                                           const char** cause = nullptr) {
+    const auto failed = [&](const char* why) {
+        if (cause) *cause = why;
+        return STRIX_DEVICE_RT(Graph_t){};
+    };
     if (STRIX_DEVICE_RT(StreamBeginCapture)(stream, STRIX_DEVICE_RT(StreamCaptureModeThreadLocal)) !=
-            STRIX_DEVICE_RT(Success)) return nullptr;
+            STRIX_DEVICE_RT(Success)) return failed("begin-capture");
 
     capturing = true;
     bool enqueued = false;
@@ -152,7 +260,10 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
         check(STRIX_DEVICE_RT(StreamIsCapturing)(stream, &state), "query failed step capture");
         if (state != STRIX_DEVICE_RT(StreamCaptureStatusNone)) check(end, "end step capture");
     }
-    return nullptr;
+    // A throwing body is usually an illegal call during capture (for example
+    // a first-use allocation); the eager fallback then performs it.
+    return failed(!enqueued ? "work-threw" : end == STRIX_DEVICE_RT(ErrorStreamCaptureInvalidated)
+        ? "capture-invalidated" : "end-capture");
 }
 
 inline Status instantiate_step_graph(STRIX_DEVICE_RT(GraphExec_t)* executable, STRIX_DEVICE_RT(Graph_t) graph) {
@@ -169,15 +280,7 @@ template <class Descriptor = session::StepDescriptor>
 class BasicStepGraph {
 public:
     BasicStepGraph() = default;
-    ~BasicStepGraph() {
-        discard_exec();
-        if (device_) (void)STRIX_DEVICE_RT(Free)(device_);
-#if defined(__HIPCC__)
-        if (staging_) (void)hipHostFree(staging_);
-#else
-        if (staging_) (void)cudaFreeHost(staging_);
-#endif
-    }
+    ~BasicStepGraph() { release_input(); }
     BasicStepGraph(const BasicStepGraph&) = delete;
     BasicStepGraph& operator=(const BasicStepGraph&) = delete;
 
@@ -208,6 +311,17 @@ public:
     void reset() noexcept {
         invalidate();
         policy_.reset();
+    }
+
+    // The owner fences work before releasing the executable and its descriptor.
+    void release_input() noexcept {
+        reset();
+        if (device_) (void)STRIX_DEVICE_RT(Free)(std::exchange(device_, nullptr));
+#if defined(__HIPCC__)
+        if (staging_) (void)hipHostFree(std::exchange(staging_, nullptr));
+#else
+        if (staging_) (void)cudaFreeHost(std::exchange(staging_, nullptr));
+#endif
     }
 
     // False means none of the captured work ran, so the caller can retry
@@ -241,15 +355,20 @@ public:
     }
 
     // The producer and consumer share device-owned state. No host descriptor
-    // allocation or copy is needed between replays.
+    // allocation or copy is needed between replays. The owner supplies its
+    // physical capacity, which is independent of the scalar descriptor limit.
     template <class Work>
-    bool try_launch_resident(Stream stream, unsigned rows, Work&& work,
-                             unsigned row_limit = session::step_replay_max_rows) {
+    bool try_launch_resident(Stream stream, unsigned rows, Work&& work, unsigned row_limit) {
         return try_launch_bound(stream, rows, Descriptor{}, work, StepDescriptorUpload::resident, row_limit);
     }
 
+    void count_node_kinds() noexcept { count_kinds_ = true; }
+    [[nodiscard]] const GraphNodeCounts& node_kinds() const noexcept { return node_kinds_; }
+
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
+    // Why the last capture of this graph did not install ("none" after a success).
+    [[nodiscard]] const char* capture_failure() const noexcept { return capture_failure_; }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     // Program replay supplies a stable device block and stages its transfers
@@ -345,15 +464,19 @@ private:
             work();
         };
         const exec::GraphRecording recording;
-        const auto graph = record_step_graph(stream, capturing_, capture);
+        const auto graph = record_step_graph(stream, capturing_, capture, &capture_failure_);
         if (!graph) return false;
         std::size_t count{};
-        const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident) &&
-                                  instantiate(graph, rows);
+        const bool inspected = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident,
+                                                       count_kinds_ ? &node_kinds_ : nullptr);
+        const bool instantiated = inspected && instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
         if (instantiated) {
             nodes_ = count;
             route_counter_.installed(recording);
+            capture_failure_ = "none";
+        } else {
+            capture_failure_ = inspected ? "instantiate" : "graph-inspection";
         }
         return instantiated;
     }
@@ -369,6 +492,7 @@ private:
         if (exec_) (void)STRIX_DEVICE_RT(GraphExecDestroy)(exec_);
         exec_ = nullptr;
         nodes_ = 0;
+        node_kinds_ = {};
     }
 
     session::StepReplayPolicy policy_;
@@ -379,6 +503,9 @@ private:
     bool capturing_{};
     unsigned instantiations_{};
     std::size_t nodes_{};
+    const char* capture_failure_ = "none";
+    GraphNodeCounts node_kinds_;
+    bool count_kinds_{};
     exec::StepGraphSubmissions submissions_;
     exec::GraphRouteCounter route_counter_;
 };

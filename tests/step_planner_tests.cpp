@@ -299,6 +299,20 @@ void co_forward_equivalence_tests() {
     const auto plan = planner.plan(lanes, limits);
     check(plan.decode_lanes.size() == 1 && plan.prompt.size() == 1 && plan.prompt[0].lane == 1 && plan.prompt[0].rows == 7,
           "co-forward: no unit fills the forward");
+
+    const std::array<StepLane, 3> fixed{{{0U, false},
+        {.lane = 1U, .prompt = true, .prompt_remaining = 64U, .fixed_prompt_rows = 64U},
+        {.lane = 2U, .prompt = true, .prompt_remaining = 128U, .fixed_prompt_rows = 32U}}};
+    limits.rows_per_forward = 129U;
+    limits.terminal_prompts = 0U;
+    const auto without_score = planner.plan(fixed, limits);
+    check(without_score.prompt.size() == 1U && without_score.prompt.front().lane == 2U &&
+          without_score.prompt.front().rows == 32U, "a fixed terminal piece waits for its entire score reservation");
+    limits.terminal_prompts = 1U;
+    limits.rows_per_forward = 64U;
+    const auto without_rows = planner.plan(fixed, limits);
+    check(without_rows.prompt.size() == 1U && without_rows.prompt.front().lane == 2U &&
+          without_rows.prompt.front().rows == 32U, "a fixed chunk waits for the full piece budget");
 }
 
 void adaptive_mixed_prefill_tests() {

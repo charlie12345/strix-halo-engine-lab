@@ -67,7 +67,7 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     // (core::fma_rows::try_enqueue_bf16_row_tail). Any other call keeps linear() + round().
     bool linear_tail_admits(const float* input, unsigned width, unsigned rows,
                             std::span<const MiniAttentionLinear> views) const {
-        return rows == 1U && views.size() == 1U && !views.front().round_bf16 &&
+        return !dense_policy.hip_fixed_wmma() && rows == 1U && views.size() == 1U && !views.front().round_bf16 &&
                core::fma_rows::bf16_rows_input_aligned(input) &&
                core::fma_rows::bf16_rows_path(width, rows, views, kVocabulary) ==
                    core::fma_rows::Bf16RowsPath::tight_rows;
@@ -107,7 +107,8 @@ struct MiniPreparedHipBackend : attn_core::PreparedGqaRowsDevice<MiniPreparedGqa
     }
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<MiniAttentionLinear>> members) const {
-        if (!grouped_linear_enabled() || !core::fma_rows::image_routes_device_qualified(stream)) return std::nullopt;
+        if (dense_policy.hip_fixed_wmma() || !grouped_linear_enabled() ||
+            !core::fma_rows::image_routes_device_qualified(stream)) return std::nullopt;
         return core::fma_rows::try_enqueue_bf16_wide_row(width, members, kVocabulary, stream);
     }
 
@@ -125,7 +126,8 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     std::span<std::uint16_t> operand_image;
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        if (use_wide_tight_group(rows) || exact_wide(rows)) return MiniPreparedHipBackend::linear(input, width, rows, views);
+        if (dense_rows(rows).uses_fixed_short_tile(rows) || use_wide_tight_group(rows) || exact_wide(rows))
+            return MiniPreparedHipBackend::linear(input, width, rows, views);
         static const bool compact = strix::envcfg::flag(
             "STRIX_INKLING2_HIP_ATTN_PREP_COMPACT", false, strix::EnvFlagMatch::exact);
         if (compact && rows > core::gemv_rows::max_rows) {

@@ -164,6 +164,13 @@ void decode_binding() {
 void decode_descriptor_geometry() {
     using strix::moe_core::device_grouped::tile_bound;
     using strix::moe_core::grouped_dispatch::block_scaled_descriptor_rows;
+    static_assert(gw::narrow_decode_tile(1U, true) == gw::Tile{16U, 64U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(16U, false) == gw::Tile{16U, 32U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(17U, false) == gw::Tile{64U, 64U, 3U, 2U});
+    static_assert(gw::narrow_decode_tile(65U, true) == gw::Tile{128U, 64U, 3U, 2U});
+    static_assert(gw::valid_tile(gw::narrow_decode_tile(1U, false)));
+    static_assert(gw::fused_gate_tile(gw::narrow_decode_tile(1U, true)));
+    static_assert(!gw::fused_gate_tile(gw::narrow_decode_tile(1U, false)));
     static_assert(gw::select_decode_tile({}, 1U, true) == gw::Tile{16U, 128U, 2U});
     static_assert(gw::select_decode_tile({}, 17U, true) == gw::Tile{64U, 128U, 3U});
     static_assert(gw::select_decode_tile({}, 64U, true) == gw::Tile{64U, 128U, 3U});
@@ -189,6 +196,42 @@ void decode_descriptor_geometry() {
         check(panel <= incumbent && tile_bound(rows, top_k, experts, panel) <= tight,
               "skewed routing fits the reserved descriptors without allocations");
     }
+}
+
+// BF16 tile panel: the block-scaled rule with 4x the mean (Inkling2 mini geometry: top-8 over 128 experts).
+void bf16_panel_geometry() {
+    using strix::moe_core::device_grouped::tile_bound;
+    namespace d = strix::moe_core::grouped_dispatch;
+    constexpr unsigned top_k = 8U, experts = 128U, incumbent = 128U;
+    constexpr unsigned capacity = tile_bound(4096U, top_k, experts, incumbent);
+    // the block-scaled rule is the headroom-1 case of the shared rule
+    for (const unsigned rows : {1U, 8U, 64U, 256U, 512U, 1024U, 4096U})
+        check(d::block_scaled_descriptor_rows(rows, top_k, experts, capacity, incumbent) ==
+              d::panel_descriptor_rows(rows, top_k, experts, capacity, incumbent, 1U),
+              "block-scaled panel is the shared rule at headroom 1");
+    // 1..64 rows (spec C1..C8 verify, plain C1..C64): the 16-row decode body; 65..256: r64; above: unchanged 128
+    for (unsigned rows = 1U; rows <= 64U; ++rows)
+        check(d::bf16_panel_descriptor_rows(rows, top_k, experts, capacity, incumbent) == 16U,
+              "1..64 routed rows take the 16-row panel");
+    for (const unsigned rows : {65U, 128U, 256U})
+        check(d::bf16_panel_descriptor_rows(rows, top_k, experts, capacity, incumbent) == 64U,
+              "65..256 routed rows take the 64-row panel");
+    for (const unsigned rows : {257U, 512U, 4096U})
+        check(d::bf16_panel_descriptor_rows(rows, top_k, experts, capacity, incumbent) == 128U,
+              "above 256 routed rows the incumbent cut stays");
+    // a tight reservation lifts the panel (never more descriptors than reserved); never above the incumbent
+    for (const unsigned rows : {8U, 64U, 128U, 256U, 512U}) {
+        const unsigned tight = tile_bound(rows, top_k, experts, incumbent);
+        const auto panel = d::bf16_panel_descriptor_rows(rows, top_k, experts, tight, incumbent);
+        check(panel <= incumbent && tile_bound(rows, top_k, experts, panel) <= tight,
+              "tight BF16 reservation keeps the descriptor bound");
+        check(d::bf16_panel_descriptor_rows(rows, top_k, experts, capacity, 16U) <= 16U, "never above the incumbent");
+    }
+    check(d::panel_descriptor_rows(64U, top_k, experts, capacity, incumbent, 0U) == incumbent &&
+          d::panel_descriptor_rows(0U, top_k, experts, capacity, incumbent, 4U) == incumbent,
+          "degenerate inputs keep the incumbent");
+    static_assert(d::bf16_panel_requested("1") && !d::bf16_panel_requested("0") && !d::bf16_panel_requested("") &&
+                  !d::bf16_panel_requested("10") && !d::bf16_panel_requested("on") && !d::bf16_panel_requested(nullptr));
 }
 
 namespace moe = strix::moe_core;
@@ -353,6 +396,30 @@ void resident_decode_plan() {
     check(receipts.size() == 2U && receipts[0].reason.find("workspace") != std::string::npos &&
           receipts[1].reason == "MXFP8 gate-up projection: fixture launch error" &&
           receipts[1].regime == "layer=1 rows=2", "early and backend declines record the failing stage");
+    declines.clear();
+
+    // BF16 tile panel through enqueue_resident: the plan the device CSR receives (materialize) carries the re-cut with the
+    // whole reservation, the incumbent cut without the bind, and no re-cut for a block-scaled call or a staged schedule.
+    const auto run_bf16 = [&](unsigned rows, bool panel, ResidentPlanProbe& probe,
+                              moe::grouped_microscaled::Schedule schedule = moe::grouped_microscaled::Schedule::automatic) {
+        return dispatch::enqueue_resident<Config, Backend>(0U, rows, input, logits, bias, output, route,
+            device_bank, tables, planned, {bf16, fp32, {}, {}}, &probe, dispatch::LogitExtent::at_least,
+            select, moe::grouped_microscaled::Decode::reference, gw::Activations::bf16, schedule, {},
+            moe::grouped_microscaled::Form::bf16_tile, false, nullptr, false, {}, false, panel);
+    };
+    for (const unsigned rows : {1U, 8U, 64U, 128U, 256U, 512U}) {
+        ResidentPlanProbe off, on, staged;
+        (void)run_bf16(rows, false, off);
+        (void)run_bf16(rows, true, on);
+        (void)run_bf16(rows, true, staged, moe::grouped_microscaled::Schedule::staged);
+        const auto want = dispatch::bf16_panel_descriptor_rows(rows, top_k, experts, capacity, Backend::rows_per_tile);
+        check(off.plan.rows == rows && off.plan.rows_per_tile == Backend::rows_per_tile &&
+              off.plan.out.tile_capacity == capacity, "BF16 tile without the bind keeps the incumbent cut");
+        check(on.plan.rows == rows && on.plan.rows_per_tile == want &&
+              on.plan.out.tile_capacity == csr::tile_bound(rows, top_k, experts, want),
+              "BF16 tile panel re-cuts the CSR inside the reservation");
+        check(staged.plan.rows_per_tile == Backend::rows_per_tile, "a staged schedule keeps the incumbent cut");
+    }
     declines.clear();
 }
 
@@ -725,6 +792,7 @@ int main() {
     admission();
     decode_binding();
     decode_descriptor_geometry();
+    bf16_panel_geometry();
     resident_decode_plan();
     using strix::moe_core::grouped_mxfp8::activation_exponent;
     check(activation_exponent(0.0F) == -126 && activation_exponent(448.0F) == 0 &&

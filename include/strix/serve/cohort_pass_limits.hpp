@@ -4,13 +4,118 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/exec/descriptor.hpp"
+#include "strix/serve/fixed_spec_round.hpp"
 
 #include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <iostream>
+#include <string_view>
 
 namespace strix::serve {
 
 // Only native routes whose arithmetic is width invariant bind this setting.
 [[nodiscard]] bool wide_cohort_rows_enabled();
+// An opt-in width can replace a default while retaining an explicit width or a route's fixed geometry. The engine names
+// its own opt-in `setting` (default off): STRIX_SERVE_WIDE_ROWS is default-on for the engines that bound it, and one
+// switch never carries two defaults.
+[[nodiscard]] unsigned bind_wide_cohort_rows(const char* setting, unsigned rows, unsigned wide_rows, bool explicit_rows,
+                                              const char* unavailable = nullptr);
+
+// Opt-in greedy verify. The reservation and the scheduler use the same
+// physical bucket as the graph owner.
+struct WideVerifyPlan {
+    static constexpr unsigned max_rows = exec::kWideVerifyMaxRows;
+    static constexpr unsigned max_drafts = 7U;
+    static constexpr unsigned lane_rows = 1U + max_drafts;
+    static constexpr unsigned max_lanes = max_rows / lane_rows;
+    static_assert(FixedSpecRound::depth == max_drafts && FixedSpecRound::lane_rows == lane_rows);
+    static constexpr auto control = "STRIX_SERVE_WIDE_VERIFY";
+    // Zero-flag default per tier {FAST, TURBO}: data, flipped only by the
+    // AB+BA C1/C8/C32/C64 receipt of its own route. With
+    // the switch unset the admission below still decides; an admitted plan
+    // prints strix-wide-verify/v1 and the reservation receipt at startup.
+    static constexpr bool default_on_fast = false, default_on_turbo = false;
+    [[nodiscard]] static constexpr bool default_on(profile::Name tier) noexcept {
+        return tier == profile::Name::fast ? default_on_fast : tier == profile::Name::turbo && default_on_turbo;
+    }
+    unsigned rows = 0U;
+    unsigned tap_rows = 0U;
+
+    [[nodiscard]] constexpr unsigned draft_room(std::uint64_t position) const noexcept {
+        if (tap_rows == 0U) return max_drafts;
+        if (position >= tap_rows) return 0U;
+        return std::min(max_drafts, static_cast<unsigned>(tap_rows - position - 1U));
+    }
+
+    [[nodiscard]] static constexpr WideVerifyPlan resolve(profile::Name tier, bool eligible,
+                                                           unsigned capacity, bool requested) noexcept {
+        if (!requested || !eligible || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
+        const auto cap = std::bit_floor(std::min(capacity, max_rows));
+        return {cap >= 2U * lane_rows ? cap : 0U};
+    }
+
+    static void decline(const char* reason, std::string_view model) {
+        profile::record_decline({control, "on", "off", profile::DeclineOrigin::backend,
+            std::string(model), reason}, std::cerr);
+    }
+
+    struct Admission {
+        bool packed_target, stable_weights, fixed_arithmetic, dflash, grouped_verify;
+        unsigned slots;
+    };
+
+    [[nodiscard]] static WideVerifyPlan from_env(profile::Name tier, Admission input, unsigned capacity,
+                                               std::string_view model) {
+        // STRIX_SERVE_FIXED_ROUND (bound at serve load) makes the wide plan the default of its tier.
+        if (!envcfg::flag(control, default_on(tier) || FixedSpecRound::implied(tier), EnvFlagMatch::exact)) return {};
+        const char* reason = tier != profile::Name::fast && tier != profile::Name::turbo ? "requires FAST or TURBO"
+            : input.slots < 2U ? "requires at least two resident slots"
+            : !input.packed_target ? "requires packed target decode"
+            : !input.stable_weights ? "requires a fully resident target bank"
+            : !input.fixed_arithmetic ? "width-dependent arithmetic trial selected"
+            : !input.dflash ? "requires a resident DFlash drafter"
+            : !input.grouped_verify ? "resident grouped MoE must include verify"
+            : capacity < 2U * lane_rows ? "row budget below M16" : nullptr;
+        if (reason) {
+            decline(reason, model);
+            return {};
+        }
+        return resolve(tier, true, capacity, true);
+    }
+
+    static void report_reservation(WideVerifyPlan requested, WideVerifyPlan admitted, unsigned lanes,
+                                   std::uint64_t row_bytes, std::uint64_t window_bytes, std::uint64_t slot_bytes,
+                                   std::uint64_t first_slot_device_bytes, std::uint64_t free_bytes,
+                                   std::string_view decline) {
+        if (requested.rows == 0U) return;
+        std::cerr << "strix-wide-verify-reservation/v1 requested_rows=" << requested.rows
+                  << " admitted_rows=" << admitted.rows << " slots=" << lanes
+                  << " target_row_bytes=" << row_bytes << " window_program_bytes=" << window_bytes
+                  << " slot_bytes=" << slot_bytes << " first_slot_device_bytes=" << first_slot_device_bytes
+                  << " free_bytes=" << free_bytes << " status=" << (admitted.rows != 0U ? "admitted" : "declined")
+                  << " reason=" << (admitted.rows != 0U || decline.empty() ? "none" : decline) << '\n';
+    }
+
+    [[nodiscard]] constexpr unsigned bucket(unsigned live_rows) const noexcept {
+        return live_rows >= 2U && live_rows <= rows ? std::bit_ceil(live_rows) : 0U;
+    }
+
+    [[nodiscard]] constexpr unsigned lane_bucket(unsigned lanes) const noexcept {
+        if (lanes < 2U || lanes > max_lanes) return 0U;
+        const auto width = std::bit_ceil(lanes) * lane_rows;
+        return width <= rows ? width : 0U;
+    }
+
+    [[nodiscard]] constexpr unsigned reserve(unsigned incumbent, unsigned lanes, unsigned window) const noexcept {
+        return std::max(incumbent, window > 1U
+            ? lane_bucket(std::min(lanes, rows / lane_rows)) : 0U);
+    }
+
+    [[nodiscard]] constexpr unsigned limit(unsigned lanes, unsigned offered) const noexcept {
+        return rows && lanes > 1U && lanes <= max_lanes ? std::min(rows, offered) : offered;
+    }
+};
 
 // Candidate for wide packed serving. The slot reservation is independent of
 // the rows executed by one pass.

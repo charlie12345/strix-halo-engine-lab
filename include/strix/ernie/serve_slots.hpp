@@ -115,10 +115,10 @@ public:
     static constexpr bool stage_whole_round = true;
 
     LocalSlots(Device& device, Settings settings, std::uint32_t slots, FollowerDraft draft = {},
-               bool resident_reuse = true, std::vector<FollowerDraft> slot_drafts = {})
+               bool resident_reuse = true, std::vector<FollowerDraft> slot_drafts = {}, bool opt_in_group_burst = false)
         : device_(device), settings_(std::move(settings)),
           state_(device, slots, settings_.context, std::move(draft), std::move(slot_drafts)),
-          lanes_(slots), resident_reuse_(resident_reuse) {}
+          lanes_(slots), resident_reuse_(resident_reuse), opt_in_group_burst_(opt_in_group_burst) {}
 
     void allocate_slots(std::uint32_t slots) const {
         if (slots != lanes_.size()) throw std::logic_error("ernie serve: inconsistent slot plan");
@@ -179,10 +179,12 @@ public:
     }
 
     serve::PrefillGroupCapacity prefill_group_capacity() const {
-        return {.members = static_cast<std::uint32_t>(lanes_.size()), .rows = kMaxRows,
-                .member_rows = kMaxRows, .windows = static_cast<std::uint32_t>(lanes_.size()),
-                .local_rows = kMaxRows, .window_rows = kMaxRows, .rejected_class_mask = kMultiWindow,
-                .burst_rows = kMaxRows};
+        const serve::PrefillGroupCapacity capacity{
+            .members = static_cast<std::uint32_t>(lanes_.size()), .rows = kMaxRows,
+            .member_rows = kMaxRows, .windows = static_cast<std::uint32_t>(lanes_.size()),
+            .local_rows = kMaxRows, .window_rows = kMaxRows, .rejected_class_mask = kMultiWindow,
+            .burst_rows = kMaxRows};
+        return opt_in_group_burst_ ? capacity.with_opt_in_burst(kMaxRows) : capacity;
     }
     std::uint32_t prefill_route_class(std::uint64_t rows) const {
         const auto window = prompt_window(settings_, rows);
@@ -347,6 +349,7 @@ private:
     std::vector<float> embeddings_;
     ServeReply reply_;
     bool resident_reuse_;
+    bool opt_in_group_burst_;
     bool failed_ = false;
 };
 

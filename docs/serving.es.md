@@ -79,6 +79,28 @@ o su canal de control; los ranks DeepSeek de dos nodos intercambian tensores por
 (puerto TCP de la etapa del pipeline) y los servidores de expertos usan TCP sin más: ninguno de ellos lleva autenticación, por lo que deben
 permanecer en un cable directo o en una red privada.
 
+## Residencia de la KV residente
+
+`STRIX_SERVE_KV_LAZY` elige la KV residente perezosa del decodificador residente compartido (hoy lo enlaza
+Inkling 2): los carriles servidos se reservan cuando una petición los necesita y no todos al cargar, y los
+presupuestos que los sirven leen la memoria libre acotada por la del host. El valor por defecto sigue al backend:
+activado en HIP/Linux con un dispositivo integrado gfx1151 (la KV vive en la memoria del host), desactivado en CUDA
+(KV ansiosa y su política de capacidad INT8 sin cambios) y en cualquier otro dispositivo HIP. Un `0` o `1` explícito
+manda en todos los backends. Al arrancar se imprime una línea con el valor y su origen, p. ej.
+`[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` si está fijado, `default:eager` en otro
+caso). Los tokens generados son los mismos; el interruptor solo cambia la residencia en memoria.
+
+## Ronda especulativa de profundidad completa
+
+`STRIX_SERVE_FIXED_ROUND=1` (apagado por defecto) compone la ronda especulativa ancha existente en una sola ruta
+servida en CUDA FAST/TURBO: cada carril propone 7 tokens en cada ronda, la cohorte verifica carriles x 8 filas
+rellenadas a la escalera de cubos anchos (hasta 512 filas) con programas reproducidos, y el borrador sucesor corre
+en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` y
+`STRIX_SERVE_SPECULATIVE_REPLAY` (un `0` o `1` explícito de cualquiera sigue mandando) y concede la profundidad
+completa en vez de ponerle precio a cada ronda. EXACT nunca cambia; HIP lo rechaza. Al arrancar imprime
+`strix-fixed-round/v1 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
+el decode normal, así que los ids no dependen del ancho vivo.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

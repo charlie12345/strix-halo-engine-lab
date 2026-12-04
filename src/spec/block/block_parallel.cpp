@@ -1,5 +1,6 @@
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 #include "strix/spec/window_rate.hpp"
 
 #include <algorithm>
@@ -204,6 +205,7 @@ double ParallelBlockDrafter::row_prior(float confidence) const {
 // Pass rate of keeping kk proposals: expected emitted ids over (verify(kk + 1) + draft). Ties keep the longer block (the
 // controller's pick); every row must be priced by evidence or the block is kept whole.
 std::uint32_t ParallelBlockDrafter::trim(std::uint32_t k) {
+    if (draft::forced_fixed_depth() != 0U) return k;  // forced fixed-K rounds verify every drafted row
     for (std::uint32_t j = 0; j < k; ++j)
         if (row_prior(confidence_[j]) < 0.0) return k;
     double best = -1.0;

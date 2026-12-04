@@ -290,7 +290,20 @@ struct LaneInput {
     double temperature = 0.0;
     std::uint64_t rng_key = 0U;
     bool argmax = false;
+    unsigned slot = 0U;
+    // Block rows this lane may store in its ring (StoreIndirectKv live_rows).
+    // A padded lane of a fixed-width pass borrows a live lane's slot, so it
+    // stores nothing; every other lane stores its whole block.
+    unsigned store_rows = ~0U;
 };
+
+// One physical lane of a resident round. Lanes at or past the live count
+// are padding of a fixed-width pass: no proposals and no ring writes.
+[[nodiscard]] STRIX_DFLASH_HD constexpr LaneInput round_lane_input(
+    const RoundDraftNext& lane, bool padded, bool live) noexcept {
+    const auto count = (padded && !lane.frontier.ready) || !live ? 0U : lane.frontier.depth;
+    return {lane.context.anchor, lane.context.frontier, count, 0.0, 0U, false, lane.slot, live ? ~0U : 0U};
+}
 
 struct TapSlice {
     const std::uint16_t* taps;
@@ -467,6 +480,13 @@ struct BatchPaths {
         auto* selected = picks + first;
         auto* claims = confidence + first;
         const auto input = lanes[lane];
+        if (input.count == 0U) {
+            for (unsigned row = 0U; row < depth; ++row) {
+                selected[row] = 0U;
+                claims[row] = 0.0F;
+            }
+            return;
+        }
         if (!Sampled || input.temperature == 0.0 || K == 1U) {
             GreedyPath{edges, ids, depth, K, selected, claims}(0U);
             return;

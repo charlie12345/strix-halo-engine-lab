@@ -126,15 +126,55 @@ before the first pass, the picks are published after the last one, and every
 lane of the cohort is retired if a pass fails. The packed route uses one kernel for gate/up with BF16
 activation and one for down with ordered expert combine.
 
+## Serving from a local installation
+
+Place the checkpoint shard and `tokenizer.json` in `models/inkling2-mini/`.
+Install the DFlash 2 `config.json` and `model.safetensors` together in
+`models/inkling2-mini/dflash2/` or the sibling `models/Inkling-2-Mini-DFlash2/`.
+Then start the native HIP or CUDA server.
+
+```sh
+strix-serve --model inkling2-mini --profile fast
+```
+
+The server also accepts the published checkpoint shard by name in the
+current directory and reads the published model's Hugging Face cache.
+An installed snapshot of `incoai/Inkling-2-Mini-DFlash2` works with either a
+local checkpoint or a cached model. The resolver uses each repository's
+cached `refs/main` or its only usable snapshot. Pass `--dflash DIR` to select
+a different repository's snapshot or a specific revision. You can point the server at a
+specific file or directory with `--checkpoint`. The native generation CLI
+accepts the same file or directory as its first argument.
+
 ## Tier defaults
 
-The model preset is EXACT. The resident HIP and RTX CLI and serving routes offer
-the MTP sidecar and DFlash 2 under the shared selector when automatic greedy
-speculation admits the `mtp.safetensors` and `dflash2/` assets beside the checkpoint.
-The RTX selector leads with DFlash 2 when admitted. Context lookup can supply
-verified copy proposals. Serving uses the model's live-lane policy, with up to
-seven draft rows for one lane and two with multiple lanes, subject to the round
-budget. Use `--speculation off` to run the CLI target alone.
+The model preset is FAST. FAST and TURBO enable automatic speculation on
+both backends. At one live request, CUDA uses resident DFlash verification
+and HIP uses the shared chain selector with DFlash, the DSpark sidecar when
+available, and context lookup. Eligible sampled requests use resident
+verification on both backends. Multiple live requests use the shared
+cohort cost policy. An installed drafter and the same drafter selected with
+`--dflash DIR` use the same policy. If the automatic DFlash binding fails,
+the startup warning identifies the searched paths or rejection reason.
+
+Use `--dflash off` to skip DFlash discovery, `--dspark FILE` to select a
+DSpark sidecar, or `--dspark off` to suppress the sidecar and implicit
+DFlash discovery. You can combine `--dflash DIR --dspark off` to select
+only DFlash. Use `--speculation off` to run target decoding alone.
+`STRIX_SERVE_BLOCK_ROUTE=auto|chain|resident` selects the singleton greedy
+route in FAST and TURBO on both entry points. Unset, the HIP server and both
+command lines use the measured cohort route; the CUDA server keeps the
+named-only served route for a named `--dflash` and gives an installed
+drafter the measured cohort route (as a chain arm it decoded at C1 28 %
+slower, same ids). `strix-block-route/v1` reports the choice. Sampled verification uses its
+own admission, including the sampler's RNG and policy requirements.
+
+In FAST and TURBO, `STRIX_DFLASH_CONTEXT_BF16=1` uses the original BF16
+K/V weights to project committed context for a packed drafter. The draft
+block keeps the packed matrices. The startup receipt reports the format
+and additional weight bytes (47,185,920 bytes for the published drafter).
+It is off by default on both backends (the drafter's packed projection)
+until a measured receipt decides a default. EXACT uses BF16 for both.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
 Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's

@@ -8,6 +8,7 @@
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
 // With --bench-sparse: the two gfx1151 sparse WMMA geometries.
 // With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes.
+// With --bench-pretile-fp16: same-bank BF16/FP16 ABBA and singleton identity through M64.
 // With --bench-pretile-wide: resident NVFP4 at 16/32/64 decode rows and 257 prefill rows. Use a kernel trace to split
 // each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
@@ -283,7 +284,7 @@ void plain(unsigned arm, const Plan& p, const Device& d) {
 template <class T>
 std::vector<T> host_copy(const T* p, std::size_t n) {
     std::vector<T> h(n);
-    require_hip(hipMemcpy(h.data(), p, n * sizeof(T), hipMemcpyDeviceToHost), "d2h");
+    if (n != 0U) require_hip(hipMemcpy(h.data(), p, n * sizeof(T), hipMemcpyDeviceToHost), "d2h");
     return h;
 }
 
@@ -487,7 +488,7 @@ struct SparseConfig {
 };
 
 template<Format F, bool Wide>
-bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng) {
+bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt19937& rng, bool fp16_bench) {
     namespace device = strix::device::native;
     using C = SparseConfig<F, Wide>;
     using Planner = csr::Planner<kExperts, kTopK>;
@@ -524,14 +525,15 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             scale_bank.emplace(1U, source, nullptr);
             scales = scale_bank->view(0U);
         }
-        const bool wide = dispatch::uses_wide_pretile();
+        const bool wide = fp16_bench || dispatch::uses_wide_pretile();
         if (wide || grouped::register_wmma::sparse_pretile()) {
             prepacked.emplace(1U, source, matrices.span(), kExperts, nullptr, wide);
             pretile = prepacked->view(0U);
         }
     }
 
-    const auto submit = [&](unsigned n, grouped::Schedule schedule) {
+    const auto submit = [&](unsigned n, grouped::Schedule schedule,
+                            grouped::Arithmetic arithmetic = grouped::Arithmetic::bf16) {
         const unsigned capacity = grouped::pretile_descriptor_rows(schedule) != 0U
             ? kMaxTiles : csr::tile_bound(n, kTopK, kExperts, dispatch::HipBackend::rows_per_tile);
         const auto select = [](std::span<const float>, std::span<const float>, dispatch::RouteBuffers, unsigned,
@@ -542,7 +544,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
             {assignment_weights.data(), combine.data(), d.gu_tiles, d.dn_tiles, count.data(), failure.data(), capacity},
             {{d.gu_in, std::size_t{assignments} * kHidden}, {d.gu_out, std::size_t{assignments} * kGate},
-             {d.act, std::size_t{assignments} * kInter}, {}, nullptr, nullptr, scales, pretile},
+             {d.act, std::size_t{assignments} * kInter}, {}, nullptr, nullptr, scales, pretile, arithmetic},
             nullptr, dispatch::LogitExtent::exact, select, grouped::Decode::reference,
             strix::moe_core::grouped_w4a4::Activations::bf16, schedule);
     };
@@ -550,6 +552,85 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
     require_hip(hipEventCreate(&start), "resident sparse start");
     require_hip(hipEventCreate(&stop), "resident sparse stop");
     bool ok = true;
+    if (fp16_bench) {
+        const auto routes = draw(C::max_rows, rng, true);
+        constexpr auto bf16 = grouped::Arithmetic::bf16;
+        constexpr auto fp16 = grouped::Arithmetic::pretile_fp16;
+        bool differed = false;
+        for (const unsigned n : {1U, 2U, 4U, 8U, 9U, 16U, 17U, 32U, 33U, 64U, C::max_rows}) {
+            const auto full_ids = std::span(routes.ids).first(n * kTopK);
+            const bool prefill = n == C::max_rows;
+            const auto schedule = grouped::pretile_schedule(n, prefill);
+            const auto program = dispatch::bind_pretile_program<C>(
+                prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
+                {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
+                {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true, true}, prefill, false);
+            if (!program.fp16() || program.schedule != schedule) {
+                std::cerr << "FP16 pretile admission failed at " << n << " rows\n";
+                ok = false;
+                break;
+            }
+            const auto output_elements = std::size_t{n} * kHidden;
+            upload(ids, full_ids);
+            require_hip(hipMemset(output.data(), 0xff, output.span().size_bytes()), "FP16 sentinel");
+            require_hip(submit(n, schedule, fp16), "FP16 batch");
+            const auto actual = host_copy(output.data(), output_elements);
+            const auto failure_code = host_copy(failure.data(), 1U)[0];
+            const auto tail = host_copy(output.data() + output_elements, output.span().size() - output_elements);
+            if (failure_code != 0U || !finite_f32(actual) ||
+                !std::ranges::all_of(tail, [](float x) { return std::bit_cast<unsigned>(x) == 0xffffffffU; })) {
+                std::cerr << "FP16 batch or output bounds failed at " << n << " rows\n";
+                ok = false;
+                break;
+            }
+            // The pinned expert owns every row. Probe the tail and, in
+            // prefill, the fourth M16 fragment of its first M64 panel.
+            const auto matches_singleton = [&](unsigned row) {
+                const auto offset = std::size_t{row} * kHidden;
+                upload(input, std::span(input_host).subspan(offset, kHidden));
+                upload(ids, full_ids.subspan(row * kTopK, kTopK));
+                require_hip(submit(1U, grouped::Schedule::short_wmma, fp16), "FP16 singleton");
+                const auto single = host_copy(output.data(), kHidden);
+                return host_copy(failure.data(), 1U)[0] == 0U &&
+                       std::memcmp(single.data(), actual.data() + offset, kHidden * sizeof(float)) == 0;
+            };
+            if (!matches_singleton(n - 1U) || (n > 64U && !matches_singleton(63U))) {
+                std::cerr << "FP16 singleton identity failed at " << n << " rows\n";
+                ok = false;
+                break;
+            }
+
+            upload(input, std::span(input_host));
+            upload(ids, full_ids);
+            require_hip(submit(n, schedule, bf16), "BF16 pretile control");
+            const auto control = host_copy(output.data(), output_elements);
+            differed |= actual != control;
+            if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(control)) {
+                std::cerr << "BF16 control failed at " << n << " rows\n";
+                ok = false;
+                break;
+            }
+            std::array<std::vector<float>, 2> timings;
+            for (unsigned repeat = 0U; repeat < 3U; ++repeat) {
+                for (const auto arm : {bf16, fp16, fp16, bf16}) {
+                    require_hip(hipEventRecord(start, nullptr), "pretile start");
+                    require_hip(submit(n, schedule, arm), "timed pretile");
+                    require_hip(hipEventRecord(stop, nullptr), "pretile stop");
+                    require_hip(hipEventSynchronize(stop), "pretile sync");
+                    float ms = 0.0F;
+                    require_hip(hipEventElapsedTime(&ms, start, stop), "pretile timing");
+                    timings[arm == fp16 ? 1U : 0U].push_back(ms);
+                }
+            }
+            for (auto& arm : timings) std::ranges::sort(arm);
+            std::cout << "pretile rows=" << n << " tiles=" << host_copy(count.data(), 1U)[0]
+                      << " bf16_ms=" << (timings[0][2] + timings[0][3]) / 2.0F
+                      << " fp16_ms=" << (timings[1][2] + timings[1][3]) / 2.0F << '\n';
+        }
+        require_hip(hipEventDestroy(start), "pretile destroy start");
+        require_hip(hipEventDestroy(stop), "pretile destroy stop");
+        return ok && differed;
+    }
     const char* format = F == Format::nvfp4 ? "nvfp4" : "mxfp8";
     constexpr auto widths = [] {
         if constexpr (Wide) return std::array{16U, 32U, 64U, C::max_rows};
@@ -623,7 +704,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
 }
 
 template <Format F, bool Wide = false>
-bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments) {
+bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, bool resident, unsigned assignments, bool fp16_bench = false) {
     const auto experts = make_experts(F, rng);
     std::normal_distribution<float> nd(0.0F, 1.0F);
     std::vector<std::uint16_t> xg(std::size_t{assignments} * kHidden), xd(std::size_t{assignments} * kInter);
@@ -631,7 +712,7 @@ bool run_format(const Device& d, std::mt19937& rng, bool timed, bool sparse, boo
     for (auto& v : xd) v = bf16(nd(rng));
     require_hip(hipMemcpy(d.gu_in, xg.data(), xg.size() * 2U, hipMemcpyHostToDevice), "x");
     require_hip(hipMemcpy(d.dn_in, xd.data(), xd.size() * 2U, hipMemcpyHostToDevice), "x");
-    const bool ok = resident ? bench_sparse_resident<F, Wide>(experts, d, rng)
+    const bool ok = resident ? bench_sparse_resident<F, Wide>(experts, d, rng, fp16_bench)
                              : sparse ? bench_sparse<F>(experts, d, rng) : check<F>(experts, d, rng);
     if (timed) bench<F>(experts, d, rng);
     for (const auto& e : experts.host) {
@@ -650,7 +731,8 @@ int main(int argc, char** argv) {
     const bool timed = mode == "--bench";
     const bool sparse = mode == "--bench-sparse";
     const bool resident = mode == "--bench-sparse-v4";
-    const bool wide = mode == "--bench-pretile-wide";
+    const bool fp16 = mode == "--bench-pretile-fp16";
+    const bool wide = fp16 || mode == "--bench-pretile-wide";
     if ((sparse || resident || wide) && !grouped::register_wmma::sparse_device()) {
         std::cerr << mode << " requires gfx1151\n";
         return 2;
@@ -659,7 +741,7 @@ int main(int argc, char** argv) {
         : sparse || resident ? grouped::kSparseDecodeRows * kTopK : kMaxAssign;
     std::mt19937 rng(20261124U);
     const auto dev = make_device(assignments);
-    bool ok = wide ? run_format<Format::nvfp4, true>(dev, rng, false, false, true, assignments)
+    bool ok = wide ? run_format<Format::nvfp4, true>(dev, rng, false, false, true, assignments, fp16)
                    : run_format<Format::nvfp4>(dev, rng, timed, sparse, resident, assignments);
     if (!wide) ok = run_format<Format::mxfp8>(dev, rng, timed, sparse, resident, assignments) && ok;
     std::cout << (ok ? "ALL PASS" : "FAILED") << '\n';

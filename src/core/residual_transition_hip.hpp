@@ -39,6 +39,10 @@ static __global__ void __launch_bounds__(kPairedBankThreads * kMaxBanks) transit
     const unsigned threads = blockDim.x * blockDim.y;
     const unsigned lane = threadIdx.y * blockDim.x + threadIdx.x;
     const unsigned width = args.mix.width;
+    // Row blockIdx.x of the launch (rows > 1: prefill chunks; admission keeps the prologue to one row). Every row runs
+    // the one-row body on its own [width] slices, so its bits do not depend on the row count or its place in the grid.
+    const unsigned row = blockIdx.x;
+    const std::size_t base = std::size_t{row} * width;
     if (args.add.lhs != nullptr) {
         // The contract lets the add operands alias any image, a shifted window of the current bank included, so every
         // operand is read before any store: the block's sums stay in registers across a barrier, then are stored.
@@ -61,17 +65,17 @@ static __global__ void __launch_bounds__(kPairedBankThreads * kMaxBanks) transit
         }
         __syncthreads();
     }
-    mix_rows<Normalized, true>(args.mix, 0, 1, scratch, inverse, probability);
+    mix_rows<Normalized, true>(args.mix, row, gridDim.x, scratch, inverse, probability);
     const bool norm_lane = lane < kTransitionNormLanes;
     for (unsigned q = 0; q < args.mix.query_count; ++q) {
         const TransitionNorm& norm = args.norm[q];
         if (norm.output == nullptr) continue;  // the same for every thread of the block
-        const float* row = args.mix.output[q];
+        const float* raw = args.mix.output[q] + base;
         float v[kTransitionNormRegs], weight[kTransitionNormRegs];
 #pragma unroll
         for (unsigned k = 0; k < kTransitionNormRegs; ++k) {
             const unsigned i = lane + k * kTransitionNormLanes;
-            v[k] = norm_lane && i < width ? row[i] : 0.0F;
+            v[k] = norm_lane && i < width ? raw[i] : 0.0F;
         }
         float squares = 0.0F;
 #pragma unroll
@@ -92,37 +96,41 @@ static __global__ void __launch_bounds__(kPairedBankThreads * kMaxBanks) transit
         for (unsigned k = 0; k < kTransitionNormRegs; ++k) {
             const unsigned i = lane + k * kTransitionNormLanes;
             if (norm_lane && i < width)
-                ops::norm::rmsnorm_emit<Traits>(norm.gain, 0, norm.output, 0, ops::norm::NoStore{}, i, v[k], factor,
-                                                weight[k]);
+                ops::norm::rmsnorm_emit<Traits>(norm.gain, 0, norm.output + base, 0, ops::norm::NoStore{}, i, v[k],
+                                                factor, weight[k]);
         }
     }
 }
 
 }  // namespace detail
 
-// One launch for the add -> bank readout -> layer-input RMS chain of one token row: every image the launch_add,
-// launch_mix and enqueue_rms_bf16_rows (parallel) leaves store, with their bits (HIP transition fixture).
+// One launch for the add -> bank readout -> layer-input RMS chain of args.mix.rows token rows (one block per row; the
+// add prologue for one row only): every image the launch_add, launch_mix and enqueue_rms_bf16_rows (parallel) leaves
+// store, with their bits (HIP transition fixture).
 inline Error launch_transition(const TransitionArgs& args, Stream stream) {
-    if (!hip_transition_admits(args)) return invalid_value;
+    if (!hip_transition_admits(args) || args.mix.rows > detail::kGridLimit) return invalid_value;
     const dim3 threads(detail::kPairedBankThreads, args.mix.bank_count);
-    if (args.mix.normalized) detail::transition<true><<<1, threads, 0, stream>>>(args);
-    else detail::transition<false><<<1, threads, 0, stream>>>(args);
+    if (args.mix.normalized) detail::transition<true><<<args.mix.rows, threads, 0, stream>>>(args);
+    else detail::transition<false><<<args.mix.rows, threads, 0, stream>>>(args);
     return detail::last_error();
 }
 
 // Make the incumbent readout descriptor, then bind each query's wide BF16
-// RMS epilogue. A narrow row has a different standalone RMS reduction.
+// RMS epilogue. A narrow row has a different standalone RMS reduction. current holds 1..max_rows rows of width
+// (a prefill chunk binds its rows: one block per row, the same per-row bits).
 inline std::optional<Error> try_launch_residual_read_norm(
     std::span<const ConstRows> previous, ConstRows current, ConstRows queries, std::span<const MutableRows> raw,
     std::span<const MutableRows> normalized, std::span<const std::uint16_t* const> gains,
-    unsigned width, float read_epsilon, float norm_epsilon, Stream stream) {
-    if (width <= detail::kTransitionNormLanes || current.size() != width || previous.empty() ||
+    unsigned width, float read_epsilon, float norm_epsilon, Stream stream, unsigned max_rows = 1U) {
+    if (width <= detail::kTransitionNormLanes || current.empty() || current.size() % width != 0U ||
+        current.size() / width > std::min(max_rows, detail::kGridLimit) || previous.empty() ||
         normalized.size() != raw.size() || gains.size() != raw.size()) return std::nullopt;
     TransitionArgs args{};
-    if (!bind_residual_read(args.mix, previous, current, queries, raw, width, 1U, read_epsilon)) return std::nullopt;
+    if (!bind_residual_read(args.mix, previous, current, queries, raw, width, max_rows, read_epsilon))
+        return std::nullopt;
     args.norm_epsilon = norm_epsilon;
     for (std::size_t q = 0; q < raw.size(); ++q) {
-        if (normalized[q].size() != width) return std::nullopt;
+        if (normalized[q].size() != current.size()) return std::nullopt;
         args.norm[q] = {gains[q], normalized[q].data()};
     }
     if (!hip_transition_admits(args)) return std::nullopt;

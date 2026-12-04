@@ -9,14 +9,19 @@ struct HipDecodeWmma {
     static constexpr unsigned panel_queries = 16U;
     static constexpr unsigned query_pack = 2U * panel_queries;
     static constexpr auto identity = "attn.hip.decode-wmma-bq32@4";
+    static constexpr auto row_identity = "attn.hip.decode-wmma-bq16-row@5";
     static constexpr unsigned min_decode_keys = 2048U;
 
     bool enabled = false;
     bool independent_rows = false;
     unsigned max_window_rows = 0U;  // Zero when the launch only knows its total row count.
 
-    [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial) {
-        return {(tier == profile::Name::fast || tier == profile::Name::turbo) && arch == "gfx1151" && trial};
+    bool row_schedule = false;
+
+    [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial,
+                                                          bool row_schedule = false) {
+        return {.enabled = (tier == profile::Name::fast || tier == profile::Name::turbo) && arch == "gfx1151" && trial,
+                .independent_rows = row_schedule, .row_schedule = row_schedule};
     }
 
     [[nodiscard]] constexpr bool admits(kv::Form form) const {
@@ -24,7 +29,11 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
-        return {enabled && decoding, independent};
+        return {enabled && decoding, independent || row_schedule, 0U, row_schedule};
+    }
+
+    [[nodiscard]] constexpr const char* active_identity() const {
+        return enabled ? (row_schedule ? row_identity : identity) : "off";
     }
 
     // A verified row can reuse the same keys even in a short context.
@@ -41,10 +50,10 @@ struct HipDecodeWmma {
 inline constexpr profile::Lever kHipDecodeWmmaLever{
     .name = HipDecodeWmma::identity, .env = "STRIX_HIP_DECODE_WMMA", .option = "",
     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
-    .runnable = {false, true, false, true}, .target = "1", .off = "0",
-    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Explicit FAST/TURBO trial pending Gate v2 and timing.",
+    .runnable = {false, true, false, true}, .target = "row", .off = "0",
+    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Row mode uses an independent BQ16 tile per query. Legacy window mode is a width trial.",
     .omit_builtin_fingerprint = true,
-    .identity = {{{"0", "v1"}, {"1", HipDecodeWmma::identity}}}, .env_flag_match = EnvFlagMatch::exact,
+    .identity = {{{"0", "v1"}, {"1", HipDecodeWmma::identity}, {"row", HipDecodeWmma::row_identity}}}, .env_flag_match = EnvFlagMatch::exact,
     .omit_builtin_ladder = true,
 };
 

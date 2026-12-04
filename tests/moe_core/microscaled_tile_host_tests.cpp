@@ -14,6 +14,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -27,6 +28,35 @@ namespace model = strix::inkling2;
 namespace packed = strix::weight::microscaled;
 using Small = tile::TileShape<native::kDecodeMBlocks, tile::kDecodeOutputs>;
 using Wide = tile::TileShape<native::kTileMBlocks, tile::kTileOutputs>;
+
+bool resident_grouped_decode_admission() {
+    namespace lp = strix::lowprec;
+    using enum packed::MatrixFormat;
+    const auto normal = lp::grouped_decode_capability(lp::capabilities(lp::Device::rdna35));
+    const auto registers = lp::hip_register_decode_capability("gfx1151:xnack-");
+    std::array format{nvfp4, mxfp8, nvfp4, mxfp8};
+    const auto bind = [&](auto requested, unsigned max_rows, std::ostream& receipt) {
+        return lp::bind_resident_grouped_decode(requested, max_rows, static_cast<unsigned>(format.size()),
+            [&](unsigned image) { return format[image]; }, "STRIX_INK_WIDE_GROUPED_MOE", receipt);
+    };
+    for (const auto caps : {normal, registers}) {
+        std::ostringstream receipt;
+        const auto bound = bind(caps, 64U, receipt);
+        if (!receipt.str().empty() || bound.identity() != lp::kHipGroupedBf16DecodeIdentity ||
+            bound.register_wmma != caps.register_wmma) return false;
+        for (const unsigned rows : {1U, 8U, 9U, 16U, 17U, 32U, 33U, 64U}) {
+            if (!bound.admits_target(rows, true, false) || !bound.admits_target(rows, false, false) ||
+                bound.admits_target(rows, false, true)) return false;
+        }
+    }
+    std::ostringstream width_decline;
+    if (bind(normal, normal.max_rows + 1U, width_decline).min_rows != 0U ||
+        width_decline.str().find("every resident decode and verify width") == std::string::npos) return false;
+    format.back() = affine4;
+    std::ostringstream image_decline;
+    const auto refused = bind(normal, 64U, image_decline);
+    return refused.min_rows == 0U && image_decline.str().find("outside the grouped BF16 format set") != std::string::npos;
+}
 
 constexpr bool narrow_prefill_admission() {
     using namespace moe::grouped_dispatch;
@@ -108,6 +138,15 @@ bool nvfp4_pretile() {
                     const auto a = original.load_tile16(logical, k + j * 16U);
                     const auto b = stage.take_fragment(j);
                     if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                }
+                // pretile_m128 loads one K16 tile per thread: the same codes and scale as load_tile64's fragment j.
+                if constexpr (Wide) {
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const auto a = original.load_tile16(pretile::wide_logical_column(column, outputs, Paired),
+                                                            k + j * 16U);
+                        const auto b = candidate.load_tile16(column, k + j * 16U);
+                        if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                    }
                 }
             }
         }
@@ -195,7 +234,8 @@ bool expert_activation_epilogues() {
     args.form = static_cast<act::Form>(255);
     if (act::fits(args, 1.0F, 2.0F)) return false;
 
-    bool differs_from_prerounded = false;
+    bool differs_from_prerounded = false, differs_from_late_gamma = false;
+    constexpr float gamma = 0.173F;
     for (int i = -512; i <= 512; ++i) {
         const float gate = static_cast<float>(i) / 131.0F;
         const float up = -1.56789F;
@@ -211,9 +251,13 @@ bool expert_activation_epilogues() {
         const float gb = sf::bf16_round(gate), ub = sf::bf16_round(up);
         const float sigmoid = 1.0F / (1.0F + std::exp(-gb));
         const auto swiglu = act::encode<act::Form::softcapped_swiglu, Math>(gate, up, 1.0F, 2.0F);
-        if (swiglu != sf::bf16_encode((std::tanh(gb) * sigmoid) * (2.0F * std::tanh(ub / 2.0F)))) return false;
+        const float mid = (std::tanh(gb) * sigmoid) * (2.0F * std::tanh(ub / 2.0F));
+        if (swiglu != sf::bf16_encode(mid)) return false;
+        const auto weighted = act::encode<act::Form::softcapped_swiglu, Math, true>(gate, up, 1.0F, 2.0F, gamma);
+        if (weighted != sf::bf16_encode(mid * gamma)) return false;
+        differs_from_late_gamma |= weighted != sf::bf16_encode(sf::bf16_round(mid) * gamma);
     }
-    return differs_from_prerounded;
+    return differs_from_prerounded && differs_from_late_gamma;
 }
 
 bool small_activation_range() {
@@ -641,6 +685,8 @@ bool wave_panel_coverage() {
 bool pretile_panel_coverage() {
     namespace gm = moe::grouped_microscaled;
     namespace csr = moe::device_grouped;
+    static_assert(gm::pretile_fp16_k16(0U) == 0U && gm::pretile_fp16_k16(1U) == 2U &&
+                  gm::pretile_fp16_k16(2U) == 1U && gm::pretile_fp16_k16(3U) == 3U);
     static_assert(gm::pretile_schedule(8U, false) == gm::Schedule::short_wmma);
     static_assert(gm::pretile_schedule(9U, false) == gm::Schedule::pretile_m32);
     static_assert(gm::pretile_schedule(64U, false) == gm::Schedule::pretile_m32);
@@ -657,6 +703,21 @@ bool pretile_panel_coverage() {
             csr::tile_bound(rows, top_k, experts, panel) >
                 csr::tile_bound(rows, top_k, experts, gm::pretile_descriptor_rows(gm::Schedule::pretile_m32)))
             return false;
+    }
+    // pretile_m128 (shared-decode CTA, default off): prefill only, from kPretileM128MinRows pass rows, and its
+    // descriptor bound never exceeds the M64 bound the pretile capacity is sized for (pretile_tile_capacity).
+    static_assert(gm::pretile_descriptor_rows(gm::Schedule::pretile_m128) == 128U);
+    static_assert(gm::pretile_schedule(1024U, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1023U, true, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1024U, true, true) == gm::Schedule::pretile_m128);
+    static_assert(gm::pretile_schedule(4096U, false, true) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(8U, true, true) == gm::Schedule::short_wmma);
+    for (unsigned rows = gm::kPretileM128MinRows; rows <= 8192U; rows += 7U) {
+        const auto m128 = csr::tile_bound(rows, top_k, experts, 128U);
+        const auto m64 = csr::tile_bound(rows, top_k, experts, 64U);
+        // Hot experts: each of top_k experts owns every row and needs ceil(rows / 128) descriptors.
+        const auto hot = top_k * ((rows - 1U) / 128U + 1U);
+        if (m128 == 0U || m128 > m64 || hot > m128) return false;
     }
     return true;
 }
@@ -703,6 +764,51 @@ bool wide_wmma_admission() {
     return dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace) != nullptr;
 }
 
+// pretile_m128 (WideM128Layout): per K32 step every A vector of the 128-row stage is loaded once and every
+// (column, K16) weight tile of the panel decoded once; every output (row, column) of the CTA has exactly one owner
+// (wave, M16 fragment, N16 fragment, lane, accumulator slot); the LDS matches the reference sizes.
+template<unsigned PanelColumns>
+bool m128_layout() {
+    using Layout = moe::grouped_microscaled::WideM128Layout<PanelColumns>;
+    static_assert(Layout::kLdsBytes == (PanelColumns == 128U ? 20480U : 30720U));
+    static_assert(Layout::kRowWaves * Layout::kColumnWaves == Layout::kWaves);
+    static_assert(Layout::kRowTiles * Layout::kColumnTiles == 8U * (PanelColumns / 128U));
+    std::vector<unsigned> loads(Layout::kRows * Layout::kStageVectors), decodes(PanelColumns * 2U);
+    for (unsigned thread = 0U; thread < Layout::kThreads; ++thread) {
+        for (unsigned load = 0U; load < Layout::kLoads; ++load) {
+            const unsigned row = Layout::load_row(thread, load), vector = Layout::load_vector(thread, load);
+            if (row >= Layout::kRows || vector >= Layout::kStageVectors) return false;
+            ++loads[row * Layout::kStageVectors + vector];
+        }
+        for (unsigned decode = 0U; decode < Layout::kDecodes; ++decode) {
+            const unsigned column = Layout::decode_column(thread, decode), k16 = Layout::decode_k16(thread, decode);
+            if (column >= PanelColumns || k16 >= 2U) return false;
+            ++decodes[column * 2U + k16];
+        }
+    }
+    if (!std::ranges::all_of(loads, [](unsigned n) { return n == 1U; }) ||
+        !std::ranges::all_of(decodes, [](unsigned n) { return n == 1U; })) return false;
+    for (unsigned rows = 0U; rows <= Layout::kRows; ++rows) {
+        std::vector<unsigned> owners(Layout::kRows * PanelColumns);
+        for (unsigned wave = 0U; wave < Layout::kWaves; ++wave) {
+            const unsigned live = Layout::live_row_tiles(rows, wave);
+            for (unsigned m = 0U; m < live; ++m)
+                for (unsigned n = 0U; n < Layout::kColumnTiles; ++n)
+                    for (unsigned lane = 0U; lane < 32U; ++lane)
+                        for (unsigned i = 0U; i < 8U; ++i) {
+                            const unsigned row = Layout::wave_row(wave) + 16U * m + 2U * i + lane / 16U;
+                            const unsigned column = Layout::wave_column(wave) + 16U * n + lane % 16U;
+                            if (row >= Layout::kRows || column >= PanelColumns) return false;
+                            if (row < rows) ++owners[row * PanelColumns + column];
+                        }
+        }
+        for (unsigned row = 0U; row < Layout::kRows; ++row)
+            for (unsigned column = 0U; column < PanelColumns; ++column)
+                if (owners[row * PanelColumns + column] != (row < rows ? 1U : 0U)) return false;
+    }
+    return true;
+}
+
 int main() {
     using moe::grouped_microscaled::DecodeHistogram;
     static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));
@@ -723,6 +829,11 @@ int main() {
         return 1;
     }
     std::cout << "WMMA expert row panel coverage: PASS\n";
+    if (!m128_layout<128U>() || !m128_layout<256U>()) {
+        std::cerr << "pretile_m128 N128/N256 layout coverage failed\n";
+        return 1;
+    }
+    std::cout << "pretile_m128 N128 4x2 / N256 2x4 layout: loads, decodes and outputs owned once, LDS 20480/30720\n";
     const bool weight_codes = small_mxfp8_weight_codes();
     const bool scale_range = small_scale_range(), activation_range = small_activation_range();
     if (!weight_codes || !scale_range || !activation_range || !expert_activation_epilogues()) return 1;
@@ -785,7 +896,8 @@ int main() {
             }
         }
     }
-    if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission()) {
+    if (!whole_visit_admission() || !small_scale_admission() || !wide_wmma_admission() ||
+        !resident_grouped_decode_admission()) {
         std::cerr << "small-form visit or scale admission failed\n";
         return 1;
     }

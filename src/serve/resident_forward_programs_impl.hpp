@@ -26,8 +26,13 @@ void ResidentForwardPrograms<Model>::reset_decode_graphs() noexcept {
 
 template <class Model>
 void ResidentForwardPrograms<Model>::invalidate_width_graphs() noexcept {
-    cohort_graphs_.invalidate();
+    invalidate_cohort_width_graphs();
     window_graphs_.invalidate();
+}
+
+template <class Model>
+void ResidentForwardPrograms<Model>::invalidate_cohort_width_graphs() noexcept {
+    cohort_graphs_.invalidate();
     if (wide_cohort_graphs_) wide_cohort_graphs_->invalidate();
     if (mixed_graphs_) mixed_graphs_->invalidate();
 }

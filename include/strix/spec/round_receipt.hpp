@@ -26,6 +26,15 @@ struct RoundDeviceTimes {
     double draft_ms, verify_ms, accept_repair_ms;
 };
 
+// Three consecutive device intervals of one round (verify, accept and reply,
+// draft). An unfinished or reordered event gives no split.
+[[nodiscard]] inline std::optional<RoundDeviceTimes> round_device_times(std::optional<double> verify,
+                                                                        std::optional<double> accept,
+                                                                        std::optional<double> draft) noexcept {
+    if (!verify || !accept || !draft || *verify < 0.0 || *accept < 0.0 || *draft < 0.0) return std::nullopt;
+    return RoundDeviceTimes{*draft, *verify, *accept};
+}
+
 struct RoundReceipt {
     std::uint64_t step = 0;
     std::string_view route;

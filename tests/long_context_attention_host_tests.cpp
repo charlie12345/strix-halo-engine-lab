@@ -270,6 +270,31 @@ void test_hip_decode_wmma_policy() {
     std::puts("HIP_DECODE_WMMA_POLICY PASS");
 }
 
+void test_wmma_row_schedule_bytes() {
+    using strix::attn::HipDecodeWmma;
+    using strix::profile::Name;
+    const auto wmma = HipDecodeWmma::resolve(Name::fast, "gfx1151", true, true).for_decode(true);
+    for (const unsigned position : {2046U, 2047U, 2048U, 8191U}) {
+        const auto schedule = [&](unsigned rows, unsigned at) {
+            const auto route = ac::hip_decode_wmma_batch(wmma, rows, 0U,
+                [](unsigned) { return true; }, [&](unsigned row) { return position - at + row; });
+            const bool uses_wmma = route.wmma.enabled &&
+                (!route.filter_short || !ac::hip_decode_wmma_short(position, 0U));
+            const unsigned key_waves = !uses_wmma ? 0U :
+                ac::HipDecodeWmmaTile<3U>::uses_two_panels(route.wmma.max_window_rows) ? 2U : 4U;
+            return std::array<unsigned, 2>{uses_wmma, key_waves};
+        };
+        const auto solo = schedule(1U, 0U);
+        for (const unsigned rows : {2U, 5U, 6U, 8U, 10U, 11U}) {
+            for (unsigned at = 0U; at < rows; ++at) {
+                const auto verify = schedule(rows, at);
+                require(std::memcmp(solo.data(), verify.data(), sizeof(solo)) == 0,
+                        "WMMA row schedule bytes depend on verify window size or position");
+            }
+        }
+    }
+}
+
 void test_fp32_reassociation() {
     std::array<Partial<float>, 2> parts;
     Partial<float> serial;
@@ -301,6 +326,7 @@ int main() {
         test_million_row_page_run();
         test_fp32_reassociation();
         test_hip_decode_wmma_policy();
+        test_wmma_row_schedule_bytes();
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "LONGKV_HOST_FAIL %s\n", failure.what());
         return 1;

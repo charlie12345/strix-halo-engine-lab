@@ -3,7 +3,12 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/tensor_projection.hpp"
+#include "strix/profile/decline.hpp"
+#include "strix/serve/resident_attention_weight_policy.hpp"
+#include "strix/serve/resident_head_policy.hpp"
 #include "strix/weight/levers.hpp"
+
+#include <iostream>
 
 namespace strix::profile {
 
@@ -13,28 +18,37 @@ struct TensorWeights {
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
     bool cuda_head_all_rows{};
-    bool fixed_cuda_a16{};
+    bool cuda_attention{};
+    lowprec::TensorActivationPolicy head_activation{};
+    lowprec::TensorActivationPolicy attention_activation{};
+
+    [[nodiscard]] constexpr lowprec::TensorActivationPolicy head_activation_policy() const noexcept {
+        return head_activation;
+    }
+
+    [[nodiscard]] constexpr serve::ResidentHeadPolicy head_policy(bool image_bound = true) const noexcept {
+        return {image_bound ? head : lowprec::TensorWeight::bf16, cuda_head_activation8, cuda_head_all_rows,
+                head_activation_policy()};
+    }
 
     [[nodiscard]] constexpr bool banded_cuda_head() const noexcept {
-        // fx_cudainv: FAST CUDA binds A16 at load, so the width band (A8 past M16) only serves other tiers.
-        return cuda_head_activation8 && !fixed_cuda_a16 && head == lowprec::TensorWeight::int8_row;
+        return head_policy().banded_cuda();
     }
 
     [[nodiscard]] constexpr bool retain_bf16_head() const noexcept {
-        return banded_cuda_head() && !cuda_head_all_rows;
-    }
-
-    [[nodiscard]] constexpr bool tensor_head_rows(unsigned rows) const noexcept {
-        if (rows == 0U || head == lowprec::TensorWeight::bf16) return false;
-        return !banded_cuda_head() || lowprec::tensor_cuda_row_weight_route(lowprec::CudaRowWeightRole::head,
-            rows, cuda_head_all_rows) != lowprec::CudaRowWeightRoute::incumbent;
+        return head_policy().retain_bf16();
     }
     [[nodiscard]] bool head_activation8() const noexcept {
-        return activation8 || banded_cuda_head();
+        return head_activation == lowprec::TensorActivationPolicy::fixed_int8 || activation8 || banded_cuda_head();
     }
 
-    [[nodiscard]] bool attention() const noexcept {
+    [[nodiscard]] constexpr bool attention() const noexcept {
         return qkvr != lowprec::TensorWeight::bf16 || wo != lowprec::TensorWeight::bf16;
+    }
+
+    [[nodiscard]] constexpr serve::ResidentAttentionWeightPolicy attention_policy() const noexcept {
+        using enum lowprec::TensorWeight;
+        return {attention(), cuda_attention && (qkvr == e4m3_row || wo == e4m3_row)};
     }
 
     [[nodiscard]] bool target() const noexcept { return head != lowprec::TensorWeight::bf16 || attention(); }
@@ -94,6 +108,15 @@ struct TensorWeightLevers {
             .omit_builtin_ladder = true};
 }
 
+inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
+
+[[nodiscard]] constexpr Lever tensor_head_lever(std::string_view name, std::string_view env,
+    std::string_view identity, std::string_view fixed_int8_identity, std::span<const LadderRow> bands) {
+    auto lever = tensor_weight_lever(name, env, identity, bands);
+    lever.identity[2] = {kFixedInt8HeadValue, fixed_int8_identity};
+    return lever;
+}
+
 [[nodiscard]] inline TensorWeights resolve_tensor_weights(const Resolution& tier, TensorWeightLevers levers,
     TensorWeights formats, bool hip) {
     using enum lowprec::TensorWeight;
@@ -106,15 +129,32 @@ struct TensorWeightLevers {
         return true;
     };
     TensorWeights out;
-    if (selected(levers.head)) out.head = formats.head;
+    const bool cuda_fast = !hip && tier.profile == Name::fast;
+    using enum lowprec::TensorActivationPolicy;
+    const auto* head = tier.find(levers.head);
+    const bool explicit_w8a8 = head && head->value == kFixedInt8HeadValue;
+    if (explicit_w8a8 && (hip || !lossy || formats.head != int8_row))
+        throw std::invalid_argument("the fixed W8A8 head requires CUDA INT8 weights under FAST or TURBO");
+    if (explicit_w8a8 || selected(levers.head)) out.head = formats.head;
+    if (out.head == int8_row)
+        out.head_activation = explicit_w8a8 ? fixed_int8 : cuda_fast ? fixed_bf16 : by_rows;
     if (selected(levers.attention)) {
         out.qkvr = formats.qkvr;
         out.wo = formats.wo;
+        out.cuda_attention = !hip;
+        if (cuda_fast) out.attention_activation = fixed_bf16;
     }
     if (selected(levers.drafter)) out.drafter = formats.drafter;
     out.activation8 = selected(levers.activation8);
-    // CUDA INT8-head activation is part of the head's own versioned identity.
-    out.cuda_head_activation8 = !hip && out.head == int8_row;
+    if (cuda_fast && out.activation8) {
+        const auto* entry = tier.find(levers.activation8);
+        record_decline({std::string(levers.activation8), entry->value, "0", DeclineOrigin::conflict,
+            "CUDA FAST", "activation formats are fixed per role; select " +
+                std::string(head && head->lever ? head->lever->env : levers.head) + "=w8a8 for the INT8 head"},
+            std::cerr);
+        out.activation8 = false;
+    }
+    out.cuda_head_activation8 = !hip && out.head == int8_row && out.head_activation == by_rows;
     out.cuda_head_all_rows = out.cuda_head_activation8 &&
         envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", false, EnvFlagMatch::exact);
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;

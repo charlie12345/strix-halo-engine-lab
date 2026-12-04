@@ -213,6 +213,7 @@ public:
     }
 
     [[nodiscard]] bool pending() const noexcept { return pending_; }
+    [[nodiscard]] bool disabled() const noexcept { return disabled_; }
 
     [[nodiscard]] std::span<const unsigned> current_tokens() const noexcept { return anchors_; }
 

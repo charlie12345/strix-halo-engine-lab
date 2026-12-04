@@ -4,6 +4,7 @@
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
 #include "moe_core/compact_route_plan.hpp"
+#include "strix/profile/all_on_tier.hpp"
 
 #include <array>
 #include <cstddef>
@@ -16,6 +17,18 @@ namespace strix::moe_core::grouped_decode {
 inline constexpr unsigned kTileAssignments = 16U;
 enum class PackedRowsMode { automatic, off, on };
 inline constexpr unsigned kWidePackedMinRows = 8U;
+
+constexpr bool admit_cuda_small_union(bool selected, bool verify, unsigned rows,
+                                      PackedRowsMode packed, PackedRowsMode verify_mode) {
+    return selected && verify && rows > 1U && rows <= strix::moe::expert_union::max_rows &&
+           packed != PackedRowsMode::off && verify_mode != PackedRowsMode::off;
+}
+
+inline bool cuda_small_union_selected(profile::all_on::Tier tier) {
+    if (tier == profile::all_on::Tier::exact) return false;
+    static const bool enabled = envcfg::flag("STRIX_MOE_CUDA_SMALL_UNION", false, EnvFlagMatch::exact);
+    return enabled;
+}
 
 constexpr bool admit_packed_rows(unsigned rows, PackedRowsMode mode, bool narrow_verify = false) {
     return mode != PackedRowsMode::off && rows >= (narrow_verify ? 2U : kWidePackedMinRows) &&

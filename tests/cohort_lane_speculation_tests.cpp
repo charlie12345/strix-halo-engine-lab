@@ -2137,8 +2137,7 @@ void test_resident_runtime_refusal_backoff() {
     };
     const auto every_step = run("0");
     const auto backed_off = run("1");
-    std::cout << "resident-refusal attempts off=" << every_step << " escape=" << backed_off << '
-';
+    std::cout << "resident-refusal attempts off=" << every_step << " escape=" << backed_off << '\n';
     check(backed_off > 0U && backed_off < every_step, "the escape backs off repeated runtime refusals");
 }
 

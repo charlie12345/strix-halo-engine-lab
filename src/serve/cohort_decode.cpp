@@ -731,8 +731,7 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config) : back
     if (lane_spec.model_only && config_.exact_schedule) config_.context_draft = false;
     resident_escape_ = lane_spec.model_only && !config_.exact_schedule && spec::resident_escape_enabled();
     if (lane_spec.model_only)
-        std::fprintf(stderr, "strix-resident-escape/v1 mode=%s window=%llu warm=%u margin=%.2f
-",
+        std::fprintf(stderr, "strix-resident-escape/v1 mode=%s window=%llu warm=%u margin=%.2f\n",
                      resident_escape_ ? "on" : "off",
                      static_cast<unsigned long long>(spec::ResidentEscape::kFirstWindow),
                      spec::ResidentEscape::kWarmSteps, spec::ResidentEscape::kMargin);
@@ -1543,8 +1542,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
     if (resident_escape_) {
         const auto& esc = lane.resident_escape;
         std::fprintf(stderr, "strix-resident-escape/v1 request=%llu escapes=%u refusals=%u resident_tok_ms=%.4f "
-                     "chain_tok_ms=%.4f
-", static_cast<unsigned long long>(lane.request.id), esc.escapes(),
+                     "chain_tok_ms=%.4f\n", static_cast<unsigned long long>(lane.request.id), esc.escapes(),
                      esc.refusals(), esc.resident_rate(), esc.chain_rate());
     }
     for (std::size_t i = 0; i < lanes_.size(); ++i) {

@@ -721,6 +721,7 @@ inline MiniServeCohort make_mini_device_cohort(
     if (speculation.admitted && !windows) speculation.reason = windows_declined;
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
+    std::cerr << spec::depth_by_live_line(mini_depth_by_live(opt.tier)) << '\n';  // the command line prints the same line
     if (windows) {
         for (auto* found : {&drafter, &drafters.block}) {
             if (lanes_bound || !found->enabled()) continue;

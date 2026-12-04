@@ -1168,6 +1168,7 @@ int main(int argc, char** argv) {
             std::cerr << "strix-decode-route/v1 moe_decode " << mini_decode_form_name(options.generation.packed_decode)
                       << '\n';
             std::cerr << mini_served_route_cli_line(options.tier) << '\n';
+            std::cerr << strix::spec::depth_by_live_line(mini_depth_by_live(options.tier.profile)) << '\n';
             {
                 auto shown = speculation_policy;  // the server prints the same line (mini_speculation_line)
                 shown.admitted = speculating;     // after the CUDA step route, which may decline (its own line below)

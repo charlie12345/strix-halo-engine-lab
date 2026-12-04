@@ -357,8 +357,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     const auto spec_lanes = mixed_rounds ? lane_policy.max_live : 1U;
     const bool hip = opt.weight_options.tier.backend == "hip";
     const bool full_round_depth = mixed_rounds && (!hip || native_block_round);
+    const auto depth_by_live = mini_depth_by_live(opt.tier);  // the command line's table (spec::depth_by_live_line)
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
-                                                         backend.max_window(0U), full_round_depth);
+                                                         backend.max_window(0U), full_round_depth, &depth_by_live);
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
         hip && windows && profile::includes_fast(opt.tier), kMiniProbeDrafts);
     config.lane_speculation.batch_verify = mixed_rounds;
@@ -398,7 +399,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     if (mixed_rounds) {
         config.context_draft = native_drafts;
         config.price_mixed_rows = serve::mixed_row_cost_enabled();
-        config.max_draft_by_live = mini_served_draft_by_live(full_round_depth);
+        config.max_draft_by_live = mini_served_draft_by_live(full_round_depth, &depth_by_live);
         config.max_draft = backend.max_window(0U) - 1U;
     }
     config.qualified_schedules.emplace();

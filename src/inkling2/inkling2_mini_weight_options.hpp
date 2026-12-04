@@ -21,6 +21,7 @@
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
+#include "strix/spec/draft/draft_depth.hpp"
 #include "strix/spec/probe_policy.hpp"
 #include "strix/weight/lowbit_pack.hpp"
 #include "strix/weight/resolve.hpp"
@@ -665,12 +666,26 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
     return line;
 }
 
-// The mixed-round candidate offers the configured solo depth on each admitted lane.
-inline std::vector<std::uint32_t> mini_served_draft_by_live(bool mixed_rounds = false) {
+// The depth table by live lanes of a run (model data, spec::resolve_depth_by_live): the model's max_draft_by_live, or a
+// named table of the TOML (STRIX_DEPTH_BY_LIVE=halo -> max_draft_by_live_halo) in FAST and TURBO. The command line and
+// the server resolve and print it alike (spec::depth_by_live_line).
+inline spec::DepthByLiveChoice mini_depth_by_live(profile::Name tier) {
+    namespace policy = model_data::inkling2_mini::drafter::policy;
+    static constexpr spec::NamedDepthTable named[] = {{"halo", policy::max_draft_by_live_halo}};
+    const char* requested = envcfg::text(spec::kDepthByLiveControl);
+    return spec::resolve_depth_by_live(requested ? requested : "", profile::includes_fast(tier),
+                                       policy::max_draft_by_live, named);
+}
+
+// The mixed-round candidate offers the configured solo depth on each admitted lane; a named depth table
+// (mini_depth_by_live, effective != model) is served as it is.
+inline std::vector<std::uint32_t> mini_served_draft_by_live(bool mixed_rounds = false,
+                                                            const spec::DepthByLiveChoice* depth = nullptr) {
+    if (depth != nullptr && depth->effective != "model") return depth->rows;
     constexpr auto& policy = model_data::inkling2_mini::drafter::policy::max_draft_by_live;
     std::vector<std::uint32_t> rows;
-    for (const auto depth : policy)
-        rows.push_back(static_cast<std::uint32_t>(mixed_rounds ? policy[0] : depth));
+    for (const auto depth_rows : policy)
+        rows.push_back(static_cast<std::uint32_t>(mixed_rounds ? policy[0] : depth_rows));
     return rows;
 }
 

@@ -615,6 +615,43 @@ void test_options() {
     require(strix::inkling2::mini_served_draft_by_live() == std::vector<std::uint32_t>({7U, 2U}) &&
                 strix::inkling2::mini_served_draft_by_live(true) == std::vector<std::uint32_t>({7U, 7U}),
             "served drafts by live lanes: model defaults and opt-in mixed rounds");
+    {
+        // Named depth table (STRIX_DEPTH_BY_LIVE): OFF is today's table, halo is {7,4,4,...} in FAST/TURBO only.
+        namespace ink = strix::inkling2;
+        using strix::profile::Name;
+        require(unsetenv(strix::spec::kDepthByLiveControl) == 0, "cannot clear the depth table");
+        for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+            const auto off = ink::mini_depth_by_live(tier);
+            require(off.effective == "model" && off.rows == std::vector<std::uint32_t>({7U, 2U}) &&
+                        ink::mini_served_draft_by_live(false, &off) == ink::mini_served_draft_by_live() &&
+                        ink::mini_served_draft_by_live(true, &off) == ink::mini_served_draft_by_live(true) &&
+                        strix::spec::depth_by_live_line(off) ==
+                            "strix-depth-by-live/v1 requested model effective model table=7,2",
+                    "depth table OFF equals the model table");
+        }
+        require(setenv(strix::spec::kDepthByLiveControl, "halo", 1) == 0, "cannot set the depth table");
+        for (const auto tier : {Name::fast, Name::turbo}) {
+            const auto on = ink::mini_depth_by_live(tier);
+            const auto line = strix::spec::depth_by_live_line(on);
+            require(on.effective == "halo" &&
+                        strix::spec::depth_by_live_expanded(on, 8U) ==
+                            std::vector<std::uint32_t>({7U, 4U, 4U, 4U, 4U, 4U, 4U, 4U}) &&
+                        ink::mini_served_draft_by_live(true, &on) == std::vector<std::uint32_t>({7U, 4U}) &&
+                        line == "strix-depth-by-live/v1 requested halo effective halo table=7,4" &&
+                        line.find('\n') == std::string::npos && line.find("declin") == std::string::npos,
+                    "depth table halo gives {7,4,4,...} at 1..8 live lanes");
+        }
+        const auto exact = ink::mini_depth_by_live(Name::standard);
+        require(exact.effective == "model" && exact.rows == std::vector<std::uint32_t>({7U, 2U}) &&
+                    strix::spec::depth_by_live_line(exact) ==
+                        "strix-depth-by-live/v1 requested halo effective model table=7,2 inactive exact-tier",
+                "EXACT keeps the model's depth table");
+        require(setenv(strix::spec::kDepthByLiveControl, "nosuch", 1) == 0, "cannot set the depth table");
+        bool threw = false;
+        try { (void)ink::mini_depth_by_live(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "an unknown depth table is an error");
+        require(unsetenv(strix::spec::kDepthByLiveControl) == 0, "cannot clear the depth table");
+    }
     // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
     (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});
     const auto gate = parse({"--gate-manifest", "windows.tsv", "--gate-out", "out", "--gate-arm", "REF",

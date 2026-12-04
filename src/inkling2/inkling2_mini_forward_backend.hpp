@@ -496,13 +496,14 @@ public:
         // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
         // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
         // The body comes from the shared expert GEMM table (moe_core/expert_gemm_select.hpp) for the decode / verify
-        // regime (rows <= kMaxLaunchRows): NVFP4 x sm_120 x small-M, opt-in (STRIX_MOE_EXPERT_GEMM=w4a4) until the device
-        // gate passes; MXFP8 banks have no row and keep the incumbent.
-        if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ && wide_grouped_decode_.min_rows == 0U &&
-            !route_prune_ && !(integer_ && integer_->moe_active(MiniAppendKind::decode)) &&
-            lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available()) {
+        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, opt-in (STRIX_MOE_EXPERT_GEMM=w4a4) until the
+        // device gate passes. The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
+        // binds the block-scaled image (same admission predicate as the explicit switch) and reserves the arena.
+        if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ &&
+            mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()) == nullptr) {
             enable_block_scaled_moe_decode();
             narrow_decode_expert_tiles_ = true;
+            reserve_small_m_arena();
         }
 #endif
     }
@@ -512,7 +513,29 @@ public:
         namespace gemm = moe_core::expert_gemm;
         return gemm::select(mxfp8_bank ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4,
                    mini_integer::device_caps(), moe_core::microscaled_r1::kMaxLaunchRows, true,
-                   gemm::override_from_env()) == gemm::Body::grouped_w4a4;
+                   gemm::override_from_env()) != gemm::Body::incumbent;
+    }
+    [[nodiscard]] mini_grouped::BlockScaledDecodeRequest block_scaled_decode_request() const {
+        return {lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available() &&
+                    mini_grouped::CudaBackend::native_mxfp8_supported(),
+                wide_grouped_decode_.min_rows != 0U, route_prune_,
+                integer_ && integer_->moe_active(MiniAppendKind::decode)};
+    }
+    // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
+    void reserve_small_m_arena() {
+        if (small_m_arena_ || !moe_decode_image_) return;
+        const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
+                                                           MiniMoeConfig::intermediate);
+        if (bytes == 0U) return;
+        small_m_arena_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
+        programs_.reset_step_graph();
+        std::fprintf(stderr, "strix-moe-small-m-arena bytes=%zu rows=%u\n", bytes,
+                     std::min(max_rows_, moe_core::expert_small_m::kMaxRows));
+    }
+    [[nodiscard]] moe_core::expert_small_m::Workspace small_m_workspace() const {
+        if (!small_m_arena_) return {};
+        return {small_m_arena_->span(), mini_integer::device_caps(), small_m_ready_.data(),
+                std::min(max_rows_, moe_core::expert_small_m::kMaxRows)};
     }
 #endif
 
@@ -738,11 +761,8 @@ public:
 #else
         if (moe_decode_image_) return;
         const auto caps = lowprec::block_scaled_decode_capability(mini_integer::device_caps());
-        if (!caps.available() || !mini_grouped::CudaBackend::native_mxfp8_supported())
-            throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires a native SM120 image");
-        if (wide_grouped_decode_.min_rows != 0U || route_prune_ ||
-            (integer_ && integer_->moe_active(MiniAppendKind::decode)))
-            throw std::invalid_argument("block-scaled decode cannot combine with a decode MoE override");
+        if (const char* refusal = mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()))
+            throw std::invalid_argument(std::string("STRIX_INK_MOE_BLOCK_SCALED_DECODE: ") + refusal);
         const auto bank = [this](unsigned layer) { return weights_.experts(layer); };
         const auto format = [this](unsigned layer) { return weights_.expert_format(layer); };
         const auto binding = weights_.narrow_experts()
@@ -752,6 +772,8 @@ public:
             throw std::invalid_argument("block-scaled decode found no eligible expert banks");
         moe_decode_image_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(binding.workspace_bytes);
         moe_decode_operands_ = binding.operands;
+        small_m_ready_ = binding.small_m_ready;
+        if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
                      lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
@@ -1719,6 +1741,10 @@ private:
     std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;
     std::array<moe_core::grouped_w4a4::Activations, kPhysicalLayers> moe_decode_operands_{};
     std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_decode_image_;
+#if !defined(__HIPCC__)
+    std::array<bool, kPhysicalLayers> small_m_ready_{};
+    std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> small_m_arena_;
+#endif
 #else
     bool moe_iu4_ = false, iu4_on_ = false, chunk_iu4_ = false;  // images built, class selected, this chunk
     std::array<moe_core::grouped_iu4a4::LayerImages, kPhysicalLayers> iu4_images_{};

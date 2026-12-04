@@ -11,7 +11,8 @@
 // most 16 rows, mid = at most 64 rows, prefill = larger chunks.
 //
 // Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent.
-// "w4a4" forces the block-scaled body where the table has a body for the key; "incumbent" forces the incumbent path.
+// "w4a4" forces the table's block-scaled body (W4A4 for NVFP4 banks, MXFP8 for MXFP8 banks) where the table has a row for
+// the key; "incumbent" forces the incumbent path.
 // The override can never bind a body to an unsupported key or to an EXACT launch.
 #include "moe_core/expert_tile_plan.hpp"
 #include "strix/env_flags.hpp"
@@ -36,6 +37,7 @@ enum class Regime : std::uint8_t { small_m, mid, prefill };
 enum class Body : std::uint8_t {
     incumbent,     // the caller's existing path
     grouped_w4a4,  // sm_120 grouped block-scaled body (src/cuda/core/arch/sm120/grouped_w4a4.cuh), small-M policy below 64 rows
+    grouped_mxfp8, // sm_120 small-M MXFP8 body (src/cuda/core/arch/sm120/grouped_mxfp8.cuh, m16n8k32 kind::mxf8f6f4 E4M3)
 };
 
 enum class Override : std::uint8_t { table, w4a4, incumbent };
@@ -56,18 +58,21 @@ struct Row {
 };
 
 // The capability table. Prefill W4A4 is already the bound FAST class (set_moe_w4a4) wherever the class is selected;
-// small-M and mid stay opt-in until the moeport device ticket passes. MXFP8 has no block-scaled small-M body yet
-// (kind::mxf8f6f4 m16n8k32, phase two): no row, so it is unsupported and keeps the incumbent path.
+// small-M and mid stay opt-in until the moeport device ticket passes. MXFP8 banks (Inkling2 coda layers): small-M and mid
+// rows on the m16n8k32 kind::mxf8f6f4 body, opt-in until the device gate; MXFP8 prefill keeps its incumbent (no row).
 inline constexpr Row kTable[] = {
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false},
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false},
     {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false},
 };
 
 [[nodiscard]] constexpr const Row* find(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
     for (const Row& row : kTable) {
         if (row.weights != weights || row.device != caps.device || row.regime != regime) continue;
         if (row.body == Body::grouped_w4a4 && !caps.supports(lowprec::MatrixClass::nvfp4)) return nullptr;
+        if (row.body == Body::grouped_mxfp8 && !caps.supports(lowprec::MatrixClass::fp8_e4m3)) return nullptr;
         return &row;
     }
     return nullptr;
@@ -93,7 +98,8 @@ inline constexpr Row kTable[] = {
 }
 
 [[nodiscard]] constexpr std::string_view name(Body body) noexcept {
-    return body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1" : "incumbent";
+    return body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1"
+         : body == Body::grouped_mxfp8 ? "grouped-mxfp8-small-m-f32-v1" : "incumbent";
 }
 
 // Read once per process; an unknown value is rejected by env_choice.

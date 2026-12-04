@@ -158,13 +158,15 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
     const std::size_t out_elems = std::size_t{p.padded} * kOut;
     float* dout = nullptr;
     CK(cudaMalloc(&dout, out_elems * 4U));
+    std::uint16_t* dout_bf16 = nullptr;  // BF16 rows: own typed buffer (Args::bf16_output)
+    CK(cudaMalloc(&dout_bf16, out_elems * 2U));
     gw::TileRows* dtiles = nullptr;
     unsigned* dcount = nullptr;
     CK(cudaMalloc(&dtiles, sizeof(gw::TileRows) * p.max_ctas));
     CK(cudaMalloc(&dcount, sizeof(unsigned)));
 
-    const auto describe = [&](unsigned output_bytes) {
-        sm::PlanDescriptorArgs d{dplan, p.max_ctas, p.tile_rows, dexperts, dbase, dout, K, kOut, output_bytes, dtiles, dcount};
+    const auto describe = [&](bool bf16) {
+        sm::PlanDescriptorArgs d{dplan, p.max_ctas, p.tile_rows, dexperts, dbase, bf16 ? nullptr : dout, K, kOut, dtiles, dcount};
         CK(strix::cuda_core::resident_tail::launch_step(sm::plan_descriptors, dim3(sm::cdiv(p.max_ctas, 128U)), dim3(128U), 0U,
                                                         nullptr, d));
     };
@@ -174,7 +176,7 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
 
     const auto selected = sm::select_small_m_tile(p.tile_rows, K);
     std::vector<float> got(out_elems), other(out_elems);
-    describe(4U);
+    describe(false);
     CK(cudaMemset(dout, 0xff, out_elems * 4U));
     run_tile<false>(selected, args, p);
     CK(cudaDeviceSynchronize());
@@ -199,11 +201,13 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
     check(pad_ok, "padding rows never stored", tokens, K);
 
     // BF16 store = RNE of the FP32 store.
-    describe(2U);
+    describe(true);
     CK(cudaMemset(dout, 0xff, out_elems * 4U));
+    args.bf16_output = dout_bf16;
+    CK(cudaMemset(dout_bf16, 0xff, out_elems * 2U));
     run_tile<true>(selected, args, p);
     std::vector<std::uint16_t> bf(out_elems);
-    CK(cudaMemcpy(bf.data(), dout, out_elems * 2U, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(bf.data(), dout_bf16, out_elems * 2U, cudaMemcpyDeviceToHost));
     bool bf_ok = true;
     for (unsigned s = 0; s < p.padded; ++s) {
         if (p.sorted[s] == sm::kPlanPadding) continue;
@@ -254,7 +258,7 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
     check(bound_ok, "within 1e-4 of the product magnitude", tokens, K);
 
     CK(cudaFree(dtokens)); CK(cudaFree(dimg)); CK(cudaFree(dindex)); CK(cudaFree(dplan)); CK(cudaFree(dbase));
-    CK(cudaFree(dout)); CK(cudaFree(dtiles)); CK(cudaFree(dcount));
+    CK(cudaFree(dout)); CK(cudaFree(dout_bf16)); CK(cudaFree(dtiles)); CK(cudaFree(dcount));
     return result;
 }
 

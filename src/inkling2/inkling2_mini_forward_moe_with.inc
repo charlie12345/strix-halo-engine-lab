@@ -59,6 +59,7 @@
         auto* const image = block_scaled_decode ? moe_decode_image_.get() : moe_nvfp4_.get();
         MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
                                          activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
+        if (block_scaled_decode) workspace.small_m = small_m_workspace();
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};

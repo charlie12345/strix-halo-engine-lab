@@ -36,14 +36,19 @@ int main() {
         for (const auto caps : {sm90, rdna35})
             check(g::select(g::ExpertWeights::nvfp4, caps, rows, true, g::Override::w4a4) == g::Body::incumbent,
                   "nvfp4 other backend", rows);
-        for (const auto weights : {g::ExpertWeights::mxfp8, g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq,
-                                   g::ExpertWeights::exl3_trellis})
+        for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
             check(g::select(weights, sm120, rows, true, g::Override::w4a4) == g::Body::incumbent, "unsupported format", rows);
-        cases += 7U;
+        // MXFP8 coda banks: small-M / mid body opt-in, prefill incumbent, never EXACT, never off sm_120.
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true) == g::Body::incumbent, "mxfp8 table default", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, true, g::Override::w4a4) ==
+                  (small ? g::Body::grouped_mxfp8 : g::Body::incumbent), "mxfp8 override", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "mxfp8 exact", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "mxfp8 sm90", rows);
+        cases += 11U;
     }
     check(g::has_body(g::ExpertWeights::nvfp4, sm120), "has_body nvfp4", 0U);
-    for (const auto weights : {g::ExpertWeights::mxfp8, g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq,
-                               g::ExpertWeights::exl3_trellis})
+    check(g::has_body(g::ExpertWeights::mxfp8, sm120), "has_body mxfp8", 0U);
+    for (const auto weights : {g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq, g::ExpertWeights::exl3_trellis})
         check(!g::has_body(weights, sm120), "has_body unsupported", 0U);
     check(!g::has_body(g::ExpertWeights::nvfp4, lp::capabilities(lp::Device::cpu_reference)), "has_body cpu", 0U);
     std::printf("expert_gemm_select: %u cases, %d failures\n", cases, failures);

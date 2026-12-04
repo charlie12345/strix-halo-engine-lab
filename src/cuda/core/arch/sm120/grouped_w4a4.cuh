@@ -413,8 +413,11 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
             for (unsigned mt = 0; mt < kM; ++mt) {
                 const std::size_t at = std::size_t{row} * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z);
                 const float value = MxFp8 ? acc[mt][nt][z] : __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
-                // BF16 store (small-M policy): output_row counts BF16 elements, round to nearest even of the FP32 value.
-                if constexpr (Bf16Out) reinterpret_cast<std::uint16_t*>(tile.output)[at] = ::strix::cuda::core::grouped_w4a4::sm120::bf16_bits(value);
+                // BF16 store (small-M policy): typed rows at Args::bf16_output, sorted row first + row (output_row counts BF16
+                // elements), round to nearest even of the FP32 value. tile.output is not used.
+                if constexpr (Bf16Out)
+                    a.bf16_output[(first + row) * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z)] =
+                        bf16_bits(value);
                 else tile.output[at] = value;
             }
         }
@@ -424,48 +427,55 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
 
 // ---- Small-M expert-tile launch (moeport B; tile table and grid adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay
 // moe_sm120.py _expert_gemm). A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
-template <class Policy, bool Bf16Out = false>
+// Activate: the gate-up epilogue of the incumbent decode tile (SiLU*up softcapped, BF16 rows at tiles.rebase_to in sorted order).
+template <class Policy, bool Bf16Out = false, bool Activate = false>
 constexpr auto small_m_projection() {
-    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, false, false, Policy::kPanels, Bf16Out>;
+    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, Activate, false, Policy::kPanels, Bf16Out>;
 }
 
 // Plan -> tile descriptors (one thread per plan tile): plan tile i < live = TileRows{weights of expert plan[i], rows
 // [i tile_rows, row_end) of the expert-sorted assignment list}. Image row of sorted row s = Args::row_index[s] (padding
 // entries kPlanPadding lie past row_end and are never read). Writes the live count the projection bounds blockIdx.z by.
+// Expert e's matrix is experts[e expert_stride] (stride 2 over moe_core ExpertWeights {gate_up, down}).
 struct PlanDescriptorArgs {
     const std::uint32_t* plan{};
     unsigned max_ctas{}, tile_rows{};
     const packed::PackedMatrix* experts{};
     const std::uint16_t* row_base{};  // Args::row_base: sorted row s at row_base + s input_row (an index base, never read)
-    float* output{};                  // sorted row s at output + s output_row (FP32 or BF16 elements)
+    float* output{};                  // FP32 rows: sorted row s at output + s output_row; null for BF16 rows (Args::bf16_output)
     std::size_t input_row{}, output_row{};
-    unsigned output_bytes{4U};        // 4: FP32 rows, 2: BF16 rows (Bf16Out)
     contract::TileRows* tiles{};
     unsigned* tile_count{};
+    unsigned expert_stride{1U};
+    const unsigned* failure{};
 };
 static __global__ void plan_descriptors(const PlanDescriptorArgs a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a.failure && *a.failure != 0U) return;
     const unsigned word = a.plan[plan_live_word(a.max_ctas)];
     const unsigned live = word < a.max_ctas ? word : a.max_ctas;
     if (i == 0U) *a.tile_count = live;
     if (i >= live) return;
     const unsigned start = i * a.tile_rows, end = a.plan[plan_row_end_word(a.max_ctas, i)];
     const unsigned rows = end > start ? (end - start < a.tile_rows ? end - start : a.tile_rows) : 0U;
-    a.tiles[i] = contract::TileRows{a.experts[a.plan[plan_expert_word(i)]], a.row_base + std::size_t{start} * a.input_row,
-                                    reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(a.output) +
-                                                             std::size_t{start} * a.output_row * a.output_bytes),
+    a.tiles[i] = contract::TileRows{a.experts[std::size_t{a.plan[plan_expert_word(i)]} * a.expert_stride],
+                                    a.row_base + std::size_t{start} * a.input_row,
+                                    a.output ? a.output + std::size_t{start} * a.output_row : nullptr,
                                     a.input_row, a.output_row, rows};
 }
 
 // Grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas), the reference grid with x and z swapped (z bounded by the live count).
 // args.tiles: descriptors from plan_descriptors, count = max_ctas, tile_count = the live word they wrote.
-template <class Policy, bool Bf16Out = false>
+template <class Policy, bool Bf16Out = false, bool Activate = false>
 cudaError_t launch_small_m(const contract::Args& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
-    if (args.tiles.outputs % Policy::kBN != 0U || args.tiles.inputs % Policy::kBK != 0U || args.terms != 1U ||
-        max_ctas == 0U || max_ctas > 65535U || tile_rows == 0U)
+    static_assert(!Activate || Policy::kBN >= 64U, "the gate-up epilogue pairs 64-output tiles");
+    // K: whole 128-input panels; a BK 256 policy runs a trailing single panel (projection: stage * Panels + panel < panels).
+    if (args.tiles.outputs % Policy::kBN != 0U || args.tiles.inputs % kStageInputs != 0U || args.terms != 1U ||
+        max_ctas == 0U || max_ctas > 65535U || tile_rows == 0U || (Bf16Out && args.bf16_output == nullptr) ||
+        (Activate && args.tiles.rebase_to == nullptr))
         return cudaErrorInvalidValue;
-    const auto kernel = small_m_projection<Policy, Bf16Out>();
+    const auto kernel = small_m_projection<Policy, Bf16Out, Activate>();
     if (Policy::kSmemBytes > kDefaultSharedBytes) {
         const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(Policy::kSmemBytes));

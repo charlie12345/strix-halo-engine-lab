@@ -183,42 +183,95 @@ cudaError_t launch_lane_dot(const Job* jobs, std::uint32_t job_count, std::uint3
 
 // FAST tensor form for a single F16-weight matrix. Both operands narrow
 // to BF16, then one tiled GEMM writes the original FP32 result layout.
+// Block tile: 32 rows x 64 outputs, K staged 32 at a time through shared
+// memory with coalesced 16-byte loads (register prefetch of the next stage),
+// so each weight byte is read once per 32 rows. Every output keeps the
+// m16n8k16 chain over K in ascending 16-wide steps: the same values as the
+// earlier one-fragment-per-warp form.
 template <class Job>
 __global__ __launch_bounds__(128) void lane_dot_bf16_tensor(Job job, unsigned rows) {
-    const unsigned lane = threadIdx.x % 32U, g = lane / 4U, t = lane % 4U;
-    const unsigned row = blockIdx.x * 16U + g, out = blockIdx.y * 32U + threadIdx.x / 32U * 8U;
+    constexpr unsigned BR = 32U, BO = 64U, KS = 32U, LD = KS + 8U;  // LD in BF16 elements
+    __shared__ __align__(16) std::uint16_t xs[BR * LD];
+    __shared__ __align__(16) std::uint16_t wsm[BO * LD];
+    const unsigned tid = threadIdx.x, warp = tid / 32U, lane = tid % 32U, g = lane / 4U, t = lane % 4U;
+    const unsigned r0 = blockIdx.x * BR, o0 = blockIdx.y * BO;
     const unsigned stride = job.x_stride ? job.x_stride : job.width;
     const auto* w = static_cast<const std::uint16_t*>(job.weight);
-    const auto pair = [](float lo, float hi) {
-        return std::uint32_t{::strix::weight::scalar_float::bf16_encode(lo)} |
-               (std::uint32_t{::strix::weight::scalar_float::bf16_encode(hi)} << 16U);
+    float4 xr[2];
+    uint4 wr[2];
+    const auto load = [&](unsigned k0) {
+#pragma unroll
+        for (unsigned i = 0; i < 2U; ++i) {
+            const unsigned idx = tid + i * 128U;
+            const unsigned xrow = idx / 8U, xc = idx % 8U * 4U, r = r0 + xrow;
+            xr[i] = r < rows ? *reinterpret_cast<const float4*>(job.x + std::size_t{r} * stride + k0 + xc) : make_float4(0.F, 0.F, 0.F, 0.F);
+            const unsigned wout = idx / 4U, wc = idx % 4U * 8U, o = o0 + wout;
+            wr[i] = o < job.count ? *reinterpret_cast<const uint4*>(w + std::size_t{o} * job.width + k0 + wc) : make_uint4(0U, 0U, 0U, 0U);
+        }
     };
-    const auto x = [&](unsigned r, unsigned k) {
-        if (r >= rows) return std::uint32_t{0};
-        const float* src = job.x + std::size_t{r} * stride + k;
-        return pair(src[0], src[1]);
+    const auto bf = [](float f) { return std::uint32_t{::strix::weight::scalar_float::bf16_encode(f)}; };
+    const auto wb = [&](std::uint32_t h2) {
+        return bf(wvalue(static_cast<std::uint16_t>(h2 & 0xFFFFU))) | (bf(wvalue(static_cast<std::uint16_t>(h2 >> 16U))) << 16U);
     };
-    const auto y = [&](unsigned k) {
-        if (out + g >= job.count) return std::uint32_t{0};
-        const auto* src = w + std::size_t{out + g} * job.width + k;
-        return pair(wvalue(src[0]), wvalue(src[1]));
+    const auto store = [&] {
+#pragma unroll
+        for (unsigned i = 0; i < 2U; ++i) {
+            const unsigned idx = tid + i * 128U;
+            auto* xd = reinterpret_cast<std::uint32_t*>(xs + (idx / 8U) * LD + idx % 8U * 4U);
+            xd[0] = bf(xr[i].x) | (bf(xr[i].y) << 16U);
+            xd[1] = bf(xr[i].z) | (bf(xr[i].w) << 16U);
+            auto* wd = reinterpret_cast<std::uint32_t*>(wsm + (idx / 4U) * LD + idx % 4U * 8U);
+            wd[0] = wb(wr[i].x);
+            wd[1] = wb(wr[i].y);
+            wd[2] = wb(wr[i].z);
+            wd[3] = wb(wr[i].w);
+        }
     };
-    float value[4] = {};
-    for (unsigned k = 2U * t; k < job.width; k += 16U)
-        ::strix::cuda::core::ptx::mma_bf16(value, x(row, k), x(row + 8U, k), x(row, k + 8U), x(row + 8U, k + 8U),
-                                          y(k), y(k + 8U));
+    const auto u32 = [](const std::uint16_t* p) { return *reinterpret_cast<const std::uint32_t*>(p); };
+    float acc[2][2][4] = {};
+    load(0U);
+    for (unsigned k0 = 0; k0 < job.width; k0 += KS) {
+        __syncthreads();
+        store();
+        __syncthreads();
+        if (k0 + KS < job.width) load(k0 + KS);
+#pragma unroll
+        for (unsigned kk = 0; kk < KS; kk += 16U) {
+            unsigned b[2][2];
+#pragma unroll
+            for (unsigned ni = 0; ni < 2U; ++ni) {
+                const std::uint16_t* wp = wsm + (warp * 16U + ni * 8U + g) * LD + kk + 2U * t;
+                b[ni][0] = u32(wp);
+                b[ni][1] = u32(wp + 8);
+            }
+#pragma unroll
+            for (unsigned mi = 0; mi < 2U; ++mi) {
+                const std::uint16_t* xp = xs + (mi * 16U + g) * LD + kk + 2U * t;
+                const unsigned a0 = u32(xp), a1 = u32(xp + 8U * LD), a2 = u32(xp + 8), a3 = u32(xp + 8U * LD + 8);
+#pragma unroll
+                for (unsigned ni = 0; ni < 2U; ++ni) ::strix::cuda::core::ptx::mma_bf16(acc[mi][ni], a0, a1, a2, a3, b[ni][0], b[ni][1]);
+            }
+        }
+    }
     const unsigned out_stride = job.out_stride ? job.out_stride : job.count;
 #pragma unroll
-    for (unsigned i = 0; i < 4U; ++i) {
-        const unsigned r = row + (i / 2U) * 8U, o = out + 2U * t + i % 2U;
-        if (r < rows && o < job.count) job.out[std::size_t{r} * out_stride + o] = value[i];
-    }
+    for (unsigned mi = 0; mi < 2U; ++mi)
+#pragma unroll
+        for (unsigned ni = 0; ni < 2U; ++ni)
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                const unsigned r = r0 + mi * 16U + g + (i / 2U) * 8U, o = o0 + warp * 16U + ni * 8U + 2U * t + i % 2U;
+                if (r < rows && o < job.count) job.out[std::size_t{r} * out_stride + o] = acc[mi][ni][i];
+            }
 }
 template <class Job>
 cudaError_t launch_lane_dot_bf16_tensor(const Job& job, unsigned rows, cudaStream_t stream) {
-    if (!rows || !job.count || !job.width || job.width % 16U != 0U || !job.weight || !job.x || !job.out)
+    const unsigned stride = job.x_stride ? job.x_stride : job.width;
+    if (!rows || !job.count || !job.width || job.width % 32U != 0U || stride % 4U != 0U || !job.weight || !job.x || !job.out ||
+        (reinterpret_cast<std::uintptr_t>(job.x) & 15U) != 0U || (reinterpret_cast<std::uintptr_t>(job.weight) & 15U) != 0U)
         return cudaErrorInvalidValue;
-    const dim3 grid(1U + (rows - 1U) / 16U, 1U + (job.count - 1U) / 32U);
+    const dim3 grid(1U + (rows - 1U) / 32U, 1U + (job.count - 1U) / 64U);
+    if (grid.y > 65535U) return cudaErrorInvalidConfiguration;
     lane_dot_bf16_tensor<<<grid, 128, 0, stream>>>(job, rows);
     return cudaGetLastError();
 }

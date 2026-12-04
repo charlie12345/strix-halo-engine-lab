@@ -548,10 +548,11 @@ inline bool plan_bf16_image_call(unsigned input_width, unsigned rows, std::span<
     if (plan_image_routes<kGroupMax>(kImageRoutePolicy, input_width, rows, projections, max_outputs, routes,
                                      wmma_group, image_tile))
         return true;
-    // The measured plan keeps the FP32 rows: the switch takes the K32 image tile at this height instead.
+    // The measured plan keeps the FP32 rows: the switch takes the image routes at this height instead.
     return image_tile_all_rows_enabled() &&
-           plan_image_tile_routes<kGroupMax>(source, kImageTileMinRows, kImageTilePassColumns, input_width, rows,
-                                             projections, routes, wmma_group, image_tile);
+           plan_image_tile_routes<kGroupMax>(kImageRoutePolicy, source, kImageTileMinRows, kImageTilePassColumns,
+                                             input_width, rows, projections, max_outputs, routes, wmma_group,
+                                             image_tile);
 }
 
 // The image (rows x input_width u16) is written before the first projection launch and read by the last one: its bytes

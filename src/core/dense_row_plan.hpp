@@ -313,17 +313,37 @@ bool plan_image_routes(const ImageRoutePolicy& policy, unsigned input_width, uns
 // more traffic) or its producer, which stores the image itself (no pass to pay for).
 enum class ImageSource : unsigned char { pass, producer };
 
-// The K32 image tile at every height (placement only: the image tile stores the bits the FP32 tile stores for the rows
-// whose BF16 operand image it reads). For a call the measured plan (plan_image_routes) keeps on its FP32 rows: inside
-// each group group_admits accepts, every projection image_admits accepts takes ImageRoute::image, never the packed
-// schedule (its calibration is per height); the rest keep fp32_rows. Taken only from min_rows rows (the height from
-// which the incumbent runs the full 128-row tile, so the image tile has the incumbent's grid) and, for an image pass,
-// only with at least pass_columns image-routed columns (the pass costs rows x K x 6 bytes; the tile saves a share of
-// every whole tile's FP32-route time, both scaling with rows x K). Returns false, every route fp32_rows, otherwise.
+// Whether the packed schedule takes one projection at any height (its shape rules without the measured-shape table):
+// whole tiles within max_outputs, K a multiple of the stage, 16-byte aligned weights, a row pitch of whole 16-byte
+// units no shorter than the row, all addresses representable.
+constexpr bool image_packed_shape(const ImageRoutePolicy& policy, unsigned input_width, unsigned rows,
+                                  const Bf16RowProjection& projection, unsigned max_outputs) noexcept {
+    const auto natural = std::size_t{input_width} * sizeof(std::uint16_t);
+    const auto pitch = projection.row_bytes != 0U ? projection.row_bytes : natural;
+    return policy.k_step != 0U && policy.tile_columns != 0U && rows != 0U && input_width % policy.k_step == 0U &&
+           projection.weights && projection.output && projection.outputs != 0U && projection.outputs <= max_outputs &&
+           projection.outputs <= std::numeric_limits<std::size_t>::max() / sizeof(float) / rows &&
+           projection.outputs % policy.tile_columns == 0U && pitch >= natural && pitch % 16U == 0U &&
+           projection.outputs <= std::numeric_limits<std::size_t>::max() / pitch &&
+           reinterpret_cast<std::uintptr_t>(projection.weights) % 16U == 0U;
+}
+
+// The image routes at every height (placement only: the image tile and the packed schedule store the bits the FP32
+// tile stores for the rows whose BF16 operand image they read). For a call the measured plan (plan_image_routes) keeps
+// on its FP32 rows: inside each group group_admits accepts, a projection image_admits accepts takes the K32 image tile
+// (the incumbent's 20 KB CTA and grid; the K64 packed CTA needs 36 KB of LDS, and its speed is measured only from
+// 4,096 rows), a pitched one the packed schedule where image_packed_shape admits it (launched one projection at a
+// time: no listed group is measured at this height), the rest keep fp32_rows. Taken only from min_rows rows (the
+// height from which the incumbent runs the full 128-row tile, so the image routes have the incumbent's grid) and, for
+// an image pass, only with at least pass_columns routed columns (the pass costs rows x K x 6 bytes; the routes save a
+// share of every whole tile's FP32-route time, both scaling with rows x K). Returns false, every route fp32_rows,
+// otherwise.
 template <std::size_t GroupMax, class GroupAdmits, class ImageAdmits>
-bool plan_image_tile_routes(ImageSource source, unsigned min_rows, std::size_t pass_columns, unsigned input_width,
-                            unsigned rows, std::span<const Bf16RowProjection> projections, std::span<ImageRoute> routes,
-                            const GroupAdmits& group_admits, const ImageAdmits& image_admits) {
+bool plan_image_tile_routes(const ImageRoutePolicy& policy, ImageSource source, unsigned min_rows,
+                            std::size_t pass_columns, unsigned input_width, unsigned rows,
+                            std::span<const Bf16RowProjection> projections, unsigned max_outputs,
+                            std::span<ImageRoute> routes, const GroupAdmits& group_admits,
+                            const ImageAdmits& image_admits) {
     static_assert(GroupMax > 0);
     if (routes.size() < projections.size()) return false;
     std::fill_n(routes.begin(), projections.size(), ImageRoute::fp32_rows);
@@ -333,8 +353,9 @@ bool plan_image_tile_routes(ImageSource source, unsigned min_rows, std::size_t p
         const auto group = projections.subspan(first, std::min(projections.size() - first, GroupMax));
         if (!group_admits(group)) continue;
         for (std::size_t p = first; p < first + group.size(); ++p) {
-            if (!image_admits(projections[p])) continue;
-            routes[p] = ImageRoute::image;
+            if (image_admits(projections[p])) routes[p] = ImageRoute::image;
+            else if (image_packed_shape(policy, input_width, rows, projections[p], max_outputs)) routes[p] = ImageRoute::packed;
+            else continue;
             columns += projections[p].outputs;
         }
     }

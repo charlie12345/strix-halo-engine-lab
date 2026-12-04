@@ -643,6 +643,106 @@ void fused_verify_rows(std::mt19937& rng) {
     CK(cudaFree(dw));
 }
 
+// Output-major raster form (STRIX_CUDA_HEAD_RASTER) vs the tile-4 incumbent of the same entry: every pitch slot
+// bitwise (live logits and the unwritten padding sentinel), even (two outputs per warp) and odd (one) vocabularies,
+// rows on and off a 16-row tile edge, and below the raster threshold (both calls take the incumbent).
+void raster_head_rows(std::mt19937& rng) {
+    constexpr unsigned width = 2304U, pitch = 1064U, max_rows = 512U;
+    constexpr float cap = 30.0F;
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint16_t> weights(std::size_t{pitch} * width);
+    std::vector<float> input(std::size_t{max_rows} * width);
+    for (auto& value : weights) value = to_bf16(normal(rng));
+    for (auto& value : input) value = normal(rng);
+    auto* dw = device_alloc<std::uint16_t>(weights.size());
+    auto* dx = device_alloc<float>(input.size());
+    auto* tile4 = device_alloc<float>(std::size_t{max_rows} * pitch);
+    auto* raster = device_alloc<float>(std::size_t{max_rows} * pitch);
+    CK(cudaMemcpy(dw, weights.data(), weights.size() * sizeof(weights[0]), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, input.data(), input.size() * sizeof(input[0]), cudaMemcpyHostToDevice));
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::vector<float> want(std::size_t{max_rows} * pitch), got(want.size());
+    for (const unsigned vocab : {1062U, 1061U})
+        for (const unsigned rows : {31U, 32U, 33U, 47U, 64U, 100U, 512U}) {
+            const std::size_t bytes = std::size_t{rows} * pitch * sizeof(float);
+            CK(cudaMemsetAsync(tile4, 0x7f, bytes, stream));
+            CK(cudaMemsetAsync(raster, 0x7f, bytes, stream));
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, tile4, width, vocab, rows, pitch, cap, stream, false));
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, raster, width, vocab, rows, pitch, cap, stream, true));
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaMemcpy(want.data(), tile4, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(got.data(), raster, bytes, cudaMemcpyDeviceToHost));
+            const bool same = std::memcmp(want.data(), got.data(), bytes) == 0;
+            if (!same) ++failures;
+            std::printf("%s raster head vocab=%u rows=%u (all pitch slots bitwise incl. unwritten padding)\n",
+                        same ? "PASS" : "FAIL", vocab, rows);
+        }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(raster));
+    CK(cudaFree(tile4));
+    CK(cudaFree(dx));
+    CK(cudaFree(dw));
+}
+
+// Informational: Inkling 2 Mini head shape (200,058 x 2,304 BF16, pitch 200,064) at 64/128/256/512 rows, tile-4 vs
+// raster, event time of 10 launches after one warm launch, and a bitwise check of the live logits. --raster-bench.
+void raster_bench() {
+    constexpr unsigned vocab = 200058U, pitch = 200064U, width = 2304U, max_rows = 512U, iterations = 10U;
+    constexpr float cap = 30.0F;
+    std::mt19937 rng(97U);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint16_t> w(std::size_t{pitch} * width);
+    constexpr unsigned distinct = 1024U;
+    for (std::size_t i = 0; i < std::size_t{distinct} * width; ++i) w[i] = to_bf16(0.02F * normal(rng));
+    for (unsigned r = distinct; r < pitch; ++r)
+        std::copy_n(w.data() + std::size_t{r % distinct} * width, width, w.data() + std::size_t{r} * width);
+    std::vector<float> x(std::size_t{max_rows} * width);
+    for (auto& v : x) v = normal(rng);
+    auto* dw = device_alloc<std::uint16_t>(w.size());
+    auto* dx = device_alloc<float>(x.size());
+    auto* a = device_alloc<float>(std::size_t{max_rows} * pitch);
+    auto* b = device_alloc<float>(std::size_t{max_rows} * pitch);
+    CK(cudaMemcpy(dw, w.data(), w.size() * 2U, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dx, x.data(), x.size() * 4U, cudaMemcpyHostToDevice));
+    w = {};
+    cudaStream_t stream{};
+    CK(cudaStreamCreate(&stream));
+    cudaEvent_t start{}, stop{};
+    CK(cudaEventCreate(&start));
+    CK(cudaEventCreate(&stop));
+    for (const unsigned rows : {64U, 128U, 256U, 512U}) {
+        float ms[2]{};
+        for (int form = 0; form < 2; ++form) {
+            float* out = form == 0 ? a : b;
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, out, width, vocab, rows, pitch, cap, stream, form == 1));
+            CK(cudaEventRecord(start, stream));
+            for (unsigned i = 0; i < iterations; ++i)
+                CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, out, width, vocab, rows, pitch, cap, stream, form == 1));
+            CK(cudaEventRecord(stop, stream));
+            CK(cudaEventSynchronize(stop));
+            CK(cudaEventElapsedTime(&ms[form], start, stop));
+            ms[form] /= static_cast<float>(iterations);
+        }
+        std::vector<float> ha(std::size_t{rows} * pitch), hb(ha.size());
+        CK(cudaMemcpy(ha.data(), a, ha.size() * 4U, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hb.data(), b, hb.size() * 4U, cudaMemcpyDeviceToHost));
+        bool same = true;
+        for (unsigned r = 0; r < rows && same; ++r)
+            same = std::memcmp(ha.data() + std::size_t{r} * pitch, hb.data() + std::size_t{r} * pitch, vocab * 4U) == 0;
+        if (!same) ++failures;
+        std::printf("raster-bench rows=%u tile4_ms=%.3f raster_ms=%.3f ratio=%.3f bitwise=%s\n", rows, ms[0], ms[1],
+                    ms[1] / ms[0], same ? "PASS" : "FAIL");
+    }
+    CK(cudaEventDestroy(stop));
+    CK(cudaEventDestroy(start));
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(b));
+    CK(cudaFree(a));
+    CK(cudaFree(dx));
+    CK(cudaFree(dw));
+}
+
 bool run_tests() {
     for (const float cap : {30.0F, 15.0F, 50.0F}) monotone(cap);
     std::mt19937 rng(1234U);
@@ -656,6 +756,7 @@ bool run_tests() {
     for (const unsigned lanes : {33U, 64U}) lanes_case(lanes, 2304U, 8U, rng);
     lanes_case(5U, 512U, 8U, rng);
     fused_verify_rows(rng);
+    raster_head_rows(rng);
     return failures == 0;
 }
 
@@ -827,8 +928,11 @@ void bench() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--pdl-witness") == 0) return screened_pdl_witness();
-    bool want_bench = false;
-    for (int i = 1; i < argc; ++i) want_bench = want_bench || std::strcmp(argv[i], "--bench") == 0;
+    bool want_bench = false, want_raster_bench = false;
+    for (int i = 1; i < argc; ++i) {
+        want_bench = want_bench || std::strcmp(argv[i], "--bench") == 0;
+        want_raster_bench = want_raster_bench || std::strcmp(argv[i], "--raster-bench") == 0;
+    }
     const bool passed = run_tests();
     if (!passed) {
         std::fprintf(stderr, "screened_head_cuda: %d failure(s)%s\n", failures,
@@ -836,6 +940,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("screened_head_cuda: tests PASS\n");
+    if (want_raster_bench) {
+        raster_bench();
+        if (failures != 0) {
+            std::fprintf(stderr, "screened_head_cuda: raster bench identity failure\n");
+            return 1;
+        }
+    }
     if (want_bench) {
         bench();
         if (failures != 0) {

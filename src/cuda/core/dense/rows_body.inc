@@ -2,6 +2,8 @@
     pdl_trigger();
 #ifdef STRIX_DENSE_MAPPED  // mapped-rows trait (screened head pass 2): the includer loops over groups and maps them to rows
     const std::uint32_t g = STRIX_DENSE_MAPPED_GROUP;
+#elif defined(STRIX_DENSE_BLOCK_GROUP)  // raster trait (output-major head): the includer maps the linear block id
+    const std::uint32_t g = (STRIX_DENSE_BLOCK_GROUP) * kWarpsPerBlock + (threadIdx.x >> 5);
 #else
     const std::uint32_t g = blockIdx.x * kWarpsPerBlock + (threadIdx.x >> 5);  // warp group: ORO consecutive output rows
 #endif
@@ -39,7 +41,11 @@
 #endif
     if constexpr (RowGrid) {
         static_assert(!FUSED);
+#ifdef STRIX_DENSE_BLOCK_TILE
+        const std::uint32_t first = (STRIX_DENSE_BLOCK_TILE) * R;
+#else
         const std::uint32_t first = blockIdx.y * R;
+#endif
         x += static_cast<std::size_t>(first) * in;
         y += static_cast<std::size_t>(first) * output_pitch;
         rows = min(static_cast<std::uint32_t>(R), rows - first);

@@ -4,6 +4,7 @@
 #include "strix/cuda_core/dense.hpp"
 #include "strix/cuda_core/nvfp4.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/head_raster.hpp"
 
 #include "../resident_tail.cuh"
 #include "../step_rows.cuh"
@@ -169,6 +170,33 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 #undef STRIX_DENSE_STORE
 #undef STRIX_DENSE_OUTPUT_PITCH
 }
+
+// Raster trait of the same family (decode_geometry::head_raster, STRIX_CUDA_HEAD_RASTER): R rows per CTA, ORO outputs
+// per warp, and the linear block id split as (output block = id / tiles, row tile = id % tiles), so the row tiles of
+// one output block run back to back and read its weight block through L2 (the tile-4 grid above re-streams the whole
+// head for every 4 rows). The identical rows_body.inc and dot_bf16 keep each (output, row) on its one-row chain:
+// stored bits equal the tile-4 form. Padding is never written.
+template <int R, int ORO>
+__global__ void __launch_bounds__(kWarpsPerBlock * 32)
+    dense_bf16_fp32_softcap_raster(MultiArgs ma, const float* x, std::uint32_t in, std::uint32_t rows,
+                                   std::uint32_t pitch, float cap, std::uint32_t tiles) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr bool FUSED = false, RowGrid = true;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+    const Bf16Store<Bf16Fp32Store::softcap> store{cap};
+    const std::uint32_t raster_group = blockIdx.x / tiles, raster_tile = blockIdx.x % tiles;  // = raster_block()
+#define STRIX_DENSE_BLOCK_GROUP raster_group
+#define STRIX_DENSE_BLOCK_TILE raster_tile
+#define STRIX_DENSE_OUTPUT_PITCH pitch
+#define STRIX_DENSE_STORE(value) store(value)
+#include "rows_body.inc"
+#undef STRIX_DENSE_STORE
+#undef STRIX_DENSE_OUTPUT_PITCH
+#undef STRIX_DENSE_BLOCK_TILE
+#undef STRIX_DENSE_BLOCK_GROUP
+}
+static_assert(device::decode_geometry::head_raster_rows == 16U, "raster instances below are R = 16");
 
 // Mapped-rows trait of the same R=1 family (screened greedy head, pass 2): the identical rows_body.inc, so every output
 // runs the incumbent instruction sequence (bf16 chunk loads, the documented mac order, warp_sum_xor, Bf16Store); only the
@@ -365,6 +393,14 @@ cudaError_t dense_bf16_fp32_r1_epilogue(const std::uint16_t* weights, const floa
 cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
                                        unsigned in, unsigned out, unsigned rows, unsigned pitch, float cap,
                                        cudaStream_t stream) {
+    serve::report_head_raster_once(device::decode_geometry::head_raster_rows, device::decode_geometry::head_raster_min_rows);
+    return dense_bf16_fp32_softcap_rows(weights, input, output, in, out, rows, pitch, cap, stream,
+                                        serve::head_raster_enabled());
+}
+
+cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const float* input, float* output,
+                                       unsigned in, unsigned out, unsigned rows, unsigned pitch, float cap,
+                                       cudaStream_t stream, bool raster) {
     constexpr unsigned tile = kSoftcapRowTile;
     if (!weights || !input || !output || in == 0U || in % 8U != 0U || out == 0U || pitch < out ||
         rows == 0U || rows > 65535U * tile || !(cap > 0.0F) || !std::isfinite(cap))
@@ -389,6 +425,17 @@ cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const flo
     }
     if (reinterpret_cast<std::uintptr_t>(weights) % 16U != 0U || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U)
         return cudaErrorInvalidValue;
+    if (const auto plan = device::decode_geometry::head_raster(out, rows); raster && plan.active()) {
+        // Row tiles of one output block reuse its weight block from L2: keep the default cache policy (a hint only).
+        args.stream_weights = false;
+        for (auto& end : args.row_end) end = plan.warp_groups(out);
+        const auto raster = device::decode_geometry::dense_fma_raster(plan);
+        if (plan.outputs_per_warp == 2U)
+            return launch_pdl(dense_bf16_fp32_softcap_raster<16, 2>, raster.grid<dim3>(), raster.block<dim3>(), stream,
+                              args, input, in, rows, pitch, cap, plan.tiles);
+        return launch_pdl(dense_bf16_fp32_softcap_raster<16, 1>, raster.grid<dim3>(), raster.block<dim3>(), stream,
+                          args, input, in, rows, pitch, cap, plan.tiles);
+    }
     const auto geometry = device::decode_geometry::dense_fma(out, 1U + (rows - 1U) / tile);
     return launch_pdl(dense_bf16_fp32_softcap_batch, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       args, input, in, rows, pitch, cap);

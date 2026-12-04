@@ -285,8 +285,8 @@ inline constexpr ImageRoutePolicy kImageRoutePolicy{kPackedImageMinRows, f16_til
                                                     f16_tile_gemm::kBN, 16U * f16_tile_gemm::kBN, kPackedImageMaxRows,
                                                     kImageShapeRows, kImageGroupRows};
 
-// The K32 image tile at every height (dense_row_plan plan_image_tile_routes), STRIX_HIP_BF16_IMAGE_ALL_ROWS=1, default
-// off. A call the measured plan keeps on its FP32 rows reads its BF16 operand image on the K32 image tile instead (the
+// The K32 image tile at every height (dense_row_plan plan_image_tile_routes), STRIX_HIP_BF16_IMAGE_ALL_ROWS (=0 disables), default
+// ON (EXACT, measured 12-04: prefill -6..-16 %, C32 +4.3 %, C64 +1.7 %, C1 tie). A call the measured plan keeps on its FP32 rows reads its BF16 operand image on the K32 image tile instead (the
 // same CTA and grid, no in-tile FP32 -> BF16 staging: 94 vs 313 instructions per K32 stage of 16 WMMA, gfx1151 ISA),
 // from the height where the incumbent runs the 128-row tile. A producer-stored image needs no more; an image pass needs
 // kImageTilePassColumns image columns (break-even 16 tiles from the measured 0.150 / ~0.120 ms per tile and the
@@ -302,7 +302,7 @@ inline int& image_tile_all_rows_override() noexcept {
 inline bool image_tile_all_rows_enabled() {
     if (const int forced = image_tile_all_rows_override(); forced >= 0) return forced != 0;
     static const bool enabled = [] {
-        const bool on = env_flag_default_off("STRIX_HIP_BF16_IMAGE_ALL_ROWS");
+        const bool on = env_flag_default_on("STRIX_HIP_BF16_IMAGE_ALL_ROWS");
         std::fprintf(stderr, "strix-hip-bf16-image-all-rows/v1 enabled=%d min_rows=%u pass_columns=%zu class=exact\n",
                      on ? 1 : 0, kImageTileMinRows, kImageTilePassColumns);
         return on;

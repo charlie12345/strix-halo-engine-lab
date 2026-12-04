@@ -111,7 +111,7 @@ el decode normal, así que los ids no dependen del ancho vivo.
 ordinaria del cohorte servido: cada carril vivo de una ronda por lotes (dos o mas carriles) recibe 7 borradores en
 cada paso, limitados solo por los limites estructurales (filas de verificacion, filas fisicas por pasada, ventana,
 posiciones y tokens restantes de cada carril). Se omiten la puerta de coste medida, la tabla de precios de arranque,
-el selector de profundidad y el suelo de especulacion. Las rondas anchas siguen con `STRIX_SERVE_FIXED_ROUND`. El
+el selector de profundidad y el suelo de especulacion. Las rondas anchas siguen con `STRIX_SERVE_FIXED_ROUND`; EXACT conserva su forma de ronda. El
 arranque imprime `strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=<0|1>
 round_proposer=<0|1>`; las rondas estables muestran `reason=fixed-depth` en `strix-lane-cost/v1`. Solo planificacion:
 los tokens generados son los del modelo objetivo.

@@ -181,10 +181,12 @@ struct FixedServeDepth {
     [[nodiscard]] static constexpr std::uint32_t offer(std::uint32_t max_draft, std::uint32_t structural) noexcept {
         return std::min({max_draft, depth, structural});
     }
-    // A fixed round needs a batched drafter, two or more lanes and the ordinary (not wide) route.
+    // A fixed round needs a batched drafter, two or more lanes and the ordinary (not wide) route. EXACT keeps its
+    // round shape.
     [[nodiscard]] static constexpr bool applies(bool on, bool startup_trial, bool wide_round, bool adaptive,
-                                                bool batch_speculate, std::uint32_t width) noexcept {
-        return on && !startup_trial && !wide_round && adaptive && batch_speculate && width > 1U;
+                                                bool batch_speculate, std::uint32_t width,
+                                                bool exact_schedule = false) noexcept {
+        return on && !exact_schedule && !startup_trial && !wide_round && adaptive && batch_speculate && width > 1U;
     }
     [[nodiscard]] static std::string receipt(bool on, bool served_block, bool round_proposer) {
         return std::string("strix-fixed-depth/v1 fixed_depth=") + (on ? "on" : "off") +

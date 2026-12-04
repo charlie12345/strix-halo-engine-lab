@@ -138,7 +138,7 @@ Today only Inkling binds the switch; the bound state is process-wide (one tier p
 round: every live lane of a batched round (two or more lanes) is offered 7 drafts every step, capped only by the
 structural limits (verify rows, physical pass rows, each lane's window, positions and remaining tokens). The
 measured lane-cost gate, the startup price table, the round depth chooser and the speculation floor are bypassed.
-Wide rounds keep `STRIX_SERVE_FIXED_ROUND`. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
+Wide rounds keep `STRIX_SERVE_FIXED_ROUND`; EXACT keeps its round shape. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
 cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
 in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
 

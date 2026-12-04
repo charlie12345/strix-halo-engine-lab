@@ -2,6 +2,7 @@
 // maximum capped by K and by the structural round limit only, the switch applies only to batched ordinary rounds,
 // and the startup receipt names the switch, the depth and served_block.
 #include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 
 #include <cstdio>
 #include <string>
@@ -31,7 +32,8 @@ int main() {
     require(FixedServeDepth::offer(7U, 0U) == 0U, "no structural room stays plain");
     // C64 / C8 settled cohorts (512 / 64 verify rows): every lane is offered 7.
     for (const unsigned width : {8U, 64U})
-        require(FixedServeDepth::offer(7U, (width * 8U) / width - 1U) == 7U, "C8/C64 full window");
+        require(FixedServeDepth::offer(7U, strix::spec::round_depth_limit(width, width * 8U, width * 8U)) == 7U,
+                "C8/C64 full window");
     // Applies only with the switch, outside the startup trial, on the ordinary batched route of two or more lanes.
     require(FixedServeDepth::applies(true, false, false, true, true, 8U), "applies C8");
     require(FixedServeDepth::applies(true, false, false, true, true, 64U), "applies C64");
@@ -41,6 +43,7 @@ int main() {
     require(!FixedServeDepth::applies(true, false, false, false, true, 64U), "non-adaptive round untouched");
     require(!FixedServeDepth::applies(true, false, false, true, false, 64U), "no batched drafter");
     require(!FixedServeDepth::applies(true, false, false, true, true, 1U), "C1 keeps the singleton route");
+    require(!FixedServeDepth::applies(true, false, false, true, true, 64U, true), "EXACT keeps its round shape");
     // Receipt.
     const auto on = FixedServeDepth::receipt(true, true, true);
     require(on == "strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=1 "

@@ -457,7 +457,7 @@ struct LanePriceSample {
 };
 
 template<class Trial>
-LanePriceSample warm_lane_price(const LaneCalibrationBudget& budget, Trial&& trial) {
+LanePriceSample warm_lane_price(const LaneCalibrationBudget&, Trial&& trial) {
     LanePriceSample sample;
     // Stages run whole: the budget is read only before a stage starts (callers), so a published table always holds
     // the same fixed sample counts (no wall-clock-dependent partial table).

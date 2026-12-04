@@ -431,7 +431,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     (void)heads;
     namespace dense = attn_core::dense;
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
-        0U, window, 0U, true, {}, {}};
+        0U, window, 0U, true, {}, {}, 0U};
     const auto status = row_window
         ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions, caches)
         : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions, caches);

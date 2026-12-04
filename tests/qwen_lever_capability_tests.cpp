@@ -161,6 +161,54 @@ int main() try {
         auto stale = q4k; stale.layout_identity ^= 1U;
         expect(!qwen_lever::capability(q4, stale, info, true).hyper_parallel, "stale layout identity refused");
     }
+    // 1b. STRIX_QWEN_LEVER_EXT on the real q4_k pack types (cluster1 GGUF header: hc down/up/inject all Q8_0; the
+    // measured receipt is "missing hc-typed: hc inject blk.0.hc_attn_inject.weight is not F32", digest 0001fff1).
+    {
+        PackTypes real; real.hc_inject = 8U;
+        const auto m = qwen_manifest(q4, real);
+        const auto off = qwen_lever::capability(q4, m, info, true);
+        expect(off.hyper_parallel && !off.hyper_typed && !off.hyper_q8_output && !off.hyper_lane_chain,
+            "Q8_0 inject without the extension: typed chain refused (the measured set)");
+        expect(off.first_missing.starts_with("hc-typed: hc inject") && off.first_missing.ends_with("is not F32"),
+            "unchanged refusal text without the extension: " + off.first_missing);
+        expect(!off.hyper_lane_projection && !off.moe_wave_rows, "extensions are never admitted unrequested");
+        expect((off.digest() >> 17U) == 0U, "no extension bit without the extension (digest unchanged)");
+        const auto all = qwen_lever::capability(q4, m, info, true, qwen_lever::parse_extensions("all"));
+        expect(all.hyper_typed && all.hyper_q8_output && all.hyper_lane_chain,
+            "hc-q8-inject: typed + Q8 output + lane-chain output admitted on Q8_0 inject");
+        expect(all.hyper_lane_projection && all.moe_wave_rows, "hc-lane-proj + moe-wave-rows admitted (Q4_K/Q5_1)");
+        expect(all.digest() == (off.digest() | 0xeU | (1U << 17U) | (1U << 18U)),
+            "digest bits: typed/q8-output/lane-chain + ext bits 17,18");
+        const auto r = qwen_lever::receipt(qwen_lever::Mode::exact, all);
+        expect(r.find("hc-lane-proj") != std::string::npos && r.find("moe-wave-rows") != std::string::npos &&
+            r.find("hc-typed") != std::string::npos, "receipt names the extension levers: " + r);
+        const auto proj_only = qwen_lever::capability(q4, m, info, true, qwen_lever::parse_extensions("hc-lane-proj"));
+        expect(!proj_only.hyper_lane_projection, "hc-lane-proj needs the typed projection (Q8_0 inject needs hc-q8-inject)");
+        const auto f32 = qwen_lever::capability(q4, q4k, info, true, qwen_lever::parse_extensions("hc-lane-proj"));
+        expect(f32.hyper_lane_projection, "hc-lane-proj alone on an F32-inject pack");
+        PackTypes q6 = real; q6.down = 14U;
+        expect(!qwen_lever::capability(q4, qwen_manifest(q4, q6), info, true,
+            qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q6_K down outside the wave set: refused");
+        PackTypes q8 = real; q8.gate_up = 8U; q8.down = 8U;
+        expect(qwen_lever::capability(q4, qwen_manifest(q4, q8), info, true,
+            qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q8_0 experts in the wave set");
+    }
+    {
+        const auto e = qwen_lever::parse_extensions("hc-q8-inject,moe-wave-rows");
+        expect(e.hc_q8_inject && !e.hc_lane_projection && e.moe_wave_rows, "ext list parse");
+        expect(!qwen_lever::parse_extensions(nullptr).any() && !qwen_lever::parse_extensions("").any() &&
+            !qwen_lever::parse_extensions("0").any() && !qwen_lever::parse_extensions("off").any(), "ext off forms");
+        for (const char* bad : {"hc-q8", "all,moe-wave-rows", "moe-wave-rows,", ",hc-lane-proj", "1"}) {
+            bool threw = false;
+            try { (void)qwen_lever::parse_extensions(bad); } catch (const std::invalid_argument&) { threw = true; }
+            expect(threw, std::string("ext value refused: ") + bad);
+        }
+        expect(qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 12U, 1U << 7U) &&
+            qwen_lever::moe_wave_rows_kinds((1U << 12U) | (1U << 13U), (1U << 12U) | (1U << 13U), (1U << 7U) | (1U << 8U)) &&
+            !qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 13U, 1U << 7U) &&
+            !qwen_lever::moe_wave_rows_kinds(1U << 14U, 1U << 14U, 1U << 7U) &&
+            !qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 12U, 0U), "wave kind masks");
+    }
     expect(!qwen_lever::parse_switch(nullptr) && !qwen_lever::parse_switch("") &&
         qwen_lever::parse_switch("0") == qwen_lever::Mode::off && qwen_lever::parse_switch("off") == qwen_lever::Mode::off &&
         qwen_lever::parse_switch("exact") == qwen_lever::Mode::exact && qwen_lever::parse_switch("fast") == qwen_lever::Mode::fast,

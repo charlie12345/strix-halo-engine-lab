@@ -17,6 +17,7 @@
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/wave_router_contract.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -39,6 +40,38 @@ enum class Mode : std::uint8_t { off, exact, fast };
     if (v == "exact" || v == "1") return Mode::exact;
     if (v == "fast") return Mode::fast;
     throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast (got '" + std::string(v) + "')");
+}
+// STRIX_QWEN_LEVER_EXT (default off, read once at startup like the switch above): EXACT extensions of the set, each
+// bitwise its incumbent path (device memcmp tests), applied only with the capability set (exact or fast):
+//   hc-q8-inject   typed HC projections also take a Q8_0 injection tensor (Qwen4 packs; the generic path decodes
+//                  the same Q8_0 block), which unlocks hc-typed, hc-q8-output and hc-lane-chain on those packs
+//   hc-lane-proj   HC down/inject projections as one ascending lane chain per output (typed projections only)
+//   moe-wave-rows  routed experts with one wave per output row (the 256 virtual leaves + tree of the block GEMV)
+// Value: 0/off/empty = none, all, or a comma list of the names. Anything else is a startup refusal.
+struct Extensions {
+    bool hc_q8_inject = false;
+    bool hc_lane_projection = false;
+    bool moe_wave_rows = false;
+    [[nodiscard]] bool any() const noexcept { return hc_q8_inject || hc_lane_projection || moe_wave_rows; }
+};
+[[nodiscard]] inline Extensions parse_extensions(const char* value) {
+    Extensions e;
+    if (value == nullptr) return e;
+    const std::string_view v(value);
+    if (v.empty() || v == "0" || v == "off") return e;
+    if (v == "all") return Extensions{true, true, true};
+    std::size_t begin = 0;
+    while (begin <= v.size()) {
+        const auto end = std::min(v.find(',', begin), v.size());
+        const auto name = v.substr(begin, end - begin);
+        if (name == "hc-q8-inject") e.hc_q8_inject = true;
+        else if (name == "hc-lane-proj") e.hc_lane_projection = true;
+        else if (name == "moe-wave-rows") e.moe_wave_rows = true;
+        else throw std::invalid_argument("STRIX_QWEN_LEVER_EXT must be 0, all or a comma list of hc-q8-inject, "
+            "hc-lane-proj, moe-wave-rows (got '" + std::string(v) + "')");
+        begin = end + 1U;
+    }
+    return e;
 }
 [[nodiscard]] constexpr std::string_view mode_name(Mode m) noexcept {
     return m == Mode::exact ? "exact" : m == Mode::fast ? "fast" : "off";
@@ -87,6 +120,9 @@ struct Capability {
     // slot-parallel Q5_1 down, batched activation.
     bool a8_gate_up = false;
     bool a8_q51_down = false;
+    // STRIX_QWEN_LEVER_EXT (Extensions): EXACT, admitted only when requested.
+    bool hyper_lane_projection = false;  // hc-lane-proj: typed, width % 256, rank <= 512
+    bool moe_wave_rows = false;          // moe-wave-rows: routed kinds in the wave set
     std::string first_missing;         // first lever the file cannot take, with the admission's reason
 
     [[nodiscard]] bool exact_complete() const noexcept {
@@ -98,7 +134,8 @@ struct Capability {
     [[nodiscard]] std::uint32_t digest() const noexcept {
         const bool bits[] = {hyper_parallel, hyper_typed, hyper_q8_output, hyper_lane_chain, router_parallel,
             router_wave, lm_head_q8, lm_head_wave8, gdn_input_q8, gdn_input_wave8, gdn_output_q8, gdn_output_wave8,
-            qsa_input_prefetch, qsa_output_wave8, shared_expert_prefetch, a8_gate_up, a8_q51_down};
+            qsa_input_prefetch, qsa_output_wave8, shared_expert_prefetch, a8_gate_up, a8_q51_down,
+            hyper_lane_projection, moe_wave_rows};
         std::uint32_t d = 0;
         for (std::uint32_t i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) d |= (bits[i] ? 1U : 0U) << i;
         return d;
@@ -112,9 +149,21 @@ struct Capability {
         add(gdn_input_wave8, "gdn-in-wave8"); add(gdn_output_q8, "gdn-out-q8"); add(gdn_output_wave8, "gdn-out-wave8");
         add(qsa_input_prefetch, "qsa-in-prefetch"); add(qsa_output_wave8, "qsa-out-wave8");
         add(shared_expert_prefetch, "shared-prefetch"); add(a8_gate_up, "a8-gate-up"); add(a8_q51_down, "a8-q51-down");
+        add(hyper_lane_projection, "hc-lane-proj"); add(moe_wave_rows, "moe-wave-rows");
         return s.empty() ? std::string("none") : s;
     }
 };
+
+// moe-wave-rows kind set as ggml-type bit masks over all trunk layers (mirrors wave_rows_kinds of the HIP launcher):
+// gate/up kinds in {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8,
+// Q5_K 13}. A layer whose own gate and up kinds differ keeps the incumbent launches (the launcher checks per layer).
+[[nodiscard]] constexpr bool moe_wave_rows_kinds(std::uint32_t gate_mask, std::uint32_t up_mask,
+    std::uint32_t down_mask) noexcept {
+    constexpr std::uint32_t gate_up_set = (1U << 12U) | (1U << 13U) | (1U << 8U);
+    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U);
+    return gate_mask != 0U && gate_mask == up_mask && (gate_mask & gate_up_set) == gate_mask && down_mask != 0U &&
+        (down_mask & down_set) == down_mask;
+}
 
 namespace detail {
 template <typename F>
@@ -137,7 +186,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
 
 // Trunk tensors only: the MTP layer (layer >= hidden_layers) has its own sidecar admission.
 [[nodiscard]] inline Capability capability(const ModelContract& model, const ModelManifest& manifest,
-    const gguf::FileInfo& info, bool has_a8_runtime) {
+    const gguf::FileInfo& info, bool has_a8_runtime, Extensions ext = {}) {
     Capability c;
     auto& miss = c.first_missing;
     if (const auto error = model.validate(); !error.empty()) {
@@ -163,8 +212,8 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
                 ++downs;
                 if (t.ggml_type != 8U) throw std::invalid_argument("hc down " + t.name + " is not Q8_0");
             }
-            if (detail::hc_tensor(t.name, "inject") && t.ggml_type != 0U)
-                throw std::invalid_argument("hc inject " + t.name + " is not F32");
+            if (detail::hc_tensor(t.name, "inject") && t.ggml_type != 0U && !(ext.hc_q8_inject && t.ggml_type == 8U))
+                throw std::invalid_argument("hc inject " + t.name + (ext.hc_q8_inject ? " is not F32 or Q8_0" : " is not F32"));
         }
         if (downs == 0) throw std::invalid_argument("no hc down tensor");
     }, miss, "hc-typed");
@@ -178,6 +227,22 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         HipModelResidencyPolicy policy;  // registered file mapping: the only residency the automatic profile admits
         (void)lane_chain_hyper_output_steps(model, manifest, policy);
     }, miss, "hc-lane-chain");
+    c.hyper_lane_projection = ext.hc_lane_projection && c.hyper_typed && detail::admits([&] {
+        if ((model.hidden_size * model.hc_count) % 256U) throw std::invalid_argument("hc width % 256");
+    }, miss, "hc-lane-proj");
+    c.moe_wave_rows = ext.moe_wave_rows && detail::admits([&] {
+        std::uint32_t gate = 0, up = 0, down = 0, layers = 0;
+        for (const auto& t : manifest.tensors) {
+            if (!trunk(t)) continue;
+            if (t.name.ends_with(".ffn_gate_exps.weight")) {
+                gate |= 1U << (t.ggml_type & 31U);
+                ++layers;
+            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= 1U << (t.ggml_type & 31U);
+            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= 1U << (t.ggml_type & 31U);
+        }
+        if (layers == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
+        if (!moe_wave_rows_kinds(gate, up, down)) throw std::invalid_argument("routed kinds outside the wave set");
+    }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
     c.router_parallel = detail::admits([&] {
         if (model.num_experts == 0 || model.num_experts > 512 || model.num_experts_per_token == 0 ||

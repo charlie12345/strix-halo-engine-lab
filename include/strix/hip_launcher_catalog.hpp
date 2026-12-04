@@ -31,6 +31,10 @@ struct HipLauncherCatalogConfig {
     bool prefetch_typed_hyper_rows = false;
     bool prefetch_q8_hyper_output = false;
     bool lane_chain_hyper_output = false;
+    // STRIX_QWEN_LEVER_EXT (qwen_lever::Extensions, default off; each bitwise its incumbent path).
+    bool hc_q8_injection = false;
+    bool hc_lane_chain_projection = false;
+    bool moe_wave_rows = false;
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
     bool splitk_hyper_projection_fp64 = false;

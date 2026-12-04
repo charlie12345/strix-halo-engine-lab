@@ -633,6 +633,87 @@ __global__ void selected_down_accumulate_kernel(
     }
 }
 
+// Virtual 256-leaf tree of core/gemv_tree.inc on one wave: leaf t = 8 * lane + j lives in partial[j] of `lane`.
+// The block tree adds scratch[t] += scratch[t + stride] for stride 128 .. 1; strides 128 .. 8 pair lanes at distance
+// 16 .. 1 with the same j (DPP shift-down), strides 4 .. 1 pair registers j and j + stride inside lane 0. Lane 0's
+// partial[0] then holds the incumbent block's scratch[0] bit for bit (same operands, same order).
+__device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32_t lane) {
+#pragma unroll
+    for(unsigned distance=16;distance>0;distance>>=1U) {
+#pragma unroll
+        for(unsigned j=0;j<8;++j) {
+            const auto neighbor=strix::qwen_dpp::down_tree32(partial[j], distance);
+            if(lane<distance) partial[j]+=neighbor;
+        }
+    }
+    if(lane==0U) {
+#pragma unroll
+        for(unsigned j=0;j<4;++j) partial[j]+=partial[j+4];
+#pragma unroll
+        for(unsigned j=0;j<2;++j) partial[j]+=partial[j+2];
+        partial[0]+=partial[1];
+    }
+}
+
+// moe-wave-rows (STRIX_QWEN_LEVER_EXT, default off): selected_projection_kernel with one wave per output row. Leaf
+// t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
+// same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight rows per 256-thread
+// block; blockIdx.y = 0 runs the gate tensor into output[0, width), 1 the up tensor into output[width, 2 width).
+template <typename Input, WeightKind Kind>
+__global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
+    const Input* input, const std::uint32_t* route_indices, std::uint32_t slot,
+    const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
+    std::uint32_t expert_count, float* output, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
+    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    if (out >= output_width) return;  // wave-uniform: complete waves leave together
+    const auto expert = route_indices[slot];
+    if (expert >= expert_count) return;
+    const void* weights = blockIdx.y == 0U ? gate : up;
+    const auto row = static_cast<std::uint64_t>(expert) * output_width + out;
+    float partial[8] = {};
+    for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto feature = chunk + 8U * lane + j;
+            if (feature < input_width)
+                partial[j] += load_activation(&input[feature]) * load_weight<Kind>(weights, input_width, row, feature);
+        }
+    }
+    virtual256_tree(partial, lane);
+    if (lane == 0U) output[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = partial[0];
+}
+
+// moe-wave-rows: selected_down_accumulate_kernel with one wave per output row (same leaves, tree and epilogue).
+template <typename Output, WeightKind Kind>
+__global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
+    const float* intermediate, const std::uint32_t* route_indices, const float* route_weights,
+    std::uint32_t slot, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
+    std::uint32_t expert_count, Output* output, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
+    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    if (out >= hidden_size) return;
+    const auto expert = route_indices[slot];
+    if (expert >= expert_count) return;
+    const auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+    float partial[8] = {};
+    for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto feature = chunk + 8U * lane + j;
+            if (feature < intermediate_size)
+                partial[j] += intermediate[feature] * load_weight<Kind>(weights, intermediate_size, row, feature);
+        }
+    }
+    virtual256_tree(partial, lane);
+    if (lane == 0U) {
+        const float current = load_activation(&output[out]);
+        store_activation(&output[out], current + partial[0] * route_weights[slot]);
+    }
+}
+
 bool contains(
     std::string_view text,
     std::string_view needle) {
@@ -870,6 +951,52 @@ void launch_down_by_kind(
         "HIP routed-expert down launch");
 }
 
+// moe-wave-rows kind set (ggml types): gate/up Q4_K, Q5_K or Q8_0 (one kind for both), down Q5_1, Q8_0 or Q5_K.
+// Other packs keep the incumbent launches (no new instantiation per kind).
+bool wave_rows_kinds(std::uint32_t gate, std::uint32_t up, std::uint32_t down) noexcept {
+    const auto gate_up_ok = gate == up && (gate == 12U || gate == 13U || gate == 8U);
+    return gate_up_ok && (down == 7U || down == 8U || down == 13U);
+}
+
+template <typename Input>
+void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t slot,
+    const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
+    std::uint32_t output_width, std::uint32_t experts, float* output, const std::uint32_t* status) {
+    const dim3 grid((output_width + 7U) / 8U, 2U);
+#define STRIX_WAVE_GATE_UP_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<Input, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+        hip_execution_stream(), input, routes, slot, reinterpret_cast<const void*>(gate.address), \
+        reinterpret_cast<const void*>(up.address), input_width, output_width, experts, output, status)
+    switch (kind) {
+    case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
+    case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
+    case WeightKind::q8_0: STRIX_WAVE_GATE_UP_CASE(q8_0); break;
+    default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
+    }
+#undef STRIX_WAVE_GATE_UP_CASE
+    check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
+}
+
+template <typename Output>
+void launch_wave_rows_down(WeightKind kind, const float* intermediate, const std::uint32_t* routes,
+    const float* route_weights, std::uint32_t slot, const RuntimeTensorBinding& weights,
+    std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, Output* output,
+    const std::uint32_t* status) {
+    const dim3 grid((hidden_size + 7U) / 8U);
+#define STRIX_WAVE_DOWN_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<Output, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+        hip_execution_stream(), intermediate, routes, route_weights, slot, reinterpret_cast<const void*>(weights.address), \
+        intermediate_size, hidden_size, experts, output, status)
+    switch (kind) {
+    case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
+    case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
+    case WeightKind::q5_k: STRIX_WAVE_DOWN_CASE(q5_k); break;
+    default: throw std::logic_error("moe-wave-rows down kind outside wave_rows_kinds");
+    }
+#undef STRIX_WAVE_DOWN_CASE
+    check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
+}
+
 __global__ void publish_deferred_moe_first_error(const std::uint32_t* local,
     std::uint32_t* record, std::uint32_t domain) {
     // One thread, one stream: completion of this node precedes the next layer's
@@ -919,7 +1046,22 @@ void launch_typed(
         config.expert_count, status, hip_graph_status());
     check_hip(hipGetLastError(), "validate routed-expert routes");
 
-    for (std::uint32_t slot = 0;
+    // moe-wave-rows: the same per-slot sequence (gate+up, activation, ordered down accumulate) on wave rows.
+    const bool wave_rows = config.wave_rows && !tensors.fused_gate_up &&
+        wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type);
+    for (std::uint32_t slot = 0; wave_rows && slot < config.top_k; ++slot) {
+        launch_wave_rows_gate_up(weight_kind(tensors.gate.manifest->ggml_type), input, routes, slot,
+            *tensors.gate.runtime, *tensors.up.runtime, config.hidden_size, config.intermediate_size,
+            config.expert_count, workspace, status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,
+            dim3((config.intermediate_size + kThreads - 1U) / kThreads), dim3(kThreads), 0, hip_execution_stream(),
+            workspace, config.intermediate_size, status);
+        check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
+        launch_wave_rows_down(weight_kind(tensors.down.manifest->ggml_type), workspace, routes, weights, slot,
+            *tensors.down.runtime, config.intermediate_size, config.hidden_size, config.expert_count,
+            accumulation, status);
+    }
+    for (std::uint32_t slot = 0; !wave_rows &&
          slot < config.top_k;
          ++slot) {
         if (tensors.fused_gate_up) {
@@ -1061,22 +1203,8 @@ __global__ void q51_grouped_virtual256_down_probe_kernel(const float* intermedia
                         load_weight<WeightKind::q5_1>(weights,intermediate_size,row,feature);
             }
         }
-#pragma unroll
-        for(unsigned distance=16;distance>0;distance>>=1U) {
-#pragma unroll
-            for(unsigned j=0;j<8;++j) {
-                const auto neighbor=strix::qwen_dpp::down_tree32(partial[j], distance);
-                if(lane<distance) partial[j]+=neighbor;
-            }
-        }
-        if(lane==0U) {
-#pragma unroll
-            for(unsigned j=0;j<4;++j) partial[j]+=partial[j+4];
-#pragma unroll
-            for(unsigned j=0;j<2;++j) partial[j]+=partial[j+2];
-            partial[0]+=partial[1];
-            current=current+partial[0]*route_weights[slot];
-        }
+        virtual256_tree(partial,lane);
+        if(lane==0U) current=current+partial[0]*route_weights[slot];
     }
     if(lane==0U) accumulation[out]=current;
 }
@@ -1107,22 +1235,8 @@ __global__ void q51_slot_parallel_dot_kernel(const float* intermediates,
                     load_weight<WeightKind::q5_1>(weights,intermediate_size,row,feature);
         }
     }
-#pragma unroll
-    for(unsigned distance=16;distance>0;distance>>=1U) {
-#pragma unroll
-        for(unsigned j=0;j<8;++j) {
-            const auto neighbor=strix::qwen_dpp::down_tree32(partial[j], distance);
-            if(lane<distance) partial[j]+=neighbor;
-        }
-    }
-    if(lane==0U) {
-#pragma unroll
-        for(unsigned j=0;j<4;++j) partial[j]+=partial[j+4];
-#pragma unroll
-        for(unsigned j=0;j<2;++j) partial[j]+=partial[j+2];
-        partial[0]+=partial[1];
-        rawdots[static_cast<std::uint64_t>(slot)*hidden_size+out]=partial[0];
-    }
+    virtual256_tree(partial,lane);
+    if(lane==0U) rawdots[static_cast<std::uint64_t>(slot)*hidden_size+out]=partial[0];
 }
 
 __global__ void q51_slot_parallel_merge_kernel(const float* rawdots,
@@ -1800,6 +1914,7 @@ std::uint64_t implementation_identity(
         hash,
         static_cast<std::uint64_t>(
             config.activation));
+    if (config.wave_rows) hash_u64(hash,0x5741564552305731ULL);
     if (config.q4k_a8g32_gate_up) hash_u64(hash,0x51344b4138473332ULL);
     if (config.grouped_exact_q51_down) hash_u64(hash,0x5135314752505631ULL);
     if (config.q51_slot_parallel_down) hash_u64(hash,0x5135315350415231ULL);

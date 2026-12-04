@@ -377,6 +377,12 @@ struct Options {
     OptimizationProfile optimization_profile = OptimizationProfile::automatic;
     // STRIX_QWEN_LEVER_CAPABILITY read once by parse_options (nullopt = the tier decides; off = tester's off switch).
     std::optional<qwen_lever::Mode> lever_capability;
+    // STRIX_QWEN_LEVER_EXT read once by parse_options (default none); the resolver turns the admitted ones into the
+    // three switches below (EXACT, bitwise their incumbent paths).
+    qwen_lever::Extensions lever_ext;
+    bool hc_q8_injection = false;
+    bool hc_lane_chain_projection = false;
+    bool moe_wave_rows = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
@@ -4282,6 +4288,7 @@ inline Options parse_options(
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
+    options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4327,7 +4334,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
-    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime);
+    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
     result.capability_receipt = qwen_lever::receipt(mode, cap);
     if (!cap.hyper_parallel || !cap.router_parallel) {
         result.reason = "capability-not-admitted";
@@ -4343,6 +4350,9 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.prefetch_typed_hyper_rows = cap.hyper_typed;
     options.prefetch_q8_hyper_output = cap.hyper_q8_output;
     options.lane_chain_hyper_output = cap.hyper_lane_chain;
+    options.hc_q8_injection = options.lever_ext.hc_q8_inject && cap.hyper_typed;
+    options.hc_lane_chain_projection = cap.hyper_lane_projection;
+    options.moe_wave_rows = cap.moe_wave_rows;
     options.parallel_moe_router = true;
     options.deferred_moe_status = true;
     if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;

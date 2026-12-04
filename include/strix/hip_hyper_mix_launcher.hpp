@@ -45,6 +45,11 @@ struct HipHyperMixLauncherConfig {
     bool prefetch_rows = false;
     bool prefetch_q8_output = false;
     bool lane_chain_output = false;
+    // STRIX_QWEN_LEVER_EXT (default off), both bitwise the generic staged path: q8_injection admits a Q8_0 injection
+    // tensor in the typed projections (typed_projection_weight<8>, the down decode); lane_chain_projection runs each
+    // projection output as one ascending lane chain (lane_chain_hyper_projection_kernel, typed only).
+    bool q8_injection = false;
+    bool lane_chain_projection = false;
     // Experimental integration, selected only by a diagnostic host driver.
     bool splitk_projection = false;
     bool splitk_projection_fp64 = false;
@@ -73,7 +78,7 @@ make_hip_hyper_mix_launcher(
 
 // Validates every compiled mixer before the first typed launch or capture.
 void preflight_typed_hyper_projection_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources& resources);
+    const ExecutionRuntimeResources& resources, bool q8_injection = false);
 
 void preflight_q8_hyper_output_model(const CompiledSerialExecution& compiled,
     const ExecutionRuntimeResources& resources, const HipHyperMixLauncherConfig& config);

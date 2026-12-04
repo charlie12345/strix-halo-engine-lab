@@ -248,6 +248,18 @@ moe_experts_config(
     return config;
 }
 
+// STRIX_QWEN_LEVER_EXT (qwen_lever::Extensions): one place applies the catalog's extension flags to the launcher
+// configs, for the registered variants and for the bundles alike (same kernel ids, same implementation identities).
+HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLauncherCatalogConfig& catalog) {
+    hyper.q8_injection = catalog.hc_q8_injection;
+    hyper.lane_chain_projection = catalog.hc_lane_chain_projection;
+    return hyper;
+}
+HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
+    experts.wave_rows = catalog.moe_wave_rows;
+    return experts;
+}
+
 HipMoeRouteLauncherConfig
 moe_route_config(
     const ModelContract& model,
@@ -537,6 +549,7 @@ void register_complete_hip_kernel_catalog(
             model,
             config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
             config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm);
+    hyper_mix = with_ext(hyper_mix, config);
     register_hip_hyper_mix_kernel_variant(
         model,
         request,
@@ -556,10 +569,11 @@ void register_complete_hip_kernel_catalog(
         registry,
         qualification);
 
-    const auto moe_experts =
+    auto moe_experts =
         moe_experts_config(
             model,
             config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up);
+    moe_experts = with_ext(moe_experts, config);
     register_hip_moe_experts_kernel_variant(
         model,
         request,
@@ -622,20 +636,20 @@ HipLauncherCatalog::HipLauncherCatalog(
           embedding_config(
               model,
               config.activation, config.enable_device_graph_inputs)),
-      hyper_mix_(
+      hyper_mix_(with_ext(
           hyper_mix_config(
               model,
               config.activation, config.parallel_hyper_mix, config.staged_hyper_projections, config.fused_staged_hyper_mix, config.typed_hyper_projection, config.prefetch_typed_hyper_rows, config.prefetch_q8_hyper_output, config.lane_chain_hyper_output,
               config.splitk_hyper_projection, config.splitk_hyper_projection_fp64, config.prefetch_hc_projection_next_tile, config.arithmetic_stats, config.splitk_deferred_norm,
-              (config.fast_prefill_components & kFastPrefillHc) != 0U)),
+              (config.fast_prefill_components & kFastPrefillHc) != 0U), config)),
       moe_route_(
           moe_route_config(
               model,
               config.activation, config.parallel_moe_router, config.ranked_moe_router_topk, config.wave_moe_router_topk, config.wave_router_manifest_admission, config.staged_moe_router_logits)),
-      moe_experts_(
+      moe_experts_(with_ext(
           moe_experts_config(
               model,
-              config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up)),
+              config.activation, config.q4k_a8g32_gate_up, config.q4k_a8_stats, config.grouped_exact_q51_down, config.deferred_moe_status, config.batched_moe_activation, config.q51_slot_parallel_down, config.a8_down_q51, config.a8_down_q80, config.q5k_a8g32_gate_up), config)),
       lm_head_(
           lm_head_config(
               model,

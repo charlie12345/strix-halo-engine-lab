@@ -28,6 +28,10 @@ struct HipMoeExpertsLauncherConfig {
     bool grouped_exact_q51_down = false;
     bool q51_slot_parallel_down = false;
     bool deferred_moe_status = false;
+    // STRIX_QWEN_LEVER_EXT=moe-wave-rows (default off): the serial per-slot routed experts with one wave per output row
+    // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
+    // one launch. Kinds outside the wave set keep the incumbent launches.
+    bool wave_rows = false;
     std::shared_ptr<const HipSetupQuiescenceGuard> q4k_a8_quiescence;
     std::shared_ptr<moe_q4k_a8::RuntimeDispatchStats> q4k_a8_stats;
     // Explicit experimental arithmetic; defaults retain every original path.

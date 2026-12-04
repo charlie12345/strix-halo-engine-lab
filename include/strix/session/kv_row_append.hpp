@@ -7,6 +7,7 @@
 #include "strix/kv_storage.hpp"
 #include "strix/session/kv.hpp"
 #include "strix/session/kv_capacity.hpp"
+#include "strix/session/staged_commit_counters.hpp"
 
 #include <algorithm>
 #include <array>
@@ -872,6 +873,7 @@ public:
     void publish_resident_tape(unsigned keep) {
         if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
             throw std::invalid_argument("invalid resident taped prefix");
+        staged_commit_counters().count_resident_tape(keep, pending_->rows);
         committed_ += keep;
         pending_.reset();
     }
@@ -884,11 +886,14 @@ public:
         validate_staged_prefix(keep);
         const auto first = committed_;
         const bool replay_prefix = staged_prefix_needs_replay(keep);
+        staged_commit_counters().count(keep, pending_->rows, pending_->taped);
         try {
             if (copy_staged_prefix(backend, keep)) backend.finish();
             pending_.reset();
             if (replay_prefix) {
+                const auto replay_begin = std::chrono::steady_clock::now();
                 replay(keep);
+                staged_commit_counters().add_replay(std::chrono::steady_clock::now() - replay_begin);
                 if (committed_ != first + keep || staged())
                     throw std::logic_error("resident replay did not publish the requested prefix");
             } else {
@@ -948,6 +953,7 @@ public:
                         replay(state, prefix.tokens.first(kept));
                     });
                 } else {
+                    staged_commit_counters().count(prefix.keep, state.pending_->rows, state.pending_->taped);
                     state.committed_ += prefix.keep;
                     state.pending_.reset();
                 }

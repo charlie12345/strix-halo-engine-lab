@@ -348,6 +348,8 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
+    // Speculation ON at every width in FAST/TURBO: a priced plain drafts at the floor under the live loss guard.
+    config.speculation_floor = windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo);
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;

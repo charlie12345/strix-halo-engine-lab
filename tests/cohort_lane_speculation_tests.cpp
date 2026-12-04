@@ -17,6 +17,8 @@
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/speculation_grant.hpp"
+#include "strix/session/staged_commit_counters.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
@@ -2676,6 +2678,424 @@ void test_joint_failure() {
         check(result.error.empty() && result.ids == solo(result.id == a.id ? a : b), "slots are reusable after joint failure");
 }
 
+// rf_spec: the served speculation floor and its helpers (speculation_grant.hpp).
+void test_speculation_floor_resolver() {
+    for (const unsigned width : {2U, 4U, 8U, 16U, 32U, 64U}) {
+        check(speculation_floor({.width = width, .cap = 7U}) == kSpeculationFloorDepth,
+              "floor: FAST/TURBO drafts at every width, C" + std::to_string(width));
+        check(speculation_floor({.width = width, .cap = 1U}) == 1U, "floor: depth within the structural cap");
+    }
+    check(speculation_floor({.width = 1U, .cap = 7U}) == 0U, "floor: the singleton keeps its own chain policy");
+    check(speculation_floor({.width = 8U, .cap = 0U}) == 0U, "floor: a structural refusal stays plain");
+    check(speculation_floor({.exact_schedule = true, .width = 8U, .cap = 7U}) == 0U, "floor: EXACT keeps its schedule");
+    check(speculation_floor({.enabled = false, .width = 8U, .cap = 7U}) == 0U, "floor: switch 0 restores the price");
+    check(speculation_floor({.startup_trial = true, .width = 8U, .cap = 7U}) == 0U,
+          "floor: a startup trial runs the depth it prices");
+    // One statistic for every arm: the best warm round, plain and drafted alike.
+    check(keeps_round_price(1.0, 2.0) && !keeps_round_price(3.0, 2.0) && !keeps_round_price(2.0, 2.0),
+          "startup prices keep the best round on every arm");
+    struct Group { std::uint32_t rows; };
+    const std::array<Group, 5> groups{{{3U}, {3U}, {1U}, {3U}, {2U}}};
+    const std::array<std::uint32_t, 5> keep{1U, 3U, 1U, 0U, 1U};
+    check(partial_commit_lanes(keep, groups) == 2U, "partial commits: 0 < keep < rows only");
+    {
+        const ScopedEnv unset_plan("STRIX_SERVE_FIXED_COHORT_PLAN", nullptr);
+        const ScopedEnv unset_floor("STRIX_SERVE_SPEC_FLOOR", nullptr);
+        check(!fixed_cohort_plan_requested(), "defaults: no fixed cohort plan");
+        check(speculation_floor_enabled(true, false) && !speculation_floor_enabled(false, false),
+              "defaults: the floor follows the engine binding (Inkling binds it, the others do not)");
+        check(!speculation_floor_enabled(true, true), "defaults: EXACT never floors");
+    }
+    {
+        const ScopedEnv on("STRIX_SERVE_SPEC_FLOOR", "1");
+        check(speculation_floor_enabled(false, false) && !speculation_floor_enabled(false, true),
+              "switch 1: any engine opts in, EXACT still never floors");
+    }
+    {
+        const ScopedEnv off("STRIX_SERVE_SPEC_FLOOR", "0");
+        check(!speculation_floor_enabled(true, false), "switch 0: the binding engine keeps its price");
+    }
+    // A probe is never floored; only a plain decision is.
+    check(floors_depth_choice(0U, false, 1U), "floor: a plain decision drafts at the floor");
+    check(!floors_depth_choice(0U, true, 1U), "floor: the plain probe runs plain (arm 0 measured)");
+    check(!floors_depth_choice(2U, false, 1U) && !floors_depth_choice(0U, false, 0U),
+          "floor: a drafted choice or a refused floor is left alone");
+}
+
+// rf_spec2 P1-1: with the probe kept, the plain arm is measured and a cheaper deeper depth is chosen. Costs per round:
+// plain 10 ms (1 token/lane), d1 12 ms (+0.5 accepted), d2 12.5 ms (+1.2), d4 30 ms (+1.5): d2 has the best tok/ms.
+void test_speculation_floor_keeps_probe() {
+    spec::RoundDepth policy(4U, 4U);
+    const auto cost = [](std::uint32_t depth) {
+        switch (depth) {
+            case 0U: return std::pair{10.0, 0.0};
+            case 1U: return std::pair{12.0, 0.5};
+            case 2U: return std::pair{12.5, 1.2};
+            default: return std::pair{30.0, 1.5};
+        }
+    };
+    std::map<std::uint32_t, unsigned> ran;
+    for (unsigned r = 0U; r < 200U; ++r) {
+        auto choice = policy.choose(true);
+        if (floors_depth_choice(choice.depth, choice.probe, kSpeculationFloorDepth)) choice = {kSpeculationFloorDepth};
+        ++ran[choice.depth];
+        const auto [ms, accepted] = cost(choice.depth);
+        policy.observe(choice.depth, accepted, ms);
+    }
+    check(ran[0U] >= 1U, "floor keeps probe: the plain arm is measured");
+    check(ran[2U] > 150U, "floor keeps probe: the cheaper deeper depth wins (" + std::to_string(ran[2U]) + "/200)");
+    // Every arm loses to plain: the floor drafts at depth 1 between the bounded plain probes.
+    spec::RoundDepth losing(4U, 4U);
+    std::map<std::uint32_t, unsigned> floored;
+    for (unsigned r = 0U; r < 200U; ++r) {
+        auto choice = losing.choose(true);
+        if (floors_depth_choice(choice.depth, choice.probe, kSpeculationFloorDepth)) choice = {kSpeculationFloorDepth};
+        ++floored[choice.depth];
+        losing.observe(choice.depth, 0.0, choice.depth == 0U ? 10.0 : 20.0 + choice.depth);
+    }
+    check(floored[1U] > 150U && floored[0U] >= 1U && floored[0U] < 20U,
+          "floor keeps probe: a losing policy is floored at d1 with bounded plain probes");
+}
+
+// rf_spec2 P1-3: the floor's live exit (SpeculationFloorGuard).
+void test_speculation_floor_guard() {
+    using Decision = SpeculationFloorGuard::Decision;
+    // Startup: the plain price of the width is measured first.
+    SpeculationFloorGuard guard;
+    check(guard.decide() == Decision::plain_probe, "guard: first round measures plain");
+    guard.observe_plain(10.0, 8.0);
+    check(guard.decide() == Decision::plain_probe, "guard: two plain samples before flooring");
+    guard.observe_plain(10.0, 8.0);
+    check(guard.decide() == Decision::floor, "guard: then the floor drafts");
+    // Win: drafted rounds commit more tokens per ms (12 ms for 12 tokens vs 10 ms for 8): never suspended.
+    for (unsigned r = 0U; r < 300U; ++r) {
+        const auto decision = guard.decide();
+        if (decision == Decision::floor) check(!guard.observe_floor(12.0, 12.0), "guard: a winning floor stays");
+        else guard.observe_plain(10.0, 8.0);
+    }
+    check(!guard.suspended() && guard.suspensions() == 0U, "guard: no suspension while the floor wins");
+    check(guard.probe_rounds() >= 2U + 300U / (SpeculationFloorGuard::kPlainProbeRounds + 1U) &&
+          guard.probe_rounds() <= 2U + 300U / SpeculationFloorGuard::kPlainProbeRounds + 1U,
+          "guard: plain re-probe bounded to one per kPlainProbeRounds floored rounds");
+    // Loss: drafted rounds cost 20 ms for 9 tokens (2.2 ms/token vs 1.25): suspend after kMinFloorSamples, back off.
+    SpeculationFloorGuard losing;
+    unsigned floored = 0U, suspended = 0U, plain = 0U;
+    std::vector<std::uint32_t> suspension_rounds;
+    for (unsigned r = 0U; r < 4000U; ++r) {
+        switch (losing.decide()) {
+            case Decision::floor:
+                ++floored;
+                if (losing.observe_floor(20.0, 9.0)) suspension_rounds.push_back(r);
+                break;
+            case Decision::plain_probe: ++plain; losing.observe_plain(10.0, 8.0); break;
+            case Decision::suspended: ++suspended; losing.observe_plain(10.0, 8.0); break;
+        }
+    }
+    check(!suspension_rounds.empty() &&
+          suspension_rounds.front() < 2U + SpeculationFloorGuard::kMinFloorSamples + SpeculationFloorGuard::kLossStreak,
+          "guard: a losing width suspends after kMinFloorSamples floored rounds and kLossStreak losing evaluations");
+    check(suspension_rounds.size() >= 2U, "guard: a suspended width re-probes the floor and suspends again");
+    check(floored * 10U < 4000U, "guard: a losing width spends < 10 % of its rounds floored (" +
+          std::to_string(floored) + ")");
+    bool backoff = true;
+    for (std::size_t i = 2U; i < suspension_rounds.size(); ++i)
+        backoff = backoff && suspension_rounds[i] - suspension_rounds[i - 1U] >= suspension_rounds[i - 1U] - suspension_rounds[i - 2U];
+    check(backoff, "guard: suspensions back off");
+    check(suspension_rounds.size() >= 4000U / (SpeculationFloorGuard::kMaxSuspendRounds + 2U * SpeculationFloorGuard::kMinFloorSamples),
+          "guard: the backoff is bounded (re-probes keep coming)");
+    // Recovery: the traffic changes and the floor wins again after a suspension.
+    for (unsigned r = 0U; r < 4000U; ++r) {
+        const auto decision = losing.decide();
+        if (decision == Decision::floor) losing.observe_floor(12.0, 12.0);
+        else losing.observe_plain(10.0, 8.0);
+    }
+    check(!losing.suspended(), "guard: a width that wins again keeps the floor");
+    check(std::string(floor_decision_reason(Decision::suspended)) == "floor-suspended" &&
+          std::string(floor_decision_reason(Decision::plain_probe)) == "floor-plain-probe",
+          "guard: reasons for the round histogram");
+}
+
+// rf_spec3: a probe only where it can be sampled; a plain round after a drafted one is not a sample; one slow round
+// near parity does not suspend; a new (width, band) key inherits the nearest priced key.
+void test_speculation_floor_guard_traffic() {
+    using Decision = SpeculationFloorGuard::Decision;
+    // Prefill in every round: no round can be sampled, so the guard never asks for plain (it used to forever). The
+    // exit is bounded: kBlindFloorRounds floored rounds in a row, then a kSuspendRounds pause without a strike.
+    SpeculationFloorGuard busy;
+    unsigned probes = 0U;
+    for (unsigned r = 0U; r < 1000U; ++r) probes += busy.decide(false) == Decision::plain_probe ? 1U : 0U;
+    check(probes == 0U && busy.blind_pauses() == 1U &&
+          busy.floored_rounds() == 1000U - SpeculationFloorGuard::kSuspendRounds &&
+          busy.suspended_rounds() == SpeculationFloorGuard::kSuspendRounds && busy.suspensions() == 0U,
+          "guard: unsampled traffic floors, never plain, with a bounded blind pause");
+    // Past kPlainProbeRounds the probe waits for the first samplable round, then the floor resumes.
+    check(busy.decide(true) == Decision::plain_probe, "guard: first samplable round probes");
+    busy.observe_plain(10.0, 8.0, /*after_draft=*/true);
+    check(busy.plain_samples() == 0U && busy.dropped_plain() == 1U, "guard: a plain round after a draft is not a sample");
+    check(busy.decide(true) == Decision::plain_probe, "guard: the probe stays due after a dropped sample");
+    busy.observe_plain(10.0, 8.0);
+    check(busy.decide(true) == Decision::plain_probe, "guard: two clean plain samples before flooring");
+    busy.observe_plain(10.0, 8.0);
+    check(busy.decide(false) == Decision::floor && busy.decide(true) == Decision::floor, "guard: then the floor drafts");
+    // Hysteresis: floor at parity (1.25 ms/token) with one slow round (1.6x) does not suspend.
+    SpeculationFloorGuard parity;
+    for (unsigned r = 0U; r < 200U; ++r) {
+        const auto decision = parity.decide(true);
+        if (decision == Decision::floor) {
+            const double ms = r == 100U ? 16.0 : 10.0;
+            check(!parity.observe_floor(ms, 8.0), "guard: one slow round near parity does not suspend");
+        } else {
+            parity.observe_plain(10.0, 8.0);
+        }
+    }
+    check(parity.suspensions() == 0U && !parity.suspended(), "guard: parity keeps the floor");
+    // Inheritance (permission only): C64 priced at band 1; C63 and C9 (visited briefly) draft at once; another band
+    // inherits too; with no priced key at all the first samplable round probes.
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> guards;
+    check(speculation_floor_guard(guards, {.width = 64U, .band = 1U}).decide(true) == Decision::plain_probe,
+          "guard map: the first key probes plain");
+    auto& c64 = speculation_floor_guard(guards, {.width = 64U, .band = 1U});
+    c64.observe_plain(10.0, 8.0);
+    c64.observe_plain(10.0, 8.0);
+    auto& c63 = speculation_floor_guard(guards, {.width = 63U, .band = 1U});
+    check(c63.inherited() && c63.decide(true) == Decision::floor, "guard map: a new width drafts at once (inherited)");
+    check(c63.plain_samples() == 0U && c63.floor_samples() == 0U && c63.plain_ms_per_token() == 0.0,
+          "guard map: no rate and no sample count is inherited");
+    unsigned first_probe = 1U;
+    while (c63.decide(true) == Decision::floor && first_probe < 100U) ++first_probe;
+    check(first_probe <= SpeculationFloorGuard::kProvisionalProbeRounds,
+          "guard map: an inherited key asks its own first plain probe within kProvisionalProbeRounds");
+    check(speculation_floor_guard(guards, {.width = 9U, .band = 1U}).decide(true) == Decision::floor,
+          "guard map: a briefly visited width drafts at once");
+    check(speculation_floor_guard(guards, {.width = 64U, .band = 3U}).decide(true) == Decision::floor,
+          "guard map: a new context band inherits");
+    // A suspended neighbour hands its suspension over: a losing regime does not re-learn per width.
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> losing;
+    auto& lose = speculation_floor_guard(losing, {.width = 8U, .band = 0U});
+    for (unsigned r = 0U; r < 100U && !lose.suspended(); ++r) {
+        if (lose.decide(true) == Decision::floor) lose.observe_floor(20.0, 9.0);
+        else lose.observe_plain(10.0, 8.0);
+    }
+    check(lose.suspended() &&
+          speculation_floor_guard(losing, {.width = 7U, .band = 0U}).decide(true) == Decision::suspended,
+          "guard map: a new width inherits a running suspension");
+    // A suspension is not handed over between widths more than 2x apart, and a suspended neighbour gives no
+    // permission: the far key probes plain first.
+    auto& far = speculation_floor_guard(losing, {.width = 32U, .band = 0U});
+    check(far.inherited() && !far.permitted() && !far.suspended() && far.decide(true) == Decision::plain_probe,
+          "guard map: no suspension across widths more than 2x apart");
+    // Nearest: same band first, then nearest width. The band-2 neighbour (C30) is suspended, the nearer width (C4,
+    // band 0) is not: C5 at band 2 takes C30 (no permission, and 30 > 2 x 5 so no suspension either).
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> by_band;
+    auto& narrow = speculation_floor_guard(by_band, {.width = 4U, .band = 0U});
+    narrow.observe_plain(1.0, 1.0);
+    narrow.observe_plain(1.0, 1.0);
+    auto& wide = speculation_floor_guard(by_band, {.width = 30U, .band = 2U});
+    for (unsigned r = 0U; r < 100U && !wide.suspended(); ++r) {
+        if (wide.decide(true) == Decision::floor) wide.observe_floor(4.0, 1.0);
+        else wide.observe_plain(2.0, 1.0);
+    }
+    auto& c5 = speculation_floor_guard(by_band, {.width = 5U, .band = 2U});
+    check(wide.suspended() && c5.inherited() && !c5.permitted() && !c5.suspended(),
+          "guard map: the same band wins over a nearer width");
+}
+
+// rf_spec3 review: ms per committed token depends on the width (plain 26.9 + 0.51 ms per row and round: C64 ~0.93,
+// C8 ~3.9, C2 ~14 ms/token), so a verdict judged against a neighbour's rates is wrong. Realistic rates per width.
+void test_speculation_floor_guard_widths() {
+    using Decision = SpeculationFloorGuard::Decision;
+    const auto plain_round = [](double w) { return 26.9 + 0.51 * w; };  // ms per plain round, w tokens committed
+    // Drives one key for `rounds` decisions; floored rounds take `floor_rate` ms per committed token.
+    const auto drive = [&](SpeculationFloorGuard& guard, double w, double floor_rate, unsigned rounds) {
+        for (unsigned r = 0U; r < rounds; ++r) {
+            const auto decision = guard.decide(true);
+            if (decision == Decision::floor) guard.observe_floor(floor_rate * 2.0 * w, 2.0 * w);
+            else if (decision == Decision::plain_probe) guard.observe_plain(plain_round(w), w);
+        }
+    };
+    // C64 -> C8 winning: C64 priced (plain 0.93, floor at parity 0.92); C8 floors at 2.5 ms/token against its own
+    // plain 3.9: must never suspend (with C64's rates it suspended after 3 rounds).
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> down;
+    auto& c64 = speculation_floor_guard(down, {.width = 64U, .band = 0U});
+    drive(c64, 64.0, 0.92, 200U);
+    check(c64.plain_samples() >= 2U && c64.suspensions() == 0U, "widths: C64 priced at parity");
+    auto& c8 = speculation_floor_guard(down, {.width = 8U, .band = 0U});
+    check(c8.inherited() && c8.permitted(), "widths: C8 inherits permission from C64");
+    drive(c8, 8.0, 2.5, 300U);
+    check(c8.suspensions() == 0U && !c8.suspended() && c8.plain_samples() >= 2U &&
+          c8.floored_rounds() > 250U, "widths: C64 -> C8 winning floor is never suspended");
+    // C2 -> C64 losing (admission ramp): C2 priced winning (plain 14, floor 10); C64 floors at 1.2 ms/token against
+    // its own plain 0.93 (+29 %): must suspend, judged on own samples within a short cell.
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> up;
+    auto& c2 = speculation_floor_guard(up, {.width = 2U, .band = 0U});
+    drive(c2, 2.0, 10.0, 200U);
+    check(c2.plain_samples() >= 2U && c2.suspensions() == 0U, "widths: C2 priced winning");
+    auto& wide64 = speculation_floor_guard(up, {.width = 64U, .band = 0U});
+    check(wide64.inherited() && wide64.permitted(), "widths: C64 inherits permission from C2");
+    unsigned rounds = 0U;
+    while (!wide64.suspended() && rounds < 100U) {
+        drive(wide64, 64.0, 1.2, 1U);
+        ++rounds;
+    }
+    // own plain x2 (probe within 8 floored rounds each) + 8 floor samples + a 3-round losing streak.
+    check(wide64.suspended() && rounds <= 2U * (SpeculationFloorGuard::kProvisionalProbeRounds + 1U) +
+                                          SpeculationFloorGuard::kMinFloorSamples + SpeculationFloorGuard::kLossStreak,
+          "widths: C2 -> C64 losing floor suspends on own samples, within ~30 rounds");
+}
+
+// rf_spec2 (e): the served commit counters split full, taped and replayed prefixes.
+void test_staged_commit_counters() {
+    strix::session::StagedCommitCounters counters;
+    counters.count(3U, 3U, false);
+    counters.count(1U, 3U, true);
+    counters.count(2U, 3U, false);
+    counters.count(0U, 3U, false);
+    counters.add_replay(std::chrono::microseconds(1500));
+    check(counters.full == 1U && counters.taped == 1U && counters.replayed == 1U && counters.rejected == 1U &&
+          counters.replay_ns == 1500000U, "commit counters: full / taped / replayed / rejected and replay wall");
+    counters.count_resident_tape(2U, 3U);
+    counters.count_resident_tape(3U, 3U);
+    check(counters.resident_taped == 2U && counters.taped == 2U && counters.full == 2U,
+          "commit counters: resident tape publications are counted (taped prefix / full)");
+}
+
+// A drafted round whose measured price loses to plain (draft_ms 1000 per round) still drafts under the floor, for a
+// named-route policy (legacy, engine table engaged) and for the discovered-route policy (measured) alike; the ids
+// stay those of plain decode. STRIX_SERVE_FIXED_COHORT_PLAN=1 restores one row per lane for the named route.
+void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool fixed_plan) {
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
+    const ScopedEnv floor("STRIX_SERVE_SPEC_FLOOR", "1");
+    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", fixed_plan ? "1" : "0");
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = width * 4U;
+    engine.split_rows = width * 4U;
+    engine.draft_round_ms = 1000.0;
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.cost_policy = policy;
+    config.lane_speculation.select_by_live = true;
+    config.context_draft = true;
+    config.adaptive_draft_depth = true;
+    config.qualified_schedules.emplace();  // the named engine binding's empty table
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 128U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    const std::string label = std::string("speculation floor ") + (policy == LaneCostPolicy::legacy ? "named" : "discovered") +
+        (fixed_plan ? " fixed-plan" : "") + " C" + std::to_string(width);
+    check(results.size() == width, label + ": all lanes finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+              static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), label + ": IDs equal plain");
+    std::size_t drafted = 0U;
+    for (const auto& rows : engine.group_rows)
+        drafted += std::ranges::any_of(rows, [](std::uint32_t r) { return r > 1U; }) ? 1U : 0U;
+    if (fixed_plan && policy == LaneCostPolicy::legacy)
+        check(drafted == 0U, label + ": the opt-in fixed plan keeps one row per lane");
+    else
+        check(drafted != 0U && drafted * 2U < engine.group_rows.size(), label +
+              ": the floor drafts, then its live guard suspends a losing width (" +
+              std::to_string(drafted) + "/" + std::to_string(engine.group_rows.size()) + ")");
+}
+
+// rf_spec2 P1-2: queued arrivals (more requests than lanes) and ragged lengths still draft under the floor at a
+// cheap draft, and the ids equal plain decode. The engine binds the floor through CohortConfig (no switch set).
+void test_speculation_floor_queue_ragged(unsigned width, bool queued, bool ragged) {
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
+    const ScopedEnv floor("STRIX_SERVE_SPEC_FLOOR", nullptr);
+    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", "0");
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = width * 4U;
+    engine.split_rows = width * 4U;
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.cost_policy = LaneCostPolicy::measured;
+    config.lane_speculation.select_by_live = true;
+    config.context_draft = true;
+    config.adaptive_draft_depth = true;
+    config.speculation_floor = true;
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    const unsigned requests = queued ? width * 2U : width;
+    const auto make = [&](unsigned i) {
+        return request(i + 1U, {3U, i, 1U}, ragged ? 32U + 24U * (i % 5U) : 96U);
+    };
+    for (unsigned i = 0U; i < requests; ++i) decoder.submit(make(i));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    const std::string label = std::string("speculation floor") + (queued ? " queued" : "") + (ragged ? " ragged" : "") +
+        " C" + std::to_string(width);
+    check(results.size() == requests, label + ": all requests finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(make(static_cast<unsigned>(result.id - 1U))),
+              label + ": IDs equal plain");
+    std::size_t drafted = 0U;
+    for (const auto& rows : engine.group_rows)
+        drafted += std::ranges::any_of(rows, [](std::uint32_t r) { return r > 1U; }) ? 1U : 0U;
+    check(drafted != 0U, label + ": rounds draft (" + std::to_string(drafted) + "/" +
+          std::to_string(engine.group_rows.size()) + ")");
+}
+
+// rf_spec3: startup-priced cohort (vocabulary set) whose startup price says plain at the admitted width; queued
+// arrivals (prefill rounds) and ragged lengths give rounds without a quote. Without the floor they all stay plain;
+// with the floor those no-quote rounds draft (the branch rf_spec2 changed), and the ids equal plain decode.
+void test_speculation_floor_startup_unquoted(unsigned capacity, bool ragged) {
+    const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
+    const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");
+    const ScopedEnv calibration("STRIX_SERVE_ROUND_STARTUP_CALIBRATION", "1");
+    const ScopedEnv floor("STRIX_SERVE_SPEC_FLOOR", nullptr);
+    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", "0");
+    const auto make = [&](unsigned i) {
+        return request(i + 1U, {3U, i, 1U}, ragged ? 8U + 6U * (i % 5U) : 24U);
+    };
+    std::size_t drafted_by_arm[2] = {0U, 0U};
+    for (const bool with_floor : {false, true}) {
+        const ScopedLaneLimit limit(capacity);
+        SpecBackend engine(capacity, false, false);
+        engine.native_drafts = true;
+        engine.physical_rows = engine.mixed_rows = 2U * capacity;
+        engine.startup_draft_delay = std::chrono::milliseconds(15);  // the startup price says plain
+        auto config = batch_config(2U);
+        config.deterministic_mixed_rounds = true;
+        config.round_calibration_vocabulary = kVocab;
+        config.lane_speculation.max_live = capacity;
+        config.lane_speculation.cost_policy = LaneCostPolicy::legacy;
+        config.speculation_floor = with_floor;
+        CohortDecoder decoder(engine, config);
+        engine.measured_decoder = &decoder;
+        decoder.set_fake_clock(0.001);
+        engine.native_rooms.clear();
+        engine.group_rows.clear();
+        const unsigned requests = capacity * 3U;  // queued: an admission (prefill) in most rounds
+        for (unsigned i = 0U; i < requests; ++i) decoder.submit(make(i));
+        decoder.run();
+        const auto results = decoder.take_finished();
+        const std::string label = std::string("speculation floor startup-unquoted") + (ragged ? " ragged" : "") +
+            (with_floor ? " floor" : " control") + " C" + std::to_string(capacity);
+        check(results.size() == requests, label + ": all requests finish");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(make(static_cast<unsigned>(result.id - 1U))),
+                  label + ": IDs equal plain");
+        std::size_t drafted = 0U;
+        for (const auto& rooms : engine.native_rooms)
+            drafted += std::ranges::any_of(rooms, [](std::uint32_t room) { return room != 0U; }) ? 1U : 0U;
+        for (const auto& rows : engine.group_rows)
+            drafted += std::ranges::any_of(rows, [](std::uint32_t r) { return r > 1U; }) ? 1U : 0U;
+        drafted_by_arm[with_floor ? 1 : 0] = drafted;
+    }
+    const std::string label = std::string("speculation floor startup-unquoted") + (ragged ? " ragged" : "") + " C" +
+        std::to_string(capacity);
+    check(drafted_by_arm[0] == 0U, label + ": without the floor the plain startup price keeps every round plain (" +
+          std::to_string(drafted_by_arm[0]) + ")");
+    check(drafted_by_arm[1] != 0U, label + ": with the floor the no-quote rounds draft (" +
+          std::to_string(drafted_by_arm[1]) + ")");
+}
+
 }  // namespace
 
 // A cold first start must finish the scalar startup table: 4.69-4.78 s measured on cluster1 (tk_runner35 12-03)
@@ -2683,6 +3103,25 @@ void test_joint_failure() {
 static_assert(strix::serve::kChainCalibrationBudgetMs >= 4U * 4780U);
 
 int main() {
+    test_speculation_floor_resolver();
+    test_speculation_floor_keeps_probe();
+    test_speculation_floor_guard();
+    test_speculation_floor_guard_traffic();
+    test_speculation_floor_guard_widths();
+    test_staged_commit_counters();
+    for (const unsigned capacity : {8U, 32U})
+        for (const bool ragged : {false, true}) test_speculation_floor_startup_unquoted(capacity, ragged);
+    for (const unsigned width : {4U, 8U})
+        for (const bool queued : {false, true})
+            for (const bool ragged : {false, true}) test_speculation_floor_queue_ragged(width, queued, ragged);
+    for (const unsigned width : {2U, 8U, 32U})
+        for (const auto policy : {LaneCostPolicy::legacy, LaneCostPolicy::measured})
+            test_speculation_floor_rounds(width, policy, false);
+    test_speculation_floor_rounds(8U, LaneCostPolicy::legacy, true);
+    // The fixtures below price the incumbent policies themselves: they run with the price free to choose plain and
+    // with the engine's fixed plan honoured, i.e. the two rollback switches of the new defaults.
+    const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
+    const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
     check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
     test_one_lane(true, false, 120, 11);
     test_one_lane(true, true, 120, 11);

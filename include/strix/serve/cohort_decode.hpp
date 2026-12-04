@@ -944,6 +944,10 @@ struct CohortConfig {
     // and choose the draft depth before asking a batched drafter for work.
     // STRIX_SERVE_ADAPTIVE_DRAFT_DEPTH=0/1 overrides the engine's setting.
     bool adaptive_draft_depth = false;
+    // FAST/TURBO speculation floor (speculation_grant.hpp): a round whose price chose plain drafts at the floor
+    // depth, under the live per-width loss guard. Engine opt-in (Inkling binds it); STRIX_SERVE_SPEC_FLOOR=1/0
+    // overrides the binding for every engine. Never EXACT. Scheduling only: the ids do not depend on it.
+    bool speculation_floor = false;
     // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
     // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
     // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and

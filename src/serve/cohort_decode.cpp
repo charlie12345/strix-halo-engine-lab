@@ -613,8 +613,7 @@ static void print_spec_commit_receipt(std::uint64_t steps, const std::map<Specul
     }
     std::fprintf(stderr, "strix-spec-commit/v1 steps=%llu full=%llu taped=%llu replayed=%llu rejected=%llu "
         "resident_taped=%llu replay_host_ms=%.3f floored=%llu floor_probes=%llu floor_suspended=%llu suspensions=%llu "
-        "plain_dropped=%llu keys=%zu inherited=%llu
-",
+        "plain_dropped=%llu keys=%zu inherited=%llu\n",
         static_cast<unsigned long long>(steps),
         static_cast<unsigned long long>(commits.full.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(commits.taped.load(std::memory_order_relaxed)),

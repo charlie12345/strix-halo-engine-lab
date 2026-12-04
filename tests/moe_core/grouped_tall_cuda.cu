@@ -481,7 +481,7 @@ bool narrow_same(const std::vector<float>& a, const std::vector<float>& b, const
 template <Format F>
 void narrow_bits(std::mt19937& rng, cudaStream_t stream) {
     for (const unsigned r : {1U, 2U, 8U, 16U}) {
-        for (const auto [k, n] : {std::pair{2304U, 2304U}, std::pair{1152U, 2304U}}) {
+        for (const auto& [k, n] : {std::pair{2304U, 2304U}, std::pair{1152U, 2304U}}) {
             NarrowVisit<F> v(k, n, narrow_runs(r), 1U, rng);
             for (const auto decode : {view::Decode::reference, view::Decode::shift}) {
                 if (F != Format::nvfp4 && decode == view::Decode::shift) continue;

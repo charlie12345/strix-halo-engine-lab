@@ -275,7 +275,8 @@ DrafterPair resolve_drafter_pair(const DrafterPairRequest& request,
                  (!block_named && (!request.block_by_default || request.dspark_off || sidecar_named)),
          .speculating = true},
         checkpoint, block_name, model_name, published_name, hub_repo), block_problem, "--dflash");
-    result.route = resolve_block_route(result.block, request.production_tier, request.resident_block_by_default);
+    result.route = resolve_block_route(result.block, request.production_tier, request.resident_block_by_default,
+                                       request.measured_cohort_route);
     // Keep an installed fallback available if the resident window is refused.
     const bool block_only = !request.production_tier && block_named && (request.serving || !request.block_by_default);
     result.dspark = validate(resolve_drafter_file(

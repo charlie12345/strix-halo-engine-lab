@@ -364,8 +364,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
-    // Speculation ON at every width in FAST/TURBO: a priced plain drafts at the floor under the live loss guard.
-    config.speculation_floor = windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo);
+    // HIP FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard.
+    // CUDA keeps the price per width without a floor (mini_served_speculation_floor, RTX receipts 12-04).
+    config.speculation_floor = mini_served_speculation_floor(hip, windows, opt.tier);
     // CUDA keeps the fixed cohort plan (one target row per lane above one lane): zero-flag FAST without it drafted at
     // every width and lost C8 -25 % / C32 -33 % against the plan (RTX receipts 12-04, ids equal). HIP drafts at the
     // floor at every width (its rows hold without the plan).

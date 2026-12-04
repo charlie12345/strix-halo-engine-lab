@@ -162,7 +162,10 @@ DSpark sidecar, or `--dspark off` to suppress the sidecar and implicit
 DFlash discovery. You can combine `--dflash DIR --dspark off` to select
 only DFlash. Use `--speculation off` to run target decoding alone.
 `STRIX_SERVE_BLOCK_ROUTE=auto|chain|resident` selects the singleton greedy
-route in FAST and TURBO on both entry points. Sampled verification uses its
+route in FAST and TURBO on both entry points. Unset, the HIP server and both
+command lines use the measured cohort route; the CUDA server keeps the
+named-only served route (a discovered drafter runs the singleton chain with
+its startup calibration). `strix-block-route/v1` reports the choice. Sampled verification uses its
 own admission, including the sampler's RNG and policy requirements.
 
 In FAST and TURBO, `STRIX_DFLASH_CONTEXT_BF16=1` uses the original BF16

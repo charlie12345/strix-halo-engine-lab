@@ -1,3 +1,4 @@
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_serve.hpp"
@@ -11,6 +12,7 @@
 #include "strix/serve/http_client.hpp"
 #include "strix/serve/replica_router.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
+#include "strix/serve/speculation_grant.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2402,11 +2404,133 @@ void test_packed_head_role_arbitration() {
             "TURBO W6 head and attention start without the inherited SP4 pack");
 }
 
+// The incumbent served lane policy (main before the measured cohort route): the oracle the CUDA server must keep.
+// A discovered drafter never takes the served block route; served block and model-only only for a named drafter.
+sv::ServedLanePolicy incumbent_served_lane_policy(bool hip, const strix::spec::ResolvedDrafter& block,
+                                                  std::uint32_t slots, bool wide_enabled, bool exact, bool sidecar) {
+    const bool named = block.enabled() && block.source == strix::spec::DrafterSource::explicit_file;
+    const bool automatic = block.enabled() && strix::spec::is_auto_drafter(block.source);
+    const bool explicit_round = sv::explicit_block_rounds_requested(named, slots);
+    const bool wide_named = named && sv::wide_cohort_admits(slots, wide_enabled);
+    const bool proposer = !exact && slots > 1U &&
+        strix::envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, strix::EnvFlagMatch::exact);
+    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool mixed = sv::mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
+    auto cost_policy = sv::LaneCostPolicy::legacy;
+    if (automatic_round) {
+        const auto requested = strix::envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
+        cost_policy = requested == 0U ? sv::LaneCostPolicy::off
+                                      : exact ? sv::LaneCostPolicy::exact : sv::LaneCostPolicy::measured;
+    }
+    const bool round_proposer = mixed && proposer && automatic_round && cost_policy == sv::LaneCostPolicy::measured;
+    const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
+    const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, sv::lane_speculation_max_live(candidate));
+    const bool served_block = strix::spec::served_block_verify_enabled(named);
+    return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
+            .native_block_round = live > 1U && (automatic_round || explicit_round), .automatic_block = automatic,
+            .wide_named_block = wide_named, .exact_schedule = exact, .cost_policy = cost_policy,
+            .round_proposer = round_proposer};
+}
+
+bool same_lane_policy(const sv::ServedLanePolicy& a, const sv::ServedLanePolicy& b) {
+    return a.max_live == b.max_live && a.served_block == b.served_block && a.model_only == b.model_only &&
+           a.native_block_round == b.native_block_round && a.automatic_block == b.automatic_block &&
+           a.wide_named_block == b.wide_named_block && a.exact_schedule == b.exact_schedule &&
+           a.cost_policy == b.cost_policy && a.round_proposer == b.round_proposer &&
+           a.admission_first == b.admission_first;
+}
+
+// CUDA zero-flag FAST/TURBO serve: the route, the lane policy, the startup chain calibration gate and the floor
+// resolve as the incumbent server did; HIP keeps the measured cohort route and the floor.
+void cuda_served_route_incumbent() {
+    namespace spec = strix::spec;
+    constexpr const char* switches[] = {"STRIX_SERVE_MIXED_ROUNDS", "STRIX_SERVE_LANE_SPEC_MAX_LIVE",
+        "STRIX_SERVE_EXPLICIT_BLOCK_ROUNDS", "STRIX_SERVE_LANE_COST_GATE", "STRIX_SERVE_ROUND_PROPOSER",
+        "STRIX_SERVE_BLOCK_ROUTE", "STRIX_SERVE_SPEC_FLOOR", "STRIX_SERVE_SCHEDULED_SPECULATION",
+        "STRIX_SERVE_WIDE_VERIFY"};
+    for (const auto* name : switches) set_env(name, nullptr);
+    const spec::ResolvedDrafter absent{{}, spec::DrafterSource::absent, {}};
+    const spec::ResolvedDrafter discovered{"dflash2", spec::DrafterSource::beside_model, {}};
+    const spec::ResolvedDrafter sibling{"dflash2", spec::DrafterSource::sibling_directory, {}};
+    const spec::ResolvedDrafter named{"dflash2", spec::DrafterSource::explicit_file, {}};
+    const auto served_route = [](const spec::ResolvedDrafter& block, bool hip, bool production) {
+        return spec::resolve_block_route(block, production, mini::mini_resident_block_default(hip),
+                                         mini::mini_served_measured_cohort(hip));
+    };
+    require(!mini::mini_served_measured_cohort(false) && mini::mini_served_measured_cohort(true),
+            "the measured cohort route is bound on the HIP server only");
+    for (const auto* block : {&absent, &discovered, &sibling, &named}) {
+        const bool is_named = block->source == spec::DrafterSource::explicit_file;
+        // CUDA: the production tiers resolve the incumbent route (= the EXACT branch).
+        const auto cuda = served_route(*block, false, true);
+        require(cuda == spec::resolve_block_route(*block, false, true) && !cuda.measured_cohort &&
+                    cuda.model_only == (block->enabled() && is_named && cuda.resident) &&
+                    (is_named || (!cuda.resident && !cuda.model_only)),
+                "CUDA serve keeps the named-only served block route (a discovered drafter: chain, not model-only)");
+        // HIP: unchanged against the measured cohort binding (75141c6122).
+        require(served_route(*block, true, true) == spec::resolve_block_route(*block, true, false),
+                "HIP serve keeps the measured cohort route");
+        for (const bool exact : {false, true}) {
+            for (const bool wide : {false, true}) {
+                for (const bool sidecar : {false, true}) {
+                    for (const auto slots : {1U, 2U, 4U, 8U, 16U, 32U, 63U, 64U, 128U}) {
+                        const auto policy = sv::resolve_served_lane_policy(false, *block,
+                            served_route(*block, false, !exact), slots, wide, exact, sidecar);
+                        require(same_lane_policy(policy,
+                                    incumbent_served_lane_policy(false, *block, slots, wide, exact, sidecar)),
+                                "CUDA served lane policy equals the incumbent at every slot count");
+                        // The startup chain calibration needs model_only off (lane_speculation calibrate_lane_depth).
+                        require(is_named || !policy.model_only,
+                                "CUDA zero-flag: model-only stays off, so the chain startup calibration runs");
+                    }
+                }
+            }
+        }
+    }
+    // An explicit route switch selects the measured cohort route on CUDA as well.
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "resident");
+    require(served_route(discovered, false, true) == spec::resolve_block_route(discovered, true, true) &&
+                served_route(discovered, false, true).measured_cohort,
+            "STRIX_SERVE_BLOCK_ROUTE=resident selects the measured cohort route on CUDA");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "chain");
+    require(served_route(discovered, false, true).measured_cohort && !served_route(discovered, false, true).resident,
+            "STRIX_SERVE_BLOCK_ROUTE=chain selects the measured cohort chain on CUDA");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", "auto");
+    require(!served_route(discovered, false, true).measured_cohort && served_route(discovered, true, true).measured_cohort,
+            "STRIX_SERVE_BLOCK_ROUTE=auto is the engine binding");
+    set_env("STRIX_SERVE_BLOCK_ROUTE", nullptr);
+    require(spec::block_route_receipt(served_route(discovered, false, true), true, false) ==
+                "strix-block-route/v1 production=1 engine_measured_cohort=0 measured_cohort=0 resident=0 "
+                "model_only=0 named=0 source=engine",
+            "the CUDA startup route receipt");
+
+    // The speculation floor: the incumbent CUDA server had none; HIP FAST/TURBO keep it; the switch overrides both.
+    using strix::profile::Name;
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        const bool production = tier == Name::fast || tier == Name::turbo;
+        for (const bool windows : {false, true}) {
+            require(!sv::speculation_floor_enabled(mini::mini_served_speculation_floor(false, windows, tier), false),
+                    "CUDA serve binds no speculation floor");
+            require(sv::speculation_floor_enabled(mini::mini_served_speculation_floor(true, windows, tier), false) ==
+                        (windows && production),
+                    "HIP FAST/TURBO keep the floor");
+        }
+    }
+    set_env("STRIX_SERVE_SPEC_FLOOR", "1");
+    require(sv::speculation_floor_enabled(mini::mini_served_speculation_floor(false, true, Name::fast), false),
+            "STRIX_SERVE_SPEC_FLOOR=1 forces the floor on CUDA");
+    set_env("STRIX_SERVE_SPEC_FLOOR", "0");
+    require(!sv::speculation_floor_enabled(mini::mini_served_speculation_floor(true, true, Name::fast), false),
+            "STRIX_SERVE_SPEC_FLOOR=0 removes it on HIP");
+    set_env("STRIX_SERVE_SPEC_FLOOR", nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
     test_resident_screen_identity();
     test_packed_head_role_arbitration();
+    cuda_served_route_incumbent();
     if (argc == 3 && std::string_view(argv[2]) == "--profile-parity") {
         profile_parity(argv[1]);
         return 0;

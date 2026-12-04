@@ -78,8 +78,12 @@ inline MiniServeCohort make_mini_device_cohort(
              .dspark_off = opt.dspark_off, .speculating = true,
              .block_by_default = mini_block_by_default(opt.tier, kServeHip),
              .resident_block_by_default = mini_resident_block_default(kServeHip), .serving = true,
-             .production_tier = mini_resident_sampling_tier(opt.tier)}, opt.checkpoint, mini_dflash_asset_problem,
+             .production_tier = mini_resident_sampling_tier(opt.tier),
+             .measured_cohort_route = mini_served_measured_cohort(kServeHip)}, opt.checkpoint, mini_dflash_asset_problem,
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
+        if (drafters.block.enabled())
+            std::cerr << spec::block_route_receipt(drafters.route, mini_resident_sampling_tier(opt.tier),
+                                                   mini_served_measured_cohort(kServeHip)) << '\n';
     }
     const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
     const auto wide_verify = serve::WideVerifyPlan::from_env(opt.tier, {

@@ -55,11 +55,30 @@ struct CliGroupedMoeRequest {
     bool register_arm = false;  // =wmma
     bool fp16 = false;          // TURBO FP16 trait (STRIX_HIP_MOE_FP16=1)
     std::string_view device;
+    // CUDA: the tier and its `all` request, for the shared rule (serve::ResidentArithmeticPolicy::bind_cuda_grouped_switch).
+    profile::Name profile = profile::Name::standard;
+    bool cuda_fixed = false;
+    bool step = false;          // the decode-step gate already bound its grouped capability
+    bool route_ok = true;       // no MoE route override (route prune, integer MoE decode)
 };
 
 inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, bool fp16, std::string_view device) {
     return {.wide = mini_wide_grouped_moe(tier), .register_arm = mini_hip_register_grouped_moe(tier), .fp16 = fp16,
-            .device = device};
+            .device = device, .profile = tier.profile, .cuda_fixed = mini_cuda_fixed_grouped_moe(tier), .step = false,
+            .route_ok = !mini_route_prune(tier) && mini_integer_selection(tier).decode_moe == MiniIntegerMode::off};
+}
+
+// The command line runs strix-serve's fixed CUDA FAST image (the resolution holds `all` after
+// mini_bind_cuda_fixed_grouped and the command line kept it): every row goes through the resident decoder (no step
+// program, no plain-row program: their MoE is packed R1), the arithmetic policy is the served one.
+inline bool mini_cli_binds_fixed_grouped_moe(const profile::Resolution& tier) {
+    return !kMiniHipSchedule && mini_cuda_fixed_grouped_moe(tier) &&
+           serve::ResidentArithmeticPolicy::from_env(tier.profile, false).cuda_fixed_grouped;
+}
+
+inline serve::ResidentArithmeticPolicy mini_cli_arithmetic(const profile::Resolution& tier) {
+    return mini_cli_binds_fixed_grouped_moe(tier) ? serve::ResidentArithmeticPolicy::from_env(tier.profile, false)
+                                                  : serve::ResidentArithmeticPolicy{};
 }
 
 inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDecodeCapability grouped,
@@ -109,6 +128,29 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
     }
 #else
     (void)packed_decode;
+    // CUDA FAST with STRIX_CUDA_FAST_GROUPED_MOE=1: the plain command line binds the same width-independent image as
+    // strix-serve (serve == CLI identity). Switch off: unchanged (no grouped binding outside the decode-step gate).
+    const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(request.profile, false);
+    if (!request.step && request.cuda_fixed && arithmetic.cuda_fixed_grouped) {
+        auto grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(request.wide,
+            request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), request.route_ok,
+            mini_integer::device_caps(), kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
+        if (grouped.min_rows != 0U) {
+            const auto& weights = decoder.step_program_weights();
+            grouped = lowprec::bind_resident_grouped_decode(grouped,
+                std::max({1U, decoder.max_slot_window(), decoder.max_mixed_rows()}),
+                kPhysicalLayers * (weights.has_alternate_experts() ? 2U : 1U),
+                [&](unsigned image) { return weights.expert_format(image % kPhysicalLayers, image >= kPhysicalLayers); },
+                kMiniWideGroupedMoe, std::cerr);
+        }
+        if (grouped.min_rows != 0U) {
+            decoder.set_wide_grouped_decode(grouped);
+            // As strix-serve: a one-row prompt chunk or tail stays on the same tile (no packed R1 prefill row).
+            if (grouped.cuda_fixed) decoder.keep_prefill_grouped();
+            std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+            bound_grouped = grouped;
+        }
+    }
 #endif
     // TURBO FP16 trait (off by default): rebinds the bound grouped capability.
     if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, request.fp16, request.device); fp16.hip_fp16) {
@@ -149,7 +191,10 @@ public:
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
-        decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
+        // The fixed CUDA FAST image binds strix-serve's arithmetic policy (a width-dependent dense band declines).
+        decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device,
+            !kMiniHipSchedule && grouped_moe.cuda_fixed ? serve::ResidentArithmeticPolicy::from_env(tier, false)
+                                                        : serve::ResidentArithmeticPolicy{});
         bind_cli_hip_grouped_moe(decoder_, grouped_moe, load.packed_decode);
 #if defined(__HIPCC__)
         decoder_.step_program_backend().bind_hip_attention_profile(tier);
@@ -455,7 +500,9 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     if (!options.dflash && tensor_formats.w6_draft_head)
         throw std::invalid_argument("the W6 draft head gate requires --dflash DIR");
     const auto arithmetic = options.decode_step.enabled
-        ? serve::ResidentArithmeticPolicy::served(options.tier.profile, kMiniHipSchedule) : serve::ResidentArithmeticPolicy{};
+        ? serve::ResidentArithmeticPolicy::served(options.tier.profile, kMiniHipSchedule, false,
+                                                  serve::ResidentArithmeticPolicy::cuda_fixed_grouped_requested())
+        : mini_cli_arithmetic(options.tier);
     lowprec::GroupedDecodeCapability step_grouped;
     if (options.decode_step.enabled) {
         const auto caps = mini_integer::device_caps();
@@ -464,10 +511,12 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         // head_activation / attention_activation); the step only binds the width-dependent trials.
         tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(
             tensor_formats.wide_bf16_head, kMiniWideBf16Head, std::cerr);
-        if (mini_wide_grouped_moe(options.tier))
-            step_grouped = arithmetic.bind_grouped_decode(
-                lowprec::grouped_decode_capability(caps, mini_cuda_fixed_grouped_moe(options.tier)),
-                kMiniWideGroupedMoe, std::cerr);
+        // The shared CUDA rule (strix-serve binds the same): `all`, or the FAST default / 1 under
+        // STRIX_CUDA_FAST_GROUPED_MOE=1; switch off and no explicit setting bind nothing.
+        const auto step_request = cli_grouped_moe_request(options.tier, false, {});
+        step_grouped = arithmetic.bind_grouped_decode(arithmetic.bind_cuda_grouped_switch(step_request.wide,
+            step_request.cuda_fixed, envcfg::text(serve::kHipWideGroupedSwitch.data()), step_request.route_ok, caps,
+            kMiniWideGroupedMoe, std::cerr), kMiniWideGroupedMoe, std::cerr);
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
         if (step_program) throw std::invalid_argument("the resident decode-step gate requires the resident decoder");
 #endif
@@ -538,8 +587,9 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         }
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         step_dense = decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product, arithmetic);
-        bind_cli_hip_grouped_moe(*decoder, cli_grouped_moe_request(options.tier, hip_moe_fp16, device),
-                                 options.generation.packed_decode);
+        auto grouped_request = cli_grouped_moe_request(options.tier, hip_moe_fp16, device);
+        grouped_request.step = options.decode_step.enabled;
+        bind_cli_hip_grouped_moe(*decoder, grouped_request, options.generation.packed_decode);
 #if defined(__HIPCC__)
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif
@@ -920,7 +970,9 @@ int main(int argc, char** argv) {
         const char* grouped_prepare = strix::envcfg::text("STRIX_INKLING_K1BIND");
         const bool resident_k1 = grouped_prepare && std::string_view(grouped_prepare) == "1";
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
+        // The fixed CUDA FAST grouped image (STRIX_CUDA_FAST_GROUPED_MOE=1): strix-serve's route, every row resident.
         const bool needs_resident = options.decode_step.enabled || block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+            cli::mini_cli_binds_fixed_grouped_moe(options.tier) ||
             tensor_formats.target() || (options.gate_manifest && tensor_formats.wide_bf16_head) ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
              std::ranges::any_of(kMiniTensorFormatBands, [&](const auto& band) {

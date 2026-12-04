@@ -3,10 +3,12 @@
 #include "strix/engine_profile.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 
 #include <optional>
 #include <ostream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -16,22 +18,106 @@ namespace strix::serve {
 // scheduling inputs and cannot select a different FAST numerical identity.
 struct ResidentArithmeticPolicy {
     static constexpr auto width_trials_control = "STRIX_FAST_WIDTH_TRIALS";
+    // CUDA FAST grouped BF16 MoE, read once at load (exact "1"; default off). On: the FAST default and an explicit 1
+    // bind the width-independent image (lowprec::kCudaFixedGroupedBf16DecodeIdentity: the same BF16 tile from one row
+    // for decode and verify), so no live width selects a different MoE program.
+    static constexpr auto cuda_fixed_grouped_control = "STRIX_CUDA_FAST_GROUPED_MOE";
 
     bool fixed_fast = false;
     bool hip = false;
     bool width_trials = false;
+    bool cuda_fixed_grouped = false;
 
     [[nodiscard]] static constexpr ResidentArithmeticPolicy served(profile::Name tier, bool hip,
-                                                                    bool width_trials = false) noexcept {
-        return {tier == profile::Name::fast, hip, width_trials};
+                                                                    bool width_trials = false,
+                                                                    bool cuda_fixed_grouped = false) noexcept {
+        const bool fast = tier == profile::Name::fast;
+        return {fast, hip, width_trials, fast && !hip && cuda_fixed_grouped};
+    }
+
+    [[nodiscard]] static bool cuda_fixed_grouped_requested() {
+        return envcfg::flag(cuda_fixed_grouped_control, false, EnvFlagMatch::exact);
     }
 
     [[nodiscard]] static ResidentArithmeticPolicy from_env(profile::Name tier, bool hip) {
-        return served(tier, hip, tier == profile::Name::fast &&
-            envcfg::flag(width_trials_control, false, EnvFlagMatch::exact));
+        const bool fast = tier == profile::Name::fast;
+        return served(tier, hip, fast && envcfg::flag(width_trials_control, false, EnvFlagMatch::exact),
+                      fast && !hip && cuda_fixed_grouped_requested());
     }
 
     [[nodiscard]] constexpr bool cuda_fast() const noexcept { return fixed_fast && !hip; }
+
+    // The one CUDA grouped-image rule of strix-serve and the command line. `requested`: the
+    // STRIX_INK_WIDE_GROUPED_MOE text, empty for the FAST profile default. `all` is always the fixed image; with the
+    // switch on, FAST also binds it for the default and for 1 (STRIX_FAST_WIDTH_TRIALS=1 keeps an explicit 1 on its
+    // 33-row qualification form). TURBO and the switch off keep their incumbent forms.
+    [[nodiscard]] constexpr bool binds_cuda_fixed_grouped(std::string_view requested) const noexcept {
+        if (requested == lowprec::kCudaFixedGroupedBf16Value) return true;
+        if (!cuda_fast() || !cuda_fixed_grouped) return false;
+        return requested.empty() || (requested == "1" && !width_trials);
+    }
+
+    // The explicit text of a resolved STRIX_INK_WIDE_GROUPED_MOE entry (environment, --set, or the resident step
+    // plan's overlay; "0" for an explicit off), empty for the profile column.
+    [[nodiscard]] static std::string_view explicit_grouped_text(const profile::Entry& entry) noexcept {
+        if (entry.status == profile::Status::off) return "0";
+        if (entry.status == profile::Status::explicit_env || entry.status == profile::Status::explicit_cli)
+            return entry.value;
+        return {};
+    }
+
+    // STRIX_CUDA_FAST_GROUPED_MOE=1 binds the fixed image into the resolution itself, once, before anything reads it:
+    // the entry then holds `all`, so the profile receipt, the configuration receipt, every later binding (strix-serve,
+    // the command line, the decode-step gate) and the profile fingerprint name one MoE identity. An explicit 0 (the
+    // environment, or the step plan's STEP_MOE=0 control), TURBO, an explicit 1 under STRIX_FAST_WIDTH_TRIALS=1 and
+    // the switch off keep their entry. `route_ok`: no MoE route override (route prune, the grouped decode flag,
+    // integer MoE decode); with one the switch declines (receipt) and that route keeps its own MoE.
+    bool bind_fixed_grouped_entry(profile::Entry* entry, bool route_ok, std::ostream& out) const {
+        if (entry == nullptr || !cuda_fast() || !cuda_fixed_grouped) return false;
+        const auto text = explicit_grouped_text(*entry);
+        if (text == lowprec::kCudaFixedGroupedBf16Value) return true;
+        if (!binds_cuda_fixed_grouped(text)) return false;
+        const std::string setting = entry->lever ? std::string(entry->lever->name) : std::string(kHipWideGroupedSwitch);
+        const std::string requested = text.empty() ? std::string("fast-default") : std::string(text);
+        if (!route_ok) {
+            profile::record_decline({setting, requested, entry->value, profile::DeclineOrigin::conflict, "CUDA FAST",
+                "STRIX_CUDA_FAST_GROUPED_MOE=1: the route has a MoE override (route prune, grouped or integer decode)"},
+                out);
+            return false;
+        }
+        profile::record_decline({setting, requested, std::string(lowprec::kCudaFixedGroupedBf16DecodeIdentity),
+            profile::DeclineOrigin::backend, "CUDA FAST",
+            "STRIX_CUDA_FAST_GROUPED_MOE=1 binds one width-independent grouped image"}, out);
+        entry->value = std::string(lowprec::kCudaFixedGroupedBf16Value);
+        entry->requested = entry->value;  // bound, not declined (entry_declined)
+        if (text.empty()) entry->status = profile::Status::set;
+        entry->reason = "STRIX_CUDA_FAST_GROUPED_MOE=1 (" + requested + "): one width-independent grouped image";
+        return true;
+    }
+
+    // strix-serve and the command line on CUDA: the grouped capability STRIX_INK_WIDE_GROUPED_MOE binds (min_rows 0:
+    // packed R1). `wide`: the resolution engaged the lever (explicit 1/all, or `all` from bind_fixed_grouped_entry);
+    // `explicit_fixed`: the resolution holds `all` (environment, the resident step plan overlay or the switch);
+    // `explicit_text`: the raw process setting (nullptr: the FAST default, which goes through the shared resolver,
+    // declines on CUDA and prints its strix-hip-moe-default line); `route_ok`: no MoE route override. Only the
+    // resolved entry selects the fixed image: a raw process text never does (so STEP_MOE=0 stays packed).
+    [[nodiscard]] lowprec::GroupedDecodeCapability bind_cuda_grouped_switch(bool wide, bool explicit_fixed,
+        const char* explicit_text, bool route_ok, lowprec::DeviceCaps caps, std::string_view setting,
+        std::ostream& out) const {
+        (void)setting;
+        if (!wide) return {};
+        const std::string_view text = explicit_fixed ? lowprec::kCudaFixedGroupedBf16Value
+            : explicit_text ? std::string_view{explicit_text} : std::string_view{};
+        const auto grouped = lowprec::grouped_decode_capability(caps, explicit_fixed);
+        if (text.empty()) {
+            const auto decision = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda",
+                .grouped_device = grouped.min_rows != 0U, .packed_route = route_ok, .cuda_fixed = false});
+            report_hip_moe_default(decision, kHipWideGroupedSwitch, "fast-default", profile::DeclineOrigin::backend, out);
+            if (!decision.grouped) return {};
+        }
+        if (grouped.min_rows == 0U) throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
+        return grouped;
+    }
 
     [[nodiscard]] constexpr ResidentAppendKind mixed_kind(ResidentAppendKind width_kind) const noexcept {
         return cuda_fast() && width_kind == ResidentAppendKind::decode ? ResidentAppendKind::verify : width_kind;

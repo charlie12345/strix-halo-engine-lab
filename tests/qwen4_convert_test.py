@@ -378,8 +378,99 @@ def test_golden_compare(tmp):
     check(not gc.compare(g, [5, 6], 0.05)["ok"], "short output fails")
 
 
+def test_ref_tools(tmp):
+    """tools/qwen4/ref_forward.py PLE context rule, --ple-pack rows, --teacher spool; logit_compare.py on it."""
+    try:
+        import torch
+    except ImportError:
+        print("SKIP test_ref_tools: torch is not installed")
+        return
+    import logit_compare as lc
+    import ref_forward as rf
+    hf = os.path.join(tmp, "hf")
+    tc = cv.synthetic_hf(hf)
+    eos = tc["eos_token_id"]
+    from safetensors import safe_open
+    wmap = {}
+    for fn in sorted(f for f in os.listdir(hf) if f.endswith(".safetensors")):
+        with safe_open(os.path.join(hf, fn), framework="pt") as f:
+            wmap.update({k: fn for k in f.keys()})
+    with open(os.path.join(hf, "model.safetensors.index.json"), "w") as f:
+        json.dump({"weight_map": wmap}, f)
+    # The synthetic release is a converter-layout fixture: its table (42 rows of 32) is smaller than its hash ranges
+    # (4 x 11) and narrower than the projection input (256). Narrow the ranges to the table and tile the gathered rows
+    # to the input width so the forward runs; the tools under test (context rule, pack rows, spool) are unchanged.
+    init0, gather0 = rf.Model.__init__, rf.Model.ple_gather
+
+    def init(self, *a, **k):
+        init0(self, *a, **k)
+        self.voc, self.off = [10] * 4, [0, 10, 20, 30]
+    rf.Model.__init__, rf.Model.ple_gather = init, lambda self, rows: torch.cat([gather0(self, rows)] * 2)
+    try:
+        _ref_tools_checks(tmp, hf, tc, rf, lc, torch)
+    finally:
+        rf.Model.__init__, rf.Model.ple_gather = init0, gather0
+
+
+def _ref_tools_checks(tmp, hf, tc, rf, lc, torch):
+    eos = tc["eos_token_id"]
+    m = rf.Model(hf)
+
+    def rows_of(ctx):  # the release n-gram hash of an explicit context (token, previous, the one before)
+        out, M = [], (1 << 64) - 1
+        for n in range(2, tc["ngram_size"] + 1):
+            mixed = 0
+            for i in range(n):
+                mixed ^= (ctx[i] * m.mult[i]) & M
+            for slot in range(tc["heads_per_ngram"]):
+                h = (n - 2) * tc["heads_per_ngram"] + slot
+                out.append(mixed % m.voc[h] + m.off[h])
+        return out
+    m.tokens = [7, eos, 9, 11, 13]
+    check(m.ple_rows(0) == rows_of([7, eos, eos]), "PLE: positions before the start read as EOS")
+    check(m.ple_rows(1) == rows_of([eos, 7, eos]), "PLE: the token's own EOS does not cut its context")
+    check(m.ple_rows(2) == rows_of([9, eos, eos]), "PLE: an EOS predecessor cuts itself and every older one")
+    check(m.ple_rows(4) == rows_of([13, 11, 9]), "PLE: plain context")
+    # --ple-pack on the bf16 pack: the same rows as the release shards, bit for bit
+    pack = os.path.join(tmp, "m.gguf")
+    cv.convert(hf, pack, "bf16")
+    mp = rf.Model(hf, pack)
+    rows = m.ple_rows(4) + m.ple_rows(1)
+    check(torch.equal(rf.Model.ple_gather(mp, rows), rf.Model.ple_gather(m, rows)) and mp.ple_pack is not None,
+          "PLE rows from the bf16 pack equal the release rows")
+    check(mp.ple_pack.type == "BF16", "pack table type")
+    mp.ple_pack.f.close()
+    # --teacher: one spool row per input but the last, equal to the incremental logits
+    prompts, gen, out = (os.path.join(tmp, d) for d in ("p", "g", "o"))
+    for d in (prompts, gen):
+        os.makedirs(d)
+    ids_p, ids_g = [3, 17, 40, eos, 5, 9], [12, 30, 30, 2]
+    with open(os.path.join(prompts, "c.u32"), "wb") as f:
+        f.write(struct.pack("<6I", *ids_p))
+    with open(os.path.join(gen, "c.gen.u32"), "wb") as f:
+        f.write(struct.pack("<4I", *ids_g))
+    check(rf.main([hf, "--prompts", prompts, "--out", out, "--teacher", gen]) == 0, "teacher run")
+    spool = os.path.join(out, "c.tml")
+    got = list(lc.records.read_spool(spool))
+    ids = ids_p + ids_g
+    check(len(got) == len(ids) - 1 and [r.label for r in got] == ids[1:], "spool rows and labels")
+    m.reset()
+    inc = torch.cat([m.forward([t]) for t in ids[:-1]])
+    err = max(float(np.abs(r.logits - inc[i].numpy()).max()) for i, r in enumerate(got))
+    check(err < 1e-3, "teacher spool rows equal the incremental logits (max diff %g)" % err)
+    s = lc.summarize(lc.compare_rows(lc.records.read_spool(spool), lc.records.read_spool(spool)))
+    check(s["top1_agree"] == len(ids) - 1 and s["kl_max"] == 0.0 and s["first_diff"] is None, "self comparison")
+    check(lc.main([spool, spool, "--prompt-len", str(len(ids_p)), "--json", os.path.join(tmp, "c.json")]) == 0,
+          "compare CLI")
+    try:
+        rf.main([hf, "--prompts", prompts, "--out", out, "--teacher", gen])
+        check(False, "an existing spool must not be overwritten")
+    except FileExistsError:
+        pass
+
+
 def main():
-    for fn in (test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

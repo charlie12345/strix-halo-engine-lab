@@ -2,6 +2,7 @@
 """Qwen4 MoE BF16 reference forward on the CPU (torch), read straight from the official release (HF names).
 
   ref_forward.py HF_DIR --prompts DIR_WITH_*.u32 --out GOLDEN_DIR [--gen 64] [--only NAME]
+  ref_forward.py HF_DIR --prompts DIR --out DIR --teacher GEN_DIR [--ple-pack PACK.gguf]   (logits, TMLLOG01 spool)
 
 Independent of tools/qwen4/convert.py: it reads the release tensors by their HF names and applies the math of the
 shared Qwen exp family as the engine implements it (cited per block below). BF16 weights, float32 activations, greedy.
@@ -13,7 +14,7 @@ Math (engine file:line of the shared family):
 - HC mix  tests/hip_hyper_mix_launcher_tests.hip:417-464, src/cuda/core/hc_wide_low_rank_body.inc:60-104:
   n_s = rms(W_s) * (g+1); t = down . n / hc; low = silu(t); gate = sigmoid(up . low); x = sum_s n_s*gate_s / hc;
   inj = 2 sigmoid(inject . n / hc); after the block W_s += out * inj_s. Final mix (no inject) -> lm_head.
-- PLE  src/ple_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
+- PLE  (n-gram context: the token's own EOS does not cut it, an EOS predecessor does) src/ple_lookup.cpp:79-264, src/cuda/models/qwen/qwen_plemtp.cu:279-369 (dilation = ngram_size,
   src/hip_ple_launcher.hip:1811), before layer ple's attention mix.
 - GDN  tests/hip_gdn_launcher_tests.hip:239-599 (release head order: value head j reads key head j // (v/k)).
 - attention  src/hip_indexed_attention_launcher.hip:880-1038 (q|gate per head, rotate-half RoPE on the first
@@ -22,6 +23,7 @@ Math (engine file:line of the shared family):
 - MoE  tests/hip_moe_route_launcher_tests.hip:281-384 (softmax, top-k, renormalised), shared expert with sigmoid gate.
 """
 import argparse
+import bisect
 import hashlib
 import json
 import math
@@ -73,8 +75,42 @@ def silu(x):
     return x * torch.sigmoid(x)
 
 
+class PackPle:
+    """PLE n-gram rows read from a pack's per_layer_token_embd.weight (BF16 / Q5_1 / IQ4_NL, dequantized with the
+    ggml reference formulas) in place of the release shards: the reference then sees the same table values as an
+    engine run on that pack, so a logit comparison measures the forward math alone."""
+
+    def __init__(self, path):
+        import importlib.util
+        import numpy as np
+        here = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location("qwen4_convert", os.path.join(here, "convert.py"))
+        conv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(conv)
+        gtype, shape, off = conv.gguf_index(path)["per_layer_token_embd.weight"]
+        self.rows, self.dim = shape
+        q = conv.ggml_ref_quant
+        blk = {conv.GGML_BF16: (1, 2), conv.GGML_Q5_1: (32, 24), conv.GGML_IQ4_NL: (32, 18)}
+        if gtype not in blk or self.dim % blk[gtype][0]:
+            raise RuntimeError("unsupported PLE table type %d / dim %d in %s" % (gtype, self.dim, path))
+        self.row_bytes = self.dim // blk[gtype][0] * blk[gtype][1]
+        if gtype == conv.GGML_BF16:
+            self.deq = lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).to(F)
+        else:
+            fn = q.dequant_q5_1 if gtype == conv.GGML_Q5_1 else q.dequant_iq4_nl
+            self.deq = lambda raw: torch.from_numpy(np.asarray(fn(raw, 1, self.dim), np.float32).reshape(-1).copy())
+        self.type, self.off, self.f = conv.TYPE_NAMES[gtype], off, open(path, "rb")
+
+    def row(self, r):
+        if not 0 <= r < self.rows:
+            raise RuntimeError("PLE row %d outside the pack table (%d rows)" % (r, self.rows))
+        self.f.seek(self.off + r * self.row_bytes)
+        return self.deq(self.f.read(self.row_bytes))
+
+
 class Model:
-    def __init__(self, hf_dir):
+    def __init__(self, hf_dir, ple_pack=None):
+        self.ple_pack = PackPle(ple_pack) if ple_pack else None
         cfg = json.load(open(os.path.join(hf_dir, "config.json")))
         self.c = c = cfg.get("text_config", cfg)
         self.w = Weights(hf_dir)
@@ -90,8 +126,13 @@ class Model:
         self.mult = [int(x) for x in self.w.get(e + "layer_multipliers").tolist()]
         self.off = [int(x) for x in self.w.get(e + "ngram_heads_offsets").tolist()]
         self.voc = [int(x) for x in self.w.get(e + "ngram_heads_vocab_sizes").tolist()]
-        shard0 = self.w.get(e + "ngram_embedding.shard_0.weight", keep=False)
-        self.shard_rows = shard0.shape[0]
+        # shard k starts at the sum of the earlier shards' rows (numeric order, as tools/qwen4/convert.py ple_table)
+        self.shard_start = [0]
+        k = 0
+        while e + "ngram_embedding.shard_%d.weight" % k in self.w.where:
+            name = e + "ngram_embedding.shard_%d.weight" % k
+            self.shard_start.append(self.shard_start[-1] + self.w._f(name).get_slice(name).get_shape()[0])
+            k += 1
         self.reset()
 
     def reset(self):
@@ -115,10 +156,13 @@ class Model:
 
     # --- PLE ------------------------------------------------------------------------------------------------------
     def ple_rows(self, pos):
-        ctx = [self.tokens[pos - i] if pos - i >= 0 else self.eos for i in range(3)]
-        for i in range(3):
+        # The token's own EOS does not cut its context; an EOS predecessor (or a position before the start) replaces
+        # itself and every older one (src/ple_lookup.cpp context loop).
+        g = self.c["ngram_size"]
+        ctx = [self.tokens[pos]] + [self.tokens[pos - i] if pos - i >= 0 else self.eos for i in range(1, g)]
+        for i in range(1, g):
             if ctx[i] == self.eos:
-                ctx[i:] = [self.eos] * (3 - i)
+                ctx[i:] = [self.eos] * (g - i)
                 break
         rows = []
         M = (1 << 64) - 1
@@ -133,10 +177,15 @@ class Model:
         return rows
 
     def ple_gather(self, rows):
+        if self.ple_pack is not None:
+            return torch.cat([self.ple_pack.row(r) for r in rows])
         e = LM + "layers.%d.ple.ple_embedding.ngram_embedding.shard_" % self.ple_layer
         out = []
         for r in rows:
-            s, k = divmod(r, self.shard_rows)
+            if not 0 <= r < self.shard_start[-1]:
+                raise RuntimeError("PLE row %d outside the release table (%d rows)" % (r, self.shard_start[-1]))
+            s = bisect.bisect_right(self.shard_start, r) - 1
+            k = r - self.shard_start[s]
             name = e + "%d.weight" % s
             out.append(self.w._f(name).get_slice(name)[k:k + 1].to(F)[0])
         return torch.cat(out)
@@ -299,6 +348,19 @@ def read_u32(path):
     return list(struct.unpack("<%dI" % (len(b) // 4), b))
 
 
+def write_spool(path, ids, logits):
+    """include/strix/teacher_logit_spool.hpp TMLLOG01: header, inputs, one row per input but the last (u32 input,
+    u64 position, vocab f32 logits predicting the next input), footer TMLEOF01 + row count."""
+    rows, vocab = logits.shape
+    if rows != len(ids) - 1:
+        raise RuntimeError("teacher spool needs one row per input but the last")
+    with open(path, "xb") as f:
+        f.write(b"TMLLOG01" + struct.pack("<QQQ", vocab, rows, len(ids)) + struct.pack("<%dI" % len(ids), *ids))
+        for p in range(rows):
+            f.write(struct.pack("<IQ", ids[p], p) + logits[p].contiguous().to(F).numpy().astype("<f4").tobytes())
+        f.write(b"TMLEOF01" + struct.pack("<Q", rows))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("hf_dir")
@@ -307,14 +369,26 @@ def main(argv=None):
     ap.add_argument("--gen", type=int, default=64)
     ap.add_argument("--only")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--ple-pack", metavar="GGUF", help="read the PLE n-gram rows from this pack's table (its stored "
+                    "type, dequantized) instead of the release shards")
+    ap.add_argument("--teacher", metavar="DIR", help="teacher-forced logits instead of greedy ids: the inputs are "
+                    "NAME.u32 + DIR/NAME.gen.u32; writes OUT/NAME.tml (the engine's TMLLOG01 spool, every row)")
     a = ap.parse_args(argv)
     if a.threads:
         torch.set_num_threads(a.threads)
     os.makedirs(a.out, exist_ok=True)
-    m = Model(a.hf_dir)
+    m = Model(a.hf_dir, a.ple_pack)
     names = sorted(f[:-4] for f in os.listdir(a.prompts) if f.endswith(".u32") and not f.endswith(".gen.u32"))
     if a.only:
         names = [n for n in names if n in a.only.split(",")]
+    if a.teacher:
+        for name in names:
+            t0 = time.time()
+            ids = read_u32(os.path.join(a.prompts, name + ".u32")) + read_u32(os.path.join(a.teacher, name + ".gen.u32"))
+            m.reset()
+            write_spool(os.path.join(a.out, name + ".tml"), ids, m.forward(ids)[:-1])
+            print("ref teacher %s: %d inputs, %.0f s" % (name, len(ids), time.time() - t0), flush=True)
+        return 0
     man = {"tool": "tools/qwen4/ref_forward.py", "source": os.path.abspath(a.hf_dir), "gen": a.gen,
            "arith": "BF16 weights, float32 activations, greedy", "torch": torch.__version__, "prompts": []}
     for name in names:

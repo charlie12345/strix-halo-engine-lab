@@ -667,11 +667,11 @@ inline std::string mini_speculation_line(const MiniSpeculationPolicy& policy, un
 }
 
 // The depth table by live lanes of a run (model data, spec::resolve_depth_by_live): the model's max_draft_by_live, or a
-// named table of the TOML (STRIX_DEPTH_BY_LIVE=halo -> max_draft_by_live_halo) in FAST and TURBO. The command line and
+// named table of the TOML (STRIX_DEPTH_BY_LIVE=taper -> max_draft_by_live_taper) in FAST and TURBO. The command line and
 // the server resolve and print it alike (spec::depth_by_live_line).
 inline spec::DepthByLiveChoice mini_depth_by_live(profile::Name tier) {
     namespace policy = model_data::inkling2_mini::drafter::policy;
-    static constexpr spec::NamedDepthTable named[] = {{"halo", policy::max_draft_by_live_halo}};
+    static constexpr spec::NamedDepthTable named[] = {{"taper", policy::max_draft_by_live_taper}};
     const char* requested = envcfg::text(spec::kDepthByLiveControl);
     return spec::resolve_depth_by_live(requested ? requested : "", profile::includes_fast(tier),
                                        policy::max_draft_by_live, named);

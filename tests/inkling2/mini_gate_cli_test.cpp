@@ -616,7 +616,7 @@ void test_options() {
                 strix::inkling2::mini_served_draft_by_live(true) == std::vector<std::uint32_t>({7U, 7U}),
             "served drafts by live lanes: model defaults and opt-in mixed rounds");
     {
-        // Named depth table (STRIX_DEPTH_BY_LIVE): OFF is today's table, halo is {7,4,4,...} in FAST/TURBO only.
+        // Named depth table (STRIX_DEPTH_BY_LIVE): OFF is today's table, taper is {7,4,4,...} in FAST/TURBO only.
         namespace ink = strix::inkling2;
         using strix::profile::Name;
         require(unsetenv(strix::spec::kDepthByLiveControl) == 0, "cannot clear the depth table");
@@ -629,22 +629,22 @@ void test_options() {
                             "strix-depth-by-live/v1 requested model effective model table=7,2",
                     "depth table OFF equals the model table");
         }
-        require(setenv(strix::spec::kDepthByLiveControl, "halo", 1) == 0, "cannot set the depth table");
+        require(setenv(strix::spec::kDepthByLiveControl, "taper", 1) == 0, "cannot set the depth table");
         for (const auto tier : {Name::fast, Name::turbo}) {
             const auto on = ink::mini_depth_by_live(tier);
             const auto line = strix::spec::depth_by_live_line(on);
-            require(on.effective == "halo" &&
+            require(on.effective == "taper" &&
                         strix::spec::depth_by_live_expanded(on, 8U) ==
                             std::vector<std::uint32_t>({7U, 4U, 4U, 4U, 4U, 4U, 4U, 4U}) &&
                         ink::mini_served_draft_by_live(true, &on) == std::vector<std::uint32_t>({7U, 4U}) &&
-                        line == "strix-depth-by-live/v1 requested halo effective halo table=7,4" &&
+                        line == "strix-depth-by-live/v1 requested taper effective taper table=7,4" &&
                         line.find('\n') == std::string::npos && line.find("declin") == std::string::npos,
-                    "depth table halo gives {7,4,4,...} at 1..8 live lanes");
+                    "depth table taper gives {7,4,4,...} at 1..8 live lanes");
         }
         const auto exact = ink::mini_depth_by_live(Name::standard);
         require(exact.effective == "model" && exact.rows == std::vector<std::uint32_t>({7U, 2U}) &&
                     strix::spec::depth_by_live_line(exact) ==
-                        "strix-depth-by-live/v1 requested halo effective model table=7,2 inactive exact-tier",
+                        "strix-depth-by-live/v1 requested taper effective model table=7,2 inactive exact-tier",
                 "EXACT keeps the model's depth table");
         require(setenv(strix::spec::kDepthByLiveControl, "nosuch", 1) == 0, "cannot set the depth table");
         bool threw = false;

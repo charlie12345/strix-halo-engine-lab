@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dense_wide_scratch.hpp"
+#include "lds_barrier.hpp"
 #include "strix/exec/cohort_limits.hpp"
 // Dense decode projection binding of the shared small-row sweep (gemv_rows_direct.inc) to the shared
 // BF16 / Q8_0 chunk decoders (weight_decode.hpp). out[r][o] = sum_k W[o][k] * x[r][k], rows 1..16.
@@ -10,12 +11,14 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <initializer_list>
 #include <limits>
 #include <span>
 #include <stdexcept>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace strix::core {
 // Row sweeps of a dense projection. rows <= 16 (decode / verify / draft windows): ONE call of the real count; the bound
@@ -124,6 +127,16 @@ constexpr rows::RowGrid plan_bf16_verify_grid(const unsigned* outputs, unsigned 
     while (first + 1U < shapes.size() && shapes[first + 1U].bucket >= live_rows) ++first;
     return rows::row_grid(live_rows, std::span(shapes).subspan(first), target);
 }
+
+// A verify group the weight-resident sweep may run (rows::resident_rows_admitted over the 16-output block plan, the
+// plan of the 16-row tight tile). Same-input projections share K.
+constexpr bool bf16_resident_rows_admitted(const unsigned* outputs, unsigned count, unsigned inputs, unsigned live_rows,
+                                           unsigned compute_units) {
+    TightBlocks blocks{};
+    return live_rows <= exec::kCohortTableMaxRows &&
+           plan_tight_blocks(outputs, count, rows::kResidentBlockOutputs, blocks) &&
+           rows::resident_rows_admitted(inputs, live_rows, blocks.first[count], compute_units);
+}
 // Row plan of enqueue_tight_row_chunks (exact prefill windows over a tight view): `chunks` whole 16-row chunks in one
 // grid (grid.y = chunk, launches of at most kMaxGridY chunks), then `tail` (0..15) rows in one enqueue_tight_rows call.
 // Chunk c covers rows [16 c, 16 c + 16): the rows of the 16-row loop's c-th call.
@@ -147,8 +160,11 @@ inline constexpr unsigned kChunkGridMaxBlocks = 64U;
 #if defined(__HIPCC__)
 #include "gemv_rows.hpp"
 #include "strix/attn/group_indexer.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "weight_decode.hpp"
+
+#include <cstdio>
 
 namespace strix::core::dense_linear {
 
@@ -190,13 +206,17 @@ inline constexpr unsigned kRowGroup = kLongDecode<Format> && Rows > 4U ? 4U : Ro
 
 struct NoPairStore {};
 
-template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep, class PairStore = NoPairStore>
+// Staged: the block is rows::kStagedRowWaves waves and runs the shared staged sweep (activations once per block in LDS,
+// gemv_rows_staged.inc) instead of the direct one; same accumulator order, same bits (see rows::staged_row_bucket).
+template <unsigned Rows, unsigned T, weight_decode::Format Format, Epilogue Ep, class PairStore = NoPairStore,
+          bool Staged = false>
 __device__ __forceinline__ void body(View w, View up, const float* x, float* out, unsigned nrows, unsigned block,
                                      const std::uint32_t* ids = nullptr, const std::uint32_t* in_rows = nullptr,
                                      const std::uint32_t* out_rows = nullptr, PairStore pair_store = {}) {
     constexpr bool paired_store = !std::is_same_v<PairStore, NoPairStore>;
     static_assert(!paired_store || (Rows == 1U && Ep == Epilogue::store_tight_rows));
-    const unsigned first = (block * 4U + threadIdx.x / 32U) * T, lane = threadIdx.x % 32U;
+    constexpr unsigned block_waves = Staged ? core::rows::kStagedRowWaves : 4U;
+    const unsigned first = (block * block_waves + threadIdx.x / 32U) * T, lane = threadIdx.x % 32U;
     constexpr bool tight = Ep == Epilogue::store_tight_rows || Ep == Epilogue::store_tight_rows_bf16;
     constexpr bool gather = Ep == Epilogue::store_gathered || Ep == Epilogue::store_gathered_bf16;
     constexpr unsigned Streams = Ep == Epilogue::silu_mul || paired_store ? 2U : 1U;
@@ -218,7 +238,14 @@ __device__ __forceinline__ void body(View w, View up, const float* x, float* out
             (Ep == Epilogue::store_tight_rows_bf16 || Ep == Epilogue::store_gathered_bf16)                          \
                 ? attn::group_indexer::bf16_round(sa) : (sa);                                                       \
     }
-    if constexpr (Rows == 1U && T == 1U) {
+    if constexpr (Staged) {
+        static_assert(core::rows::staged_row_bucket(Rows) && Rows <= gemv_rows::max_rows && Streams == 1U &&
+                      !paired_store && !gather && Ep != Epilogue::store_mapped);
+        constexpr unsigned Waves = block_waves, Buffers = 1U;
+        static_assert(gemv_rows::stage_bytes(Rows, Buffers) <= gemv_rows::lds_limit);
+        __shared__ float4 staged[Buffers][Rows * 4U * 32U];
+#include "gemv_rows_staged.inc"
+    } else if constexpr (Rows == 1U && T == 1U) {
         // One row, one output per wave: two chunk loads in flight per lane (cold K3072 x 2304 BF16: 84 -> 73 us).
 #define GEMV_ROWS_K_UNROLL 2
 #include "gemv_rows_direct.inc"
@@ -351,18 +378,351 @@ __global__ void __launch_bounds__(128) grouped_kernel(Group g, const float* x, u
     body<Rows, T, Format, Ep>(g.w[projection], g.w[projection], x, g.out[projection], nrows, block);
 }
 
-// Grid y assigns each activation bucket its own copy of the incumbent tight-row body.
-template <unsigned Rows, unsigned Tile, Epilogue Ep>
-__global__ __launch_bounds__(128) void bf16_row_grid_kernel(TightGroup group, const float* input,
-                                                           unsigned rows) {
+// Each (column block, activation bucket) cell runs its own copy of the incumbent tight-row body. PanelMajor only
+// changes which workgroup index owns a cell (rows::grid_cell): the buckets of one weight panel become consecutive
+// workgroups, so a wide verify reads each panel from DRAM about once instead of once per bucket. Same bits.
+// Staged (rows::staged_row_bucket): the cell's block is kStagedRowWaves waves on the shared staged sweep, the same
+// 4 x Tile outputs per block (so the same cells), activations read once per block. Same bits.
+template <unsigned Rows, unsigned Tile, bool Staged>
+inline constexpr unsigned kRowGridThreads = Staged ? core::rows::kStagedRowWaves * 32U : 128U;
+// Staged: at least 8 waves per SIMD (<= 192 VGPR), so two 32 KiB-LDS blocks share a CU; the prefetch window would
+// otherwise push the 16-row body to 204 VGPR and one block per CU (s_dense2 ISA). Direct: the incumbent bound.
+template <bool Staged>
+inline constexpr unsigned kRowGridMinWaves = Staged ? 8U : 1U;
+
+template <unsigned Rows, unsigned Tile, Epilogue Ep, bool PanelMajor = false, bool Staged = false>
+__global__ __launch_bounds__((kRowGridThreads<Rows, Tile, Staged>), (kRowGridMinWaves<Staged>)) void bf16_row_grid_kernel(TightGroup group,
+                                                                                         const float* input,
+                                                                                         unsigned rows) {
+    constexpr unsigned T = Staged ? core::rows::staged_outputs_per_wave(4U * Tile) : Tile;
+    static_assert(!Staged || T * core::rows::kStagedRowWaves == 4U * Tile);
+    const auto cell = core::rows::grid_cell(blockIdx.x, blockIdx.y, PanelMajor);
+    unsigned p;
+    std::uint32_t local;
+    decode::locate(group.blocks.first, group.blocks.count, cell.column, p, local);
+    const auto& w = group.w[p];
+    const unsigned first = cell.row_block * Rows;
+    const unsigned live = rows - first < Rows ? rows - first : Rows;
+    body<Rows, T, weight_decode::Format::bf16, Ep, NoPairStore, Staged>(
+        w, w, input + std::size_t{first} * w.inputs, group.out[p] + std::size_t{first} * w.outputs, live, local);
+}
+
+// Weight-resident form of bf16_row_grid_kernel (rows::resident_rows_admitted): one block per 16-output column block,
+// no grid y. Each of the 8 waves loads its 2 outputs' chunks c = lane, lane + 32, ... into registers once and sweeps
+// every live row; the rows come through LDS, kResidentStageRows rows x 32 chunks per stage (rows::resident_stage_*),
+// double buffered, one barrier per stage. Per (output, row) the sum is the tight body's chain: accumulator +0, chunks
+// lane, lane + 32, ... ascending, elements 0..15 ascending, acc = acc + w * x, wave_sum32, same store -> the bits of
+// bf16_row_grid_kernel / grouped_kernel / enqueue_tight_rows for every row count (ids do not depend on the width).
+// Rows past the live count alias row 0 and are not stored.
+// Register budget: 2 blocks of 8 waves per CU (amdgpu_waves_per_eu 8 -> <= 192 VGPR). The packed weights are
+// re-declared opaque at each pass so the compiler cannot hoist all MaxChunks x 16 x T converted floats out of the
+// row loop (the first build did: 256 VGPR + 240 B scratch, one block per CU, slower than the row grid).
+//
+// Streamed schedule (Streamed = true, rows::kStreamGroupRows / kStreamRingDepth): the same lanes, chunks, stage layout,
+// FMA body and store, in the loop nest row group -> step s ascending -> 8-row pass q (kStreamGroupPasses per group, the
+// passes past the live rows are dead: no fetch, no FMA, no store, only the barrier). Only step s's weights are live, in
+// a register ring of 2 steps: slot = s % 2 within each group (every group starts on slot 0; with an odd step count the
+// slot-1 refill made by the previous group's last step is moved to slot 0 at the group start), so every register index
+// is a constant. Stage i of the full sequence uses activation set and LDS buffer q % 2 (passes per
+// group even). Order inside stage i, which is what keeps the weight stream in flight under the in-order vmcnt:
+// (1) fetch activations of stage i + 2 into set q % 2 (committed at the end of stage i - 1), (2) at q == 0 refill the
+// free ring slot with the next global step (issued after (1), so the next wait that has to retire it is the commit of
+// stage i + 3's fetch, three stages later; its use is kStreamGroupPasses stages later), (3) FMAs of stage i, (4) commit
+// stage i + 1 to LDS buffer (q + 1) % 2, (5) barrier. Per (output, row): +0, chunks lane, lane + 32, ... ascending,
+// elements ascending, acc + w * x, wave_sum32, same store: the row-grid bits; the group split never splits a row's chain.
+template <Epilogue Ep>
+__device__ __attribute__((always_inline)) inline void bf16_streamed_rows_sweep(const View& w, float* const out,
+                                                                                const float* input, unsigned rows,
+                                                                                unsigned first, float4 (*staged)[core::rows::kResidentStageFloat4]) {
+    namespace cr = core::rows;
+    constexpr unsigned T = cr::kResidentOutputsPerWave, R = cr::kResidentStageRows, GP = cr::kStreamGroupPasses;
+    static_assert(cr::kStreamRingDepth == 2U && GP % 2U == 0U, "constant ring slots and stage parities");
+    using Chunk = weight_decode::Chunk<weight_decode::Format::bf16>;
+    const unsigned lane = threadIdx.x % 32U;
+    const unsigned inputs = w.inputs, outputs = w.outputs, chunks = inputs / 16U, steps = (chunks + 31U) / 32U;
+    const unsigned groups = cr::stream_groups(rows);
+    const bool valid = first < outputs;
+    const auto slot = cr::resident_stage_slot(threadIdx.x);
+    const std::uint8_t* weight_row[T];
+#pragma unroll
+    for (unsigned t = 0; t < T; ++t) weight_row[t] = w.data + std::size_t(min(first + t, outputs - 1U)) * w.row_bytes;
+
+    Chunk ring[2][T]{};
+    // Two activation sets as separate float4 locals (the resident sweep's p0..p3 form): an array or a struct of float4
+    // is filled by a global -> private memcpy that the compiler leaves in scratch; separate locals are promoted.
+    float4 a0p0{}, a0p1{}, a0p2{}, a0p3{}, a1p0{}, a1p1{}, a1p2{}, a1p3{};
+    bool a0live = false, a1live = false;
+    struct ActSet {
+        float4 &p0, &p1, &p2, &p3;
+        bool& live;
+    };
+    const auto act_set = [&]<unsigned Set>() __attribute__((always_inline)) -> ActSet {
+        if constexpr (Set == 0U) return ActSet{a0p0, a0p1, a0p2, a0p3, a0live};
+        else return ActSet{a1p0, a1p1, a1p2, a1p3, a1live};
+    };
+    const auto live = [&](cr::StreamStage st) { return cr::stream_stage_live(st, rows); };
+    // Loads are unconditional, from a clamped in-bounds address (weight_row is already clamped to the last output, the
+    // chunk to the last chunk, the row to row 0): a load under a lane guard (c < chunks) becomes a phi of the loop-carried
+    // ring / set registers, and the wait counter pass then retires every load in flight (vmcnt(0)) before the consume.
+    // Values loaded for a dead lane / stage are never used: the consume keeps its lane guard and the commit its live flag.
+    const unsigned last_chunk = chunks > 0U ? chunks - 1U : 0U;
+    const auto fetch_weights = [&]<unsigned Slot>(unsigned step) __attribute__((always_inline)) {
+        const unsigned c0 = step * 32U + lane, c = c0 < last_chunk ? c0 : last_chunk;
+#pragma unroll
+        for (unsigned t = 0; t < T; ++t) ring[Slot][t] = Chunk(weight_row[t], c * 16U);
+    };
+    const auto fetch_stage = [&]<unsigned Set>(cr::StreamStage st) __attribute__((always_inline)) {
+        const ActSet a = act_set.template operator()<Set>();
+        const unsigned fc = st.step * 32U + slot.chunk, fr = (st.group * GP + st.pass) * R + slot.row;
+        a.live = live(st) && fc < chunks;
+        const auto* source = reinterpret_cast<const float4*>(input + std::size_t(fr < rows ? fr : 0U) * inputs +
+                                                             std::size_t(fc < last_chunk ? fc : last_chunk) * 16U);
+        a.p0 = source[0];
+        a.p1 = source[1];
+        a.p2 = source[2];
+        a.p3 = source[3];
+    };
+    const auto commit_stage = [&]<unsigned Set>() __attribute__((always_inline)) {
+        const ActSet a = act_set.template operator()<Set>();
+        if (a.live) {
+            float4* stage_out = staged[Set];
+            stage_out[cr::resident_stage_index(slot.row, 0U, slot.chunk)] = a.p0;
+            stage_out[cr::resident_stage_index(slot.row, 1U, slot.chunk)] = a.p1;
+            stage_out[cr::resident_stage_index(slot.row, 2U, slot.chunk)] = a.p2;
+            stage_out[cr::resident_stage_index(slot.row, 3U, slot.chunk)] = a.p3;
+        }
+        a.live = false;
+    };
+
+    // Prologue: global step 0 weights, stages 0 and 1 in flight, stage 0 in LDS buffer 0.
+    const cr::StreamStage stage0{0U, 0U, 0U, true};
+    const cr::StreamStage stage1 = cr::stream_next(stage0, rows, steps);
+    fetch_stage.template operator()<0U>(stage0);
+    fetch_weights.template operator()<0U>(0U);
+    fetch_stage.template operator()<1U>(stage1);
+    commit_stage.template operator()<0U>();
+    lds_barrier();
+
+    const auto group_body = [&](unsigned group) __attribute__((always_inline)) {
+        float acc[T][GP * R] = {};
+        // Steps and passes are unrolled as template indices so ring slots, activation sets and LDS buffers are constants.
+        // Odd = s % 2 (the step loop runs in pairs from an even step), so ring slots stay constants.
+        const auto stage_body = [&]<unsigned Odd, unsigned q>(unsigned s) __attribute__((always_inline)) {
+                    const cr::StreamStage at{group, s, q, true};
+                    const cr::StreamStage next1 = cr::stream_next(at, rows, steps);
+                    const cr::StreamStage next2 = next1.valid ? cr::stream_next(next1, rows, steps) : cr::StreamStage{};
+                    // (1) activations two stages ahead into the set this stage already committed.
+                    if constexpr (q % 2U == 0U) fetch_stage.template operator()<0U>(next2);
+                    else fetch_stage.template operator()<1U>(next2);
+                    // (2) the free ring slot takes the next global step (this group's s + 1, or the next group's 0).
+                    if constexpr (q == 0U) {
+                        constexpr unsigned refill = (Odd + 1U) % 2U;
+                        if (s + 1U < steps) fetch_weights.template operator()<refill>(s + 1U);
+                        else if (group + 1U < groups) fetch_weights.template operator()<refill>(0U);
+                    }
+                    // (3) FMAs of this stage (dead passes skip them; wave-uniform).
+                    constexpr unsigned use_slot = Odd;
+                    if ((group * GP + q) * R < rows) {
+#pragma unroll
+                        for (unsigned t = 0; t < T; ++t) {
+                            auto& c = ring[use_slot][t];
+                            asm volatile("" : "+v"(c.a.x), "+v"(c.a.y), "+v"(c.a.z), "+v"(c.a.w), "+v"(c.b.x), "+v"(c.b.y),
+                                              "+v"(c.b.z), "+v"(c.b.w));
+                        }
+                        if (valid && s * 32U + lane < chunks) {
+                            const float4* in = staged[q % 2U];
+#pragma unroll
+                            for (unsigned g = 0; g < 4; ++g) {
+                                // Weights of this g decoded once (8 floats), then one staged row at a time (4 floats):
+                                // per accumulator the chain is still g ascending, k ascending (same bits); holding all
+                                // R rows of x (32 VGPR) is what pushed the ring and activation sets into scratch.
+                                float v[T][4];
+#pragma unroll
+                                for (unsigned t = 0; t < T; ++t) {
+#pragma unroll
+                                    for (unsigned k = 0; k < 4; ++k) v[t][k] = ring[use_slot][t].at(4U * g + k);
+                                }
+#pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    const float4 x = in[cr::resident_stage_index(r, g, lane)];
+#pragma unroll
+                                    for (unsigned k = 0; k < 4; ++k) {
+                                        const float in_value = k == 0 ? x.x : k == 1 ? x.y : k == 2 ? x.z : x.w;
+#pragma unroll
+                                        for (unsigned t = 0; t < T; ++t)
+                                            acc[t][q * R + r] = acc[t][q * R + r] + v[t][k] * in_value;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // (4) commit stage i + 1 into the other LDS buffer (last read before the previous barrier), (5).
+                    if constexpr (q % 2U == 0U) commit_stage.template operator()<1U>();
+                    else commit_stage.template operator()<0U>();
+                    lds_barrier();
+        };
+        // One step = GP unrolled stages; steps run as a rolled loop of pairs (code: 2 x GP stage bodies per parity).
+        const auto step_body = [&]<unsigned Odd>(unsigned s) __attribute__((always_inline)) {
+            [&]<unsigned... Q>(std::integer_sequence<unsigned, Q...>) __attribute__((always_inline)) {
+                (stage_body.template operator()<Odd, Q>(s), ...);
+            }(std::make_integer_sequence<unsigned, GP>{});
+        };
+#pragma unroll 1
+        for (unsigned s = 0; s < steps; s += 2U) {  // uniform over the block
+            step_body.template operator()<0U>(s);
+            if (s + 1U < steps) step_body.template operator()<1U>(s + 1U);
+        }
+        if (valid) {
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) {
+#pragma unroll
+                for (unsigned rr = 0; rr < GP * R; ++rr) {
+                    const float sum = wave_sum32(acc[t][rr]);
+                    const unsigned row = group * GP * R + rr, o = first + t;
+                    if (lane == 0 && o < outputs && row < rows)
+                        out[std::size_t(row) * outputs + o] =
+                            Ep == Epilogue::store_tight_rows_bf16 ? attn::group_indexer::bf16_round(sum) : sum;
+                }
+            }
+        }
+    };
+    for (unsigned group = 0; group < groups; ++group) {
+        // Every group starts on ring slot 0, so all slot indices are compile-time constants (a runtime choice between two
+        // slot parities lets the compiler merge both bodies, the ring indices turn dynamic and the ring goes to scratch).
+        // With an odd step count the previous group's last step (even) refilled slot 1 with this group's step 0: move it.
+        if (group > 0U && steps % 2U == 1U) {
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) ring[0][t] = ring[1][t];
+        }
+        group_body(group);
+    }
+}
+
+template <unsigned MaxChunks, Epilogue Ep, bool Streamed = false>
+__global__ __launch_bounds__(core::rows::kResidentWaves * 32U) __attribute__((amdgpu_waves_per_eu(8)))
+void bf16_resident_rows_kernel(TightGroup group, const float* input, unsigned rows) {
+    static_assert(Ep == Epilogue::store_tight_rows || Ep == Epilogue::store_tight_rows_bf16);
+    constexpr unsigned Waves = core::rows::kResidentWaves, T = core::rows::kResidentOutputsPerWave, R = core::rows::kResidentStageRows;
+    using Chunk = weight_decode::Chunk<weight_decode::Format::bf16>;
+    __shared__ float4 staged[2][core::rows::kResidentStageFloat4];
     unsigned p;
     std::uint32_t local;
     decode::locate(group.blocks.first, group.blocks.count, blockIdx.x, p, local);
     const auto& w = group.w[p];
-    const unsigned first = blockIdx.y * Rows;
-    const unsigned live = rows - first < Rows ? rows - first : Rows;
-    body<Rows, Tile, weight_decode::Format::bf16, Ep>(
-        w, w, input + std::size_t{first} * w.inputs, group.out[p] + std::size_t{first} * w.outputs, live, local);
+    float* const out = group.out[p];
+    const unsigned lane = threadIdx.x % 32U, first = (local * Waves + threadIdx.x / 32U) * T;
+    const unsigned inputs = w.inputs, outputs = w.outputs, chunks = inputs / 16U, steps = (chunks + 31U) / 32U;
+    const unsigned passes = (rows + R - 1U) / R;
+    const bool valid = first < outputs;
+    if constexpr (Streamed) {
+        bf16_streamed_rows_sweep<Ep>(w, out, input, rows, first, staged);
+        return;
+    }
+
+    Chunk weights[T][MaxChunks]{};
+    if (valid) {
+#pragma unroll
+        for (unsigned t = 0; t < T; ++t) {
+            const auto* row = w.data + std::size_t(min(first + t, outputs - 1U)) * w.row_bytes;
+#pragma unroll
+            for (unsigned s = 0; s < MaxChunks; ++s)
+                if (s * 32U + lane < chunks) weights[t][s] = Chunk(row, (s * 32U + lane) * 16U);
+        }
+    }
+    // A stage is fetched into registers before the current stage's FMAs and stored to LDS after them, so the global
+    // latency hides under the compute; the double buffer needs one barrier per stage.
+    const auto slot = core::rows::resident_stage_slot(threadIdx.x);
+    float4 p0{}, p1{}, p2{}, p3{};
+    bool fetched = false;
+#define STRIX_RESIDENT_FETCH(PASS, STEP)                                                                              \
+    do {                                                                                                              \
+        const unsigned fc = (STEP) * 32U + slot.chunk, fr = (PASS) * R + slot.row;                                    \
+        fetched = fc < chunks;                                                                                        \
+        if (fetched) {                                                                                                \
+            const auto* source = reinterpret_cast<const float4*>(input + std::size_t(fr < rows ? fr : 0U) * inputs +  \
+                                                                 std::size_t(fc) * 16U);                              \
+            p0 = source[0];                                                                                           \
+            p1 = source[1];                                                                                           \
+            p2 = source[2];                                                                                           \
+            p3 = source[3];                                                                                           \
+        }                                                                                                             \
+    } while (false)
+#define STRIX_RESIDENT_COMMIT(BUFFER)                                                                                 \
+    do {                                                                                                              \
+        if (fetched) {                                                                                                \
+            float4* stage_out = staged[(BUFFER)];                                                                     \
+            stage_out[core::rows::resident_stage_index(slot.row, 0U, slot.chunk)] = p0;                               \
+            stage_out[core::rows::resident_stage_index(slot.row, 1U, slot.chunk)] = p1;                               \
+            stage_out[core::rows::resident_stage_index(slot.row, 2U, slot.chunk)] = p2;                               \
+            stage_out[core::rows::resident_stage_index(slot.row, 3U, slot.chunk)] = p3;                               \
+        }                                                                                                             \
+        fetched = false;                                                                                              \
+    } while (false)
+
+    STRIX_RESIDENT_FETCH(0U, 0U);
+    STRIX_RESIDENT_COMMIT(0U);
+    lds_barrier();
+    unsigned buffer = 0U;
+    for (unsigned pass = 0; pass < passes; ++pass) {
+#pragma unroll
+        for (unsigned t = 0; t < T; ++t)
+#pragma unroll
+            for (unsigned s = 0; s < MaxChunks; ++s) {
+                auto& c = weights[t][s];
+                asm volatile("" : "+v"(c.a.x), "+v"(c.a.y), "+v"(c.a.z), "+v"(c.a.w), "+v"(c.b.x), "+v"(c.b.y),
+                                  "+v"(c.b.z), "+v"(c.b.w));
+            }
+        float acc[T][R] = {};
+#pragma unroll
+        for (unsigned s = 0; s < MaxChunks; ++s) {
+            if (s < steps) {  // uniform over the block
+                if (s + 1U < steps) STRIX_RESIDENT_FETCH(pass, s + 1U);
+                else if (pass + 1U < passes) STRIX_RESIDENT_FETCH(pass + 1U, 0U);
+                if (valid && s * 32U + lane < chunks) {
+                    const float4* in = staged[buffer];
+#pragma unroll
+                    for (unsigned g = 0; g < 4; ++g) {
+                        float4 x[R];
+#pragma unroll
+                        for (unsigned r = 0; r < R; ++r) x[r] = in[core::rows::resident_stage_index(r, g, lane)];
+#pragma unroll
+                        for (unsigned k = 0; k < 4; ++k) {
+#pragma unroll
+                            for (unsigned t = 0; t < T; ++t) {
+                                const float v = weights[t][s].at(4U * g + k);
+#pragma unroll
+                                for (unsigned r = 0; r < R; ++r) {
+                                    const float in_value = k == 0   ? x[r].x
+                                                           : k == 1 ? x[r].y
+                                                           : k == 2 ? x[r].z
+                                                                    : x[r].w;
+                                    acc[t][r] = acc[t][r] + v * in_value;
+                                }
+                            }
+                        }
+                    }
+                }
+                STRIX_RESIDENT_COMMIT(buffer ^ 1U);  // last read before the previous barrier
+                lds_barrier();
+                buffer ^= 1U;
+            }
+        }
+        if (valid) {
+#pragma unroll
+            for (unsigned t = 0; t < T; ++t) {
+#pragma unroll
+                for (unsigned r = 0; r < R; ++r) {
+                    const float sum = wave_sum32(acc[t][r]);
+                    const unsigned row = pass * R + r, o = first + t;
+                    if (lane == 0 && o < outputs && row < rows)
+                        out[std::size_t(row) * outputs + o] =
+                            Ep == Epilogue::store_tight_rows_bf16 ? attn::group_indexer::bf16_round(sum) : sum;
+                }
+            }
+        }
+    }
+#undef STRIX_RESIDENT_FETCH
+#undef STRIX_RESIDENT_COMMIT
 }
 
 // Slot rows (MoE experts selected on the device): launch (slot, projection) pairs, one decode row per slot, each with
@@ -501,9 +861,23 @@ inline void launch_bf16_tight_rows(View w, const float* input, float* output, un
     launch_tight_rows<Rows, weight_decode::Format::bf16, RoundBf16>(w, input, output, rows, stream);
 }
 
+// STRIX_HIP_DENSE_STAGED_ROWS=1: BF16 row-grid buckets of 8..16 rows run the shared staged sweep (rows::staged_row_bucket):
+// activations once per block in LDS instead of once per wave. Default OFF until the C1/C8/C32/C64 A/B; EXACT (same
+// accumulator order, same bits at every width). One startup receipt on first use.
+inline bool dense_staged_rows_enabled() {
+    static const bool enabled = [] {
+        const bool on = ::strix::env_flag_default_off("STRIX_HIP_DENSE_STAGED_ROWS");
+        std::fprintf(stderr, "strix-hip-dense-row-grid-schedule/v1 schedule=%s buckets=8..16 waves=%u class=exact\n",
+                     on ? "staged" : "direct", static_cast<unsigned>(core::rows::kStagedRowWaves));
+        return on;
+    }();
+    return enabled;
+}
+
 template <unsigned Rows, bool RoundBf16 = false, bool RowGrid = false>
 inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* output, unsigned count,
-                                               const float* input, unsigned rows, hipStream_t stream) {
+                                               const float* input, unsigned rows, hipStream_t stream,
+                                               bool panel_major = false) {
     constexpr unsigned tile = kTightTile<Rows>;
     constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
     if (count == 0U || count > kTightGroupMax) return hipErrorInvalidValue;
@@ -518,11 +892,109 @@ inline hipError_t launch_bf16_tight_rows_group(const View* w, float* const* outp
     if constexpr (RowGrid) {
         const auto grid = core::rows::row_grid(rows, group.blocks.total(), Rows, Rows);
         if (grid.row_blocks == 0U || grid.row_blocks > kMaxGridY) return hipErrorInvalidValue;
-        bf16_row_grid_kernel<Rows, tile, epilogue>
-            <<<dim3(group.blocks.total(), grid.row_blocks), 128, 0, stream>>>(group, input, rows);
+        const auto columns = static_cast<std::uint32_t>(group.blocks.total());
+        const bool panel = panel_major && grid.row_blocks > 1U && columns <= kMaxGridY;
+        const auto launch = [&]<bool PanelMajor, bool Staged>() {
+            const auto dims = core::rows::cell_grid(columns, grid.row_blocks, PanelMajor);
+            bf16_row_grid_kernel<Rows, tile, epilogue, PanelMajor, Staged>
+                <<<dim3(dims.x, dims.y), kRowGridThreads<Rows, tile, Staged>, 0, stream>>>(group, input, rows);
+        };
+        bool staged = false;
+        if constexpr (core::rows::staged_row_bucket(Rows)) staged = dense_staged_rows_enabled();
+        if (staged) {
+            if constexpr (core::rows::staged_row_bucket(Rows)) {
+                if (panel) launch.template operator()<true, true>();
+                else launch.template operator()<false, true>();
+            }
+        } else if (panel) {
+            launch.template operator()<true, false>();
+        } else {
+            launch.template operator()<false, false>();
+        }
     } else {
         grouped_kernel<Rows, tile, weight_decode::Format::bf16, epilogue, TightGroup>
             <<<group.blocks.first[count], 128, 0, stream>>>(group, input, rows);
+    }
+    return hipGetLastError();
+}
+
+// Wide BF16 verify schedule switches (rows::wide_dense_schedule), read once, one startup receipt on first use.
+// STRIX_HIP_DENSE_RESIDENT_ROWS: 0 (default) row grid; 1 weight-resident sweep (weights once per launch, rocprofv3 on
+// gfx1151: the row grid's FETCH_SIZE is the matrix times its row blocks); 2 streamed ring sweep (weights once per
+// 32-row group, kept in flight under the stage FMAs). STRIX_HIP_DENSE_PANEL_MAJOR=1: row-grid launches of a matrix
+// group larger than the last-level cache at 2..4 row blocks dispatch panel-major. All EXACT: the bits of the row grid
+// at every width. Default OFF until the C1/C8/C32/C64 A/B.
+inline constexpr std::uint64_t kHipLastLevelCacheBytes = 32ULL << 20U;  // gfx1151 MALL (Infinity Cache)
+struct DenseWideSwitches {
+    std::uint32_t sweep = 0;
+    bool panel = false;
+};
+inline const DenseWideSwitches& dense_wide_switches() {
+    static const DenseWideSwitches switches = [] {
+        DenseWideSwitches s{};
+        s.sweep = static_cast<std::uint32_t>(::strix::env_choice("STRIX_HIP_DENSE_RESIDENT_ROWS", 0U, {"0", "1", "2"}));
+        s.panel = ::strix::env_flag_default_off("STRIX_HIP_DENSE_PANEL_MAJOR");
+        std::fprintf(stderr,
+                     "strix-hip-dense-wide-schedule/v1 sweep=%s panel=%s min_rows=%u max_k=%u waves=%u "
+                     "outputs_per_wave=%u stage_rows=%u ring=%u group_rows=%u cache_mib=%u class=exact\n",
+                     s.sweep == 2U ? "streamed" : s.sweep == 1U ? "resident" : "row-grid", s.panel ? "mall" : "off",
+                     static_cast<unsigned>(core::rows::kResidentMinRows),
+                     static_cast<unsigned>(core::rows::kResidentMaxChunksPerLane * 32U * 16U),
+                     static_cast<unsigned>(core::rows::kResidentWaves),
+                     static_cast<unsigned>(core::rows::kResidentOutputsPerWave),
+                     static_cast<unsigned>(core::rows::kResidentStageRows),
+                     static_cast<unsigned>(core::rows::kStreamRingDepth),
+                     static_cast<unsigned>(core::rows::kStreamGroupRows),
+                     static_cast<unsigned>(kHipLastLevelCacheBytes >> 20U));
+        return s;
+    }();
+    return switches;
+}
+
+// The shape the shared planner sees for one verify group (host constexpr; tests replay it).
+constexpr core::rows::WideShape bf16_wide_shape(const View* weights, unsigned count, unsigned rows, unsigned compute_units,
+                                                unsigned row_blocks) {
+    core::rows::WideShape s{};
+    s.inputs = weights[0].inputs;
+    s.rows = rows;
+    s.units = compute_units;
+    s.row_blocks = row_blocks;
+    s.cache_bytes = kHipLastLevelCacheBytes;
+    unsigned columns[kTightGroupMax]{};
+    for (unsigned p = 0; p < count; ++p) {
+        columns[p] = weights[p].outputs;
+        s.same_inputs = s.same_inputs && weights[p].inputs == weights[0].inputs;
+        s.weight_bytes += std::uint64_t{weights[p].outputs} * weights[p].row_bytes;
+    }
+    TightBlocks blocks{};
+    s.column_blocks = rows <= exec::kCohortTableMaxRows &&
+                              plan_tight_blocks(columns, count, core::rows::kResidentBlockOutputs, blocks)
+                          ? blocks.first[count]
+                          : 0U;
+    return s;
+}
+
+template <bool RoundBf16>
+inline hipError_t launch_bf16_resident_rows(const View* w, float* const* output, unsigned count, const float* input,
+                                            unsigned rows, hipStream_t stream, bool streamed = false) {
+    constexpr auto epilogue = RoundBf16 ? Epilogue::store_tight_rows_bf16 : Epilogue::store_tight_rows;
+    TightGroup group{};
+    unsigned outputs[kTightGroupMax]{};
+    for (unsigned p = 0; p < count; ++p) {
+        group.w[p] = w[p];
+        group.out[p] = output[p];
+        outputs[p] = w[p].outputs;
+    }
+    if (!plan_tight_blocks(outputs, count, core::rows::kResidentBlockOutputs, group.blocks)) return hipErrorInvalidValue;
+    // Registers hold only the chunks a lane can own: 5 per lane up to K 2560 (Inkling K 2304), 6 up to K 3072.
+    const dim3 grid(group.blocks.first[count]), block(core::rows::kResidentWaves * 32U);
+    constexpr unsigned narrow = core::rows::kResidentMaxChunksPerLane - 1U, wide = core::rows::kResidentMaxChunksPerLane;
+    const bool fits_narrow = core::rows::resident_chunks_per_lane(w[0].inputs) <= narrow;
+    if (streamed) {  // the streamed form holds one step per ring slot: one instantiation covers every admitted K
+        bf16_resident_rows_kernel<wide, epilogue, true><<<grid, block, 0, stream>>>(group, input, rows);
+    } else {
+        if (fits_narrow) bf16_resident_rows_kernel<narrow, epilogue><<<grid, block, 0, stream>>>(group, input, rows);
+        else bf16_resident_rows_kernel<wide, epilogue><<<grid, block, 0, stream>>>(group, input, rows);
     }
     return hipGetLastError();
 }
@@ -537,12 +1009,21 @@ inline hipError_t enqueue_bf16_verify_rows_group(const View* weights, float* con
     unsigned columns[kTightGroupMax]{};
     for (unsigned p = 0; p < count; ++p) columns[p] = weights[p].outputs;
     const auto grid = plan_bf16_verify_grid(columns, count, rows, compute_units, finer_buckets);
+    const unsigned row_blocks = grid.rows_per_block == 0U ? 0U : (rows + grid.rows_per_block - 1U) / grid.rows_per_block;
+    const auto& switches = dense_wide_switches();
+    const auto schedule = core::rows::wide_dense_schedule(bf16_wide_shape(weights, count, rows, compute_units, row_blocks),
+                                                          switches.sweep, switches.panel);
+    using core::rows::WideSchedule;
+    if (schedule == WideSchedule::resident || schedule == WideSchedule::streamed)
+        return launch_bf16_resident_rows<RoundBf16>(weights, outputs, count, input, rows, stream,
+                                                    schedule == WideSchedule::streamed);
+    const bool panel = schedule == WideSchedule::panel_major;
     switch (grid.rows_per_block) {
-    case 16U: return launch_bf16_tight_rows_group<16U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
-    case 8U: return launch_bf16_tight_rows_group<8U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
-    case 4U: return launch_bf16_tight_rows_group<4U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
-    case 2U: return launch_bf16_tight_rows_group<2U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
-    case 1U: return launch_bf16_tight_rows_group<1U, RoundBf16, true>(weights, outputs, count, input, rows, stream);
+    case 16U: return launch_bf16_tight_rows_group<16U, RoundBf16, true>(weights, outputs, count, input, rows, stream, panel);
+    case 8U: return launch_bf16_tight_rows_group<8U, RoundBf16, true>(weights, outputs, count, input, rows, stream, panel);
+    case 4U: return launch_bf16_tight_rows_group<4U, RoundBf16, true>(weights, outputs, count, input, rows, stream, panel);
+    case 2U: return launch_bf16_tight_rows_group<2U, RoundBf16, true>(weights, outputs, count, input, rows, stream, panel);
+    case 1U: return launch_bf16_tight_rows_group<1U, RoundBf16, true>(weights, outputs, count, input, rows, stream, panel);
     default: return hipErrorInvalidValue;
     }
 }

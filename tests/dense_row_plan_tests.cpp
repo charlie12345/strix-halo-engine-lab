@@ -1,4 +1,5 @@
 #include "core/dense_row_plan.hpp"
+#include "core/gemv_rows.hpp"
 #include "core/bf16_rows_plan.hpp"
 #include "core/residual_mix.hpp"
 #include "core/resident_row_plan.hpp"
@@ -96,6 +97,104 @@ constexpr bool check_hip_verify_row_batches() {
         !sp4_m32_rows(33U, 80U, 0U) && !sp4_m32_rows(32U, 0U, 40U);
 }
 static_assert(check_hip_verify_row_batches());
+
+// Panel-major row grid (STRIX_HIP_DENSE_PANEL_MAJOR): the same cells as the incumbent column-major grid, each owned by
+// exactly one workgroup, and the row blocks of one weight panel on consecutive workgroup indices (x fastest).
+constexpr bool check_panel_major_row_grid() {
+    using strix::core::rows::cell_grid;
+    using strix::core::rows::grid_cell;
+    constexpr std::uint32_t kColumns = 37U, kRowBlocks = 4U;
+    bool seen[kColumns][kRowBlocks]{};
+    for (const bool panel_major : {false, true}) {
+        for (std::uint32_t c = 0; c < kColumns; ++c)  // index loops: MSVC refuses range-for over a 2-D array in constexpr
+            for (std::uint32_t b = 0; b < kRowBlocks; ++b) seen[c][b] = false;
+        const auto dims = cell_grid(kColumns, kRowBlocks, panel_major);
+        if (std::uint64_t{dims.x} * dims.y != std::uint64_t{kColumns} * kRowBlocks) return false;
+        if (panel_major ? (dims.x != kRowBlocks || dims.y != kColumns) : (dims.x != kColumns || dims.y != kRowBlocks))
+            return false;
+        for (std::uint32_t y = 0; y < dims.y; ++y)
+            for (std::uint32_t x = 0; x < dims.x; ++x) {
+                const auto cell = grid_cell(x, y, panel_major);
+                if (cell.column >= kColumns || cell.row_block >= kRowBlocks || seen[cell.column][cell.row_block])
+                    return false;
+                seen[cell.column][cell.row_block] = true;
+                const auto linear = y * dims.x + x;  // hardware dispatch order
+                if (panel_major && (cell.column != linear / kRowBlocks || cell.row_block != linear % kRowBlocks))
+                    return false;
+                if (!panel_major && (cell.column != linear % kColumns || cell.row_block != linear / kColumns))
+                    return false;
+            }
+        for (std::uint32_t c = 0; c < kColumns; ++c)
+            for (std::uint32_t b = 0; b < kRowBlocks; ++b)
+                if (!seen[c][b]) return false;
+    }
+    // The verify planner's wide buckets give more than one row block, the only case the launcher reorders.
+    constexpr unsigned qkvr[] = {3072U, 1024U, 1024U, 64U, 384U, 3072U};
+    const auto grid = strix::core::dense_linear::plan_bf16_verify_grid(qkvr, 6U, 40U, 40U, false);
+    return grid.row_blocks > 1U && grid.rows_per_block * grid.row_blocks >= 40U;
+}
+static_assert(check_panel_major_row_grid());
+
+// Staged row grid (STRIX_HIP_DENSE_STAGED_ROWS): admitted buckets keep the direct block's output width (same cells),
+// fit one LDS buffer and the staged sweep's T; the small buckets keep the direct sweep.
+constexpr bool check_staged_row_policy() {
+    using namespace strix::core;
+    for (unsigned bucket = 1U; bucket <= gemv_rows::max_rows; bucket *= 2U) {
+        const auto block_outputs = 4U * dense_linear::tight_output_tile(bucket);
+        if (!rows::staged_row_bucket(bucket)) {
+            if (bucket >= 8U) return false;
+            continue;
+        }
+        const auto t = rows::staged_outputs_per_wave(block_outputs);
+        if ((t != 1U && t != 2U) || t * rows::kStagedRowWaves != block_outputs) return false;
+        if (gemv_rows::stage_bytes(bucket, 1U) > gemv_rows::lds_limit / 2U) return false;  // two blocks per CU fit
+    }
+    return !rows::staged_row_bucket(4U) && !rows::staged_row_bucket(17U) && rows::staged_row_bucket(16U);
+}
+static_assert(check_staged_row_policy());
+
+// The staged sweep's LDS layout (gemv_rows_staged.inc stage() + the read in[(r * 4 + g) * 32 + lane]) hands every
+// (row, chunk, group) exactly the float4 the direct sweep loads (gemv_rows_direct.inc: x[INPUT_ROW(r)][c * 16 + 4 g]),
+// dead tail rows aliased to row 0 (dense_linear GEMV_ROWS_INPUT_ROW), every staged slot written by one thread only,
+// partial last step included. Same values in the same accumulator order -> same bits.
+template <unsigned Rows, unsigned Waves>
+bool check_staged_layout(unsigned inputs, unsigned nrows) {
+    const unsigned chunks = inputs / 16U, steps = (chunks + 31U) / 32U;
+    const auto input_row = [&](unsigned r) { return r != 0U && r >= nrows ? 0U : r; };
+    for (unsigned step = 0; step < steps; ++step) {
+        // staged[slot] = source element index (row * inputs + column) of its float4, or ~0 when not written.
+        std::array<std::size_t, Rows * 4U * 32U> slot{};
+        slot.fill(~std::size_t{0});
+        for (unsigned thread = 0; thread < Waves * 32U; ++thread)
+            for (unsigned i = thread; i < Rows * 128U; i += Waves * 32U) {
+                const unsigned r = i / 128U, group = i % 128U, c = step * 32U + group / 4U;
+                if (c >= chunks) continue;
+                auto& s = slot[(r * 4U + group % 4U) * 32U + group / 4U];
+                if (s != ~std::size_t{0}) return false;
+                s = std::size_t{input_row(r)} * inputs + std::size_t{c} * 16U + 4U * (group % 4U);
+            }
+        for (unsigned lane = 0; lane < 32U; ++lane) {
+            const unsigned c = step * 32U + lane;
+            if (c >= chunks) continue;
+            for (unsigned g = 0; g < 4U; ++g)
+                for (unsigned r = 0; r < Rows; ++r)
+                    if (slot[(r * 4U + g) * 32U + lane] != std::size_t{input_row(r)} * inputs + std::size_t{c} * 16U + 4U * g)
+                        return false;
+        }
+    }
+    return true;
+}
+
+bool run_staged_layout_checks() {
+    using strix::core::rows::kStagedRowWaves;
+    // Inkling2-mini K (2304: 144 chunks, last step half full), 3072, a short K and tail buckets of 1..16 live rows.
+    for (const unsigned inputs : {2304U, 3072U, 160U})
+        for (const unsigned nrows : {1U, 3U, 8U, 16U})
+            if (!check_staged_layout<16U, kStagedRowWaves>(inputs, nrows) ||
+                !check_staged_layout<8U, kStagedRowWaves>(inputs, nrows < 8U ? nrows : 8U))
+                return false;
+    return true;
+}
 
 constexpr bool check_sp4_cohort_passes() {
     using namespace strix::serve;
@@ -1221,9 +1320,295 @@ bool check_hip_wide_verify_dense() {
     return !cuda.wide_fixed_wmma && !cuda.hip_dense_fixed_wmma(40U);
 }
 
+// Weight-resident BF16 row sweep (dense_linear::bf16_resident_rows_kernel): admission, stage layout and the per-(output,
+// row, lane) chain. The host emulates both loop nests with std::fma (the device contracts acc + w * x the same way in
+// both bodies) and compares bits: the incumbent tight chain against the resident sweep (weights per lane class held
+// across all rows, rows through the stage layout in passes of kResidentStageRows rows, dead rows aliased to row 0).
+static bool check_resident_row_sweep() {
+    namespace rows = strix::core::rows;
+    namespace dl = strix::core::dense_linear;
+    static_assert(rows::kResidentBlockOutputs == 4U * dl::tight_output_tile(16U), "same column blocks as the 16-row tile");
+    static_assert(rows::resident_chunks_per_lane(2304U) == 5U && rows::resident_chunks_per_lane(3072U) == 6U);
+    static_assert(rows::resident_rows_admitted(2304U, 17U, 538U, 40U) && rows::resident_rows_admitted(3072U, 64U, 144U, 40U));
+    static_assert(!rows::resident_rows_admitted(2304U, 16U, 538U, 40U));  // one bucket: nothing to save
+    static_assert(!rows::resident_rows_admitted(3088U, 64U, 538U, 40U));  // 7 chunks per lane
+    static_assert(!rows::resident_rows_admitted(2312U, 64U, 538U, 40U));  // K % 16
+    static_assert(!rows::resident_rows_admitted(2304U, 64U, 64U, 40U));   // under-fills 40 units
+    static_assert(rows::weight_passes(true, rows::RowGrid{16U, 4U, 2152U, 160U}) == 1U &&
+                  rows::weight_passes(false, rows::RowGrid{16U, 4U, 2152U, 160U}) == 4U);
+    {
+        constexpr unsigned qkv[3]{3072U, 1024U, 1024U}, o[1]{2304U}, small[1]{1024U};
+        static_assert(dl::bf16_resident_rows_admitted(qkv, 3U, 2304U, 32U, 40U));
+        static_assert(dl::bf16_resident_rows_admitted(o, 1U, 3072U, 64U, 40U));
+        static_assert(!dl::bf16_resident_rows_admitted(small, 1U, 2304U, 64U, 40U));
+        static_assert(!dl::bf16_resident_rows_admitted(qkv, 3U, 2304U, strix::exec::kCohortTableMaxRows + 1U, 40U));
+    }
+    // Stage layout: every (row, part, chunk) float4 of a stage is written exactly once by its slot.
+    {
+        std::array<int, rows::kResidentStageFloat4> hits{};
+        for (unsigned j = 0; j < rows::kResidentStageSlots; ++j) {
+            const auto slot = rows::resident_stage_slot(j);
+            if (slot.row >= rows::kResidentStageRows || slot.chunk >= 32U) return false;
+            for (unsigned g = 0; g < 4U; ++g) ++hits[rows::resident_stage_index(slot.row, g, slot.chunk)];
+        }
+        if (std::ranges::any_of(hits, [](int h) { return h != 1; })) return false;
+    }
+    const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    const auto bf16 = [](float v) { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16U); };
+    const auto widen = [](std::uint16_t h) { return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U); };
+    for (const unsigned inputs : {160U, 2304U, 3072U}) {
+        const unsigned outputs = 37U, chunks = inputs / 16U, steps = (chunks + 31U) / 32U;
+        for (const unsigned live : {17U, 24U, 33U, 64U, 70U}) {
+            std::vector<std::uint16_t> w(std::size_t{outputs} * inputs);
+            std::vector<float> x(std::size_t{live} * inputs);
+            std::uint32_t seed = 12345U + inputs + live;
+            const auto next = [&seed] {
+                seed = seed * 1664525U + 1013904223U;
+                return static_cast<float>(static_cast<int>(seed >> 8U) % 2001 - 1000) / 337.0F;
+            };
+            for (auto& v : w) v = bf16(next());
+            for (auto& v : x) v = next() * 1.0e-3F + next();
+            const auto weight = [&](unsigned o, unsigned e) { return widen(w[std::size_t(o) * inputs + e]); };
+            // Incumbent tight chain (gemv_rows_direct.inc): lane l, chunks l, l+32, ... ascending, elements ascending.
+            const auto direct = [&](unsigned o, unsigned row, unsigned lane) {
+                float acc = 0.0F;
+                for (unsigned c = lane; c < chunks; c += 32U)
+                    for (unsigned e = 0; e < 16U; ++e)
+                        acc = std::fma(weight(o, c * 16U + e), x[std::size_t(row) * inputs + c * 16U + e], acc);
+                return acc;
+            };
+            // Resident sweep: per pass, per step: stage (slot j = thread j), then lanes read the stage layout.
+            std::vector<float> partial(std::size_t{outputs} * live * 32U, 0.0F);
+            std::vector<float> lds(std::size_t{rows::kResidentStageFloat4} * 4U, 0.0F);
+            const unsigned passes = (live + rows::kResidentStageRows - 1U) / rows::kResidentStageRows;
+            for (unsigned pass = 0; pass < passes; ++pass)
+                for (unsigned s = 0; s < steps; ++s) {
+                    for (unsigned j = 0; j < rows::kResidentStageSlots; ++j) {
+                        const auto slot = rows::resident_stage_slot(j);
+                        const unsigned c = s * 32U + slot.chunk, r = pass * rows::kResidentStageRows + slot.row;
+                        if (c >= chunks) continue;
+                        for (unsigned g = 0; g < 4U; ++g)
+                            for (unsigned q = 0; q < 4U; ++q)
+                                lds[std::size_t{rows::resident_stage_index(slot.row, g, slot.chunk)} * 4U + q] =
+                                    x[std::size_t(r < live ? r : 0U) * inputs + c * 16U + 4U * g + q];
+                    }
+                    for (unsigned o = 0; o < outputs; ++o)
+                        for (unsigned lane = 0; lane < 32U; ++lane) {
+                            const unsigned c = s * 32U + lane;
+                            if (c >= chunks) continue;
+                            for (unsigned g = 0; g < 4U; ++g)
+                                for (unsigned k = 0; k < 4U; ++k)
+                                    for (unsigned r = 0; r < rows::kResidentStageRows; ++r) {
+                                        const unsigned row = pass * rows::kResidentStageRows + r;
+                                        if (row >= live) continue;
+                                        auto& acc = partial[(std::size_t(o) * live + row) * 32U + lane];
+                                        acc = std::fma(weight(o, c * 16U + 4U * g + k),
+                                                       lds[std::size_t{rows::resident_stage_index(r, g, lane)} * 4U + k], acc);
+                                    }
+                        }
+                }
+            for (unsigned o = 0; o < outputs; ++o)
+                for (unsigned row = 0; row < live; ++row)
+                    for (unsigned lane = 0; lane < 32U; ++lane)
+                        if (bits(direct(o, row, lane)) != bits(partial[(std::size_t(o) * live + row) * 32U + lane])) {
+                            std::cerr << "resident chain differs K " << inputs << " rows " << live << " o " << o
+                                      << " row " << row << " lane " << lane << "\n";
+                            return false;
+                        }
+        }
+    }
+    return true;
+}
+
+// Streamed ring schedule (dense_linear::bf16_streamed_rows_sweep) and the per-shape wide planner. The host replays the
+// kernel's event order literally with tags: weight ring slots hold a global step, activation sets and LDS buffers hold a
+// stage; every FMA reads the weight / activation its tag names. A wrong slot, set, buffer or stage order therefore
+// changes the bits against the incumbent tight chain (or trips the tag checks).
+static bool check_streamed_row_sweep() {
+    namespace rows = strix::core::rows;
+    static_assert(rows::kStreamGroupRows == 32U && rows::kStreamGroupPasses % 2U == 0U && rows::kStreamRingDepth == 2U);
+    static_assert(rows::stream_groups(17U) == 1U && rows::stream_groups(32U) == 1U && rows::stream_groups(33U) == 2U &&
+                  rows::stream_groups(64U) == 2U && rows::stream_groups(70U) == 3U);
+    static_assert(rows::stream_group_passes(17U, 0U) == 3U && rows::stream_group_passes(64U, 1U) == 4U &&
+                  rows::stream_group_passes(40U, 1U) == 1U);
+    // Planner: Inkling verify groups on 40 units (gfx1151), last-level cache 32 MiB.
+    {
+        constexpr std::uint64_t mib = 1ULL << 20U;
+        constexpr rows::WideShape qkv{8608ULL * 4608U, 2304U, 32U, 538U, 40U, 2U, 32U * mib, true};
+        constexpr rows::WideShape kv{6560ULL * 4608U, 2304U, 32U, 410U, 40U, 2U, 32U * mib, true};
+        constexpr rows::WideShape o{2304ULL * 6144U, 3072U, 64U, 144U, 40U, 4U, 32U * mib, true};
+        auto qkv16 = qkv;
+        qkv16.row_blocks = 16U;
+        qkv16.rows = 256U;
+        using S = rows::WideSchedule;
+        static_assert(rows::wide_dense_schedule(qkv, 0U, false) == S::row_grid);
+        static_assert(rows::wide_dense_schedule(qkv, 0U, true) == S::panel_major);  // 39.7 MB > 32 MiB, 2 blocks
+        static_assert(rows::wide_dense_schedule(kv, 0U, true) == S::row_grid);      // 30.2 MB fits the MALL
+        static_assert(rows::wide_dense_schedule(o, 0U, true) == S::row_grid);       // 14.2 MB
+        if (rows::wide_dense_schedule(qkv16, 0U, true) != S::row_grid) return false;  // 16 blocks: 3.5x slower measured
+        static_assert(rows::wide_dense_schedule(qkv, 1U, true) == S::resident);
+        static_assert(rows::wide_dense_schedule(qkv, 2U, true) == S::streamed);
+        static_assert(rows::wide_dense_schedule(o, 2U, false) == S::streamed);
+        constexpr rows::WideShape c8{8608ULL * 4608U, 2304U, 16U, 538U, 40U, 1U, 32U * mib, true};
+        static_assert(rows::wide_dense_schedule(c8, 2U, true) == S::row_grid);  // <= 16 rows: one bucket, nothing to do
+        constexpr rows::WideShape mixed{8608ULL * 4608U, 2304U, 32U, 538U, 40U, 2U, 32U * mib, false};
+        static_assert(rows::wide_dense_schedule(mixed, 2U, false) == S::row_grid);
+        static_assert(rows::wide_dense_schedule(rows::WideShape{8608ULL * 4608U, 3088U, 32U, 538U, 40U, 2U, 32U * mib, true},
+                                                2U, false) == S::row_grid);  // 7 chunks per lane
+        const rows::RowGrid g4{16U, 4U, 2152U, 0U};
+        if (rows::weight_passes(S::row_grid, g4, 64U) != 4U || rows::weight_passes(S::resident, g4, 64U) != 1U ||
+            rows::weight_passes(S::streamed, g4, 64U) != 2U || rows::weight_passes(S::panel_major, g4, 64U) != 1U)
+            return false;
+    }
+    const auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    const auto bf16 = [](float v) { return static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16U); };
+    const auto widen = [](std::uint16_t h) { return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16U); };
+    constexpr unsigned GP = rows::kStreamGroupPasses, R = rows::kResidentStageRows;
+    for (const unsigned inputs : {160U, 1024U, 2304U, 3072U}) {
+        const unsigned outputs = 21U, chunks = inputs / 16U, steps = (chunks + 31U) / 32U;
+        for (const unsigned live : {17U, 24U, 32U, 33U, 40U, 64U, 70U, 96U}) {
+            std::vector<std::uint16_t> w(std::size_t{outputs} * inputs);
+            std::vector<float> x(std::size_t{live} * inputs);
+            std::uint32_t seed = 777U + inputs * 3U + live;
+            const auto next = [&seed] {
+                seed = seed * 1664525U + 1013904223U;
+                return static_cast<float>(static_cast<int>(seed >> 8U) % 2001 - 1000) / 337.0F;
+            };
+            for (auto& v : w) v = bf16(next());
+            for (auto& v : x) v = next() * 1.0e-3F + next();
+            const auto weight = [&](unsigned o, unsigned e) { return widen(w[std::size_t(o) * inputs + e]); };
+            const auto direct = [&](unsigned o, unsigned row, unsigned lane) {
+                float acc = 0.0F;
+                for (unsigned c = lane; c < chunks; c += 32U)
+                    for (unsigned e = 0; e < 16U; ++e)
+                        acc = std::fma(weight(o, c * 16U + e), x[std::size_t(row) * inputs + c * 16U + e], acc);
+                return acc;
+            };
+            const unsigned groups = rows::stream_groups(live);
+            const auto is_live = [&](rows::StreamStage st) { return rows::stream_stage_live(st, live); };
+            // Tags: ring slot -> global step (-1 empty / consumed); set / buffer -> stage (valid = holds data).
+            long ring[2]{-1, -1};
+            rows::StreamStage set[2]{}, buffer[2]{};
+            const auto fetch = [&](unsigned s, rows::StreamStage st) {
+                if (set[s].valid) throw std::logic_error("activation set refetched before its commit");
+                set[s] = is_live(st) ? st : rows::StreamStage{};
+            };
+            const auto commit = [&](unsigned s) {
+                if (set[s].valid) buffer[s] = set[s];
+                set[s] = {};
+            };
+            const auto refill = [&](unsigned slot, long global_step) {
+                if (ring[slot] != -1) throw std::logic_error("ring slot refilled while live");
+                ring[slot] = global_step;
+            };
+            std::vector<float> out(std::size_t{outputs} * live * 32U, 0.0F);
+            std::size_t live_stages = 0;
+            try {
+                const rows::StreamStage s0{0U, 0U, 0U, true};
+                fetch(0U, s0);
+                refill(0U, 0);
+                fetch(1U, rows::stream_next(s0, live, steps));
+                commit(0U);
+                for (unsigned g = 0; g < groups; ++g) {
+                    const unsigned parity = (g * steps) % 2U;
+                    std::vector<float> acc(std::size_t{outputs} * GP * R * 32U, 0.0F);
+                    for (unsigned s = 0; s < steps; ++s)
+                        for (unsigned q = 0; q < GP; ++q) {
+                            const rows::StreamStage at{g, s, q, true};
+                            const auto n1 = rows::stream_next(at, live, steps);
+                            const auto n2 = n1.valid ? rows::stream_next(n1, live, steps) : rows::StreamStage{};
+                            fetch(q % 2U, n2);
+                            if (q == 0U) {
+                                const unsigned slot = (parity + s + 1U) % 2U;
+                                if (s + 1U < steps) refill(slot, long(g) * steps + s + 1U);
+                                else if (g + 1U < groups) refill(slot, long(g + 1U) * steps);
+                            }
+                            const unsigned use = (parity + s) % 2U;
+                            if ((g * GP + q) * R < live) {
+                                ++live_stages;
+                                const auto& b = buffer[q % 2U];
+                                if (!b.valid || b.group != g || b.step != s || b.pass != q)
+                                    throw std::logic_error("LDS buffer holds another stage");
+                                if (ring[use] != long(g) * steps + s) throw std::logic_error("ring slot holds another step");
+                                const unsigned ws = static_cast<unsigned>(ring[use] % long(steps));
+                                for (unsigned o = 0; o < outputs; ++o)
+                                    for (unsigned lane = 0; lane < 32U; ++lane) {
+                                        const unsigned c = ws * 32U + lane, xc = b.step * 32U + lane;
+                                        if (c >= chunks) continue;
+                                        for (unsigned e = 0; e < 16U; ++e)
+                                            for (unsigned r = 0; r < R; ++r) {
+                                                const unsigned row = (b.group * GP + b.pass) * R + r;
+                                                auto& a = acc[((std::size_t(o) * GP * R) + q * R + r) * 32U + lane];
+                                                a = std::fma(weight(o, c * 16U + e),
+                                                             x[std::size_t(row < live ? row : 0U) * inputs + xc * 16U + e], a);
+                                            }
+                                    }
+                            }
+                            if (q + 1U == GP) ring[use] = -1;  // step s's last pass consumed its slot
+                            commit((q + 1U) % 2U);
+                        }
+                    for (unsigned o = 0; o < outputs; ++o)
+                        for (unsigned rr = 0; rr < GP * R; ++rr) {
+                            const unsigned row = g * GP * R + rr;
+                            if (row >= live) continue;
+                            for (unsigned lane = 0; lane < 32U; ++lane)
+                                out[(std::size_t(o) * live + row) * 32U + lane] =
+                                    acc[((std::size_t(o) * GP * R) + rr) * 32U + lane];
+                        }
+                }
+                if (ring[0] != -1 || ring[1] != -1 || set[0].valid || set[1].valid)
+                    throw std::logic_error("work left in flight after the last stage");
+            } catch (const std::logic_error& e) {
+                std::cerr << "streamed schedule K " << inputs << " rows " << live << ": " << e.what() << "\n";
+                return false;
+            }
+            std::size_t expected = 0;
+            for (unsigned g = 0; g < groups; ++g) expected += std::size_t{steps} * rows::stream_group_passes(live, g);
+            if (live_stages != expected) {
+                std::cerr << "streamed schedule K " << inputs << " rows " << live << ": live stages " << live_stages
+                          << " != " << expected << "\n";
+                return false;
+            }
+            for (unsigned o = 0; o < outputs; ++o)
+                for (unsigned row = 0; row < live; ++row)
+                    for (unsigned lane = 0; lane < 32U; ++lane)
+                        if (bits(direct(o, row, lane)) != bits(out[(std::size_t(o) * live + row) * 32U + lane])) {
+                            std::cerr << "streamed chain differs K " << inputs << " rows " << live << " o " << o
+                                      << " row " << row << " lane " << lane << "\n";
+                            return false;
+                        }
+        }
+    }
+    // Panel-major cell order: a bijection on (column, row block) cells.
+    for (const auto& [columns, blocks] : {std::pair{538U, 2U}, std::pair{144U, 4U}, std::pair{7U, 3U}}) {
+        std::vector<int> hits(std::size_t{columns} * blocks, 0);
+        for (unsigned bx = 0; bx < blocks; ++bx)
+            for (unsigned by = 0; by < columns; ++by) {
+                const auto cell = rows::grid_cell(bx, by, true);
+                if (cell.column >= columns || cell.row_block >= blocks) return false;
+                ++hits[std::size_t{cell.column} * blocks + cell.row_block];
+            }
+        if (std::ranges::any_of(hits, [](int h) { return h != 1; })) return false;
+        if (rows::grid_cell(3U, 1U, false).column != 3U || rows::grid_cell(3U, 1U, false).row_block != 1U) return false;
+    }
+    return true;
+}
+
 int main() {
+    if (!check_streamed_row_sweep()) {
+        std::cerr << "Streamed BF16 row sweep / wide planner failed\n";
+        return 1;
+    }
+    if (!check_resident_row_sweep()) {
+        std::cerr << "Weight-resident BF16 row sweep failed\n";
+        return 1;
+    }
     if (!check_fixed_wmma_bindings()) {
         std::cerr << "Fixed WMMA bindings failed\n";
+        return 1;
+    }
+    if (!run_staged_layout_checks()) {
+        std::cerr << "Staged row-grid layout failed\n";
         return 1;
     }
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||

@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #if defined(__HIP__) || defined(__HIPCC__)
+#include "lds_barrier.hpp"
 #include "strix/hip_wave32_dpp.hpp"
 #elif defined(__CUDACC__)
 #include "cuda/core/reduce.cuh"

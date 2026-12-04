@@ -48,6 +48,7 @@
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/residency/hybrid_budget.hpp"
 #include <filesystem>
+#include <optional>
 #include "strix/cuda/vram_guard.hpp"
 #include "strix/qwen_weight_packs.hpp"
 #include "strix/qwen/qsa_output_weight_plan.hpp"
@@ -125,6 +126,33 @@ bool mtp_stash_enabled() {
 
 // The parts of a split GGUF ("...-00001-of-00002.gguf"): every part in order; otherwise the file itself.
 std::vector<std::string> model_parts(const std::string& path) { return weight_pack::gguf_parts(path); }
+// This engine is compiled for the Flash Next geometry only (kLayers / kHidden / kExperts / kTopK above). Another
+// described Qwen pack (another architecture name or width/depth) is refused here instead of being read with these
+// shapes; keys absent from a part are not invented.
+void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part) {
+    const auto text = [&](const char* key) -> std::optional<std::string> {
+        const auto* e = info.find_metadata(key);
+        if (!e || e->type != gguf::ValueType::string || !e->string_value) return std::nullopt;
+        return *e->string_value;
+    };
+    const auto number = [&](const char* key) -> std::optional<std::uint64_t> {
+        const auto* e = info.find_metadata(key);
+        if (!e) return std::nullopt;
+        if (e->unsigned_value) return *e->unsigned_value;
+        if (e->signed_value && *e->signed_value >= 0) return static_cast<std::uint64_t>(*e->signed_value);
+        return std::nullopt;
+    };
+    const auto arch = text("general.architecture");
+    const auto mismatch = [&](const char* key, std::uint64_t expected) {
+        const auto v = number(key);
+        return v && *v != expected;
+    };
+    if ((arch && *arch != "qwen4exp") || mismatch("qwen4exp.embedding_length", kHidden) ||
+        mismatch("qwen4exp.block_count", kLayers) || mismatch("qwen4exp.expert_count", kExperts) ||
+        mismatch("qwen4exp.expert_used_count", kTopK))
+        throw std::runtime_error("CUDA Qwen engine is built for the Flash Next geometry only; " + part +
+            " describes another Qwen contract (architecture " + arch.value_or("?") + "): use the HIP engine");
+}
 bool ends_with(const std::string& s, const char* tail) {
     const std::size_t n = std::strlen(tail);
     return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
@@ -679,6 +707,7 @@ void Prefill::Impl::upload_model() {
     for (const auto& part : model_parts(cfg.model_gguf)) {
     auto mark = Clock::now();
     const auto pinfo = gguf::read_file(part);
+    refuse_foreign_geometry(pinfo, part);
     std::shared_ptr<const weight::Source> owner;
     auto admission = weight::open_source(part,owner);
     weight::TensorIndex indexed;

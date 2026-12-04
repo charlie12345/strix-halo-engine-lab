@@ -1,0 +1,140 @@
+# Descriptive checkpoint template. Same operator graph as models/qwen3.8-flash-next.toml (GDN x3 + QSA, hyper-connections,
+# PLE n-gram layer, indexer, routed + shared experts, one MTP layer); only the dimensions below differ. The Qwen adapter
+# owns formulas, tensor-name mapping and state transitions; this file supplies shapes only. Admission of this contract is
+# opt-in (STRIX_QWEN_DESCRIBED_MODELS=qwen4-35b-a3b) until the reference goldens pass; no qualified lever applies to it.
+schema = "strix-model/v1"
+name = "qwen4-35b-a3b"
+
+[source]
+format = "gguf"
+# GGUF general.architecture written by the converter of the shipped pack; checked against the file header at load.
+architecture = "qwen4moe"
+pack = "Q8_0"
+
+[dims]
+vocab = 248320
+hidden = 2048
+max_context = 1048576
+layers = 40
+n_heads = 16
+n_kv_heads = 2
+head_dim = 256
+
+[attention]
+full_interval = 4
+qsa_layers = 10
+gdn_layers = 30
+pattern = ["gdn", "gdn", "gdn", "qsa"]
+
+[gdn]
+key_heads = 16
+key_head_dim = 128
+value_heads = 32
+value_head_dim = 128
+conv_kernel = 4
+output_gate_sigmoid = true
+qk_l2norm = true
+qk_l2_epsilon = 1e-6
+conv_silu = true
+
+[indexer]
+n_heads = 4
+kv_heads = 1
+head_dim = 128
+budget = 2048
+compress_ratio = 4
+
+[rope]
+partial = 0.25
+theta = 10000000.0
+dimension = 64
+sections = [11, 11, 10]
+# Native table covers the whole context; no YaRN base for this checkpoint.
+original_max = 1048576
+interleaved = true
+
+[moe]
+intermediate = 512
+shared_intermediate = 512
+experts = 256
+top_k = 8
+norm_topk_probability = true
+
+[ple]
+layer_1based = 2
+embed_dim = 2048
+conv_kernel_size = 4
+ngram_size = 3
+heads_per_ngram = 8
+ngram_vocab_size_base = 10000000
+ngram_vocab_divisor = 512
+ngram_hash_seed = 1234
+eos_token_id = 248044
+
+[hc]
+count = 4
+lowrank = 256
+
+[mtp]
+full_attention_layers = 1
+use_dedicated_embeddings = false
+hidden_state_source_layer_explicit = false
+
+[storage]
+bytes_bf16 = 2
+bytes_fp32 = 4
+attention_kv = "bf16"
+
+[norm]
+rms_epsilon = 1e-6
+
+# Format census of the shipped Q8_0 pack (to be confirmed from the GGUF header census; the adapter dispatches by tensor).
+[formats]
+expert_gate_up = ["q8_0"]
+expert_down = ["q8_0"]
+dense_projection = "q8_0"
+normalization = "f32"
+index_projection = "bf16"
+
+[weights.role]
+dense = "q8_0"
+experts = ["q8_0"]
+
+[drafter]
+kind = "model"
+arms = ["mtp", "lookup"]
+weights = "q8_0"
+
+# No qualified row binds this contract: every preset resolves the native (EXACT-equivalent) column until gate v2.
+[presets]
+default = "exact"
+native_kv = "bf16"
+
+[presets.native_resolution]
+hip = ["implicit", "exact"]
+
+[presets.exact]
+levers = "exact"
+
+[presets.fast]
+levers = "fast"
+
+[presets.turbo]
+levers = "fast"
+
+[multi_device]
+version = 1
+default = "single"
+fallback = "single"
+
+[multi_device.forms.replica]
+ranks = 2
+objective = "throughput"
+
+[multi_device.regimes.concurrent]
+phase = "request"
+min_ready_requests = 2
+prefer = ["replica"]
+
+[catalogue]
+engines = ["qwen", "qwen-rtx-moe"]

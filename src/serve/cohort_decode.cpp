@@ -1043,14 +1043,21 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     config_.wide_route_arbiter = std::string_view(wide_route_reason) == "bound-mixed-arithmetic";
     calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
         cohort_schedule_calibration_enabled(config_.exact_schedule);
-    // FAST/TURBO: the fixed cohort plan is opt-in (STRIX_SERVE_FIXED_COHORT_PLAN=1). An engaged table without a
-    // matching row keeps every width above one at one target row per lane, i.e. speculation off at C>1 for the
-    // named drafter. The verify arithmetic is bound and fixed in these tiers, so the ids do not depend on the plan:
-    // the table was a performance gate; the price and the speculation floor decide the depth instead.
-    // EXACT keeps the table its engine requested.
-    if (!config_.exact_schedule && !fixed_cohort_plan_requested()) {
-        config_.qualified_schedules.reset();
-        calibrate_schedules_ = false;
+    // FAST/TURBO: the fixed cohort plan follows the engine's per-backend binding (CohortConfig::fixed_cohort_plan),
+    // STRIX_SERVE_FIXED_COHORT_PLAN=1/0 overrides it. An engaged table without a matching row keeps every width
+    // above one at one target row per lane, i.e. speculation off at C>1 for the named drafter. The verify arithmetic
+    // is bound and fixed in these tiers, so the ids do not depend on the plan: it is a performance gate; without it
+    // the price and the speculation floor decide the depth. EXACT keeps the table its engine requested.
+    if (!config_.exact_schedule && config_.qualified_schedules) {
+        const bool fixed_plan = fixed_cohort_plan_requested(config_.fixed_cohort_plan);
+        if (static std::atomic<bool> plan_receipt{false}; n > 1U && !plan_receipt.exchange(true))
+            std::fprintf(stderr, "strix-fixed-cohort-plan/v1 on=%u engine=%u source=%s\n", fixed_plan ? 1U : 0U,
+                         config_.fixed_cohort_plan ? 1U : 0U,
+                         envcfg::text("STRIX_SERVE_FIXED_COHORT_PLAN") ? "env" : "engine");
+        if (!fixed_plan) {
+            config_.qualified_schedules.reset();
+            calibrate_schedules_ = false;
+        }
     }
     if (config_.qualified_schedules) {
         use_qualified_schedules_ = envcfg::flag("STRIX_SERVE_QUALIFIED_SCHEDULE", true, EnvFlagMatch::exact);

@@ -89,13 +89,13 @@ void implied_defaults() {
             !FixedSpecRound::implied(Name::turbo), "implied only for the bound tier");
 
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
-    require(strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_requested(), "grouped MoE default on");
+    require(strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced(), "grouped MoE default on");
     require(strix::serve::ResidentArithmeticPolicy::from_env(Name::fast, false).cuda_fixed_grouped,
             "CUDA FAST binds the fixed grouped image");
     require(!strix::serve::ResidentArithmeticPolicy::from_env(Name::fast, true).cuda_fixed_grouped,
             "HIP never takes the CUDA image");
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", "0");
-    require(!strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_requested(), "explicit grouped 0 wins");
+    require(!strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced(), "explicit grouped 0 wins");
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
 
     set_env("STRIX_SERVE_SPECULATIVE_REPLAY", nullptr);
@@ -114,7 +114,7 @@ void implied_defaults() {
     // Back to inactive: the defaults return to off without re-reading the cached switches.
     (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
     require(!strix::serve::speculative_replay_enabled(Name::fast), "replay default off again");
-    require(!strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_requested(), "grouped default off again");
+    require(!strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced(), "grouped default off again");
     require(WideVerifyPlan::from_env(Name::fast, admitted, 1024U, "test").rows == 0U, "wide plan default off again");
 }
 

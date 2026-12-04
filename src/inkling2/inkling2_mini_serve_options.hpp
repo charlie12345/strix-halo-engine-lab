@@ -55,6 +55,7 @@ struct MiniServeOptions {
     bool grouped_decode_flag = false;
     bool wide_grouped_moe = false;
     bool cuda_fixed_grouped_moe = false;
+    bool cuda_fixed_grouped_bound = false;  // the switch (1, or the regime) bound the fixed image: policy fact
     bool hip_register_moe = false;
     bool hip_moe_fp16 = false;
     bool block_scaled_moe_decode = false;

@@ -83,6 +83,9 @@ struct DrafterPairRequest {
     bool serving = false;
     bool production_tier = false;
     bool sidecar_for_scl = false;
+    // The backend binds the measured cohort block route in FAST/TURBO (resident_block_policy.hpp resolve_block_route);
+    // false keeps the incumbent named-only contract unless STRIX_SERVE_BLOCK_ROUTE names a route.
+    bool measured_cohort_route = true;
 };
 
 struct DrafterPair {

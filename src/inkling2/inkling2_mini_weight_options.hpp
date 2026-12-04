@@ -1006,19 +1006,28 @@ inline profile::Resolution mini_bind_hip_startup_device(MiniWeightOptions& weigh
     return tier;
 }
 
-// CUDA FAST under STRIX_CUDA_FAST_GROUPED_MOE=1 (serve::ResidentArithmeticPolicy::bind_fixed_grouped_entry): the
-// resolution's grouped entry becomes `all` before strix-serve or the command line reads it, so both bind one image and
-// the receipts and the fingerprint name it. `route_ok`: no route prune, no integer MoE decode and no grouped decode
-// flag. Returns true when the entry holds the fixed image.
+// CUDA FAST under STRIX_CUDA_FAST_GROUPED_MOE=1, or unset in a regime where the fixed image wins
+// (serve::ResidentArithmeticPolicy::cuda_fixed_grouped_wins over `regime`, bind_fixed_grouped_entry): the resolution's
+// grouped entry becomes `all` before strix-serve or the command line reads it, so both bind one image and the receipts
+// and the fingerprint name it. The regime is startup configuration (admitted speculation, configured lanes), never the
+// live width. `route_ok`: no route prune, no integer MoE decode and no grouped decode flag. Returns true when the
+// switch bound the fixed image (the policy's cuda_fixed_grouped fact, ResidentArithmeticPolicy::bound).
 inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool grouped_decode_flag,
-                                         std::ostream& out) {
-    if (!cuda) return false;
+                                         serve::ResidentArithmeticPolicy::ServedMoeRegime regime, std::ostream& out) {
+    using Policy = serve::ResidentArithmeticPolicy;
+    if (!cuda || tier.profile != profile::Name::fast) return false;
     const bool route_ok = !grouped_decode_flag && !mini_route_prune(tier) &&
                           mini_integer_selection(tier).decode_moe == MiniIntegerMode::off;
-    for (auto& entry : tier.entries)
-        if (entry.lever && entry.lever->name == kMiniWideGroupedMoe)
-            return serve::ResidentArithmeticPolicy::from_env(tier.profile, false).bind_fixed_grouped_entry(
-                &entry, route_ok, out);
+    const auto mode = Policy::cuda_fixed_grouped_mode();
+    for (auto& entry : tier.entries) {
+        if (!entry.lever || entry.lever->name != kMiniWideGroupedMoe) continue;
+        // Unset, the regime decides only the FAST profile default; an explicit setting (1, all, 0, the decode-step
+        // plan's overlay) keeps the meaning it has with the switch off.
+        const bool by_default = Policy::explicit_grouped_text(entry).empty();
+        const bool requested = by_default ? Policy::report_cuda_fixed_grouped(mode, regime, out)
+                                          : mode == Policy::CudaFixedGroupedMode::on;
+        return Policy::bound(tier.profile, false, requested).bind_fixed_grouped_entry(&entry, route_ok, out);
+    }
     return false;
 }
 

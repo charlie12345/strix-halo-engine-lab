@@ -974,6 +974,10 @@ struct CohortConfig {
     // depth, under the live per-width loss guard. Engine opt-in (Inkling binds it); STRIX_SERVE_SPEC_FLOOR=1/0
     // overrides the binding for every engine. Never EXACT. Scheduling only: the ids do not depend on it.
     bool speculation_floor = false;
+    // FAST/TURBO fixed cohort plan default (speculation_grant.hpp fixed_cohort_plan_requested): an engaged empty
+    // qualified-schedule table keeps one target row per lane at every width above one. Engine data, bound per
+    // backend; STRIX_SERVE_FIXED_COHORT_PLAN=1/0 overrides it. Scheduling only: the ids do not depend on it.
+    bool fixed_cohort_plan = false;
     // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
     // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
     // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and

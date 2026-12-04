@@ -2974,7 +2974,10 @@ void test_speculation_floor_resolver() {
     {
         const ScopedEnv unset_plan("STRIX_SERVE_FIXED_COHORT_PLAN", nullptr);
         const ScopedEnv unset_floor("STRIX_SERVE_SPEC_FLOOR", nullptr);
-        check(!fixed_cohort_plan_requested(), "defaults: no fixed cohort plan");
+        check(!fixed_cohort_plan_requested() && !fixed_cohort_plan_requested(false) && fixed_cohort_plan_requested(true),
+              "defaults: the fixed cohort plan follows the engine binding");
+        const ScopedEnv off_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "0");
+        check(!fixed_cohort_plan_requested(true), "the switch overrides the engine binding");
         check(speculation_floor_enabled(true, false) && !speculation_floor_enabled(false, false),
               "defaults: the floor follows the engine binding (Inkling binds it, the others do not)");
         check(!speculation_floor_enabled(true, true), "defaults: EXACT never floors");
@@ -3234,11 +3237,12 @@ void test_staged_commit_counters() {
 
 // A drafted round whose measured price loses to plain (draft_ms 1000 per round) still drafts under the floor, for a
 // named-route policy (legacy, engine table engaged) and for the discovered-route policy (measured) alike; the ids
-// stay those of plain decode. STRIX_SERVE_FIXED_COHORT_PLAN=1 restores one row per lane for the named route.
-void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool fixed_plan) {
+// stay those of plain decode. STRIX_SERVE_FIXED_COHORT_PLAN=1 restores one row per lane for the named route; with
+// engine_binding the switch is unset and the engine's CohortConfig::fixed_cohort_plan decides (Inkling CUDA binds it).
+void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool fixed_plan, bool engine_binding = false) {
     const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
     const ScopedEnv floor("STRIX_SERVE_SPEC_FLOOR", "1");
-    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", fixed_plan ? "1" : "0");
+    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", engine_binding ? nullptr : fixed_plan ? "1" : "0");
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = width * 4U;
@@ -3251,6 +3255,7 @@ void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool f
     config.context_draft = true;
     config.adaptive_draft_depth = true;
     config.qualified_schedules.emplace();  // the named engine binding's empty table
+    config.fixed_cohort_plan = engine_binding && fixed_plan;
     CohortDecoder decoder(engine, config);
     decoder.set_fake_clock(0.01);
     engine.measured_decoder = &decoder;
@@ -3258,7 +3263,7 @@ void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool f
     decoder.run();
     const auto results = decoder.take_finished();
     const std::string label = std::string("speculation floor ") + (policy == LaneCostPolicy::legacy ? "named" : "discovered") +
-        (fixed_plan ? " fixed-plan" : "") + " C" + std::to_string(width);
+        (fixed_plan ? " fixed-plan" : "") + (engine_binding ? " engine" : "") + " C" + std::to_string(width);
     check(results.size() == width, label + ": all lanes finish");
     for (const auto& result : results)
         check(result.error.empty() && result.ids == solo(request(result.id, {3U,
@@ -3394,6 +3399,12 @@ int main() {
         for (const auto policy : {LaneCostPolicy::legacy, LaneCostPolicy::measured})
             test_speculation_floor_rounds(width, policy, false);
     test_speculation_floor_rounds(8U, LaneCostPolicy::legacy, true);
+    // Engine binding with the switch unset: the CUDA binding (fixed plan) keeps one row per lane at C8/C32, the HIP
+    // binding (no plan) drafts at the floor.
+    for (const unsigned width : {8U, 32U}) {
+        test_speculation_floor_rounds(width, LaneCostPolicy::legacy, true, true);
+        test_speculation_floor_rounds(width, LaneCostPolicy::legacy, false, true);
+    }
     // The fixtures below price the incumbent policies themselves: they run with the price free to choose plain and
     // with the engine's fixed plan honoured, i.e. the two rollback switches of the new defaults.
     const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");

@@ -149,8 +149,9 @@ from the upper width. Quotes apply in the context band calibrated at startup.
 Unpriced or unprofitable shapes use plain decode.
 Requests use these prices and verified prefix outcomes throughout serving.
 
-Speculation floor (FAST/TURBO, every drafter source, every width above one):
-a round that may draft never falls back to plain because of a price. When the
+Speculation floor (FAST/TURBO, every drafter source, every width above one;
+bound per engine and backend: Inkling binds it on HIP, its CUDA server keeps
+the price per width): a round that may draft never falls back to plain because of a price. When the
 price prefers plain, the round drafts at the smallest priced shape (a padded
 wide bucket keeps its K, whose rows are paid either way), else at depth 1 per
 lane. Structural refusals stay plain: no drafter, no verify room, prompt
@@ -161,9 +162,11 @@ a floored round reports `reason=spec-floor`. `STRIX_SERVE_SPEC_FLOOR=0` lets
 the price choose plain again. Startup quotes keep the best warm round on every
 arm, and `strix-round-calibration/v1` reports `commit_ms` (cycle minus draft
 and verify) and `partial_lanes` (commits that kept a strict prefix).
-`STRIX_SERVE_FIXED_COHORT_PLAN=1` re-engages an engine's empty qualified
-schedule table in FAST/TURBO (one target row per lane above one lane); off by
-default.
+The fixed cohort plan (an engine's empty qualified schedule table in
+FAST/TURBO: one target row per lane above one lane) follows the engine's
+per-backend binding (`CohortConfig::fixed_cohort_plan`; Inkling binds it on
+CUDA, not on HIP); `STRIX_SERVE_FIXED_COHORT_PLAN=1/0` overrides it. Receipt
+`strix-fixed-cohort-plan/v1 on= engine= source=`.
 
 `STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
 `STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over

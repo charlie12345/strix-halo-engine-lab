@@ -5,12 +5,15 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -152,6 +155,7 @@ public:
                 try {
                     auto item = factory(lane);
                     if (!item) break;
+                    const std::lock_guard lock(ready_mutex_);
                     ready_.push_back(std::move(*item));
                 } catch (const std::runtime_error& ex) {
                     error_ = ex.what();
@@ -177,23 +181,85 @@ public:
         }
         return std::exchange(ready_, {});
     }
+    // The lanes the worker finished so far, in lane order, without joining (STRIX_SERVE_KV_LAZY_DEFER: a burst uses
+    // the first lanes of a batch while the worker still prepares the rest). take() later returns only the remainder.
+    [[nodiscard]] std::vector<Prepared> take_ready() {
+        if (!worker_.joinable()) return {};
+        const std::lock_guard lock(ready_mutex_);
+        return std::exchange(ready_, {});
+    }
 
 private:
     std::vector<std::uint32_t> lanes_;  // written by the owner before the worker starts, read-only meanwhile
-    std::vector<Prepared> ready_;       // written by the worker only, read by the owner after the join
+    std::vector<Prepared> ready_;       // appended by the worker, taken by the owner (ready_mutex_ while running)
+    std::mutex ready_mutex_;
     std::string error_;
     std::exception_ptr failure_;
     std::atomic<bool> done_{true};
     std::thread worker_;
 };
 
+// Admission lane choice with deferred lazy growth (STRIX_SERVE_KV_LAZY_DEFER): the lowest free lane that already
+// holds its memory, else the lowest free lane. Without it, admission takes the lowest free lane even while a backed
+// one is free and allocates that lane inside the burst. Lane choice only: no route or id depends on the lane.
+template <class Free, class Backed>
+[[nodiscard]] std::optional<std::uint32_t> first_backed_free_lane(std::uint32_t lanes, Free free, Backed backed) {
+    std::optional<std::uint32_t> first;
+    for (std::uint32_t lane = 0U; lane < lanes; ++lane) {
+        if (!free(lane)) continue;
+        if (backed(lane)) return lane;
+        if (!first) first = lane;
+    }
+    return first;
+}
+
+// Deferred growth (STRIX_SERVE_KV_LAZY_DEFER): a burst wider than its backed free lanes hands its wave to the backfill
+// worker instead of allocating it on the owner thread, when something runs meanwhile (a live lane, or a backed free
+// lane the burst admits now); the rest of the burst waits queued and is admitted as lanes arrive. With nothing to run,
+// the owner allocates as before (a request never waits on nothing).
+[[nodiscard]] inline bool defer_lazy_growth(std::uint32_t demand, std::uint32_t live, std::uint32_t backed_free) noexcept {
+    return demand != 0U && (live != 0U || backed_free != 0U);
+}
+
+// strix-lazy-cost/v1: cumulative owner-thread residency work of lazy lanes (receipt only, host counters).
+struct LazyLaneCost {
+    std::uint64_t owner_grow_lanes = 0U;   // lanes allocated on the owner thread (wave or admission)
+    double owner_grow_ms = 0.0;            // owner time allocating them (incl. directory publish and window prewarm)
+    double backfill_wait_ms = 0.0;         // owner time blocked on an unfinished backfill batch
+    std::uint64_t backfill_lanes = 0U;     // lanes installed from the worker
+    std::uint64_t partial_adopts = 0U;     // installs from a batch still running
+    std::uint64_t deferred_waves = 0U;     // admission waves handed to the worker
+    std::uint64_t pending_lanes = 0U;      // admissions requeued because their lane was still being prepared
+    std::uint64_t evict_batches_loaded = 0U;
+    std::uint64_t evict_batches_quiet = 0U;
+    std::uint64_t evict_lanes = 0U;
+    double evict_ms = 0.0;                 // owner time in returns (drain, graph drop, free)
+};
+
+[[nodiscard]] inline std::string lazy_cost_line(const LazyLaneCost& c, std::string_view event) {
+    char text[512];
+    const auto u = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    std::snprintf(text, sizeof(text),
+                  "strix-lazy-cost/v1 event=%.*s owner_grow_lanes=%llu owner_grow_ms=%.1f backfill_wait_ms=%.1f "
+                  "backfill_lanes=%llu partial_adopts=%llu deferred_waves=%llu pending_lanes=%llu evict_loaded=%llu "
+                  "evict_quiet=%llu evict_lanes=%llu evict_ms=%.1f\n",
+                  static_cast<int>(event.size()), event.data(), u(c.owner_grow_lanes), c.owner_grow_ms,
+                  c.backfill_wait_ms, u(c.backfill_lanes), u(c.partial_adopts), u(c.deferred_waves), u(c.pending_lanes),
+                  u(c.evict_batches_loaded), u(c.evict_batches_quiet), u(c.evict_lanes), c.evict_ms);
+    return text;
+}
+
 // Idle-lane hysteresis for lazy resident lanes (STRIX_SERVE_KV_RELEASE_IDLE). A released lane stays backed for `hold`;
 // only then may it be returned, oldest idle first, and never below `keep_warm` backed lanes (slot 0 included). Lane 0
 // and live lanes are never candidates (a lane is marked only once the cohort released it, and unmarked when it is
 // prepared again or evicted). Residency only: which lane serves a request, and so every id, is unchanged.
+// `loaded_hold` (STRIX_SERVE_KV_LAZY_DEFER): the hold while any lane is live. A lane returned under load is grown
+// again by the next wider burst inside that burst, and every return drains the stream and drops the cohort-width
+// graphs; a quiescent server keeps `hold`, so the idle saving is unchanged. Never below `hold` (off: equal).
 struct IdleLanePolicy {
     std::chrono::milliseconds hold{30000};
     std::uint32_t keep_warm = 8U;
+    std::chrono::milliseconds loaded_hold{0};
 };
 
 class IdleLaneHold {
@@ -215,23 +281,28 @@ public:
         return lane < idle_since_.size() && idle_since_[lane].has_value();
     }
     // Lanes to return at `now`, oldest idle first; `backed` counts every backed lane (live, idle and slot 0).
-    [[nodiscard]] std::vector<std::uint32_t> due(Clock::time_point now, std::uint32_t backed) const {
+    // `loaded`: some lane is live (the loaded hold applies).
+    [[nodiscard]] std::vector<std::uint32_t> due(Clock::time_point now, std::uint32_t backed, bool loaded = false) const {
         std::vector<std::uint32_t> lanes;
         if (backed <= policy_.keep_warm) return lanes;
+        const auto wait = hold(loaded);
         for (std::uint32_t lane = 1U; lane < idle_since_.size(); ++lane)
-            if (idle_since_[lane] && now - *idle_since_[lane] >= policy_.hold) lanes.push_back(lane);
+            if (idle_since_[lane] && now - *idle_since_[lane] >= wait) lanes.push_back(lane);
         std::ranges::stable_sort(lanes, [&](std::uint32_t a, std::uint32_t b) { return *idle_since_[a] < *idle_since_[b]; });
         lanes.resize(std::min<std::size_t>(lanes.size(), backed - policy_.keep_warm));
         return lanes;
     }
     // Earliest instant a held lane becomes due (none while at or below keep_warm, or nothing is idle).
-    [[nodiscard]] std::optional<Clock::time_point> next_due(std::uint32_t backed) const {
+    [[nodiscard]] std::optional<Clock::time_point> next_due(std::uint32_t backed, bool loaded = false) const {
         std::optional<Clock::time_point> first;
         if (backed <= policy_.keep_warm) return first;
         for (std::uint32_t lane = 1U; lane < idle_since_.size(); ++lane)
             if (idle_since_[lane] && (!first || *idle_since_[lane] < *first)) first = idle_since_[lane];
-        if (first) *first += policy_.hold;
+        if (first) *first += hold(loaded);
         return first;
+    }
+    [[nodiscard]] std::chrono::milliseconds hold(bool loaded) const noexcept {
+        return loaded ? std::max(policy_.hold, policy_.loaded_hold) : policy_.hold;
     }
 
 private:

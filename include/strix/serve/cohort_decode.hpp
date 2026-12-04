@@ -448,6 +448,11 @@ public:
     virtual void prepare_lane(std::uint32_t) {}
     // Lazy lanes: this lane already holds its memory (preparing it allocates nothing). False when unknown.
     [[nodiscard]] virtual bool lane_backed(std::uint32_t) const { return false; }
+    // Deferred lazy growth (STRIX_SERVE_KV_LAZY_DEFER): admission takes backed free lanes first
+    // (prefer_backed_lanes), and lane_pending names a lane the backfill worker is still preparing (the request waits
+    // queued while anything runs instead of the owner thread waiting for the batch). False when off or unknown.
+    [[nodiscard]] virtual bool prefer_backed_lanes() const { return false; }
+    [[nodiscard]] virtual bool lane_pending(std::uint32_t) { return false; }
     virtual std::uint32_t settle_startup_lanes() { return 0U; }
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
@@ -1112,6 +1117,7 @@ public:
     void control(std::span<const std::uint32_t> words);
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
     [[nodiscard]] std::uint64_t lazy_lane_declines() const noexcept { return lazy_lane_declines_; }
+    [[nodiscard]] std::uint64_t lazy_lane_pending() const noexcept { return lazy_lane_pending_; }
     void step(std::uint64_t external_queued = 0U, CohortHostStep* timing = nullptr);
     // Lazy lanes: return the lanes whose idle hold expired (between forwards; step() calls it too). The owner of an
     // idle cohort waits at most until idle_release_due() instead of blocking, so an idle server shrinks.
@@ -1292,6 +1298,7 @@ private:
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
     std::chrono::steady_clock::time_point idle_release_retry_{};  // after a release that returned nothing
+    std::uint64_t lazy_lane_pending_ = 0;   // admissions deferred to a lane the backfill worker is preparing
     std::uint64_t lazy_lane_declines_ = 0;  // lazy lane preparations refused (request requeued or failed alone)
     std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;

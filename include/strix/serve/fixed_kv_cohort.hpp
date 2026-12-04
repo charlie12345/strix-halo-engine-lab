@@ -410,6 +410,14 @@ public:
         if constexpr (requires(const Decoder& d) { d.served_slot_backed(lane); }) return decoder_->served_slot_backed(lane);
         else return false;
     }
+    [[nodiscard]] bool prefer_backed_lanes() const override {
+        if constexpr (requires(const Decoder& d) { d.lazy_defer(); }) return decoder_->lazy_defer();
+        else return false;
+    }
+    [[nodiscard]] bool lane_pending(std::uint32_t lane) override {
+        if constexpr (requires(Decoder& d) { d.lane_pending(lane); }) return decoder_->lane_pending(lane);
+        else return false;
+    }
     void backfill_lanes(std::uint32_t live) override {
         if constexpr (requires(Decoder& d, std::uint32_t n) { d.backfill_served_slots(n); }) {
             if (!staged_) decoder_->backfill_served_slots(live);
@@ -421,7 +429,9 @@ public:
         if constexpr (requires(Decoder& d, const Decoder& v, std::span<const std::uint32_t> ids) {
                           v.due_idle_slots(now); d.evict_idle_slots(ids); }) {
             if (staged_) return 0U;
-            auto due = decoder_->due_idle_slots(now);
+            // Under load the decoder's loaded hold applies (equal to the idle hold unless deferred growth is on).
+            const bool loaded = std::ranges::any_of(generations_, [](const auto& g) { return g.live; });
+            auto due = decoder_->due_idle_slots(now, loaded);
             std::erase_if(due, [&](std::uint32_t lane) {
                 return lane >= lanes_ || generations_.at(lane).live ||
                     std::ranges::find(pending_releases_, lane) != pending_releases_.end();
@@ -430,7 +440,7 @@ public:
             discard_decode_advance();
             if (lanes_binding_)
                 for (const auto lane : due) lanes_binding_->release_round_draft_lane(lane);
-            return decoder_->evict_idle_slots(due);
+            return decoder_->evict_idle_slots(due, loaded);
         }
         return 0U;
     }

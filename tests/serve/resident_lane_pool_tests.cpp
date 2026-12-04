@@ -4,7 +4,9 @@
 #include "strix/serve/resident_lane_pool.hpp"
 #include "strix/serve/row_budget.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -14,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -383,6 +386,126 @@ void backfill_hysteresis() {
     require(!order.idle(2U), "an admitted lane adopted from the backfill is not an idle-release candidate");
 }
 
+// STRIX_SERVE_KV_LAZY_DEFER pieces: loaded hold, partial backfill install, backed-first lane choice, deferred growth.
+void lazy_defer_pieces() {
+    using namespace std::chrono_literals;
+    using strix::serve::IdleLaneHold;
+    {
+        IdleLaneHold off;  // switch off: loaded_hold 0 = the idle hold, loaded or not
+        off.configure(6U, {.hold = 10s, .keep_warm = 2U});
+        const auto t0 = IdleLaneHold::Clock::time_point{} + 1h;
+        off.released(3U, t0);
+        require(off.due(t0 + 10s, 6U, true) == off.due(t0 + 10s, 6U, false), "off: loaded uses the idle hold");
+        require(off.next_due(6U, true) == t0 + 10s, "off: loaded next due is the idle hold");
+        IdleLaneHold on;
+        on.configure(6U, {.hold = 10s, .keep_warm = 2U, .loaded_hold = 300s});
+        on.released(3U, t0);
+        require(on.due(t0 + 299s, 6U, true).empty(), "on: no return under load before the loaded hold");
+        require((on.due(t0 + 300s, 6U, true) == std::vector<std::uint32_t>{3U}), "on: loaded hold expires");
+        require((on.due(t0 + 10s, 6U, false) == std::vector<std::uint32_t>{3U}), "on: quiescent keeps the idle hold");
+        require(on.next_due(6U, true) == t0 + 300s && on.next_due(6U) == t0 + 10s, "on: next due per regime");
+        IdleLaneHold low;
+        low.configure(6U, {.hold = 10s, .keep_warm = 2U, .loaded_hold = 1s});
+        low.released(3U, t0);
+        require(low.due(t0 + 5s, 6U, true).empty(), "loaded hold never shortens the idle hold");
+    }
+    {
+        // Partial install: the owner takes finished lanes while the worker still prepares the rest.
+        std::atomic<bool> gate{false};
+        strix::serve::LaneBackfill<std::uint32_t> backfill;
+        backfill.start({1U, 2U, 3U}, [&](std::uint32_t lane) -> std::optional<std::uint32_t> {
+            if (lane == 2U)
+                while (!gate.load()) std::this_thread::yield();
+            return lane * 10U;
+        });
+        std::vector<std::uint32_t> first;
+        const auto until = std::chrono::steady_clock::now() + 10s;
+        while (first.empty() && std::chrono::steady_clock::now() < until) {
+            first = backfill.take_ready();
+            if (first.empty()) std::this_thread::yield();
+        }
+        require((first == std::vector<std::uint32_t>{10U}), "take_ready hands over the finished lane");
+        require(backfill.in_flight() && !backfill.finished(), "the batch keeps running after a partial take");
+        require(backfill.take(false).empty(), "an unfinished batch is not joined without wait");
+        gate.store(true);
+        require((backfill.take(true) == std::vector<std::uint32_t>{20U, 30U}), "the join returns only the remainder");
+        require(!backfill.in_flight() && backfill.take_ready().empty(), "nothing left after the join");
+    }
+    {
+        using strix::serve::first_backed_free_lane;
+        const std::array<bool, 6> busy{true, false, false, true, false, false};
+        const std::array<bool, 6> backed{true, false, false, true, true, true};
+        const auto free = [&](std::uint32_t i) { return !busy[i]; };
+        require(first_backed_free_lane(6U, free, [&](std::uint32_t i) { return backed[i]; }) == 4U,
+                "a backed free lane before a lower unbacked one");
+        require(first_backed_free_lane(6U, free, [](std::uint32_t) { return false; }) == 1U,
+                "no backed free lane: the lowest free lane");
+        require(!first_backed_free_lane(2U, [](std::uint32_t) { return false; }, [](std::uint32_t) { return true; }),
+                "no free lane: none");
+        using strix::serve::defer_lazy_growth;
+        require(!defer_lazy_growth(0U, 5U, 5U), "no demand: nothing to defer");
+        require(defer_lazy_growth(24U, 0U, 8U), "a burst over keep_warm runs on the backed lanes meanwhile");
+        require(defer_lazy_growth(32U, 32U, 0U), "live lanes keep decoding meanwhile");
+        require(!defer_lazy_growth(4U, 0U, 0U), "nothing would run: the owner allocates");
+    }
+    {
+        strix::serve::LazyLaneCost cost;
+        cost.owner_grow_lanes = 24U;
+        cost.evict_batches_loaded = 2U;
+        const auto line = strix::serve::lazy_cost_line(cost, "idle-release");
+        require(line.starts_with("strix-lazy-cost/v1 event=idle-release owner_grow_lanes=24 ") &&
+                    line.find(" evict_loaded=2 ") != std::string::npos && line.ends_with("\n"),
+                "strix-lazy-cost/v1 receipt fields");
+    }
+}
+
+// The tk_runner46 lz workload on 64 lanes, keep_warm 8: C32 burst, C32 for 250 s, C64 burst, 40 s idle. Owner-thread
+// lane allocations per configuration, built from the shared rules only (the decoder binds the same functions).
+std::uint32_t lz_owner_grows(bool defer, std::uint32_t* idle_backed) {
+    using namespace std::chrono_literals;
+    using strix::serve::IdleLaneHold;
+    constexpr std::uint32_t lanes = 64U;
+    IdleLaneHold hold;
+    hold.configure(lanes, {.hold = 30s, .keep_warm = 8U, .loaded_hold = defer ? 300s : 0s});
+    std::uint32_t backed = 8U, owner = 0U;
+    const auto t0 = IdleLaneHold::Clock::time_point{} + 1h;
+    const auto burst = [&](std::uint32_t width, std::uint32_t live_before, IdleLaneHold::Clock::time_point now) {
+        const auto backed_free = backed - live_before;  // lanes 0..backed-1 are the backed ones in this model
+        const auto demand = width > backed ? width - backed : 0U;
+        const auto wave = strix::serve::lazy_growth_wave(demand, backed, lanes - backed);
+        if (!(defer && strix::serve::defer_lazy_growth(demand, live_before, backed_free))) owner += wave;
+        for (auto lane = backed; lane < backed + wave; ++lane) hold.released(lane, now);  // surplus held idle
+        backed += wave;
+        for (std::uint32_t lane = 0U; lane < width; ++lane) hold.claimed(lane);
+    };
+    const auto release = [&](IdleLaneHold::Clock::time_point now, bool loaded) {
+        const auto due = hold.due(now, backed, loaded);
+        for (const auto lane : due) hold.claimed(lane);
+        backed -= static_cast<std::uint32_t>(due.size());
+    };
+    burst(32U, 0U, t0);
+    // Under C32 the 3/4 rule backfills the next wave on the worker; its lanes are held idle.
+    const auto fill = strix::serve::lazy_backfill_wave(32U, backed, lanes - backed);
+    for (auto lane = backed; lane < backed + fill; ++lane) hold.released(lane, t0 + 1s);
+    backed += fill;
+    for (auto t = 1s; t <= 250s; t += 1s) release(t0 + t, true);
+    for (std::uint32_t lane = 0U; lane < 32U; ++lane) hold.released(lane, t0 + 250s);
+    burst(64U, 0U, t0 + 250s);
+    for (std::uint32_t lane = 1U; lane < lanes; ++lane) hold.released(lane, t0 + 500s);
+    for (auto t = 501s; t <= 540s; t += 1s) release(t0 + t, false);
+    *idle_backed = backed;
+    return owner;
+}
+
+void lazy_defer_ladder() {
+    std::uint32_t idle_off = 0U, idle_on = 0U;
+    const auto off = lz_owner_grows(false, &idle_off);
+    const auto on = lz_owner_grows(true, &idle_on);
+    require(off == 24U + 32U, "off: the C32 burst grows 24 and C64 regrows the 32 lanes returned under load");
+    require(on == 0U, "defer: no lane is allocated on the owner thread in the lz workload");
+    require(idle_off == 8U && idle_on == 8U, "idle memory unchanged: both end at keep_warm after the idle hold");
+}
+
 int main() {
     pool_lifecycle();
     test_lazy_planners();
@@ -394,5 +517,7 @@ int main() {
     lazy_default_follows_backend();
     idle_lane_hysteresis();
     lane_host_floor();
+    lazy_defer_pieces();
+    lazy_defer_ladder();
     std::puts("resident_lane_pool_tests PASS");
 }

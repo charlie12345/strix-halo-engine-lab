@@ -4,6 +4,7 @@
 #include "strix/serve/startup_warmup.hpp"
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/profile/decline.hpp"
+#include "strix/spec/round_receipt.hpp"
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -126,6 +127,7 @@ public:
     [[nodiscard]] virtual bool resident_draft_available(bool /*sampled*/) const { return false; }
     [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
+    [[nodiscard]] virtual std::optional<spec::RoundDeviceTimes> resident_round_device_times() const { return std::nullopt; }
     // A served drafter may also supply the ordinary verify planner's round proposals.
     [[nodiscard]] virtual bool round_drafts() const { return false; }
     [[nodiscard]] virtual bool proposes_in_round() const { return false; }
@@ -1125,6 +1127,9 @@ public:
         const auto result = lanes_binding_->resident_draft_step(lane, anchor, position, room, stops, sampler);
         if (result.keep == 0U) discard_decode_advance();
         return result;
+    }
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> resident_round_device_times() const override {
+        return lanes_binding_ ? lanes_binding_->resident_round_device_times() : std::nullopt;
     }
 
     // The lane is free: its pending results (first id, score row) are withdrawn; a released row of a pending window

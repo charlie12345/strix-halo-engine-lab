@@ -3505,6 +3505,23 @@ void test_spec_round_receipt() {
         receipt.find("\"slot\":3,\"generation\":17,\"position\":82,\"offered\":4,\"verified\":3,\"accepted\":2,\"emitted\":3") != std::string::npos &&
         receipt.find("\"slot\":7,\"generation\":22,\"position\":51,\"offered\":2,\"verified\":2,\"accepted\":0,\"emitted\":0") != std::string::npos,
         "spec round receipt preserves both lane frontiers and the verified and accepted drafts");
+
+    // A native C1 round reports its in-graph split; host phases stay null.
+    const auto split = strix::spec::round_device_times(6.5, 0.25, 1.75);
+    check(split && split->verify_ms == 6.5 && split->accept_repair_ms == 0.25 && split->draft_ms == 1.75,
+        "device split maps verify, accept and draft intervals in order");
+    check(!strix::spec::round_device_times(std::nullopt, 0.25, 1.75) &&
+              !strix::spec::round_device_times(6.5, std::nullopt, 1.75) &&
+              !strix::spec::round_device_times(6.5, 0.25, std::nullopt) &&
+              !strix::spec::round_device_times(6.5, -0.01, 1.75),
+        "an unfinished or reordered mark gives no device split");
+    const auto solo = strix::spec::format_round_receipt({.step = 4U, .route = "solo",
+        .lanes = std::span(lanes).first(1U), .passes = 1U, .physical_rows = 8U, .pass_rows = 8U,
+        .draft_ms = {}, .verify_ms = {}, .accept_repair_ms = {}, .host_ms = {}, .total_ms = 9.0, .device = split});
+    check(solo.find("\"route\":\"solo\"") != std::string::npos && solo.find("\"draft_ms\":null") != std::string::npos &&
+              solo.find("\"device\":{\"draft_ms\":1.750000,\"verify_ms\":6.500000,\"accept_repair_ms\":0.250000}") !=
+                  std::string::npos,
+        "solo receipt carries the device split of a native round");
 }
 
 }  // namespace

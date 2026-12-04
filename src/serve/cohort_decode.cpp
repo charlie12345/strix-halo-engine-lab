@@ -3573,7 +3573,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         .draft_ms = timed_solo ? std::optional(record.draft_ms) : std::nullopt,
                         .verify_ms = timed_solo ? std::optional(record.verify_ms) : std::nullopt,
                         .accept_repair_ms = {}, .host_ms = {}, .total_ms = elapsed,
-                        .prompt = prompt_rows != 0U, .device = {}});
+                        .prompt = prompt_rows != 0U,
+                        .device = timed_solo ? std::nullopt : backend_.resident_round_device_times()});
                 }
                 spec_ms += elapsed;
                 if (resident_escape_ && !use_native) {

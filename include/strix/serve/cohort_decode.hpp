@@ -2,6 +2,7 @@
 
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/decode_route.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/spec/verify/batched_sampled_window.hpp"
 #include "strix/exec/descriptor.hpp"
 #include "strix/exec/route_counters.hpp"
@@ -578,6 +579,8 @@ public:
     [[nodiscard]] virtual bool resident_draft_available(bool /*sampled*/) const { return false; }
     [[nodiscard]] virtual exec::ResidentDraftVerifyOutput resident_draft_step(std::uint32_t, std::uint32_t,
         std::uint64_t, std::uint32_t, std::span<const std::uint32_t>, TokenSampler*) { return {}; }
+    // Device split of the last native step (STRIX_SERVE_SPEC_ROUND_RECEIPT); empty when it was not timed.
+    [[nodiscard]] virtual std::optional<spec::RoundDeviceTimes> resident_round_device_times() const { return std::nullopt; }
     // (Appended last.) Lane state for the shared KV home (CohortConfig::lane_home, serve/cohort_lane_store.hpp): the
     // named-session capture / restore / view of one lane. Only lane_state_supported() == true backends are asked.
     // capture_lane freezes the lane's committed rows [0, rows) and every recurrent / conv / draft piece the next row

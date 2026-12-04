@@ -121,6 +121,10 @@ public:
         return {};
     }
 
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> resident_round_device_times() const override {
+        return resident_owner_.round_device_times();
+    }
+
     [[nodiscard]] bool round_drafts() const override {
         return decoder_.cohort_draft_tap_rows() != 0U &&
                (block_round_available() || sidecar_round_available());

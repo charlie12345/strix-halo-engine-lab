@@ -6,6 +6,7 @@
 #include "strix/exec/draft_graph.hpp"
 #include "strix/spec/lane/round_depth.hpp"
 #include "strix/spec/resident_runtime.hpp"
+#include "strix/spec/round_receipt.hpp"
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -227,6 +228,15 @@ public:
                         // The original in-stream reply remains usable.
                     }
                 }
+                if (spec::round_receipt_enabled()) {
+                    try {
+                        auto marks = std::make_unique<RoundMarks>();
+                        for (auto& mark : *marks) mark.reserve(true);
+                        candidate->marks = std::move(marks);
+                    } catch (const std::exception&) {
+                        // Receipt timers are optional. The round is unchanged.
+                    }
+                }
                 lookahead_ = std::move(candidate);
             } catch (const std::exception&) {
                 lookahead_unavailable_ = true;
@@ -236,7 +246,23 @@ public:
         return true;
     }
 
-    void set_lookahead_active(bool active) noexcept { reply_ahead_ = active; }
+    // Device split of the last lookahead round, read once its reply is owned by
+    // the host. Only STRIX_SERVE_SPEC_ROUND_RECEIPT records the marks.
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> round_device_times() const noexcept {
+        if (!timed_round_ || !lookahead_ || !lookahead_->marks) return std::nullopt;
+        const auto& marks = *lookahead_->marks;
+        const auto between = [&](RoundMark begin, RoundMark end) {
+            return marks[static_cast<unsigned>(end)].elapsed_ms_since(marks[static_cast<unsigned>(begin)]);
+        };
+        return spec::round_device_times(between(RoundMark::begin, RoundMark::verified),
+                                        between(RoundMark::verified, RoundMark::accepted),
+                                        between(RoundMark::accepted, RoundMark::drafted));
+    }
+
+    void set_lookahead_active(bool active) noexcept {
+        reply_ahead_ = active;
+        if (!active) timed_round_ = false;
+    }
     [[nodiscard]] bool captures_io() const noexcept { return graph_io_ || reply_ahead_; }
     [[nodiscard]] bool preview_pending() const noexcept { return preview_ && preview_->pending; }
 
@@ -341,13 +367,27 @@ public:
                 propose(&next->verify, &next->context, storage);
             }
             auto work = [&] {
+                const bool capturing = slot.graph.capturing();
+                // Timed rounds publish the reply after the draft, so every
+                // mark is complete when the host reads it (diagnostic only).
+                const auto mark = [&](RoundMark at) {
+                    if (chain.marks) (*chain.marks)[static_cast<unsigned>(at)].record(stream_, capturing);
+                };
+                mark(RoundMark::begin);
                 decide(&next->verify, proposal, output_.data());
+                mark(RoundMark::verified);
                 serve::advance_speculative_frontier({&next->verify, &next->context, output_.data(), next,
                                                      width, draft_block}, stream_);
                 if (!chain.copy) copy_reply(stream_, output_.data());
-                chain.ready.record(stream_, slot.graph.capturing());
+                mark(RoundMark::accepted);
+                if (!chain.marks) chain.ready.record(stream_, capturing);
                 propose(&next->verify, &next->context, storage);
+                if (chain.marks) {
+                    mark(RoundMark::drafted);
+                    chain.ready.record(stream_, capturing);
+                }
             };
+            timed_round_ = chain.marks != nullptr;
             tail_pending_ = true;
 #if defined(__HIPCC__)
             const auto captures = slot.graph.instantiations();
@@ -528,11 +568,17 @@ private:
         return captures;
     }
 
+    // In-graph marks of one lookahead round: target pass and greedy decide,
+    // frontier advance and reply, next draft.
+    enum class RoundMark : unsigned { begin, verified, accepted, drafted, count };
+    using RoundMarks = std::array<serve::SpeculativeReplyFence, static_cast<unsigned>(RoundMark::count)>;
+
     struct Lookahead {
         device::native::Buffer<SpeculativeFrontier> frontier{1U};
         resident_block_detail::Pinned<SpeculativeFrontier> seed;
         serve::SpeculativeReplyFence ready;
         std::unique_ptr<serve::SpeculativeReplyCopy> copy;
+        std::unique_ptr<RoundMarks> marks;
         GraphSlots graphs;
         std::uint64_t reused_drafts = 0U;
     };
@@ -614,6 +660,7 @@ private:
     bool forward_picks_ = false;
     bool reply_ahead_ = false;
     bool tail_pending_ = false;
+    bool timed_round_ = false;
     std::uint64_t eager_passes_ = 0U;
     std::uint64_t eager_rows_ = 0U;
 };
@@ -677,6 +724,7 @@ public:
         }
         static const bool trace = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_TRACE", false, EnvFlagMatch::exact);
         const auto started = prices || trace ? Clock::now() : Clock::time_point{};
+        timed_step_ = false;
         const auto observe = [&](const Output& reply, bool steady) {
             if (!prices && !trace) return;
             const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - started).count();
@@ -771,7 +819,9 @@ public:
             };
             target.stage_resident_draft(*pass, submit, first, width, transaction, served_block);
             if (!ahead || !ahead->warm) draft.publish_resident_context(taps);
-            return pass->reply();
+            const auto& replied = pass->reply();
+            timed_step_ = ahead.has_value();
+            return replied;
         };
         const auto commit = [&](const exec::ResidentDraftVerifyOutput& reply) {
             const auto& committed = transaction.commit(reply.keep, reply.stop,
@@ -798,6 +848,11 @@ public:
             : resident_draft_transaction([&] { return commit(verify()); }, retire);
         if (prices || trace) observe(reply, captures == pass->graph_captures());
         return reply;
+    }
+
+    // Device split of the last native round when it ran a timed lookahead.
+    [[nodiscard]] std::optional<spec::RoundDeviceTimes> round_device_times() const noexcept {
+        return timed_step_ && last_pass_ ? last_pass_->round_device_times() : std::nullopt;
     }
 
     void report(const char* source) const {
@@ -848,6 +903,7 @@ private:
     std::array<std::optional<ResidentBlockPass>, 2> passes_;
     std::array<Counters, 2> committed_{};
     const ResidentBlockPass* last_pass_ = nullptr;
+    bool timed_step_ = false;
     Prefetched prefetched_;
     std::uint64_t pass_id_ = 0U;
     std::uint64_t depth_generation_ = 0U;

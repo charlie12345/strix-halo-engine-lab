@@ -79,6 +79,17 @@ o su canal de control; los ranks DeepSeek de dos nodos intercambian tensores por
 (puerto TCP de la etapa del pipeline) y los servidores de expertos usan TCP sin más: ninguno de ellos lleva autenticación, por lo que deben
 permanecer en un cable directo o en una red privada.
 
+## Residencia de la KV residente
+
+`STRIX_SERVE_KV_LAZY` elige la KV residente perezosa del decodificador residente compartido (hoy lo enlaza
+Inkling 2): los carriles servidos se reservan cuando una petición los necesita y no todos al cargar, y los
+presupuestos que los sirven leen la memoria libre acotada por la del host. El valor por defecto sigue al backend:
+activado en HIP/Linux con un dispositivo integrado gfx1151 (la KV vive en la memoria del host), desactivado en CUDA
+(KV ansiosa y su política de capacidad INT8 sin cambios) y en cualquier otro dispositivo HIP. Un `0` o `1` explícito
+manda en todos los backends. Al arrancar se imprime una línea con el valor y su origen, p. ej.
+`[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` si está fijado, `default:eager` en otro
+caso). Los tokens generados son los mismos; el interruptor solo cambia la residencia en memoria.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

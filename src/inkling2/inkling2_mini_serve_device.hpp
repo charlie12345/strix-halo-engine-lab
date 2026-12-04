@@ -47,6 +47,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
+    // Lazy resident KV: bind the backend fact (HIP gfx1151 integrated -> default ON; CUDA -> eager) before any
+    // budget read, one receipt line with the value and its origin. An explicit STRIX_SERVE_KV_LAZY=0/1 wins.
+    const auto kv_lazy = mini_gpu::bind_served_kv_lazy(std::cerr);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(opt.tier, kServeHip);
     if (!kServeHip)
         wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
@@ -175,7 +178,7 @@ inline MiniServeCohort make_mini_device_cohort(
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
     // One switch (STRIX_SERVE_KV_LAZY) for lazy lanes and every budget change that serves them; OFF = eager incumbent.
-    const bool lazy_budget = device::served_kv_lazy();
+    const bool lazy_budget = kv_lazy.on;
     device::MemoryBudgetSnapshot admission_memory;
     std::uint64_t admitted_pretile_bytes = 0U;
     serve::ResidentSlotFootprint admitted_footprint{};

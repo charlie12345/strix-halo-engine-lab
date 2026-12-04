@@ -20,6 +20,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include "strix/device/graph_inspection.hpp"
 #include "strix/device/memory_budget.hpp"
 #include "strix/exec/graph_submission.hpp"
@@ -121,6 +122,28 @@ inline MemoryInfo memory_info() {
     }
 #endif
     return memory_budget_snapshot(free, total);
+}
+
+// The backend fact the lazy resident KV default reads: true only on HIP/Linux for an integrated gfx1151 device
+// (the KV lives in host memory and memory_info() clamps to it). CUDA, discrete HIP and other HIP archs: false.
+inline bool served_kv_hip_integrated_device() {
+#if defined(__HIPCC__) && defined(__linux__)
+    const int device = current_device();
+    int integrated = 0;
+    check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device), "query integrated device");
+    if (integrated == 0) return false;
+    hipDeviceProp_t prop{};
+    check(hipGetDeviceProperties(&prop, device), "read device properties");
+    const std::string_view arch(prop.gcnArchName);
+    return arch.substr(0, arch.find(':')) == "gfx1151";
+#else
+    return false;
+#endif
+}
+
+// Serve load entry: bind the current device's fact and print the one receipt line (value and origin).
+inline ServedKvLazy bind_served_kv_lazy(std::ostream& receipt) {
+    return device::bind_served_kv_lazy(served_kv_hip_integrated_device(), receipt);
 }
 
 // Optional host-side work accounting for a serial submission scope. The time

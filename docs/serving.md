@@ -107,6 +107,16 @@ DeepSeek CLI logs provide decode timing only: explicitly use `report --decode-on
 parity claim. `--skip-decode` gates prefill only. Cache-reuse throughput requires a separate benchmark with
 matched initial state and a defined reuse metric.
 
+## Resident KV residency
+
+`STRIX_SERVE_KV_LAZY` selects lazy resident KV for the shared resident decoder (today bound by Inkling 2):
+served lanes are allocated when a request needs them instead of all at load, and the budgets that serve them
+read host-clamped free memory. The default follows the serving backend: ON on HIP/Linux with an integrated
+gfx1151 device (the KV lives in host memory), OFF on CUDA (eager KV and its INT8 capacity policy unchanged) and on
+every other HIP device. An explicit `0` or `1` wins on every backend. Startup prints one line with the value and
+its origin, e.g. `[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` when set,
+`default:eager` otherwise). Generated tokens are the same either way; the switch changes memory residency only.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

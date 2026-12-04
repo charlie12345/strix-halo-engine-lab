@@ -10,7 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -107,8 +109,48 @@ void lazy_switch_gates_pressure() {
     if (std::getenv(kServeKvAllowInt8) == nullptr)
         require(served_kv_pressure(true) == ResidentKvPressure::fewer_slots, "lazy ON prefers fewer native slots");
     if (std::getenv(strix::device::kServeKvLazy) == nullptr) {
-        require(!strix::device::served_kv_lazy(), "lazy KV is OFF by default");
+        // No serve load bound a backend fact: eager incumbent (CUDA and host processes stay here).
+        require(!strix::device::served_kv_lazy(), "lazy KV is OFF while no backend fact is bound");
         require(served_kv_pressure() == ResidentKvPressure::compact, "default pressure is the incumbent");
+    }
+}
+
+// The default follows the backend fact: HIP gfx1151 integrated ON, every other backend OFF; explicit 0/1 wins.
+void lazy_default_follows_backend() {
+    using strix::device::ServedKvLazyOrigin;
+    using strix::device::resolve_served_kv_lazy;
+    for (const char* unset : {static_cast<const char*>(nullptr), ""}) {
+        const auto hip = resolve_served_kv_lazy(unset, true);
+        require(hip.on && hip.origin == ServedKvLazyOrigin::hip_integrated_default, "HIP integrated default is ON");
+        const auto other = resolve_served_kv_lazy(unset, false);
+        require(!other.on && other.origin == ServedKvLazyOrigin::eager_default, "CUDA/discrete default is OFF");
+    }
+    for (const bool fact : {false, true}) {
+        const auto off = resolve_served_kv_lazy("0", fact);
+        require(!off.on && off.origin == ServedKvLazyOrigin::env, "explicit 0 wins on every backend");
+        const auto on = resolve_served_kv_lazy("1", fact);
+        require(on.on && on.origin == ServedKvLazyOrigin::env, "explicit 1 wins on every backend");
+    }
+    // CUDA keeps the INT8 capacity policy: its resolved switch is OFF, so the pressure is the incumbent compact.
+    require(strix::serve::served_kv_pressure(resolve_served_kv_lazy(nullptr, false).on) ==
+            strix::serve::ResidentKvPressure::compact, "CUDA default keeps the INT8 capacity policy");
+    require(std::string_view(strix::device::served_kv_lazy_origin_name(ServedKvLazyOrigin::hip_integrated_default)) ==
+            "default:hip-gfx1151-integrated", "receipt origin names the backend default");
+
+    // Process binding: the receipt states value and origin; the fact is what later readers see.
+    const bool unset = std::getenv(strix::device::kServeKvLazy) == nullptr;
+    std::ostringstream receipt;
+    const auto bound = strix::device::bind_served_kv_lazy(true, receipt);
+    if (unset) {
+        require(bound.on && strix::device::served_kv_lazy(), "bound HIP integrated fact turns the default ON");
+        require(receipt.str() == "[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated\n",
+                "one receipt line with value and origin");
+    }
+    receipt.str("");
+    const auto eager = strix::device::bind_served_kv_lazy(false, receipt);
+    if (unset) {
+        require(!eager.on && !strix::device::served_kv_lazy(), "bound CUDA fact keeps the default OFF");
+        require(receipt.str() == "[serve] STRIX_SERVE_KV_LAZY=0 origin=default:eager\n", "eager receipt line");
     }
 }
 
@@ -208,6 +250,7 @@ int main() {
     pressure_budget();
     precision_fallback();
     lazy_switch_gates_pressure();
+    lazy_default_follows_backend();
     idle_lane_hysteresis();
     lane_host_floor();
     std::puts("resident_lane_pool_tests PASS");

@@ -873,6 +873,7 @@ public:
     void publish_resident_tape(unsigned keep) {
         if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
             throw std::invalid_argument("invalid resident taped prefix");
+        staged_commit_counters().count_resident_tape(keep, pending_->rows);
         committed_ += keep;
         pending_.reset();
     }

@@ -28,10 +28,19 @@
 //     so a cheaper deeper depth can still win against it;
 //   - a round without a quote (queue, prefill turn, unsampled width, long
 //     context) drafts at the floor depth instead of staying plain;
-//   - SpeculationFloorGuard keeps a live, per-width ms/token of plain and of
-//     floored rounds; a width whose floored rounds keep losing suspends the
-//     floor (bounded backoff) and re-probes; a plain probe is due every
-//     kPlainProbeRounds floored rounds, so the exit follows the traffic;
+//   - SpeculationFloorGuard keeps a live ms/token of plain and of floored
+//     rounds per (live width, context band); a key whose floored rounds keep
+//     losing (kLossStreak losing rounds in a row) suspends the floor (bounded
+//     backoff) and re-probes; a plain probe is due every kPlainProbeRounds
+//     floored rounds, so the exit follows the traffic;
+//   - a probe is requested only in a round that can be sampled (no prompt
+//     rows, riders or windows), otherwise the round floors: traffic with a
+//     prefill in every round never stays plain (rf_spec3);
+//   - a plain round right after a drafted round pays its successor draft: it
+//     is not a plain sample (the probe stays due, the next plain round counts);
+//   - a key seen for the first time inherits the rates of the nearest key
+//     that has plain samples, so briefly visited widths of a ragged drain
+//     draft at once instead of spending their first rounds plain;
 //   - wide rounds are never floored: their measured wide decision stands.
 
 #include "strix/env_flags.hpp"
@@ -99,15 +108,17 @@ public:
     static constexpr std::uint32_t kSuspendRounds = 64U;      // first suspension; doubles per consecutive loss
     static constexpr std::uint32_t kMaxSuspendRounds = 1024U; // bounded backoff: a suspended width always re-probes
     static constexpr double kLossMargin = 1.05;               // floored ms/token above plain by more than 5 % loses
+    static constexpr std::uint32_t kLossStreak = 3U;          // losing evaluations in a row before a suspension
 
-    // Called once for a round whose price chose plain while the floor could draft.
-    [[nodiscard]] Decision decide() noexcept {
+    // Called once for a round whose price chose plain while the floor could draft. `samplable`: the round can give a
+    // plain sample (no prompt rows, riders or windows). A probe is never requested in a round that cannot be sampled.
+    [[nodiscard]] Decision decide(bool samplable = true) noexcept {
         if (suspended_left_ != 0U) {
             --suspended_left_;
             ++suspended_rounds_;
             return Decision::suspended;
         }
-        if (plain_.samples < kMinPlainSamples || floored_since_plain_ >= kPlainProbeRounds) {
+        if (samplable && (plain_.samples < kMinPlainSamples || floored_since_plain_ >= kPlainProbeRounds)) {
             ++probe_rounds_;
             return Decision::plain_probe;
         }
@@ -116,23 +127,48 @@ public:
         return Decision::floor;
     }
 
-    void observe_plain(double ms, double tokens) noexcept {
+    // `after_draft`: the previous round drafted, so this plain round still pays its successor draft (not a sample).
+    void observe_plain(double ms, double tokens, bool after_draft = false) noexcept {
+        if (after_draft) {
+            ++dropped_plain_;
+            return;
+        }
         if (plain_.add(ms, tokens)) floored_since_plain_ = 0U;
     }
 
-    // Returns true when this sample suspended the floor.
+    // Returns true when this sample suspended the floor. One slow round near parity does not suspend: the EMA and
+    // the round itself must both lose (above plain x kLossMargin) for kLossStreak samples in a row; a slow round
+    // lifts the EMA for a few samples but the rounds after it do not lose, so the streak restarts.
     bool observe_floor(double ms, double tokens) noexcept {
         if (!floor_.add(ms, tokens) || floor_.samples < kMinFloorSamples || plain_.samples < kMinPlainSamples)
             return false;
-        if (floor_.ms_per_token <= plain_.ms_per_token * kLossMargin) {
+        const double limit = plain_.ms_per_token * kLossMargin;
+        if (floor_.ms_per_token <= limit) {
             strikes_ = 0U;
+            losing_ = 0U;
             return false;
         }
+        if (ms / tokens <= limit) {
+            losing_ = 0U;
+            return false;
+        }
+        if (++losing_ < kLossStreak) return false;
+        losing_ = 0U;
         suspended_left_ = std::min(kMaxSuspendRounds, kSuspendRounds << std::min(strikes_, 4U));
         strikes_ = std::min(strikes_ + 1U, 31U);
         ++suspensions_;
         floor_ = {};  // the re-probe after the suspension measures the floor afresh
         return true;
+    }
+
+    // A key seen for the first time starts from the rates (and a running suspension) of a priced neighbour; its own
+    // counters start at zero and its own samples take over through the EMA.
+    void inherit(const SpeculationFloorGuard& nearest) noexcept {
+        plain_ = nearest.plain_;
+        floor_ = nearest.floor_;
+        suspended_left_ = nearest.suspended_left_;
+        strikes_ = nearest.strikes_;
+        inherited_ = true;
     }
 
     [[nodiscard]] double plain_ms_per_token() const noexcept { return plain_.ms_per_token; }
@@ -144,6 +180,8 @@ public:
     [[nodiscard]] std::uint64_t probe_rounds() const noexcept { return probe_rounds_; }
     [[nodiscard]] std::uint64_t suspended_rounds() const noexcept { return suspended_rounds_; }
     [[nodiscard]] std::uint64_t suspensions() const noexcept { return suspensions_; }
+    [[nodiscard]] std::uint64_t dropped_plain() const noexcept { return dropped_plain_; }
+    [[nodiscard]] bool inherited() const noexcept { return inherited_; }
 
 private:
     struct Rate {
@@ -158,9 +196,43 @@ private:
         }
     };
     Rate plain_, floor_;
-    std::uint32_t floored_since_plain_ = 0U, suspended_left_ = 0U, strikes_ = 0U;
+    std::uint32_t floored_since_plain_ = 0U, suspended_left_ = 0U, strikes_ = 0U, losing_ = 0U;
     std::uint64_t floored_rounds_ = 0U, probe_rounds_ = 0U, suspended_rounds_ = 0U, suspensions_ = 0U;
+    std::uint64_t dropped_plain_ = 0U;
+    bool inherited_ = false;
 };
+
+// Key of a floor guard: the live width and the context band (spec::context_bin of the longest lane). Ordered by
+// width first so the receipt's key count reads as widths x bands.
+struct SpeculationFloorKey {
+    std::uint32_t width = 0U;
+    std::uint32_t band = 0U;
+    friend constexpr bool operator<(const SpeculationFloorKey& a, const SpeculationFloorKey& b) noexcept {
+        return a.width != b.width ? a.width < b.width : a.band < b.band;
+    }
+};
+
+// The guard of `key`; a new key inherits the nearest key that has plain samples (nearest band first, then nearest
+// width, the narrower on a tie). Without such a neighbour it starts empty (its first samplable rounds probe).
+template <class Map>
+[[nodiscard]] SpeculationFloorGuard& speculation_floor_guard(Map& guards, SpeculationFloorKey key) {
+    const auto [slot, inserted] = guards.try_emplace(key);
+    if (!inserted) return slot->second;
+    const SpeculationFloorGuard* nearest = nullptr;
+    std::uint64_t best = ~std::uint64_t{0};
+    for (const auto& [other, guard] : guards) {
+        if (&guard == &slot->second || guard.plain_samples() < SpeculationFloorGuard::kMinPlainSamples) continue;
+        const auto band = other.band > key.band ? other.band - key.band : key.band - other.band;
+        const auto width = other.width > key.width ? other.width - key.width : key.width - other.width;
+        const auto distance = (std::uint64_t{band} << 33U) | (std::uint64_t{width} << 1U) | (other.width > key.width ? 1U : 0U);
+        if (distance < best) {
+            best = distance;
+            nearest = &guard;
+        }
+    }
+    if (nearest) slot->second.inherit(*nearest);
+    return slot->second;
+}
 
 [[nodiscard]] constexpr const char* floor_decision_reason(SpeculationFloorGuard::Decision decision) noexcept {
     switch (decision) {

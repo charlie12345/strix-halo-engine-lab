@@ -598,6 +598,35 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
     return spec::selector_receipt(round_regimes_[index]->selector);
 }
 
+// strix-spec-commit/v1: served commit counters (staged_commit_counters.hpp) and the floor guards' decisions.
+constexpr std::uint64_t kSpecCommitReceiptSteps = 64U;
+static void print_spec_commit_receipt(std::uint64_t steps, const std::map<SpeculationFloorKey, SpeculationFloorGuard>& guards) {
+    const auto& commits = ::strix::session::staged_commit_counters();
+    std::uint64_t floored = 0U, probes = 0U, suspended = 0U, suspensions = 0U, dropped = 0U, inherited = 0U;
+    for (const auto& [key, guard] : guards) {
+        floored += guard.floored_rounds();
+        probes += guard.probe_rounds();
+        suspended += guard.suspended_rounds();
+        suspensions += guard.suspensions();
+        dropped += guard.dropped_plain();
+        inherited += guard.inherited() ? 1U : 0U;
+    }
+    std::fprintf(stderr, "strix-spec-commit/v1 steps=%llu full=%llu taped=%llu replayed=%llu rejected=%llu "
+        "resident_taped=%llu replay_host_ms=%.3f floored=%llu floor_probes=%llu floor_suspended=%llu suspensions=%llu "
+        "plain_dropped=%llu keys=%zu inherited=%llu
+",
+        static_cast<unsigned long long>(steps),
+        static_cast<unsigned long long>(commits.full.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(commits.taped.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(commits.replayed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(commits.rejected.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(commits.resident_taped.load(std::memory_order_relaxed)),
+        static_cast<double>(commits.replay_ns.load(std::memory_order_relaxed)) * 1.0e-6,
+        static_cast<unsigned long long>(floored), static_cast<unsigned long long>(probes),
+        static_cast<unsigned long long>(suspended), static_cast<unsigned long long>(suspensions),
+        static_cast<unsigned long long>(dropped), guards.size(), static_cast<unsigned long long>(inherited));
+}
+
 struct CohortDecoder::StepScratch {
     const bool host_pipeline = host_pipeline_enabled();
     std::set<std::string, std::less<>> reported_group_refusals;
@@ -606,8 +635,9 @@ struct CohortDecoder::StepScratch {
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
     bool speculation_floor = false;  // FAST/TURBO: a priced plain drafts at the floor (speculation_grant.hpp)
-    std::map<std::uint32_t, SpeculationFloorGuard> floor_guards;  // live exit of the floor, per live width
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> floor_guards;  // live exit of the floor, per width x band
     std::uint64_t floor_receipt_steps = 0U;
+    bool floor_prev_drafted = false;  // the previous batched round drafted: its successor draft lands in the next one
     bool round_work_pricing = false;
     bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
@@ -1210,6 +1240,9 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 }
 
 CohortDecoder::~CohortDecoder() {
+    // The floor's commit receipt once more at shutdown (a short cell may never reach the periodic one).
+    if (step_scratch_ && step_scratch_->speculation_floor && step_scratch_->floor_receipt_steps != 0U)
+        print_spec_commit_receipt(step_scratch_->floor_receipt_steps, step_scratch_->floor_guards);
     // The lever's activity receipt (prompt windows): rows and pieces served, merged into a decode verify or alone.
     if (prompt_windows_.enabled())
         std::fprintf(stderr, "strix-mixed-windows/v1 summary rows=%llu pieces=%llu merged_steps=%llu alone_steps=%llu "
@@ -3763,12 +3796,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     bool floor_priced_shape = false;  // the floored shape is a priced candidate (learned under its own key)
     std::optional<SpeculationFloorGuard::Decision> floor_decision;
     SpeculationFloorGuard* floor_guard = nullptr;
-    // One guard decision per round, taken only where a price chose plain and the floor could draft.
+    // One guard decision per round, taken only where a price chose plain and the floor could draft. The key is the
+    // live width and the context band; a plain probe is asked only of a round that can give a plain sample.
     const auto floor_grants = [&]() {
         if (spec_floor == 0U) return false;
         if (!floor_decision) {
-            floor_guard = &round.floor_guards[static_cast<std::uint32_t>(width)];
-            floor_decision = floor_guard->decide();
+            const auto context = (*std::ranges::max_element(run, {}, [](const Lane* lane) { return lane->position; }))->position;
+            floor_guard = &speculation_floor_guard(round.floor_guards,
+                {.width = width, .band = static_cast<std::uint32_t>(spec::context_bin(context))});
+            floor_decision = floor_guard->decide(prompt_rows == 0U && riders.empty() && !windows_alone_ran && !windows_waiting);
         }
         return *floor_decision == SpeculationFloorGuard::Decision::floor;
     };
@@ -5072,32 +5108,16 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     static_cast<unsigned long long>(floor_guard->floored_rounds()),
                     static_cast<unsigned long long>(floor_guard->probe_rounds()));
         } else if (draft_cap == 0U) {
-            floor_guard->observe_plain(decode_ms, committed);
+            floor_guard->observe_plain(decode_ms, committed, round.floor_prev_drafted);
         }
     }
-    // Served commit receipt: how the windows were committed (full / taped prefix / replayed prefix) and the floor's
-    // decisions, every 1024 batched steps of an engine that binds the floor.
-    if (step_scratch_->speculation_floor && n > 1U && (++round.floor_receipt_steps % 1024U) == 0U) {
-        const auto& commits = ::strix::session::staged_commit_counters();
-        std::uint64_t floored = 0U, probes = 0U, suspended = 0U, suspensions = 0U;
-        for (const auto& [guard_width, guard] : round.floor_guards) {
-            floored += guard.floored_rounds();
-            probes += guard.probe_rounds();
-            suspended += guard.suspended_rounds();
-            suspensions += guard.suspensions();
-        }
-        std::fprintf(stderr, "strix-spec-commit/v1 steps=%llu full=%llu taped=%llu replayed=%llu rejected=%llu "
-            "replay_host_ms=%.3f floored=%llu floor_probes=%llu floor_suspended=%llu suspensions=%llu widths=%zu\n",
-            static_cast<unsigned long long>(round.floor_receipt_steps),
-            static_cast<unsigned long long>(commits.full.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(commits.taped.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(commits.replayed.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(commits.rejected.load(std::memory_order_relaxed)),
-            static_cast<double>(commits.replay_ns.load(std::memory_order_relaxed)) * 1.0e-6,
-            static_cast<unsigned long long>(floored), static_cast<unsigned long long>(probes),
-            static_cast<unsigned long long>(suspended), static_cast<unsigned long long>(suspensions),
-            round.floor_guards.size());
-    }
+    if (n > 1U) round.floor_prev_drafted = draft_cap != 0U;
+    // Served commit receipt: how the windows were committed (full / taped prefix / replayed prefix, resident tape
+    // publications included) and the floor's decisions, every 64 batched steps of an engine that binds the floor and
+    // once more at shutdown.
+    if (step_scratch_->speculation_floor && n > 1U &&
+        (++round.floor_receipt_steps % kSpecCommitReceiptSteps) == 0U)
+        print_spec_commit_receipt(round.floor_receipt_steps, round.floor_guards);
     if ((cost_controlled || calibrated_round || startup_policy) && (receipt_on || config_.trace_steps)) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), std::uint64_t{0},
             [](std::uint64_t sum, auto kept) { return sum + (kept == 0U ? 0U : kept - 1U); });

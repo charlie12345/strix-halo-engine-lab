@@ -349,7 +349,7 @@ STRIX_TALL_HD constexpr FormId select(unsigned max_tile_rows) {
            : max_tile_rows != 0U && max_tile_rows <= 64U ? FormId::r64_k32_s4 : FormId::r128_k32_s4;
 }
 
-// Narrow policy (process switch, default off; every value stores the incumbent bits):
+// Narrow policy (process switch STRIX_MOE_CUDA_NARROW, default narrow; every value stores the incumbent bits):
 //   off        launches whose tiles hold <= kNarrowRows rows keep the backend's decode body;
 //   narrow     they take r16_k32_s6 (when it fits), ordered launches;
 //   narrow_pdl as narrow, and every tall projection launch waits on its predecessor with a programmatic dependency (entry
@@ -367,6 +367,14 @@ STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_row
     return mode != NarrowMode::off && max_tile_rows != 0U && max_tile_rows <= kNarrowRows;
 }
 STRIX_TALL_HD constexpr FormId select_narrow(unsigned) { return FormId::r16_k32_s6; }
+// Process default of the narrow policy (measured: C1 decode +10.5 %, C8 tie, EXACT ids equal in every cell):
+// narrow, the env value 0 turns it off. One value for the CUDA launcher and the host fixture.
+inline constexpr int kNarrowDefault = 1;
+// Env text -> mode: "0" | "1" | "2", anything else (unset, unknown) -> kNarrowDefault (envcfg::choice resolves the same).
+constexpr NarrowMode narrow_mode_from(const char* value) {
+    return narrow_mode(value != nullptr && value[0] >= '0' && value[0] <= '2' && value[1] == '\0' ? value[0] - '0'
+                                                                                                   : kNarrowDefault);
+}
 
 // Whether the tall body takes a launch: shape, row bound, and a shared-memory budget the backend reads from the device.
 inline bool fits(const grouped_microscaled::Args& args, FormId id, bool nvfp4, std::size_t shared_budget) {

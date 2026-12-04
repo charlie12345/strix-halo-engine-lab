@@ -796,6 +796,12 @@ void narrow() {
          tall::narrow_mode(2) == tall::NarrowMode::narrow_pdl && tall::narrow_mode(3) == tall::NarrowMode::off &&
          tall::narrow_mode(-1) == tall::NarrowMode::off && !tall::tall_pdl(tall::NarrowMode::narrow) &&
          tall::tall_pdl(tall::NarrowMode::narrow_pdl);
+    // Process default narrow: unset / unknown -> narrow, "0" off, "1" narrow, "2" narrow+pdl.
+    ok = ok && tall::narrow_mode(tall::kNarrowDefault) == tall::NarrowMode::narrow &&
+         tall::narrow_mode_from(nullptr) == tall::NarrowMode::narrow && tall::narrow_mode_from("") == tall::NarrowMode::narrow &&
+         tall::narrow_mode_from("x") == tall::NarrowMode::narrow && tall::narrow_mode_from("10") == tall::NarrowMode::narrow &&
+         tall::narrow_mode_from("0") == tall::NarrowMode::off && tall::narrow_mode_from("1") == tall::NarrowMode::narrow &&
+         tall::narrow_mode_from("2") == tall::NarrowMode::narrow_pdl;
     for (const auto mode : {tall::NarrowMode::off, tall::NarrowMode::narrow, tall::NarrowMode::narrow_pdl})
         for (unsigned rows = 0; rows <= 300U; ++rows)
             ok = ok && tall::narrow_takes(mode, rows) == (mode != tall::NarrowMode::off && rows >= 1U && rows <= 16U);

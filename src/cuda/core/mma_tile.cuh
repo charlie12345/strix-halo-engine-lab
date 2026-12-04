@@ -950,15 +950,14 @@ inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args&
     }
 }
 
-// Process narrow policy: STRIX_MOE_CUDA_NARROW = 0 (default) | 1 | 2 (tall::NarrowMode), read once and recorded; a mode other
-// than off prints one receipt line the first time it is resolved.
+// Process narrow policy: STRIX_MOE_CUDA_NARROW = 0 | 1 (default, tall::kNarrowDefault) | 2 (tall::NarrowMode), read once
+// and recorded; prints one receipt line the first time it is resolved (mode=off too, so a tester sees the switch).
 inline tall::NarrowMode narrow_mode() {
     static const tall::NarrowMode mode = [] {
-        const auto m = tall::narrow_mode(envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, 0));
-        if (m != tall::NarrowMode::off)
-            std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s rows<=%u pdl=%s bits=incumbent" "\n",
-                         tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)), tall::kNarrowRows,
-                         tall::tall_pdl(m) ? "tall-projections" : "off");
+        const auto m = tall::narrow_mode(envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, tall::kNarrowDefault));
+        std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s rows<=%u pdl=%s bits=incumbent" "\n",
+                     tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)), tall::kNarrowRows,
+                     tall::tall_pdl(m) ? "tall-projections" : "off");
         return m;
     }();
     return mode;

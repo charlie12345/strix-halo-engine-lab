@@ -237,14 +237,11 @@ constexpr exec::Grid grid(unsigned x, unsigned threads = 256U, unsigned y = 1U, 
 namespace tall = strix::moe_core::grouped_tall;
 namespace grouped_view = strix::moe_core::grouped_microscaled;
 
-// Process narrow policy (STRIX_MOE_CUDA_NARROW, read once like the CUDA launcher). The ON arm is the ctest
-// inkling2_program_host_narrow; with CUDA bindings it needs an sm_120 device (the catalog queries the opt-in budget).
+// Process narrow policy (STRIX_MOE_CUDA_NARROW, read once and resolved like the CUDA launcher, default narrow). The ON
+// arm is the ctest inkling2_program_host_narrow (default, no env); inkling2_program_host pins 0 (incumbent trace). With
+// CUDA bindings the ON arm needs an sm_120 device (the catalog queries the opt-in budget).
 tall::NarrowMode fixture_narrow() {
-    static const tall::NarrowMode mode = [] {
-        const char* v = std::getenv("STRIX_MOE_CUDA_NARROW");
-        const std::string_view s = v != nullptr ? v : "";
-        return tall::narrow_mode(s == "1" ? 1 : s == "2" ? 2 : 0);
-    }();
+    static const tall::NarrowMode mode = [] { return tall::narrow_mode_from(std::getenv("STRIX_MOE_CUDA_NARROW")); }();
     return mode;
 }
 constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120

@@ -1119,6 +1119,31 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         }
         expect(named,"serve_prefill: a build without the A8 runtime names its configure option");
     }
+    {
+        // A different checkpoint is still refused; name both content identities
+        // without weakening the explicit route or missing-runtime precedence.
+        const std::string unknown_content(64, '0');
+        EffectiveConfig mismatch;
+        mismatch.options.http_serve = true;
+        resolve_serve_prefill(mismatch, model, unknown_content, {true,true,true}, memory, {}, {}, manifest);
+        expect(!mismatch.options.known_prefix_prefill_rows && !mismatch.options.automatic_prefill &&
+            mismatch.serve_prefill_notice.find("model content identity " + unknown_content) != std::string::npos &&
+            mismatch.serve_prefill_notice.find(std::string(validated_model_content_identity)) != std::string::npos &&
+            mismatch.serve_prefill_notice.find("explicit tiled configuration required") != std::string::npos,
+            "serve_prefill: unqualified content refuses automatic route and names both identities");
+        EffectiveConfig missing_runtime;
+        missing_runtime.options.http_serve = true;
+        resolve_serve_prefill(missing_runtime, model, unknown_content, {false,true,true}, memory, {}, {}, manifest);
+        expect(missing_runtime.serve_prefill_notice.find("-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON") != std::string::npos,
+            "serve_prefill: missing runtime diagnostic keeps precedence");
+        EffectiveConfig explicit_tile;
+        explicit_tile.options.http_serve = true;
+        explicit_tile.options.known_prefix_prefill_rows = 2048;
+        resolve_serve_prefill(explicit_tile, model, unknown_content, {true,true,true}, memory, {}, {}, manifest);
+        expect(explicit_tile.serve_prefill_notice == "Qwen serve-prefill: explicit T2048\n" &&
+            explicit_tile.options.known_prefix_prefill_rows == 2048,
+            "serve_prefill: explicit tile handling is unchanged by content diagnostic");
+    }
     expect(startup.options.known_prefix_prefill_rows==8192 && startup.options.automatic_prefill,
         "serve_prefill_production_mtp_ceilings: budget ceilings cannot reject the shared tiled owner");
     validate_effective_startup(startup);

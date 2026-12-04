@@ -559,7 +559,9 @@ inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
     std::cerr << "turbo weights: TIER DOWNGRADE weights=native (" << w.note << ")" << '\n';
     return true;
 }
-inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request) {
+// hidden_size: the model contract width (0 = not known yet). The exact BF16 router copy defaults on only off the
+// Flash Next width 2560 (data/profile/all_on.json records it as a Flash Next decode loss); =1 still forces it on there.
+inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request, std::uint64_t hidden_size = 0) {
     EffectiveConfig result;
     result.options = request.options;
     result.environment = request.environment;
@@ -577,14 +579,16 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     };
     result.options.early_setup = exact_defaults && request.options.early_setup && enabled("STRIX_QPF2K_EARLY_SETUP");
     result.options.eager_code_load = exact_defaults && request.options.eager_code_load && enabled("STRIX_EAGER_CODE_LOAD");
-    // Exact BF16 router copy: default on under the exact defaults (the per-tensor bf16_storage_exact check keeps every
-    // coefficient identical, so the logits are bitwise); STRIX_QWEN_ROUTER_BF16=0 opts out, STRIX_Q6P=0 too.
-    result.options.qwen_router_bf16 = exact_defaults && !(result.environment.contains("STRIX_QWEN_ROUTER_BF16") &&
-        result.environment.at("STRIX_QWEN_ROUTER_BF16").starts_with('0')) && enabled("STRIX_Q6P");
+    // Exact BF16 router copy (the per-tensor bf16_storage_exact check keeps every coefficient identical, so the logits
+    // are bitwise): default on under the exact defaults except at the Flash Next width 2560, where it stays opt-in
+    // (=1); STRIX_QWEN_ROUTER_BF16=0 opts out, STRIX_Q6P=0 too.
+    result.options.qwen_router_bf16 = exact_defaults && enabled("STRIX_QWEN_ROUTER_BF16") && enabled("STRIX_Q6P") &&
+        (hidden_size != 2560U || env_is(result.environment, "STRIX_QWEN_ROUTER_BF16", "1"));
     {   // all-on record: the router copy is declined under the baseline, the defaults-off switch and the registry switch
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QWEN_ROUTER_BF16", result.options.qwen_router_bf16,
-                !exact_defaults ? "baseline or defaults off" : "registry switch off", std::cerr);
+                !exact_defaults ? "baseline or defaults off" : hidden_size == 2560U && enabled("STRIX_QWEN_ROUTER_BF16") &&
+                    enabled("STRIX_Q6P") ? "Flash Next width opt-in (=1)" : "registry switch off", std::cerr);
             return true;
         }();
         (void)noted;
@@ -833,7 +837,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (request.options.rotary.mode() == RotaryMode::yarn && !request.options.baseline &&
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
-    auto result = initialize_prefill_config(request);
+    auto result = initialize_prefill_config(request, model.hidden_size);
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     const auto exact_environment = [&](const char* name) -> const char* {
         const auto it = request.environment.find(name);
@@ -2644,6 +2648,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << "\",\"reason\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
             env_is(config.environment,"STRIX_QPF2K_DEFAULTS","0") ? "organization-defaults-off" :
             env_is(config.environment,"STRIX_Q6P","0") ? "registry-disabled" :
+            !o.qwen_router_bf16 && !config.environment.contains("STRIX_QWEN_ROUTER_BF16") ? "flash-next-width-opt-in" :
             !o.qwen_router_bf16 ? "explicit-off" : "per-tensor-bit-check")
         << "\",\"reserved_device_bytes\":" << config.router_bf16_reservation.device_bytes
         << ",\"setup_host_bytes\":" << config.router_bf16_reservation.setup_host_bytes

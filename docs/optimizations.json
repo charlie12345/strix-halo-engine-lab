@@ -3460,7 +3460,7 @@
     "preconditions": "F32 MoE router matrix; immutable F32 backing retained. Shared copy admission on CLI, HTTP, MTP and YaRN; reuse verified registered pack copies.",
     "off_switch": "unset STRIX_QWEN_ROUTER_BF16",
     "doc_anchor": "docs/optimizations.md#qwen-exact-bf16-router-weights"
-  ,"all_on":{"lever":"qwen_router_bf16","identity":"pending","class":"exact","gate":"none","engines":["qwen"],"backends":["hip"],"phase":"any","env":"STRIX_QWEN_ROUTER_BF16","value":"1","slower":[{"phase":"decode","receipt":"all-on leave-one-out: decode B=1 after 8K 21.01 tok/s with it, 21.85 without; after 32.5K 20.83 with, 21.86 without"}],"needs":[]}},
+  ,"all_on":{"lever":"qwen_router_bf16","identity":"pending","class":"exact","gate":"none","engines":["qwen"],"backends":["hip"],"phase":"any","env":"STRIX_QWEN_ROUTER_BF16","value":"1","slower":[{"phase":"decode","receipt":"all-on leave-one-out: decode B=1 after 8K 21.01 tok/s with it, 21.85 without; after 32.5K 20.83 with, 21.86 without; so the default stays off at hidden 2560 (Flash Next) and >= 262,143 prompt rows, on for Qwen4"}],"needs":[]}},
   {
     "engine": "qwen",
     "name": "Router selection",

@@ -52,7 +52,7 @@ inline constexpr std::array levers{
     Lever{"decode_fuse", "STRIX_QWEN_DECODE_FUSE", "1", false,
         "single-row GDN preparation fusion; host and fixture checks"},
     Lever{"router_bf16", "STRIX_QWEN_ROUTER_BF16", "1", false,
-        "exact BF16 router weight copy (120 MiB); device gate pending"},
+        "exact BF16 router weight copy (120 MiB); default on except Flash Next width 2560 and >= 262,143 prompt rows"},
     Lever{"sampled_coupled_accept", "STRIX_MTP_SAMPLED_ACCEPT", "coupled", false,
         "sampled MTP: drafted output equals plain sampled output per seed (3,456 runs)"},
     // FAST levers (bit-changing; named identities, qualification in progress).

@@ -2786,7 +2786,8 @@ void enqueue_hip_mtp_shared_expert_q8(const HipMtpFfnGeometry& g,const std::uint
 // vs new form (one SplitRows launch over 2*I rows, down at the policy R) on random
 // Q8_0 weights and BF16/FP32 activations; returns the number of differing bytes
 // (0 = bitwise equal). Run: strix-hip-shared-fused-gateup-probe [hidden intermediate seed].
-std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t seed) {
+template <typename Input>
+std::uint64_t shared_fused_gateup_identity_probe_typed(std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t seed) {
     if (hidden == 0U || intermediate == 0U || hidden % 32U != 0U || intermediate % 32U != 0U)
         throw std::invalid_argument("shared fused probe shape must be multiples of 32");
     std::uint64_t state = 0x9E3779B97F4A7C15ULL ^ seed;
@@ -2798,8 +2799,12 @@ std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::
         return w;
     };
     const auto gate_w = q8(intermediate, hidden), up_w = q8(intermediate, hidden), down_w = q8(hidden, intermediate);
-    std::vector<std::uint16_t> x(hidden);
-    for (auto& v : x) { const float f = unit(); std::uint32_t bits; std::memcpy(&bits, &f, 4); v = static_cast<std::uint16_t>(bits >> 16); }
+    std::vector<Input> x(hidden);
+    for (auto& v : x) {
+        const float f = unit();
+        if constexpr (std::is_same_v<Input, float>) v = f;
+        else { std::uint32_t bits; std::memcpy(&bits, &f, 4); v = static_cast<std::uint16_t>(bits >> 16); }
+    }
     std::vector<float> act(intermediate);
     for (auto& v : act) v = unit();
     const float sg = unit();
@@ -2813,21 +2818,21 @@ std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::
     const auto* dg = upload(gate_w.data(), gate_w.size() * sizeof(Q8Block));
     const auto* du = upload(up_w.data(), up_w.size() * sizeof(Q8Block));
     const auto* dd = upload(down_w.data(), down_w.size() * sizeof(Q8Block));
-    const auto* dx = static_cast<const std::uint16_t*>(upload(x.data(), x.size() * 2U));
+    const auto* dx = static_cast<const Input*>(upload(x.data(), x.size() * sizeof(Input)));
     const auto* da = static_cast<const float*>(upload(act.data(), act.size() * 4U));
     const auto* dsg = static_cast<const float*>(upload(&sg, 4U));
     auto* old_gu = static_cast<float*>(alloc(2U * intermediate * 4U));
     auto* new_gu = static_cast<float*>(alloc(2U * intermediate * 4U));
-    auto* old_dn = static_cast<std::uint16_t*>(alloc(hidden * 2U));
-    auto* new_dn = static_cast<std::uint16_t*>(alloc(hidden * 2U));
-    launch_virtual_projection_rows<std::uint16_t, false>(8U, dx, dg, hidden, intermediate, old_gu, nullptr, 0U, stream);
-    launch_virtual_projection_rows<std::uint16_t, false>(8U, dx, du, hidden, intermediate, old_gu + intermediate, nullptr, 0U, stream);
-    launch_virtual_down_rows<std::uint16_t>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream);
+    auto* old_dn = static_cast<Input*>(alloc(hidden * sizeof(Input)));
+    auto* new_dn = static_cast<Input*>(alloc(hidden * sizeof(Input)));
+    launch_virtual_projection_rows<Input, false>(8U, dx, dg, hidden, intermediate, old_gu, nullptr, 0U, stream);
+    launch_virtual_projection_rows<Input, false>(8U, dx, du, hidden, intermediate, old_gu + intermediate, nullptr, 0U, stream);
+    launch_virtual_down_rows<Input>(8U, da, dsg, dd, intermediate, hidden, old_dn, stream);
     const auto rows = 2U * intermediate;
-    launch_virtual_projection_rows<std::uint16_t, true>(shared_expert_fused::rows_per_block(rows), dx, dg, hidden, rows, new_gu, du, intermediate, stream);
-    launch_virtual_down_rows<std::uint16_t>(shared_expert_fused::rows_per_block(hidden), da, dsg, dd, intermediate, hidden, new_dn, stream);
+    launch_virtual_projection_rows<Input, true>(shared_expert_fused::rows_per_block(rows), dx, dg, hidden, rows, new_gu, du, intermediate, stream);
+    launch_virtual_down_rows<Input>(shared_expert_fused::rows_per_block(hidden), da, dsg, dd, intermediate, hidden, new_dn, stream);
     check_hip(hipStreamSynchronize(stream), "shared fused probe sync");
-    std::vector<unsigned char> a(rows * 4U), b(rows * 4U), c(hidden * 2U), d(hidden * 2U);
+    std::vector<unsigned char> a(rows * 4U), b(rows * 4U), c(hidden * sizeof(Input)), d(hidden * sizeof(Input));
     check_hip(hipMemcpy(a.data(), old_gu, a.size(), hipMemcpyDeviceToHost), "shared fused probe read");
     check_hip(hipMemcpy(b.data(), new_gu, b.size(), hipMemcpyDeviceToHost), "shared fused probe read");
     check_hip(hipMemcpy(c.data(), old_dn, c.size(), hipMemcpyDeviceToHost), "shared fused probe read");
@@ -2838,6 +2843,11 @@ std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::
     for (std::size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
     for (std::size_t i = 0; i < c.size(); ++i) diff += c[i] != d[i];
     return diff;
+}
+// Both activation storages (BF16 and FP32 input; down output in the same storage).
+std::uint64_t hip_shared_fused_gateup_identity_probe(std::uint32_t hidden, std::uint32_t intermediate, std::uint32_t seed) {
+    return shared_fused_gateup_identity_probe_typed<std::uint16_t>(hidden, intermediate, seed) +
+        shared_fused_gateup_identity_probe_typed<float>(hidden, intermediate, seed);
 }
 } // namespace strix
 

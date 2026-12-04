@@ -67,6 +67,19 @@ int main() try {
                 auto forced = request; forced.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
                 require(initialize_prefill_config(forced, 2560U).options.qwen_router_bf16, "Flash Next =1 ignored");
             }
+            {   // 262K long-prompt boundary: the default stays off (stored reason), =1 still forces it on.
+                auto longp = request; longp.environment.clear();
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                const auto at = initialize_prefill_config(longp, 2048U);
+                require(!at.options.qwen_router_bf16 && at.router_bf16_reason == "long-prompt-262k-opt-in", "262K default");
+                require(serve::parse_json(effective_config_json(at)).find("qwen_router_bf16")->find("reason")->as_string() ==
+                    "long-prompt-262k-opt-in", "262K reason");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows - 1U);
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "below 262K default");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                longp.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "262K =1 ignored");
+            }
             request.environment["STRIX_QWEN_ROUTER_BF16"] = "0";
             require(!initialize_prefill_config(request).options.qwen_router_bf16, "opt-out ignored");
             request.environment["STRIX_QWEN_ROUTER_BF16"] = "1";

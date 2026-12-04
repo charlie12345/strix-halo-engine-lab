@@ -1949,8 +1949,11 @@ void test_resident_wide_round() {
         cached_decoder.submit(std::move(job));
     }
     cached_decoder.run();
-    check(cached_decoder.take_finished().size() == width && !cached.wide_calls.empty(),
-          "long-context work uses its startup quote after cache reload");
+    const auto cached_finished = cached_decoder.take_finished().size();
+    check(cached_finished == width, "long-context work finishes after cache reload (finished " +
+          std::to_string(cached_finished) + ")");
+    check(!cached.wide_calls.empty(), "long-context work uses its startup quote after cache reload (wide calls " +
+          std::to_string(cached.wide_calls.size()) + ")");
 
     ResidentBackend exact(width);
     auto exact_config = config;
@@ -1989,8 +1992,13 @@ void test_resident_wide_round() {
     const auto results = collect(churn_decoder);
     check(results.size() == width && churn.active_drafted_rounds > 8U, "C8 churn keeps using the wide target");
     check(churn.sampled_wide_rounds > 0U, "C8 runs a sampled anchor alongside drafted greedy lanes");
-    check(churn.reused_proposals > 0U && churn.incremental_context_refreshes > 0U && churn.full_context_refreshes <= width,
-          "C8 churn retains projected contexts through plain turns and refreshes at most one full context per lease");
+    const auto churn_counters = " (reused " + std::to_string(churn.reused_proposals) + ", incremental " +
+        std::to_string(churn.incremental_context_refreshes) + ", full " + std::to_string(churn.full_context_refreshes) +
+        ", drafted rounds " + std::to_string(churn.active_drafted_rounds) + ")";
+    check(churn.reused_proposals > 0U, "C8 churn reuses retained proposals" + churn_counters);
+    check(churn.incremental_context_refreshes > 0U,
+          "C8 churn retains projected contexts through plain turns" + churn_counters);
+    check(churn.full_context_refreshes <= width, "C8 churn refreshes at most one full context per lease" + churn_counters);
     for (unsigned index = 0U; index < width; ++index) {
         const auto job = churn_request(index);
         check(results.contains(job.id) && results.at(job.id).error.empty() && results.at(job.id).ids == solo(job),

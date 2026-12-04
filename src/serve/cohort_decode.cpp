@@ -2187,7 +2187,7 @@ void CohortDecoder::admit() {
                 const bool requeue = live() != 0U;
                 // Retried every step while waiting: log the 1st, 2nd, 4th, 8th... and every real failure.
                 if (!requeue || std::has_single_bit(lazy_lane_declines_))
-                    std::fprintf(stderr, "strix-lazy-lanes/v1 event=prepare-declined lane=%u live=%zu action=%s\n",
+                    std::fprintf(stderr, "strix-lazy-lanes/v1 event=prepare-refused lane=%u live=%zu action=%s\n",
                              index, static_cast<std::size_t>(live()), requeue ? "requeue" : "fail");
                 if (requeue) {
                     ++admission_blocked_;

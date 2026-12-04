@@ -359,7 +359,8 @@ void test_prefill_splits(const Fixture& fixture, std::span<const unsigned> rows,
     // Use the prefill dispatcher for every cut, including the M32/M64
     // crossover. A one-row member here exercises the grouped MoE program,
     // independently of the model's separate tight-prefill admission.
-    constexpr strix::lowprec::GroupedDecodeCapability caps{strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true};
+    constexpr strix::lowprec::GroupedDecodeCapability caps{.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U,
+        .max_rows = 64U, .register_wmma = false, .includes_verify = true};
     const auto run = [&](std::span<const unsigned> member) {
         const auto width = static_cast<unsigned>(member.size());
         const auto schedule = grouped::bind_pretile_schedule<Config<Format>>(gm::Schedule::automatic, width, Format,
@@ -428,7 +429,8 @@ void test(const Fixture& fixture, std::mt19937& rng, bool prefill_splits) {
         const auto n = static_cast<unsigned>(rows.size());
         const auto schedule = grouped::bind_pretile_schedule<Config<Format>>(gm::Schedule::sparse_decode, n, Format,
             {.bf16 = {}, .fp32 = {}, .activation = fixture.activation.span(), .sparse_pretile = candidate},
-            {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, n > 64U, false);
+            {.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U, .max_rows = 64U,
+             .register_wmma = false, .includes_verify = true}, n > 64U, false);
         require(schedule == gm::pretile_schedule(n, n > 64U), "pretile schedule admission", n, 0U);
         compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
         // The 8-wave shared-decode CTA (128-row descriptors; gate/up N128 4 x 2 waves, down N256 2 x 4) keeps every

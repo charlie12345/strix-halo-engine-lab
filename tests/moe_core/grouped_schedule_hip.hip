@@ -564,7 +564,8 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             const auto program = dispatch::bind_pretile_program<C>(
                 prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
                 {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
-                {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true, true}, prefill, false);
+                {.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U, .max_rows = 64U,
+                 .register_wmma = false, .includes_verify = true, .hip_fp16 = true}, prefill, false);
             if (!program.fp16() || program.schedule != schedule) {
                 std::cerr << "FP16 pretile admission failed at " << n << " rows\n";
                 ok = false;
@@ -641,7 +642,8 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
         const auto schedule = dispatch::bind_pretile_schedule<C>(
             prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
             {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
-            {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, prefill, false);
+            {.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U, .max_rows = 64U,
+             .register_wmma = false, .includes_verify = true}, prefill, false);
         if constexpr (Wide) {
             if (grouped::register_wmma::wide_pretile_enabled() && schedule != grouped::pretile_schedule(n, prefill)) {
                 std::cerr << "wide pretile schedule not admitted at " << n << " rows\n";

@@ -86,10 +86,13 @@ template <class Format>
                                                                            bool fixed_cuda = false) noexcept {
     if (!caps.supports(MatrixClass::bf16)) return {};
     if (caps.device == Device::sm_120)
-        return {MatrixClass::bf16, fixed_cuda ? 1U : 33U, exec::kCohortTableMaxRows, false, fixed_cuda, fixed_cuda};
+        return {.activation = MatrixClass::bf16, .min_rows = fixed_cuda ? 1U : 33U,
+                .max_rows = exec::kCohortTableMaxRows, .register_wmma = false,
+                .includes_verify = fixed_cuda, .cuda_fixed = fixed_cuda};
     if (fixed_cuda) return {};
     if (caps.device == Device::rdna35 || caps.device == Device::rdna3)
-        return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, false, true};
+        return {.activation = MatrixClass::bf16, .min_rows = 1U, .max_rows = exec::kCohortTableMaxRows,
+                .register_wmma = false, .includes_verify = true};
     return {};
 }
 
@@ -97,7 +100,8 @@ template <class Format>
 [[nodiscard]] constexpr GroupedDecodeCapability hip_register_decode_capability(std::string_view target) noexcept {
     const auto arch = target.substr(0, target.find(':'));
     if (arch != "gfx1151") return {};
-    return {MatrixClass::bf16, 1U, exec::kCohortTableMaxRows, true, true};
+    return {.activation = MatrixClass::bf16, .min_rows = 1U, .max_rows = exec::kCohortTableMaxRows,
+            .register_wmma = true, .includes_verify = true};
 }
 
 // Block-scaled activations and MMA reductions change the decode identity,

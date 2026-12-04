@@ -40,11 +40,15 @@ inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kPanelColumns = 128U
     return on;
 }
 
-// Live rows -> K slices. Small heights are bound by the serial K chain, so more CTAs walk shorter chains.
-[[nodiscard]] constexpr unsigned slices_for(unsigned rows, unsigned inputs) noexcept {
+// Logical K slices are a function of the shape only: every slice is a chain from zero and the slices are summed in
+// ascending order, so a row's bits never depend on the live height. Small heights run the slices on separate CTAs
+// (short serial chains, combine launch); taller ones run all slices in one CTA (no partial traffic).
+[[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
     const unsigned stages = inputs / kStageK;
-    if (rows > 16U || stages == 0U) return 1U;
-    return stages % 4U == 0U ? 4U : stages % 2U == 0U ? 2U : 1U;
+    return stages % 4U == 0U && stages != 0U ? 4U : stages % 2U == 0U && stages != 0U ? 2U : 1U;
+}
+[[nodiscard]] constexpr unsigned slices_for(unsigned rows, unsigned inputs) noexcept {
+    return rows > 16U ? 1U : logical_slices(inputs);
 }
 
 // Operand planes, all indexed by (panel = column / 128, stage, column % 128):
@@ -118,7 +122,8 @@ __global__ __launch_bounds__(128, 6) void project(const std::uint16_t* __restric
     const unsigned in_panel = (blockIdx.x % 2U) * kCtaColumns + 16U * wave + c;
     const unsigned column = blockIdx.x * kCtaColumns + 16U * wave + c;
     const unsigned row0 = blockIdx.y * RowTile;
-    const unsigned stages = inputs / kStageK, per_slice = stages / Slices;
+    const unsigned stages = inputs / kStageK, logical = logical_slices(inputs), per_logical = stages / logical;
+    const unsigned per_slice = stages / Slices;
     const unsigned first = blockIdx.z * per_slice, last = first + per_slice;
 
     const std::size_t lane_cell = std::size_t{panel} * stages * kPanelColumns + in_panel;
@@ -132,9 +137,9 @@ __global__ __launch_bounds__(128, 6) void project(const std::uint16_t* __restric
         d1 = scales[std::size_t{stage} * 2U * kPanelColumns + kPanelColumns];
     };
 
-    F32x8 acc[kFragments];
+    F32x8 acc[kFragments], total[kFragments];
 #pragma unroll
-    for (unsigned f = 0U; f < kFragments; ++f) acc[f] = F32x8{};
+    for (unsigned f = 0U; f < kFragments; ++f) acc[f] = total[f] = F32x8{};
     uint4 q_next;
     uint2 h_next;
     std::uint16_t d0_next, d1_next;
@@ -171,6 +176,18 @@ __global__ __launch_bounds__(128, 6) void project(const std::uint16_t* __restric
                 for (unsigned j = 0U; j < 8U; ++j) acc[f][j] = __builtin_fmaf(sum[j], d, acc[f][j]);
             }
         }
+        // End of a logical slice inside this CTA: fold it in ascending slice order (the combine's order).
+        if constexpr (Slices == 1U) {
+            if ((stage + 1U) % per_logical == 0U) {
+                const bool lead = stage + 1U == per_logical;
+#pragma unroll
+                for (unsigned f = 0U; f < kFragments; ++f) {
+#pragma unroll
+                    for (unsigned j = 0U; j < 8U; ++j) total[f][j] = lead ? acc[f][j] : total[f][j] + acc[f][j];
+                    acc[f] = F32x8{};
+                }
+            }
+        }
         __syncthreads();
     }
     // acc[f][j] -> row row0 + 16 f + 2 j + half, this lane's column.
@@ -183,7 +200,7 @@ __global__ __launch_bounds__(128, 6) void project(const std::uint16_t* __restric
             if constexpr (Slices > 1U)
                 partials[(std::size_t{blockIdx.z} * rows + row) * padded_columns + column] = acc[f][j];
             else
-                sink.store(row, column, acc[f][j]);
+                sink.store(row, column, total[f][j]);
         }
 }
 

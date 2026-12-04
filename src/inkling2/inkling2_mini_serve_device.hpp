@@ -264,7 +264,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_decode_step(opt.decode_step);
             decoder->set_resident_device_budget(slot_budget.device_limit);
             decoder->set_sampling_profile(opt.tier);
-            decoder->bind_mixed_verify_profile(opt.tier);
+            decoder->bind_mixed_verify_profile(opt.tier, static_cast<unsigned>(slot_cap));
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
             // The route and the startup receipt follow the decoder's decision, not the request.

@@ -3542,16 +3542,30 @@ int main() {
     const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
     const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
     check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
-    // The fused history repair is data movement only: opt-in in every tier, implied by the cheap candidate.
+    // The fused history repair is data movement only: every tier, default on from two configured lanes, off at one,
+    // implied by the cheap candidate.
     for (const auto tier : {strix::profile::Name::standard, strix::profile::Name::fast, strix::profile::Name::turbo}) {
-        check(!fused_history_repair(tier), "fused history repair is opt-in");
+        check(!fused_history_repair(tier), "fused history repair is off at one configured lane");
+        check(!fused_history_repair(tier, 1U), "fused history repair is off at one configured lane");
+        for (const unsigned lanes : {2U, 8U, 64U}) {
+            const auto repair = resolve_fused_history_repair(tier, lanes);
+            check(repair.on && std::string_view(repair.origin) == "default",
+                  "fused history repair defaults on from two configured lanes");
+        }
         {
             const ScopedEnv on("STRIX_SERVE_FUSED_HISTORY_REPAIR", "1");
-            check(fused_history_repair(tier), "fused history repair binds in every tier");
+            check(fused_history_repair(tier) && fused_history_repair(tier, 64U),
+                  "fused history repair binds in every tier");
+            check(std::string_view(resolve_fused_history_repair(tier, 1U).origin) == "explicit", "explicit origin");
+        }
+        {
+            const ScopedEnv off("STRIX_SERVE_FUSED_HISTORY_REPAIR", "0");
+            check(!fused_history_repair(tier, 64U), "explicit 0 turns the lane default off");
         }
         {
             const ScopedEnv malformed("STRIX_SERVE_FUSED_HISTORY_REPAIR", "yes");
-            check(!fused_history_repair(tier), "fused history repair takes the exact flag only");
+            check(!fused_history_repair(tier) && !fused_history_repair(tier, 8U),
+                  "fused history repair takes the exact flag only");
         }
         const ScopedEnv cheap("STRIX_SERVE_CHEAP_MIXED_VERIFY", "1");
         check(fused_history_repair(tier) == cheap_mixed_verify(tier), "the cheap candidate implies the fused repair");

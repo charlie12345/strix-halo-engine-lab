@@ -19,9 +19,6 @@
 #include "strix/env_flags.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
-#if defined(__HIPCC__)
-#include "spec/dflash/dflash_topk_onepass_hip.hpp"
-#endif
 #include "spec/dflash/resident_plan.hpp"
 #include "spec/lane/resident_block_replies.hpp"
 #include "core/weight_slice_loader.hpp"
@@ -793,7 +790,6 @@ private:
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
 #if defined(__HIPCC__)
-        static_cast<void>(topk_onepass());
         if (tier == profile::Name::fast || tier == profile::Name::turbo) {
             static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
             namespace arch = strix::hip::arch;
@@ -2236,17 +2232,17 @@ private:
         else
 #endif
 #if defined(__HIPCC__)
-        if (topk_onepass()) {
+        if (one_pass_top_k_) {
             check(row_ops::launch_top_k_onepass(K, k,
                       row_ops::TopOnePass{logits_.data(), vocab_out_, unary_.data(), cand_.data(), failure_.data()},
-                      stream_), "DFlash top-k one-pass");
+                      stream_), "DFlash one-pass top-k");
             return;
         }
 #endif
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
         using Tail = TopMergeTail;
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__CUDACC__)
         if (one_pass_top_k_) {
             top_merge_rows_kernel<<<k, TopMergeRows::threads, 0, stream_>>>(TopMergeRows{
                 top_values_.data(), top_ids_.data(), K, unary_.data(), cand_.data()});
@@ -2272,18 +2268,17 @@ private:
                                   unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
     }
 
-#if defined(__HIPCC__)
-    // STRIX_HIP_DFLASH_TOPK_ONEPASS: one launch per call (row_ops::TopOnePass) instead of chunks + merge + tail;
-    // bitwise equal by construction (tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
+    // STRIX_DFLASH_TOPK_ONEPASS (exact, default OFF): HIP runs row_ops::TopOnePass (scan + merge, one launch), CUDA
+    // runs TopChunks + TopMergeRows. Bitwise equal to the staged path (tests/spec_dflash_rows_tests.cpp,
+    // tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
     [[nodiscard]] static bool topk_onepass() {
         static const bool on = [] {
-            const bool v = envcfg::flag("STRIX_HIP_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
+            const bool v = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
             std::fprintf(stderr, "strix-dflash-topk/v1 onepass=%u\n", v ? 1U : 0U);
             return v;
         }();
         return on;
     }
-#endif
 
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
         const auto taps = target_.committed_taps();
@@ -3043,8 +3038,8 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
     bool fused_top_k_ = false;
-    // Exact: the staged merges in one launch per row (STRIX_DFLASH_TOPK_ONEPASS, both backends).
-    bool one_pass_top_k_ = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
+    // Exact: one-pass top-k (STRIX_DFLASH_TOPK_ONEPASS, both backends; see topk_onepass()).
+    bool one_pass_top_k_ = topk_onepass();
     SoloGraphs graphs_;
 #if defined(__HIPCC__)
     std::optional<SoloGraphs> fused_top_k_graphs_;

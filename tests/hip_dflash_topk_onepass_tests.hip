@@ -2,9 +2,9 @@
 // resident drafter runs today (TopChunks 1024 lists -> MergeTop 64 -> fused tail 4 -> 1) bit for bit: ids, value bits,
 // tie order and the failure word, for every k in 1..kMaxTopK, vocabs that are not multiples of 1024, heavy ties, -0,
 // NaN and +inf. --bench VOCAB ROWS K times both paths (us per call, no model).
-#include "spec/dflash/dflash_topk_onepass_hip.hpp"
-
 #include <hip/hip_runtime.h>
+
+#include "spec/dflash/dflash_rows.hpp"
 
 #include <cmath>
 #include <cstdint>

@@ -1804,20 +1804,33 @@ void test_block_scaled_moe_decode() {
                 "no SM120 decode image on this device");
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto request = inputs(name);
-        const auto defaults = profile::resolve(mini::kMiniProfile, request);
         const bool turbo = name == profile::Name::turbo;
-        // TURBO column (provisional, main decision 2026-12-03): CUDA binds the image, HIP declines and runs FAST's.
-        require(mini::mini_block_scaled_moe_decode(defaults, "cuda") == turbo &&
-                    mini::mini_block_scaled_moe_from_column(defaults) == turbo,
-                "block-scaled decode is the TURBO column default only");
-        require(!mini::mini_block_scaled_moe_decode(defaults, "hip"), "HIP declines the TURBO column without refusing");
-        if (!turbo) {
-            auto incumbent = mini::kMiniProfile;
-            incumbent.table = incumbent.table.first(incumbent.table.size() - 1U);
-            require(defaults.fingerprint() == profile::resolve(incumbent, request).fingerprint(),
-                    "EXACT and FAST keep the existing profile fingerprint");
-        } else {
-            auto off = request;
+        // No backend named (the generic resolution): no startup scope matches, every column keeps its tier below.
+        const auto generic = profile::resolve(mini::kMiniProfile, request);
+        require(!mini::mini_block_scaled_moe_decode(generic, "cuda"), "no backend: the candidate stays off");
+        auto incumbent = mini::kMiniProfile;
+        incumbent.table = incumbent.table.first(incumbent.table.size() - 1U);
+        require(generic.fingerprint() == profile::resolve(incumbent, request).fingerprint(),
+                "the generic resolution keeps the existing profile fingerprint");
+        // CUDA (startup-scope row, main decision 2026-12-03): the TURBO column binds the block-scaled image; EXACT and
+        // FAST keep their fingerprint; HIP never matches the row (TURBO = FAST there).
+        auto cuda = request;
+        cuda.backend = "cuda";
+        const auto on_cuda = profile::resolve(mini::kMiniProfile, cuda);
+        require(mini::mini_block_scaled_moe_decode(on_cuda, "cuda") == turbo &&
+                    mini::mini_block_scaled_moe_from_column(on_cuda) == turbo,
+                "CUDA: block-scaled decode is the TURBO column default only");
+        if (!turbo)
+            require(on_cuda.fingerprint() == profile::resolve(mini::kMiniProfile, request).fingerprint() ||
+                        on_cuda.find(mini::kMiniBlockScaledMoeDecode)->value == "0",
+                    "CUDA EXACT and FAST keep the candidate off");
+        auto hip = request;
+        hip.backend = "hip";
+        const auto on_hip = profile::resolve(mini::kMiniProfile, hip);
+        require(!mini::mini_block_scaled_moe_decode(on_hip, "hip") && !mini::mini_block_scaled_moe_from_column(on_hip),
+                "HIP: the TURBO column stays FAST's (no row matches, no refusal)");
+        if (turbo) {
+            auto off = cuda;
             off.env = [](const char* key) -> const char* {
                 return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "0" : nullptr;
             };
@@ -1825,8 +1838,16 @@ void test_block_scaled_moe_decode() {
             require(!mini::mini_block_scaled_moe_decode(disabled, "cuda") &&
                         !mini::mini_block_scaled_moe_from_column(disabled),
                     "STRIX_INK_MOE_BLOCK_SCALED_DECODE=0 turns the TURBO default off");
+            auto grouped = cuda;
+            grouped.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_INK_WIDE_GROUPED_MOE" ? "1" : nullptr;
+            };
+            require(!mini::mini_block_scaled_moe_decode(profile::resolve(mini::kMiniProfile, grouped), "cuda"),
+                    "an explicit grouped decode image wins over the TURBO column (decline, no refusal)");
+            // A resolution that carries the column on a HIP build declines with a receipt instead of refusing.
+            require(!mini::mini_block_scaled_moe_decode(on_cuda, "hip"), "HIP declines the TURBO column");
             FakeDecoder decoder;
-            static_cast<void>(mini::configure_mini_decoder(decoder, defaults));
+            static_cast<void>(mini::configure_mini_decoder(decoder, on_cuda));
             require(decoder.block_scaled_decode == (std::string_view(mini::kMiniBuildBackend) == "cuda"),
                     "the TURBO column binds the decoder on the CUDA build only");
         }

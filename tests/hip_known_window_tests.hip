@@ -2792,6 +2792,18 @@ int main(int argc, char** argv) try {
     }
     if (std::getenv("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
+        // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).
+        const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
+        for (const std::uint32_t down : {12U, 13U}) {
+            const auto r = moe_exact_grouped_selftest(rows, down, 11U + down);
+            std::cout << "exact grouped moe rows " << rows << " down " << down << ": " << r[1] << " of " << r[0]
+                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms
+";
+            require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+        }
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--window-folds") {
         // attn inject -> MLP mix, MLP inject -> next attention mix (layer 2: PLE follows layer 0's MLP inject),
         // last MLP inject -> final mix; with combine, the MoE combine before each MLP inject as well.

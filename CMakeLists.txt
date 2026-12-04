@@ -760,6 +760,12 @@ if(BUILD_TESTING)
     add_test(NAME strix-hip-hw-contract-tests COMMAND strix-hip-hw-contract-tests)
     set_tests_properties(strix-hip-hw-contract-tests PROPERTIES LABELS "cpu;weight;moe")
 
+    add_executable(strix-moe-exact-grouped-order-tests tests/moe_exact_grouped_order_tests.cpp)
+    target_compile_features(strix-moe-exact-grouped-order-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-moe-exact-grouped-order-tests)
+    add_test(NAME strix-moe-exact-grouped-order-tests COMMAND strix-moe-exact-grouped-order-tests)
+    set_tests_properties(strix-moe-exact-grouped-order-tests PROPERTIES LABELS "cpu;moe")
+
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)
     target_compile_features(strix-exact-reduce-contract-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-exact-reduce-contract-tests)

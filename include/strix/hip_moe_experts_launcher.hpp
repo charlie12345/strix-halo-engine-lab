@@ -106,6 +106,10 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
 // the shared / routed row, 8 a NaN in every accumulation and shared element. Compares every byte of every row view,
 // the CSR header and the D1 record. Returns {words, words differing}.
 std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std::uint32_t flavor, std::uint32_t seed);
+// q4pf-P1 EXACT grouped routed experts (non-A8 gate/up/down) against the serial row-loop kernels on generated Qwen4
+// geometry (H 2048, I 512, E 256, top-8, BF16 rows, Q4_K gate/up, down Q4_K (12) or Q5_K (13)). Compares every output
+// byte. Returns {elements, elements differing, serial ms, grouped ms}.
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed);
 // Known-prompt prefill, A8 profile: all T rows (multiple of 8) of one routed step in one
 // call. Every 8-row chunk passes the window admission above (with the window's own
 // 8-row workspace); each per-row view must then be row 0 plus r times one stride.

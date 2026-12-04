@@ -533,7 +533,7 @@ __global__ void routed_activation_kernel(
         up;
 }
 
-// Also the moe-wave-rows activation (all builds).
+// Also the moe-wave-rows activation and the q4pf-P1 exact grouped trait (all builds).
 // Each y block owns one pre-existing [gate,up] slot. Arithmetic and x indexing
 // remain the original routed_activation_kernel's; status is immutable here.
 __global__ void batched_routed_activation_kernel(
@@ -1277,6 +1277,184 @@ void launch_typed(
         check_hip(hipStreamSynchronize(hip_execution_stream()), "drain routed-expert validation");
         if (host_status != 0U) throw std::invalid_argument("HIP routed experts rejected invalid routes or nonfinite weights");
     }
+}
+
+// q4pf-P1: EXACT grouped trait of the serial routed-expert kernels above (selected_projection_kernel,
+// routed_activation_kernel, selected_down_accumulate_kernel, commit_experts_kernel), for prompt rows whose
+// expert weights are not A8 (Qwen4 q4_k capability route). Grouping changes only which device thread evaluates
+// which operation; every (row, slot, output) value is the serial one bit for bit:
+//  - gemv_tree order, one wave32 per dot: lane l holds the 256 tree leaves l + 32 j (j = 0..7), each summing its
+//    features leaf, leaf + 256, ... ascending as sum + act * weight from +0. Tree stride 128 / 64 / 32 are the
+//    in-register adds v[j] = v[j] + v[j + stride / 32]; stride 16 .. 1 are s = s + shfl_down(s, stride): the same
+//    operands in the same operand order as scratch[t] += scratch[t + stride], stage by stage (ExactTreeOrder test).
+//  - A wave keeps ExactOut outputs x ExactPairs (row, slot) pairs of one expert in registers, so each weight is
+//    dequantised once per pair tile (load_weight<Kind>, the serial function) and read from DRAM once per expert.
+//  - Activation: batched_routed_activation_kernel (the serial expression) on per-pair [gate | up] slots.
+//  - Merge: per row acc = acc + dot * route_weight in slot order 0..k-1 from +0, then store_activation: the serial
+//    accumulation chain and commit.
+//  - Pair order inside an expert's list is atomics order; it selects threads only, never an operand order.
+// Invalid routes or nonfinite route weights set the status word and every later kernel stands down (serial: the same
+// word per call); the caller throws after its drain.
+constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U, kExactWaves = 4U;
+
+__global__ void exact_grouped_count_kernel(const std::uint32_t* const* routes, const float* const* weights,
+    std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts, std::uint32_t* counts, std::uint32_t* status) {
+    const auto p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= rows * top_k) return;
+    const auto r = p / top_k, s = p % top_k;
+    const auto e = routes[r][s];
+    if (e >= experts || !isfinite(weights[r][s])) { atomicOr(status, 1U); return; }
+    atomicAdd(&counts[e], 1U);
+}
+// offsets[e] = sum of counts below e; cursor = copy of offsets for the fill.
+__global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint32_t experts, std::uint32_t* offsets,
+    std::uint32_t* cursor) {
+    if (threadIdx.x != 0U || blockIdx.x != 0U) return;
+    std::uint32_t sum = 0;
+    for (std::uint32_t e = 0; e < experts; ++e) { offsets[e] = sum; cursor[e] = sum; sum += counts[e]; }
+    offsets[experts] = sum;
+}
+__global__ void exact_grouped_fill_kernel(const std::uint32_t* const* routes, std::uint32_t rows, std::uint32_t top_k,
+    std::uint32_t experts, std::uint32_t* cursor, std::uint32_t* pairs, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= rows * top_k) return;
+    const auto e = routes[p / top_k][p % top_k];
+    pairs[atomicAdd(&cursor[e], 1U)] = p;
+}
+
+// Input of pair p: Rows ? rows[p / top_k] (the routed row) : base + p * stride (the pair's intermediate slot).
+// Output of pair p: out + p * out_stride + out_offset.
+template <typename Input, WeightKind Kind, bool Rows>
+__global__ __launch_bounds__(32U * kExactWaves) void exact_grouped_projection_kernel(
+    const Input* const* rows, const Input* base, std::uint64_t stride, std::uint32_t top_k,
+    const void* weights, std::uint32_t width, std::uint32_t outputs,
+    const std::uint32_t* offsets, const std::uint32_t* pairs,
+    float* out, std::uint64_t out_stride, std::uint32_t out_offset, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto expert = static_cast<std::uint32_t>(blockIdx.y);
+    const auto o0 = static_cast<std::uint32_t>(blockIdx.x) * kExactOut;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto begin = offsets[expert], end = offsets[expert + 1U];
+    for (auto tile = begin + wave * kExactPairs; tile < end; tile += kExactWaves * kExactPairs) {
+        std::uint32_t pair[kExactPairs];
+        const Input* in[kExactPairs];
+#pragma unroll
+        for (std::uint32_t q = 0; q < kExactPairs; ++q) {
+            pair[q] = pairs[tile + q < end ? tile + q : tile];
+            if constexpr (Rows) in[q] = rows[pair[q] / top_k];
+            else in[q] = base + pair[q] * stride;
+        }
+        float acc[kExactOut][kExactPairs][8];
+#pragma unroll
+        for (std::uint32_t o = 0; o < kExactOut; ++o)
+#pragma unroll
+            for (std::uint32_t q = 0; q < kExactPairs; ++q)
+#pragma unroll
+                for (std::uint32_t j = 0; j < 8U; ++j) acc[o][q][j] = 0.0F;
+        for (std::uint32_t i = 0; i < width; i += kThreads) {
+#pragma unroll
+            for (std::uint32_t j = 0; j < 8U; ++j) {
+                const auto feature = i + 32U * j + lane;
+                if (feature >= width) continue;
+                float w[kExactOut];
+#pragma unroll
+                for (std::uint32_t o = 0; o < kExactOut; ++o)
+                    w[o] = load_weight<Kind>(weights, width, static_cast<std::uint64_t>(expert) * outputs + o0 + o, feature);
+#pragma unroll
+                for (std::uint32_t q = 0; q < kExactPairs; ++q) {
+                    const float a = load_activation(&in[q][feature]);
+#pragma unroll
+                    for (std::uint32_t o = 0; o < kExactOut; ++o) acc[o][q][j] += a * w[o];
+                }
+            }
+        }
+#pragma unroll
+        for (std::uint32_t q = 0; q < kExactPairs; ++q)
+#pragma unroll
+            for (std::uint32_t o = 0; o < kExactOut; ++o) {
+                float* v = acc[o][q];
+                v[0] += v[4]; v[1] += v[5]; v[2] += v[6]; v[3] += v[7];
+                v[0] += v[2]; v[1] += v[3];
+                v[0] += v[1];
+                float s = v[0];
+                for (int st = 16; st > 0; st /= 2) s += __shfl_down(s, static_cast<unsigned>(st), 32);
+                if (lane == 0U && tile + q < end) out[pair[q] * out_stride + out_offset + o0 + o] = s;
+            }
+    }
+}
+
+template <typename Storage>
+__global__ void exact_grouped_merge_kernel(const float* dots, const float* const* route_weights, Storage* const* outputs,
+    std::uint32_t top_k, std::uint32_t hidden, const std::uint32_t* status) {
+    if (*status != 0U) return;
+    const auto o = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (o >= hidden) return;
+    float acc = 0.0F;
+    for (std::uint32_t s = 0; s < top_k; ++s)
+        acc = acc + dots[(static_cast<std::uint64_t>(r) * top_k + s) * hidden + o] * route_weights[r][s];
+    store_activation(&outputs[r][o], acc);
+}
+
+std::uint64_t exact_grouped_workspace_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& c) {
+    const std::uint64_t pairs = static_cast<std::uint64_t>(rows) * c.top_k;
+    return 4ULL * (2ULL * c.expert_count + 4ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
+}
+
+// rows: device tables of `count` row pointers. Weight kinds are the serial launcher's (weight_kind of the manifest type).
+template <typename Storage>
+void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count,
+    const Storage* const* inputs, const std::uint32_t* const* routes, const float* const* route_weights,
+    Storage* const* outputs, WeightKind gate_kind, const void* gate, WeightKind up_kind, const void* up, bool fused,
+    WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream) {
+    const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
+    if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U || workspace_bytes < exact_grouped_workspace_bytes(count, c))
+        throw std::invalid_argument("exact grouped routed experts: geometry or workspace");
+    const std::uint32_t P = count * K;
+    auto* status = static_cast<std::uint32_t*>(workspace);
+    auto* counts = status + 4;           // E
+    auto* cursor = counts + E;           // E
+    auto* offsets = cursor + E;          // E + 1 (+ 1 pad below)
+    auto* pairs = offsets + E + 1U;      // P
+    auto* slots = reinterpret_cast<float*>(pairs + P);   // P x [gate | up]
+    auto* dots = slots + static_cast<std::uint64_t>(P) * 2U * I;  // P x H
+    check_hip(hipMemsetAsync(status, 0, (4U + E) * sizeof(std::uint32_t), stream), "exact grouped clear");
+    const dim3 pair_grid((P + kThreads - 1U) / kThreads);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_count_kernel, pair_grid, dim3(kThreads), 0, stream, routes, route_weights, count, K, E, counts, status);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_scan_kernel, dim3(1), dim3(32), 0, stream, counts, E, offsets, cursor);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_fill_kernel, pair_grid, dim3(kThreads), 0, stream, routes, count, K, E, cursor, pairs, status);
+    check_hip(hipGetLastError(), "exact grouped CSR");
+    const auto project = [&]<typename In, bool Rows>(WeightKind kind, const In* const* rows, const In* base, std::uint64_t stride,
+        const void* w, std::uint32_t width, std::uint32_t outs, float* out, std::uint64_t out_stride, std::uint32_t out_offset) {
+#define STRIX_EXACT_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_projection_kernel<In, WeightKind::kind_name, Rows>), \
+        dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, rows, base, stride, K, w, width, outs, offsets, pairs, out, out_stride, out_offset, status)
+        switch (kind) {
+        case WeightKind::f32: STRIX_EXACT_CASE(f32); break;
+        case WeightKind::f16: STRIX_EXACT_CASE(f16); break;
+        case WeightKind::bf16: STRIX_EXACT_CASE(bf16); break;
+        case WeightKind::q8_0: STRIX_EXACT_CASE(q8_0); break;
+        case WeightKind::iq4_nl: STRIX_EXACT_CASE(iq4_nl); break;
+        case WeightKind::iq4_xs: STRIX_EXACT_CASE(iq4_xs); break;
+        case WeightKind::q5_1: STRIX_EXACT_CASE(q5_1); break;
+        case WeightKind::q4_k: STRIX_EXACT_CASE(q4_k); break;
+        case WeightKind::q5_k: STRIX_EXACT_CASE(q5_k); break;
+        default: throw std::invalid_argument("exact grouped routed experts: weight format outside the trait");
+        }
+#undef STRIX_EXACT_CASE
+        check_hip(hipGetLastError(), "exact grouped projection");
+    };
+    if (fused) project.template operator()<Storage, true>(gate_kind, inputs, nullptr, 0, gate, H, 2U * I, slots, 2ULL * I, 0U);
+    else {
+        project.template operator()<Storage, true>(gate_kind, inputs, nullptr, 0, gate, H, I, slots, 2ULL * I, 0U);
+        project.template operator()<Storage, true>(up_kind, inputs, nullptr, 0, up, H, I, slots, 2ULL * I, I);
+    }
+    STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads, P), dim3(kThreads), 0, stream,
+        slots, I, status);
+    check_hip(hipGetLastError(), "exact grouped activation");
+    project.template operator()<float, false>(down_kind, nullptr, slots, 2ULL * I, down, I, H, dots, H, 0U);
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_merge_kernel<Storage>), dim3((H + kThreads - 1U) / kThreads, count), dim3(kThreads), 0, stream,
+        dots, route_weights, outputs, K, H, status);
+    check_hip(hipGetLastError(), "exact grouped merge");
 }
 
 
@@ -3635,6 +3813,110 @@ std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std:
     (void)rows; (void)flavor; (void)seed;
     throw std::invalid_argument("commit + combine self-test requires built A8 runtime");
 #endif
+}
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed) {
+    // Qwen4-35B-A3B routed geometry; BF16 streams; separate Q4_K gate/up; Q4_K or Q5_K down.
+    HipMoeExpertsLauncherConfig c{};
+    c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
+    const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
+    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U))
+        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12 or 13");
+    std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
+    const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
+    const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
+        std::vector<std::uint8_t> b(blocks * block_bytes);
+        for (auto& x : b) x = static_cast<std::uint8_t>(next() & 0xffU);
+        for (std::uint64_t i = 0; i < blocks; ++i) {
+            const auto d = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U), m = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U);
+            std::memcpy(&b[i * block_bytes], &d, 2); std::memcpy(&b[i * block_bytes + 2U], &m, 2);
+        }
+        return b;
+    };
+    const auto gate = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
+    const auto up = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
+    const auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U), down_ggml_type == 12U ? sizeof(Q4KBlock) : sizeof(Q5KBlock));
+    std::vector<std::uint16_t> input(static_cast<std::size_t>(rows) * H);
+    for (auto& x : input) {
+        const float v = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 6.0 - 3.0);
+        std::uint32_t u; std::memcpy(&u, &v, 4); x = static_cast<std::uint16_t>(u >> 16U);
+    }
+    std::vector<std::uint32_t> route(static_cast<std::size_t>(rows) * K);
+    std::vector<float> weight(route.size());
+    for (std::size_t i = 0; i < route.size(); ++i) {
+        route[i] = static_cast<std::uint32_t>(next() % E);
+        weight[i] = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 0.3);
+    }
+    std::vector<void*> owned;
+    const auto upload = [&](const void* host, std::size_t bytes) {
+        void* d = nullptr; check_hip(hipMalloc(&d, bytes), "exact grouped self-test allocation");
+        if (host) check_hip(hipMemcpy(d, host, bytes, hipMemcpyHostToDevice), "exact grouped self-test upload");
+        owned.push_back(d); return d;
+    };
+    const auto* dg = upload(gate.data(), gate.size()); const auto* du = upload(up.data(), up.size());
+    const auto* dd = upload(down.data(), down.size());
+    auto* din = static_cast<std::uint16_t*>(upload(input.data(), input.size() * 2U));
+    auto* droute = static_cast<std::uint32_t*>(upload(route.data(), route.size() * 4U));
+    auto* dweight = static_cast<float*>(upload(weight.data(), weight.size() * 4U));
+    const std::size_t out_bytes = static_cast<std::size_t>(rows) * H * 2U;
+    auto* serial_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
+    auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
+    check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
+    auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
+    const auto ws_bytes = exact_grouped_workspace_bytes(rows, c);
+    void* grouped_ws = upload(nullptr, ws_bytes);
+    std::vector<const std::uint16_t*> t_in(rows); std::vector<const std::uint32_t*> t_route(rows);
+    std::vector<const float*> t_weight(rows); std::vector<std::uint16_t*> t_out(rows);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        t_in[r] = din + static_cast<std::size_t>(r) * H; t_route[r] = droute + r * K; t_weight[r] = dweight + r * K;
+        t_out[r] = grouped_out + static_cast<std::size_t>(r) * H;
+    }
+    auto* tin = static_cast<const std::uint16_t* const*>(upload(t_in.data(), rows * sizeof(void*)));
+    auto* troute = static_cast<const std::uint32_t* const*>(upload(t_route.data(), rows * sizeof(void*)));
+    auto* tweight = static_cast<const float* const*>(upload(t_weight.data(), rows * sizeof(void*)));
+    auto* tout = static_cast<std::uint16_t* const*>(upload(t_out.data(), rows * sizeof(void*)));
+    hipEvent_t ev[3];
+    for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
+    // Serial: launch_typed's sequence per row (separate gate/up), the kernels and grids of the row loop.
+    check_hip(hipEventRecord(ev[0], nullptr), "self-test event");
+    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : WeightKind::q5_k;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
+        check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
+        STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel, dim3(1), dim3(kThreads), 0, nullptr, droute + r * K, dweight + r * K, K, E, status,
+            static_cast<std::uint32_t*>(nullptr));
+        for (std::uint32_t s = 0; s < K; ++s) {
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t, WeightKind::q4_k>), dim3(I), dim3(kThreads), 0, nullptr,
+                t_in[r], droute + r * K, s, dg, H, I, E, serial_ws, status);
+            STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t, WeightKind::q4_k>), dim3(I), dim3(kThreads), 0, nullptr,
+                t_in[r], droute + r * K, s, du, H, I, E, serial_ws + I, status);
+            STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel, dim3((I + kThreads - 1U) / kThreads), dim3(kThreads), 0, nullptr, serial_ws, I, status);
+            if (down_kind == WeightKind::q4_k)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q4_k>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+            else
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+        }
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>), dim3((H + kThreads - 1U) / kThreads), dim3(kThreads), 0, nullptr,
+            acc, serial_out + static_cast<std::size_t>(r) * H, H, status);
+    }
+    check_hip(hipGetLastError(), "self-test serial");
+    check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
+    enqueue_exact_grouped_moe<std::uint16_t>(c, rows, tin, troute, tweight, tout, WeightKind::q4_k, dg, WeightKind::q4_k, du, false,
+        down_kind, dd, grouped_ws, ws_bytes, nullptr);
+    check_hip(hipEventRecord(ev[2], nullptr), "self-test event");
+    check_hip(hipDeviceSynchronize(), "self-test sync");
+    float serial_ms = 0.0F, grouped_ms = 0.0F;
+    check_hip(hipEventElapsedTime(&serial_ms, ev[0], ev[1]), "self-test time");
+    check_hip(hipEventElapsedTime(&grouped_ms, ev[1], ev[2]), "self-test time");
+    std::vector<std::uint16_t> x(static_cast<std::size_t>(rows) * H), y(x.size());
+    check_hip(hipMemcpy(x.data(), serial_out, out_bytes, hipMemcpyDeviceToHost), "self-test read");
+    check_hip(hipMemcpy(y.data(), grouped_out, out_bytes, hipMemcpyDeviceToHost), "self-test read");
+    for (auto& e : ev) check_hip(hipEventDestroy(e), "self-test event");
+    for (auto* d : owned) check_hip(hipFree(d), "self-test free");
+    double differing = 0;
+    for (std::size_t i = 0; i < x.size(); ++i) if (x[i] != y[i]) differing += 1.0;
+    return {static_cast<double>(x.size()), differing, static_cast<double>(serial_ms), static_cast<double>(grouped_ms)};
 }
 } // namespace strix
 

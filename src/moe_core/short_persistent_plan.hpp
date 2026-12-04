@@ -18,16 +18,25 @@ namespace strix::moe_core::short_persistent {
 
 inline constexpr unsigned kMaxCtasPerCu = 16U;  // 4-wave CTAs: 64 waves per WGP pair of CUs at most
 inline constexpr unsigned kMaxDepth = 2U;       // K64 stages in flight per lane
+inline constexpr unsigned kAutoDepth = 0U;      // depth chosen per launch by resolve_depth
+inline constexpr unsigned kAutoDepthMaxRows = 2U;  // two stages win at <= 2 rows per expert, lose from 4 (c1_h1b)
 
 struct Config {
     unsigned ctas_per_cu = 0U;  // 0: off, the one-CTA-per-item grid
-    unsigned depth = 1U;        // 1: incumbent single-stage lookahead
+    unsigned depth = 1U;        // 1: incumbent single-stage lookahead; kAutoDepth: by rows per expert
 
     [[nodiscard]] constexpr bool persistent() const noexcept { return ctas_per_cu != 0U; }
     [[nodiscard]] constexpr bool valid() const noexcept {
-        return ctas_per_cu <= kMaxCtasPerCu && depth >= 1U && depth <= kMaxDepth;
+        return ctas_per_cu <= kMaxCtasPerCu && depth <= kMaxDepth;
     }
 };
+
+// Host: stage depth of one launch. A forced depth wins; auto keeps two K64 stages in flight only when every expert
+// tile holds at most kAutoDepthMaxRows rows. Depth moves loads only, never the accumulation order: bits unchanged.
+[[nodiscard]] constexpr unsigned resolve_depth(unsigned depth, unsigned max_tile_rows) noexcept {
+    if (depth != kAutoDepth) return depth;
+    return max_tile_rows != 0U && max_tile_rows <= kAutoDepthMaxRows ? 2U : 1U;
+}
 
 // Host: CTAs to launch for a grid that must be able to cover capacity_items (panels x capacity tiles).
 [[nodiscard]] constexpr unsigned launch_width(unsigned capacity_items, unsigned compute_units,

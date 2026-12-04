@@ -52,13 +52,21 @@ inline bool sparse_early_lookahead() {
     return enabled;
 }
 
+// STRIX_HIP_MOE_SHORT_DEPTH: unset or empty = auto (two stages at <= 2 rows per expert), 0 or 1 = one stage, 2 = two.
+inline unsigned short_depth_switch() {
+    const char* raw = envcfg::text("STRIX_HIP_MOE_SHORT_DEPTH");
+    if (raw == nullptr || *raw == '\0') return short_persistent::kAutoDepth;
+    const unsigned depth = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_DEPTH", 1U, 0U, short_persistent::kMaxDepth);
+    return depth == 0U ? 1U : depth;
+}
+
 // Persistent trait of the short schedule (default off): CTAs per CU walk the (expert tile, panel) items, and the
 // predecoded schedules may keep two K64 stages in flight. Work moves between CTAs only; every output keeps one wave
 // over ascending K, so the bits are those of the one-CTA-per-item grid at every setting (short_persistent_plan.hpp).
 inline short_persistent::Config short_persistent_config() {
     static const short_persistent::Config config{
         envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_PERSIST", 0U, 0U, short_persistent::kMaxCtasPerCu),
-        envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_DEPTH", 1U, 1U, short_persistent::kMaxDepth)};
+        short_depth_switch()};
     return config;
 }
 
@@ -570,16 +578,16 @@ inline hipError_t launch_wide_pretile(const typename Binding::Args& args, hipStr
 
 // The predecoded short schedules (NVFP4 pretile, BF16 or FP16 arithmetic) under the persistent trait / stage depth.
 template <class Binding, bool Fp16>
-inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipStream_t stream, unsigned width) {
+inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipStream_t stream, unsigned width,
+                                       unsigned depth) {
     constexpr unsigned waves = kSparseWorkgroupWaves;
     constexpr unsigned columns = core::microscaled_pretile::kWideColumns;
-    const auto config = short_persistent_config();
     if (width != 0U) {
-        if (config.depth == 2U)
+        if (depth == 2U)
             return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
     }
-    if (config.depth == 2U)
+    if (depth == 2U)
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);
     return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16>(args, stream);
 }
@@ -602,14 +610,16 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
                                                  config.ctas_per_cu);
             static const bool receipt = [&] {
                 if (config.persistent() || config.depth != 1U)
-                    std::fprintf(stderr, "strix-hip-moe-short persist_per_cu=%u depth=%u compute_units=%u "
-                                 "finish_refused=%d identity=unchanged\n", config.ctas_per_cu, config.depth,
+                    std::fprintf(stderr, "strix-hip-moe-short persist_per_cu=%u depth=%u (0 auto: 2 at <= %u rows) "
+                                 "compute_units=%u finish_refused=%d identity=unchanged\n", config.ctas_per_cu,
+                                 config.depth, short_persistent::kAutoDepthMaxRows,
                                  hip::arch::detail::current_device_caps().compute_units, has_finish ? 1 : 0);
                 return true;
             }();
             (void)receipt;
-            return fp16 ? launch_short_pretile<Binding, true>(args, stream, width)
-                        : launch_short_pretile<Binding, false>(args, stream, width);
+            const unsigned depth = short_persistent::resolve_depth(config.depth, args.max_tile_rows);
+            return fp16 ? launch_short_pretile<Binding, true>(args, stream, width, depth)
+                        : launch_short_pretile<Binding, false>(args, stream, width, depth);
         }
     }
     return launch_decode<Binding, waves, false, false, true, true, true>(args, stream);

@@ -3,7 +3,8 @@
 //  2. the launched width never exceeds the capacity nor compute units x CTAs per CU;
 //  3. for every live tile count and launched width, the CTA walk item = cta + i * width covers every live item exactly
 //     once, in expert-major order per CTA, with CTA loads differing by at most one item (no tail wave);
-//  4. the item -> (tile, panel) map is the incumbent grid's map, so each output keeps its single producer.
+//  4. auto depth is two stages at <= 2 rows per expert and one stage above, a forced depth wins;
+//  5. the item -> (tile, panel) map is the incumbent grid's map, so each output keeps its single producer.
 
 #include "moe_core/short_persistent_plan.hpp"
 
@@ -26,8 +27,13 @@ void check(bool ok, const char* what, unsigned a, unsigned b, unsigned c) {
 
 int main() {
     static_assert(!sp::Config{}.persistent() && sp::Config{}.depth == 1U && sp::Config{}.valid());
-    static_assert(!sp::Config{.ctas_per_cu = 17U, .depth = 1U}.valid());
-    static_assert(!sp::Config{.ctas_per_cu = 2U, .depth = 3U}.valid());
+    static_assert(!sp::Config{17U, 1U}.valid());
+    static_assert(!sp::Config{2U, 3U}.valid());
+    static_assert(sp::Config{0U, sp::kAutoDepth}.valid());
+    static_assert(sp::resolve_depth(sp::kAutoDepth, 1U) == 2U && sp::resolve_depth(sp::kAutoDepth, 2U) == 2U);
+    static_assert(sp::resolve_depth(sp::kAutoDepth, 3U) == 1U && sp::resolve_depth(sp::kAutoDepth, 8U) == 1U);
+    static_assert(sp::resolve_depth(sp::kAutoDepth, 0U) == 1U);
+    static_assert(sp::resolve_depth(1U, 1U) == 1U && sp::resolve_depth(2U, 8U) == 2U);
     static_assert(sp::launch_width(1152U, 40U, 0U) == 1152U);
     static_assert(sp::launch_width(1152U, 40U, 2U) == 80U);
     static_assert(sp::launch_width(36U, 40U, 2U) == 36U);

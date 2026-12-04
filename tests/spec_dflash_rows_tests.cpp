@@ -58,6 +58,8 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
     std::vector<std::uint32_t> ai(a.size()), bi(a.size());
     failure = 0U;
     run(std::size_t{rows} * kTopChunks, TopChunks{logits.data(), vocab, k, a.data(), ai.data(), &failure});
+    const auto chunk_values = a;
+    const auto chunk_ids = ai;
     run(std::size_t{rows} * 64U, MergeTop{a.data(), ai.data(), kTopChunks, 16U, k, b.data(), bi.data()});
     run(std::size_t{rows} * 4U, MergeTop{b.data(), bi.data(), 64U, 16U, k, a.data(), ai.data()});
     values.assign(std::size_t{rows} * k, 0.0F);
@@ -76,6 +78,23 @@ void staged_top_k(const std::vector<float>& logits, unsigned rows, unsigned voca
     }
     expect(fused_ids == ids && std::memcmp(fused_values.data(), values.data(), values.size() * sizeof(float)) == 0,
            "fused top-k tail preserves every staged id and value bit");
+
+    std::vector<float> one_values(values.size());
+    std::vector<std::uint32_t> one_ids(ids.size());
+    const TopMergeRows merge{chunk_values.data(), chunk_ids.data(), k, one_values.data(), one_ids.data()};
+    for (unsigned row = 0U; row < rows; ++row) {
+        std::vector<float> level1(std::size_t{TopMergeRows::threads} * kMaxTopK);
+        std::vector<std::uint32_t> level1_ids(level1.size());
+        std::array<float, TopMergeTail::local_lists * kMaxTopK> level2;
+        std::array<std::uint32_t, TopMergeTail::local_lists * kMaxTopK> level2_ids;
+        for (unsigned part = 0U; part < TopMergeRows::threads; ++part)
+            merge.first(row, part, level1.data(), level1_ids.data());
+        for (unsigned part = 0U; part < TopMergeTail::local_lists; ++part)
+            merge.second(part, level1.data(), level1_ids.data(), level2.data(), level2_ids.data());
+        merge.finish(row, level2.data(), level2_ids.data());
+    }
+    expect(one_ids == ids && std::memcmp(one_values.data(), values.data(), values.size() * sizeof(float)) == 0,
+           "one-pass top-k merge preserves every staged id and value bit");
 }
 
 void test_block_row_window() {

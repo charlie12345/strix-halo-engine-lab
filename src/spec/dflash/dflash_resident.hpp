@@ -516,6 +516,8 @@ private:
         const bool w6 = format == lowprec::TensorWeight::w6_group32;
         if (w6 && schedule == lowprec::TensorSchedule::incumbent) schedule = lowprec::TensorSchedule::w6_decode;
         lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
+        // CUDA: q/k/v and gate/up as one CTA-local launch each (bitwise the staged per-linear body).
+        const bool local_group = envcfg::flag("STRIX_CUDA_DFLASH_LOCAL_GROUP", false, EnvFlagMatch::exact);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
             for (std::size_t i = 0U; i < kLayerLinearNames.size(); ++i) {
@@ -527,8 +529,10 @@ private:
                 const auto n = static_cast<unsigned>(tensor->shape.dims[0]);
                 const auto k = static_cast<unsigned>(tensor->shape.dims[1]);
                 const auto packed_rows = pack.find(name, *tensor, n, k);
+                const auto role = static_cast<LayerLinear>(i);
+                const bool grouped = local_group && role != LayerLinear::o && role != LayerLinear::down;
                 auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
-                    schedule, packed_rows);
+                    schedule, packed_rows, false, lowprec::TensorActivationPolicy::by_rows, false, grouped);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
                 if (schedule == lowprec::TensorSchedule::w6_draft_split_k4 && image->splits() == 4U)
                     ++packed.split_k4;
@@ -2230,6 +2234,14 @@ private:
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
         using Tail = TopMergeTail;
+#if defined(__HIPCC__) || defined(__CUDACC__)
+        if (one_pass_top_k_) {
+            top_merge_rows_kernel<<<k, TopMergeRows::threads, 0, stream_>>>(TopMergeRows{
+                top_values_.data(), top_ids_.data(), K, unary_.data(), cand_.data()});
+            device_ops::check(device_ops::gpu::take_last_error(), "DFlash one-pass top-k merge");
+            return;
+        }
+#endif
         transform<true>(std::size_t{k} * Tail::inputs,
             MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, Tail::fan, K, mid_values_.data(), mid_ids_.data()},
             stream_, "DFlash top-k merge");
@@ -3006,6 +3018,8 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
     bool fused_top_k_ = false;
+    // Exact: the staged merges in one launch per row (STRIX_DFLASH_TOPK_ONEPASS, both backends).
+    bool one_pass_top_k_ = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
     SoloGraphs graphs_;
 #if defined(__HIPCC__)
     std::optional<SoloGraphs> fused_top_k_graphs_;

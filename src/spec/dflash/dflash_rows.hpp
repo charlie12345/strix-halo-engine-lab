@@ -271,6 +271,52 @@ __global__ __launch_bounds__(Threads) void top_merge_tail_kernel(TopMergeTail ta
 }
 #endif
 
+// Every merge level of one row in one block: the same MergeTop calls, in the
+// same order, as the three staged merges, so ids and value bits are identical.
+struct TopMergeRows {
+    static constexpr unsigned fan = TopMergeTail::fan;
+    static constexpr unsigned lists = kTopChunks;
+    static constexpr unsigned threads = TopMergeTail::inputs;
+
+    const float* in_values;
+    const std::uint32_t* in_ids;
+    unsigned k;
+    float* out_values;
+    std::uint32_t* out_ids;
+
+    // Level 1: list `part` of 1024 / 16 into block-local storage.
+    STRIX_DFLASH_HD void first(std::size_t row, unsigned part, float* values, std::uint32_t* ids) const {
+        const auto offset = row * lists * k;
+        MergeTop{in_values + offset, in_ids + offset, lists, fan, k, values, ids}(part);
+    }
+
+    // Levels 2 and 3 read the block-local lists of the previous level.
+    STRIX_DFLASH_HD void second(unsigned part, const float* values, const std::uint32_t* ids, float* out,
+                                std::uint32_t* out_id) const {
+        MergeTop{values, ids, threads, fan, k, out, out_id}(part);
+    }
+
+    STRIX_DFLASH_HD void finish(std::size_t row, const float* values, const std::uint32_t* ids) const {
+        const auto offset = row * k;
+        MergeTop{values, ids, TopMergeTail::local_lists, TopMergeTail::local_lists, k, out_values + offset,
+                 out_ids + offset}(0U);
+    }
+};
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__global__ __launch_bounds__(TopMergeRows::threads) void top_merge_rows_kernel(TopMergeRows merge) {
+    __shared__ float level1[TopMergeRows::threads * kMaxTopK];
+    __shared__ std::uint32_t level1_ids[TopMergeRows::threads * kMaxTopK];
+    __shared__ float level2[TopMergeTail::local_lists * kMaxTopK];
+    __shared__ std::uint32_t level2_ids[TopMergeTail::local_lists * kMaxTopK];
+    merge.first(blockIdx.x, threadIdx.x, level1, level1_ids);
+    __syncthreads();
+    if (threadIdx.x < TopMergeTail::local_lists) merge.second(threadIdx.x, level1, level1_ids, level2, level2_ids);
+    __syncthreads();
+    if (threadIdx.x == 0U) merge.finish(blockIdx.x, level2, level2_ids);
+}
+#endif
+
 // Embedding rows of the block: row 0 the anchor, the others the fill token (BF16 table rows widened).
 struct EmbedBlock {
     const std::uint16_t* table;  // [vocab][width] BF16

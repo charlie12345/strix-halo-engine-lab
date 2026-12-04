@@ -124,7 +124,7 @@ public:
         const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false,
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
-        [[maybe_unused]] bool group_attention_rows = false) {
+        [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
@@ -213,6 +213,13 @@ public:
                                                  cuda_fp8_attention ? device.units : 0U)
                 : body::prepare_row_weight(contract, plan, cap->pdl, image->launch_, reuse);
             gpu::check(status, "bind tensor projection body");
+            // Same-input INT8 rows (q/k/v, gate/up) may share one CTA-local launch. The tight body keeps the K
+            // partitions, MMA sequence, ascending split sum and scale epilogue of the staged body above.
+            if (local_group && !tight && format == TensorWeight::int8_row && !activation8 &&
+                inputs % (plan.splits * 16U) == 0U &&
+                body::prepare_tight_row_weight(contract, plan, device.caps, cap->pdl, image->local_group_launch_,
+                                               device.units) != success)
+                image->local_group_launch_ = {};
             if (tight && envcfg::flag("STRIX_CUDA_ROW_WEIGHT_FUSE_A16", true, EnvFlagMatch::exact)) {
                 auto fused = contract;
                 fused.a = {Format::fp32};
@@ -429,6 +436,9 @@ public:
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
         const auto activation = first_image.activation(logical_rows);
+        if (first_image.local_group_launch_.local_producer && activation == TensorActivation::bf16)
+            if (auto status = project_local_group(input, first, rows, images, projections, epilogue, work, stream,
+                                                  logical_rows)) return status;
         if (wide && first_image.group_attention_rows_ && activation == TensorActivation::e4m3_row &&
             first_image.wide_launch_.tiled_batch) {
             return project_a8_group(input, first, rows, images, projections, epilogue, work, stream, logical_rows);
@@ -537,6 +547,45 @@ public:
 
 private:
 #if !defined(__HIPCC__)
+    // BF16-activation INT8 rows bound with a local group launch: one staged
+    // BF16 operand, one CTA per output tile and M tile across every member.
+    [[nodiscard]] static std::optional<gpu::Status> project_local_group(const float* input, unsigned first,
+        unsigned rows, std::span<const Image* const> images, std::span<const core::ResidentRowProjection> projections,
+        TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, unsigned logical_rows) {
+        const auto& first_image = *images.front();
+        const auto& launch = first_image.local_group_launch_;
+        if (rows > work.activations.span().size() / first_image.inputs_) return std::nullopt;
+        constexpr unsigned max_grid = 0x7fffffffU;
+        body::LocalRowWeightBatch batch{};
+        batch.count = static_cast<unsigned>(images.size());
+        unsigned tiles = 0U, max_splits = 0U;
+        for (std::size_t i = 0U; i < images.size(); ++i) {
+            const auto* image = images[i];
+            const auto& bound = projections[i];
+            if (!image || !bound.output || image->inputs_ != first_image.inputs_ ||
+                image->outputs_ != bound.outputs || image->activation(logical_rows) != TensorActivation::bf16 ||
+                image->local_group_launch_.local_producer != launch.local_producer ||
+                image->local_group_launch_.pdl != launch.pdl) return std::nullopt;
+            const auto splits = image->splits(rows);
+            if (splits == 0U || splits > kTensorAttentionMaxSplits) return std::nullopt;
+            const auto columns = body::detail::ceil_div(image->outputs_, body::detail::kTileN);
+            if (columns > max_grid - tiles) return std::nullopt;
+            GemmQArgs args{{.data = work.activations.data()}, image->packed_,
+                {.data = bound.output + std::size_t{first} * bound.outputs}, rows, image->outputs_, image->inputs_};
+            if (!body::bind_tight_row_weight_args(image->local_group_launch_,
+                    row_weight_plan(rows, image->outputs_, image->inputs_, splits), args)) return std::nullopt;
+            batch.members[i] = {args, tiles, splits};
+            tiles += static_cast<unsigned>(columns);
+            max_splits = std::max(max_splits, splits);
+        }
+        const auto m_tiles = static_cast<unsigned>(body::detail::ceil_div(rows, body::detail::kTileM));
+        if (std::size_t{tiles} * m_tiles < launch.local_min_blocks) return std::nullopt;
+        if (const auto status = prepare_activations(TensorActivation::bf16, input, rows, first_image.inputs_, work,
+                                                    stream); status != success) return status;
+        const auto tail = epilogue == TensorEpilogue::bf16 ? RowWeightEpilogue::bf16 : RowWeightEpilogue::raw;
+        return body::enqueue_local_row_weight_batch(launch, batch, tiles, max_splits, stream, tail, m_tiles);
+    }
+
     [[nodiscard]] static std::optional<gpu::Status> project_a8_group(const float* input, unsigned first,
         unsigned rows, std::span<const Image* const> images, std::span<const core::ResidentRowProjection> projections,
         TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, unsigned logical_rows) {
@@ -675,6 +724,7 @@ private:
 #else
     body::RowWeightLaunch launch_;
     body::RowWeightLaunch fused_launch_;
+    body::RowWeightLaunch local_group_launch_;
     body::RowWeightA8Launch wide_launch_;
     Resolution<GemmQContract> resolution_;
 #endif

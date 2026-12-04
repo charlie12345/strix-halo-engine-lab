@@ -2370,7 +2370,9 @@ void test_startup_work_price_cache() {
 
 void test_lazy_startup_work_prices() {
     const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
-    const ScopedEnv cache("STRIX_COST_TABLE", "0");
+    // Deterministic work pricing needs a frozen cost table (else it declines, no-frozen-cost-table): each arm
+    // calibrates into its own empty table directory, so both measure the cold ladder.
+    const ScopedEnv cache("STRIX_COST_TABLE", "1");
     const ScopedEnv work_prices("STRIX_SERVE_ROUND_WORK_PRICING", "1");
     const ScopedEnv override_prices("STRIX_SERVE_ROUND_WORK_COST", nullptr);
     const ScopedEnv scalar("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", "0");
@@ -2385,11 +2387,21 @@ void test_lazy_startup_work_prices() {
     config.lane_speculation.round_proposer = true;
     auto calibration = std::make_shared<LaneDepthCalibration>();
     calibration->vocabulary = kVocab;
+    calibration->key.engine = "lazy-work-test";
+    calibration->key.device = "fake-device-0";
+    calibration->key.model = "fake-target-and-drafter";
     config.lane_speculation.startup_depth_calibration = std::move(calibration);
 
     // Lazy and eager lanes calibrate the same width ladder on a cold cache (same tables, so the same depth choices
     // and ids); only the lazy backend is asked to return the calibrated lanes, once.
     const auto probed_widths = [&](bool lazy) {
+        const auto directory = std::filesystem::temp_directory_path() / ("strix-lazy-work-test-" +
+            std::to_string(lazy ? 1 : 0) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const ScopedEnv cache_dir("STRIX_COST_TABLE_DIR", directory.string().c_str());
+        struct Cleanup {
+            std::filesystem::path path;
+            ~Cleanup() { std::error_code ignored; std::filesystem::remove_all(path, ignored); }
+        } cleanup{directory};
         SpecBackend engine(capacity, false, false);
         engine.lazy_residency = lazy;
         engine.native_drafts = true;
@@ -2405,13 +2417,13 @@ void test_lazy_startup_work_prices() {
                 "the widest calibration width grows as one wave");
             // Growth follows the priced ladder: the first wave backs width 2 only (not every admitted lane), and
             // the calibration's own waves (offered exactly their width) ascend 2, 4, ..., capacity.
-            check(engine.grow_calls.front() == std::pair<std::size_t, std::uint32_t>{2U, 2U},
+            check(!engine.grow_calls.empty() && engine.grow_calls.front() == std::pair<std::size_t, std::uint32_t>{2U, 2U},
                 "the calibration backs the first priced width only");
             std::vector<std::uint32_t> ladder;
             for (const auto& [offered, queued] : engine.grow_calls)
                 if (offered == queued && offered < capacity && (ladder.empty() || ladder.back() != queued))
                     ladder.push_back(queued);
-            check(std::ranges::is_sorted(ladder) && std::ranges::adjacent_find(ladder) == ladder.end() &&
+            check(!ladder.empty() && std::ranges::is_sorted(ladder) && std::ranges::adjacent_find(ladder) == ladder.end() &&
                 ladder.front() == 2U, "calibration growth ascends with the priced width");
             check(engine.memory_phases.size() >= 2U && engine.memory_phases[0] == "ready" &&
                 engine.memory_phases[1] == "startup-calibrated", "lazy memory receipts at ready and after startup");

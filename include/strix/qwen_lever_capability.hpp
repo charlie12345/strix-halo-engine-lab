@@ -18,6 +18,7 @@
 #include "strix/wave_router_contract.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,18 +27,34 @@ namespace strix::qwen_lever {
 
 enum class Mode : std::uint8_t { off, exact, fast };
 
-// STRIX_QWEN_LEVER_CAPABILITY: unset/0 = off (only the qualified Flash Next content gets the automatic profile),
-// exact = capability-admitted EXACT levers for any described Qwen contract, fast = exact + the A8 routed set.
-[[nodiscard]] inline Mode parse_mode(const char* value) {
-    if (value == nullptr) return Mode::off;
+// STRIX_QWEN_LEVER_CAPABILITY overrides the tier default (tier_mode below): 0/off = no capability levers (the tester's
+// off switch: only the qualified Flash Next content gets the automatic profile), exact = capability-admitted EXACT
+// levers, fast = exact + the A8 routed set. Unset (or empty) = the tier decides. Any other value is refused; the CLI and
+// the server read it once at startup (decode_cli::parse_options), never per resolve.
+[[nodiscard]] inline std::optional<Mode> parse_switch(const char* value) {
+    if (value == nullptr) return std::nullopt;
     const std::string_view v(value);
-    if (v.empty() || v == "0" || v == "off") return Mode::off;
+    if (v.empty()) return std::nullopt;
+    if (v == "0" || v == "off") return Mode::off;
     if (v == "exact" || v == "1") return Mode::exact;
     if (v == "fast") return Mode::fast;
-    throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast");
+    throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast (got '" + std::string(v) + "')");
 }
 [[nodiscard]] constexpr std::string_view mode_name(Mode m) noexcept {
     return m == Mode::exact ? "exact" : m == Mode::fast ? "fast" : "off";
+}
+// Default lever set of a quality tier (same rule for every model, AGENTS.md tiers): EXACT and quality take only the
+// levers bitwise equal to their off path; FAST takes the A8 routed set only once the contract holds a gate v2 PASS
+// (`fast_gate_v2`), else the EXACT set; TURBO takes the A8 routed set (lossy, TURBO's own warning and gate).
+enum class Tier : std::uint8_t { exact, quality, fast, turbo };
+[[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
+    switch (tier) {
+    case Tier::exact:
+    case Tier::quality: return Mode::exact;
+    case Tier::fast: return fast_gate_v2 ? Mode::fast : Mode::exact;
+    case Tier::turbo: return Mode::fast;
+    }
+    return Mode::exact;
 }
 
 struct Capability {
@@ -212,7 +229,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
             a8_miss, "a8-gate-up");
         c.a8_q51_down = c.a8_gate_up && detail::admits([&] {
             if (layers.q4k_with_q51_down_layers.empty()) throw std::invalid_argument("no Q4_K layer with Q5_1 down");
-            moe_q4k_a8::validate_slot_parallel_manifest(model, layers);
+            moe_q4k_a8::validate_slot_parallel_manifest(model, layers, true);
         }, a8_miss, "a8-q51-down");
         if (miss.empty()) miss = a8_miss;
     } else if (miss.empty()) {

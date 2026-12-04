@@ -2007,7 +2007,7 @@ static int run_decode_entry(
         !strix::moe_q4k_a8::q20_manifest(q4k_a8_layers))
         throw std::invalid_argument("--grouped-exact-q51-down requires a Q4_K gate/up layer with Q5_1 down");
     if (options.q51_slot_parallel_down)
-        strix::moe_q4k_a8::validate_slot_parallel_manifest(model, q4k_a8_layers);
+        strix::moe_q4k_a8::validate_slot_parallel_manifest(model, q4k_a8_layers, options.lever_capability_applied);
     if (a8_down_q51 || a8_down_q80) {
         strix::moe_q4k_a8::validate_a8_down_content(mapped.content_identity());
         strix::moe_q4k_a8::validate_a8_down_manifest(model, q4k_a8_layers, a8_down_q51, a8_down_q80);

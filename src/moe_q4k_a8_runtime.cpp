@@ -162,12 +162,13 @@ GsqPrefillRows& gsq_prefill_rows() {
 bool q20_manifest(const RuntimeLayerClassification& c) {
     return q20_a8_enabled() && !c.q20_layers.empty() && c.quantized_layers.empty() && c.legacy_q5k_layers.empty();
 }
-void validate_slot_parallel_manifest(const ModelContract& model, const RuntimeLayerClassification& classification) {
-    // Another described Qwen contract (STRIX_QWEN_LEVER_CAPABILITY=fast): the kernels take runtime H/I/E/K and pick
+void validate_slot_parallel_manifest(const ModelContract& model, const RuntimeLayerClassification& classification,
+    bool capability_contracts) {
+    // Another described Qwen contract, only under the capability lever set (fast / turbo tier, or the switch): the kernels take runtime H/I/E/K and pick
     // slot-parallel per layer by its down type (hip_moe_experts_launcher prepare: down Q5_1 only), so admission is the
     // Q5_1 grouped/slot-parallel contract envelope (q51_*_contract: H <= 2560, I <= 640, I % 32, E <= 512, K <= 10)
     // over a uniform pack: every Q4_K layer carries a Q5_1 down. The Flash Next contract keeps its exact layer map below.
-    if (model.validate().empty() && !model.is_qwen38_flash_next()) {
+    if (capability_contracts && model.validate().empty() && !model.is_qwen38_flash_next()) {
         if (model.hidden_size == 0U || model.hidden_size > 2560U || model.moe_intermediate_size == 0U ||
             model.moe_intermediate_size > 640U || model.moe_intermediate_size % 32U != 0U ||
             model.num_experts == 0U || model.num_experts > 512U || model.num_experts_per_token == 0U ||

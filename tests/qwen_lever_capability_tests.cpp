@@ -161,22 +161,86 @@ int main() try {
         auto stale = q4k; stale.layout_identity ^= 1U;
         expect(!qwen_lever::capability(q4, stale, info, true).hyper_parallel, "stale layout identity refused");
     }
-    expect(qwen_lever::parse_mode(nullptr) == qwen_lever::Mode::off && qwen_lever::parse_mode("0") == qwen_lever::Mode::off &&
-        qwen_lever::parse_mode("exact") == qwen_lever::Mode::exact && qwen_lever::parse_mode("fast") == qwen_lever::Mode::fast,
-        "mode parse");
+    expect(!qwen_lever::parse_switch(nullptr) && !qwen_lever::parse_switch("") &&
+        qwen_lever::parse_switch("0") == qwen_lever::Mode::off && qwen_lever::parse_switch("off") == qwen_lever::Mode::off &&
+        qwen_lever::parse_switch("exact") == qwen_lever::Mode::exact && qwen_lever::parse_switch("fast") == qwen_lever::Mode::fast,
+        "switch parse");
     {
         bool threw = false;
-        try { (void)qwen_lever::parse_mode("turbo"); } catch (const std::invalid_argument&) { threw = true; }
-        expect(threw, "unknown mode refused");
+        try { (void)qwen_lever::parse_switch("turbo"); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "unknown switch value refused");
+        // One startup refusal: parse_options reads the switch once (the resolver never parses the environment).
+        set_mode("bogus");
+        threw = false;
+        try { (void)parse({"decoder", "m", "1"}); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "parse_options refuses a bad switch value at startup");
+        set_mode(nullptr);
     }
+    using qwen_lever::Tier;
+    expect(qwen_lever::tier_mode(Tier::exact, true) == qwen_lever::Mode::exact &&
+        qwen_lever::tier_mode(Tier::quality, true) == qwen_lever::Mode::exact &&
+        qwen_lever::tier_mode(Tier::fast, false) == qwen_lever::Mode::exact &&
+        qwen_lever::tier_mode(Tier::fast, true) == qwen_lever::Mode::fast &&
+        qwen_lever::tier_mode(Tier::turbo, false) == qwen_lever::Mode::fast, "tier -> lever set");
+    expect(lever_tier(strix::profile::Name::standard) == Tier::exact && lever_tier(strix::profile::Name::fast) == Tier::fast &&
+        lever_tier(strix::profile::Name::turbo) == Tier::turbo && lever_tier(strix::profile::Name::quality) == Tier::quality,
+        "product tier -> lever tier");
+    expect(!qwen_fast_gate_v2(q4), "qwen4 holds no FAST gate v2 PASS yet: FAST resolves the EXACT set");
 
-    // 2. Switch off (default): Qwen4 keeps today's reason and no lever.
-    set_mode(nullptr);
+    // 2. Off switch (=0): Qwen4 keeps the pre-capability reason and no lever.
+    set_mode("0");
     {
         auto o = parse({"decoder", "m", "1"});
         const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
         expect(!r.automatic_applied && r.reason == "checkpoint-content-not-qualified" && !o.parallel_hyper_mix &&
-            r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
+            !o.lever_capability_applied && r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
+    }
+    // 2b. Default (switch unset): the tier decides. Implicit FAST and --profile exact -> EXACT set; TURBO -> + A8.
+    set_mode(nullptr);
+    {
+        auto o = parse({"decoder", "m", "1"});
+        expect(!o.lever_capability, "unset switch: tier decides");
+        o.tokens.assign(8, 1);
+        o.generate_tokens = 16;
+        const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
+        expect(r.automatic_applied && r.selected == "capability-exact-v1-output" && o.parallel_hyper_mix &&
+            o.lane_chain_hyper_output && o.wave_moe_router_topk && o.lever_capability_applied,
+            "default FAST tier: EXACT set on (" + r.selected + ")");
+        expect(!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down && !o.batched_moe_activation,
+            "default FAST tier: no A8 before gate v2");
+        auto e = parse({"decoder", "m", "1"});
+        e.product_profile.profile = strix::profile::Name::standard;
+        auto f = parse({"decoder", "m", "1"});
+        const auto re = resolve_optimization_profile(e, q4, info, q4k, "qwen4-content", true);
+        const auto rf = resolve_optimization_profile(f, q4, info, q4k, "qwen4-content", true);
+        expect(levers(e) == levers(f) && re.selected == "capability-exact-v1" && re.selected == rf.selected,
+            "EXACT tier == FAST tier before gate v2");
+        auto t = parse({"decoder", "m", "1"});
+        t.product_profile.profile = strix::profile::Name::turbo;
+        t.tokens.assign(8, 1);
+        t.generate_tokens = 16;
+        const auto rt = resolve_optimization_profile(t, q4, info, q4k, "qwen4-content", true);
+        expect(rt.selected == "capability-fast-a8-v1-output" && t.q4k_a8g32_gate_up && t.q51_slot_parallel_down,
+            "TURBO tier: A8 routed set (" + rt.selected + ")");
+        // A file the capability does not admit keeps the pre-capability reason (only the receipt is added).
+        auto stale = q4k; stale.layout_identity ^= 1U;
+        auto n = parse({"decoder", "m", "1"});
+        const auto rn = resolve_optimization_profile(n, q4, info, stale, "qwen4-content", true);
+        expect(!rn.automatic_applied && rn.reason == "checkpoint-content-not-qualified" && !n.parallel_hyper_mix &&
+            !rn.capability_receipt.empty(), "not admitted: pre-capability reason + receipt (" + rn.reason + ")");
+        // Planned PLE IO is checked before the capability branch.
+        auto pl = parse({"decoder", "m", "1"});
+        pl.planned_ple_io = true;
+        const auto rp = resolve_optimization_profile(pl, q4, info, q4k, "qwen4-content", true);
+        expect(!rp.automatic_applied && rp.reason == "planned-ple-io-explicit" && !pl.parallel_hyper_mix,
+            "planned PLE IO refuses the capability set (" + rp.reason + ")");
+        // Another Flash Next file (content not qualified) keeps its reasons by default.
+        const ModelManifest fn_manifest = [] { ModelManifest m; m.architecture = "qwen3next";
+            m.layout_identity = model_manifest_layout_identity(m); return m; }();
+        auto x = parse({"decoder", "m", "1"});
+        const auto rx = resolve_optimization_profile(x, fn, info, fn_manifest, "other-content", true);
+        expect(!rx.automatic_applied && rx.reason == "checkpoint-content-not-qualified" && rx.capability_receipt.empty(),
+            "flash next other content: unchanged by default (" + rx.reason + ")");
     }
     // 3. Flash Next qualified content: the switch changes nothing (options, name, reason, context).
     {
@@ -188,7 +252,7 @@ int main() try {
             if (generation) { a.tokens.assign(8, 1); a.generate_tokens = 16; }
             auto b = a;
             const auto ra = resolve_optimization_profile(a, fn, info, empty_manifest, validated_model_content_identity, true);
-            set_mode("fast");
+            b.lever_capability = qwen_lever::Mode::fast;
             const auto rb = resolve_optimization_profile(b, fn, info, empty_manifest, validated_model_content_identity, true);
             expect(levers(a) == levers(b) && ra.selected == rb.selected && ra.reason == rb.reason &&
                 a.context_tokens == b.context_tokens && rb.capability_receipt.empty(),
@@ -266,20 +330,23 @@ int main() try {
             uniform.q4k_with_q51_down_layers.push_back(l);
         }
         bool ok = true;
-        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, uniform); } catch (const std::exception&) { ok = false; }
-        expect(ok, "qwen4 uniform Q5_1 pack admitted for slot-parallel");
+        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, uniform, true); } catch (const std::exception&) { ok = false; }
+        expect(ok, "qwen4 uniform Q5_1 pack admitted for slot-parallel under the capability set");
+        bool off_refused = false;
+        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, uniform); } catch (const std::invalid_argument&) { off_refused = true; }
+        expect(off_refused, "capability set not applied: slot-parallel keeps the Flash Next layer map only");
         auto partial = uniform;
         partial.q4k_with_q51_down_layers.pop_back();
         bool threw = false;
-        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, partial); } catch (const std::invalid_argument&) { threw = true; }
+        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, partial, true); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "qwen4 mixed down types refused");
         auto wide = q4;
         wide.num_experts_per_token = 12;
         threw = false;
-        try { moe_q4k_a8::validate_slot_parallel_manifest(wide, uniform); } catch (const std::invalid_argument&) { threw = true; }
+        try { moe_q4k_a8::validate_slot_parallel_manifest(wide, uniform, true); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "K > 10 refused");
         threw = false;
-        try { moe_q4k_a8::validate_slot_parallel_manifest(fn, uniform); } catch (const std::invalid_argument&) { threw = true; }
+        try { moe_q4k_a8::validate_slot_parallel_manifest(fn, uniform, true); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "flash next keeps its canonical layer map");
     }
 

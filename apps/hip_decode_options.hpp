@@ -375,6 +375,11 @@ struct Options {
     bool host_dispatch_telemetry = false;
     bool execution_telemetry_trace = false;
     OptimizationProfile optimization_profile = OptimizationProfile::automatic;
+    // STRIX_QWEN_LEVER_CAPABILITY read once by parse_options (nullopt = the tier decides; off = tester's off switch).
+    std::optional<qwen_lever::Mode> lever_capability;
+    // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
+    // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
+    bool lever_capability_applied = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
     bool numerical_profile_explicit = false;
     // Prompt prefill arithmetic (--prefill-numerical-profile). Absent: the prefill uses
@@ -4264,6 +4269,8 @@ inline Options parse_options(
         strix::qwen::profile::kKvCaps);
     options.attention_kv_storage = options.kv.precision == strix::session::kv_precision::Precision::int8
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
+    // One startup refusal for a bad value (the resolver never parses the environment).
+    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
     return options;
 }
 
@@ -4286,6 +4293,21 @@ inline bool ordinary_cpu_generation(const Options& options, bool permit_generati
         !options.wave8_q8_qsa_output;
 }
 
+// Quality tier of the run (product profile, `--profile`; none = the FAST preset) for the capability default.
+inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
+    switch (tier) {
+    case strix::profile::Name::standard: return qwen_lever::Tier::exact;
+    case strix::profile::Name::quality: return qwen_lever::Tier::quality;
+    case strix::profile::Name::turbo: return qwen_lever::Tier::turbo;
+    case strix::profile::Name::fast: break;
+    }
+    return qwen_lever::Tier::fast;
+}
+// Whether the A8 routed set of this contract passed FAST gate v2 (then FAST takes it by default). No capability-path
+// contract holds that receipt yet (models/qwen4-35b-a3b.toml [presets]: every preset resolves the EXACT column until
+// gate v2); the qualified Flash Next content has its own path. Flip per contract with the gate v2 PASS receipt.
+inline bool qwen_fast_gate_v2(const ModelContract&) noexcept { return false; }
+
 // A receipt string inside a JSON string field: admission reasons are free text.
 inline std::string json_safe_receipt(std::string text) {
     for (auto& c : text)
@@ -4293,8 +4315,8 @@ inline std::string json_safe_receipt(std::string text) {
     return text;
 }
 
-// Capability path (STRIX_QWEN_LEVER_CAPABILITY=exact|fast) for a described Qwen contract other than the qualified
-// Flash Next content: every lever whose own startup admission accepts this file (strix/qwen_lever_capability.hpp).
+// Capability path (default: the tier's set, qwen_lever::tier_mode; STRIX_QWEN_LEVER_CAPABILITY overrides) for a described
+// Qwen contract other than the qualified Flash Next content: every lever whose own startup admission accepts this file (strix/qwen_lever_capability.hpp).
 // exact: only levers that are bitwise the lever-off arithmetic, so the ids equal the generic route. fast: adds the A8
 // routed set (int8 activations: a FAST numerical identity, gate v2 before any default). Context is left as resolved:
 // the 8,192 pin is the measured Flash Next contract, not a lever prerequisite. The same function serves the CLI, the
@@ -4330,6 +4352,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.prefetch_q8_shared_expert = cap.shared_expert_prefetch;
     options.q4k_a8g32_gate_up = a8;
     options.grouped_exact_q51_down = a8_down;
+    options.lever_capability_applied = true;
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
     result.selected = base;
@@ -4379,13 +4402,26 @@ inline OptimizationProfileResolution resolve_optimization_profile(
     // STRIX_GSQ_Q20_A8=1: the operator admits a GSQ-RCO file (or a GSQ/production composite) to the same
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
     const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
-    // Every other described Qwen contract takes the capability path when STRIX_QWEN_LEVER_CAPABILITY asks for it
-    // (default off: the reasons below stay exactly as before). The qualified Flash Next content never enters it.
-    if (const auto lever_mode = qwen_lever::parse_mode(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
-        lever_mode != qwen_lever::Mode::off && !(model.is_qwen38_flash_next() &&
-            (content_identity == validated_model_content_identity || (gsq_admit && std::string_view(gsq_admit) == "1"))))
-        return resolve_capability_profile(options, model, info, manifest, lever_mode, has_q4k_a8_runtime,
+    // Every other described Qwen contract takes the capability path BY DEFAULT: the tier's lever set (qwen_lever::tier_mode:
+    // EXACT/quality -> exact set, FAST -> exact set until the contract holds a gate v2 PASS, TURBO -> + A8 routed set).
+    // STRIX_QWEN_LEVER_CAPABILITY=0 is the off switch, exact|fast an explicit set. The qualified Flash Next content
+    // never enters; another Flash Next file keeps the reasons below unless the switch names a set explicitly. A contract
+    // the capability does not admit (no hyper-connections / no router, e.g. dense) falls through to the reasons below
+    // when the set came from the tier, so its resolution is unchanged; only the receipt is added.
+    const bool qualified_flash_next = model.is_qwen38_flash_next() &&
+        (content_identity == validated_model_content_identity || (gsq_admit && std::string_view(gsq_admit) == "1"));
+    const auto lever_mode = options.lever_capability ? *options.lever_capability :
+        model.is_qwen38_flash_next() ? qwen_lever::Mode::off :
+        qwen_lever::tier_mode(lever_tier(options.product_profile.profile), qwen_fast_gate_v2(model));
+    if (!qualified_flash_next && lever_mode != qwen_lever::Mode::off) {
+        // Planned PLE IO is an explicit operator organization, not a lever profile (same reason as the qualified path).
+        if (options.planned_ple_io)
+            return fallback("planned-ple-io-explicit");
+        auto capability = resolve_capability_profile(options, model, info, manifest, lever_mode, has_q4k_a8_runtime,
             permit_generation_defaults);
+        if (capability.automatic_applied || options.lever_capability) return capability;
+        result.capability_receipt = std::move(capability.capability_receipt);
+    }
     if (!has_q4k_a8_runtime)
         return fallback("a8-runtime-not-built");
     if (content_identity != validated_model_content_identity && !(gsq_admit && std::string_view(gsq_admit) == "1"))

@@ -313,6 +313,12 @@ def add_meta(g, tc, tok, blocks, nextn, ple):
     u("expert_feed_forward_length", tc["moe_intermediate_size"])
     u("expert_shared_feed_forward_length", tc["shared_expert_intermediate_size"])
     u("nextn_predict_layers", nextn)
+    if nextn:
+        # sidecar header keys of the engine's MTP binding (shared target tensors, attention.indexer.* names)
+        g.kv(pfx + "nextn_shared_target_tensors", BOOL, True)
+        u("attention.indexer.head_count", tc["indexer_n_heads"])
+        u("attention.indexer.key_length", tc["indexer_head_dim"])
+        u("attention.indexer.top_k", tc["indexer_budget"])
     u("ssm.conv_kernel", tc["linear_conv_kernel_dim"])
     u("ssm.state_size", tc["linear_key_head_dim"])
     u("ssm.group_count", tc["linear_num_key_heads"])
@@ -435,15 +441,14 @@ def plan_main(st, tc, pack, ple_type=None):
 
 
 def plan_mtp(st, tc, pack):
-    """The MTP block as its own GGUF: blk.N (N = hidden layers) + the target's embedding and head (the release has no
-    dedicated MTP embedding), named as the engine's MTP sidecar binding reads them."""
+    """The MTP block as its own GGUF sidecar: blk.N (N = hidden layers) only, in the closed census the engine's sidecar
+    binding checks (src/qwen35/mtp/mtp_sidecar_binding.cpp specs()). The release has no dedicated MTP embedding/head:
+    the sidecar declares `nextn_shared_target_tensors` and borrows the target's token_embd / output at load."""
     p = Plan(st, pack)
     n = tc["num_hidden_layers"]
     if tc.get("mtp_num_hidden_layers", 1) != 1:
         raise Refused("exactly one MTP layer is mapped")
     blk, src = "blk.%d." % n, "mtp.layers.0."
-    p.matrix("token_embd.weight", LM + "embed_tokens.weight")
-    p.matrix("output.weight", "lm_head.weight")
     add_hc(p, blk + "hc_attn", src + "attn_hyper_connection")
     add_hc(p, blk + "hc_ffn", src + "mlp_hyper_connection")
     add_attention(p, blk, src, tc)
@@ -471,7 +476,7 @@ def write(p, path, tc, tok, blocks, nextn, ple):
             for n, s, t, _ in p.items]
 
 
-def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None):
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -492,8 +497,13 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if pm:
         rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
                       "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
+    if mtp_only:
+        if not pm:
+            raise Refused("--mtp-only needs --mtp-out")
+        del rec["main"]
     if not plan_only:
-        rec["main"]["layout"] = write(p, out, tc, tok, tc["num_hidden_layers"], 0, ple)
+        if not mtp_only:
+            rec["main"]["layout"] = write(p, out, tc, tok, tc["num_hidden_layers"], 0, ple)
         if pm:
             rec["mtp"]["layout"] = write(pm, mtp_out, tc, tok, tc["num_hidden_layers"] + 1, 1, None)
         for part in ("main", "mtp"):
@@ -659,6 +669,7 @@ def main(argv=None):
     ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default=None,
                     help="PLE n-gram table storage override (default: bf16 for the bf16 file, iq4_nl = the family "
                          "product rule for q8_0 / q4_k)")
+    ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
     a = ap.parse_args(argv)
@@ -670,12 +681,12 @@ def main(argv=None):
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
-        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type)
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]
                 print("qwen4 convert %s: pack=%s ple=%s tensors=%d bytes=%d%s" % (
-                    part, a.pack, rec["ple_type"], r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
         print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
             rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
             rec["tokenizer"]["merges"]))

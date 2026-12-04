@@ -153,7 +153,15 @@ def test_layout(tmp):
     check(np.array_equal(eh[:, :hs], R("mtp.fc_embedding.weight")) and np.array_equal(eh[:, hs:], R("mtp.fc_hidden.weight")),
           "eh_proj = [embedding | hidden]")
     check(np.array_equal(f32_of(M["blk.4.nextn.hnorm.weight"]), R("mtp.pre_fc_norm_hidden.weight") + 1), "hnorm +1")
-    check(np.array_equal(f32_of(M["token_embd.weight"]), G("token_embd.weight")), "mtp shares the embedding")
+    check(all(n.startswith("blk.4.") for n in M) and len(M) == 32, "mtp sidecar: the closed 32-tensor census, no copies")
+    check(mm["qwen4exp.nextn_shared_target_tensors"] is True and mm["qwen4exp.attention.indexer.head_count"] == 2 and
+          mm["qwen4exp.attention.indexer.key_length"] == 32 and mm["qwen4exp.attention.indexer.top_k"] == 64,
+          "mtp sidecar header: shared target tensors + the binding's indexer keys")
+    check("qwen4exp.nextn_shared_target_tensors" not in meta, "main file declares no sidecar sharing")
+    only = os.path.join(tmp, "mtp-only.gguf")
+    reco = cv.convert(hf, os.path.join(tmp, "unused.gguf"), "bf16", only, mtp_only=True)
+    check("main" not in reco and not os.path.exists(os.path.join(tmp, "unused.gguf")) and
+          open(only, "rb").read() == open(mtp, "rb").read(), "--mtp-only writes the same sidecar bytes alone")
     check(rec["skipped_vision"] == 1 and rec["skipped_mtp"] == 0, "receipt skips")
     # Q8_0 pack: same layout, matrices quantized with the shared reference quantizer, gains identical
     out8 = os.path.join(tmp, "m8.gguf")

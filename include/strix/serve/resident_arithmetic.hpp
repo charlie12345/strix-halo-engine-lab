@@ -18,10 +18,29 @@ namespace strix::serve {
 // scheduling inputs and cannot select a different FAST numerical identity.
 struct ResidentArithmeticPolicy {
     static constexpr auto width_trials_control = "STRIX_FAST_WIDTH_TRIALS";
-    // CUDA FAST grouped BF16 MoE, read once at load (exact "1"; default off). On: the FAST default and an explicit 1
-    // bind the width-independent image (lowprec::kCudaFixedGroupedBf16DecodeIdentity: the same BF16 tile from one row
-    // for decode and verify), so no live width selects a different MoE program.
+    // CUDA FAST grouped BF16 MoE, bound once at load. On: the FAST default and an explicit 1 bind the
+    // width-independent image (lowprec::kCudaFixedGroupedBf16DecodeIdentity: the same BF16 tile from one row for
+    // decode and verify), so no live width selects a different MoE program. "1" forces it, any other set text keeps
+    // packed R1, unset selects by the served regime (cuda_fixed_grouped_wins): the grouped and packed images are
+    // different FAST identities, so the choice is made at startup from the configuration, never from the live width.
     static constexpr auto cuda_fixed_grouped_control = "STRIX_CUDA_FAST_GROUPED_MOE";
+
+    enum class CudaFixedGroupedMode { regime, on, off };
+
+    // The startup facts the CUDA grouped default reads: admitted speculation (verify rounds of 1 + drafts rows per
+    // lane) and the configured lanes (strix-serve --slots / its default; the command line is one lane).
+    struct ServedMoeRegime {
+        bool speculation = false;
+        unsigned lanes = 1U;
+    };
+
+    // Recorded thresholds (receipts tk_runner45 rf_gmoe2 on the RTX PRO, 64x256 ABBA, FAST zero flags + STEP=0):
+    // speculation on, grouped >= packed at C1 (+5.2 %), C32 (+43 %), C64 (+60 %), C8 -5.4 % inside the packed
+    // arm's own 9 % spread (265.7 / 290.3) -> every lane count. Speculation off: C64 x128 +81 %, C1/C2/C4 -24/-12/-18 %
+    // (single run), C8/C32 unmeasured -> from 32 lanes (the speculation-on C32 width, inference; the ticket's
+    // speculation-off C8/C32 cells set it).
+    static constexpr unsigned kCudaFixedGroupedSpeculationMinLanes = 1U;
+    static constexpr unsigned kCudaFixedGroupedPlainMinLanes = 32U;
 
     bool fixed_fast = false;
     bool hip = false;
@@ -35,14 +54,53 @@ struct ResidentArithmeticPolicy {
         return {fast, hip, width_trials, fast && !hip && cuda_fixed_grouped};
     }
 
-    [[nodiscard]] static bool cuda_fixed_grouped_requested() {
-        return envcfg::flag(cuda_fixed_grouped_control, false, EnvFlagMatch::exact);
+    [[nodiscard]] static constexpr CudaFixedGroupedMode cuda_fixed_grouped_mode(const char* text) noexcept {
+        if (text == nullptr || *text == '\0') return CudaFixedGroupedMode::regime;
+        return std::string_view{text} == "1" ? CudaFixedGroupedMode::on : CudaFixedGroupedMode::off;
     }
 
+    [[nodiscard]] static CudaFixedGroupedMode cuda_fixed_grouped_mode() {
+        return cuda_fixed_grouped_mode(envcfg::text(cuda_fixed_grouped_control));
+    }
+
+    [[nodiscard]] static constexpr bool cuda_fixed_grouped_wins(ServedMoeRegime regime) noexcept {
+        return regime.lanes >= (regime.speculation ? kCudaFixedGroupedSpeculationMinLanes
+                                                   : kCudaFixedGroupedPlainMinLanes);
+    }
+
+    [[nodiscard]] static constexpr bool cuda_fixed_grouped_requested(CudaFixedGroupedMode mode,
+                                                                     ServedMoeRegime regime) noexcept {
+        return mode == CudaFixedGroupedMode::on ||
+               (mode == CudaFixedGroupedMode::regime && cuda_fixed_grouped_wins(regime));
+    }
+
+    // The decode-step qualification plan reads only the explicit switch (its plan binds `all` or `0` itself).
+    [[nodiscard]] static bool cuda_fixed_grouped_forced() {
+        return cuda_fixed_grouped_mode() == CudaFixedGroupedMode::on;
+    }
+
+    // One startup receipt for CUDA FAST: the switch mode, the regime facts, the rule and the bound image.
+    static bool report_cuda_fixed_grouped(CudaFixedGroupedMode mode, ServedMoeRegime regime, std::ostream& out) {
+        const bool on = cuda_fixed_grouped_requested(mode, regime);
+        out << "strix-cuda-grouped-moe/v1 mode="
+            << (mode == CudaFixedGroupedMode::on ? "forced-on" : mode == CudaFixedGroupedMode::off ? "forced-off" : "regime")
+            << " speculation=" << (regime.speculation ? "on" : "off") << " lanes=" << regime.lanes
+            << " rule=speculation>=" << kCudaFixedGroupedSpeculationMinLanes << ",plain>="
+            << kCudaFixedGroupedPlainMinLanes << " choice="
+            << (on ? lowprec::kCudaFixedGroupedBf16DecodeIdentity : std::string_view{"packed-r1"}) << '\n';
+        return on;
+    }
+
+    // Width trials from the process; the CUDA fixed grouped image is not a process read (it is bound once with the
+    // regime, mini_bind_cuda_fixed_grouped): readers of the bound fact use bound().
     [[nodiscard]] static ResidentArithmeticPolicy from_env(profile::Name tier, bool hip) {
+        return bound(tier, hip, false);
+    }
+
+    [[nodiscard]] static ResidentArithmeticPolicy bound(profile::Name tier, bool hip, bool cuda_fixed_bound) {
         const bool fast = tier == profile::Name::fast;
         return served(tier, hip, fast && envcfg::flag(width_trials_control, false, EnvFlagMatch::exact),
-                      fast && !hip && cuda_fixed_grouped_requested());
+                      cuda_fixed_bound);
     }
 
     [[nodiscard]] constexpr bool cuda_fast() const noexcept { return fixed_fast && !hip; }
@@ -66,7 +124,7 @@ struct ResidentArithmeticPolicy {
         return {};
     }
 
-    // STRIX_CUDA_FAST_GROUPED_MOE=1 binds the fixed image into the resolution itself, once, before anything reads it:
+    // STRIX_CUDA_FAST_GROUPED_MOE (1, or unset in a winning regime) binds the fixed image into the resolution itself, once, before anything reads it:
     // the entry then holds `all`, so the profile receipt, the configuration receipt, every later binding (strix-serve,
     // the command line, the decode-step gate) and the profile fingerprint name one MoE identity. An explicit 0 (the
     // environment, or the step plan's STEP_MOE=0 control), TURBO, an explicit 1 under STRIX_FAST_WIDTH_TRIALS=1 and
@@ -81,17 +139,17 @@ struct ResidentArithmeticPolicy {
         const std::string requested = text.empty() ? std::string("fast-default") : std::string(text);
         if (!route_ok) {
             profile::record_decline({setting, requested, entry->value, profile::DeclineOrigin::conflict, "CUDA FAST",
-                "STRIX_CUDA_FAST_GROUPED_MOE=1: the route has a MoE override (route prune, grouped or integer decode)"},
+                "STRIX_CUDA_FAST_GROUPED_MOE: the route has a MoE override (route prune, grouped or integer decode)"},
                 out);
             return false;
         }
         profile::record_decline({setting, requested, std::string(lowprec::kCudaFixedGroupedBf16DecodeIdentity),
             profile::DeclineOrigin::backend, "CUDA FAST",
-            "STRIX_CUDA_FAST_GROUPED_MOE=1 binds one width-independent grouped image"}, out);
+            "STRIX_CUDA_FAST_GROUPED_MOE binds one width-independent grouped image"}, out);
         entry->value = std::string(lowprec::kCudaFixedGroupedBf16Value);
         entry->requested = entry->value;  // bound, not declined (entry_declined)
         if (text.empty()) entry->status = profile::Status::set;
-        entry->reason = "STRIX_CUDA_FAST_GROUPED_MOE=1 (" + requested + "): one width-independent grouped image";
+        entry->reason = "STRIX_CUDA_FAST_GROUPED_MOE (" + requested + "): one width-independent grouped image";
         return true;
     }
 

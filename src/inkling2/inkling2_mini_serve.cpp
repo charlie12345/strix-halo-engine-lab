@@ -141,9 +141,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
         return variant.id == kMiniPackedVariant;
     });
+    // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
+    const unsigned configured_lanes =
+        out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
     if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
-        const auto slots = out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
-        out.packed_decode_flag = out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", slots));
+        out.packed_decode_flag =
+            out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
         out.grouped_decode_flag = !out.packed_decode_flag;
     }
     if (resolved.backend == "hip" && out.packed_decode_flag && !named_packed) {
@@ -170,9 +173,16 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
-    // STRIX_CUDA_FAST_GROUPED_MOE=1 (CUDA FAST): the resolution holds `all` from here on (receipts, fingerprint, the
-    // cohort binding); the command line rewrites its resolution with the same function.
-    (void)mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda", out.grouped_decode_flag, std::cerr);
+    // STRIX_CUDA_FAST_GROUPED_MOE=1, or unset in a winning regime (CUDA FAST): the resolution holds `all` from here on
+    // (receipts, fingerprint, the cohort binding); the command line rewrites its resolution with the same function.
+    // The regime is the startup speculation decision (the same pure rule as below; the low-bit head arm, explicit
+    // only, may still decline speculation later: then the bound image stays, a receipt says so) and the lanes.
+    const bool regime_speculation =
+        !no_mtp && !session::speculation_environment_requested_off() &&
+        mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
+                                explicit_speculation.has_value(), mini_lowbit_turbo(resolution)).admitted;
+    out.cuda_fixed_grouped_bound = mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda",
+        out.grouped_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
     out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
     if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
@@ -231,6 +241,12 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.weight_options.lowbit_turbo = out.speculation_policy.lowbit;
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
+    using GroupedMode = serve::ResidentArithmeticPolicy::CudaFixedGroupedMode;
+    if (resolved.backend == "cuda" && out.tier == profile::Name::fast && out.speculation != regime_speculation &&
+        serve::ResidentArithmeticPolicy::cuda_fixed_grouped_mode() == GroupedMode::regime)
+        std::cerr << "strix-cuda-grouped-moe/v1 note: the MoE image was chosen for speculation="
+                  << (regime_speculation ? "on" : "off") << ", admitted speculation=" << (out.speculation ? "on" : "off")
+                  << " (the image stays: one identity per process)\n";
     out.probe_loss = mini_probe_loss(resolved.backend == "hip");
     mini_record_verify_rows_idle(mini_verify_rows(resolution), out.speculation, std::cerr);
     out.verify_rows = mini_speculation_verify_rows(mini_verify_rows(resolution), out.speculation);

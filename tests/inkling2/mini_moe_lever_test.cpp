@@ -241,10 +241,12 @@ struct FixedGroupedRun {
     std::string receipt;
 };
 
-FixedGroupedRun fixed_grouped_run(profile::Name tier, const char* grouped, bool on, bool trials, bool cuda,
-                                  bool grouped_flag) {
+// `on`: the switch text ("1" forced on, "0" forced off, nullptr unset: the regime decides the FAST default).
+FixedGroupedRun fixed_grouped_run(profile::Name tier, const char* grouped, const char* on, bool trials, bool cuda,
+                                  bool grouped_flag,
+                                  strix::serve::ResidentArithmeticPolicy::ServedMoeRegime regime = {}) {
     using Policy = strix::serve::ResidentArithmeticPolicy;
-    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, on ? std::optional<std::string>("1") : std::nullopt);
+    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, on ? std::optional<std::string>(on) : std::nullopt);
     strix::env_arms::set_env(Policy::width_trials_control, trials ? std::optional<std::string>("1") : std::nullopt);
     auto args = inputs(tier);
     args.env = [grouped](const char* key) -> const char* {
@@ -254,7 +256,7 @@ FixedGroupedRun fixed_grouped_run(profile::Name tier, const char* grouped, bool 
     out.resolution = profile::resolve(mini::kMiniProfile, args);
     out.before = out.resolution.fingerprint();
     std::ostringstream receipt;
-    out.bound = mini::mini_bind_cuda_fixed_grouped(out.resolution, cuda, grouped_flag, receipt);
+    out.bound = mini::mini_bind_cuda_fixed_grouped(out.resolution, cuda, grouped_flag, regime, receipt);
     out.receipt = receipt.str();
     return out;
 }
@@ -270,28 +272,28 @@ void test_cuda_fixed_grouped_resolution() {
     const auto trials_saved = saved(Policy::width_trials_control);
     const auto entry = [](const profile::Resolution& r) { return r.find(mini::kMiniWideGroupedMoe); };
 
-    auto def = fixed_grouped_run(profile::Name::fast, nullptr, true, false, true, false);
+    auto def = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, false);
     require(def.bound && mini::mini_cuda_fixed_grouped_moe(def.resolution) && mini::mini_wide_grouped_moe(def.resolution) &&
             def.resolution.fingerprint() != def.before && !profile::entry_declined(*entry(def.resolution)) &&
             def.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
             "FAST default + switch: the entry holds all, the fingerprint and a receipt name it");
-    auto one = fixed_grouped_run(profile::Name::fast, "1", true, false, true, false);
+    auto one = fixed_grouped_run(profile::Name::fast, "1", "1", false, true, false);
     require(one.bound && mini::mini_cuda_fixed_grouped_moe(one.resolution) &&
             entry(one.resolution)->status == profile::Status::explicit_env, "explicit 1 + switch: all, still explicit");
-    auto all = fixed_grouped_run(profile::Name::fast, "all", true, false, true, false);
+    auto all = fixed_grouped_run(profile::Name::fast, "all", "1", false, true, false);
     require(all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(), "explicit all is unchanged");
     // The controls: STEP_MOE=0 (the plan binds "0") / explicit 0, width trials with 1, TURBO, HIP and switch off keep
     // their entry and fingerprint.
-    const std::array controls{fixed_grouped_run(profile::Name::fast, "0", true, false, true, false),
-                              fixed_grouped_run(profile::Name::fast, "1", true, true, true, false),
-                              fixed_grouped_run(profile::Name::turbo, nullptr, true, false, true, false),
-                              fixed_grouped_run(profile::Name::fast, nullptr, true, false, false, false),
-                              fixed_grouped_run(profile::Name::fast, nullptr, false, false, true, false)};
+    const std::array controls{fixed_grouped_run(profile::Name::fast, "0", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::fast, "1", "1", true, true, false),
+                              fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, true, false),
+                              fixed_grouped_run(profile::Name::fast, nullptr, "1", false, false, false),
+                              fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false)};
     for (const auto& r : controls)
         require(!r.bound && !mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() == r.before,
                 "controls keep their entry");
     // A MoE route override (grouped decode flag) declines with a receipt.
-    auto routed = fixed_grouped_run(profile::Name::fast, nullptr, true, false, true, true);
+    auto routed = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, true);
     require(!routed.bound && routed.resolution.fingerprint() == routed.before &&
             routed.receipt.find("MoE override") != std::string::npos, "a route override declines with a receipt");
     // The command line keeps the rewritten entry (and only then): the same image as strix-serve.
@@ -299,6 +301,92 @@ void test_cuda_fixed_grouped_resolution() {
     require(mini::mini_cuda_fixed_grouped_moe(def.resolution), "the command line keeps the switch's all");
     mini::mini_cli_decline_served_route(all.resolution, false, false, false, false);
     require(!mini::mini_cuda_fixed_grouped_moe(all.resolution), "without the switch the command line still declines all");
+    strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, switch_saved);
+    strix::env_arms::set_env(Policy::width_trials_control, trials_saved);
+}
+
+// STRIX_CUDA_FAST_GROUPED_MOE unset: the FAST default is chosen once at startup from the served regime (admitted
+// speculation, configured lanes), never from the live width; explicit settings keep their switch-off meaning, a set
+// switch wins either way, and every rejected regime leaves the resolution and its fingerprint untouched.
+void test_cuda_fixed_grouped_regime() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    using Mode = Policy::CudaFixedGroupedMode;
+    const auto saved = [](const char* key) {
+        const char* raw = std::getenv(key);
+        return raw ? std::optional<std::string>(raw) : std::nullopt;
+    };
+    const auto switch_saved = saved(Policy::cuda_fixed_grouped_control);
+    const auto trials_saved = saved(Policy::width_trials_control);
+    strix::env_arms::set_env(Policy::width_trials_control, std::nullopt);
+    // The pure rule and the switch text.
+    static_assert(Policy::cuda_fixed_grouped_mode(nullptr) == Mode::regime);
+    static_assert(Policy::cuda_fixed_grouped_mode("") == Mode::regime);
+    static_assert(Policy::cuda_fixed_grouped_mode("1") == Mode::on);
+    static_assert(Policy::cuda_fixed_grouped_mode("0") == Mode::off);
+    static_assert(Policy::cuda_fixed_grouped_mode("yes") == Mode::off);
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 1U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 8U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 1U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 4U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins(
+        {.speculation = false, .lanes = Policy::kCudaFixedGroupedPlainMinLanes - 1U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = Policy::kCudaFixedGroupedPlainMinLanes}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 128U}));
+    static_assert(Policy::cuda_fixed_grouped_requested(Mode::on, {.speculation = false, .lanes = 1U}));
+    static_assert(!Policy::cuda_fixed_grouped_requested(Mode::off, {.speculation = true, .lanes = 128U}));
+
+    const Policy::ServedMoeRegime spec_c1{.speculation = true, .lanes = 1U};
+    const Policy::ServedMoeRegime plain_c4{.speculation = false, .lanes = 4U};
+    const Policy::ServedMoeRegime plain_c64{.speculation = false, .lanes = 64U};
+    // Unset + winning regime: the FAST default binds the fixed image, a receipt names the regime and the image.
+    for (const auto& regime : {spec_c1, plain_c64}) {
+        auto r = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, regime);
+        require(r.bound && mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() != r.before &&
+                    r.receipt.find("strix-cuda-grouped-moe/v1 mode=regime") != std::string::npos &&
+                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
+                "unset switch, winning regime: the FAST default binds the fixed image with a receipt");
+        require(Policy::bound(profile::Name::fast, false, r.bound).cuda_fixed_grouped,
+                "the bound fact is the policy's fixed-image fact (dense bands then decline)");
+    }
+    // Unset + losing regime: packed R1, the resolution and fingerprint unchanged, the receipt says packed-r1.
+    auto lose = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, plain_c4);
+    require(!lose.bound && !mini::mini_cuda_fixed_grouped_moe(lose.resolution) &&
+                lose.resolution.fingerprint() == lose.before &&
+                lose.receipt.find("choice=packed-r1") != std::string::npos,
+            "unset switch, losing regime: packed R1, fingerprint unchanged");
+    require(!Policy::bound(profile::Name::fast, false, lose.bound).cuda_fixed_grouped, "losing regime: no fixed fact");
+    // A set switch wins over the regime in both directions.
+    auto forced_on = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, false, plain_c4);
+    require(forced_on.bound && mini::mini_cuda_fixed_grouped_moe(forced_on.resolution) &&
+                forced_on.receipt.find("mode=forced-on") != std::string::npos,
+            "switch 1 binds in a losing regime");
+    auto forced_off = fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false, spec_c1);
+    require(!forced_off.bound && forced_off.resolution.fingerprint() == forced_off.before &&
+                forced_off.receipt.find("mode=forced-off") != std::string::npos,
+            "switch 0 keeps packed in a winning regime");
+    // Explicit settings keep their switch-off meaning under the regime: 1 (33-row form) and 0 unchanged, all stays all
+    // without the policy fact (the command line still declines it).
+    for (const char* text : {"1", "0"}) {
+        auto r = fixed_grouped_run(profile::Name::fast, text, nullptr, false, true, false, spec_c1);
+        require(!r.bound && r.resolution.fingerprint() == r.before && r.receipt.empty(),
+                "explicit settings are not rebound by the regime");
+    }
+    auto all = fixed_grouped_run(profile::Name::fast, "all", nullptr, false, true, false, spec_c1);
+    require(!all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(),
+            "explicit all under the regime: unchanged, no policy fact");
+    // EXACT, TURBO and HIP never bind, whatever the regime; no receipt.
+    const std::array others{fixed_grouped_run(profile::Name::standard, nullptr, nullptr, false, true, false, spec_c1),
+                            fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, plain_c64),
+                            fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, false, false, spec_c1)};
+    for (const auto& r : others)
+        require(!r.bound && r.resolution.fingerprint() == r.before && r.receipt.empty(),
+                "EXACT / TURBO / HIP: the regime binds nothing");
+    // A MoE route override still declines with its receipt.
+    auto routed = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, true, spec_c1);
+    require(!routed.bound && routed.resolution.fingerprint() == routed.before &&
+                routed.receipt.find("MoE override") != std::string::npos,
+            "route override declines under the regime");
     strix::env_arms::set_env(Policy::cuda_fixed_grouped_control, switch_saved);
     strix::env_arms::set_env(Policy::width_trials_control, trials_saved);
 }
@@ -1998,6 +2086,7 @@ int main() {
         test_row();
         test_wide_grouped_decode();
         test_cuda_fixed_grouped_switch();
+        test_cuda_fixed_grouped_regime();
         test_cuda_fixed_grouped_resolution();
         test_fixed_grouped_row_widths();
     test_hip_grouped_fp16();

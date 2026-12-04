@@ -90,6 +90,10 @@ struct CohortGroup {
     std::uint32_t offset = 0;      // first row in the flat token/output spans
     CohortOutput output = CohortOutput::scores;
     std::uint32_t live_lanes = 0;  // optional scheduler width for a standalone verify; 0 = unavailable
+    // A kept prompt window (CohortConfig::mixed_windows). A backend with a mixed pass runs every verify that carries
+    // one through that pass, alone or beside decode rows, so the prompt's rows take one arithmetic route whatever
+    // the traffic around them (served, alone, one-row tail and KV replay alike).
+    bool prompt_window = false;
 };
 
 // One member of a grouped prompt pass: `tokens` appended to `lane` as prefill(lane, tokens, first) would.
@@ -1110,6 +1114,12 @@ public:
     [[nodiscard]] std::uint64_t window_pieces() const noexcept { return window_pieces_; }
     [[nodiscard]] std::uint64_t window_merged_steps() const noexcept { return window_merged_; }
     [[nodiscard]] std::uint64_t window_alone_steps() const noexcept { return window_alone_; }
+    // Window steps whose round also carried draft rows; steps that held drafts while a window waited (a prefill-route
+    // prompt); merged plans that granted no window (served alone instead); merged failures retried without windows.
+    [[nodiscard]] std::uint64_t window_drafted_steps() const noexcept { return window_drafted_; }
+    [[nodiscard]] std::uint64_t window_held_steps() const noexcept { return window_held_; }
+    [[nodiscard]] std::uint64_t window_nofit_steps() const noexcept { return window_nofit_; }
+    [[nodiscard]] std::uint64_t window_retries() const noexcept { return window_retried_; }
     [[nodiscard]] const MixedWindowPolicy& prompt_windows() const noexcept { return prompt_windows_; }
     [[nodiscard]] std::uint64_t burst_retries() const noexcept { return burst_retries_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
@@ -1207,6 +1217,7 @@ private:
     bool burst_narrow_ = false;
     MixedWindowPolicy prompt_windows_{};  // resolved at load (window_rows 0 = off)
     std::uint64_t window_rows_ = 0U, window_pieces_ = 0U, window_merged_ = 0U, window_alone_ = 0U;
+    std::uint64_t window_drafted_ = 0U, window_held_ = 0U, window_nofit_ = 0U, window_retried_ = 0U;
     std::uint64_t burst_retries_ = 0U;
 
     struct WeightTurn {

@@ -662,6 +662,8 @@ public:
             if constexpr (!kStageWholeRound) {
                 const bool lone_window = kWindows && groups.size() == 1U;
                 mixed = !lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; });
+                // A prompt window always takes the mixed pass (its route never depends on the lanes beside it).
+                mixed = mixed || std::ranges::any_of(groups, &CohortGroup::prompt_window);
             }
             if constexpr (kSelectiveMixedScores) {
                 mixed = mixed || (decoder_->mixed_slot_scores_supported() &&

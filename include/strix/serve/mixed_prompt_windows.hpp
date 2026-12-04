@@ -26,6 +26,9 @@ struct MixedWindowPolicy {
         const std::uint64_t end = std::min<std::uint64_t>(total, (read / window_rows + 1U) * window_rows);
         return static_cast<std::uint32_t>(end - read);
     }
+    // Whether a prompt still to be served holds a deterministic round's drafts. A window-route prompt rides the drafted
+    // forward (the running rows are bought first, the window takes the rest), so only a prefill-route prompt holds.
+    [[nodiscard]] constexpr bool holds_drafts(bool window_route) const noexcept { return !enabled() || !window_route; }
     // Rows the row planner leaves unbought while a prompt waits, so sustained draft demand cannot starve it: one
     // window, and only when every running lane still keeps its pending row.
     [[nodiscard]] constexpr std::uint32_t reserve(bool waiting, std::uint32_t budget, std::uint32_t running) const noexcept {

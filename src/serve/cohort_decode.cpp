@@ -1021,7 +1021,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
             : config_.uniform_verify_windows ? "uniform-verify-windows"
             : config_.lane_home != nullptr ? "lane-home"
             : backend_.live_decode_weight_routes() ? "live-decode-weight-routes"
-            : paged_prefix_home_ != nullptr ? "paged-prefix-cache"
+            // EXACT: the window route replaces the prefill program; without a bitwise receipt it stays declined.
+            : config_.exact_schedule ? "exact-route"
             : "certified-windows";
         const bool on = std::string_view(reason) == "certified-windows";
         if (on) {
@@ -1178,9 +1179,12 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 CohortDecoder::~CohortDecoder() {
     // The lever's activity receipt (prompt windows): rows and pieces served, merged into a decode verify or alone.
     if (prompt_windows_.enabled())
-        std::fprintf(stderr, "strix-mixed-windows/v1 summary rows=%llu pieces=%llu merged_steps=%llu alone_steps=%llu\n",
+        std::fprintf(stderr, "strix-mixed-windows/v1 summary rows=%llu pieces=%llu merged_steps=%llu alone_steps=%llu "
+                             "drafted_steps=%llu held_steps=%llu nofit_steps=%llu retried=%llu\n",
                      static_cast<unsigned long long>(window_rows_), static_cast<unsigned long long>(window_pieces_),
-                     static_cast<unsigned long long>(window_merged_), static_cast<unsigned long long>(window_alone_));
+                     static_cast<unsigned long long>(window_merged_), static_cast<unsigned long long>(window_alone_),
+                     static_cast<unsigned long long>(window_drafted_), static_cast<unsigned long long>(window_held_),
+                     static_cast<unsigned long long>(window_nofit_), static_cast<unsigned long long>(window_retried_));
 }
 
 bool CohortDecoder::frozen_round_work_table() const {
@@ -1672,7 +1676,7 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         // The producer uses its ordinary prefill plan. If it passes the
         // checkpoint in a larger pass, the follower is released cold.
         for (const auto& lane : lanes_) {
-            if (!lane || lane->prompt_left() == 0U || lane->prompt_read >= config_.prompt_slice) continue;
+            if (!lane || lane->windowed || lane->prompt_left() == 0U || lane->prompt_read >= config_.prompt_slice) continue;
             if (paged_prefix_home_->common_checkpoint(request, lane->request) != 0U)
                 return !paged_prefix_home_->has_paged_prefix(request);
         }
@@ -1779,11 +1783,19 @@ void CohortDecoder::recompute_lane(std::uint32_t slot, Lane& lane) {
             if (rows == 0U) throw std::logic_error("cohort decoder: prompt window replay past the prompt");
             if (position == 0U && !backend_.begin_prompt_window(slot))
                 throw std::runtime_error("cohort decoder: the backend declined a prompt window replay");
-            const CohortGroup group{slot, rows, false, lane.order + 1U, position, 0U, CohortOutput::greedy, 0U};
+            const CohortGroup group{slot, rows, false, lane.order + 1U, position, 0U, CohortOutput::greedy, 0U, true};
             picks.assign(rows, 0U);
             backend_.verify(std::span(&group, 1U), prompt.subspan(position, rows), picks);
-            backend_.commit(std::span(&rows, 1U));
             last = picks.back();
+            if (backend_.selected_commit_pending()) {
+                // A staged backend's next input: the next prompt row, or the first id the lane already delivered.
+                const bool last_piece = position + rows == prompt.size();
+                const std::uint32_t terminal = !last_piece ? prompt[position + rows]
+                    : lane.result.ids.empty() ? last : lane.result.ids.front();
+                backend_.commit_selected(std::span(&rows, 1U), std::span(&terminal, 1U));
+            } else {
+                backend_.commit(std::span(&rows, 1U));
+            }
             position += rows;
         }
         if (position != lane.prompt_read)
@@ -2128,7 +2140,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (paged_prefix_home_) {
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             auto* lane = lanes_[i].get();
-            if (!lane || lane->position != lane->prompt_read || lane->prompt_read <= lane->prompt_start ||
+            if (!lane || lane->windowed || lane->position != lane->prompt_read || lane->prompt_read <= lane->prompt_start ||
                 lane->prefix_checked_at == lane->prompt_read) continue;
             lane->prefix_checked_at = lane->prompt_read;
             paged_prefix_home_->prefill_checkpoint(static_cast<std::uint32_t>(i), lane->request,
@@ -3044,9 +3056,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // burst can draft immediately.
     // Admission first holds every draft path, not only the batched round.
     const bool admission_first = round_proposer && config_.admission_first_drafts;
+    // A prompt served by windows rides the drafted forward itself (running rows first, the window fills the rest), so
+    // it never holds the other lanes' drafts; only a prompt that takes the prefill program does.
     const bool hold_round_drafts = round_proposer && !planned_wide &&
-        (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) && (external_queued != 0U || !waiting_.empty() ||
-            std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; }));
+        (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) &&
+        ((external_queued != 0U && !prompt_windows_.enabled()) ||
+            std::ranges::any_of(waiting_, [&](const Waiting& w) {
+                return prompt_windows_.holds_drafts(prompt_windows_.routes(w.request.prompt.size()));
+            }) ||
+            std::ranges::any_of(lanes_, [&](const auto& lane) {
+                return lane && lane->prompt_left() != 0U && prompt_windows_.holds_drafts(lane->windowed);
+            }));
+    if (windows_waiting && hold_round_drafts) ++window_held_;
     const bool adaptive_geometry = !draft_regime_refused && !hold_round_drafts && config_.adaptive_draft_depth &&
         !step_scratch_->startup_pricing &&
         !any_ride && !config_.uniform_verify_windows &&
@@ -3344,7 +3365,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (g.first && !backend_.begin_prompt_window(g.lane))
                 throw std::logic_error("cohort decoder: the backend declined a prompt window it certified");
             groups.push_back({g.lane, g.rows, false, l.order + 1U, l.position, static_cast<std::uint32_t>(tokens.size()),
-                              CohortOutput::greedy, 0U});
+                              CohortOutput::greedy, 0U, true});
             const auto prompt = std::span<const std::uint32_t>(l.request.prompt).subspan(
                 static_cast<std::size_t>(l.prompt_read), g.rows);
             tokens.insert(tokens.end(), prompt.begin(), prompt.end());
@@ -3380,7 +3401,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     // The windows in a verify of their own: no lane decodes this step, or its round cannot carry kept windows
     // (device-proposed drafts). Same pieces and bits as merged ones. A backend failure fails the windows' lanes only.
+    double windows_alone_ms = 0.0;   // walls of the alone window verifies of this step (never decode time)
+    bool windows_alone_done = false;
     const auto serve_windows_alone = [&] {
+        windows_alone_done = true;
         const auto room = std::min<std::uint64_t>(backend_.max_round_verify_rows(), step_token_cap);
         if (plan_windows(room, backend_.lanes()) == 0U) return;
         wnd.groups.clear();
@@ -3409,18 +3433,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 throw;
             }
             fail();
+            windows_alone_ms += now_ms() - w0;
             return;
         }
         const double ms = now_ms() - w0;
         prompt_ms += ms;
         prompt_ms_ += ms;
+        windows_alone_ms += ms;
         ++window_alone_;
         advance_windows(wnd.top, 0U, w0, ms);
         wnd.grants.clear();
     };
 
+    // A planned wide round keeps its padded bucket for the decode lanes: the step's windows run first, alone, outside
+    // the round's wall (as the prefill program did), so the wide prices and the windows' bits are both unchanged.
+    if (windows_waiting && planned_wide && !decode_ids.empty()) serve_windows_alone();
     // 3. Decode round: every decoding lane holds its certain row; draft rows are bought by plan_rows.
     const double t0 = now_ms();
+    const double alone_before_round_ms = windows_alone_ms;
+    const bool alone_before_round = windows_alone_done;
     auto& run = round.run;
     run.clear();
     for (const auto id : decode_ids) run.push_back(lanes_[id].get());
@@ -3554,7 +3585,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             return;
         }
     }
-    if (run.empty() && windows_waiting) serve_windows_alone();
+    if (run.empty() && windows_waiting && !windows_alone_done) serve_windows_alone();
     if (run.empty()) {
         end_lane_select(spec_ms);
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
@@ -4070,8 +4101,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     // Managed drafts run after admission and return before the target starts.
     // The resident path can produce draft inputs inside the verify graph.
+    const bool windows_to_merge = windows_waiting && !windows_alone_done && !wide_round;
     const bool resident_drafts = (!model_round || wide_round) && dynamic_depth_available && config_.device_greedy_prefix &&
-        n > 1U && !proposals.empty() &&
+        n > 1U && !proposals.empty() && !windows_to_merge &&
         !co_forward && !block_offers && resident_round_inputs_enabled() &&
         resident_round_fits(rooms, physical) &&
         (!has_sampler || wide_round || (backend_.supports_resident_sampled() && backend_.samples_windows_in_round() &&
@@ -4289,7 +4321,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     RowLimits row_limits;
     // RUNNING first, but one window stays unbought while a prompt waits (no starvation under draft demand).
-    const bool merge_windows = windows_waiting && !resident_drafts && riders.empty();
+    const bool merge_windows = windows_to_merge && !resident_drafts && riders.empty();
     row_limits.rows_per_forward = verify_budget - prompt_windows_.reserve(merge_windows, verify_budget,
                                                                           static_cast<std::uint32_t>(n));
     if (!adaptive && !dynamic_depth && config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
@@ -4337,15 +4369,23 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // WAITING fills the rest of the same forward: the verify budget left after the running rows.
     const std::size_t window_base = tokens.size();
-    if (windows_waiting && !merge_windows) serve_windows_alone();
+    bool windows_merged = false;
     if (merge_windows) {
         const auto round_rows = std::min<std::uint64_t>(verify_budget, step_token_cap);
         const std::uint64_t lanes_left = backend_.lanes() > n ? backend_.lanes() - n : 0U;
         if (round_rows > tokens.size() && plan_windows(round_rows - tokens.size(), lanes_left) != 0U) {
+            const bool round_drafted = window_base > n;
             stage_windows(groups, tokens);
             ++window_merged_;
+            windows_merged = true;
+            if (round_drafted) ++window_drafted_;
+        } else {
+            ++window_nofit_;  // the running rows left no window: progress comes from an alone verify
         }
     }
+    // Every waiting window advances every step: alone when it could not ride the round (no spare rows, a wide or
+    // resident round, a rider forward). Its wall is prompt time, subtracted from the round below.
+    if (windows_waiting && !windows_merged && !windows_alone_done) serve_windows_alone();
     if (co_forward && fill_after_verify) {
         limits.decode_rows = static_cast<std::uint32_t>(tokens.size());
         limits.prompt_row_budget = fwd.rows;
@@ -4456,8 +4496,30 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 backend_.verify_with_prompts(riders, groups, tokens, top);
             }
         };
-        if (round.lookahead.empty()) forward();
-        else backend_.with_decode_overlap(overlap, std::ref(forward));
+        if (round.lookahead.empty()) {
+            try {
+                forward();
+            } catch (const std::logic_error&) {
+                throw;
+            } catch (const std::exception& ex) {
+                if (wnd.grants.empty()) throw;
+                // The windows are this forward's new demand (fresh pages, reset lanes): they fail alone, as a failed
+                // prefill would, and the running lanes retry their own rows once.
+                cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
+                wnd.failed.clear();
+                for (const auto& g : wnd.grants) wnd.failed.push_back(lanes_[g.lane].get());
+                wnd.grants.clear();
+                groups.resize(n);
+                tokens.resize(window_base);
+                top.assign(tokens.size(), 0U);
+                device_prefixes = false;
+                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+                ++window_retried_;
+                forward();
+            }
+        } else {
+            backend_.with_decode_overlap(overlap, std::ref(forward));
+        }
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
         if (timing) {
@@ -4787,17 +4849,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     for (auto& selection_receipt : receipts)
         if (selection_receipt) selection_receipt->publish();  // the model prefix is committed: the selection state follows it
-    const double decode_ms = now_ms() - t0;
+    const double decode_ms = now_ms() - t0 - (windows_alone_ms - alone_before_round_ms);
+    // A round beside prompt windows (merged rows, or an alone window verify inside its wall) is no price sample.
+    const bool window_step = windows_merged || (windows_alone_done && !alone_before_round);
     decode_ms_ += decode_ms;
     ++decode_passes_;
     std::uint32_t total_rows = 0;
     for (std::size_t k = 0; k < n; ++k) total_rows += groups[k].rows;
     rows_ += total_rows;
     // the forward's rows: its prompt rows (riders or merged windows) are priced as rows (the row cost fit)
-    total_rows += rider_rows + static_cast<std::uint32_t>(tokens.size() - window_base);
+    const auto window_round_rows = static_cast<std::uint32_t>(tokens.size() - window_base);
+    total_rows += rider_rows + window_round_rows;
     // A round that captured a graph prices the capture, not the rows (mixed_why): out of the row fit and the regime walls.
     const bool captured = riders.empty() && work.captures != 0U;
-    const bool drafted = total_rows > static_cast<std::uint32_t>(n);
+    const bool drafted = total_rows - window_round_rows > static_cast<std::uint32_t>(n);
     const double target_ms = std::max(0.0, decode_ms - proposal_ms);
     if (round.wide_verify.rows != 0U && n + spec_lanes >= 2U) {
         const auto* reason = spec_lanes != 0U ? "plain:split" :
@@ -4820,14 +4885,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (wide_round && draft_cap != 0U && !padded_replay)
         for (std::size_t k = 0; k < n; ++k) run[k]->wide_warm = false;
     if (wide_round && !startup_trial) {
-        const bool clean = !captured && !captured_draft && riders.empty() && prompt_rows == 0U;
-        const bool drafted = draft_cap != 0U;
-        round.wide_live[{wide_context, width}].observe_round(drafted, decode_ms, clean &&
-            (!drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
+        const bool clean = !captured && !captured_draft && riders.empty() && prompt_rows == 0U && !window_step;
+        const bool wide_drafted = draft_cap != 0U;
+        round.wide_live[{wide_context, width}].observe_round(wide_drafted, decode_ms, clean &&
+            (!wide_drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
     }
     if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
         startup_trial->wide_ready = true;
-    if (startup_trial && width == startup_trial->width && prompt_rows == 0U && riders.empty() && !captured &&
+    if (startup_trial && width == startup_trial->width && prompt_rows == 0U && riders.empty() && !captured && !window_step &&
         (!startup_trial->work_pricing || (work.physical_rows >= total_rows && work.passes != 0U)) &&
         !captured_draft && (!wide_round || startup_trial->depth == 0U ||
             (padded_replay && work.replays != 0U && !work.round_frontier_miss)) &&
@@ -4838,7 +4903,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             work.physical_rows != 0U ? work.physical_rows : total_rows, std::max(work.passes, 1U),
             wide_round ? wide_context : startup_context_band, decode_ms, receipt.draft_ms, receipt.verify_ms, resident_drafts};
     }
-    if (startup_cost && !wide_round && config_.learn_cost && !captured && !captured_draft &&
+    if (startup_cost && !wide_round && config_.learn_cost && !captured && !captured_draft && !window_step &&
         std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
         // fewer rows. Learn only already calibrated arms; no blind probes.
@@ -4847,13 +4912,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // Managed depths price recurring work after graph capture. A declined
     // offer still costs its draft attempt and commits only the plain anchors.
-    if (measured_width && measured_depth && !captured_draft && prompt_rows == 0U && riders.empty() &&
+    if (measured_width && measured_depth && !captured_draft && prompt_rows == 0U && riders.empty() && !window_step &&
         std::ranges::find(keep, 0U) == keep.end()) {
         const double committed = std::accumulate(keep.begin(), keep.end(), 0.0);
         measured_width->observe(*measured_depth, width, measured_choice, decode_ms,
                                 committed, receipt.draft_ms, captured);
     }
-    if (round_work && drafted && prompt_rows == 0U &&
+    if (round_work && drafted && prompt_rows == 0U && !window_step &&
         total_rows - width == measured_choice.shape.draft_rows && std::ranges::find(keep, 0U) == keep.end()) {
         const auto committed = std::accumulate(keep.begin(), keep.end(), 0U);
         round_work->observe(measured_choice.shape, committed - width, work.passes, work.physical_rows);
@@ -4862,7 +4927,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A settled unpriced depth needs no more observations.
     if (depth_policy && (priced_depth || !depth_policy->settled()) &&
         (!captured || (priced_depth && draft_cap != 0U)) &&
-        prompt_rows == 0U && riders.empty() && std::ranges::find(keep, 0U) == keep.end() &&
+        prompt_rows == 0U && riders.empty() && !window_step && std::ranges::find(keep, 0U) == keep.end() &&
         (priced_depth || draft_cap == 0U || std::ranges::any_of(rooms, [](auto room) { return room != 0U; }))) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), 0.0) - static_cast<double>(n);
         depth_policy->observe(draft_cap, accepted / static_cast<double>(n), decode_ms);
@@ -4891,17 +4956,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         round_work ? "work-prior" : "wall",
                      work.physical_rows, calibrated_round ? band->verify_row_ms : 0.0);
     }
-    if (!co_forward && !captured && (!price_mixed || sample_mixed) &&
+    if (!co_forward && !captured && !window_step && (!price_mixed || sample_mixed) &&
         (!(config_.price_mixed_rows || adaptive) || (riders.empty() && !drafted)))
         observe_cost(total_rows, static_cast<std::uint32_t>(n), target_ms);
-    if (mixed_costs && prompt_rows == 0U && !captured) {
+    if (mixed_costs && prompt_rows == 0U && !captured && !window_step) {
         ++mixed_costs->rounds;
         if (sample_mixed && !resident_drafts) {
             mixed_costs->observe(total_rows, width, target_ms);
             if (sample_proposal) mixed_costs->observe_proposal(proposal_ms);
         }
     }
-    if (regime != nullptr && riders.empty() && !captured) {
+    if (regime != nullptr && riders.empty() && !captured && !window_step) {
         const double per_lane = target_ms / static_cast<double>(n);
         if (!price_mixed) {
             double& ema = drafted ? regime->drafted_ms : regime->plain_ms;
@@ -4923,7 +4988,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // rows is priced without them (the fitted row cost per draft row): a prompt arriving raises the live lanes and the
     // next round runs under the by-live draft cap, so a lone lane's long window must not shrink the next prompt's
     // grant. A round without drafts is recorded as measured, as in a cohort that never drafts.
-    const std::uint32_t draft_rows = total_rows - static_cast<std::uint32_t>(n);
+    const std::uint32_t draft_rows = total_rows - window_round_rows - static_cast<std::uint32_t>(n);
     if (!co_forward) last_decode_ms_ = price_mixed ? (drafted || !sample_mixed ? row_cost.fixed_ms : target_ms) : draft_rows == 0U
         ? decode_ms
         : std::max(0.0, decode_ms - static_cast<double>(draft_rows) *

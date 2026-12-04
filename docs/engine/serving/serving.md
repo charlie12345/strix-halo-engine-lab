@@ -301,7 +301,19 @@ forward, and no running lane waits for a separate prompt pass. The route is
 chosen per prompt, never by load. It replaces the phase-program co-forward
 when both are requested. The load line `strix-mixed-windows/v1` states the
 window, the row limit and the reason; a summary line at exit counts the rows,
-pieces and merged and standalone steps.
+pieces, merged and standalone steps, merged steps that also carried drafts,
+steps that held drafts, steps with no spare window and failed merged forwards.
+
+A window prompt never holds the other lanes' drafts. Every waiting window
+advances every step: in the decode forward when the running rows leave room,
+otherwise in a verify of its own (also before a wide round, whose padded
+bucket carries decode lanes only); that verify is timed as prompt work, and
+no cost learner samples a round that carried windows. Every window verify,
+alone, merged or replayed after a KV preemption, takes the backend's mixed
+pass, so a prompt's rows have one arithmetic route. A merged forward that
+fails fails the window lanes only; the running lanes retry once. Window lanes
+neither read nor publish the paged prefix cache. EXACT declines the route
+(`reason=exact-route`).
 
 ## Replica routing
 

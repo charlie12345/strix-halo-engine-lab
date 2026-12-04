@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iostream>
 #include <set>
+#include <stdexcept>
 #include <span>
 #include <string>
 #include <utility>
@@ -78,6 +79,15 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(open_.empty(), "verify with an open window");
+        if (fail_mixed_ != 0U) {
+            const bool prompt_group = std::ranges::any_of(groups, [&](const CohortGroup& g) { return g.position < prompt_rows_; });
+            const bool decode_group = std::ranges::any_of(groups, [&](const CohortGroup& g) { return g.position >= prompt_rows_; });
+            if (prompt_group && decode_group) {
+                --fail_mixed_;
+                ++failed_forwards;
+                throw std::runtime_error("fake: out of KV pages");
+            }
+        }
         const auto before = decoding_;
         std::set<std::uint32_t> seen;
         std::size_t base = 0;
@@ -95,6 +105,8 @@ public:
                                                                 tokens.begin() + static_cast<std::ptrdiff_t>(base + g.rows))});
             if (g.position >= prompt_rows_) decoding_.at(g.lane) = 1;
             else ++prompts;
+            // a prompt row always carries the window flag (one arithmetic route), a decode row never does
+            if (g.prompt_window != (g.position < prompt_rows_)) ++route_mismatch;
             if (before.at(g.lane) != 0) ++present;
             base += g.rows;
         }
@@ -121,7 +133,8 @@ public:
     }
 
     std::uint64_t forwards = 0, prefills = 0, begins = 0, prefills_beside_decode = 0;
-    std::uint64_t forwards_missing_decoders = 0, mixed_forwards = 0;
+    std::uint64_t forwards_missing_decoders = 0, mixed_forwards = 0, route_mismatch = 0, failed_forwards = 0;
+    std::uint32_t fail_mixed_ = 0;
 
 private:
     std::uint32_t lanes_, rows_, window_rows_, vocab_, prompt_rows_;
@@ -139,6 +152,8 @@ void policy_unit() {
     check(p.piece(0U, 20U) == 8U && p.piece(8U, 20U) == 8U && p.piece(16U, 20U) == 4U && p.piece(20U, 20U) == 0U,
           "pieces end at multiples of the window from position 0");
     check(p.piece(3U, 20U) == 5U, "an unaligned read finishes its window first");
+    check(p.holds_drafts(false) && !p.holds_drafts(true) && off.holds_drafts(true),
+          "only a prefill-route prompt holds a deterministic round's drafts");
     check(p.reserve(false, 64U, 4U) == 0U && p.reserve(true, 64U, 4U) == 8U && p.reserve(true, 11U, 4U) == 0U,
           "one window reserved only while a prompt waits and every running row still fits");
 
@@ -159,13 +174,24 @@ void policy_unit() {
 struct Run {
     std::uint64_t forwards = 0, prefills = 0, begins = 0, beside = 0, missing = 0, mixed = 0;
     std::uint64_t window_rows = 0, pieces = 0, merged = 0, alone = 0;
+    std::uint64_t nofit = 0, retries = 0, failed = 0, route_mismatch = 0;
+    bool windows_on = false;
+};
+
+struct Options {
+    std::uint32_t rows = 32U;    // rows of a forward (the verify budget)
+    std::uint32_t window = 8U;   // the backend's per-lane window
+    std::uint32_t fail_mixed = 0U;  // merged forwards that fail (out of pages)
+    bool exact = false;          // EXACT tier schedule
 };
 
 // Two cold prompts, then two refills arriving while they decode (second wave, staggered by `gap` steps).
-Run staggered(bool windows, std::uint32_t prompt_rows, std::uint32_t gap, bool draft) {
+Run staggered(bool windows, std::uint32_t prompt_rows, std::uint32_t gap, bool draft, const Options& opt = {}) {
     const std::uint32_t vocab = 23U, lanes = 4U;
-    WindowBackend be(lanes, 32U, 8U, vocab, windows, prompt_rows);
+    WindowBackend be(lanes, opt.rows, opt.window, vocab, windows, prompt_rows);
+    be.fail_mixed_ = opt.fail_mixed;
     CohortConfig cfg;
+    cfg.exact_schedule = opt.exact;
     cfg.mixed_windows = windows;
     cfg.mixed_window_prompt_rows = 64U;
     cfg.context_draft = draft;
@@ -193,14 +219,20 @@ Run staggered(bool windows, std::uint32_t prompt_rows, std::uint32_t gap, bool d
             break;
         }
     }
+    std::uint64_t failed = 0U;
     for (const auto& r : dec.take_finished()) {
         const auto& q = reqs.at(static_cast<std::size_t>(r.id - 300U));
+        if (!r.error.empty() && opt.fail_mixed != 0U) {
+            ++failed;
+            continue;
+        }
         check(r.error.empty() && r.ids == solo(q, vocab),
               "ids == solo for request " + std::to_string(r.id) + (windows ? " (windows)" : " (off)"));
     }
     return {be.forwards, be.prefills, be.begins, be.prefills_beside_decode, be.forwards_missing_decoders,
             be.mixed_forwards, dec.window_rows(), dec.window_pieces(), dec.window_merged_steps(),
-            dec.window_alone_steps()};
+            dec.window_alone_steps(), dec.window_nofit_steps(), dec.window_retries(), failed, be.route_mismatch,
+            dec.prompt_windows().enabled()};
 }
 
 void windows_end_to_end() {
@@ -216,11 +248,45 @@ void windows_end_to_end() {
             check(on.alone == 3U, "on: only the cold pieces run alone (nothing decodes yet)" + tag);
             check(on.merged >= 3U && on.mixed >= 3U, "on: refill pieces ride in decode forwards" + tag);
             check(on.missing == 0U, "on: every decoding lane is in every forward" + tag);
+            check(on.route_mismatch == 0U, "on: every prompt row carries the window route flag, no decode row does" + tag);
             std::cout << "mixed windows" << tag << ": off forwards " << off.forwards << " prefills " << off.prefills
                       << " beside-decode " << off.beside << "; on forwards " << on.forwards << " merged " << on.merged
                       << " alone " << on.alone << '\n';
         }
     }
+}
+
+// The running rows leave fewer spare rows than a window (verify budget = 3 decoders + 1..3): the merged plan grants
+// nothing, and the windows still advance every step through an alone verify (no starvation; was: zero rows forever).
+void small_budget_never_starves() {
+    for (const std::uint32_t rows : {5U, 6U, 7U, 8U}) {
+        Options opt;
+        opt.rows = rows;
+        opt.window = 4U;
+        const Run on = staggered(true, 20U, 0U, false, opt);
+        const std::string tag = " rows " + std::to_string(rows);
+        check(on.window_rows == 4U * 20U && on.prefills == 0U, "small budget: every prompt served by windows" + tag);
+        if (rows < 7U) check(on.nofit >= 1U, "small budget: a no-fit step is served alone" + tag);
+        check(on.route_mismatch == 0U, "small budget: one route" + tag);
+    }
+}
+
+// A merged forward that runs out of pages fails the windows' lanes only; the decoding lanes retry their rows once and
+// finish with their solo ids (was: every lane of the forward failed).
+void merged_failure_fails_only_windows() {
+    Options opt;
+    opt.fail_mixed = 1U;
+    const Run on = staggered(true, 20U, 0U, false, opt);
+    check(on.retries == 1U, "merged failure: one retry without the windows");
+    check(on.failed >= 1U && on.failed <= 2U, "merged failure: only the window lanes of that forward fail");
+}
+
+// EXACT: the window route replaces the prefill program without a bitwise receipt, so the switch is declined in code.
+void exact_declines() {
+    Options opt;
+    opt.exact = true;
+    const Run on = staggered(true, 20U, 0U, false, opt);
+    check(!on.windows_on && on.pieces == 0U && on.prefills >= 4U, "EXACT: windows declined, prefill route");
 }
 
 void long_prompts_keep_prefill() {
@@ -234,6 +300,9 @@ int main() {
     policy_unit();
     windows_end_to_end();
     long_prompts_keep_prefill();
+    small_budget_never_starves();
+    merged_failure_fails_only_windows();
+    exact_declines();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

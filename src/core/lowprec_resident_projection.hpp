@@ -134,8 +134,7 @@ public:
         const weight::Slice& source, unsigned outputs, unsigned inputs, gpu::Stream stream, bool activation8 = false,
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
-        [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false) {
-        [[maybe_unused]] bool group_attention_rows = false,
+        [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false,
         [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;

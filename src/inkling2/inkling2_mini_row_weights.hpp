@@ -74,7 +74,7 @@ public:
                 ? w6_pack.find(full_name, *tensor, n, k) : std::nullopt;
             // W6 scale policy from the shared resolver (profile::apply_tensor_w6 -> weight::cuda_w6_post_scale).
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
-                                     attention_candidate, activation_policy, false, formats.w6_post_scale);
+                                     attention_candidate, activation_policy, false, false, formats.w6_post_scale);
             image->include_workspace(workspace_shape, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;

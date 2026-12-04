@@ -477,6 +477,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_convert_test.py")
         set_tests_properties(strix-qwen4-convert-tests PROPERTIES
             LABELS "cpu;qwen;tools" TIMEOUT 120 SKIP_RETURN_CODE 77)
+        add_test(NAME strix-qwen4-gate-capture-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_gate_capture_test.py")
+        set_tests_properties(strix-qwen4-gate-capture-tests PROPERTIES
+            LABELS "cpu;qwen;tools;gate" TIMEOUT 300 SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"

@@ -251,6 +251,10 @@ class Model:
         return o.reshape(T, nh * hd) @ self.w.get(p + "o_proj.weight").T
 
     # --- MoE --------------------------------------------------------------------------------------------------------
+    def on_route(self, pfx, ids, top):
+        """Router tap (tools/qwen4/gate_capture.py records / replays / nudges here); the reference itself: unchanged."""
+        return ids, top
+
     def moe(self, x, pfx):
         c = self.c
         m = pfx + "mlp."
@@ -259,6 +263,7 @@ class Model:
         prob = torch.softmax(logits, -1)
         top, ids = torch.topk(prob, c["num_experts_per_tok"], -1)
         top = top / top.sum(-1, keepdim=True)
+        ids, top = self.on_route(pfx, ids, top)
         out = torch.zeros_like(x)
         for e in torch.unique(ids).tolist():
             rows, slot = (ids == e).nonzero(as_tuple=True)

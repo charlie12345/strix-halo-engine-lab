@@ -2642,11 +2642,15 @@ void test_speculation_floor_guard() {
 // near parity does not suspend; a new (width, band) key inherits the nearest priced key.
 void test_speculation_floor_guard_traffic() {
     using Decision = SpeculationFloorGuard::Decision;
-    // Prefill in every round: no round can be sampled, so the guard never asks for plain (it used to forever).
+    // Prefill in every round: no round can be sampled, so the guard never asks for plain (it used to forever). The
+    // exit is bounded: kBlindFloorRounds floored rounds in a row, then a kSuspendRounds pause without a strike.
     SpeculationFloorGuard busy;
     unsigned probes = 0U;
     for (unsigned r = 0U; r < 1000U; ++r) probes += busy.decide(false) == Decision::plain_probe ? 1U : 0U;
-    check(probes == 0U && busy.floored_rounds() == 1000U, "guard: unsampled traffic floors, never plain");
+    check(probes == 0U && busy.blind_pauses() == 1U &&
+          busy.floored_rounds() == 1000U - SpeculationFloorGuard::kSuspendRounds &&
+          busy.suspended_rounds() == SpeculationFloorGuard::kSuspendRounds && busy.suspensions() == 0U,
+          "guard: unsampled traffic floors, never plain, with a bounded blind pause");
     // Past kPlainProbeRounds the probe waits for the first samplable round, then the floor resumes.
     check(busy.decide(true) == Decision::plain_probe, "guard: first samplable round probes");
     busy.observe_plain(10.0, 8.0, /*after_draft=*/true);
@@ -2668,8 +2672,8 @@ void test_speculation_floor_guard_traffic() {
         }
     }
     check(parity.suspensions() == 0U && !parity.suspended(), "guard: parity keeps the floor");
-    // Inheritance: C64 priced at band 1; C63 and C9 (visited briefly) draft at once; another band inherits too;
-    // with no priced key at all the first samplable round probes.
+    // Inheritance (permission only): C64 priced at band 1; C63 and C9 (visited briefly) draft at once; another band
+    // inherits too; with no priced key at all the first samplable round probes.
     std::map<SpeculationFloorKey, SpeculationFloorGuard> guards;
     check(speculation_floor_guard(guards, {.width = 64U, .band = 1U}).decide(true) == Decision::plain_probe,
           "guard map: the first key probes plain");
@@ -2678,6 +2682,12 @@ void test_speculation_floor_guard_traffic() {
     c64.observe_plain(10.0, 8.0);
     auto& c63 = speculation_floor_guard(guards, {.width = 63U, .band = 1U});
     check(c63.inherited() && c63.decide(true) == Decision::floor, "guard map: a new width drafts at once (inherited)");
+    check(c63.plain_samples() == 0U && c63.floor_samples() == 0U && c63.plain_ms_per_token() == 0.0,
+          "guard map: no rate and no sample count is inherited");
+    unsigned first_probe = 1U;
+    while (c63.decide(true) == Decision::floor && first_probe < 100U) ++first_probe;
+    check(first_probe <= SpeculationFloorGuard::kProvisionalProbeRounds,
+          "guard map: an inherited key asks its own first plain probe within kProvisionalProbeRounds");
     check(speculation_floor_guard(guards, {.width = 9U, .band = 1U}).decide(true) == Decision::floor,
           "guard map: a briefly visited width drafts at once");
     check(speculation_floor_guard(guards, {.width = 64U, .band = 3U}).decide(true) == Decision::floor,
@@ -2692,16 +2702,68 @@ void test_speculation_floor_guard_traffic() {
     check(lose.suspended() &&
           speculation_floor_guard(losing, {.width = 7U, .band = 0U}).decide(true) == Decision::suspended,
           "guard map: a new width inherits a running suspension");
-    // Nearest: same band first, then nearest width.
+    // A suspension is not handed over between widths more than 2x apart, and a suspended neighbour gives no
+    // permission: the far key probes plain first.
+    auto& far = speculation_floor_guard(losing, {.width = 32U, .band = 0U});
+    check(far.inherited() && !far.permitted() && !far.suspended() && far.decide(true) == Decision::plain_probe,
+          "guard map: no suspension across widths more than 2x apart");
+    // Nearest: same band first, then nearest width. The band-2 neighbour (C30) is suspended, the nearer width (C4,
+    // band 0) is not: C5 at band 2 takes C30 (no permission, and 30 > 2 x 5 so no suspension either).
     std::map<SpeculationFloorKey, SpeculationFloorGuard> by_band;
     auto& narrow = speculation_floor_guard(by_band, {.width = 4U, .band = 0U});
     narrow.observe_plain(1.0, 1.0);
     narrow.observe_plain(1.0, 1.0);
     auto& wide = speculation_floor_guard(by_band, {.width = 30U, .band = 2U});
-    wide.observe_plain(2.0, 1.0);
-    wide.observe_plain(2.0, 1.0);
-    check(speculation_floor_guard(by_band, {.width = 5U, .band = 2U}).plain_ms_per_token() == 2.0,
+    for (unsigned r = 0U; r < 100U && !wide.suspended(); ++r) {
+        if (wide.decide(true) == Decision::floor) wide.observe_floor(4.0, 1.0);
+        else wide.observe_plain(2.0, 1.0);
+    }
+    auto& c5 = speculation_floor_guard(by_band, {.width = 5U, .band = 2U});
+    check(wide.suspended() && c5.inherited() && !c5.permitted() && !c5.suspended(),
           "guard map: the same band wins over a nearer width");
+}
+
+// rf_spec3 review: ms per committed token depends on the width (plain 26.9 + 0.51 ms per row and round: C64 ~0.93,
+// C8 ~3.9, C2 ~14 ms/token), so a verdict judged against a neighbour's rates is wrong. Realistic rates per width.
+void test_speculation_floor_guard_widths() {
+    using Decision = SpeculationFloorGuard::Decision;
+    const auto plain_round = [](double w) { return 26.9 + 0.51 * w; };  // ms per plain round, w tokens committed
+    // Drives one key for `rounds` decisions; floored rounds take `floor_rate` ms per committed token.
+    const auto drive = [&](SpeculationFloorGuard& guard, double w, double floor_rate, unsigned rounds) {
+        for (unsigned r = 0U; r < rounds; ++r) {
+            const auto decision = guard.decide(true);
+            if (decision == Decision::floor) guard.observe_floor(floor_rate * 2.0 * w, 2.0 * w);
+            else if (decision == Decision::plain_probe) guard.observe_plain(plain_round(w), w);
+        }
+    };
+    // C64 -> C8 winning: C64 priced (plain 0.93, floor at parity 0.92); C8 floors at 2.5 ms/token against its own
+    // plain 3.9: must never suspend (with C64's rates it suspended after 3 rounds).
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> down;
+    auto& c64 = speculation_floor_guard(down, {.width = 64U, .band = 0U});
+    drive(c64, 64.0, 0.92, 200U);
+    check(c64.plain_samples() >= 2U && c64.suspensions() == 0U, "widths: C64 priced at parity");
+    auto& c8 = speculation_floor_guard(down, {.width = 8U, .band = 0U});
+    check(c8.inherited() && c8.permitted(), "widths: C8 inherits permission from C64");
+    drive(c8, 8.0, 2.5, 300U);
+    check(c8.suspensions() == 0U && !c8.suspended() && c8.plain_samples() >= 2U &&
+          c8.floored_rounds() > 250U, "widths: C64 -> C8 winning floor is never suspended");
+    // C2 -> C64 losing (admission ramp): C2 priced winning (plain 14, floor 10); C64 floors at 1.2 ms/token against
+    // its own plain 0.93 (+29 %): must suspend, judged on own samples within a short cell.
+    std::map<SpeculationFloorKey, SpeculationFloorGuard> up;
+    auto& c2 = speculation_floor_guard(up, {.width = 2U, .band = 0U});
+    drive(c2, 2.0, 10.0, 200U);
+    check(c2.plain_samples() >= 2U && c2.suspensions() == 0U, "widths: C2 priced winning");
+    auto& wide64 = speculation_floor_guard(up, {.width = 64U, .band = 0U});
+    check(wide64.inherited() && wide64.permitted(), "widths: C64 inherits permission from C2");
+    unsigned rounds = 0U;
+    while (!wide64.suspended() && rounds < 100U) {
+        drive(wide64, 64.0, 1.2, 1U);
+        ++rounds;
+    }
+    // own plain x2 (probe within 8 floored rounds each) + 8 floor samples + a 3-round losing streak.
+    check(wide64.suspended() && rounds <= 2U * (SpeculationFloorGuard::kProvisionalProbeRounds + 1U) +
+                                          SpeculationFloorGuard::kMinFloorSamples + SpeculationFloorGuard::kLossStreak,
+          "widths: C2 -> C64 losing floor suspends on own samples, within ~30 rounds");
 }
 
 // rf_spec2 (e): the served commit counters split full, taped and replayed prefixes.
@@ -2864,6 +2926,7 @@ int main() {
     test_speculation_floor_keeps_probe();
     test_speculation_floor_guard();
     test_speculation_floor_guard_traffic();
+    test_speculation_floor_guard_widths();
     test_staged_commit_counters();
     for (const unsigned capacity : {8U, 32U})
         for (const bool ragged : {false, true}) test_speculation_floor_startup_unquoted(capacity, ragged);

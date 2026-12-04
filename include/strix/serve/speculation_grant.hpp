@@ -110,17 +110,33 @@ public:
     static constexpr double kLossMargin = 1.05;               // floored ms/token above plain by more than 5 % loses
     static constexpr std::uint32_t kLossStreak = 3U;          // losing evaluations in a row before a suspension
 
+    static constexpr std::uint32_t kProvisionalProbeRounds = 8U; // inherited permission: own plain probe this soon
+    static constexpr std::uint32_t kBlindFloorRounds = 512U;  // floored rounds with no own plain sample before a pause
+
     // Called once for a round whose price chose plain while the floor could draft. `samplable`: the round can give a
     // plain sample (no prompt rows, riders or windows). A probe is never requested in a round that cannot be sampled.
+    // Without own plain samples the guard probes first, unless it inherited permission to floor: then it floors and
+    // asks its first own probe within kProvisionalProbeRounds floored rounds. Traffic that never gives a plain sample
+    // floors at most kBlindFloorRounds rounds in a row, then pauses the floor for kSuspendRounds (no strike).
     [[nodiscard]] Decision decide(bool samplable = true) noexcept {
         if (suspended_left_ != 0U) {
             --suspended_left_;
             ++suspended_rounds_;
             return Decision::suspended;
         }
-        if (samplable && (plain_.samples < kMinPlainSamples || floored_since_plain_ >= kPlainProbeRounds)) {
+        const std::uint32_t probe_after = plain_.samples >= kMinPlainSamples ? kPlainProbeRounds
+                                          : permitted_                     ? kProvisionalProbeRounds
+                                                                           : 0U;
+        if (samplable && floored_since_plain_ >= probe_after) {
             ++probe_rounds_;
             return Decision::plain_probe;
+        }
+        if (floored_since_plain_ >= kBlindFloorRounds) {
+            floored_since_plain_ = 0U;
+            suspended_left_ = kSuspendRounds - 1U;
+            ++suspended_rounds_;
+            ++blind_pauses_;
+            return Decision::suspended;
         }
         ++floored_rounds_;
         ++floored_since_plain_;
@@ -161,13 +177,17 @@ public:
         return true;
     }
 
-    // A key seen for the first time starts from the rates (and a running suspension) of a priced neighbour; its own
-    // counters start at zero and its own samples take over through the EMA.
-    void inherit(const SpeculationFloorGuard& nearest) noexcept {
-        plain_ = nearest.plain_;
-        floor_ = nearest.floor_;
-        suspended_left_ = nearest.suspended_left_;
-        strikes_ = nearest.strikes_;
+    // A key seen for the first time inherits only PERMISSION to floor from a priced neighbour that is not suspended:
+    // ms per committed token depends strongly on the width, so no rate and no sample count is copied; loss is judged
+    // on own samples only. A running suspension (and its strikes) carries over only between widths within 2x.
+    void inherit(const SpeculationFloorGuard& nearest, std::uint32_t nearest_width, std::uint32_t width) noexcept {
+        const auto lo = std::min(nearest_width, width), hi = std::max(nearest_width, width);
+        const bool close = hi <= 2U * std::uint64_t{lo};
+        if (close) {
+            suspended_left_ = nearest.suspended_left_;
+            strikes_ = nearest.strikes_;
+        }
+        permitted_ = nearest.suspended_left_ == 0U;
         inherited_ = true;
     }
 
@@ -182,6 +202,8 @@ public:
     [[nodiscard]] std::uint64_t suspensions() const noexcept { return suspensions_; }
     [[nodiscard]] std::uint64_t dropped_plain() const noexcept { return dropped_plain_; }
     [[nodiscard]] bool inherited() const noexcept { return inherited_; }
+    [[nodiscard]] bool permitted() const noexcept { return permitted_; }
+    [[nodiscard]] std::uint64_t blind_pauses() const noexcept { return blind_pauses_; }
 
 private:
     struct Rate {
@@ -198,8 +220,8 @@ private:
     Rate plain_, floor_;
     std::uint32_t floored_since_plain_ = 0U, suspended_left_ = 0U, strikes_ = 0U, losing_ = 0U;
     std::uint64_t floored_rounds_ = 0U, probe_rounds_ = 0U, suspended_rounds_ = 0U, suspensions_ = 0U;
-    std::uint64_t dropped_plain_ = 0U;
-    bool inherited_ = false;
+    std::uint64_t dropped_plain_ = 0U, blind_pauses_ = 0U;
+    bool inherited_ = false, permitted_ = false;
 };
 
 // Key of a floor guard: the live width and the context band (spec::context_bin of the longest lane). Ordered by
@@ -212,13 +234,15 @@ struct SpeculationFloorKey {
     }
 };
 
-// The guard of `key`; a new key inherits the nearest key that has plain samples (nearest band first, then nearest
-// width, the narrower on a tie). Without such a neighbour it starts empty (its first samplable rounds probe).
+// The guard of `key`; a new key inherits from the nearest key that has own plain samples (nearest band first, then
+// nearest width, the narrower on a tie). Without such a neighbour it starts empty (its first samplable rounds probe).
+// An inherited key has no own plain samples, so it is never a source itself until it has them (no key-to-key chain).
 template <class Map>
 [[nodiscard]] SpeculationFloorGuard& speculation_floor_guard(Map& guards, SpeculationFloorKey key) {
     const auto [slot, inserted] = guards.try_emplace(key);
     if (!inserted) return slot->second;
     const SpeculationFloorGuard* nearest = nullptr;
+    std::uint32_t nearest_width = 0U;
     std::uint64_t best = ~std::uint64_t{0};
     for (const auto& [other, guard] : guards) {
         if (&guard == &slot->second || guard.plain_samples() < SpeculationFloorGuard::kMinPlainSamples) continue;
@@ -228,9 +252,10 @@ template <class Map>
         if (distance < best) {
             best = distance;
             nearest = &guard;
+            nearest_width = other.width;
         }
     }
-    if (nearest) slot->second.inherit(*nearest);
+    if (nearest) slot->second.inherit(*nearest, nearest_width, key.width);
     return slot->second;
 }
 

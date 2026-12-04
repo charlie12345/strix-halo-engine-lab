@@ -600,9 +600,10 @@ std::string CohortDecoder::round_arms_receipt(std::uint32_t lanes) const {
 
 // strix-spec-commit/v1: served commit counters (staged_commit_counters.hpp) and the floor guards' decisions.
 constexpr std::uint64_t kSpecCommitReceiptSteps = 64U;
-static void print_spec_commit_receipt(std::uint64_t steps, const std::map<SpeculationFloorKey, SpeculationFloorGuard>& guards) {
+static void print_spec_commit_receipt(std::uint64_t steps, const std::map<SpeculationFloorKey, SpeculationFloorGuard>& guards,
+                                      bool per_key = false) {
     const auto& commits = ::strix::session::staged_commit_counters();
-    std::uint64_t floored = 0U, probes = 0U, suspended = 0U, suspensions = 0U, dropped = 0U, inherited = 0U;
+    std::uint64_t floored = 0U, probes = 0U, suspended = 0U, suspensions = 0U, dropped = 0U, inherited = 0U, blind = 0U;
     for (const auto& [key, guard] : guards) {
         floored += guard.floored_rounds();
         probes += guard.probe_rounds();
@@ -610,10 +611,21 @@ static void print_spec_commit_receipt(std::uint64_t steps, const std::map<Specul
         suspensions += guard.suspensions();
         dropped += guard.dropped_plain();
         inherited += guard.inherited() ? 1U : 0U;
+        blind += guard.blind_pauses();
+        // Per key (width x band) at shutdown: a ragged drain shows which widths were suspended or paused.
+        if (per_key)
+            std::fprintf(stderr, "strix-spec-floor-key/v1 width=%u band=%u floored=%llu probes=%llu suspended=%llu "
+                "suspensions=%llu blind_pauses=%llu plain_samples=%u floor_samples=%u inherited=%d permitted=%d\n",
+                key.width, key.band, static_cast<unsigned long long>(guard.floored_rounds()),
+                static_cast<unsigned long long>(guard.probe_rounds()),
+                static_cast<unsigned long long>(guard.suspended_rounds()),
+                static_cast<unsigned long long>(guard.suspensions()),
+                static_cast<unsigned long long>(guard.blind_pauses()), guard.plain_samples(), guard.floor_samples(),
+                guard.inherited() ? 1 : 0, guard.permitted() ? 1 : 0);
     }
     std::fprintf(stderr, "strix-spec-commit/v1 steps=%llu full=%llu taped=%llu replayed=%llu rejected=%llu "
         "resident_taped=%llu replay_host_ms=%.3f floored=%llu floor_probes=%llu floor_suspended=%llu suspensions=%llu "
-        "plain_dropped=%llu keys=%zu inherited=%llu\n",
+        "plain_dropped=%llu keys=%zu inherited=%llu blind_pauses=%llu\n",
         static_cast<unsigned long long>(steps),
         static_cast<unsigned long long>(commits.full.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(commits.taped.load(std::memory_order_relaxed)),
@@ -623,7 +635,8 @@ static void print_spec_commit_receipt(std::uint64_t steps, const std::map<Specul
         static_cast<double>(commits.replay_ns.load(std::memory_order_relaxed)) * 1.0e-6,
         static_cast<unsigned long long>(floored), static_cast<unsigned long long>(probes),
         static_cast<unsigned long long>(suspended), static_cast<unsigned long long>(suspensions),
-        static_cast<unsigned long long>(dropped), guards.size(), static_cast<unsigned long long>(inherited));
+        static_cast<unsigned long long>(dropped), guards.size(), static_cast<unsigned long long>(inherited),
+        static_cast<unsigned long long>(blind));
 }
 
 struct CohortDecoder::StepScratch {
@@ -1241,7 +1254,7 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 CohortDecoder::~CohortDecoder() {
     // The floor's commit receipt once more at shutdown (a short cell may never reach the periodic one).
     if (step_scratch_ && step_scratch_->speculation_floor && step_scratch_->floor_receipt_steps != 0U)
-        print_spec_commit_receipt(step_scratch_->floor_receipt_steps, step_scratch_->floor_guards);
+        print_spec_commit_receipt(step_scratch_->floor_receipt_steps, step_scratch_->floor_guards, true);
     // The lever's activity receipt (prompt windows): rows and pieces served, merged into a decode verify or alone.
     if (prompt_windows_.enabled())
         std::fprintf(stderr, "strix-mixed-windows/v1 summary rows=%llu pieces=%llu merged_steps=%llu alone_steps=%llu "
@@ -3795,14 +3808,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     bool floor_priced_shape = false;  // the floored shape is a priced candidate (learned under its own key)
     std::optional<SpeculationFloorGuard::Decision> floor_decision;
     SpeculationFloorGuard* floor_guard = nullptr;
+    std::uint32_t floor_band = 0U;
     // One guard decision per round, taken only where a price chose plain and the floor could draft. The key is the
     // live width and the context band; a plain probe is asked only of a round that can give a plain sample.
     const auto floor_grants = [&]() {
         if (spec_floor == 0U) return false;
         if (!floor_decision) {
             const auto context = (*std::ranges::max_element(run, {}, [](const Lane* lane) { return lane->position; }))->position;
-            floor_guard = &speculation_floor_guard(round.floor_guards,
-                {.width = width, .band = static_cast<std::uint32_t>(spec::context_bin(context))});
+            floor_band = static_cast<std::uint32_t>(spec::context_bin(context));
+            floor_guard = &speculation_floor_guard(round.floor_guards, {.width = width, .band = floor_band});
             floor_decision = floor_guard->decide(prompt_rows == 0U && riders.empty() && !windows_alone_ran && !windows_waiting);
         }
         return *floor_decision == SpeculationFloorGuard::Decision::floor;
@@ -5100,8 +5114,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const double committed = std::accumulate(keep.begin(), keep.end(), 0.0);
         if (spec_floored) {
             if (floor_guard->observe_floor(decode_ms, committed))
-                std::fprintf(stderr, "strix-spec-floor-exit/v1 width=%zu plain_ms_per_token=%.4f "
-                    "floor_ms_per_token_last=%.4f suspensions=%llu floored=%llu probes=%llu\n", n,
+                std::fprintf(stderr, "strix-spec-floor-exit/v1 width=%zu band=%u plain_ms_per_token=%.4f "
+                    "floor_ms_per_token_last=%.4f suspensions=%llu floored=%llu probes=%llu\n", n, floor_band,
                     floor_guard->plain_ms_per_token(), decode_ms / committed,
                     static_cast<unsigned long long>(floor_guard->suspensions()),
                     static_cast<unsigned long long>(floor_guard->floored_rounds()),

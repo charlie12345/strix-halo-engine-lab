@@ -115,6 +115,7 @@ constexpr const char* exact_scope_files[] = {
     "include/strix/spec/lane/propose_round.hpp",
     "include/strix/spec/lane/round_depth.hpp",
     "src/serve/cohort_decode.cpp",
+    "include/strix/serve/mixed_prompt_windows.hpp",  // included by cohort_decode.hpp
 
     "src/core/cycle_pack.hip", "src/core/embed_splice.hip",
     "src/core/trellis_tile_policy.hpp",

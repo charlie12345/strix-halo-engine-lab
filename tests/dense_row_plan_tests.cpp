@@ -560,6 +560,72 @@ bool check_staged_scan() {
     return finite && infinite && huge && declines && propagates;
 }
 
+// The all-heights image plan (STRIX_HIP_BF16_IMAGE_ALL_ROWS): inside the WMMA groups a projection the image tile
+// admits takes it, a pitched whole-tile one the packed schedule, FP32 elsewhere; below min_rows nothing routes; an
+// image pass needs pass_columns routed columns, a producer-stored image any; no admitted projection keeps every FP32
+// route.
+static bool check_image_tile_routes() {
+    using strix::core::Bf16RowProjection;
+    using strix::core::ImageRoute;
+    using strix::core::ImageSource;
+    using R = ImageRoute;
+    constexpr unsigned K = 2304U, kMin = 65U, kWide = 1U << 20U;
+    constexpr std::size_t kPass = 2048U;
+    constexpr strix::core::ImageRoutePolicy policy{4096U, 64U, 128U, 2048U, 9216U};  // no shape listed: none measured
+    const auto* w = std::bit_cast<const std::uint16_t*>(std::uintptr_t{0x10000U});
+    const auto* odd = std::bit_cast<const std::uint16_t*>(std::uintptr_t{0x10008U});
+    auto* y = std::bit_cast<float*>(std::uintptr_t{0x20000U});
+    const auto image_admits = [](const Bf16RowProjection& p) {
+        return p.weights != nullptr && p.contiguous(K) && std::bit_cast<std::uintptr_t>(p.weights) % 16U == 0U;
+    };
+    const auto group_admits = [](std::span<const Bf16RowProjection> group) {
+        return std::all_of(group.begin(), group.end(), [](const Bf16RowProjection& p) {
+            return std::bit_cast<std::uintptr_t>(p.weights) % 16U == 0U;
+        });
+    };
+    std::array<ImageRoute, 8> routes{};
+    const auto routed = [&](std::initializer_list<R> expect) {
+        return std::equal(expect.begin(), expect.end(), routes.begin());
+    };
+    const auto plan = [&](ImageSource source, unsigned rows, std::span<const Bf16RowProjection> call) {
+        routes.fill(R::packed);  // a stale value the plan must overwrite
+        return strix::core::plan_image_tile_routes<3U>(policy, source, kMin, kPass, K, rows, call, kWide, routes,
+                                                       group_admits, image_admits);
+    };
+    // [q 3072, relative 384, pitched o-like 2304] (WMMA: image tile, image tile, packed one by one) and [misaligned 128,
+    // k 1024] (FMA rows: the whole group FP32).
+    const std::array<Bf16RowProjection, 5> call{{{w, 3072U, y, false, 0U}, {w, 384U, y, false, 0U},
+        {w, 2304U, y, false, 6400U}, {odd, 128U, y, false, 0U}, {w, 1024U, y, false, 0U}}};
+    for (const unsigned rows : {65U, 398U, 934U, 4095U, 9217U, 65535U}) {
+        if (!plan(ImageSource::pass, rows, call) ||
+            !routed({R::image, R::image, R::packed, R::fp32_rows, R::fp32_rows}) ||
+            !plan(ImageSource::producer, rows, call) ||
+            !routed({R::image, R::image, R::packed, R::fp32_rows, R::fp32_rows}))
+            return false;
+    }
+    // Below min_rows (the few-rows tile heights) nothing routes.
+    for (const unsigned rows : {0U, 1U, 16U, 17U, 64U})
+        if (plan(ImageSource::producer, rows, call) || plan(ImageSource::pass, rows, call) ||
+            !std::all_of(routes.begin(), routes.begin() + 5, [](R r) { return r == R::fp32_rows; }))
+            return false;
+    // An image pass below pass_columns keeps the FP32 rows; the producer's image routes the same call.
+    const std::array<Bf16RowProjection, 2> narrow{{{w, 1024U, y, false, 0U}, {w, 512U, y, false, 0U}}};
+    if (plan(ImageSource::pass, 934U, narrow) || !routed({R::fp32_rows, R::fp32_rows}) ||
+        !plan(ImageSource::producer, 934U, narrow) || !routed({R::image, R::image}))
+        return false;
+    const std::array<Bf16RowProjection, 1> at_bar{{{w, 2048U, y, false, 0U}}};
+    if (!plan(ImageSource::pass, 934U, at_bar) || !routed({R::image})) return false;
+    // Nothing admitted (pitched and not whole tiles, or a pitch off 16-byte units): false, every route FP32.
+    const std::array<Bf16RowProjection, 2> none{{{w, 2300U, y, false, 6400U}, {w, 2304U, y, false, 6408U}}};
+    if (plan(ImageSource::producer, 934U, none) || !routed({R::fp32_rows, R::fp32_rows}) ||
+        plan(ImageSource::pass, 934U, none) || !routed({R::fp32_rows, R::fp32_rows}))
+        return false;
+    // Too few routes: refused.
+    std::array<ImageRoute, 1> one{};
+    return !strix::core::plan_image_tile_routes<3U>(policy, ImageSource::producer, kMin, kPass, K, 934U, call, kWide,
+                                                    one, group_admits, image_admits);
+}
+
 /// The image route plan: inside the incumbent groups the WMMA tile serves, whole-tile projections (pitched included)
 // go packed, narrow contiguous ones to the image tile, what neither reads keeps the FP32 rows; a group the incumbent
 // runs elsewhere (here: a misaligned weight) keeps every projection on the FP32 rows; a call below the height or the
@@ -1111,7 +1177,7 @@ int main() {
         return 1;
     }
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||
-        !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
+        !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() || !check_image_tile_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split() ||
         !check_resident_warp_k() || !check_resident_dense_rows() || !check_mixed_lowbit_shape() ||

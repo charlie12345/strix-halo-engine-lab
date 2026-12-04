@@ -88,6 +88,31 @@ int main() {
     overlap.mix.output[0] = sliding.bank[0].data();
     check(!mix::hip_transition_admits(overlap), "readout output over a bank declined");
 
+    // Prefill rows (one block per row): [rows][width] banks, raw and normalized outputs, shared [q][width] queries.
+    {
+        constexpr unsigned width = 2304U, rows = 934U;
+        Images chunk(std::size_t{rows} * width, 3, 3);
+        auto args = decode_args(chunk, width, false, false);
+        args.mix.rows = rows;
+        check(mix::hip_transition_admits(args), "prefill chunk of 934 rows, three norms");
+        check(!mix::fits(args), "CUDA contract (default one row) declines a row grid");
+        auto prologue = decode_args(chunk, width, true, false);
+        prologue.mix.rows = rows;
+        check(!mix::hip_transition_admits(prologue), "add prologue on more than one row declined");
+        auto tail = args;  // normalized rows starting in a later row of bank 2 (one-row extents would miss it)
+        tail.norm[1].output = chunk.bank[2].data() + 7U * width;
+        check(!mix::hip_transition_admits(tail), "normalized rows over a bank's later row declined");
+        auto shifted = args;  // raw output q = 0 starting inside its own rows of bank 1 (row 5)
+        shifted.mix.output[0] = chunk.bank[1].data() + 5U * width;
+        check(!mix::hip_transition_admits(shifted), "raw rows over a bank's later row declined");
+        auto many = args;
+        many.mix.rows = mix::kTransitionMaxRows + 1U;
+        check(!mix::hip_transition_admits(many), "row grid above the launch limit declined");
+        auto none = args;
+        none.mix.rows = 0U;
+        check(!mix::hip_transition_admits(none), "zero rows declined");
+    }
+
     std::printf("residual transition admission: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

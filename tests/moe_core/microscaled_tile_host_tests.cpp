@@ -139,6 +139,17 @@ bool nvfp4_pretile() {
                     const auto b = stage.take_fragment(j);
                     if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
                 }
+                // pretile_m128's split load: half h's K32 vector gives fragments 2h and 2h + 1 exactly.
+                for (unsigned half = 0U; half < 2U; ++half) {
+                    auto split = candidate.load_tile64_half(column, k, half);
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const auto b = split.take_fragment(j);
+                        if (j / 2U != half) continue;
+                        const unsigned logical = Wide ? pretile::wide_logical_column(column, outputs, Paired) : column;
+                        const auto a = original.load_tile16(logical, k + j * 16U);
+                        if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                    }
+                }
             }
         }
     }
@@ -694,6 +705,21 @@ bool pretile_panel_coverage() {
             csr::tile_bound(rows, top_k, experts, panel) >
                 csr::tile_bound(rows, top_k, experts, gm::pretile_descriptor_rows(gm::Schedule::pretile_m32)))
             return false;
+    }
+    // pretile_m128 (shared-decode CTA, default off): prefill only, from kPretileM128MinRows pass rows, and its
+    // descriptor bound never exceeds the M64 bound the pretile capacity is sized for (pretile_tile_capacity).
+    static_assert(gm::pretile_descriptor_rows(gm::Schedule::pretile_m128) == 128U);
+    static_assert(gm::pretile_schedule(1024U, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1023U, true, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1024U, true, true) == gm::Schedule::pretile_m128);
+    static_assert(gm::pretile_schedule(4096U, false, true) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(8U, true, true) == gm::Schedule::short_wmma);
+    for (unsigned rows = gm::kPretileM128MinRows; rows <= 8192U; rows += 7U) {
+        const auto m128 = csr::tile_bound(rows, top_k, experts, 128U);
+        const auto m64 = csr::tile_bound(rows, top_k, experts, 64U);
+        // Hot experts: each of top_k experts owns every row and needs ceil(rows / 128) descriptors.
+        const auto hot = top_k * ((rows - 1U) / 128U + 1U);
+        if (m128 == 0U || m128 > m64 || hot > m128) return false;
     }
     return true;
 }

@@ -287,6 +287,72 @@ struct LowRankController {
     return true;
 }
 
+using ConstRows = std::span<const float>;
+using MutableRows = std::span<float>;
+
+inline bool bind_banks(MixArgs& args, std::span<const ConstRows> banks, std::size_t row_elements) {
+    if (banks.size() > kMaxBanks) return false;
+    args.bank_count = static_cast<unsigned>(banks.size());
+    for (std::size_t i = 0; i < banks.size(); ++i) {
+        if (banks[i].size() != row_elements) return false;
+        args.banks[i] = banks[i].data();
+    }
+    return true;
+}
+
+inline bool bind_residual_read(MixArgs& mix, std::span<const ConstRows> previous, ConstRows current, ConstRows queries,
+                               std::span<const MutableRows> outputs, unsigned width, unsigned max_rows,
+                               float epsilon) {
+    if (width == 0U || current.empty() || current.size() % width != 0U || current.size() / width > max_rows ||
+        previous.size() >= kMaxBanks || outputs.empty() || outputs.size() > kMaxQueries ||
+        queries.size() != outputs.size() * std::size_t{width}) return false;
+    mix = {};
+    if (!bind_banks(mix, previous, current.size())) return false;
+    mix.banks[mix.bank_count++] = current.data();
+    mix.queries = queries.data();
+    mix.rows = static_cast<unsigned>(current.size() / width);
+    mix.width = width;
+    mix.query_count = static_cast<unsigned>(outputs.size());
+    mix.epsilon = epsilon;
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        if (outputs[i].size() != current.size()) return false;
+        mix.output[i] = outputs[i].data();
+    }
+    return true;
+}
+
+// Add-free row-grid read + norm (one block per token row): the readout of bind_residual_read and, per query, the
+// RMSNorm of its raw row (BF16 gain, BF16-rounded FP32 output: the rms.bf16_gain.f32_image leaf) as one launch. The
+// backend body (CUDA: cuda/core/mix_cuda_read_norm.cuh) stores the separate leaves' bits in the same buffers, so the
+// program's numerical identity does not change; every row is computed by its own block, so a row's bits do not depend
+// on the live row count. Admission: the transition contract for up to kTransitionMaxRows rows, no add prologue, no
+// a8g32 image, at least one normed query. Anything else runs the separate leaves.
+[[nodiscard]] inline bool read_norm_rows_admits(const TransitionArgs& args) {
+    if (has_prologue(args) || norm_count(args) == 0U || !fits(args, kTransitionMaxRows)) return false;
+    for (const auto& norm : args.norm)
+        if (norm.codes || norm.deltas || norm.sums) return false;
+    return true;
+}
+
+// Bind the readout of `current` (1..max_rows rows of width) against the previous banks and one RMS epilogue per
+// query (gains[q], into normalized[q]). False when the shapes do not bind (the caller keeps the separate leaves).
+[[nodiscard]] inline bool bind_residual_read_norm(TransitionArgs& args, std::span<const ConstRows> previous,
+                                                  ConstRows current, ConstRows queries, std::span<const MutableRows> raw,
+                                                  std::span<const MutableRows> normalized,
+                                                  std::span<const std::uint16_t* const> gains, unsigned width,
+                                                  float read_epsilon, float norm_epsilon, unsigned max_rows) {
+    args = {};
+    if (previous.empty() || normalized.size() != raw.size() || gains.size() != raw.size() ||
+        !bind_residual_read(args.mix, previous, current, queries, raw, width, max_rows, read_epsilon))
+        return false;
+    args.norm_epsilon = norm_epsilon;
+    for (std::size_t q = 0; q < raw.size(); ++q) {
+        if (normalized[q].size() != current.size()) return false;
+        args.norm[q] = {gains[q], normalized[q].data()};
+    }
+    return true;
+}
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #if defined(__HIPCC__)
 using Error = hipError_t;
@@ -815,40 +881,6 @@ template <bool Pdl = false>
 inline Error launch_controller(ControllerArgs args, Stream stream) {
     return detail::launch_pointwise<Pdl>(args.elements, detail::Controller{args}, stream,
                                     args.current && args.message && args.forget && args.gain && args.output);
-}
-
-using ConstRows = std::span<const float>;
-using MutableRows = std::span<float>;
-
-inline bool bind_banks(MixArgs& args, std::span<const ConstRows> banks, std::size_t row_elements) {
-    if (banks.size() > kMaxBanks) return false;
-    args.bank_count = static_cast<unsigned>(banks.size());
-    for (std::size_t i = 0; i < banks.size(); ++i) {
-        if (banks[i].size() != row_elements) return false;
-        args.banks[i] = banks[i].data();
-    }
-    return true;
-}
-
-inline bool bind_residual_read(MixArgs& mix, std::span<const ConstRows> previous, ConstRows current, ConstRows queries,
-                               std::span<const MutableRows> outputs, unsigned width, unsigned max_rows,
-                               float epsilon) {
-    if (width == 0U || current.empty() || current.size() % width != 0U || current.size() / width > max_rows ||
-        previous.size() >= kMaxBanks || outputs.empty() || outputs.size() > kMaxQueries ||
-        queries.size() != outputs.size() * std::size_t{width}) return false;
-    mix = {};
-    if (!bind_banks(mix, previous, current.size())) return false;
-    mix.banks[mix.bank_count++] = current.data();
-    mix.queries = queries.data();
-    mix.rows = static_cast<unsigned>(current.size() / width);
-    mix.width = width;
-    mix.query_count = static_cast<unsigned>(outputs.size());
-    mix.epsilon = epsilon;
-    for (std::size_t i = 0; i < outputs.size(); ++i) {
-        if (outputs[i].size() != current.size()) return false;
-        mix.output[i] = outputs[i].data();
-    }
-    return true;
 }
 
 inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows current, ConstRows queries,

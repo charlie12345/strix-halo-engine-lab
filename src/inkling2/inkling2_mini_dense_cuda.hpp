@@ -17,10 +17,13 @@ inline cudaError_t enqueue_mini_cuda_dense_rows(
                                               profile, operand, planes_report, route, split);
 }
 
+// Epsilon of the layer-input RMS leaf (also the epilogue epsilon of the fused residual read + norm).
+inline constexpr float kMiniCudaRmsEpsilon = 1.0e-6F;
+
 inline cudaError_t enqueue_mini_cuda_rmsnorm(const float* input, const std::uint16_t* gain, float* output,
                                             unsigned rows, cudaStream_t stream) {
     const cuda_core::GroupedView layout{rows, 1U, kHiddenWidth};
-    return cuda_core::rmsnorm_bf16(input, layout, gain, output, layout, 1.0e-6F, stream);
+    return cuda_core::rmsnorm_bf16(input, layout, gain, output, layout, kMiniCudaRmsEpsilon, stream);
 }
 
 inline cudaError_t enqueue_mini_cuda_embeddings(const std::uint16_t* table, const std::uint16_t* gain,

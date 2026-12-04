@@ -90,10 +90,16 @@ void implied_defaults() {
 
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
     require(strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced(), "grouped MoE default on");
-    require(strix::serve::ResidentArithmeticPolicy::from_env(Name::fast, false).cuda_fixed_grouped,
-            "CUDA FAST binds the fixed grouped image");
-    require(!strix::serve::ResidentArithmeticPolicy::from_env(Name::fast, true).cuda_fixed_grouped,
-            "HIP never takes the CUDA image");
+    {
+        // The image is bound once at weight load from the mode (rf_gmoe3): under the fixed round the unset switch
+        // requests it at every regime, one lane included.
+        using Policy = strix::serve::ResidentArithmeticPolicy;
+        const bool requested = Policy::cuda_fixed_grouped_requested(Policy::cuda_fixed_grouped_mode(),
+                                                                    Policy::ServedMoeRegime{});
+        require(requested && Policy::bound(Name::fast, false, requested).cuda_fixed_grouped,
+                "CUDA FAST binds the fixed grouped image");
+        require(!Policy::bound(Name::fast, true, requested).cuda_fixed_grouped, "HIP never takes the CUDA image");
+    }
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", "0");
     require(!strix::serve::ResidentArithmeticPolicy::cuda_fixed_grouped_forced(), "explicit grouped 0 wins");
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);

@@ -68,6 +68,9 @@ struct ResidentDecodeStepPlan {
     bool graphs{};
     bool async{};
     bool draft{};
+    // STRIX_SERVE_FIXED_ROUND composed this plan (FixedSpecRound::implied): the step's own W8A8 head defaults off (it
+    // failed the FAST gate by one window) and the model's fixed A16 tensor head is bound instead, unless set explicitly.
+    bool fixed_round_head{};
 
     // Wide verification needs every width-dependent route fixed. The head is
     // fixed either by the step's own W8A8 binding or by a separately bound
@@ -79,28 +82,35 @@ struct ResidentDecodeStepPlan {
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }
     [[nodiscard]] constexpr bool packed_decode(bool incumbent) const noexcept { return incumbent || moe; }
 
+    // `implied`: the composed default of STRIX_SERVE_FIXED_ROUND for this process (FixedSpecRound::implied(tier)): the
+    // unset control reads "1" and the unset step head reads "0". An explicit value of either still wins.
     [[nodiscard]] static ResidentDecodeStepPlan resolve(profile::Name tier, bool cuda,
-                                                          const profile::Lookup& source = {}) {
+                                                          const profile::Lookup& source = {}, bool implied = false) {
         if (!cuda || (tier != profile::Name::fast && tier != profile::Name::turbo)) return {};
         const auto flag = [&](const char* key, bool fallback) {
             return envcfg::parse_flag(profile::environment(source, key), fallback, EnvFlagMatch::exact);
         };
-        if (!flag(kResidentDecodeStepControl, false)) return {};
+        if (!flag(kResidentDecodeStepControl, implied)) return {};
         profile::Inputs inputs;
         inputs.profile = tier;
-        inputs.env = [&source](const char* key) { return profile::environment(source, key); };
+        inputs.env = [&source, implied](const char* key) -> const char* {
+            const char* value = profile::environment(source, key);
+            return !value && implied && std::string_view(key) == kResidentDecodeStepControl ? "1" : value;
+        };
         const auto candidate = profile::resolve(kResidentDecodeStepProfile, inputs);
         const auto* entry = candidate.find(kResidentDecodeStepLevers.front().name);
         if (!entry || entry->value != "1") return {};
-        return {true, tier == profile::Name::turbo,
+        ResidentDecodeStepPlan plan{true, tier == profile::Name::turbo,
             flag("STRIX_RESIDENT_DECODE_STEP_MOE", true),
-            flag("STRIX_RESIDENT_DECODE_STEP_HEAD", true),
+            flag("STRIX_RESIDENT_DECODE_STEP_HEAD", !implied),
             flag("STRIX_RESIDENT_DECODE_STEP_ATTENTION", true),
             flag("STRIX_RESIDENT_DECODE_STEP_CONTROLLER", true),
             flag("STRIX_RESIDENT_DECODE_STEP_KV", true),
             flag("STRIX_RESIDENT_DECODE_STEP_GRAPHS", true),
             flag("STRIX_RESIDENT_DECODE_STEP_ASYNC", true),
             flag("STRIX_RESIDENT_DECODE_STEP_DRAFT", true)};
+        plan.fixed_round_head = implied && !plan.head;
+        return plan;
     }
 
     // Roles are model bindings. The selected values go through the ordinary
@@ -114,7 +124,10 @@ struct ResidentDecodeStepPlan {
             std::pair{settings.grouped_moe, moe && !block_scaled() ? "all" : "0"},
             std::pair{settings.block_scaled_moe, moe ? (block_scaled() ? "1" : "0") : nullptr},
             std::pair{settings.coda, block_scaled() ? "optimal21" : nullptr},
-            std::pair{settings.head, head ? "w8a8" : nullptr},  // fixed W8A8 head in FAST and TURBO (shared served head policy)
+            // fixed W8A8 head in FAST and TURBO (shared served head policy); under the fixed round the fixed A16 head
+            // ("1" on CUDA FAST/TURBO: profile::tensor_weights head_activation fixed_bf16) unless the head is explicit.
+            std::pair{settings.head, head ? "w8a8"
+                : fixed_round_head && !profile::environment(source, settings.head) ? "1" : nullptr},
             std::pair{settings.attention, attention ? "1" : nullptr},
             std::pair{settings.pack_queries, attention ? "1" : nullptr},
             std::pair{settings.split_attention, attention ? "1" : nullptr},

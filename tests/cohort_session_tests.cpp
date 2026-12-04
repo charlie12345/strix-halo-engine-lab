@@ -1071,6 +1071,37 @@ void benchmark_steps() {
 }
 
 // STRIX_SERVE_STEP_BUDGET aggregate: host intervals per bucket, inter-turn gap, wait hook only inside a step scope.
+// STRIX_SERVE_STEP_BUDGET_GRAPH: one replay of a marked graph is charged mark to mark (the first mark's stage), the
+// launch prefix to `graph`, the tail to the last stage; unavailable gaps are not charged; the line gains dev.g.* only
+// when a marked replay, an overwrite or an unmarked capture happened.
+void exercise_graph_stage_charge() {
+    using S = sv::StepStage;
+    sv::StepBudget budget(1U);
+    check(budget.line().find("dev.g.") == std::string::npos, "graph marks: no dev.g fields without marked replays");
+    const std::array stages{S::controller, S::attention, S::moe, S::head};
+    const std::array<float, 5> gaps{0.25F, 1.0F, 2.0F, 8.0F, 0.5F};
+    auto& device = budget.device();
+    sv::charge_graph_replay(device, stages, gaps);
+    const auto at = [&](S s) { return device.graph_ms[static_cast<std::size_t>(s)]; };
+    check(at(S::graph) == 0.25 && at(S::controller) == 1.0 && at(S::attention) == 2.0 && at(S::moe) == 8.0 &&
+          at(S::head) == 0.5 && device.graph_replays == 1U, "graph marks: gaps charged to the opening mark's stage");
+    const std::array<float, 5> partial{-1.0F, 1.0F, -1.0F, 8.0F, -1.0F};
+    sv::charge_graph_replay(device, stages, partial);
+    check(at(S::graph) == 0.25 && at(S::controller) == 2.0 && at(S::attention) == 2.0 && at(S::moe) == 16.0 &&
+          at(S::head) == 0.5 && device.graph_replays == 2U, "graph marks: unavailable gaps are skipped");
+    const std::array<float, 3> wrong{1.0F, 1.0F, 1.0F};
+    sv::charge_graph_replay(device, stages, wrong);
+    check(device.graph_replays == 2U, "graph marks: a gap list of the wrong size is refused");
+    device.steps = 2U;
+    device.graph_overwritten = 1U;
+    const auto text = budget.line();
+    check(text.find(" dev.g.moe_us=8000.0") != std::string::npos &&
+          text.find(" dev.g.graph_us=125.0") != std::string::npos &&
+          text.find(" dev.g.replays=2 dev.g.overwritten=1 dev.g.unmarked=0") != std::string::npos,
+          "graph marks: per-step dev.g fields");
+    check(text.find(" dev.moe_us=0.0") != std::string::npos, "graph marks: the outer stage sums stay separate");
+}
+
 void exercise_step_budget() {
     sv::StepBudget budget(3U);
     const auto row = [](std::int64_t t0, std::uint64_t prompt_rows) {
@@ -1127,6 +1158,7 @@ void exercise_step_budget() {
     { const sv::CohortHostTimingScope::ReplyWait after; }
     check(idle == 1 && sv::StepBudget::active() == nullptr && sv::StepWaitHook::mark == nullptr,
           "step budget: the wait hook runs only inside a step");
+    exercise_graph_stage_charge();
 }
 
 int main(int argc, char** argv) {

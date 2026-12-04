@@ -17,6 +17,13 @@ namespace strix::serve {
 //     1 while the round is active (an explicit 0 or 1 of any of them still wins);
 //   - the wide round grants the full depth instead of pricing it (no probe, no plain refresh); the startup
 //     calibration still runs and prints its per-bucket stage receipts.
+// On CUDA the wide verify is admitted only with the resident decode step (grouped MoE, row-split attention, graphs,
+// draft) and a fixed tensor head (resident_decoder.hpp bind_wide_verify), so the round also makes these the defaults:
+// STRIX_RESIDENT_DECODE_STEP=1 with its W8A8 head off and the model's fixed A16 tensor head (ResidentDecodeStepPlan::
+// resolve, `implied`). The serving owner binds the round BEFORE it resolves the step plan.
+// The round follows the CUDA FAST MoE regime table (ResidentArithmeticPolicy::cuda_fixed_grouped_wins at the configured
+// lanes, speculation on): where the packed image wins (C8 measured -9.3 % grouped) it stays off, reason
+// "moe-regime-packed"; an explicit STRIX_CUDA_FAST_GROUPED_MOE=1 restores it at any lanes.
 // Active only for FAST/TURBO on CUDA. EXACT is never touched (the wide plan is FAST/TURBO by construction).
 // HIP declines with a receipt: the priced wide round lost there at C8/C32. The serving owner binds it once at load
 // with the backend fact, before any implied switch is read; an unbound process (the command line) is inactive.
@@ -36,10 +43,13 @@ struct FixedSpecRound {
         const char* reason = "unbound";
     };
 
-    [[nodiscard]] static constexpr State resolve(bool requested, profile::Name tier, bool hip) noexcept {
+    // `grouped_regime`: the CUDA FAST MoE regime binds the grouped image at the configured lanes (or it is forced).
+    [[nodiscard]] static constexpr State resolve(bool requested, profile::Name tier, bool hip,
+                                                 bool grouped_regime = true) noexcept {
         const bool tier_ok = tier == profile::Name::fast || tier == profile::Name::turbo;
-        return {requested, true, requested && tier_ok && !hip, hip, tier,
-                !requested ? "unset" : !tier_ok ? "requires-fast-or-turbo" : hip ? "hip-priced-wide-round-slower" : "none"};
+        return {requested, true, requested && tier_ok && !hip && grouped_regime, hip, tier,
+                !requested ? "unset" : !tier_ok ? "requires-fast-or-turbo" : hip ? "hip-priced-wide-round-slower"
+                : !grouped_regime ? "moe-regime-packed" : "none"};
     }
 
     [[nodiscard]] static bool requested() {
@@ -54,7 +64,7 @@ struct FixedSpecRound {
 
     // One receipt line, printed at bind whenever the switch was set (also when declined).
     [[nodiscard]] static std::string receipt(const State& state) {
-        std::string out = "strix-fixed-round/v1 state=";
+        std::string out = "strix-fixed-round/v2 state=";
         out += state.active ? "on" : "off";
         out += " reason=";
         out += state.reason;
@@ -64,18 +74,21 @@ struct FixedSpecRound {
         out += profile::name(state.tier);
         out += " depth=" + std::to_string(depth) + " lane_rows=" + std::to_string(lane_rows);
         out += " implies=";
-        out += state.active ? "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant" : "none";
+        out += state.active ? "wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
+                                 "resident-decode-step,fixed-a16-head" : "none";
         return out;
     }
 
-    static State bind(bool requested_now, profile::Name tier, bool hip, std::ostream* out) {
+    static State bind(bool requested_now, profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
         auto& state = bound_state();
-        state = resolve(requested_now, tier, hip);
+        state = resolve(requested_now, tier, hip, grouped_regime);
         if (out && state.requested) *out << receipt(state) << '\n';
         return state;
     }
 
-    static State bind(profile::Name tier, bool hip, std::ostream* out) { return bind(requested(), tier, hip, out); }
+    static State bind(profile::Name tier, bool hip, std::ostream* out, bool grouped_regime = true) {
+        return bind(requested(), tier, hip, out, grouped_regime);
+    }
 
     [[nodiscard]] static bool active() noexcept { return bound_state().active; }
 

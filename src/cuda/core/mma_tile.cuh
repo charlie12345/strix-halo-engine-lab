@@ -558,7 +558,14 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
     constexpr std::size_t kScaleStride = F.k_slab / Operand::kBlockColumns;
     constexpr unsigned kActWords = L.act_pitch / 4U, kSlabWords = L.slab_pitch / 4U;
 
-    if constexpr (Pdl) (void)::strix::cuda_core::pdl_wait();
+    if constexpr (Pdl) {
+        (void)::strix::cuda_core::pdl_wait();
+        // Release a PDL successor once every block of this grid has started: it becomes resident in this grid's last
+        // wave and still waits in its own griddepcontrol.wait for this grid's completion and memory flush. Without the
+        // trigger the implicit one is block exit, so the successor launched at completion (common.cuh: placement never
+        // affects correctness; bits unchanged).
+        ::strix::cuda_core::pdl_trigger();
+    }
     if ((args.failure && *args.failure != 0U) || (args.tile_count && blockIdx.z >= *args.tile_count)) return;
     const view::TileRows rows = args.tiles[blockIdx.z];
     const unsigned first_row = blockIdx.y * F.rows;

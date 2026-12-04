@@ -112,6 +112,12 @@ static __global__ void activate(const Args args, float gate_cap, float up_cap) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Early PDL release (cuda/core/common.cuh pdl_trigger): a successor launched with a programmatic dependency (the tall
+    // expert projection under STRIX_MOE_CUDA_PLAN_TILE=2 / STRIX_MOE_CUDA_NARROW=2) may become resident while this grid
+    // runs; it waits for this grid's completion before any read. No effect on an ordered successor; bits unchanged.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
     if (args.failure && *args.failure != 0U) return;
     const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
     const auto step = std::size_t{gridDim.x} * blockDim.x;

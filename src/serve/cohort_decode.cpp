@@ -1032,8 +1032,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     if (!defer_startup_calibration) {
         if (step_scratch_->pending_wide_work) calibrate_startup();
         else {
-            calibrate_startup_depth();
             warm_speculative_replay();
+            calibrate_startup_depth();
         }
     }
 }
@@ -1083,6 +1083,8 @@ void CohortDecoder::calibrate_startup() {
     // All tables are published at startup. An incomplete ladder stays
     // incomplete for this decoder's lifetime.
     if (!idle() || std::exchange(step_scratch_->startup_calibrated, true)) return;
+    // Captured before any timed trial: a first capture inside a trial would be priced as work.
+    warm_speculative_replay();
     calibrate_startup_depth();
     if (step_scratch_->pending_round_work)
         measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
@@ -1093,7 +1095,6 @@ void CohortDecoder::calibrate_startup() {
         });
     config_.lane_speculation.startup_depth_calibration.reset();
     config_.wide_verify_calibration.reset();
-    warm_speculative_replay();
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {

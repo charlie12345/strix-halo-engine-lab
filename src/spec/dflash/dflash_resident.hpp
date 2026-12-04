@@ -2500,10 +2500,12 @@ private:
             static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed));
     }
 
+public:  // a device kernel template argument must not name a private type
     struct MaskReplayLanes {
         device_ops::LaneInput* inputs;
         __device__ void operator()(std::size_t i) const { inputs[i].store_rows = 0U; }
     };
+private:
 
     // Live lanes first, then copies of live lane 0 up to the rung (host view).
     [[nodiscard]] std::span<const LaneRequest> pad_replay_lanes(std::span<const LaneRequest> lanes, unsigned rung) {

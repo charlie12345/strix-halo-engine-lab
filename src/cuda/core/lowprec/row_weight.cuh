@@ -78,15 +78,25 @@ struct Group6Pair {
         return pack_bf16_pair(lo, hi);
     }
 
-    // Post-scale policy (FAST/TURBO): the unscaled signed codes (-32..31, exact in BF16). The MMA sums them into an
-    // FP32 group partial and block_fma applies `scale` once per 32-K group, so no weight is rounded.
-    __device__ std::uint32_t codes(unsigned pair) const {
-        const auto half = pair / 16U;
-        const auto in = pair % 16U;
-        const auto low = word(row + offset.qs + half * 8U + (in / 8U) * 4U);
-        const auto high = word(row + offset.qh + half * 4U);
-        return pack_bf16_pair(static_cast<float>(q6p::tile_code(low, high, in)),
-                              static_cast<float>(q6p::tile_code(low, high, in + 1U)));
+    // Post-scale policy (FAST/TURBO): the unscaled signed codes (-32..31, exact in BF16) of the whole 32-K group for
+    // lane t: b[h][j] holds pair 16h + 2t + 8j. The MMA sums them into an FP32 group partial and block_fma applies
+    // `scale` once per group, so no weight is rounded. Magic-number unpack (mma_tile.cuh u4 style): the 6-bit value u
+    // of each element goes into the low byte of BF16 0x43uu = 128 + u, then one BF16x2 subtract of 160 gives u - 32.
+    __device__ void codes(unsigned t, std::uint32_t (&b)[2][2]) const {
+        const unsigned lo_shift = 16U * (t % 2U) + 4U * (t / 2U), hi_shift = 16U * (t % 2U) + 2U * (t / 2U);
+#pragma unroll
+        for (unsigned h = 0U; h < 2U; ++h) {
+            const auto high = word(row + offset.qh + h * 4U);
+#pragma unroll
+            for (unsigned j = 0U; j < 2U; ++j) {
+                const auto low = word(row + offset.qs + h * 8U + j * 4U);
+                const auto u = ((low >> lo_shift) & 0x0F0FU) | (((high >> (hi_shift + 4U * j)) & 0x0303U) << 4U);
+                const auto biased = __byte_perm(u, 0x43U, 0x4140U);
+                const auto value = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&biased),
+                                           __float2bfloat162_rn(160.0F));
+                b[h][j] = *reinterpret_cast<const std::uint32_t*>(&value);
+            }
+        }
     }
 };
 
@@ -163,33 +173,36 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
         // K loop, MMA instruction and epilogue as in a one-tile warp.
         const unsigned live = args.m - tile.m > kTileM ? TilesM : 1U;
         static_assert(!PostScale || Group6);
-        // Post-scale group partial; q6p ranges start and end on 32-K group boundaries (prepare_q6p_row_weight).
-        float part[PostScale ? TilesM : 1U][4];
-        float scale = 0.0F;
-        for (auto base = range.first; base < range.end; base += 16U) {
+        // Post-scale: one 32-K group per iteration (q6p ranges start and end on group boundaries, see
+        // prepare_q6p_row_weight): codes and scale loaded once, two K16 MMAs into an FP32 partial, one block_fma.
+        constexpr unsigned kSteps = PostScale ? 2U : 1U;
+        for (auto group_base = range.first; group_base < range.end; group_base += 16U * kSteps) {
+          float part[PostScale ? TilesM : 1U][4]{};
+          std::uint32_t codes[PostScale ? 2U : 1U][2]{};
+          float scale = 0.0F;
+          if constexpr (PostScale) {
+              const auto col = tile.n + tile.group;
+              if (col < args.n) {
+                  const auto group = group6_pair(args.b, col, args.k, group_base);
+                  scale = group.scale;
+                  group.codes(tile.lane_in_group, codes);
+              }
+          }
+#pragma unroll
+          for (unsigned step = 0U; step < kSteps; ++step) {
+            const auto base = group_base + 16U * step;
             std::uint32_t b[2];
-            if constexpr (Group6) {
+            if constexpr (PostScale) {
+                b[0] = codes[step][0];
+                b[1] = codes[step][1];
+            } else if constexpr (Group6) {
                 const auto col = tile.n + tile.group;
                 b[0] = b[1] = 0U;
                 if (col < args.n) {
                     const auto group = group6_pair(args.b, col, args.k, base);
                     const auto pair = static_cast<unsigned>(base % 32U) + 2U * tile.lane_in_group;
-                    if constexpr (PostScale) {
-                        scale = group.scale;
-                        b[0] = group.codes(pair);
-                        b[1] = group.codes(pair + 8U);
-                    } else {
-                        b[0] = group.bf16(pair);
-                        b[1] = group.bf16(pair + 8U);
-                    }
-                }
-                if constexpr (PostScale) {
-                    if (base % 32U == 0U) {
-#pragma unroll
-                        for (unsigned m = 0U; m < TilesM; ++m)
-#pragma unroll
-                            for (unsigned slot = 0U; slot < 4U; ++slot) part[m][slot] = 0.0F;
-                    }
+                    b[0] = group.bf16(pair);
+                    b[1] = group.bf16(pair + 8U);
                 }
             } else tile.weights<2U>(b, [&](std::size_t row, unsigned j) {
                 if constexpr (TightMixed) {
@@ -241,15 +254,14 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
                 else
                     ptx::mma_f16(target, a[0], a[1], a[2], a[3], b[0], b[1]);
             }
-            if constexpr (PostScale) {
-                if (base % 32U == 16U) {
-                    // c columns 2t, 2t+1 are B columns held by lanes 4 * (2t) and 4 * (2t + 1). Warp-uniform loop.
-                    const float s0 = __shfl_sync(0xffffffffU, scale, 8U * tile.lane_in_group);
-                    const float s1 = __shfl_sync(0xffffffffU, scale, 8U * tile.lane_in_group + 4U);
+          }
+          if constexpr (PostScale) {
+              // c columns 2t, 2t+1 are B columns held by lanes 4 * (2t) and 4 * (2t + 1). Warp-uniform loop.
+              const float s0 = __shfl_sync(0xffffffffU, scale, 8U * tile.lane_in_group);
+              const float s1 = __shfl_sync(0xffffffffU, scale, 8U * tile.lane_in_group + 4U);
 #pragma unroll
-                    for (unsigned m = 0U; m < TilesM; ++m) ::strix::cuda::core::mma::block_fma(acc[m], part[m], s0, s1);
-                }
-            }
+              for (unsigned m = 0U; m < TilesM; ++m) ::strix::cuda::core::mma::block_fma(acc[m], part[m], s0, s1);
+          }
         }
     }
 #else

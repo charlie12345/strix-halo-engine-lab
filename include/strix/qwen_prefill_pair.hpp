@@ -40,31 +40,40 @@ inline std::vector<const char*> pair_timing_columns() {
     return {"chunk", "seam-wait", "seam-fence", "seam-pack", "d2h-wait", "crc", "wire", "ack-wait", "header-wait", "h2d-wait", "handoff"};
 }
 std::shared_ptr<PipeStaging> make_hip_pipe_staging(std::size_t capacity);
+// Seam header slot of the producer's row size (0..7 frame, 8..39 folded markers, 40 crc, 41 count, 42 wire,
+// 43..44 stage-map words): free in the two-stage pipe.
+inline constexpr std::size_t seam_row_bytes_slot = 45U;
 class Pipe : public pair::Pipe {
 public:
     Pipe(unsigned rank, std::uint64_t count, Send send, Receive receive, std::function<void()> abort,
         pair::StageCut cut = 24U, std::function<std::shared_ptr<PipeStaging>()> staging = {}, Checksum checksum = {},
-        TransferPiece transfer_piece = {}, dist::PipelineTimeline* timeline = nullptr)
+        TransferPiece transfer_piece = {}, dist::PipelineTimeline* timeline = nullptr,
+        PairGeometry geometry = PairGeometry::flash_next())
         : pair::Pipe(rank, count, std::move(send), std::move(receive), std::move(abort),
-              options(checked_cut(cut), count, timeline), std::move(staging), std::move(checksum), std::move(transfer_piece)) {}
+              options(checked_cut(cut, geometry), count, timeline, geometry.seam), std::move(staging), std::move(checksum),
+              std::move(transfer_piece)) {}
 private:
-    static std::uint64_t checked_cut(pair::StageCut cut) {
-        if (cut.layer == 0U || cut.layer >= 48U) throw std::invalid_argument("pair prefill invalid cut");
+    static std::uint64_t checked_cut(pair::StageCut cut, const PairGeometry& geometry) {
+        if (cut.layer == 0U || cut.layer >= geometry.layers) throw std::invalid_argument("pair prefill invalid cut");
         return cut.wire();
     }
-    static pair::PipeOptions options(std::uint64_t cut, std::uint64_t count, dist::PipelineTimeline* timeline) {
+    static pair::PipeOptions options(std::uint64_t cut, std::uint64_t count, dist::PipelineTimeline* timeline,
+                                     SeamGeometry seam) {
         pair::PipeOptions value;
         value.timeline = timeline;
         value.timing = {pt_d2h_wait, pt_crc, pt_wire, pt_ack_wait, pt_header_wait, pt_h2d_wait};
         value.profile_label = "qwen-pair-profile";
         value.profile = pipe_profile_enabled();
         value.recheck_sent = envcfg::flag("STRIX_PAIR_SEAM_RECHECK", false);
-        value.validate = [cut, count](const pair::PipeHeader& header, std::uint64_t sequence) {
+        value.validate = [cut, count, seam](const pair::PipeHeader& header, std::uint64_t sequence) {
             if (header[0] != Seam::magic || header[1] != sequence || header[42] != 3U ||
                 header[41] != count || header[3] == 0U || header[3] > 16384U ||
                 header[4] != cut || header[7] > 32U)
                 throw std::runtime_error("pair prefill invalid seam header or cut mismatch");
-            return static_cast<std::size_t>(header[3]) * Seam::row_bytes;
+            // Both ranks must carry the same model geometry: the producer stamps its row size.
+            if (header[seam_row_bytes_slot] != seam.row_bytes())
+                throw std::runtime_error("pair prefill seam row size mismatch (the ranks run different model geometries)");
+            return static_cast<std::size_t>(header[3]) * seam.row_bytes();
         };
         return value;
     }

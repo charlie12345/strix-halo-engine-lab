@@ -498,7 +498,7 @@ void narrow_bits(std::mt19937& rng, cudaStream_t stream) {
     }
 }
 
-// Narrow smoke (--narrow-smoke, opt-in; the engine switch STRIX_MOE_CUDA_NARROW stays 0 by default): the r16 form alone,
+// Narrow smoke (--narrow-smoke, ctest ...-narrow-smoke; engine default STRIX_MOE_CUDA_NARROW=1): the r16 form alone,
 // ordered launches only (no graph, no PDL, no timing), R1 / R2 / R8 / R16 at the served Inkling gate-up shape (NVFP4
 // K = N = 2304, R1 = 8 experts x 1 row), both decodes, bits against the decode body. Small enough for compute-sanitizer
 // (memcheck / racecheck) in seconds; it is the first launch of every r16 instance the engine binds.

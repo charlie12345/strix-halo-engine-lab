@@ -596,6 +596,12 @@ The [native release gate commands](../../engine/prefill/hc-output-wmma-qualifica
 
 ## Every shipped Qwen default
 
+Qwen4 decode levers are admitted by model capability and are on by default per tier (same rule for every Qwen model):
+EXACT and quality take only the levers bitwise equal to their off path; FAST takes the same EXACT set until its gate v2
+PASS is recorded; TURBO adds the A8 routed set (lossy). Qwen3.8 Flash Next stays bit-identical. Off switch:
+`STRIX_QWEN_LEVER_CAPABILITY=0`, read once at startup (`exact` and `fast` force a set; `fast` under `--profile exact` or
+`quality` is refused at startup).
+
 The changelog of every default-on Qwen lever with its measured gain, exactness evidence and off switch is in
 [measured gains](../../measured-gains.md); the full catalog with preconditions and notices is
 [docs/optimizations.md](../../optimizations.md#qwen). Serving (HTTP routes, batching, prefix cache, security):

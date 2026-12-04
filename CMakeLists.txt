@@ -347,6 +347,7 @@ add_library(strix_core STATIC
     src/execution_tensor_access.cpp
     src/execution_resources.cpp
     src/gguf_reader.cpp
+    src/gguf_fused_rows.cpp
     src/model_family_registry.cpp
     src/kernel_registry.cpp
     src/mapped_model_file.cpp
@@ -473,6 +474,23 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/core/token_sampling_device_body.inl")
         set_tests_properties(strix-token-sampling-launch-schedule PROPERTIES
             LABELS "cpu;sampling;contracts" TIMEOUT 30)
+        add_test(NAME strix-qwen4-convert-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_convert_test.py")
+        set_tests_properties(strix-qwen4-convert-tests PROPERTIES
+            LABELS "cpu;qwen;tools" TIMEOUT 120 SKIP_RETURN_CODE 77)
+        # The gate capture test needs numpy + torch; register it only where both import,
+        # so the CI evidence step never sees a skipped case.
+        execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import numpy, torch"
+            RESULT_VARIABLE strix_qwen4_torch_rc OUTPUT_QUIET ERROR_QUIET)
+        if(strix_qwen4_torch_rc EQUAL 0)
+            add_test(NAME strix-qwen4-gate-capture-tests
+                COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_gate_capture_test.py")
+            set_tests_properties(strix-qwen4-gate-capture-tests PROPERTIES
+                LABELS "cpu;qwen;tools;gate" TIMEOUT 300 SKIP_RETURN_CODE 77)
+        endif()
+        add_test(NAME strix-qwen4-join-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_join_test.py")
+        set_tests_properties(strix-qwen4-join-tests PROPERTIES LABELS "cpu;qwen;tools" TIMEOUT 60)
     endif()
 endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"
@@ -2459,6 +2477,13 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3.8-flash-next.toml")
     set_tests_properties(strix-model-description-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
 
+    add_executable(strix-qwen-described-contract-tests tests/qwen_described_contract_tests.cpp)
+    target_link_libraries(strix-qwen-described-contract-tests PRIVATE strix_qwen_model_description strix_model_registry)
+    strix_target_warnings(strix-qwen-described-contract-tests)
+    add_test(NAME strix-qwen-described-contract-tests COMMAND strix-qwen-described-contract-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(strix-qwen-described-contract-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+
     add_executable(strix-model-registry-tests tests/model_registry_tests.cpp)
     target_link_libraries(strix-model-registry-tests PRIVATE strix_model_registry)
     strix_target_warnings(strix-model-registry-tests)
@@ -3262,6 +3287,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-weight-pack-tests)
     add_test(NAME strix-weight-pack-tests COMMAND strix-weight-pack-tests)
     set_tests_properties(strix-weight-pack-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-gguf-fused-rows-tests tests/gguf_fused_rows_tests.cpp)
+    target_include_directories(strix-gguf-fused-rows-tests PRIVATE include)
+    target_link_libraries(strix-gguf-fused-rows-tests PRIVATE strix_core)
+    target_compile_features(strix-gguf-fused-rows-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-gguf-fused-rows-tests)
+    add_test(NAME strix-gguf-fused-rows-tests COMMAND strix-gguf-fused-rows-tests)
+    set_tests_properties(strix-gguf-fused-rows-tests PROPERTIES LABELS "cpu")
     add_executable(strix-qwen-mtp-v2-shape-tests tests/qwen_mtp_v2_shape_tests.cpp)
     target_include_directories(strix-qwen-mtp-v2-shape-tests PRIVATE include)
     target_compile_features(strix-qwen-mtp-v2-shape-tests PRIVATE cxx_std_20)
@@ -3498,6 +3530,11 @@ if(BUILD_TESTING)
     target_include_directories(strix-decode-optimization-profile-tests PRIVATE src)
     strix_target_warnings(strix-decode-optimization-profile-tests)
     add_test(NAME strix-decode-optimization-profile-tests COMMAND strix-decode-optimization-profile-tests)
+    add_executable(strix-qwen-lever-capability-tests tests/qwen_lever_capability_tests.cpp)
+    target_link_libraries(strix-qwen-lever-capability-tests PRIVATE strix_core)
+    target_include_directories(strix-qwen-lever-capability-tests PRIVATE src)
+    strix_target_warnings(strix-qwen-lever-capability-tests)
+    add_test(NAME strix-qwen-lever-capability-tests COMMAND strix-qwen-lever-capability-tests)
     add_executable(strix-decode-optimization-profile-a8-cli-tests tests/decode_optimization_profile_tests.cpp)
     target_compile_definitions(strix-decode-optimization-profile-a8-cli-tests PRIVATE STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1)
     target_link_libraries(strix-decode-optimization-profile-a8-cli-tests PRIVATE strix_core)

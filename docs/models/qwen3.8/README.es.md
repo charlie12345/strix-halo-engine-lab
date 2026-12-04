@@ -556,6 +556,12 @@ Los [comandos de la puerta de publicación nativa](../../engine/prefill/hc-outpu
 
 ## Todos los valores predeterminados incorporados de Qwen
 
+Las palancas de decode de Qwen4 se admiten por capacidad del modelo y están activas por defecto según el nivel (la
+misma regla para todos los modelos Qwen): EXACT y quality toman solo las palancas bit a bit iguales a su ruta apagada;
+FAST toma el mismo conjunto EXACT hasta que conste su PASS de gate v2; TURBO añade el conjunto A8 enrutado (con
+pérdida). Qwen3.8 Flash Next sigue idéntico bit a bit. Interruptor de apagado: `STRIX_QWEN_LEVER_CAPABILITY=0`, leído una
+vez al arrancar (`exact` y `fast` fuerzan un conjunto; `fast` con `--profile exact` o `quality` se rechaza al arrancar).
+
 El registro de cambios de cada palanca de Qwen activada por defecto, con su ganancia medida, su evidencia de exactitud y
 su interruptor de desactivación, está en [ganancias medidas](../../measured-gains.es.md); el catálogo completo con
 condiciones previas y avisos es [docs/optimizations.md](../../optimizations.md#qwen). Servicio (rutas HTTP, batching,

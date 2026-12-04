@@ -842,8 +842,10 @@ struct HipKnownPrefixWindow::Impl {
         const std::function<ExecutionDispatchContext(std::uint32_t)>& hc_context,
         const std::function<ExecutionDispatchContext(std::uint32_t)>& inject_context,
         std::span<const std::uint32_t> seam_tokens) {
-        if (model.hidden_size != 2560U || model.hc_count != 4U || elementwise_config.activation != HipActivationStorage::bf16)
-            throw std::invalid_argument("layer-split seam requires Qwen 2560 x 4 BF16 geometry");
+        if (elementwise_config.activation != HipActivationStorage::bf16)
+            throw std::invalid_argument("layer-split seam requires BF16 activations");
+        // Wire row of the model contract: hidden x HC streams (Flash Next 2560 x 4 = 25,616 B).
+        const auto seam_geometry = qwen_pp::SeamGeometry::of(model.hidden_size, model.hc_count);
         const auto seam_position = hc_context(0).position;
         // Whole-layer cut: the attention mix that opens the layer. Half-layer cut: the feed-forward mix after
         // the attention sub-block. Both carry the same row: four streams, the mix output, four coefficients.
@@ -853,7 +855,7 @@ struct HipKnownPrefixWindow::Impl {
         const bool seam_half = seam_op == SerialOp::mlp_hyper_mix;
         if (qwen_pp::pipe_context.pipe && seam_half != qwen_pp::pipe_context.half)
             throw std::logic_error("pair prefill seam is not at the negotiated cut");
-        const auto seam_size = static_cast<std::size_t>(seam_rows) * qwen_pp::Seam::row_bytes;
+        const auto seam_size = static_cast<std::size_t>(seam_rows) * seam_geometry.row_bytes();
         auto& pair_context = qwen_pp::pipe_context;
         qwen_pp::PipeFrame* pair_frame = nullptr;
         if (pair_context.pipe) {
@@ -941,8 +943,8 @@ struct HipKnownPrefixWindow::Impl {
                 resolve_dispatch_read(hc_dispatch, 0), resolve_dispatch_write(hc_dispatch, 0),
                 resolve_dispatch_read(inject_dispatch, 2)};
             const std::array<std::size_t, 3> seam_lengths{
-                qwen_pp::Seam::hc_bytes, qwen_pp::Seam::attention_bytes, qwen_pp::Seam::coefficient_bytes};
-            std::size_t seam_offset = static_cast<std::size_t>(seam_row) * qwen_pp::Seam::row_bytes;
+                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
+            std::size_t seam_offset = static_cast<std::size_t>(seam_row) * seam_geometry.row_bytes();
             for (std::size_t seam_part = 0; seam_part < seam_sources.size(); ++seam_part) {
                 const auto& seam_source = seam_sources[seam_part];
                 if (!seam_source.address || seam_source.bytes < seam_lengths[seam_part])
@@ -958,7 +960,7 @@ struct HipKnownPrefixWindow::Impl {
         }
         if (seam_batched) {
             const std::array<std::size_t, 3> seam_lengths{
-                qwen_pp::Seam::hc_bytes, qwen_pp::Seam::attention_bytes, qwen_pp::Seam::coefficient_bytes};
+                seam_geometry.hc_bytes(), seam_geometry.attention_bytes(), seam_geometry.coefficient_bytes()};
             std::size_t seam_part_offset = 0;
             for (std::size_t seam_part = 0; seam_part < seam_rows_at.size(); ++seam_part) {
                 const auto& addresses = seam_rows_at[seam_part];
@@ -967,10 +969,10 @@ struct HipKnownPrefixWindow::Impl {
                 bool uniform = stride >= length;
                 for (std::size_t row = 1; uniform && row < addresses.size(); ++row)
                     uniform = addresses[row] > addresses[row - 1U] && addresses[row] - addresses[row - 1U] == stride;
-                if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, qwen_pp::Seam::row_bytes,
+                if (uniform) pair_frame->staging->copy_rows(save, seam_part_offset, seam_geometry.row_bytes(),
                     reinterpret_cast<void*>(addresses[0]), static_cast<std::size_t>(stride), length, addresses.size());
                 else for (std::size_t row = 0; row < addresses.size(); ++row)
-                    pair_frame->staging->copy(save, row * qwen_pp::Seam::row_bytes + seam_part_offset,
+                    pair_frame->staging->copy(save, row * seam_geometry.row_bytes() + seam_part_offset,
                         reinterpret_cast<void*>(addresses[row]), length);
                 seam_part_offset += length;
             }
@@ -1005,6 +1007,7 @@ struct HipKnownPrefixWindow::Impl {
                 for (std::size_t marker = 0; marker < prefill_folded.size(); ++marker)
                     header[8U + marker] = prefill_folded[marker];
                 header[41] = pair_context.pipe->count();
+                header[qwen_pp::seam_row_bytes_slot] = seam_geometry.row_bytes();
             }
             if (save) pair_context.pipe->release(pair_context.sequence);
         }
@@ -1016,8 +1019,9 @@ struct HipKnownPrefixWindow::Impl {
             pp_seam_bytes.clear();
             pp_seam_valid = false;
         }
-        std::fprintf(stderr, "qwen-split seam=%s rows=%u bytes-per-row=25616 position=%llu\n",
-            save ? "save" : "load", seam_rows, static_cast<unsigned long long>(seam_position));
+        std::fprintf(stderr, "qwen-split seam=%s rows=%u bytes-per-row=%llu position=%llu\n",
+            save ? "save" : "load", seam_rows, static_cast<unsigned long long>(seam_geometry.row_bytes()),
+            static_cast<unsigned long long>(seam_position));
     }
 
     void pp_dump_layer_input(std::size_t pp_step, std::uint32_t pp_rows,
@@ -1025,9 +1029,10 @@ struct HipKnownPrefixWindow::Impl {
         hip_check(hipDeviceSynchronize(), "PP stage-B input dump fence");
         const bool pp_folded = std::find(prefill_folded.begin(), prefill_folded.end(), pp_step) != prefill_folded.end();
         std::array<std::uint64_t, 3> pp_hashes{14695981039346656037ULL, 14695981039346656037ULL, 14695981039346656037ULL};
-        std::vector<std::byte> pp_scratch(qwen_pp::Seam::hc_bytes);
+        const auto pp_geometry = qwen_pp::SeamGeometry::of(model.hidden_size, model.hc_count);
+        std::vector<std::byte> pp_scratch(pp_geometry.hc_bytes());
         const std::array<std::size_t, 3> pp_lengths{
-            qwen_pp::Seam::hc_bytes, qwen_pp::Seam::attention_bytes, qwen_pp::Seam::coefficient_bytes};
+            pp_geometry.hc_bytes(), pp_geometry.attention_bytes(), pp_geometry.coefficient_bytes()};
         for (std::uint32_t pp_row = 0; pp_row < pp_rows; ++pp_row) {
             const auto pp_dispatch = pp_context(pp_row);
             for (std::size_t pp_part = 0; pp_part < (pp_folded ? 3U : 1U); ++pp_part) {

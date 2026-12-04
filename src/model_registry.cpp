@@ -56,6 +56,8 @@ std::vector<Entry> parse(const md::ModelDescription& file) {
         e.cmake = text(t, "cmake", id, false);
         e.profile_tag = text(t, "profile_tag", id, false);
         e.allow_pending_env = text(t, "allow_pending_env", id, false);
+        e.select = text(t, "select", id, false);
+        if (!e.select.empty() && e.select != "exact") throw std::invalid_argument("model " + id + ": select must be \"exact\"");
         e.defaults = list(t, "defaults", id);
         e.apps = list(t, "apps", id);
         e.adapter = list(t, "adapter", id);

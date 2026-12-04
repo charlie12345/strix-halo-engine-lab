@@ -154,6 +154,15 @@ int main() try {
         if (strix::staged_router_one_row_eligible(2560,512,address,0x1000U) ||
             strix::staged_router_one_row_eligible(2560,512,0x2000U,address))
             throw std::runtime_error("one-row staged router accepted a missing or misaligned address");
+    // Steps trait: 2560 -> 20 always; 2048 -> 16 only when opted in; every other width or a bad address -> 0.
+    if (strix::staged_router_one_row_steps(2560,512,0x2000U,0x1000U,false) != 20U ||
+        strix::staged_router_one_row_steps(2560,512,0x2000U,0x1000U,true) != 20U ||
+        strix::staged_router_one_row_steps(2048,256,0x2000U,0x1000U,true) != 16U ||
+        strix::staged_router_one_row_steps(2048,256,0x2000U,0x1000U,false) != 0U ||
+        strix::staged_router_one_row_steps(2048,0,0x2000U,0x1000U,true) != 0U ||
+        strix::staged_router_one_row_steps(2048,256,0x2004U,0x1000U,true) != 0U ||
+        strix::staged_router_one_row_steps(2688,256,0x2000U,0x1000U,true) != 0U)
+        throw std::runtime_error("one-row staged router Steps trait mismatch");
     strix::validate_wave_router_selection_contract(512,32,true,false);
     rejects([]{strix::validate_wave_router_selection_contract(512,33,true,false);});
     rejects([]{strix::validate_wave_router_selection_contract(512,10,false,false);});

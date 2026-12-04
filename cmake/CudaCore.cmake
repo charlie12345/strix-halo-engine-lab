@@ -304,6 +304,11 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-cuda-grouped-tall-test COMMAND strix-cuda-grouped-tall-test)
     set_tests_properties(strix-cuda-grouped-tall-test PROPERTIES LABELS "gpu;cuda;moe;exactness")
+    # The default narrow decode body (r16 form, STRIX_MOE_CUDA_NARROW default 1): R1/R2/R8/R16 bits against the decode body.
+    if(STRIX_CUDA_NVFP4_ARCHITECTURES)
+        add_test(NAME strix-cuda-grouped-tall-narrow-smoke COMMAND strix-cuda-grouped-tall-test --narrow-smoke)
+        set_tests_properties(strix-cuda-grouped-tall-narrow-smoke PROPERTIES LABELS "gpu;cuda;moe;exactness" TIMEOUT 60)
+    endif()
     # Grouped W4A4 expert tile: device fixture (quantiser bitwise, projection bound) + no-model bench (--bench). sm_120a only.
     if(STRIX_CUDA_NVFP4_ARCHITECTURES)
         add_executable(strix-cuda-grouped-w4a4-test ${_cc_root}/tests/moe_core/grouped_w4a4_cuda.cu)

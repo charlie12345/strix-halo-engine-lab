@@ -5,7 +5,8 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     SerialSessionContext& session,HipMtpTargetHidden& target,HipMtpRuntime& runtime,
     const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt) {
-    if(!qwen_pp::decode_enabled() || model.hidden_layers!=48U || !tiled.rows || tokens.empty() ||
+    const auto geometry=qwen_pp::PairGeometry::of(model.hidden_layers,model.hidden_size,model.hc_count);
+    if(!qwen_pp::decode_enabled() || !tiled.rows || tokens.empty() ||
        session.next_position || runtime.next_source_position() ||
        tiled.cache || tiled.rtx_import || !resources.session_state_layout || !resources.session_state_memory ||
        !resources.model_weights || !tiled.block_owner ||
@@ -15,23 +16,24 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
     const unsigned rank=std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
     qwen_pp::LegalCuts legal{};
-    for(std::uint32_t layer=1;layer<48U;++layer) {
+    for(std::uint32_t layer=1;layer<geometry.layers;++layer) {
         const auto first=std::find_if(compiled.execution.steps.begin(),compiled.execution.steps.end(),
             [&](const auto& step){return step.layer==layer;});
         legal[layer]=first!=compiled.execution.steps.end() && first->op==SerialOp::attn_hyper_mix &&
             std::any_of(compiled.execution.steps.begin(),compiled.execution.steps.end(),
                 [&](const auto& step){return step.layer==layer && step.op==SerialOp::attn_inject;});
     }
-    const auto legal_half=qwen_pp::legal_cuts(compiled.execution.steps,SerialOp::mlp_hyper_mix,SerialOp::mlp_inject,false);
+    const auto legal_half=qwen_pp::legal_cuts(compiled.execution.steps,SerialOp::mlp_hyper_mix,SerialOp::mlp_inject,false,
+        geometry.layers);
     const char* cut_env=std::getenv("STRIX_QWEN_PF_PIPE_CUT");
     const char* costs_env=std::getenv("STRIX_QWEN_PF_PIPE_COSTS");
     qwen_pp::CutPrediction prediction;
     if(costs_env) {
-        const auto costs=qwen_pp::load_costs(costs_env,tokens.size());
-        prediction=cut_env?qwen_pp::predict_cut(costs,qwen_pp::parse_stage_cut(cut_env,legal,legal_half)):
+        const auto costs=qwen_pp::load_costs(costs_env,tokens.size(),geometry.layers);
+        prediction=cut_env?qwen_pp::predict_cut(costs,qwen_pp::parse_stage_cut(cut_env,legal,legal_half,geometry)):
             qwen_pp::choose_cut(costs,legal,legal_half,strix::pair::chain::process_stage_cost_scale());
     } else {
-        const auto cut=qwen_pp::parse_stage_cut(cut_env,legal,legal_half);
+        const auto cut=qwen_pp::parse_stage_cut(cut_env,legal,legal_half,geometry);
         prediction.cut=cut.layer;prediction.half=cut.half;
     }
     // A half-layer cut leaves the attention state of the cut layer with stage A.
@@ -71,7 +73,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     tokens=tokens.first(static_cast<std::size_t>(route.prefix));
     const auto cut_text=prediction.stage().text();
-    const auto range=rank==0U?"0:"+cut_text:cut_text+":48";
+    const auto range=rank==0U?"0:"+cut_text:cut_text+":"+std::to_string(geometry.layers);
     // Window verification after handoff must never inherit the stage-only range.
     struct RestoreRange {
         std::string previous;
@@ -99,11 +101,11 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     qwen_pp::Pipe pipe(rank,(tokens.size()+tiled.rows-1U)/tiled.rows,
         [&](std::span<const std::byte> data){link->send(data);},
         [&](std::span<std::byte> data){link->receive(data);},[&]{link->abort("pair handoff MTP stopped");},prediction.stage(),
-        [&]{return qwen_pp::make_hip_pipe_staging(static_cast<std::size_t>(tiled.rows)*qwen_pp::Seam::row_bytes);},
+        [&]{return qwen_pp::make_hip_pipe_staging(static_cast<std::size_t>(tiled.rows)*geometry.seam.row_bytes());},
         [](std::span<const std::byte> data){return dist::crc32c(data);},
         [&](bool sending, qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
             return link->piece(sending, staging, offset, bytes);
-        });
+        },nullptr,geometry);
     auto& context=qwen_pp::pipe_context;
     context={&pipe,rank,0U,compiled.execution_identity^tiled.numerical_plan.block.execution^
         tiled.numerical_plan.block.kernel,prediction.cut,nullptr,prediction.half};
@@ -158,7 +160,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     const auto append=[&](qwen_pp::StatePart part,std::uintptr_t address) {
         parts.push_back(part);addresses.push_back(address);
     };
-    for(std::uint32_t layer=state_begin;layer<48U;++layer) {
+    for(std::uint32_t layer=state_begin;layer<geometry.layers;++layer) {
         const bool attention=(layer+1U)%model.full_attention_interval==0U;
         for(const auto component:{SessionStateComponent::attention_kv,SessionStateComponent::recurrent_matrix,
             SessionStateComponent::gdn_convolution,SessionStateComponent::sparse_index}) {
@@ -172,7 +174,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     // Stage A owns the input PLE history; stage B skips that prelude. Keep
     // rank 0's history instead of installing stage B's unwritten allocation.
     const auto logits_index=parts.size();
-    append({48U,0xffffffffU,model.vocab_size*sizeof(float)},0U);
+    append({geometry.layers,0xffffffffU,model.vocab_size*sizeof(float)},0U);
     auto received_descriptor=descriptor;
     auto state_staging=qwen_pp::make_hip_state_staging();
     const auto bytes=qwen_pp::handoff_overlap(rank==1U,parts,
@@ -196,7 +198,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
                 state_staging->copy_device(save,device,data);
             }
         },[](std::span<const std::byte> data){return dist::crc32c(data);},
-        [&]{link->abort("pair handoff MTP state transfer failed");});
+        [&]{link->abort("pair handoff MTP state transfer failed");},geometry.layers);
     check_copy(hipDeviceSynchronize());
     if(rank==0U) {
         runtime.restore_cache_frontier(qualified,activated,descriptor[2]);

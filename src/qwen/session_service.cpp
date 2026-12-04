@@ -82,7 +82,7 @@ void install_session_service(serve::ServiceFactories& factories, NativeHttp laun
     serve::ServiceFactory factory;
     factory.sampling_default = SampledAcceptance::coupled;
     factory.validate = [](const serve::ServiceSelection& selection) {
-        qwen_description::assert_matches(ModelContract::qwen38_flash_next(), selection.description);
+        qwen_description::assert_matches(qwen_description::described_contract(selection.description), selection.description);
         auto result = std::make_shared<Prepared>();
         result->arguments = {"strix-serve"};
         result->arguments.insert(result->arguments.end(), selection.arguments.begin(), selection.arguments.end());

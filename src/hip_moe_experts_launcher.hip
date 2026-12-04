@@ -3396,22 +3396,31 @@ void mtp_moe_range(MtpDeviceView v,std::uint64_t required,unsigned alignment) {
         throw std::invalid_argument("MTP routed device view is invalid");
 }
 bool mtp_moe_overlap(MtpDeviceView a,MtpDeviceView b){return a.address<b.address+b.bytes && b.address<a.address+a.bytes;}
+HipMtpFfnGeometry mtp_moe_geometry(const ModelContract& m) {
+    if(m.hidden_size>4096U || m.moe_intermediate_size>768U || m.num_experts>std::numeric_limits<std::uint32_t>::max() ||
+       m.num_experts_per_token>16U)
+        throw std::invalid_argument("MTP routed geometry is outside the exact MTP FFN envelope");
+    return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.moe_intermediate_size),
+        static_cast<std::uint32_t>(m.num_experts),static_cast<std::uint32_t>(m.num_experts_per_token)};
+}
 void mtp_moe_prepare(const MtpNativeContext& c) {
     if(!c.model || !c.plan || !c.tensors || !c.resources)throw std::invalid_argument("MTP routed context is incomplete");
     c.resources->validate_stage();
     if(c.model!=&c.resources->model() || c.plan!=&c.resources->plan() || c.tensors!=&c.resources->tensors() ||
-       c.position>=c.resources->context_capacity() || c.model->hidden_size!=2560U || c.model->moe_intermediate_size!=640U ||
-       c.model->num_experts!=512U || c.model->num_experts_per_token!=10U)
-        throw std::invalid_argument("MTP routed context is not bound to its actual canonical owner");
+       c.position>=c.resources->context_capacity())
+        throw std::invalid_argument("MTP routed context is not bound to its actual owner");
+    const auto g=mtp_moe_geometry(*c.model);
+    if(!hip_mtp_ffn_geometry_valid(g))throw std::invalid_argument("MTP routed geometry is outside the exact MTP FFN envelope");
+    const std::uint64_t h=g.hidden,f=g.intermediate,e=g.experts,k=g.top_k;
     const auto& owner=*c.resources;const auto& t=*c.tensors;
     const auto input=owner.view(HipMtpBuffer::hidden0),out=owner.view(HipMtpBuffer::hidden2),
         temp=owner.view(HipMtpBuffer::moe_workspace),routes=owner.view(HipMtpBuffer::routes),
         rw=owner.view(HipMtpBuffer::route_weights),status=owner.view(HipMtpBuffer::status);
-    mtp_moe_range(input,5120U,2U);mtp_moe_range(out,5120U,2U);mtp_moe_range(temp,(1280U+2560U)*4U,4U);
-    mtp_moe_range(routes,40U,4U);mtp_moe_range(rw,40U,4U);mtp_moe_range(status,4U,4U);
+    mtp_moe_range(input,h*2U,2U);mtp_moe_range(out,h*2U,2U);mtp_moe_range(temp,hip_mtp_routed_temp_floats(g)*4U,4U);
+    mtp_moe_range(routes,k*4U,4U);mtp_moe_range(rw,k*4U,4U);mtp_moe_range(status,4U,4U);
     std::array<MtpDeviceView,3> weights{};const std::array tensors{t.expert_gate,t.expert_up,t.expert_down};
     for(std::size_t i=0;i<tensors.size();++i){const auto pair=tensors[i];const bool down=i==2U;
-        const std::vector<std::uint64_t> dims{down?640U:2560U,down?2560U:640U,512U};
+        const std::vector<std::uint64_t> dims{down?f:h,down?h:f,e};
         const std::uint64_t n=dims[0]/32U*34U*dims[1]*dims[2];
         if(!pair.manifest || !pair.runtime || pair.manifest->ggml_type!=8U || pair.manifest->dimensions!=dims ||
            pair.manifest->byte_size!=n || !runtime_tensor_gpu_visible(pair.runtime->storage))
@@ -3435,7 +3444,7 @@ void launch_hip_mtp_routed_experts(const MtpNativeContext& c,void* raw_stream) {
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("MTP routed is eager only");
     check_hip(hipPeekAtLastError(),"MTP routed prior HIP error");
     const auto& o=*c.resources;const auto& t=*c.tensors;
-    enqueue_hip_mtp_routed_experts_q8(reinterpret_cast<const std::uint16_t*>(o.view(HipMtpBuffer::hidden0).address),
+    enqueue_hip_mtp_routed_experts_q8(mtp_moe_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(o.view(HipMtpBuffer::hidden0).address),
         reinterpret_cast<const std::uint32_t*>(o.view(HipMtpBuffer::routes).address),
         reinterpret_cast<const float*>(o.view(HipMtpBuffer::route_weights).address),
         reinterpret_cast<const void*>(t.expert_gate.runtime->address),reinterpret_cast<const void*>(t.expert_up.runtime->address),
@@ -3445,25 +3454,34 @@ void launch_hip_mtp_routed_experts(const MtpNativeContext& c,void* raw_stream) {
 }
 void enqueue_hip_mtp_routed_experts_q8(const std::uint16_t* input,const std::uint32_t* routes,const float* rw,
     const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,void* raw_stream) {
-    const auto stream=static_cast<hipStream_t>(raw_stream);auto* accumulation=temp+1280U;
-    check_hip(hipMemsetAsync(accumulation,0,2560U*4U,stream),"MTP routed clear local accumulation");
-    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,routes,rw,10U,512U,status,nullptr);
+    enqueue_hip_mtp_routed_experts_q8(hip_mtp_flash_next_ffn,input,routes,rw,gate,up,down,temp,status,output,raw_stream);
+}
+// Same kernels for every geometry; for (2560, 640, 512, 10) the grids (640 / 3 / 2560 / 10 blocks) and the arguments
+// are those of the former Flash-Next-only body.
+void enqueue_hip_mtp_routed_experts_q8(const HipMtpFfnGeometry& g,const std::uint16_t* input,const std::uint32_t* routes,
+    const float* rw,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,
+    void* raw_stream) {
+    if(!hip_mtp_ffn_geometry_valid(g))throw std::invalid_argument("MTP routed geometry is outside the exact MTP FFN envelope");
+    const auto stream=static_cast<hipStream_t>(raw_stream);const unsigned h=g.hidden,f=g.intermediate,e=g.experts,k=g.top_k;
+    auto* accumulation=temp+2U*f;
+    check_hip(hipMemsetAsync(accumulation,0,static_cast<std::size_t>(h)*4U,stream),"MTP routed clear local accumulation");
+    STRIX_HIP_LAUNCH_GGL(Wave32, validate_routes_kernel,dim3(1),dim3(kThreads),0,stream,routes,rw,k,e,status,nullptr);
     check_hip(hipGetLastError(),"MTP routed dynamic route validation");
-    for(unsigned slot=0;slot<10U;++slot){
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(640U),dim3(kThreads),0,stream,
-            input,routes,slot,gate,2560U,640U,512U,temp,status);
+    for(unsigned slot=0;slot<k;++slot){
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(f),dim3(kThreads),0,stream,
+            input,routes,slot,gate,h,f,e,temp,status);
         check_hip(hipGetLastError(),"MTP routed Q8 gate");
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(640U),dim3(kThreads),0,stream,
-            input,routes,slot,up,2560U,640U,512U,temp+640U,status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(f),dim3(kThreads),0,stream,
+            input,routes,slot,up,h,f,e,temp+f,status);
         check_hip(hipGetLastError(),"MTP routed Q8 up");
-        STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,dim3(3U),dim3(kThreads),0,stream,temp,640U,status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, routed_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,temp,f,status);
         check_hip(hipGetLastError(),"MTP routed activation");
-        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float,WeightKind::q8_0>),dim3(2560U),dim3(kThreads),0,stream,
-            temp,routes,rw,slot,down,640U,2560U,512U,accumulation,status);
+        STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float,WeightKind::q8_0>),dim3(h),dim3(kThreads),0,stream,
+            temp,routes,rw,slot,down,f,h,e,accumulation,status);
         check_hip(hipGetLastError(),"MTP routed ascending slot down");
     }
-    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>),dim3(10U),dim3(kThreads),0,stream,
-        accumulation,output,2560U,status);
+    STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(commit_experts_kernel<std::uint16_t>),dim3((h+kThreads-1U)/kThreads),dim3(kThreads),0,stream,
+        accumulation,output,h,status);
     check_hip(hipGetLastError(),"MTP routed BF16 final commit");
 }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME

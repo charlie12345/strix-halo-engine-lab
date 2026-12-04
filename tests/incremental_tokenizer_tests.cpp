@@ -167,6 +167,21 @@ std::size_t check_text(const BpeTokenizer& tokenizer, const std::string& text, b
     return slices_seen;
 }
 
+// "qwen4" (the Qwen4 release's pretokenize_regex) is the qwen35 rule: equal ids on every text, plain and special.
+void qwen4_rule_is_qwen35() {
+    const auto parts = fragments();
+    const auto q35 = make_tokenizer("qwen35");
+    const auto q4 = make_tokenizer("qwen4");
+    Random random{0xC0FFEE1234567ULL};
+    for (int n = 0; n < 400; ++n) {
+        std::string text;
+        const auto count = random.next(40U);
+        for (std::uint32_t i = 0; i < count; ++i) text += parts[random.next(static_cast<std::uint32_t>(parts.size()))];
+        for (const bool special : {true, false})
+            require(q4->encode(text, special) == q35->encode(text, special), "qwen4 differs from qwen35 on a text");
+    }
+}
+
 void equivalence() {
     const auto parts = fragments();
     for (const char* pre : {"qwen35", "deepseek-v3", "glm4"}) {
@@ -558,6 +573,7 @@ int main(int argc, char** argv) {
             return bench(argv[2], argc >= 4 ? static_cast<std::size_t>(std::stoull(argv[3])) : 100000U);
         benchmark_rejects_nonpositive_rounds();
         equivalence();
+        qwen4_rule_is_qwen35();
         interfaces_and_stream();
         malformed_assets();
     } catch (const std::exception& error) {

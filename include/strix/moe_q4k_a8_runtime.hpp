@@ -100,8 +100,10 @@ struct RuntimeLayerClassification {
     const ModelContract& model, const ModelManifest& manifest);
 // Explicit current-model slot-parallel admission before residency. The five
 // noneligible layers retain their existing per-slot fallback.
+// `capability_contracts`: the capability lever set applied (strix/qwen_lever_capability.hpp): another described
+// contract is admitted by the Q5_1 contract envelope; false keeps the Flash Next layer map only.
 void validate_slot_parallel_manifest(
-    const ModelContract& model, const RuntimeLayerClassification& classification);
+    const ModelContract& model, const RuntimeLayerClassification& classification, bool capability_contracts = false);
 // Source/content scope is distinct from numerical qualification. The explicit
 // arithmetic candidates retain one canonical Q5_K fallback and, if Q8_0 is not
 // requested, the four canonical Q4_K/Q8_0 fallback layers.

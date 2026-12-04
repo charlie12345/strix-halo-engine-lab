@@ -23,6 +23,17 @@ inline constexpr bool staged_router_one_row_eligible(std::uint64_t hidden, std::
     return hidden == 2560 && experts != 0 && hidden_address != 0 && hidden_address % 16U == 0 &&
         weight_address != 0 && weight_address % 16U == 0;
 }
+// Steps trait of that same staged one-row kernel (Steps chunks of 128 features; the chain order does not depend on
+// Steps): 20 for hidden 2560, 16 for hidden 2048 (Qwen4-35B-A3B). The 16-chunk instantiation is opt-in
+// (STRIX_ROUTER_STAGED_STEPS16=1) until its device identity ticket. 0 = not eligible, the caller keeps its form.
+inline constexpr std::uint32_t staged_router_one_row_steps(std::uint64_t hidden, std::uint64_t experts,
+    std::uintptr_t hidden_address, std::uintptr_t weight_address, bool steps16) noexcept {
+    if (staged_router_one_row_eligible(hidden, experts, hidden_address, weight_address)) return 20U;
+    if (steps16 && hidden == 2048 && experts != 0 && hidden_address != 0 && hidden_address % 16U == 0 &&
+        weight_address != 0 && weight_address % 16U == 0)
+        return 16U;
+    return 0U;
+}
 
 
 inline void validate_wave_router_selection_contract(

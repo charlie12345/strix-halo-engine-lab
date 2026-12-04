@@ -98,6 +98,7 @@ struct PreSplitRule {
 };
 constexpr PreSplitRule kPreSplitRules[] = {
     {"qwen35", SplitScheme::word_runs, true, 1U, false, false, false},
+    {"qwen4", SplitScheme::word_runs, true, 1U, false, false, false}, // same alternatives; (?i:) spells the contractions
     {"joyai-llm", SplitScheme::isolating_splits, true, 1U, false, true, false},
     {"deepseek-v3", SplitScheme::isolating_splits, true, 1U, false, true, false},
     {"hy_v4", SplitScheme::isolating_splits, true, 1U, false, true, false},

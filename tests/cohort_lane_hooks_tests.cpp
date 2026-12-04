@@ -557,7 +557,7 @@ void test_chain_cold_start_and_request_evidence() {
             lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "cold");
         // A cap below the fixture's prompt cost expires without publishing a partial table.
         if (cold_traces.empty()) {
-            backend.prefill_wall = 8100.0;
+            backend.prefill_wall = strix::serve::kChainCalibrationBudgetMs + 100.0;  // past the default budget
             calibrate_lane_depth(backend, lane_config, 8U, 64U);
             check(!lane_config.startup_depth_costs && backend.verify_shapes.empty() && backend.retired_lanes == 1U,
                   "expired budget retires the synthetic lane without buying a verify");

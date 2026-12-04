@@ -559,10 +559,11 @@ void test_pack_admission() {
     gate.tier.env = automatic.tier.env;
     const weight::WeightLoadExtent gate_extent{8230U, 1U};
     const auto selected = mini::mini_request_lowbit_head(gate, "gfx1151", run, 7974U, gate_extent.context, true);
+    // TURBO's column is sp4t-attn (no gate band default); the governed gate arm is then bound on the same state.
+    require(selected.value == "sp4t-attn" && gate.governed_sp4, "TURBO resolves the governed SP4 attention arm");
+    gate.qualify = &weight::kAttentionGateHeadSP4TPolicy;
     auto gate_plan = mini::resolve_mini_resident_weight_load(profile::Name::turbo, gate, scope, gate_extent);
-    require(selected.value == "sp4t-attn-gate" && gate.governed_sp4 &&
-                gate_plan.gate_storage == weight::kSP4TWeightStorage,
-            "the TURBO gate arm resolves the shared compact gate role");
+    require(gate_plan.gate_storage == weight::kSP4TWeightStorage, "the gate arm resolves the shared compact gate role");
     const auto gate_adjacent = mini::mini_lowbit_pack_source(model, gate, nullptr);
     const auto gate_named = mini::mini_lowbit_pack_source(model, gate, path.string().c_str());
     require(std::filesystem::path(gate_adjacent.path) == path.parent_path() / mini::kMiniSp4GatePackFile &&

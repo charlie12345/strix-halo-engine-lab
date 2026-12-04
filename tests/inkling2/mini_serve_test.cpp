@@ -1399,9 +1399,9 @@ void profile_parity() {
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    const bool resident = c.device == "gfx1151" && c.extent.context >= (turbo ? 2286U : 175U);
-                    require((decline->reason.find(turbo ? " resident: requests in 2286..8230 x 1..1"
-                                                        : " resident: requests in 175..32832 x 1..1") != std::string::npos) ==
+                    // FAST sp4t and TURBO sp4t-attn share the decode band 175..32832 (one lane).
+                    const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
+                    require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
@@ -1896,6 +1896,8 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
+        if (one.str().find("weight_storage plain.bf16@1 weight_status pending") == std::string::npos)
+            std::fprintf(stderr, "%s%s%s", one.str().c_str(), one_error.str().c_str(), "\n");
         require(one_rc == 0 && !created &&
                     one.str().find("weight_storage plain.bf16@1 weight_status pending") != std::string::npos,
                 "one-slot FAST inspection uses the same BF16 incumbent as wider serving");

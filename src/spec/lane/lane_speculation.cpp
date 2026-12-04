@@ -603,9 +603,13 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                             const auto elapsed = budget.now_ms() - start;
                             const bool full_offer = drafts.size() == k;
                             if (full_offer) admitted_depth = std::max(admitted_depth, k);
-                            (void)verify(1U);
-                            for (const auto& follower : arms)
-                                if (follower.chain) follower.chain->accept(std::span(&anchor, 1U));
+                            // Retire the synthetic window; past the deadline no verify is bought (the stage
+                            // still records its fixed sample count).
+                            if (!budget.expired()) {
+                                (void)verify(1U);
+                                for (const auto& follower : arms)
+                                    if (follower.chain) follower.chain->accept(std::span(&anchor, 1U));
+                            }
                             return full_offer ? elapsed : 0.0;
                         });
                     }

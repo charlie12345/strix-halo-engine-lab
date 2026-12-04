@@ -2356,7 +2356,7 @@ void resident_arithmetic_band() {
                 const auto resolved = p::resolve(fixture, inputs);
                 const auto* entry = resolved.find(mini::kMiniLowBitHead);
                 const bool covered = band == &complete || (band == &narrow && width <= 16U);
-                require(entry && (entry->value == "sp4t-attn") == (tier != p::Name::standard && covered),
+                require(entry && (entry->value == partial.value) == (tier != p::Name::standard && covered),
                         "arithmetic selection requires a cohort receipt covering every width up to capacity");
             }
             for (const bool pending : {false, true}) {

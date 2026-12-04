@@ -708,11 +708,9 @@ inline constexpr auto kMiniLadderWithoutSerialGate = [] {
     std::ranges::copy(kMiniStartupLadder, tensor);
     return ladder;
 }();
-inline constexpr auto kMiniLadder = [] {
-    std::array<profile::LadderRow, kMiniLadderWithoutSerialGate.size() + 1U> ladder{};
-    *std::ranges::copy(kMiniLadderWithoutSerialGate, ladder.begin()).out = kMiniSp4GateDecodeBand;
-    return ladder;
-}();
+// TURBO's column is sp4t-attn (FAST = sp4t): the serial gate band (kMiniSp4GateDecodeBand) is no column default; the
+// gate arm stays an explicit setting (STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate) with its own admission.
+inline constexpr auto kMiniLadder = kMiniLadderWithoutSerialGate;
 
 // The lever table must stay bound here: an unbound row is never resolved, so its switch is silently ignored.
 inline constexpr std::string_view kMiniPackedVariant = "inkling2-mini-moe-packed";

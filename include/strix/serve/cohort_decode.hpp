@@ -9,6 +9,7 @@
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/serve/mixed_prompt_windows.hpp"
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
@@ -89,6 +90,10 @@ struct CohortGroup {
     std::uint32_t offset = 0;      // first row in the flat token/output spans
     CohortOutput output = CohortOutput::scores;
     std::uint32_t live_lanes = 0;  // optional scheduler width for a standalone verify; 0 = unavailable
+    // A kept prompt window (CohortConfig::mixed_windows). A backend with a mixed pass runs every verify that carries
+    // one through that pass, alone or beside decode rows, so the prompt's rows take one arithmetic route whatever
+    // the traffic around them (served, alone, one-row tail and KV replay alike).
+    bool prompt_window = false;
 };
 
 // One member of a grouped prompt pass: `tokens` appended to `lane` as prefill(lane, tokens, first) would.
@@ -301,6 +306,12 @@ public:
     }
     // Drains an outstanding transaction after a failed decision or submission.
     virtual void discard_verify() {}
+    // Prompt windows (CohortConfig::mixed_windows): starts a fresh sequence on `lane` with nothing committed, as
+    // prefill(lane, tokens, true) would before its rows, so the prompt's rows can follow as kept verify windows
+    // (verify + commit with every row kept). False declines (the default): the prompt keeps its prefill route.
+    [[nodiscard]] virtual bool begin_prompt_window(std::uint32_t) { return false; }
+    // True when a lane's prompt can be served as kept verify windows at all (the windows run on the verify body).
+    [[nodiscard]] virtual bool supports_prompt_windows() const { return false; }
     virtual void release(std::uint32_t lane) = 0;  // the lane is free
     // Replay the original prompt pieces and committed greedy IDs to restore the
     // target state exactly. The replay may use the lane's advertised verify window.
@@ -785,6 +796,21 @@ struct CohortConfig {
     // them runs no thin passes during the admission and no staggered tail. Once any lane has run a decode pass the
     // plan is the planner's. Scheduling only: every lane's ids are those of its solo run.
     bool burst_admission = false;
+    // One-pass burst (the engine's data; STRIX_SERVE_BURST_ONE_PASS=0/1 overrides it): while no lane decodes, the
+    // prompt group takes every waiting whole prompt (older than the head too) up to the executor's certified ONE
+    // physical pass (PrefillGroupPolicy::widened_for_burst: max_members_per_pass members <= 64, max_rows_per_pass rows),
+    // skipping up to kBurstPackingLookahead prompts that do not fit; the session's arrival gather then keeps collecting
+    // while requests keep arriving (CohortSessionHooks::arrival_gather_max). Beside a decoding lane nothing changes.
+    // Scheduling only: every member runs its solo route class (R1), so its ids are those of its solo run.
+    bool burst_one_pass = false;
+    // Prompt windows (the engine's data; STRIX_SERVE_MIXED_WINDOWS=0/1 overrides it, default off): one token budget
+    // per step. Running lanes take their rows first (pending row + bought drafts); whole prompts of at most
+    // mixed_window_prompt_rows rows (STRIX_SERVE_MIXED_PROMPT_ROWS) fill the rest of the SAME verify forward as kept
+    // windows of the backend's window width (MixedWindowPolicy), so a running lane never waits for a prompt pass.
+    // The route is chosen per prompt (its length, greedy output, cold start), never by live width; a window's bits
+    // are its lone window's. It replaces the phase-program co-forward (forward_prompts) when both are requested.
+    bool mixed_windows = false;
+    std::uint64_t mixed_window_prompt_rows = 256;
     // Opt-in row-budget scheduling (STRIX_SERVE_ROLLING_PREFILL). A certified
     // one-pass arena may absorb backlog and the cold start can span admission
     // turns when its startup calibration can price the next decode deadline.
@@ -1063,6 +1089,7 @@ public:
 
     [[nodiscard]] std::uint64_t physical_rows() const noexcept { return rows_; }
     [[nodiscard]] bool burst_admission() const noexcept { return config_.burst_admission; }
+    [[nodiscard]] bool burst_one_pass() const noexcept { return config_.burst_one_pass; }
     [[nodiscard]] double prompt_gap_ms() const noexcept { return config_.prompt_gap_ms; }
     // Owner thread only, at a step boundary. A positive gap needs a configured bit-safe prompt piece.
     void set_prompt_gap_ms(double);
@@ -1081,6 +1108,20 @@ public:
     // Prompt rows served inside decode forwards (CohortConfig::forward_prompts), and the forwards that carried them.
     [[nodiscard]] std::uint64_t forward_prompt_rows() const noexcept { return forward_prompt_rows_; }
     [[nodiscard]] std::uint64_t forward_prompt_passes() const noexcept { return forward_prompt_passes_; }
+    // Prompt windows (CohortConfig::mixed_windows): rows, pieces, steps that merged them into a decode verify,
+    // and steps that ran them in a verify of their own; the resolved policy (window_rows 0 = off).
+    [[nodiscard]] std::uint64_t window_rows() const noexcept { return window_rows_; }
+    [[nodiscard]] std::uint64_t window_pieces() const noexcept { return window_pieces_; }
+    [[nodiscard]] std::uint64_t window_merged_steps() const noexcept { return window_merged_; }
+    [[nodiscard]] std::uint64_t window_alone_steps() const noexcept { return window_alone_; }
+    // Window steps whose round also carried draft rows; steps that held drafts while a window waited (a prefill-route
+    // prompt); merged plans that granted no window (served alone instead); merged failures retried without windows.
+    [[nodiscard]] std::uint64_t window_drafted_steps() const noexcept { return window_drafted_; }
+    [[nodiscard]] std::uint64_t window_held_steps() const noexcept { return window_held_; }
+    [[nodiscard]] std::uint64_t window_nofit_steps() const noexcept { return window_nofit_; }
+    [[nodiscard]] std::uint64_t window_retries() const noexcept { return window_retried_; }
+    [[nodiscard]] const MixedWindowPolicy& prompt_windows() const noexcept { return prompt_windows_; }
+    [[nodiscard]] std::uint64_t burst_retries() const noexcept { return burst_retries_; }
     // Gap-bounded pieces whose predicted pass + decode round exceeded prompt_gap_ms (the floor or an indivisible piece
     // was the only choice), and the largest predicted excess (ms).
     [[nodiscard]] std::uint64_t gap_overshoots() const noexcept { return gap_overshoots_; }
@@ -1171,6 +1212,13 @@ private:
     enum class KvReplay { none, prompt, full };
     KvReplay kv_replay_ = KvReplay::none;
     std::uint64_t preemptions_ = 0U, recomputed_kv_rows_ = 0U;
+    // A failed one-pass burst wider than an ordinary group is retried once in ordinary groups, so a backend failure
+    // (e.g. page exhaustion) fails at most an ordinary group of requests, not the whole burst.
+    bool burst_narrow_ = false;
+    MixedWindowPolicy prompt_windows_{};  // resolved at load (window_rows 0 = off)
+    std::uint64_t window_rows_ = 0U, window_pieces_ = 0U, window_merged_ = 0U, window_alone_ = 0U;
+    std::uint64_t window_drafted_ = 0U, window_held_ = 0U, window_nofit_ = 0U, window_retried_ = 0U;
+    std::uint64_t burst_retries_ = 0U;
 
     struct WeightTurn {
         std::uint64_t solo_order;

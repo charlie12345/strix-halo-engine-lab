@@ -790,6 +790,10 @@ public:
         last_logit_rows_ = project ? 1U : 0U;
         return token;
     }
+    // Prompt windows (serve::CohortConfig::mixed_windows): a fresh sequence with nothing committed, as
+    // prefill_slot_piece(first = true) starts one; the prompt rows then follow as kept verify windows.
+    void begin_prompt_window(unsigned slot) { reset_slot(slot); }
+
     void set_co_forward(bool enabled) {
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&

@@ -2,6 +2,7 @@
 
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_bf16_cohort.hpp"
+#include "attn_core/turbo_prefill_rel_attn.hpp"
 #include "strix/session/resident_kv_pages.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_state.hpp"
@@ -42,6 +43,12 @@ inline bool mini_hip_prefill_rows(unsigned rows, unsigned splits) {
     return rows > attn_core::dense::kKeySplitMaxRows && splits <= 1U;
 }
 
+// TURBO STRIX_HIP_TURBO_PREFILL_ATTN (attn_core/turbo_prefill_rel_attn.hpp): the prefill route runs the ported
+// reference kernel over the bias image.
+inline bool mini_hip_turbo_prefill(unsigned rows, unsigned splits, const std::uint32_t* device_position) {
+    return mini_hip_prefill_rows(rows, splits) && !device_position && attn_core::turbo_prefill::enabled();
+}
+
 }  // namespace detail
 
 // The prefill route (one split, no device position) with 16-byte aligned features and weights takes the projected
@@ -49,6 +56,7 @@ inline bool mini_hip_prefill_rows(unsigned rows, unsigned splits) {
 inline bool mini_hip_bias_in_attention(unsigned rows, unsigned splits, const std::uint32_t* device_position,
                                        const float* features, const std::uint16_t* weights) {
     return detail::mini_hip_prefill_rows(rows, splits) && !device_position && features && weights &&
+           !attn_core::turbo_prefill::enabled() &&
            reinterpret_cast<std::uintptr_t>(features) % 16U == 0U &&
            reinterpret_cast<std::uintptr_t>(weights) % 16U == 0U;
 }
@@ -79,6 +87,10 @@ inline hipError_t enqueue_mini_hip_attention(
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
+    if (detail::mini_hip_turbo_prefill(rows.count, splits, device_position))
+        return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy,
+                                                              ProducersCheckBiasAndSinks>(
+            kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, kv_written);
     if (detail::mini_hip_prefill_rows(rows.count, splits))
         return attn_core::dense::append_prepared_bf16<detail::MiniHipAttentionPrefillPolicy, ProducersCheckBiasAndSinks>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, workspace, splits,
@@ -93,6 +105,10 @@ inline hipError_t enqueue_mini_hip_paged_attention(
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
     const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
+    if (kv.form == kv::Form::bf16 && detail::mini_hip_turbo_prefill(rows.count, splits, device_position))
+        return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy, true>(
+            kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, kv_written,
+            kv.pages, kv.form);
     namespace dense = attn_core::dense;
     const auto launch = [&]<class Policy>() {
         return dense::append_prepared_paged_rows<Policy, true>(

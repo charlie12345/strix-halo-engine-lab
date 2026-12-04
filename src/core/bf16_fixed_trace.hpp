@@ -201,6 +201,11 @@ struct DivergenceSide {
     std::size_t fresh = 0;       // first input absent from the other run (k == 0)
     std::size_t breaks = 0;      // first missing link k > 0
     std::optional<ChainBreak> first;   // earliest break in this run's order
+    // Breaks at k >= anchor: the matched prefix already holds the output of the first history-mixing op (attention), so
+    // an equal prefix means an equal history. A break below the anchor matched only token-only inputs (the normed
+    // embedding): the same token in another request or position breaks there with no non-deterministic op at all.
+    std::size_t anchored = 0;
+    std::optional<ChainBreak> first_anchored;  // earliest anchored break in this run's order
     std::vector<BoundaryCount> boundaries;  // per (before, after, position), most frequent first
 };
 
@@ -288,7 +293,7 @@ struct Seen {
 }
 
 [[nodiscard]] inline DivergenceSide walk(std::span<const Record> records,
-                                         const std::unordered_map<std::uint64_t, Seen>& other) {
+                                         const std::unordered_map<std::uint64_t, Seen>& other, std::uint32_t anchor) {
     DivergenceSide side;
     struct BoundaryKey {
         std::uint64_t before, after;
@@ -325,6 +330,10 @@ struct Seen {
             const ChainBreak found{forward.starts[k] + row, static_cast<std::uint32_t>(k), forward.projections[k - 1U],
                                    forward.projections[k], forward.M, matched->M, matched->record};
             if (!side.first || found.record < side.first->record) side.first = found;
+            if (found.position >= anchor) {
+                ++side.anchored;
+                if (!side.first_anchored || found.record < side.first_anchored->record) side.first_anchored = found;
+            }
             ++counts[{found.before, found.after, found.position}];
         }
     });
@@ -337,10 +346,15 @@ struct Seen {
 
 }  // namespace detail
 
-[[nodiscard]] inline Divergence first_divergence(std::span<const Record> a, std::span<const Record> b) {
+// anchor: the first forward index whose matched prefix includes a history-mixing op (Inkling HIP layer 0 = q/rel/sink,
+// gate/k/v, wo: anchor 3); 0 counts every break as anchored.
+inline constexpr std::uint32_t kDefaultAnchor = 3U;
+
+[[nodiscard]] inline Divergence first_divergence(std::span<const Record> a, std::span<const Record> b,
+                                                 std::uint32_t anchor = 0U) {
     Divergence result;
-    result.a = detail::walk(a, detail::prefixes(b));
-    result.b = detail::walk(b, detail::prefixes(a));
+    result.a = detail::walk(a, detail::prefixes(b), anchor);
+    result.b = detail::walk(b, detail::prefixes(a), anchor);
     return result;
 }
 

@@ -195,6 +195,34 @@ void divergence_tests() {
               result.a.boundaries.front().position == 2U,
           "divergence: one boundary counted");
 
+    check(result.a.anchored == result.a.breaks && result.a.first_anchored &&
+              result.a.first_anchored->record == result.a.first->record,
+          "divergence: anchor 0 counts every break as anchored");
+
+    // Anchor: token 3 in another history matches the token-only links 0..1 and breaks at 2 (unanchored); a real op
+    // change after the first history-mixing op (token 1 at projection 4) is the first anchored break although the
+    // unanchored one comes earlier in the run.
+    {
+        Run other;
+        other.forward(2U, {1U, 2U, 3U, 4U}, 5U, clean_input);
+        Run own;
+        own.forward(0U, {3U}, 5U, [](std::uint64_t token, unsigned k) -> std::uint64_t {
+            return k >= 2U ? 555000U + token * 10U + k : token * 1000U + k;  // same token, other history
+        });
+        own.forward(0U, {1U, 2U}, 5U, [](std::uint64_t token, unsigned k) -> std::uint64_t {
+            return token == 1U && k >= 4U ? 888000U + k : token * 1000U + k;  // the op between 3 and 4
+        });
+        result = ft::first_divergence(own.records, other.records, ft::kDefaultAnchor);
+        check(result.a.breaks == 2U && result.a.anchored == 1U, "divergence: one anchored, one unanchored break");
+        check(result.a.first && result.a.first->position == 2U, "divergence: first break is the unanchored one");
+        check(result.a.first_anchored && result.a.first_anchored->position == 4U &&
+                  own.records[result.a.first_anchored->record].weights_digest == 0xA000U + 40U,
+              "divergence: first anchored break names projection 4 of token 1");
+        result = ft::first_divergence(own.records, other.records, 5U);
+        check(result.a.breaks == 2U && result.a.anchored == 0U && !result.a.first_anchored,
+              "divergence: anchor past every break leaves none anchored");
+    }
+
     // Two forwards on one stream at the same M split at the repeated projection; a two-member call is one link.
     Run d, e;
     d.forward(0U, {1U, 2U}, 4U, clean_input, 1U);

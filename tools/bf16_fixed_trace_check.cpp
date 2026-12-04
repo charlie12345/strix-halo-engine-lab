@@ -3,7 +3,9 @@
 // verdict line; exit 0 = clean, 1 = findings, 2 = unreadable input.
 #include "core/bf16_fixed_trace.hpp"
 
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <optional>
@@ -37,6 +39,14 @@ void print_side(const char* name, unsigned run, const strix::core::fixed_trace::
         print_record("missing", own[b.record], run);
         print_record("matched", other[b.other_record], 1U - run);
     }
+    std::printf("  anchored=%zu unanchored=%zu\n", side.anchored, side.breaks - side.anchored);
+    if (side.first_anchored) {
+        const auto& b = *side.first_anchored;
+        std::printf("  first-anchored position=%u before=%016llx after=%016llx M=%u other_M=%u\n", b.position,
+                    static_cast<unsigned long long>(b.before), static_cast<unsigned long long>(b.after), b.M, b.other_M);
+        print_record("missing", own[b.record], run);
+        print_record("matched", other[b.other_record], 1U - run);
+    }
     std::size_t shown = 0U;
     for (const auto& boundary : side.boundaries) {
         if (shown++ == 8U) break;
@@ -46,16 +56,18 @@ void print_side(const char* name, unsigned run, const strix::core::fixed_trace::
     }
 }
 
-// --first-divergence A B: the op between two projections where the runs' row inputs first differ.
-int first_divergence(const char* path_a, const char* path_b) {
+// --first-divergence A B [--anchor N]: the op between two projections where the runs' row inputs first differ. Breaks
+// below the anchor are a count only: a token seen in another history breaks there with no op at all.
+int first_divergence(const char* path_a, const char* path_b, std::uint32_t anchor) {
     namespace ft = strix::core::fixed_trace;
     const auto a = load(path_a), b = load(path_b);
     if (!a || !b) {
         std::fprintf(stderr, "unreadable trace: %s\n", !a ? path_a : path_b);
         return 2;
     }
-    std::printf("run 0 %s records=%zu\nrun 1 %s records=%zu\n", path_a, a->size(), path_b, b->size());
-    const auto result = ft::first_divergence(*a, *b);
+    std::printf("run 0 %s records=%zu\nrun 1 %s records=%zu anchor=%u\n", path_a, a->size(), path_b, b->size(),
+                anchor);
+    const auto result = ft::first_divergence(*a, *b, anchor);
     print_side("A->B", 0U, result.a, *a, *b);
     print_side("B->A", 1U, result.b, *b, *a);
     std::printf("strix-bf16-fixed-trace-check/v1 first-divergence breaks=%zu/%zu %s\n", result.a.breaks, result.b.breaks,
@@ -67,9 +79,16 @@ int first_divergence(const char* path_a, const char* path_b) {
 
 int main(int argc, char** argv) {
     namespace ft = strix::core::fixed_trace;
-    if (argc == 4 && std::string_view(argv[1]) == "--first-divergence") return first_divergence(argv[2], argv[3]);
+    if ((argc == 4 || argc == 6) && std::string_view(argv[1]) == "--first-divergence") {
+        auto anchor = ft::kDefaultAnchor;
+        if (argc == 6) {
+            if (std::string_view(argv[4]) != "--anchor") return 2;
+            anchor = static_cast<std::uint32_t>(std::strtoul(argv[5], nullptr, 10));
+        }
+        return first_divergence(argv[2], argv[3], anchor);
+    }
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <trace.bin>... | --first-divergence <A.bin> <B.bin>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <trace.bin>... | --first-divergence <A.bin> <B.bin> [--anchor N]\n", argv[0]);
         return 2;
     }
     std::vector<ft::Record> all;

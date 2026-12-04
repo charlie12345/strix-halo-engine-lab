@@ -3957,6 +3957,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = full_round_price ? (round_priced ? priced_cap
                                         : priced_cap != 0U && floor_grants() ? std::min(priced_cap, spec_floor) : 0U)
                                      : depth_choice.depth;
+    } else if (spec_floor != 0U && batch_policy && !cost_controlled && draft_cap != 0U) {
+        // An unpriced batched width (a legacy policy below kAdaptiveDraftMinLanes lanes) drafts at its structural cap.
+        // The floor keeps both live selectors off for it (lane select above, round arms below), so the floor guard is
+        // its live exit: a granted round is a floored sample at that depth, a plain probe or a suspension runs plain.
+        if (floor_grants()) spec_floored = true;
+        else draft_cap = 0U;
     }
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
     const bool device_on = backend_.device_drafts();

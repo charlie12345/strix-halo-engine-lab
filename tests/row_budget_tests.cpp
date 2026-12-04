@@ -625,7 +625,7 @@ void resident_window_admission_tests() {
     using strix::serve::ResidentWindowAdmission;
     using strix::serve::ResidentWindowDecline;
     using strix::serve::resident_window_admission;
-    constexpr ResidentWindowAdmission served_cuda{.hip = false, .requested = true, .slot_windows = true,
+    static constexpr ResidentWindowAdmission served_cuda{.hip = false, .requested = true, .slot_windows = true,
         .chain_beside_cohort = false, .slots = 8U, .cohort_step_graphs = true, .cohort_enabled = true,
         .step_graphs = true, .stable = true, .kv_windows = true, .verify_rows = false, .paged = false,
         .integer_projection = false, .tape_rows = 4096U};

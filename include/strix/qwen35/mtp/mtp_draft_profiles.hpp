@@ -34,10 +34,12 @@ struct MtpDraftTarget {
     bool batched_verify = false;
 };
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
-// models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets).
+// models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
+// are verified in the same compiled window once the capability prompt route admits the contract's rows families
+// (qwen_lever::prompt_capability); a bound native drafter bundle turns that route on by default (hip_decode_options).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), false};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true};
 
 struct MtpDraftProfile {
     std::string_view name;

@@ -4310,6 +4310,15 @@ inline Options parse_options(
     }
     options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
     options.prompt_capability = qwen_lever::parse_prompt_switch(std::getenv("STRIX_QWEN_PROMPT_CAPABILITY"));
+    options.lever_ext = qwen_lever::parse_extensions(std::getenv("STRIX_QWEN_LEVER_EXT"));
+    // The drafter bundle runs only on the automatic tiled prompt route (its verify window is that route's window): a
+    // bound native bundle turns the capability prompt route on unless STRIX_QWEN_PROMPT_CAPABILITY says otherwise. The
+    // resolver still admits it only for a contract whose rows families qualify (capability_prompt_candidate).
+    {
+        const char* prompt_switch = std::getenv("STRIX_QWEN_PROMPT_CAPABILITY");
+        options.prompt_capability = prompt_switch && *prompt_switch ? qwen_lever::parse_prompt_switch(prompt_switch)
+                                                                    : options.mtp_native_bundle;
+    }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;

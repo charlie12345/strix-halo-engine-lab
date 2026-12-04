@@ -87,6 +87,37 @@ STRIX_SPLIT_PLAN_HD constexpr DecodeSplitPlan decode_split_plan(unsigned positio
     return decode_split_interval(split_window_lo(position, window), position, shape);
 }
 
+// Width-invariant form of an interval (the fixed identity, attention-partition-fixed/v1). decode_split_interval picks
+// k from the span of the interval it is given and starts a short interval's pass at `first`, so when the interval is
+// the union of a verify block a row's chunk boundaries follow its block's anchor and height. Here `chunk` is a
+// configuration constant (fixed_chunk_keys of the served context, never of rows, lanes or live width), every boundary
+// is an absolute multiple of it, the pass origin is 16-key aligned and there is no short-row form. splits >= 2, so
+// every row of every call writes records and takes the ascending merge (a trailing chunk past `last` is empty). A row
+// inside any interval therefore reads the same absolute chunks as alone: its present chunks and their merge order are
+// a function of (row position, window, chunk) only.
+STRIX_SPLIT_PLAN_HD constexpr DecodeSplitPlan fixed_split_interval(unsigned first, unsigned last, unsigned chunk) {
+    DecodeSplitPlan p;
+    p.first = first;
+    p.last = last;
+    p.keys = last - first + 1U;
+    p.chunk = chunk;
+    p.first_chunk = first / chunk;
+    const unsigned touched = last / chunk - p.first_chunk + 1U;
+    p.splits = touched < 2U ? 2U : touched;
+    p.origin = first / 16U * 16U;
+    return p;
+}
+
+// The chunk of the fixed form for a served context: the smallest multiple of `unit` (itself a multiple of 16) such
+// that an interval of at most `max_keys` keys touches at most max_splits chunks (max_splits - 2 whole chunks plus two
+// partial ones at the ends).
+STRIX_SPLIT_PLAN_HD constexpr unsigned fixed_chunk_keys(unsigned max_keys, unsigned max_splits, unsigned unit) {
+    if (unit == 0U || unit % 16U != 0U || max_splits < 3U || max_keys == 0U) return 0U;
+    const unsigned units = (max_keys + unit - 1U) / unit;
+    const unsigned k = (units + max_splits - 3U) / (max_splits - 2U);
+    return (k == 0U ? 1U : k) * unit;
+}
+
 // Crossover: from which row the split is bound at all (backend neutral; derived from the shape, no device constant).
 // A row whose plan is ONE chunk gets no key parallelism from the split: it is a single pass like the one-pass flash it
 // replaces, in a different launch shape (measured: -3.5 % tok/s at a 7-token context). A caller that owns a one-pass

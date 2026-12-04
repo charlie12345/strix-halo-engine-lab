@@ -66,21 +66,26 @@
                 rows, route_.attention_rows == 1U, eager, [](const auto& group) { return group.state.kv.pages; });
         };
 #if defined(__HIPCC__)
+        const unsigned fixed_chunk = attn_core::dense::fixed_identity_chunk_keys();
         const auto cache_of = [&](const MiniResidentAttentionGroup& group) {
             const auto& kv = group.state.kv;
             return MiniHipAttentionCache{kv.keys, kv.values, zero_padding_.data(), kv.slots, kv.wrapped};
         };
         const auto key_splits = [&](const auto& window) {
+            if (fixed_chunk != 0U && chunk_kind_ == MiniAppendKind::prefill) return 1U;
             return attn_core::dense::small_row_key_splits(
-                window.first_position, window.count, mini_prepared_gqa_window(visit));
+                window.first_position, window.count, mini_prepared_gqa_window(visit), fixed_chunk);
         };
         const auto workspace = [&](unsigned splits) {
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
         const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
-        const auto attention_wmma = hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill,
-            cohort && cohort->independent_queries);
+        // Fixed identity (attention-partition-fixed/v1): generated rows take one kernel form (prepared flash, absolute
+        // key chunks) at every width: no packed WMMA decode, no shared-KV cohort kernel; prompt rows keep one pass.
+        const auto attention_wmma = fixed_chunk != 0U
+            ? decltype(hip_attention_wmma_.for_decode(false, false)){}
+            : hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill, cohort && cohort->independent_queries);
         const auto& front_kv = visits.front().state.kv;
         const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;
@@ -90,7 +95,7 @@
             return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
-            return share_decode_kv_ && host_attention_positions() && route_.attention_rows == 1U &&
+            return share_decode_kv_ && fixed_chunk == 0U && host_attention_positions() && route_.attention_rows == 1U &&
                    group.chunk.rows > 1U && group.chunk.rows <= dense::kMaxCohortDecodeRows;
         };
         // Admit every lane before any preparation writes.

@@ -37,6 +37,8 @@ struct PreparedBf16Args {
     bool wrapped;                      // Wrapped slot = absolute position % cache_slots.
     RelativeBiasRows relative_bias;
     AttentionSinkRows sinks;
+    // Fixed identity: absolute key chunk of every split plan (attention-partition-fixed/v1); 0 = incumbent partitions.
+    unsigned fixed_chunk_keys = 0U;
 };
 
 struct PreparedBf16Cache {
@@ -172,7 +174,7 @@ struct PreparedBf16StepPolicy : Policy {
 
     __device__ static unsigned bind_device_step(Args& args) {
         args.first_position = *args.device_position;
-        return small_row_key_splits(args.first_position, args.rows, args.window);
+        return small_row_key_splits(args.first_position, args.rows, args.window, args.fixed_chunk_keys);
     }
 };
 
@@ -186,7 +188,7 @@ struct PreparedBf16BlockPolicy : Policy {
     static_assert(kKeySplitTargetKeys % 16U == 0U);
 
     __device__ static auto key_split_plan(const Args& args) requires(Split) {
-        return block_key_split_plan(args.first_position, args.rows, args.window, RowWindow);
+        return block_key_split_plan(args.first_position, args.rows, args.window, RowWindow, args.fixed_chunk_keys);
     }
 
     __device__ static unsigned bind_device_step(Args& args) {
@@ -238,7 +240,7 @@ PreparedBf16Args bind_prepared_bf16(unsigned kv_heads, unsigned window, unsigned
     const unsigned heads = kv_heads * Policy::Shape::group;
     return {rows.queries, rows.output, cache.keys, cache.values, cache.zero_padding, failure,
             rows.count, kv_heads, rows.first_position, window, cache.slots, cache.wrapped,
-            {rows.relative_logits, heads, relative_extent}, {rows.sinks, heads}};
+            {rows.relative_logits, heads, relative_extent}, {rows.sinks, heads}, fixed_identity_chunk_keys()};
 }
 
 template <class Policy, class Lanes>
@@ -281,7 +283,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         const auto visible = device_position ? bound : last - mask::window_lo(last, args.window) + 1U;
         wmma = wmma.for_window(args.rows, visible);
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
-        const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
+        const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window, args.fixed_chunk_keys);
         if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))
             return std::nullopt;
         PreparedSequenceLaneTable table{device_position, {}};
@@ -309,7 +311,7 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
 
     const unsigned heads = kv_heads * Policy::Shape::group;
     const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
-    const unsigned max_splits = device_position ? small_row_key_splits(bound - 1U, 1U, window) : splits;
+    const unsigned max_splits = device_position ? fixed_aware_capacity(bound, window, fixed_identity_chunk_keys()) : splits;
     if (device_position && (rows.count != 1U ||
         !can_launch_prepared_bf16<Policy>(attention, workspace.size(), max_splits))) return hipErrorInvalidValue;
 
@@ -494,7 +496,7 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         const typename Policy::Args args{attention, pages};
         const auto enqueue = [&] {
             const unsigned bound = window == 0U ? cache.slots : std::min(window, cache.slots);
-            const unsigned max_splits = device_position ? small_row_key_splits(bound - 1U, 1U, window) : splits;
+            const unsigned max_splits = device_position ? fixed_aware_capacity(bound, window, fixed_identity_chunk_keys()) : splits;
             if constexpr (DenseProjectedBias<Base>) {
                 if (device_position) return hipErrorInvalidValue;
             }
@@ -644,7 +646,7 @@ void flash_lanes(PreparedBf16Args base, Lanes table, float* ws, std::size_t lane
     const unsigned index = blockIdx.x;
     if (skip_unreadable_prepared_lane<Policy>(base, table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
-    const unsigned splits = lane_key_splits(a.first_position, a.window);
+    const unsigned splits = lane_key_splits(a.first_position, a.window, a.fixed_chunk_keys);
     if (blockIdx.z >= splits) return;
     flash_body<Policy>(a, splits > 1U ? ws + index * lane_ws : nullptr, splits, 0U, 0U);
 }
@@ -655,7 +657,7 @@ void combine_lanes(PreparedBf16Args base, Lanes table, const float* ws, std::siz
     const unsigned index = blockIdx.x;
     if (!prepared_lane_reads(table, index)) return;
     const auto a = prepared_lane_args<Policy>(base, table, index);
-    const unsigned splits = lane_key_splits(a.first_position, a.window);
+    const unsigned splits = lane_key_splits(a.first_position, a.window, a.fixed_chunk_keys);
     if (splits <= 1U) return;
     combine_body<Policy>(a, ws + index * lane_ws, splits, 0U, blockIdx.y, gridDim.y);
 }
@@ -731,7 +733,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
     if (image.count != lanes.size() || !sequence_lane_caches(lanes, window)) return hipErrorInvalidValue;
     const std::size_t lane_ws = lane_workspace_floats(heads, dim);
     const unsigned per_launch = lanes_per_launch(workspace.size(), heads, dim);
-    const unsigned max_splits = max_lane_key_splits(lanes, window);
+    const unsigned max_splits = max_lane_key_splits(lanes, window, fixed_identity_chunk_keys());
     const unsigned step = max_splits > 1U ? per_launch : kMaxPreparedBf16Lanes;
     if (step == 0U) return hipErrorInvalidValue;
 
@@ -749,7 +751,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
     };
     // Admit every lane before any store.
     for (std::size_t lane = 0; lane < lanes.size(); ++lane) {
-        const unsigned splits = lane_key_splits(lanes[lane].first_position, window);
+        const unsigned splits = lane_key_splits(lanes[lane].first_position, window, fixed_identity_chunk_keys());
         if (!can_launch_prepared_bf16<Policy>(bind_base(lane), splits > 1U ? lane_ws : 0U, splits))
             return hipErrorInvalidValue;
     }
@@ -772,7 +774,7 @@ hipError_t append_prepared_bf16_lanes(unsigned kv_heads, unsigned window, unsign
         auto status = attn_core::cache_rows::store_lanes(image.keys + begin * width, image.values + begin * width,
                                                          width, stores, count, failure, stream);
         if (status != hipSuccess) return status;
-        const unsigned splits = max_lane_key_splits(chunk, window);
+        const unsigned splits = max_lane_key_splits(chunk, window, fixed_identity_chunk_keys());
         const auto route = may_pack ? hip_decode_wmma_batch(wmma, count, window, continues,
             [&](unsigned i) { return chunk[i].first_position; }) : HipDecodeWmmaBatch{wmma};
         auto* ws = splits > 1U ? workspace.data() : nullptr;
@@ -804,7 +806,8 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
     const auto base = bind_prepared_bf16<Base>(kv_heads, window, relative_extent, image, cache, failure);
     const auto lane_ws = lane_workspace_floats(heads, dim);
     unsigned max_splits = 1U;
-    for (const auto& lane : lanes) max_splits = std::max(max_splits, lane_key_splits(lane.position, window));
+    for (const auto& lane : lanes)
+        max_splits = std::max(max_splits, lane_key_splits(lane.position, window, fixed_identity_chunk_keys()));
     const auto step = max_splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : grouped::lane_block_width;
     if (step == 0U) return hipErrorInvalidValue;
     return dispatch_prepared_hip_pages<Base::Shape::dim>(form, [&]<kv::Form F, bool PairedPagedKv = false>() {
@@ -858,7 +861,7 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
             unsigned splits = 1U;
             const auto chunk = rest.first(width);
             for (const auto& lane : chunk)
-                splits = std::max(splits, lane_key_splits(lane.position, window));
+                splits = std::max(splits, lane_key_splits(lane.position, window, fixed_identity_chunk_keys()));
             const auto route = may_pack ? hip_decode_wmma_batch(wmma, width, window, continues,
                 [&](unsigned i) { return chunk[i].position; }) : HipDecodeWmmaBatch{wmma};
             metadata.first_row = first;
@@ -893,7 +896,11 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         !image.queries || !image.output || !image.keys || !image.values || !zero_padding || !failure)
         return hipErrorInvalidValue;
     const unsigned visible = window == 0U ? lanes.cache_slots : std::min(window, lanes.cache_slots);
-    const unsigned splits = eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
+    // Fixed identity: the grid covers every lane's own plan; each lane derives its chunks from its own row, never
+    // from the cohort's eager maximum.
+    const unsigned fixed_chunk = fixed_identity_chunk_keys();
+    const unsigned splits = fixed_chunk != 0U ? fixed_aware_capacity(visible, window, fixed_chunk)
+                          : eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
     auto per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
     if constexpr (packed_decode::wmma_supported<Policy>) {
@@ -936,7 +943,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
         const PreparedBf16Args base{image.queries + row * heads * dim, image.output + row * heads * dim,
             nullptr, nullptr, zero_padding, failure, 1U, kv_heads, 0U, window, lanes.cache_slots, lanes.wrapped,
             {image.relative_logits ? image.relative_logits + row * heads * relative_extent : nullptr, heads, relative_extent},
-            {image.sinks ? image.sinks + row * heads : nullptr, heads}};
+            {image.sinks ? image.sinks + row * heads : nullptr, heads}, fixed_identity_chunk_keys()};
         auto status = [&] {
             if constexpr (paged) {
                 return visit_store ? hipSuccess : enqueue_paged(begin, count);

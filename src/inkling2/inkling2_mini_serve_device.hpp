@@ -736,7 +736,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto pieces = mini_serve_pieces(kServeHip, served_route);
     const std::filesystem::path scalar_assets[]{opt.checkpoint, drafter.path, drafters.block.path, opt.expert_affine4_dir};
     auto scalar_depth_calibration = windows && lanes_bound &&
-        (opt.tier == profile::Name::fast || cohort->wide_verify_plan().rows != 0U)
+        (profile::includes_fast(opt.tier) || cohort->wide_verify_plan().rows != 0U)
         ? serve::lane_depth_calibration(kVocabulary, "inkling2-mini-chain", device_binding.visible, scalar_assets,
             selected_kv.precision.identity() + ";" + lanes_name + ";" + std::to_string(opt.verify_rows) +
             ";" + std::to_string(packed_decode) + ";" + std::to_string(served_route) + ";" +

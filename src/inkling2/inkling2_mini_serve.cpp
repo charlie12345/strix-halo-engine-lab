@@ -337,12 +337,15 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation = mini_served_lane_speculation(windows, opt.probe_loss, spec_lanes,
                                                          backend.max_window(0U), full_round_depth);
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
-        hip && windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo), kMiniProbeDrafts);
+        hip && windows && profile::includes_fast(opt.tier), kMiniProbeDrafts);
     config.lane_speculation.batch_verify = mixed_rounds;
+    // TURBO nests FAST: without the depth prices and the startup calibration the lane selector loses its priced plain
+    // arm and steady probes (spec::LaneSpeculator::build_arms), so TURBO C1 drafted below FAST on the same target.
+    const bool fast_family = profile::includes_fast(opt.tier);
     serve::bind_lane_depth_costs(config.lane_speculation,
-        windows && opt.tier == profile::Name::fast && (!mixed_rounds || native_drafts || device.scalar_depth_calibration),
+        windows && fast_family && (!mixed_rounds || native_drafts || device.scalar_depth_calibration),
         hip ? &config.prior : nullptr);
-    if (opt.tier == profile::Name::fast)
+    if (fast_family)
         config.lane_speculation.startup_depth_calibration = device.scalar_depth_calibration;
     config.lane_speculation.verify_pass = serve::mixed_verify_pass(
         hip && !(serve::wide_cohort_enabled() && backend.lanes() > serve::kCohortServingSlots) && !native_block_round,
@@ -351,13 +354,13 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
     // Speculation ON at every width in FAST/TURBO: a priced plain drafts at the floor under the live loss guard.
-    config.speculation_floor = windows && (opt.tier == profile::Name::fast || opt.tier == profile::Name::turbo);
+    config.speculation_floor = windows && fast_family;
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;
     config.exact_schedule = opt.tier == profile::Name::standard;
     config.width_dependent_mixed_arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, hip).width_dependent_mixed_kind();
-    config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
+    config.deterministic_mixed_rounds = mixed_rounds && fast_family;
     config.admission_first_drafts = lane_policy.admission_first;
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
     const bool wide_verify = backend.wide_verify_plan().rows != 0U;

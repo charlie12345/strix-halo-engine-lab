@@ -487,6 +487,11 @@ inline constexpr std::string_view kProvisionalBeforeLadder =
 [[nodiscard]] constexpr Name tier_below(Name tier) noexcept {
     return tier == Name::turbo ? Name::fast : Name::standard;
 }
+// Ladder rule for runtime policy (not lever cells): TURBO nests FAST, so every FAST-admitted serving policy (selector
+// pricing, depth calibration, schedules) also binds under TURBO; a TURBO run that dropped one serves slower than FAST.
+[[nodiscard]] constexpr bool includes_fast(Name tier) noexcept {
+    return tier == Name::fast || tier == Name::turbo;
+}
 [[nodiscard]] constexpr bool valid_ladder_measurement(double speedup, double noise) noexcept {
     return speedup > 0.0 && speedup <= std::numeric_limits<double>::max() && noise >= 0.0 && noise < 1.0;
 }

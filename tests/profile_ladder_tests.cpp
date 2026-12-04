@@ -146,6 +146,9 @@ void verdicts() {
     require(p::ladder_defect(engine).empty(), "fixture ladder is well formed: " + p::ladder_defect(engine));
 
     static_assert(p::ladder_gain(1.008, 0.002), "a measured sub-percent gain is enough");
+    static_assert(p::includes_fast(p::Name::fast) && p::includes_fast(p::Name::turbo) &&
+                      !p::includes_fast(p::Name::standard) && !p::includes_fast(p::Name::quality),
+                  "TURBO nests FAST for runtime policy; EXACT and QUALITY do not");
     static_assert(!p::ladder_gain(1.015, 0.02) && p::ladder_gain(1.021, 0.02), "stated margin");
     static_assert(!p::ladder_gain(std::numeric_limits<double>::infinity(), 0.02));
     static_assert(!p::ladder_gain(1.2, std::numeric_limits<double>::quiet_NaN()));

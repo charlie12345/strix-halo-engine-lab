@@ -4,7 +4,8 @@
 // its own stream: reserve (device atomic slot, graph-capture safe) -> input digest -> the unchanged GEMM -> input and
 // output digests. The records live in coherent host memory and are written to <prefix>.<pid>.bin at exit;
 // STRIX_HIP_BF16_FIXED_TRACE_RECORDS sets the capacity (default 2M records, 160 MB). Call bf16_fixed_trace_receipt
-// before any graph capture: it allocates the buffers (no allocation happens inside a capture).
+// before any graph capture: it allocates the buffers (no allocation happens inside a capture). The file is written at
+// exit or on SIGTERM / SIGINT (runners stop servers with a signal).
 
 #include "core/bf16_fixed_trace.hpp"
 #include "core/dense_row_plan.hpp"
@@ -13,6 +14,7 @@
 #include <hip/hip_runtime.h>
 
 #include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -190,8 +192,23 @@ private:
             hipDeviceSynchronize() != hipSuccess)
             return;
         on_ = true;
-        std::atexit([] { State::get().dump(); });
+        std::atexit([] { State::get().dump(true); });
+        // A runner that stops the server with SIGTERM / SIGINT skips atexit: write what has landed (a record is
+        // complete once its magic is set, after the output digest), then the previous disposition runs. Diagnostic
+        // only (not async-signal-safe; no device synchronisation in the handler).
+        for (const int sig : {SIGTERM, SIGINT}) {
+            const auto previous = std::signal(sig, [](int raised) {
+                State::get().dump(false);
+                const auto chained = State::get().previous(raised);
+                std::signal(raised, chained == SIG_ERR ? SIG_DFL : chained);
+                std::raise(raised);
+            });
+            (sig == SIGTERM ? previous_term_ : previous_int_) = previous;
+        }
     }
+
+    using Handler = void (*)(int);
+    [[nodiscard]] Handler previous(int sig) const noexcept { return sig == SIGTERM ? previous_term_ : previous_int_; }
 
     template <class Key>
     static std::uint32_t ordinal(std::unordered_map<Key, std::uint32_t>& map, Key key) {
@@ -215,9 +232,9 @@ private:
         hipLaunchKernelGGL(digest_kernel, grid, dim3(kDigestThreads), 0, stream, records_device_, cell, args);
     }
 
-    void dump() {
-        if (!on_) return;
-        (void)hipDeviceSynchronize();
+    void dump(bool synchronize) {
+        if (!on_ || dumped_.exchange(true)) return;
+        if (synchronize) (void)hipDeviceSynchronize();
         std::vector<Record> kept;
         std::size_t incomplete = 0U;
         for (std::uint32_t i = 0; i < capacity_; ++i) {
@@ -238,6 +255,9 @@ private:
     }
 
     bool on_ = false;
+    std::atomic<bool> dumped_{false};
+    Handler previous_term_ = SIG_DFL;
+    Handler previous_int_ = SIG_DFL;
     std::uint32_t capacity_ = 2U << 20U;
     std::string path_;
     Record* records_host_ = nullptr;

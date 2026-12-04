@@ -695,6 +695,21 @@ bool pretile_panel_coverage() {
                 csr::tile_bound(rows, top_k, experts, gm::pretile_descriptor_rows(gm::Schedule::pretile_m32)))
             return false;
     }
+    // pretile_m128 (shared-decode CTA, default off): prefill only, from kPretileM128MinRows pass rows, and its
+    // descriptor bound never exceeds the M64 bound the pretile capacity is sized for (pretile_tile_capacity).
+    static_assert(gm::pretile_descriptor_rows(gm::Schedule::pretile_m128) == 128U);
+    static_assert(gm::pretile_schedule(1024U, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1023U, true, true) == gm::Schedule::pretile_m64);
+    static_assert(gm::pretile_schedule(1024U, true, true) == gm::Schedule::pretile_m128);
+    static_assert(gm::pretile_schedule(4096U, false, true) == gm::Schedule::pretile_m32);
+    static_assert(gm::pretile_schedule(8U, true, true) == gm::Schedule::short_wmma);
+    for (unsigned rows = gm::kPretileM128MinRows; rows <= 8192U; rows += 7U) {
+        const auto m128 = csr::tile_bound(rows, top_k, experts, 128U);
+        const auto m64 = csr::tile_bound(rows, top_k, experts, 64U);
+        // Hot experts: each of top_k experts owns every row and needs ceil(rows / 128) descriptors.
+        const auto hot = top_k * ((rows - 1U) / 128U + 1U);
+        if (m128 == 0U || m128 > m64 || hot > m128) return false;
+    }
     return true;
 }
 

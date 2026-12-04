@@ -430,12 +430,17 @@ void test(const Fixture& fixture, std::mt19937& rng, bool prefill_splits) {
             {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, n > 64U, false);
         require(schedule == gm::pretile_schedule(n, n > 64U), "pretile schedule admission", n, 0U);
         compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
+        // The 8-wave shared-decode CTA (128-row descriptors) keeps every row's bits: forced here below its
+        // admission width so full, short and empty upper M64 halves all run.
+        if (n > 64U) compare(reference, fixture.run<Format>(rows, gm::Schedule::pretile_m128, {}, candidate), rows);
     };
 
     std::array<unsigned, Shape::max_rows> ordered{};
     std::iota(ordered.begin(), ordered.end(), 0U);
-    // Include a multi-block CSR, a split expert and the transition to the tall schedule.
-    for (unsigned width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 17U, 32U, 33U, 64U, 129U, 257U, Shape::max_rows}) {
+    // Include a multi-block CSR, a split expert and the transition to the tall schedule. At 200 rows the two
+    // hot experts split 128 + 72, so a pretile_m128 descriptor has a partial upper M64 half.
+    for (unsigned width : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 16U, 17U, 32U, 33U, 64U, 129U, 200U, 257U,
+                           Shape::max_rows}) {
         const auto rows = std::span(ordered).first(width);
         const auto reference = fixture.run<Format>(rows);
         compare(reference, fixture.run<Format>(rows, gm::Schedule::sparse_decode, cache, pretile), rows);

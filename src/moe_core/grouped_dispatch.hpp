@@ -572,7 +572,8 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
     // STRIX_HIP_MOE_SHORT_WMMA=0 keeps the <= 8-row passes on the sparse program even when the wide program runs.
     const bool short_off = pretile_schedule(rows, prefill) == Schedule::short_wmma && !register_wmma::short_wmma_enabled();
     if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4 && !short_off) {
-        const auto candidate = pretile_schedule(rows, prefill);
+        // BF16 program only: the FP16 trait (bind_pretile_program) keeps pretile_m64.
+        const auto candidate = pretile_schedule(rows, prefill, register_wmma::pretile_m128_enabled());
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
         if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);

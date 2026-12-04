@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -56,8 +57,11 @@ enum class Decode : std::uint8_t { reference, shift };
 // is identical. The resident dispatcher also uses a one-block CSR for plans in this schedule's sparse regime.
 // short_wmma uses the same sparse CSR and BF16 identity with an N128 panel, shared A and interleaved W13.
 // pretile_m32/m64 use that N128 image with up to two/four M16 fragments from one expert per descriptor.
+// pretile_m128: the same image and BF16 words; a 128-row descriptor runs on 8 waves (two M64 halves) that
+// decode each K64 weight run once per CTA and share it through LDS (same bits as pretile_m64 per row).
 enum class Schedule : std::uint8_t {
-    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64
+    automatic, staged, tall, narrow, register_decode, histogram, sparse_decode, short_wmma, pretile_m32, pretile_m64,
+    pretile_m128
 };
 
 constexpr bool is_sparse_decode(Schedule schedule) {
@@ -67,15 +71,21 @@ constexpr bool is_sparse_decode(Schedule schedule) {
 inline constexpr unsigned kSparseDecodeRows = 8U;
 inline constexpr unsigned kPretileDecodeRows = 64U;
 inline constexpr unsigned kPretileM64MinRows = 256U;
+// 128-row descriptors from 1,024 pass rows: at top-8 of 128 experts that is >= 64 rows per expert on average,
+// so most experts fill both M64 halves of the shared-decode CTA.
+inline constexpr unsigned kPretileM128MinRows = 1024U;
 
 constexpr unsigned pretile_descriptor_rows(Schedule schedule) {
     if (schedule == Schedule::pretile_m32) return 32U;
     if (schedule == Schedule::pretile_m64) return 64U;
+    if (schedule == Schedule::pretile_m128) return 128U;
     return 0U;
 }
 
-constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
+// m128: the BF16 program's shared-decode form is admitted (default off, register_wmma::pretile_m128_enabled).
+constexpr Schedule pretile_schedule(unsigned rows, bool prefill, bool m128 = false) {
     if (rows <= kSparseDecodeRows) return Schedule::short_wmma;
+    if (prefill && m128 && rows >= kPretileM128MinRows) return Schedule::pretile_m128;
     return prefill && rows >= kPretileM64MinRows ? Schedule::pretile_m64 : Schedule::pretile_m32;
 }
 
@@ -102,6 +112,18 @@ inline bool wide_pretile_planned() {
 inline bool short_wmma_enabled() {
     static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SHORT_WMMA"));
     return forced >= 0 ? forced == 1 : wide_pretile_enabled();
+}
+
+// STRIX_HIP_MOE_PRETILE_M128=1 binds Schedule::pretile_m128 where the BF16 wide program binds pretile_m64.
+// Default off. EXACT: each row keeps the pretile_m64 operand words and K16 chain. One startup receipt.
+inline bool pretile_m128_enabled() {
+    static const bool enabled = [] {
+        const bool on = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_M128")) == 1;
+        std::fprintf(stderr, "strix-hip-moe-pretile-m128/v1 enabled=%d rows=128 waves=8 lds=34816 class=exact\n",
+                     on ? 1 : 0);
+        return on;
+    }();
+    return enabled;
 }
 
 }  // namespace register_wmma

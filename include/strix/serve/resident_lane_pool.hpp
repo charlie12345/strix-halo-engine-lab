@@ -71,6 +71,14 @@ private:
     return std::min(unbacked_free, std::max(demand, backed));
 }
 
+// Lanes the startup calibration grew that a lazy server keeps backed afterwards: the idle floor (`keep_warm`, slot 0
+// included). The first burst then finds them backed instead of reallocating and faulting in the memory the startup
+// just returned (rf_lazy5: 1.3-2.3 s admission at cold C8 on Strix UMA). Residency only: lanes and ids unchanged; it is
+// the state an idle server returns to after any burst. STRIX_SERVE_KV_IDLE_KEEP=1 returns every calibration lane.
+[[nodiscard]] constexpr bool startup_lane_kept(std::uint32_t slot, std::uint32_t keep_warm) noexcept {
+    return slot != 0U && slot < keep_warm;
+}
+
 // Background backfill of lazy lanes (STRIX_SERVE_KV_LAZY_BACKFILL, default on with lazy lanes). Without it a burst
 // wider than the backed lanes allocates its new lanes synchronously inside that burst (grow_served_slots: every new
 // lane's KV is allocated and populated before its request is admitted, the decode of every live lane waits). While

@@ -649,11 +649,18 @@ unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_
 template <class Binding>
 unsigned ResidentDecoder<Binding>::evict_startup_slots() {
     // The startup calibration priced every width on real lanes (a profile run); give their memory back so the
-    // server keeps only slot 0 until real demand. The cohort calls this with no live lane.
+    // server keeps slot 0 and the idle floor (startup_lane_kept) until real demand. The cohort calls this with no live
+    // lane.
     if (!lazy_served_slots_ || staged_window_) return 0U;
     std::vector<std::uint32_t> grown;
-    for (unsigned slot = 1U; slot < slots_.size(); ++slot)
-        if (slots_.get_if(slot)) grown.push_back(slot);
+    unsigned kept = 0U;
+    for (unsigned slot = 1U; slot < slots_.size(); ++slot) {
+        if (!slots_.get_if(slot)) continue;
+        if (startup_slot_evictable(slot)) grown.push_back(slot);
+        else ++kept;
+    }
+    std::cerr << "strix-lazy-lanes/v1 event=startup-keep kept=" << kept << " keep_warm="
+              << idle_lanes_.policy().keep_warm << '\n';
     if (grown.empty()) return 0U;
     const auto evicted = static_cast<unsigned>(grown.size());
     evict_slot_batch(grown);

@@ -255,6 +255,10 @@ void lazy_backfill() {
     require(lazy_backfill_wave(8U, 8U, 56U) == 8U && lazy_backfill_wave(6U, 8U, 56U) == 8U,
             "C8 on 8 backed lanes: back 8 more");
     require(lazy_backfill_wave(5U, 8U, 56U) == 0U, "below 3/4 occupancy: no backfill");
+    using strix::serve::startup_lane_kept;
+    require(!startup_lane_kept(0U, 8U) && startup_lane_kept(1U, 8U) && startup_lane_kept(7U, 8U) &&
+            !startup_lane_kept(8U, 8U), "startup keeps lanes 1..keep_warm-1 (keep_warm counts slot 0)");
+    require(!startup_lane_kept(1U, 1U), "keep_warm 1 returns every calibration lane");
     require(lazy_backfill_wave(32U, 32U, 32U) == 32U, "C32 on 32 backed lanes backs the C64 lanes");
     require(lazy_backfill_wave(64U, 64U, 0U) == 0U && lazy_backfill_wave(0U, 1U, 63U) == 0U &&
             lazy_backfill_wave(1U, 0U, 63U) == 0U, "nothing free, nothing live or nothing backed: none");

@@ -417,10 +417,11 @@ public:
     [[nodiscard]] bool served_slot_backed(unsigned slot) const noexcept {
         return lazy_served_slots_ && slots_.get_if(slot) != nullptr;
     }
-    // Lazy slots the startup calibration backed (slot 0 excluded): the lanes evict_startup_slots will return.
+    // Lazy slots the startup calibration backed (slot 0 and the kept warm lanes excluded): the lanes
+    // evict_startup_slots will return.
     [[nodiscard]] bool startup_slot_evictable(unsigned slot) const noexcept {
         return lazy_served_slots_ && !staged_window_ && slot != 0U && slot < slots_.size() &&
-            slots_.get_if(slot) != nullptr;
+            slots_.get_if(slot) != nullptr && !startup_lane_kept(slot, idle_lanes_.policy().keep_warm);
     }
     unsigned grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued);
     unsigned evict_startup_slots();

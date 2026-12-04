@@ -15,6 +15,16 @@ namespace strix::serve {
            envcfg::flag("STRIX_SERVE_CHEAP_MIXED_VERIFY", false);
 }
 
+// A partially accepted window rebuilds its convolution histories with one device kernel per commit (the existing
+// RepairCommittedHistories over every lane) instead of two copies per (visit, stream) per lane (advance_histories:
+// ~384 copies per rejecting lane of an Inkling pass). Pure data movement: the kernel stores resident_history_value(),
+// the element the per-slot copies store, so every tier keeps its bits, EXACT included. Opt-in until its ticket;
+// the cheap mixed verify candidate keeps implying it.
+[[nodiscard]] inline bool fused_history_repair(profile::Name tier) {
+    return cheap_mixed_verify(tier) ||
+           envcfg::flag("STRIX_SERVE_FUSED_HISTORY_REPAIR", false, EnvFlagMatch::exact);
+}
+
 // The tap extent is a position limit. Count only live rows with a destination.
 [[nodiscard]] constexpr unsigned mixed_verify_tap_rows(unsigned position, unsigned rows,
                                                        unsigned tap_capacity) noexcept {

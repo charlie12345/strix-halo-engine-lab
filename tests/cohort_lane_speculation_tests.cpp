@@ -3542,6 +3542,20 @@ int main() {
     const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
     const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
     check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
+    // The fused history repair is data movement only: opt-in in every tier, implied by the cheap candidate.
+    for (const auto tier : {strix::profile::Name::standard, strix::profile::Name::fast, strix::profile::Name::turbo}) {
+        check(!fused_history_repair(tier), "fused history repair is opt-in");
+        {
+            const ScopedEnv on("STRIX_SERVE_FUSED_HISTORY_REPAIR", "1");
+            check(fused_history_repair(tier), "fused history repair binds in every tier");
+        }
+        {
+            const ScopedEnv malformed("STRIX_SERVE_FUSED_HISTORY_REPAIR", "yes");
+            check(!fused_history_repair(tier), "fused history repair takes the exact flag only");
+        }
+        const ScopedEnv cheap("STRIX_SERVE_CHEAP_MIXED_VERIFY", "1");
+        check(fused_history_repair(tier) == cheap_mixed_verify(tier), "the cheap candidate implies the fused repair");
+    }
     test_one_lane(true, false, 120, 11);
     test_one_lane(true, true, 120, 11);
     test_one_lane(false, false, 120, 11);

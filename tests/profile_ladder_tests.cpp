@@ -2379,8 +2379,8 @@ void residency_split() {
     const auto at = [&](std::uint64_t context, std::uint32_t lanes) {
         const auto execution = p::ladder_execution(
             {"hip", "gfx1151 test product", {context, context, lanes, 128U, 0U, lanes, 0U, 0U}});
-        // sp4t-attn is the TURBO row (FAST takes the SP4 head alone, main 2026-12-03).
-        return resolve(engine, p::Name::turbo, {p::Phase::decode, context, lanes, "gfx1151", execution});
+        // sp4t-attn is the FAST row (TURBO inherits, main 2026-12-05).
+        return resolve(engine, p::Name::fast, {p::Phase::decode, context, lanes, "gfx1151", execution});
     };
     const auto lever = strix::inkling2::kMiniLowBitHead;
     const auto own = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 2000U, 1U, at);
@@ -2403,7 +2403,7 @@ void resident_arithmetic_band() {
     namespace mini = strix::inkling2;
     const auto& engine = mini::kMiniProfile;
     const auto row = std::ranges::find(engine.ladder, mini::kMiniLowBitHead, &p::LadderRow::lever);
-    require(row != engine.ladder.end(), "the serial SP4 receipt is retained");
+    require(row != engine.ladder.end() && !row->serial_only, "the SP4 attention + head receipt is a served one-lane row");
     auto partial = *row;
     partial.serial_only = false;
     partial.min_lanes = 2U;
@@ -2435,11 +2435,11 @@ void resident_arithmetic_band() {
             for (const bool pending : {false, true}) {
                 inputs.allow_pending = pending;
                 const auto resolved = p::resolve(engine, inputs);
-                // The serial sp4t-attn receipt supplies nothing; the FAST sp4t head row is a served one-lane
-                // instance receipt (main decision 2026-12-03 22:51), so it binds a one-lane resident server only.
+                // The FAST sp4t-attn row (TURBO inherits, main decision 2026-12-05) is a one-lane instance receipt:
+                // a resident server binds it on its one-lane leg only (mini_serve_compact_head_leg).
                 const auto value = resolved.find(mini::kMiniLowBitHead)->value;
-                require(value == "0" || (value == "sp4t" && tier != p::Name::standard && width == 1U),
-                        "a serial receipt cannot supply arithmetic at any served width");
+                require(value == (tier != p::Name::standard && width == 1U ? "sp4t-attn" : "0"),
+                        "the one-lane row supplies arithmetic at the one-lane served leg only");
             }
             inputs.allow_pending = false;
         }

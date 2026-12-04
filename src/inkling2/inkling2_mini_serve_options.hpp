@@ -168,9 +168,9 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
     return opt.served_cli_route && (extent_lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
 }
 
-// On HIP that leg is resolved as a resident cohort: zero-flag FAST binds the SP4 head-only instance (sp4t) with 1
-// or 64 slots, TURBO inherits it (the sp4t-attn row is serial-only), and the loader binds that pack as one fixed
-// image so ids do not depend on the live width (serve::fixed_weight_image_requested).
+// On HIP that leg is resolved as a resident cohort: zero-flag FAST binds the SP4 attention + head instance
+// (sp4t-attn, one-lane leg) with 1 or 64 slots, TURBO inherits it; every decode and verify width reads that one SP4
+// image (fixed K order), so ids do not depend on the live width; prompts read the BF16 image.
 inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
                                                 weight::WeightLoadExtent extent, const MiniPromptExecution& run,
                                                 bool hip, bool compact_leg) {

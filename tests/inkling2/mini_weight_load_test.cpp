@@ -491,16 +491,17 @@ void test_pack_admission() {
     const weight::WeightLoadExtent extent{8320U, 1U};
     const mini::MiniPromptExecution run{"gfx1151 test product", extent.context, 8192U, "hip"};
     const auto decoded = mini::mini_request_lowbit_head(automatic, "gfx1151", run, 8192U, extent.context, true);
-    require(automatic.governed_head && !automatic.governed_sp4 && automatic.qualify == &mini::kMiniSp4HeadPolicy,
-            "the default FAST arm is the SP4 head alone (gate v2 FAST PASS), governed by its pack identity");
+    require(decoded.value == "sp4t-attn" && automatic.governed_sp4 && !automatic.governed_head &&
+                automatic.qualify == &weight::kAttentionHeadSP4TPolicy,
+            "the default FAST arm is SP4 attention + head (gate v2 FAST PASS), governed by its pack identity");
     {
-        // TURBO takes the SP4 attention + head arm (fails gate v2 FAST), live-width governed as before.
+        // TURBO inherits the FAST SP4 attention + head arm.
         mini::MiniWeightOptions turbo;
         turbo.tier.profile = profile::Name::turbo;
         turbo.tier.env = automatic.tier.env;
         (void)mini::mini_request_lowbit_head(turbo, "gfx1151", run, 8192U, extent.context, true);
         require(turbo.governed_sp4 && !turbo.governed_head && turbo.qualify == &weight::kAttentionHeadSP4TPolicy,
-                "the TURBO column selects sp4t-attn");
+                "the TURBO column inherits sp4t-attn");
     }
     const auto model = (path.parent_path() / "fixture-model.safetensors").string();
     const auto adjacent = mini::mini_lowbit_pack_source(model, automatic, nullptr);
@@ -540,7 +541,7 @@ void test_pack_admission() {
     gate.tier.env = automatic.tier.env;
     const weight::WeightLoadExtent gate_extent{8230U, 1U};
     const auto selected = mini::mini_request_lowbit_head(gate, "gfx1151", run, 7974U, gate_extent.context, true);
-    // TURBO's column is sp4t-attn (no gate band default); the governed gate arm is then bound on the same state.
+    // TURBO's column is sp4t-attn (inherited; no gate band default); the governed gate arm is then bound on the same state.
     require(selected.value == "sp4t-attn" && gate.governed_sp4, "TURBO resolves the governed SP4 attention arm");
     gate.qualify = &weight::kAttentionGateHeadSP4TPolicy;
     auto gate_plan = mini::resolve_mini_resident_weight_load(profile::Name::turbo, gate, scope, gate_extent);

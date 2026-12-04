@@ -1427,10 +1427,9 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
-                // FAST: the SP4 head alone (gate v2 FAST PASS); TURBO: SP4 attention + head.
-                const bool turbo = std::string_view(tier) == "turbo";
-                const std::string column = turbo ? "sp4t-attn" : "sp4t";
-                const auto* arm = turbo ? &strix::weight::kAttentionHeadSP4TPolicy : &mini::kMiniSp4HeadPolicy;
+                // FAST: SP4 attention + head (gate v2 FAST PASS, main 2026-12-05); TURBO inherits it.
+                const std::string column = "sp4t-attn";
+                const auto* arm = &strix::weight::kAttentionHeadSP4TPolicy;
                 require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the tier's SP4 arm loads exactly in the measured decode band");
@@ -1461,7 +1460,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    // FAST sp4t and TURBO sp4t-attn share the decode band 175..32832 (one lane).
+                    // FAST sp4t-attn (TURBO inherits) has the decode band 175..32832 (one lane).
                     const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
                     require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
@@ -1487,7 +1486,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // The serial SP4 receipt cannot qualify a resident server, even with one slot.
+    // The one-lane SP4 attention + head row governs the server on its one-lane compact leg at every slot count.
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
@@ -1504,35 +1503,35 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true,
                         mini::mini_serve_compact_head_leg(*loaded,
                             mini::mini_serve_weight_extent(*loaded, extent.lanes).lanes));
-                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
-                                               std::string_view(tier) != "exact" && loaded->context <= 32832U;
-                    // Zero-flag FAST (TURBO inherits) may bind the SP4 head instance (sp4t, one lane) at load; the
-                    // serial sp4t-attn receipt never governs a server; an explicit sp4t-attn keeps its qualification.
-                    const bool head = options.governed_head;
-                    require(!head || (!setting && std::string_view(tier) != "exact" &&
-                                      options.qualify == &mini::kMiniSp4HeadPolicy && cell.value == "sp4t"),
-                            "only zero-flag FAST/TURBO binds the governed SP4 head instance");
-                    // Inside the head band the instance does not depend on the slot count: 1, 8 or 64 slots (or the
-                    // automatic target) bind the same sp4t head, TURBO included.
-                    require(head == (!setting && std::string_view(tier) != "exact" && loaded->context <= 32832U),
-                            "zero-flag FAST/TURBO binds the SP4 head instance at every slot count in its band");
-                    require(!options.governed_sp4 && (options.qualify != nullptr) == (explicit_pack || head) &&
-                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
-                            "the serial SP4 attention receipt never governs a server; explicit qualification is kept");
+                    const bool in_band = std::string_view(tier) != "exact" && loaded->context <= 32832U;
+                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" && in_band;
+                    // Zero-flag FAST (TURBO inherits) binds the governed SP4 attention + head instance (sp4t-attn, the
+                    // one-lane compact leg) at 1, 8 or 64 slots or the automatic target inside its band; an explicit
+                    // sp4t-attn keeps its qualification arm.
+                    const bool governed = options.governed_sp4;
+                    require(!options.governed_head, "the column no longer binds the head-only instance");
+                    require(governed == (!setting && in_band) &&
+                                (!governed || (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy &&
+                                               cell.value == "sp4t-attn")),
+                            "zero-flag FAST/TURBO binds the SP4 attention + head instance at every slot count in its band");
+                    const bool pack = explicit_pack || governed;
+                    require((options.qualify != nullptr) == pack &&
+                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == pack),
+                            "the served cell is sp4t-attn exactly in its band; explicit qualification is kept");
                     if (!setting) {
                         std::ostringstream receipt;
                         factory->inspect(selection, receipt);
-                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == head,
-                                "only the governed head instance leaves server weights pending on the device");
+                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == governed,
+                                "only the governed SP4 instance leaves server weights pending on the device");
                     }
                     using Format = strix::serve::ResidentCompactWeights;
                     for (unsigned width = 1U; width <= 64U; ++width) {
                         for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
                                                 mini::MiniAppendKind::verify}) {
                             for (const auto physical : {width, 64U}) {
-                                const auto format = strix::serve::resident_compact_weight_pass(explicit_pack, true,
-                                    Format::all, explicit_pack, kind, physical, width, mini::kMiniLowBitStepBand);
-                                require((format == Format::all) == (explicit_pack && kind != mini::MiniAppendKind::prefill),
+                                const auto format = strix::serve::resident_compact_weight_pass(pack, true,
+                                    Format::all, pack, kind, physical, width, mini::kMiniLowBitStepBand);
+                                require((format == Format::all) == (pack && kind != mini::MiniAppendKind::prefill),
                                         "the fixed head image survives cohort widths, verify and padding");
                             }
                         }
@@ -1935,7 +1934,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
-        // FAST binds the SP4 head instance (sp4t, the one-lane compact leg, 175..32,832 positions) on the served
+        // FAST binds the SP4 attention + head instance (sp4t-attn, the one-lane compact leg, 175..32,832 positions) on the served
         // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
         const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
@@ -1958,7 +1957,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        // FAST binds the SP4 head instance (sp4t, one lane, 175..32,832 positions) at the native load: a one-slot
+        // FAST binds the SP4 attention + head instance (sp4t-attn, one lane, 175..32,832 positions) at the native load: a one-slot
         // instance defers its pack admission to the device; one whose whole extent lies below the band reports BF16.
         const bool below_bands = shape.context && *shape.context < 175U;
         const auto* one_expected = below_bands ? "weight_storage plain.bf16@1 weight_status pending"
@@ -1966,7 +1965,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (one.str().find(one_expected) == std::string::npos)
             std::fprintf(stderr, "%s%s%s", one.str().c_str(), one_error.str().c_str(), "\n");
         require(one_rc == 0 && !created && one.str().find(one_expected) != std::string::npos,
-                "one-slot FAST inspection defers the SP4 head instance to the native load");
+                "one-slot FAST inspection defers the SP4 attention + head instance to the native load");
     };
     inspect();
 

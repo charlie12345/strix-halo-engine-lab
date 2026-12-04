@@ -68,7 +68,12 @@ public:
         if (pack) {
             std::cerr << "strix-lowbit-pack/v2 calibrated identity " << hex_prefix(pack->identity(), 32U)
                       << " matrices " << plan.prepacked() << '/' << pack->entries().size();
-            if (lowbit.decode_only) std::cerr << " image bf16+lowbit decode widths 1,8,16 (prefill bf16)";
+            // An SP4T head beside the BF16 image is a fixed decode image (resident_compact_weight_pass): every decode
+            // and verify width reads it; other decode-only packs keep the 1..kMiniLowBitStepBand row band.
+            if (lowbit.decode_only)
+                std::cerr << (roles.compact.head == weight::kSP4TWeightStorage
+                    ? " image bf16+lowbit decode+verify every width (prefill bf16)"
+                    : " image bf16+lowbit decode widths 1.." + std::to_string(kMiniLowBitStepBand) + " (prefill bf16)");
             std::cerr << '\n';
         }
         return plan;

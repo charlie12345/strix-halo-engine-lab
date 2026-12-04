@@ -2798,8 +2798,7 @@ int main(int argc, char** argv) try {
         for (const std::uint32_t down : {12U, 13U}) {
             const auto r = moe_exact_grouped_selftest(rows, down, 11U + down);
             std::cout << "exact grouped moe rows " << rows << " down " << down << ": " << r[1] << " of " << r[0]
-                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms
-";
+                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";
             require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
         }
         return 0;

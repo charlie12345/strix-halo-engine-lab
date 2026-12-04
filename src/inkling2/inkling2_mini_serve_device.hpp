@@ -292,8 +292,8 @@ inline MiniServeCohort make_mini_device_cohort(
                 core::fixed_trace::bf16_fixed_trace_receipt(std::cerr);
                 // Generated rows read absolute key chunks sized by the served context only (never rows / lanes / live
                 // width): the attention half of the fixed identity, set before any capture.
-                const auto chunk = attn_core::dense::configure_fixed_identity_partition(static_cast<unsigned>(opt.context));
-                std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v1 chunk_keys=" << chunk
+                const auto partition_keys = attn_core::dense::configure_fixed_identity_partition(static_cast<unsigned>(opt.context));
+                std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v1 chunk_keys=" << partition_keys
                           << " context=" << opt.context << '\n';
             }
 #endif

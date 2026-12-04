@@ -2,19 +2,6 @@
 // fast fusion and fast attention with the exact HC mix.
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 
-// TEST-ONLY SHIM, remove at integration: until the fast MoE geometry table lands in hip_mtp_fast_draft.hpp,
-// define its two functions here with the agreed contract. Build with -DSTRIX_Q4MTP_FAST_MOE_TABLE_MERGED once it has.
-#ifndef STRIX_Q4MTP_FAST_MOE_TABLE_MERGED
-namespace strix {
-[[nodiscard]] constexpr bool hip_mtp_fast_moe_geometry_supported(const HipMtpFfnGeometry& g) noexcept {
-    return (g.hidden==2560U && g.intermediate==640U && g.experts==512U && g.top_k==10U) ||
-        (g.hidden==2048U && g.intermediate==512U && g.experts==256U && g.top_k==8U);
-}
-[[nodiscard]] constexpr std::uint64_t hip_mtp_fast_moe_workspace_floats_for(const HipMtpFfnGeometry& g) noexcept {
-    return (static_cast<std::uint64_t>(g.top_k)+1U)*g.intermediate+1U;
-}
-}  // namespace strix
-#endif
 
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 

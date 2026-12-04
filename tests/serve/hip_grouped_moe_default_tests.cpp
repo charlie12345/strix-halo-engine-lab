@@ -115,8 +115,8 @@ int main() {
     {
         // Lazy KV budget on a retried decoder (bound on): an admitted image agrees; a candidate whose memory no longer
         // admits it is refused (on->off -> the caller throws DeviceAllocationError); bound off, a fit only declines.
-        const HipGroupedMoeInputs fits{.pretile_bytes = 1ULL << 20U, .free_bytes = 1ULL << 34U};
-        const HipGroupedMoeInputs tight{.pretile_bytes = 1ULL << 33U, .free_bytes = 1ULL << 33U};
+        const HipGroupedMoeInputs fits{.pretile_bytes = 1ULL << 20U, .free_bytes = 1ULL << 34U, .lazy_budget = true};
+        const HipGroupedMoeInputs tight{.pretile_bytes = 1ULL << 33U, .free_bytes = 1ULL << 33U, .lazy_budget = true};
         const auto agree = bind_hip_pretile_budget(fits);
         require(agree.decision.pretile && agree.rebound.agrees && !agree.bound_image_refused(), "budget bind agrees");
         const auto refused = bind_hip_pretile_budget(tight);

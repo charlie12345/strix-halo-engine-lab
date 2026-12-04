@@ -863,7 +863,7 @@ void test_window_prewarm_budget() {
         raw->primary_bytes = primary_bytes;
         FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
         Memory memory{ready_free, 1000U};
-        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, admission_free, {100U, 0U}, memory, [&] {
+        const auto result = cohort.prepare_window_programs({0U, 0U, 4U}, Memory{admission_free, 1000U}, {100U, 0U}, memory, [&] {
             return Memory{ready_free - raw->resident_bytes, memory.total};
         });
         check(result.captures == captures && (result.decline == nullptr) == (captures != 0U),

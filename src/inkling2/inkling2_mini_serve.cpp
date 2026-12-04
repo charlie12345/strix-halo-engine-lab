@@ -536,7 +536,10 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                         ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
                     opt.packed_decode_flag, opt.block_scaled_moe_decode,
                     opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
-                        opt.cuda_fixed_grouped_moe) : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
+                        opt.cuda_fixed_grouped_moe || serve::ResidentArithmeticPolicy::from_env(opt.tier, false)
+                            .binds_cuda_fixed_grouped(envcfg::text(serve::kHipWideGroupedSwitch.data()) != nullptr
+                                ? envcfg::text(serve::kHipWideGroupedSwitch.data()) : ""))
+                        : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
             }
             out << opt.kv.receipt() << '\n';
             out << "kv_layout=" << serve::resident_kv_layout(serve::resident_page_rows(opt.kv_paged, mini_kv_form(opt.kv), true)) << '\n';

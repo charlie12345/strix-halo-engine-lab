@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 
+#include "strix/lowprec/grouped_decode.hpp"
 #include "strix/profile/decline.hpp"
 
 namespace strix::serve {
@@ -38,6 +39,10 @@ struct HipGroupedMoeInputs {
     std::uint64_t pretile_bytes = 0;  // resident bytes the pretile image needs (0: unknown / not eligible)
     std::uint64_t free_bytes = 0;     // free device bytes when the image would be allocated
     std::uint64_t reserve_bytes = 0;  // bytes the KV/slot plan still needs after the image
+    // CUDA: ResidentArithmeticPolicy::binds_cuda_fixed_grouped("") (STRIX_CUDA_FAST_GROUPED_MOE=1 under FAST): the
+    // default binds the width-independent image; grouped_device is then the SM120 target and packed_route means
+    // no MoE route override (route prune, grouped decode flag, integer MoE decode).
+    bool cuda_fixed = false;
 };
 
 struct HipGroupedMoeDecision {
@@ -51,6 +56,13 @@ struct HipGroupedMoeDecision {
 [[nodiscard]] inline HipGroupedMoeDecision resolve_hip_grouped_moe(const HipGroupedMoeInputs& in) {
     HipGroupedMoeDecision out;
     if (!in.profile_default) return out;
+    if (in.backend == "cuda" && in.cuda_fixed) {
+        if (!in.grouped_device) out.decline = "device has no grouped BF16 decode target";
+        else if (!in.packed_route) out.decline = "served route has a MoE override (route prune, grouped or integer decode)";
+        out.grouped = out.decline.empty();
+        out.identity = out.grouped ? std::string(lowprec::kCudaFixedGroupedBf16DecodeIdentity) : "packed-r1";
+        return out;
+    }
     if (in.backend != "hip") out.decline = "fast default is HIP-only (no CUDA gate v2 receipt)";
     else if (!in.grouped_device) out.decline = "device has no grouped BF16 decode target";
     else if (!in.packed_route) out.decline = "served route is not packed decode";

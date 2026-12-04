@@ -168,6 +168,69 @@ void test_hip_grouped_fp16() {
     }
 }
 
+// STRIX_CUDA_FAST_GROUPED_MOE (rf_gmoe): the one CUDA grouped rule of strix-serve and the command line. FAST with the
+// switch binds a single width-independent image; the bound program never changes with the live row count.
+void test_cuda_fixed_grouped_switch() {
+    namespace lp = strix::lowprec;
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    using enum strix::weight::microscaled::MatrixFormat;
+    const auto sm120 = lp::capabilities(lp::Device::sm_120);
+    const auto fast_on = Policy::served(profile::Name::fast, false, false, true);
+    const auto fast_off = Policy::served(profile::Name::fast, false);
+    const auto trials_on = Policy::served(profile::Name::fast, false, true, true);
+    const auto turbo_on = Policy::served(profile::Name::turbo, false, false, true);
+    const auto hip_on = Policy::served(profile::Name::fast, true, false, true);
+    require(fast_on.cuda_fixed_grouped && !turbo_on.cuda_fixed_grouped && !hip_on.cuda_fixed_grouped &&
+            !Policy::served(profile::Name::standard, false, false, true).cuda_fixed_grouped,
+            "the switch binds only CUDA FAST");
+    require(fast_on.binds_cuda_fixed_grouped("") && fast_on.binds_cuda_fixed_grouped("1") &&
+            fast_on.binds_cuda_fixed_grouped("all") && !fast_on.binds_cuda_fixed_grouped("0") &&
+            !fast_off.binds_cuda_fixed_grouped("") && !fast_off.binds_cuda_fixed_grouped("1") &&
+            fast_off.binds_cuda_fixed_grouped("all") && !trials_on.binds_cuda_fixed_grouped("1") &&
+            trials_on.binds_cuda_fixed_grouped("") && !turbo_on.binds_cuda_fixed_grouped("1") &&
+            !turbo_on.binds_cuda_fixed_grouped("") && turbo_on.binds_cuda_fixed_grouped("all"),
+            "fixed image: all always; default and 1 only under CUDA FAST with the switch (trials keep 1 on v1)");
+
+    std::ostringstream out;
+    // Switch off, no explicit setting: nothing bound, nothing printed (incumbent load).
+    require(fast_off.bind_cuda_grouped_switch(false, false, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out)
+                .min_rows == 0U && out.str().empty(), "switch off keeps packed R1 silently");
+    // Switch on: the FAST default binds the fixed image with its load receipt.
+    const auto bound = fast_on.bind_cuda_grouped_switch(false, false, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out);
+    require(bound.cuda_fixed && bound.includes_verify && bound.min_rows == 1U &&
+            bound.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity &&
+            out.str().find("strix-hip-moe-default identity=grouped-bf16-expert-decode-cuda-all-target@1") !=
+                std::string::npos, "FAST default binds the fixed image with a receipt");
+    require(fast_on.bind_grouped_decode(bound, mini::kMiniWideGroupedMoe, out).min_rows == 1U,
+            "fixed FAST admission keeps the fixed image");
+    // The invariant: one program for decode and verify at every live width; prefill never takes it.
+    for (unsigned rows = 1U; rows <= strix::exec::kCohortTableMaxRows; ++rows)
+        require(bound.admits_target(rows, nvfp4, true, false) && bound.admits_target(rows, mxfp8, false, false) &&
+                !bound.admits_target(rows, nvfp4, true, true), "fixed image: program independent of live width");
+    // Explicit 1 under the switch: same image, recorded once as a strix-decline/v1 line.
+    std::ostringstream explicit_out;
+    const auto one = fast_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, explicit_out);
+    require(one.cuda_fixed && one.min_rows == 1U &&
+            explicit_out.str().find("cuda-all-target@1") != std::string::npos, "FAST 1 binds the fixed image");
+    // Width trials and TURBO keep 1 on the 33-row qualification form; switch off keeps v1 (FAST then declines it).
+    require(trials_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
+            turbo_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
+            fast_off.bind_grouped_decode(fast_off.bind_cuda_grouped_switch(true, false, "1", true, sm120,
+                mini::kMiniWideGroupedMoe, out), mini::kMiniWideGroupedMoe, out).min_rows == 0U,
+            "1 outside the switch keeps its incumbent form");
+    // Explicit 0, a MoE route override or a device without the target: packed R1.
+    std::ostringstream declined;
+    require(fast_on.bind_cuda_grouped_switch(false, false, "0", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 0U &&
+            fast_on.bind_cuda_grouped_switch(false, false, nullptr, false, sm120, mini::kMiniWideGroupedMoe, declined)
+                .min_rows == 0U && declined.str().find("decline=served route has a MoE override") != std::string::npos &&
+            fast_on.bind_cuda_grouped_switch(false, false, nullptr, true, lp::capabilities(lp::Device::sm_90),
+                mini::kMiniWideGroupedMoe, out).min_rows == 0U,
+            "explicit 0, overrides and foreign devices keep packed R1");
+    // The step plan's `all` overlay is the same image whatever the switch.
+    require(fast_off.bind_cuda_grouped_switch(true, true, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out).cuda_fixed,
+            "all through the resolution binds the fixed image");
+}
+
 // Check the shared width policy and the serving profile that exposes it.
 void test_wide_grouped_decode() {
     namespace lp = strix::lowprec;
@@ -1823,6 +1886,7 @@ int main() {
     try {
         test_row();
         test_wide_grouped_decode();
+        test_cuda_fixed_grouped_switch();
     test_hip_grouped_fp16();
         test_block_scaled_moe_decode();
         test_tensor_formats();

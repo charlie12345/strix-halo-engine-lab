@@ -29,6 +29,19 @@ int main() {
     // CUDA, non-RDNA3, non-packed routes decline to packed R1 with a reason.
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .packed_route = true});
     require(!d.grouped && d.identity == "packed-r1" && !d.decline.empty(), "CUDA declines");
+    // CUDA FAST with STRIX_CUDA_FAST_GROUPED_MOE=1: the width-independent image, or packed R1 with a reason.
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(d.grouped && d.decline.empty() && d.identity == "grouped-bf16-expert-decode-cuda-all-target@1",
+            "CUDA fixed default binds the all-target image");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = false, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(!d.grouped && d.identity == "packed-r1" && !d.decline.empty(), "CUDA fixed default needs SM120");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda", .grouped_device = true, .cuda_fixed = true});
+    require(!d.grouped && d.decline.find("MoE override") != std::string::npos, "CUDA fixed default refuses route overrides");
+    d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = true, .packed_route = true,
+                                 .cuda_fixed = true});
+    require(d.grouped && d.identity == "grouped-bf16", "the CUDA input never changes the HIP decision");
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = false, .packed_route = true});
     require(!d.grouped && !d.decline.empty(), "device declines");
     d = resolve_hip_grouped_moe({.profile_default = true, .backend = "hip", .grouped_device = true, .packed_route = false});

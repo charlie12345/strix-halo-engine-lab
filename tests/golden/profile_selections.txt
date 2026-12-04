@@ -230,7 +230,7 @@ A inkling2-mini turbo inkling2-mini-w6-tiled-attention@1=0 s4
 A inkling2-mini turbo inkling2-mini-w6-draft-split-k4@1=0 s4
 A inkling2-mini turbo inkling2-mini-w6-draft-head@1=0 s4
 A inkling2-mini turbo moe.experts.affine4-g16@1=0 s3
-A inkling2-mini turbo inkling2-mini-block-scaled-moe-decode@1=0 s3
+A inkling2-mini turbo inkling2-mini-block-scaled-moe-decode@1=0 s4
 A inkling2-mini turbo sp4.split-k@1=0 s3
 A inkling2-mini turbo sp4t-attention-cohort@1=0 s3
 B qwen-hip fast ctx=0 qsa_budget=1536 s7

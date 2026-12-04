@@ -39,7 +39,7 @@ pointwise::Status launch_lanes_with_residual(const ShortConvolution& plan, const
                                              residual_mix::AddArgs add, pointwise::Stream stream) {
     if (!lanes_residual_admits(plan, args, add)) return pointwise::invalid;
     const Args shape{args.lanes, args.input, args.static_weights, nullptr, nullptr, args.output};
-    const dim3 grid(launch_plan(plan, shape).channel_blocks, args.lanes);
+    const auto grid = lanes_grid(launch_plan(plan, shape).channel_blocks, args.lanes);
     if (add.round_bf16) {
         const residual_mix::detail::AddRound tail{add.lhs, add.rhs, add.output};
         detail::convolve_lanes_add_kernel<RoundConv, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(plan, args, tail);

@@ -162,8 +162,8 @@ private:
     }
     // A mark on the capturing stream: one external event-record node (CUDA). HIP and an empty reserve leave it out.
     void collect(StepStage stage, Stream stream) noexcept {
-        auto& marks = *collect_;
 #if defined(__CUDACC__)
+        auto& marks = *collect_;
         if (marks.events.size() < kMarks && !reserve_.empty() &&
             cudaEventRecordWithFlags(reserve_.back(), stream, cudaEventRecordExternal) == cudaSuccess) {
             marks.events.push_back(reserve_.back());

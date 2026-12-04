@@ -575,7 +575,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 auto weights = opt.weight_options;
                 // The native load checks the actual product and pack for applicable cohort receipts.
                 (void)mini_serve_decode_weights(weights, row.device, {opt.context, capacity.slots},
-                                               {row.device, opt.context, opt.prefill_rows, "hip"}, true);
+                                               {row.device, opt.context, opt.prefill_rows, "hip"}, true,
+                                               mini_serve_compact_head_leg(opt, extent.lanes));
                 return weights.governed_sp4 || weights.governed_head;
             });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&

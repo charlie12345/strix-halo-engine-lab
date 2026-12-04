@@ -7,12 +7,13 @@ namespace strix::serve {
 // A decode-only weight image whose only eligible reduction is fixed at load (today the HIP SP4 head-only pack:
 // BF16 attention and gates, SP4T head) can be bound as a fixed image: a constant request-weight label that does not
 // retire tentative state, no per-pass timing resolver, the async advance admitted as for a stable image, and the
-// ordinary BF16 prompt KV kept. Default off: off keeps the incumbent per-request route of that pack.
+// ordinary BF16 prompt KV kept. Default on (the served FAST SP4 head instance: ids independent of the live width,
+// C8 / C32 / C64 +4.6 / +3.6 / +4.2 % vs the per-request route); =0 keeps the per-request route of that pack.
 inline constexpr auto kFixedWeightImageControl = "STRIX_SERVE_SP4_HEAD_FIXED_IMAGE";
 inline constexpr auto kFixedWeightImageIdentity = "resident-fixed-weight-image@1";
 
 [[nodiscard]] inline bool fixed_weight_image_requested() {
-    static const bool requested = envcfg::flag(kFixedWeightImageControl, false, EnvFlagMatch::exact);
+    static const bool requested = envcfg::flag(kFixedWeightImageControl, true, EnvFlagMatch::exact);
     return requested;
 }
 

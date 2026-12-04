@@ -169,8 +169,8 @@ In FAST and TURBO, `STRIX_DFLASH_CONTEXT_BF16=1` uses the original BF16
 K/V weights to project committed context for a packed drafter. The draft
 block keeps the packed matrices. The startup receipt reports the format
 and additional weight bytes (47,185,920 bytes for the published drafter).
-CUDA defaults to BF16 context projection. HIP defaults to the drafter's
-packed projection. EXACT uses BF16 for both.
+It is off by default on both backends (the drafter's packed projection)
+until a measured receipt decides a default. EXACT uses BF16 for both.
 [Default drafting by route](../../architecture/09-speculative-decoding.md#default-drafting-by-route).
 
 Set `STRIX_DFLASH_ROW_WINDOW=1` to use the DFlash 2 host reference's

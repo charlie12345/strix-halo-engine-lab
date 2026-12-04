@@ -1548,7 +1548,9 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     const mini::MiniPromptExecution run{"gfx1151 test product", loaded->context, 128U, "hip"};
                     const strix::weight::WeightLoadExtent extent{loaded->context, mini::mini_hip_cohort_capacity(*loaded).slots};
                     auto options = loaded->weight_options;
-                    const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true);
+                    const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true,
+                        mini::mini_serve_compact_head_leg(*loaded,
+                            mini::mini_serve_weight_extent(*loaded, extent.lanes).lanes));
                     const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
                                                std::string_view(tier) != "exact" && loaded->context <= 32832U;
                     // Zero-flag FAST (TURBO inherits) may bind the SP4 head instance (sp4t, one lane) at load; the
@@ -1557,6 +1559,10 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     require(!head || (!setting && std::string_view(tier) != "exact" &&
                                       options.qualify == &mini::kMiniSp4HeadPolicy && cell.value == "sp4t"),
                             "only zero-flag FAST/TURBO binds the governed SP4 head instance");
+                    // Inside the head band the instance does not depend on the slot count: 1, 8 or 64 slots (or the
+                    // automatic target) bind the same sp4t head, TURBO included.
+                    require(head == (!setting && std::string_view(tier) != "exact" && loaded->context <= 32832U),
+                            "zero-flag FAST/TURBO binds the SP4 head instance at every slot count in its band");
                     require(!options.governed_sp4 && (options.qualify != nullptr) == (explicit_pack || head) &&
                                 (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
                             "the serial SP4 attention receipt never governs a server; explicit qualification is kept");
@@ -1594,7 +1600,8 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         auto server = loaded->weight_options;
         const mini::MiniPromptExecution run{"gfx1151 test product", 8192U, 128U, "hip"};
         const auto cli_cell = mini::mini_request_lowbit_head(cli, "gfx1151", run, 1U, 257U, true);
-        const auto server_cell = mini::mini_serve_decode_weights(server, "gfx1151", {8192U, 64U}, run, true);
+        const auto server_cell = mini::mini_serve_decode_weights(server, "gfx1151", {8192U, 64U}, run, true,
+                                                                 mini::mini_serve_compact_head_leg(*loaded, 64U));
         const strix::weight::WeightLoadScope scope{strix::weight::Backend::hip, "gfx1151", {}, {}, {}, {}};
         const auto cli_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, cli, scope, {257U, 1U});
         const auto server_load = mini::resolve_mini_resident_weight_load(strix::profile::Name::fast, server, scope, {8192U, 64U});
@@ -1995,8 +2002,15 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
+        // FAST binds the SP4 head instance (sp4t, the one-lane compact leg, 175..32,832 positions) on the served
+        // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
+        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
+        const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
+                                  (!shape.context || *shape.context >= 175U);
         const auto expected = qualify_q8 ? "weight_storage gguf.q8_0@1 weight_status unqualified" :
-                                           "weight_storage plain.bf16@1 weight_status pending";
+            hip && (shape.slots == 1U || cohort_route) ? "weight_status pending-device"
+                                                      : "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
         if (out.str().find(expected) == std::string::npos) std::fprintf(stderr, "%s%s", out.str().c_str(), "\n");

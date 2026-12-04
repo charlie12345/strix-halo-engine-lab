@@ -118,7 +118,7 @@ inline MiniServeCohort make_mini_device_cohort(
     auto weight_options = opt.weight_options;
     const auto cohort_extent = kServeHip ? weight::WeightLoadExtent{opt.context, slot_cap} : extent;
     const auto lowbit_head = mini_serve_decode_weights(weight_options, probe.device_class, cohort_extent,
-                                                      decode_run, kServeHip);
+                                                      decode_run, kServeHip, mini_serve_compact_head_leg(opt, extent.lanes));
     if constexpr (kServeHip)
         weight_options.require_decode_pack |= weight_options.qualify_decode_only && mini_lowbit_head_explicit(lowbit_head) &&
                                              lowbit_head.value != "sp4t-attn";
@@ -581,9 +581,9 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
     if constexpr (kServeHip) {
         if (!cohort->live_decode_weight_routes()) {
-            const bool sp4 = weights.storage == weight::kSP4TWeightStorage &&
-                             weights.head_storage == weight::kSP4TWeightStorage;
-            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : "bf16")
+            const bool sp4_head = weights.head_storage == weight::kSP4TWeightStorage;
+            const bool sp4 = sp4_head && weights.storage == weight::kSP4TWeightStorage;
+            std::cerr << "weight_routing instance " << (sp4 ? "sp4t-attn" : sp4_head ? "sp4t" : "bf16")
                       << " reason=" << (profile::entry_declined(lowbit_head)
                           ? profile::entry_decline_reason(lowbit_head) : weights.reason) << '\n';
         }

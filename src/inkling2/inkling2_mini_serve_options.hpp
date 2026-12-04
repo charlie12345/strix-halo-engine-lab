@@ -161,9 +161,20 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
     return {opt.context, opt.slots || slot_cap == 1U ? slot_cap : 0U};
 }
 
+// The served request route resolves the SP4 head column in its measured compact decode leg (one lane): the CLI
+// prefill route with one slot, explicit slots above one or the automatic slot target, in FAST or TURBO.
+[[nodiscard]] inline bool mini_serve_compact_head_leg(const MiniServeOptions& opt, unsigned extent_lanes) noexcept {
+    const bool cohort_route = opt.lane_target != 0U || (opt.slots > 1U && !opt.grouped_decode_flag);
+    return opt.served_cli_route && (extent_lanes == 1U || cohort_route) && opt.tier != profile::Name::standard;
+}
+
+// On HIP that leg is resolved as a resident cohort: zero-flag FAST binds the SP4 head-only instance (sp4t) with 1
+// or 64 slots, TURBO inherits it (the sp4t-attn row is serial-only), and the loader binds that pack as one fixed
+// image so ids do not depend on the live width (serve::fixed_weight_image_requested).
 inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
                                                 weight::WeightLoadExtent extent, const MiniPromptExecution& run,
-                                                bool hip) {
+                                                bool hip, bool compact_leg) {
+    if (hip && compact_leg) extent.lanes = 1U;
     auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfileWithoutSerialGate, hip);
     if (hip && options.qualify == &weight::kAttentionHeadSP4TPolicy &&
         !serve::admit_resident_sp4_capacity(cell, kMiniLadder, device, extent.context)) {

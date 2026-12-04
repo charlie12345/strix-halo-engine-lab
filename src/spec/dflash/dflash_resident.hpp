@@ -490,14 +490,10 @@ lowprec::TensorSchedule draft_tensor_schedule(const Target& target, profile::Nam
     return lowprec::TensorSchedule::incumbent;
 }
 
+// Opt-in on every backend: no measured receipt decides a default yet (drafter only; target ids do not depend on it).
 [[nodiscard]] inline bool context_bf16_requested(profile::Name tier) {
-#if defined(__HIPCC__)
-    constexpr bool enabled_by_default = false;
-#else
-    constexpr bool enabled_by_default = true;
-#endif
     return (tier == profile::Name::fast || tier == profile::Name::turbo) &&
-        envcfg::flag("STRIX_DFLASH_CONTEXT_BF16", enabled_by_default, EnvFlagMatch::exact);
+        envcfg::flag("STRIX_DFLASH_CONTEXT_BF16", false, EnvFlagMatch::exact);
 }
 
 // The drafter's config.json + model.safetensors, with optional packed layer linears.

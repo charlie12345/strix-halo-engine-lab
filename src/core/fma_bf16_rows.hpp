@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/bf16_fixed_trace_hip.hpp"
 #include "core/bf16_rows_plan.hpp"
 #include "core/controller_rms_rows.hpp"
 #include "core/dense_linear.hpp"
@@ -165,7 +166,7 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
             else if (register_rows) dst.template append<f16_tile_gemm::Bf16RegisterRowsShape::panel>(member);
             else dst.append(member);
         }
-        return with_round_store(projections.front(), [&](auto policy) {
+        const auto run = [&] { return with_round_store(projections.front(), [&](auto policy) {
             constexpr RoundStore round = decltype(policy)::value;
             if (store_used) *store_used = round;
             if (register_rows)
@@ -196,7 +197,15 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                 f16_tile_gemm::gemm_bf16_projections<round>(input, rows, input_width, wmma_group, stream,
                                                             pitch / sizeof(std::uint16_t));
             return hipGetLastError();
-        });
+        }); };
+        // STRIX_HIP_BF16_FIXED_TRACE (default off): per-row input/output digests of every fixed call on its stream.
+        if (!fixed_wmma || !fixed_trace::State::get().on()) return run();
+        auto& trace = fixed_trace::State::get();
+        unsigned* const cell = trace.begin(input, input_width, rows, projections, pitch,
+                                           static_cast<unsigned>(placement), stream);
+        const auto status = run();
+        trace.end(cell, input, input_width, rows, projections, stream);
+        return status;
     }
 
     for (unsigned p = 0; p < group.count; ++p) {

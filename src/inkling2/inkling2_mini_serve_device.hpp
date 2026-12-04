@@ -13,6 +13,9 @@
 #if defined(__HIPCC__)
 #include "moe_core/hip_grouped_round_receipt.hpp"
 #include "core/bf16_rows_plan.hpp"
+#if defined(__HIPCC__)
+#include "core/bf16_fixed_trace_hip.hpp"
+#endif
 #endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
@@ -282,6 +285,10 @@ inline MiniServeCohort make_mini_device_cohort(
                           << " verify_rows_over " << Dense::tight_verify_rows << " placement fixed_wmma control "
                           << Dense::wide_verify_control << '\n';
             }
+#endif
+#if defined(__HIPCC__)
+            // Allocates the STRIX_HIP_BF16_FIXED_TRACE buffers before any capture; one receipt line.
+            if (dense_policy.hip_fixed_wmma()) core::fixed_trace::bf16_fixed_trace_receipt(std::cerr);
 #endif
             // The route and the startup receipt follow the decoder's decision, not the request.
             const bool fixed_decode_image = decode_only_weights && hip_sp4_head_only && !live_experts &&

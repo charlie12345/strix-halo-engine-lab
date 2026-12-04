@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -889,6 +890,155 @@ void fixed_bf16_rows(hipStream_t stream) {
     std::cout << "BF16 fixed WMMA register placement M1..64: byte-identical to M1 (K tail, pitch, round)\n";
 }
 
+// Served-condition replay of the fixed identity (STRIX_TEST_BF16_FIXED_CONCURRENT=1): four streams run the same
+// two-member groups at different widths at once, eagerly and as captured graphs, while a fifth stream rewrites the
+// bytes between their buffers and each call's input rows past M hold NaN. Every stored row must be the M1 row of a
+// serial reference, rows past M untouched, on every repeat. Shapes: STRIX_FIXED_REPLAY_SHAPES="K:N:pitch,..." (pitch
+// in BF16 elements, 0 = K; the shapes a STRIX_HIP_BF16_FIXED_TRACE run names), STRIX_FIXED_REPLAY_REPS repeats.
+// With STRIX_HIP_BF16_FIXED_TRACE set the run also exercises the trace: strix-bf16-fixed-trace-check must say CLEAN.
+void fixed_bf16_rows_concurrent(hipStream_t serial) {
+    using namespace core;
+    constexpr unsigned kRows = 64U, kStreams = 4U;
+    constexpr auto policy = serve::ResidentDensePolicy::resolve(profile::all_on::Tier::fast, true, false, true);
+    fixed_trace::bf16_fixed_trace_receipt(std::cerr);  // allocates before any capture when the trace is set
+    struct Shape { unsigned K, N, pitch; };
+    std::vector<Shape> shapes{{2304U, 2304U, 0U}, {2304U, 512U, 0U}, {4096U, 2304U, 4096U + 64U}};
+    if (const char* raw = std::getenv("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
+        shapes.clear();
+        const std::string text(raw);
+        for (std::size_t at = 0; at < text.size();) {
+            const auto end = std::min(text.find(',', at), text.size());
+            unsigned K = 0U, N = 0U, pitch = 0U;
+            require(std::sscanf(text.substr(at, end - at).c_str(), "%u:%u:%u", &K, &N, &pitch) >= 2,
+                    "STRIX_FIXED_REPLAY_SHAPES item K:N[:pitch]");
+            shapes.push_back({K, N, pitch});
+            at = end + 1U;
+        }
+    }
+    const char* reps_raw = std::getenv("STRIX_FIXED_REPLAY_REPS");
+    const unsigned reps = reps_raw ? static_cast<unsigned>(std::strtoul(reps_raw, nullptr, 10)) : 20U;
+    std::array<hipStream_t, kStreams> streams{};
+    hipStream_t noise = nullptr;
+    for (auto& s : streams) check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "create replay stream");
+    check(hipStreamCreateWithFlags(&noise, hipStreamNonBlocking), "create noise stream");
+    std::mt19937 rng(9157U);
+    std::normal_distribution<float> dist(0.0F, 0.05F);
+    std::size_t calls = 0U;
+    for (const auto& shape : shapes) {
+        const unsigned K = shape.K, pitch = shape.pitch != 0U ? shape.pitch : shape.K;
+        const unsigned n0 = shape.N, n1 = std::max(16U, shape.N / 4U);
+        const std::size_t pitch_bytes = std::size_t{pitch} * sizeof(std::uint16_t);
+        std::vector<std::uint16_t> weights(std::size_t{pitch} * (n0 + n1));
+        for (auto& value : weights) value = bf16(dist(rng));
+        Buffer dweights(weights.size() * sizeof(std::uint16_t));
+        dweights.upload(weights);
+        const auto inputs = make_inputs(kRows, K, false, 0U, rng);
+        Buffer master(inputs.size() * sizeof(float));
+        master.upload(inputs);
+        const std::size_t in_bytes = inputs.size() * sizeof(float), gap = 4096U;
+        const std::size_t out_bytes = std::size_t{kRows} * (n0 + n1) * sizeof(float);
+        // One pool per kind: [gap | buffer 0 | gap | buffer 1 | ... | gap]; the noise stream rewrites only the gaps.
+        Buffer in_pool(kStreams * (in_bytes + gap) + gap), out_pool(kStreams * (out_bytes + gap) + gap);
+        const auto in_of = [&](unsigned s) {
+            return reinterpret_cast<float*>(static_cast<char*>(in_pool.p) + gap + s * (in_bytes + gap));
+        };
+        const auto out_of = [&](unsigned s) {
+            return reinterpret_cast<float*>(static_cast<char*>(out_pool.p) + gap + s * (out_bytes + gap));
+        };
+        // Member 0 rows at out, member 1 rows after kRows rows of member 0 (row stride = the member's N).
+        const auto members = [&](float* out0, float* out1) {
+            return std::array{
+                Bf16RowProjection{dweights.as<std::uint16_t>(), n0, out0, false, pitch_bytes, false},
+                Bf16RowProjection{dweights.as<std::uint16_t>() + std::size_t{n0} * pitch, n1, out1, false, pitch_bytes,
+                                  false}};
+        };
+        Buffer ref_out(out_bytes);
+        for (unsigned row = 0U; row < kRows; ++row) {
+            const auto solo = members(ref_out.as<float>() + std::size_t{row} * n0,
+                                      ref_out.as<float>() + std::size_t{kRows} * n0 + std::size_t{row} * n1);
+            check(serve::enqueue_resident_hip_dense(policy, master.as<float>() + std::size_t{row} * K, K, 1U, solo, n0,
+                                                    serial), "replay M1 reference");
+        }
+        check(hipStreamSynchronize(serial), "replay reference");
+        std::vector<float> ref(out_bytes / sizeof(float)), got(ref.size());
+        check(hipMemcpy(ref.data(), ref_out.p, out_bytes, hipMemcpyDeviceToHost), "replay reference download");
+        const auto stage = [&](unsigned s, unsigned rows) {
+            float* in = in_of(s);
+            check(hipMemcpyAsync(in, master.p, in_bytes, hipMemcpyDeviceToDevice, streams[s]), "replay input");
+            if (rows < kRows)
+                check(hipMemsetAsync(in + std::size_t{rows} * K, 0xff, std::size_t{kRows - rows} * K * sizeof(float),
+                                     streams[s]), "replay NaN tail rows");
+            check(hipMemsetAsync(out_of(s), 0xa5, out_bytes, streams[s]), "replay poison output");
+        };
+        const auto launch = [&](unsigned s, unsigned rows) {
+            const auto group = members(out_of(s), out_of(s) + std::size_t{kRows} * n0);
+            check(serve::enqueue_resident_hip_dense(policy, in_of(s), K, rows, group, n0, streams[s]), "replay call");
+        };
+        const auto stir = [&](unsigned rep) {
+            for (unsigned s = 0U; s <= kStreams; ++s) {
+                check(hipMemsetAsync(static_cast<char*>(in_pool.p) + s * (in_bytes + gap),
+                                     static_cast<int>(rep & 0xffU), gap, noise), "noise input gap");
+                check(hipMemsetAsync(static_cast<char*>(out_pool.p) + s * (out_bytes + gap),
+                                     static_cast<int>((rep * 7U) & 0xffU), gap, noise), "noise output gap");
+            }
+        };
+        const auto verify = [&](unsigned s, unsigned rows, const std::string& what) {
+            check(hipMemcpy(got.data(), out_of(s), out_bytes, hipMemcpyDeviceToHost), "replay download");
+            for (unsigned row = 0U; row < kRows; ++row)
+                for (unsigned m = 0U; m < 2U; ++m) {
+                    const unsigned n = m == 0U ? n0 : n1;
+                    const std::size_t at = (m == 0U ? 0U : std::size_t{kRows} * n0) + std::size_t{row} * n;
+                    const bool stored = row < rows;
+                    const auto first = got.begin() + static_cast<std::ptrdiff_t>(at);
+                    const bool ok = stored ? std::memcmp(got.data() + at, ref.data() + at, n * sizeof(float)) == 0 :
+                        std::all_of(first, first + static_cast<std::ptrdiff_t>(n),
+                                    [](float v) { return std::bit_cast<std::uint32_t>(v) == 0xa5a5a5a5U; });
+                    require(ok, "fixed replay K" + std::to_string(K) + " N" + std::to_string(n) + " pitch" +
+                        std::to_string(pitch) + " " + what + " stream " + std::to_string(s) + " M" +
+                        std::to_string(rows) + " member " + std::to_string(m) + " row " + std::to_string(row) +
+                        (stored ? " differs from M1" : " tail store"));
+                }
+        };
+        // Captured graphs at four widths, one per stream (served buckets), replayed beside the eager calls.
+        constexpr std::array<unsigned, kStreams> graph_rows{8U, 17U, 33U, 64U};
+        std::array<hipGraphExec_t, kStreams> graphs{};
+        for (unsigned s = 0U; s < kStreams; ++s) {
+            hipGraph_t graph = nullptr;
+            check(hipStreamBeginCapture(streams[s], hipStreamCaptureModeThreadLocal), "replay capture");
+            launch(s, graph_rows[s]);
+            check(hipStreamEndCapture(streams[s], &graph), "replay end capture");
+            check(hipGraphInstantiate(&graphs[s], graph, nullptr, nullptr, 0), "replay instantiate");
+            check(hipGraphDestroy(graph), "replay graph destroy");
+        }
+        for (unsigned rep = 0U; rep < reps; ++rep) {
+            std::array<unsigned, kStreams> rows{};
+            for (unsigned s = 0U; s < kStreams; ++s) {
+                rows[s] = 1U + (rep * 7U + s * 13U) % kRows;
+                stage(s, rows[s]);
+                launch(s, rows[s]);
+            }
+            stir(rep);
+            for (auto s : streams) check(hipStreamSynchronize(s), "replay eager");
+            check(hipStreamSynchronize(noise), "replay noise");
+            for (unsigned s = 0U; s < kStreams; ++s) verify(s, rows[s], "eager rep " + std::to_string(rep));
+            for (unsigned s = 0U; s < kStreams; ++s) {
+                stage(s, graph_rows[s]);
+                check(hipGraphLaunch(graphs[s], streams[s]), "replay graph launch");
+            }
+            stir(rep + 1U);
+            for (auto s : streams) check(hipStreamSynchronize(s), "replay graph");
+            check(hipStreamSynchronize(noise), "replay noise");
+            for (unsigned s = 0U; s < kStreams; ++s) verify(s, graph_rows[s], "graph rep " + std::to_string(rep));
+            calls += 2U * kStreams;
+        }
+        for (auto& g : graphs) check(hipGraphExecDestroy(g), "replay graph exec destroy");
+    }
+    for (auto& s : streams) check(hipStreamDestroy(s), "destroy replay stream");
+    check(hipStreamDestroy(noise), "destroy noise stream");
+    std::cout << "fixed BF16 concurrent replay PASS shapes=" << shapes.size() << " reps=" << reps << " calls=" << calls
+              << " (4 streams + noise, graphs M8/17/33/64, NaN tail rows)\n";
+}
+
 void bench_fixed_bf16_rows(hipStream_t stream) {
     using strix::core::Bf16RowProjection;
     constexpr unsigned width = 2304U, max_rows = 64U, q = 3072U, kv = 1024U;
@@ -935,6 +1085,7 @@ int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
     if (std::getenv("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
+    else if (std::getenv("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
     else if (std::getenv("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
     else if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
     else if (std::getenv("STRIX_QPF2K_DENSE_BENCH")) bench(stream);

@@ -79,6 +79,19 @@ struct Bf16ShortRowsShape {
     static constexpr unsigned rows = 16U, panel = 32U, threads = 64U;
 };
 
+// Register-direct placement of the fixed identity (1..64 rows in one CTA): four waves, each owning one 16-column
+// fragment of a 64-column panel. A is staged once per K64 stage in LDS (double buffer, one barrier per stage) and
+// shared by the four waves; B goes from global memory straight into each lane's fragment (lane c reads the 16
+// consecutive BF16 of its column for each K16 unit), prefetched one K64 stage ahead in registers. Bytes in flight
+// are columns x 128 B (one K64 stage of every column), twice a K32 stage's.
+struct Bf16RegisterRowsShape {
+    static constexpr unsigned rows = 64U, max_row_tiles = 4U, waves = 4U, wave_col_tiles = 1U;
+    static constexpr unsigned panel = 16U * wave_col_tiles * waves, threads = 32U * waves, stage_k = 64U;
+    static constexpr unsigned units = stage_k / 16U;      // K16 units per stage
+    static constexpr unsigned pitch = stage_k / 2U + 4U;  // dwords per LDS A row: 32 data + 4 pad
+    static_assert(panel == kBN / 2U && rows == 16U * max_row_tiles && units == 4U);
+};
+
 // Opt-in placement of the fixed identity for rows 17..32: the 64-row tile's fragments and 64-column panel on two row
 // waves. Each thread stages one activation row half and two weight column halves (columns c and c + 32).
 struct Bf16Rows32Shape {
@@ -400,6 +413,135 @@ void bf16_rows32_projection_kernel(const float* a, unsigned rows, unsigned K, st
     core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, false, false, false, true>(p, lds, group);
 }
 
+// Register-direct placement of the fixed identity (Bf16RegisterRowsShape): one CTA per 64-column panel holds every
+// row of the call (RowTiles 16-row fragments, rows <= 16 RowTiles). Per output the operands are the other placements'
+// (pack2<bf16> RNE of the FP32 rows, the BF16 weight bits) and the sum is the same ascending K16 chain from +0, so the
+// stored bits are theirs; only where a fragment is computed changes. Rows past `rows` stage row 0 and columns past
+// the projection read a valid weight row; neither is stored. The B fragment of lane c is the 16 consecutive BF16 of
+// its column (the layout an LDS-staged fragment has), loaded from global memory one K64 stage ahead. A K tail
+// (K % 64 != 0, K % 16 == 0) re-reads valid K16 units of the stage for the units past K and never multiplies them.
+template <unsigned RowTiles, RoundStore Round, unsigned Capacity>
+__global__ __launch_bounds__(Bf16RegisterRowsShape::threads)
+void bf16_register_rows_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                          Bf16ProjectionGroup<Capacity> group) {
+    using Shape = Bf16RegisterRowsShape;
+    static_assert(RowTiles == 1U || RowTiles == 2U || RowTiles == 4U);
+    namespace ops = strix::attn_core::tile;
+    constexpr unsigned kRows = 16U * RowTiles, kU = Shape::units;
+    // A stager units: (row, K16 unit) pairs of the stage, unit h = tid + threads j.
+    constexpr unsigned kAUnits = kRows * kU, kAJ = (kAUnits + Shape::threads - 1U) / Shape::threads;
+    __shared__ __attribute__((aligned(16))) std::uint32_t lds_a[2][kRows][Shape::pitch];
+    const unsigned tid = threadIdx.x, lane = tid & 31U, wave = tid >> 5U, c = lane & 15U;
+    const unsigned panel = blockIdx.x;
+    unsigned index = 0U;
+    while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
+    const auto& projection = group.projections[index];
+    const unsigned col0 = (panel - group.first_panel[index]) * Shape::panel;
+    const unsigned left = col0 < projection.outputs ? projection.outputs - col0 : 0U;
+    // B: lane c of wave w owns column 16 w + c of the panel.
+    const unsigned col = 16U * wave + c;
+    const std::uint16_t* wp = projection.weights + static_cast<std::size_t>(col < left ? col0 + col : 0U) * w_ld;
+    const float* arow[kAJ];
+#pragma unroll
+    for (unsigned j = 0; j < kAJ; ++j) {
+        const unsigned r = (tid + Shape::threads * j) / kU;
+        arow[j] = a + static_cast<std::size_t>(r < rows ? r : 0U) * K;
+    }
+    // K offset of unit u of the stage at k0; a unit past K reads unit 0 (valid, never multiplied).
+    const auto unit_k = [&](unsigned k0, unsigned u) __attribute__((always_inline)) {
+        return k0 + 16U * u < K ? k0 + 16U * u : k0;
+    };
+
+    Float4 ra[kAJ][4];
+    U4 rb[kU][2], nb[kU][2];
+    const auto load_a = [&](unsigned k0) __attribute__((always_inline)) {
+#pragma unroll
+        for (unsigned j = 0; j < kAJ; ++j) {
+            const unsigned h = tid + Shape::threads * j;
+            if (h >= kAUnits) continue;
+            const float* p = arow[j] + unit_k(k0, h % kU);
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) ra[j][i] = *reinterpret_cast<const Float4*>(p + 4U * i);
+        }
+    };
+    const auto load_b = [&](unsigned k0, U4 (&dst)[kU][2]) __attribute__((always_inline)) {
+#pragma unroll
+        for (unsigned u = 0; u < kU; ++u) {
+            const std::uint16_t* q = wp + unit_k(k0, u);
+            dst[u][0] = *reinterpret_cast<const U4*>(q);
+            dst[u][1] = *reinterpret_cast<const U4*>(q + 8U);
+        }
+    };
+    const auto publish_a = [&](unsigned buf) __attribute__((always_inline)) {
+#pragma unroll
+        for (unsigned j = 0; j < kAJ; ++j) {
+            const unsigned h = tid + Shape::threads * j;
+            if (h >= kAUnits) continue;
+            U4 h0, h1;
+#pragma unroll
+            for (unsigned i = 0; i < 4U; ++i) {
+                const Float4 f = ra[j][i];
+                const std::uint32_t lo = ops::pack2<ops::Operand::bf16>(f[0], f[1]);
+                const std::uint32_t hi = ops::pack2<ops::Operand::bf16>(f[2], f[3]);
+                if (i < 2U) { h0[2U * i] = lo; h0[2U * i + 1U] = hi; }
+                else { h1[2U * (i - 2U)] = lo; h1[2U * (i - 2U) + 1U] = hi; }
+            }
+            std::uint32_t* dst = &lds_a[buf][h / kU][8U * (h % kU)];
+            *reinterpret_cast<U4*>(dst) = h0;
+            *reinterpret_cast<U4*>(dst + 4U) = h1;
+        }
+    };
+
+    const unsigned live = (rows + 15U) / 16U;  // live 16-row fragments (rows <= kRows)
+    Float8 acc[RowTiles] = {};
+    load_a(0U);
+    load_b(0U, rb);
+    unsigned buf = 0U;
+    for (unsigned k0 = 0; k0 < K; k0 += Shape::stage_k, buf ^= 1U) {
+        // Double buffer: the previous stage's barrier orders every read of this buffer (two stages ago) before
+        // this write.
+        publish_a(buf);
+        __syncthreads();
+        const bool more = k0 + Shape::stage_k < K;
+        if (more) {
+            load_a(k0 + Shape::stage_k);  // in flight across this stage's WMMAs
+            load_b(k0 + Shape::stage_k, nb);
+        }
+#pragma unroll
+        for (unsigned u = 0; u < kU; ++u) {
+            if (k0 + 16U * u >= K) break;  // ascending K16 chain: the units past K are never multiplied
+            const Frag fb{rb[u][0][0], rb[u][0][1], rb[u][0][2], rb[u][0][3],
+                          rb[u][1][0], rb[u][1][1], rb[u][1][2], rb[u][1][3]};
+#pragma unroll
+            for (unsigned m = 0; m < RowTiles; ++m) {
+                if (m >= live) continue;
+                const Frag fa = detail::fragment(&lds_a[buf][16U * m + c][8U * u]);
+                acc[m] = ops::mma<ops::Operand::bf16>(
+                    __builtin_bit_cast(ops::Frag, fa), __builtin_bit_cast(ops::Frag, fb), acc[m]);
+            }
+        }
+        if (more) {
+#pragma unroll
+            for (unsigned u = 0; u < kU; ++u) {
+                rb[u][0] = nb[u][0];
+                rb[u][1] = nb[u][1];
+            }
+        }
+    }
+    // acc[m][j] -> row 16 m + 2 j + lane / 16, column 16 wave + c of the panel.
+    if (col >= left) return;
+    const RawStore store{projection.output + col0, projection.outputs, 0U};
+#pragma unroll
+    for (unsigned m = 0; m < RowTiles; ++m)
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const unsigned r = 16U * m + 2U * j + (lane >> 4U);
+            if (r >= rows) continue;
+            const float sum = acc[m][j];
+            store.put(0U, r, col, projection.round_bf16 ? round_stored<Round>(sum) : sum);
+        }
+}
+
 // The projections on a BF16 operand image a16 ([rows][K] u16, K % kBK == 0, 16-byte aligned rows): every output has
 // the bits bf16_projection_kernel stores for FP32 rows whose pack2<bf16> staging gives that image; half the A bytes.
 template <unsigned Capacity, RoundStore Round>
@@ -485,6 +627,27 @@ inline hipError_t gemm_bf16_rows32_projections(const float* a, unsigned rows, un
     else
         STRIX_HIP_LAUNCH(Rdna3Layout, bf16_rows32_projection_kernel<true, Round>
                                      <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    return hipGetLastError();
+}
+
+template <unsigned RowTiles, RoundStore Round, unsigned Capacity>
+inline void launch_bf16_register_rows(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                      const Bf16ProjectionGroup<Capacity>& group, hipStream_t stream) {
+    const dim3 grid(group.first_panel[group.count]);
+    constexpr unsigned threads = Bf16RegisterRowsShape::threads;
+    STRIX_HIP_LAUNCH(Rdna3Layout, bf16_register_rows_projection_kernel<RowTiles, Round>
+                                 <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+}
+
+// Group built with panels of Bf16RegisterRowsShape::panel columns; rows <= Bf16RegisterRowsShape::rows, K % 16 == 0.
+// The row-tile count only sizes the CTA (fragments past `rows` are skipped): every row count stores the same bits.
+template <RoundStore Round, unsigned Capacity>
+inline hipError_t gemm_bf16_register_rows_projections(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                                     const Bf16ProjectionGroup<Capacity>& group, hipStream_t stream) {
+    if (rows == 0U || rows > Bf16RegisterRowsShape::rows || K == 0U || K % 16U != 0U) return hipErrorInvalidValue;
+    if (rows <= 16U) launch_bf16_register_rows<1U, Round>(a, rows, K, w_ld, group, stream);
+    else if (rows <= 32U) launch_bf16_register_rows<2U, Round>(a, rows, K, w_ld, group, stream);
+    else launch_bf16_register_rows<4U, Round>(a, rows, K, w_ld, group, stream);
     return hipGetLastError();
 }
 

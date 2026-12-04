@@ -848,6 +848,21 @@ void fixed_bf16_rows(hipStream_t stream) {
                 });
                 read_and_compare(rows, false);
             }
+            // Register-direct placement (STRIX_HIP_BF16_FIXED_REGISTER): every row count 1..64 in one CTA per
+            // 128-column panel, B straight from global memory; the bits of every other placement, hence of M1.
+            for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16RegisterRowsShape::rows; ++rows) {
+                poison_output();
+                f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};
+                for (const auto& member : group)
+                    placed.template append<f16_tile_gemm::Bf16RegisterRowsShape::panel>(
+                        {member.weights, member.outputs, member.output, member.round_bf16});
+                fma_rows::with_round_store(group.front(), [&](auto store) {
+                    check(f16_tile_gemm::gemm_bf16_register_rows_projections<decltype(store)::value>(
+                              dinput.as<float>(), rows, width, pitch, placed, stream), "fixed BF16 register placement");
+                    return 0;
+                });
+                read_and_compare(rows, false);
+            }
             hipGraph_t graph = nullptr;
             hipGraphExec_t executable = nullptr;
             const serve::ResidentHipDenseRows padded{policy, b_cols, true, true, true};
@@ -871,6 +886,7 @@ void fixed_bf16_rows(hipStream_t stream) {
         }
     }
     std::cout << "BF16 fixed WMMA rows M1..65 (and the rows32 placement M1..32): byte-identical across positions, pitches, stores and replay\n";
+    std::cout << "BF16 fixed WMMA register placement M1..64: byte-identical to M1 (K tail, pitch, round)\n";
 }
 
 void bench_fixed_bf16_rows(hipStream_t stream) {
@@ -900,6 +916,17 @@ void bench_fixed_bf16_rows(hipStream_t stream) {
         const auto times = time_ab([&] { enqueue(baseline); }, [&] { enqueue(fixed); }, stream, &flush, 12U);
         std::cout << "BF16 QKV cold M" << rows << " tight_us=" << stat(times[0]).med
                   << " fixed_us=" << stat(times[1]).med << " paired_ratio=" << stat(times[2]).med << '\n';
+        // Register-direct placement of the same identity (no switch read: called directly), against the fixed route.
+        core::f16_tile_gemm::Bf16ProjectionGroup<core::fma_rows::kGroupMax> placed{};
+        for (const auto& member : group)
+            placed.template append<core::f16_tile_gemm::Bf16RegisterRowsShape::panel>(
+                {member.weights, member.outputs, member.output, member.round_bf16});
+        const auto reg = time_ab([&] { enqueue(fixed); }, [&] {
+            check(core::f16_tile_gemm::gemm_bf16_register_rows_projections<core::RoundStore::incumbent>(
+                      input.as<float>(), rows, width, width, placed, stream), "bench BF16 register rows");
+        }, stream, &flush, 12U);
+        std::cout << "BF16 QKV cold M" << rows << " fixed_us=" << stat(reg[0]).med
+                  << " register_us=" << stat(reg[1]).med << " paired_ratio=" << stat(reg[2]).med << '\n';
     }
 }
 }  // namespace

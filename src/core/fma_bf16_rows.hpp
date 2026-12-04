@@ -147,9 +147,11 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> wmma_group{};
         const auto pitch = effective_pitch(projections.front());
         // The fixed identity places by launch rows only (bf16_fixed_placement); the placements store the same bits.
-        const auto placement = fixed_wmma ? bf16_fixed_placement(rows, bf16_fixed_rows32_enabled())
+        const auto placement = fixed_wmma ? bf16_fixed_placement(rows, bf16_fixed_rows32_enabled(),
+                                                                 bf16_fixed_register_enabled())
                                           : Bf16FixedPlacement::tile;
         const bool short_rows = fixed_wmma && placement == Bf16FixedPlacement::short_rows;
+        const bool register_rows = fixed_wmma && placement == Bf16FixedPlacement::register_rows;
         const bool split = !fixed_wmma && Schedule == Bf16RowsSchedule::compact_narrow &&
             bf16_compact_call_split(input, input_width, rows, projections);
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> compact_group{};
@@ -159,11 +161,15 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
             const f16_tile_gemm::Bf16Projection member{
                 projection.weights, projection.outputs, projection.output, projection.round_bf16};
             if (short_rows) dst.template append<f16_tile_gemm::Bf16ShortRowsShape::panel>(member);
+            else if (register_rows) dst.template append<f16_tile_gemm::Bf16RegisterRowsShape::panel>(member);
             else dst.append(member);
         }
         return with_round_store(projections.front(), [&](auto policy) {
             constexpr RoundStore round = decltype(policy)::value;
             if (store_used) *store_used = round;
+            if (register_rows)
+                return f16_tile_gemm::gemm_bf16_register_rows_projections<round>(input, rows, input_width,
+                    pitch / sizeof(std::uint16_t), wmma_group, stream);
             if (short_rows)
                 return f16_tile_gemm::gemm_bf16_short_rows_projections<round>(input, rows, input_width,
                     pitch / sizeof(std::uint16_t), wmma_group, stream);

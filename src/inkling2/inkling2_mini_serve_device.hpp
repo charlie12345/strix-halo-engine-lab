@@ -640,8 +640,11 @@ inline MiniServeCohort make_mini_device_cohort(
 #if defined(__HIPCC__)
               << " bf16_fixed_rows32 " << (dense_policy.hip_fixed_wmma() && core::fma_rows::bf16_fixed_rows32_enabled()
                     ? "on" : "off")
+              << " bf16_fixed_register " << (dense_policy.hip_fixed_wmma() &&
+                    core::fma_rows::bf16_fixed_register_enabled() ? "on" : "off")
 #else
               << " bf16_fixed_rows32 off"
+              << " bf16_fixed_register off"
 #endif
               << " sp4_head_fixed_image " << (fixed_weight_image ? serve::kFixedWeightImageIdentity
                     : serve::fixed_weight_image_requested() ? "declined" : "off")

@@ -16,6 +16,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
@@ -1042,11 +1043,33 @@ static bool check_fixed_wmma_bindings() {
             const auto want = rows <= 16U ? Bf16FixedPlacement::short_rows :
                 rows <= 32U && rows32 ? Bf16FixedPlacement::rows32 :
                 rows <= 64U ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
-            if (bf16_fixed_placement(rows, rows32) != want) {
+            if (bf16_fixed_placement(rows, rows32) != want || bf16_fixed_placement(rows, rows32, false) != want) {
                 std::cerr << "fixed placement rows " << rows << " rows32 " << rows32 << '\n';
                 return false;
             }
+            // Register-direct switch ON: one placement for every launch of 1..64 rows (live width cannot move a
+            // row between kernels), the 128-row tile above.
+            const auto want_register = rows <= 64U ? Bf16FixedPlacement::register_rows : Bf16FixedPlacement::tile;
+            if (bf16_fixed_placement(rows, rows32, true) != want_register) {
+                std::cerr << "fixed register placement rows " << rows << " rows32 " << rows32 << '\n';
+                return false;
+            }
         }
+    }
+    static_assert(tile::Bf16RegisterRowsShape::rows == tile::Bf16FewRowsShape::rows &&
+                  tile::Bf16RegisterRowsShape::panel == tile::kBN / 2U &&
+                  tile::Bf16RegisterRowsShape::threads == 32U * tile::Bf16RegisterRowsShape::waves &&
+                  tile::Bf16RegisterRowsShape::stage_k == 16U * tile::Bf16RegisterRowsShape::units &&
+                  // LDS A double buffer of the 64-row form fits the 64 KiB workgroup budget
+                  2U * tile::Bf16RegisterRowsShape::rows * tile::Bf16RegisterRowsShape::pitch * 4U <= 65536U &&
+                  // the pad keeps 16 fragment rows on distinct 4-dword bank groups
+                  tile::Bf16RegisterRowsShape::pitch % 8U == 4U);
+    static_assert(tile::Bf16RegisterRowsShape::panel ==
+                  16U * tile::Bf16RegisterRowsShape::wave_col_tiles * tile::Bf16RegisterRowsShape::waves);
+    if (std::getenv("STRIX_HIP_BF16_FIXED_REGISTER") == nullptr &&
+        strix::core::fma_rows::bf16_fixed_register_enabled()) {
+        std::cerr << "STRIX_HIP_BF16_FIXED_REGISTER default must be OFF\n";
+        return false;
     }
     // Packed decode: fused tight controller at every row count of the cohort table, the fixed identity included.
     constexpr auto fixed = ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, true);

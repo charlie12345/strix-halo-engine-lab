@@ -133,9 +133,14 @@ enum class WideBf16Verify { automatic, tight, refused };
 // depend on the placement (only the CTA/wave that computes the fragment changes). rows32 is opt-in
 // (STRIX_HIP_BF16_FIXED_M32): rows 17..32 on two waves of 16 rows x 64 columns instead of the 64-row tile's four
 // waves, two of which only stage padding at those widths.
-enum class Bf16FixedPlacement : unsigned char { short_rows, rows32, few_rows, tile };
+// register_rows is opt-in (STRIX_HIP_BF16_FIXED_REGISTER) and, when on, takes every launch of 1..64 rows: one CTA
+// holds all the rows and the weights go from global memory straight into the B fragments (no LDS stage for B), so
+// one kernel serves every live width and each weight is read once per call.
+enum class Bf16FixedPlacement : unsigned char { short_rows, rows32, few_rows, tile, register_rows };
 
-[[nodiscard]] constexpr Bf16FixedPlacement bf16_fixed_placement(unsigned rows, bool rows32) noexcept {
+[[nodiscard]] constexpr Bf16FixedPlacement bf16_fixed_placement(unsigned rows, bool rows32,
+                                                                bool register_rows = false) noexcept {
+    if (register_rows && rows <= f16_tile_gemm::Bf16RegisterRowsShape::rows) return Bf16FixedPlacement::register_rows;
     if (rows <= f16_tile_gemm::Bf16ShortRowsShape::rows) return Bf16FixedPlacement::short_rows;
     if (rows32 && rows <= f16_tile_gemm::Bf16Rows32Shape::rows) return Bf16FixedPlacement::rows32;
     return rows <= f16_tile_gemm::Bf16FewRowsShape::rows ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
@@ -143,6 +148,12 @@ enum class Bf16FixedPlacement : unsigned char { short_rows, rows32, few_rows, ti
 
 inline bool bf16_fixed_rows32_enabled() {
     static const bool enabled = envcfg::flag("STRIX_HIP_BF16_FIXED_M32", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Default OFF until the gfx1151 memcmp fixture and the bench rows of ref_hip-TICKET.md pass.
+inline bool bf16_fixed_register_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_BF16_FIXED_REGISTER", false, EnvFlagMatch::exact);
     return enabled;
 }
 

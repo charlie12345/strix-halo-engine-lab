@@ -189,9 +189,111 @@ def test_end_to_end(chunks, noise=0.02):
         return rc
 
 
+def test_three_nulls():
+    """NULL<s> / NULLF<s> arms (seeds 2, 3) next to the seed-1 arms; the gate takes three replay and three free nulls,
+    averages them per window, pools their free flips; the seed-1 arms are unchanged by the extra arms."""
+    with tempfile.TemporaryDirectory() as t:
+        d = pathlib.Path(t)
+        man = make_manifest(d)
+        out, one = d / "out", d / "one"
+        cases, head_rows = list(man), 64
+        arms = ["REF", "NULL", "NULLF", "NULL2", "NULLF2", "NULL3", "NULLF3"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            gc.run_reference(gc.tapped(Stub)(0), man, cases, head_rows, out, arms, gc.parse_null("0:1"))
+            gc.run_reference(gc.tapped(Stub)(0), man, cases, head_rows, one, ["REF", "NULL", "NULLF"], gc.parse_null("0:1"))
+        for arm in ("REF", "NULL", "NULLF"):
+            check((out / "logits" / f"{cases[0]}.{arm}.bin").read_bytes() == (one / "logits" / f"{cases[0]}.{arm}.bin").read_bytes(),
+                  f"{arm} unchanged by the extra null arms")
+        n1, n2 = ((out / "logits" / f"{cases[0]}.{x}.bin").read_bytes() for x in ("NULL", "NULL2"))
+        check(n1 != n2, "seed 2 is another null")
+        r2 = gate_v2.route_receipt((out / "log" / f"{cases[0]}.NULLF2.stderr").read_bytes(), "NULLF2")
+        check(r2["null"]["seed"] == 2 and r2["null"]["unit"] == "bf16" and "in" not in r2, "NULLF2 = free, seed 2")
+        r3 = gate_v2.route_receipt((out / "log" / f"{cases[0]}.NULL3.stderr").read_bytes(), "NULL3")
+        check(r3["null"]["seed"] == 3 and r3["in"]["complete"], "NULL3 = replay of REF, seed 3")
+        for case in cases:
+            engine_arm(0.02, out, man, case, "Q4F", False, head_rows)
+            engine_arm(0.02, out, man, case, "Q4", True, head_rows)
+        base = ["qual", str(out), "--format", "spool-tail", "--manifest", str(d / "windows.tsv"), "--head-rows",
+                str(head_rows), "--ref", "REF", "--cand", "Q4", "--cand-free", "Q4F"]
+        res = {}
+        for tag, nulls in (("1", ["1"]), ("3", ["1", "2", "3"])):
+            argv = list(base)
+            for s in nulls:
+                argv += ["--null", "NULL" + ("" if s == "1" else s), "--null-free", "NULLF" + ("" if s == "1" else s)]
+            argv += ["--json", str(d / f"g{tag}.json")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = gate_v2.main(argv)
+            check(rc in (0, 1, 3, 4), f"gate with {tag} null(s) gave a verdict (rc {rc})")
+            res[tag] = json.loads((d / f"g{tag}.json").read_text())
+        check("null_free_all" not in res["1"] and res["3"]["null_free_all"] == ["NULLF", "NULLF2", "NULLF3"],
+              "JSON lists the free nulls only when there are several")
+        # the 3-null free window null KL is the mean of the three one-null KLs
+        singles = []
+        for s in ("NULLF", "NULLF2", "NULLF3"):
+            argv = base + ["--null", "NULL", "--null-free", s, "--json", str(d / f"s{s}.json")]
+            with contextlib.redirect_stdout(io.StringIO()):
+                gate_v2.main(argv)
+            singles.append(json.loads((d / f"s{s}.json").read_text()))
+        w3 = {w["case"] if "case" in w else w["name"]: w for w in res["3"]["windows"]}
+        name = next(iter(w3))
+        ones = [{w.get("case", w.get("name")): w for w in x["windows"]}[name]["free_run"]["null_kl"] for x in singles]
+        check(abs(w3[name]["free_run"]["null_kl"] - float(np.mean(sorted(ones)))) < 1e-12, "free null KL = mean of nulls")
+        fl = [{w.get("case", w.get("name")): w for w in x["windows"]}[name]["flips"]["null"] for x in singles]
+        merged = w3[name]["flips"]["null"]
+        check(merged["ids"] == sum(f["ids"] for f in fl) and merged["slots"] == sum(f["slots"] for f in fl),
+              "free null flips pooled over the three nulls")
+
+
+def test_ple_arms():
+    """--ple-arms (replay, free) run the reference with the pack PLE (model.ple_pack set only for those arms)."""
+    class Pack:
+        type, path = "iq4_nl", "pack.gguf"
+
+    class PleStub(Stub):
+        ple_pack = None
+
+        def forward(self, ids):
+            seen.append(self.ple_pack)
+            y = Stub.forward(self, ids)
+            return y + 0.05 * torch.cos(y) if self.ple_pack is not None else y
+
+    seen = []
+    with tempfile.TemporaryDirectory() as t:
+        d = pathlib.Path(t)
+        man = make_manifest(d, cases=2)
+        out, cases = d / "out", list(make_manifest(d, cases=2))
+        model = gc.tapped(PleStub)(0)
+        pack = Pack()
+        with contextlib.redirect_stdout(io.StringIO()):
+            gc.run_reference(model, man, cases, 64, out, ["REF", "P4", "P4F"], gc.parse_null("0:1"), None,
+                             ("P4", "P4F"), pack)
+        check(seen[:3] == [None, pack, pack] and model.ple_pack is None, "pack PLE only for the PLE arms, restored")
+        rp = gate_v2.route_receipt((out / "log" / f"{cases[0]}.P4.stderr").read_bytes(), "P4")
+        rf = gate_v2.route_receipt((out / "log" / f"{cases[0]}.P4F.stderr").read_bytes(), "P4F")
+        check(rp["in"]["complete"] and "null" not in rp and "out" in rf and "null" not in rf and "in" not in rf,
+              "P4 replays REF routes, P4F runs free, neither carries a null")
+        check("ple-pack iq4_nl pack.gguf" in (out / "log" / f"{cases[0]}.P4.stderr").read_text(), "PLE receipt line")
+        check((out / "logits" / f"{cases[0]}.P4.bin").read_bytes() != (out / "logits" / f"{cases[0]}.REF.bin").read_bytes(),
+              "PLE arm moves the logits")
+        for bad in (["REF", "X"], ["REF", "NULL", "NULL"]):
+            try:
+                gc.arm_plan(bad, gc.parse_null("0:1"))
+            except ValueError:
+                continue
+            raise AssertionError(f"arm list {bad} must be refused")
+        try:
+            gc.run_reference(model, man, cases, 64, out, ["REF", "P4"], gc.parse_null("0:1"), None, ("P4", "P4F"), None)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("PLE arms without a pack must be refused")
+
+
 def main():
     test_null_formula()
     test_null_bf16()
+    test_three_nulls()
+    test_ple_arms()
     rc0 = test_end_to_end(1, noise=0.0)
     check(rc0 == 0, f"a candidate equal to the reference passes (rc {rc0})")
     rc1 = test_end_to_end(1)

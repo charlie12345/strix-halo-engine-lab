@@ -9,7 +9,7 @@ document as one window, so the scored rows (the window's last rows) are model-in
   docs     --spec S --root DATA --out DIR      build DIR/<doc>.txt (prose, code) and DIR/<doc>.turns.json (chat) +
                                                DIR/sources.tsv (every input: file / shard row, title, sha256)
   render   --spec S --docs DIR --model M       chat documents rendered with the model's template (spec "templates")
-  cut      --spec S --ids DIR --model M --band B --tokens N --out DIR2
+  cut      --spec S --ids DIR --model M --band B --tokens N --out DIR2 [--windows-per-doc K] [--windows-per-class C=K]
                                                DIR/<doc>.<M>.ids (any separator) -> DIR2/<doc>-<N>.ids, DIR2/windows.tsv
                                                (NAME TOKENS IDS [ARMS]), DIR2/classes.json, DIR2/provenance.tsv
   prefilter --dumps D --manifest M --ref ARM --head-rows R [--max-greedy 0.95] --out M2
@@ -161,17 +161,30 @@ def cut(a):
     if a.only:
         keep = set(a.only.split(","))
         docs = [d for d in docs if d["id"] in keep]
+    per_doc = getattr(a, "windows_per_doc", 1)
+    if per_doc < 1:
+        raise SystemExit("--windows-per-doc must be >= 1")
+    per_class = {}
+    for item in filter(None, getattr(a, "windows_per_class", "").split(",")):
+        cls, _, k = item.partition("=")
+        if not cls or not k.isdigit() or int(k) < 1:
+            raise SystemExit(f"--windows-per-class {item}: CLASS=K with K >= 1")
+        per_class[cls] = int(k)
     man, classes, prov = [], {}, ["name\tdoc\tclass\tlang\ttokens\tdoc_tokens\tids_sha256"]
     for d in docs:
         ids = re.findall(r"\d+", (ids_dir / f"{d['id']}.{a.model}.ids").read_text(encoding="utf-8"))
-        if len(ids) < a.tokens:
-            raise SystemExit(f"{d['id']}: {len(ids)} tokens < {a.tokens}")
-        w = ids[:a.tokens]
-        name = f"{d['id']}-{a.tokens}"
-        (out / f"{name}.ids").write_text(" ".join(w) + "\n", encoding="utf-8", newline="\n")
-        man.append(f"{name}\t{a.tokens}\t{(out / f'{name}.ids').resolve()}" + (f"\t{a.arms}" if a.arms else ""))
-        classes[name] = d["class"]
-        prov.append(f"{name}\t{d['id']}\t{d['class']}\t{d.get('lang', '-')}\t{a.tokens}\t{len(ids)}\t{sha(' '.join(w))}")
+        k_doc = per_class.get(d["class"], per_doc)
+        if len(ids) < a.tokens * k_doc:
+            raise SystemExit(f"{d['id']}: {len(ids)} tokens < {k_doc} x {a.tokens}")
+        for k in range(k_doc):
+            # window k = the document's k-th run of N tokens, no overlap; k = 0 keeps the historical name and bytes
+            w = ids[k * a.tokens:(k + 1) * a.tokens]
+            name = f"{d['id']}-{a.tokens}" if k == 0 else f"{d['id']}-o{k}-{a.tokens}"
+            (out / f"{name}.ids").write_text(" ".join(w) + "\n", encoding="utf-8", newline="\n")
+            man.append(f"{name}\t{a.tokens}\t{(out / f'{name}.ids').resolve()}" + (f"\t{a.arms}" if a.arms else ""))
+            classes[name] = d["class"]
+            prov.append(f"{name}\t{d['id']}\t{d['class']}\t{d.get('lang', '-')}\t{a.tokens}\t{len(ids)}\t"
+                        f"{sha(' '.join(w))}")
     (out / "windows.tsv").write_text("\n".join(man) + "\n", encoding="utf-8", newline="\n")
     (out / "classes.json").write_text(json.dumps(classes, indent=0) + "\n", encoding="utf-8", newline="\n")
     (out / "provenance.tsv").write_text("\n".join(prov) + "\n", encoding="utf-8", newline="\n")
@@ -222,6 +235,10 @@ def main(argv=None):
     c.add_argument("--tokens", type=int, required=True)
     c.add_argument("--arms", default="", help="optional 4th manifest column (the quality tool's arm list)")
     c.add_argument("--only", default="", help="comma list of document ids")
+    c.add_argument("--windows-per-doc", type=int, default=1,
+                   help="consecutive non-overlapping windows per document: window 0 keeps its historical name, "
+                        "window k >= 1 is <doc>-o<k>-<N> (tokens kN..(k+1)N-1); more scored rows, same texts")
+    c.add_argument("--windows-per-class", default="", help="CLASS=K,... overrides --windows-per-doc for a class")
     f = sub.add_parser("prefilter")
     for k in ("--dumps", "--manifest", "--ref", "--out"):
         f.add_argument(k, required=True)

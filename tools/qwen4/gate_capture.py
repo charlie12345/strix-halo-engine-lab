@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shlex
 import struct
 import sys
@@ -231,8 +232,37 @@ def unchunk(records):
             for layer in order]
 
 
-def run_reference(model, manifest, cases, head_rows, out, arms, null, chunk_like=None):
+NULL_ARM = re.compile(r"^(NULLF?)(\d*)$")
+
+
+def arm_plan(arms, null, ple_arms=()):
+    """Reference arm name -> (mode, null or None, reads the pack PLE). Modes: free (records its own routes) or replay
+    (replays REF's routes). REF free; NULL / NULLF = --null as given; NULL<s> / NULLF<s> = the same recipe with seed s
+    (extra nulls for the 3-null floor; NULL / NULLF stay the historical arms); the --ple-arms pair (replay, free) runs
+    the exact reference with the pack's PLE table rows and no null (PLE storage attribution)."""
+    plan, ple_arms = {}, tuple(ple_arms or ())
+    for arm in arms:
+        m = NULL_ARM.match(arm)
+        if arm == "REF":
+            plan[arm] = ("free", None, False)
+        elif arm in ple_arms:
+            plan[arm] = ("replay" if arm == ple_arms[0] else "free", None, True)
+        elif m:
+            seed = int(m.group(2)) if m.group(2) else null[1]
+            plan[arm] = ("replay" if m.group(1) == "NULL" else "free", (null[0], seed, *null[2:]), False)
+        else:
+            raise ValueError(f"reference arm {arm}: REF, NULL[seed], NULLF[seed] or a --ple-arms name")
+    if len(plan) != len(arms):
+        raise ValueError("reference arms must be distinct")
+    return plan
+
+
+def run_reference(model, manifest, cases, head_rows, out, arms, null, chunk_like=None, ple_arms=(), ple_pack=None):
     out = pathlib.Path(out)
+    plan = arm_plan(arms, null, ple_arms)
+    if any(p[2] for p in plan.values()) and ple_pack is None:
+        raise ValueError("a --ple-arms arm needs --ple-pack")
+    exact_ple = getattr(model, "ple_pack", None)
     for d in ("logits", "routes", "positions", "log"):
         (out / d).mkdir(parents=True, exist_ok=True)
     for case in cases:
@@ -244,15 +274,13 @@ def run_reference(model, manifest, cases, head_rows, out, arms, null, chunk_like
         shape = (lambda recs: rechunk(recs, template)) if template is not None else (lambda recs: recs)
         for arm in arms:
             own = out / "routes" / f"{case}.{arm}.rte"
-            if arm == "REF":
-                tap = RouteTap(out_path=own)
-            elif arm == "NULL":
+            mode, arm_null, pack_ple = plan[arm]
+            if mode == "replay":
                 stored = read_routes(ref_rte)
-                tap = RouteTap(replay=unchunk(stored), null=null, in_path=ref_rte)
-            elif arm == "NULLF":
-                tap = RouteTap(null=null, out_path=own)
+                tap = RouteTap(replay=unchunk(stored), null=arm_null, in_path=ref_rte)
             else:
-                raise ValueError(f"reference arm {arm}: REF, NULL or NULLF")
+                tap = RouteTap(null=arm_null, out_path=own)
+            model.ple_pack = ple_pack if pack_ple else exact_ple
             model.reset()
             model.tap = tap
             logits = model.forward(ids)
@@ -262,12 +290,18 @@ def run_reference(model, manifest, cases, head_rows, out, arms, null, chunk_like
             if tap.out_path is not None:
                 stored = shape(tap.records)
                 write_routes(own, stored)
+            ple_note = f"ple-pack {ple_pack.type} {getattr(ple_pack, 'path', '-')}\n" if pack_ple else ""
             (out / "log" / f"{case}.{arm}.stderr").write_text(
-                f"q4_gate reference arm {arm} (tools/qwen4/gate_capture.py)\n{tap.receipt(stored)}\n", encoding="utf-8")
+                f"q4_gate reference arm {arm} (tools/qwen4/gate_capture.py)\n{ple_note}{tap.receipt(stored)}\n",
+                encoding="utf-8")
             print(f"q4_gate ref {case} {arm}: tokens {len(ids)} rows {len(pos)} calls {len(stored)}"
-                  f" nudged {tap.nudged}" + (f" unit {null_unit(null)}" if tap.null is not None else ""),
+                  f" nudged {tap.nudged}"
+                  + (f" unit {null_unit(tap.null)}" if tap.null is not None else "")
+                  + (f" seed {tap.null[1]}" if tap.null is not None and tap.null[1] != null[1] else "")
+                  + (f" ple {ple_pack.type}" if pack_ple else ""),
                   flush=True)
         model.tap = None
+    model.ple_pack = exact_ple
 
 
 def rechunk(records, template):
@@ -340,6 +374,8 @@ def main(argv=None):
     r.add_argument("--cases", nargs="*")
     r.add_argument("--threads", type=int, default=0)
     r.add_argument("--chunk-like", help="engine free arm whose route file gives the router call sequence (e.g. Q4F)")
+    r.add_argument("--ple-pack", metavar="GGUF", help="pack (or pack part) whose PLE table the --ple-arms read")
+    r.add_argument("--ple-arms", default="", help="REPLAY,FREE: two arm names that read the --ple-pack PLE rows")
     e = sub.add_parser("engine")
     e.add_argument("--bin", required=True)
     e.add_argument("--model", required=True)
@@ -373,7 +409,12 @@ def main(argv=None):
     if a.threads:
         torch.set_num_threads(a.threads)
     model = tapped(ref_forward.Model)(a.hf_dir)
-    run_reference(model, manifest, cases, a.head_rows, a.out, a.arms.split(","), parse_null(a.null), a.chunk_like)
+    ple_arms = tuple(x for x in a.ple_arms.split(",") if x)
+    if ple_arms and (len(ple_arms) != 2 or not a.ple_pack):
+        raise SystemExit("--ple-arms takes two names (replay, free) and needs --ple-pack")
+    ple_pack = ref_forward.PackPle(a.ple_pack) if a.ple_pack else None
+    run_reference(model, manifest, cases, a.head_rows, a.out, a.arms.split(","), parse_null(a.null), a.chunk_like,
+                  ple_arms, ple_pack)
     return 0
 
 

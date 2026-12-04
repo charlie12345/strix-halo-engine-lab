@@ -469,8 +469,45 @@ def _ref_tools_checks(tmp, hf, tc, rf, lc, torch):
         pass
 
 
+def test_take_from(tmp):
+    """--take-from: the q8_0 pack + the q4_k pack's experts taken byte for byte (with their stored types) IS the q4_k
+    pack; refusals for a part listed twice, a shape mismatch and a pattern that matches nothing; k-quant sizes."""
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf)
+    q4 = os.path.join(tmp, "q4.gguf")
+    cv.convert(hf, q4, "q4_k")
+    out = os.path.join(tmp, "q8-take.gguf")
+    rec = cv.convert(hf, out, "q8_0", take=([q4], cv.re.escape("_exps.weight") + "$"))
+    tk = rec["main"]["taken"]
+    check(tk["tensors"] > 0 and set(tk["types"]) == {"Q4_K", "Q5_1"}, "taken experts keep their types %s" % tk["types"])
+    check(open(out, "rb").read() == open(q4, "rb").read(), "q8_0 + taken q4_k experts == the q4_k pack, byte for byte")
+    plain = os.path.join(tmp, "q8.gguf")
+    cv.convert(hf, plain, "q8_0")
+    check(cv.gguf_index(plain)["blk.0.ffn_gate_exps.weight"][0] == cv.GGML_Q8_0, "no --take-from: plan unchanged")
+    for take, what in ((([q4, q4], "_exps"), "appears in two parts"), (([q4], "^output\\.weight$|_exps"), None),
+                       (([q4], "no_such_tensor"), "matches no tensor")):
+        try:
+            cv.convert(hf, os.path.join(tmp, "x.gguf"), "q8_0", plan_only=True, take=take)
+            check(what is None, "refusal expected: %s" % what)
+        except cv.Refused as e:
+            check(what is not None and what in str(e), "refusal %s: %s" % (what, e))
+    check(cv.nbytes((4, 512), cv.GGML_Q6_K) == 4 * 2 * 210 and cv.nbytes((4, 512), cv.GGML_Q5_K) == 4 * 2 * 176 and
+          cv.nbytes((4, 32), cv.GGML_F16) == 256, "k-quant / f16 sizes")
+    # a shape mismatch is refused
+    p, _ = cv.plan_main(cv.base.SafeTensors(hf), cv.text_config(hf), "q8_0")
+    name = "blk.0.ffn_down_exps.weight"
+    i = [n for n, _, _, _ in p.items].index(name)
+    n0, sh, t0, pr = p.items[i]
+    p.items[i] = (n0, (sh[0], sh[1] * 2, sh[2] // 2), t0, pr)
+    try:
+        cv.take_from(p, [q4], cv.re.escape(name))
+        raise AssertionError("shape mismatch accepted")
+    except cv.Refused as e:
+        check("shape" in str(e), "shape refusal: %s" % e)
+
+
 def main():
-    for fn in (test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

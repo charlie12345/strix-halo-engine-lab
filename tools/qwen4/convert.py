@@ -43,8 +43,9 @@ import ggml_ref_quant  # noqa: E402
 
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
 GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
+GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # only ever copied from another pack (--take-from), never produced here
 TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
-              GGML_IQ4_NL: "IQ4_NL"}
+              GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
 PACKS = ("bf16", "q8_0", "q4_k")
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
@@ -467,6 +468,50 @@ def reuse_from(p, path):
     return reused
 
 
+def take_from(p, paths, pattern):
+    """Plan items whose name matches `pattern` are copied byte for byte from the (possibly multi-part) GGUF `paths`
+    with THAT file's stored type (e.g. a published pack's imatrix experts next to our Q8_0 dense tensors). Every match
+    must exist there with the same torch-order shape and lie inside its file; the rest of the plan is unchanged.
+    Returns [(name, type name, source path)]."""
+    idx = {}
+    for path in paths:
+        size = os.path.getsize(path)
+        for name, (gtype, shape, off) in gguf_index(path).items():
+            if name in idx:
+                raise Refused("--take-from: %s appears in two parts" % name)
+            idx[name] = (gtype, tuple(shape), off, path, size)
+    rx, taken = re.compile(pattern), []
+    for i, (name, shape, gtype, prod) in enumerate(p.items):
+        if not rx.search(name):
+            continue
+        hit = idx.get(name)
+        if hit is None:
+            raise Refused("--take-from: %s is not in %s" % (name, ", ".join(paths)))
+        src_type, src_shape, off, path, size = hit
+        if src_shape != tuple(shape):
+            raise Refused("--take-from: %s shape %s, the plan has %s" % (name, src_shape, tuple(shape)))
+        if src_type not in TYPE_NAMES:
+            raise Refused("--take-from: %s has ggml type %d (not readable by this writer)" % (name, src_type))
+        n = nbytes(shape, src_type)
+        if off + n > size:
+            raise Refused("--take-from: %s runs past the end of %s" % (name, path))
+
+        def copy(off=off, n=n, path=path):
+            with open(path, "rb") as f:
+                f.seek(off)
+                while n:
+                    b = f.read(min(n, 1 << 26))
+                    if not b:
+                        raise Refused("taken pack is truncated: " + path)
+                    n -= len(b)
+                    yield Raw(b)
+        p.items[i] = (name, shape, src_type, copy)
+        taken.append((name, TYPE_NAMES[src_type], os.path.abspath(path)))
+    if not taken:
+        raise Refused("--take %r matches no tensor of the plan" % pattern)
+    return taken
+
+
 def repack_ple(src, out, ple_type):
     """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
     key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
@@ -565,12 +610,15 @@ class Writer(base.GGUFWriter):
 
 def nbytes(shape, gtype):
     n = int(np.prod(shape, dtype=np.int64))
-    block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18)}.get(gtype)
+    block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18),
+             GGML_Q5_K: (256, 176), GGML_Q6_K: (256, 210)}.get(gtype)
     if block:
         if shape[-1] % block[0]:
             raise Refused("%s needs rows %% %d" % (TYPE_NAMES[gtype], block[0]))
         return n // block[0] * block[1]
-    return n * (2 if gtype == GGML_BF16 else 4)
+    if gtype not in (GGML_F32, GGML_BF16, GGML_F16):
+        raise Refused("unknown ggml type %s" % gtype)
+    return n * (4 if gtype == GGML_F32 else 2)
 
 
 # ----------------------------------------------------------------------------- build
@@ -630,7 +678,8 @@ def write(p, path, tc, tok, blocks, nextn, ple):
             for n, s, t, _ in p.items]
 
 
-def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None):
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
+            take=None):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -642,12 +691,24 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     stray = [k for k in skipped if not k.startswith("model.visual.") and not (k.startswith("mtp.") and not mtp_out)]
     if stray:
         raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
+    taken = []
+    if take:
+        paths, pattern = take
+        if any(os.path.abspath(x) == os.path.abspath(out) for x in paths):
+            raise Refused("--take-from must name other files than OUT")
+        taken = take_from(p, paths, pattern)
     rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": p.ple_type, "source": os.path.abspath(hf_dir),
            "release_tensors": len(st.index), "skipped_vision": len(vision),
            "skipped_mtp": 0 if mtp_out else sum(1 for k in skipped if k.startswith("mtp.")),
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
            "main": {"path": out, "blocks": tc["num_hidden_layers"], "tensors": len(p.items),
                     "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
+    if taken:
+        types = {}
+        for _, t, _ in taken:
+            types[t] = types.get(t, 0) + 1
+        rec["main"]["taken"] = {"pattern": take[1], "from": [os.path.abspath(x) for x in take[0]], "tensors": len(taken),
+                                "types": types, "names": [[n, t] for n, t, _ in taken]}
     if pm:
         rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
                       "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
@@ -832,6 +893,10 @@ def main(argv=None):
                     "equal one of this earlier pack (e.g. only the PLE table changes)")
     ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
                     "--ple-type (default iq4_nl); no release needed")
+    ap.add_argument("--take-from", metavar="GGUF[,GGUF2]", help="copy the tensors matching --take byte for byte, with their "
+                    "stored type, from this pack (all its parts, comma separated); e.g. a published pack's experts")
+    ap.add_argument("--take", metavar="REGEX", default=r"\.ffn_(gate|up|down)_exps\.weight$",
+                    help="tensor-name regex for --take-from (default: the routed experts)")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
@@ -862,12 +927,15 @@ def main(argv=None):
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
-        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse)
+        take = (a.take_from.split(","), a.take) if a.take_from else None
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]
-                print("qwen4 convert %s: pack=%s ple=%s tensors=%d reused=%d bytes=%d%s" % (
-                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r.get("reused_tensors", 0), r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+                print("qwen4 convert %s: pack=%s ple=%s tensors=%d reused=%d bytes=%d%s%s" % (
+                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r.get("reused_tensors", 0), r["bytes"],
+                    " taken=%d %s" % (r["taken"]["tensors"], r["taken"]["types"]) if "taken" in r else "",
+                    " sha256=" + r["sha256"] if "sha256" in r else ""))
         print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
             rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
             rec["tokenizer"]["merges"]))

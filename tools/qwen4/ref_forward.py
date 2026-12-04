@@ -100,6 +100,7 @@ class PackPle:
             fn = q.dequant_q5_1 if gtype == conv.GGML_Q5_1 else q.dequant_iq4_nl
             self.deq = lambda raw: torch.from_numpy(np.asarray(fn(raw, 1, self.dim), np.float32).reshape(-1).copy())
         self.type, self.off, self.f = conv.TYPE_NAMES[gtype], off, open(path, "rb")
+        self.path = os.path.abspath(path)
 
     def row(self, r):
         if not 0 <= r < self.rows:

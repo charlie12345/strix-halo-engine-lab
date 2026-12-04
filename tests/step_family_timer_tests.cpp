@@ -75,7 +75,7 @@ void window_line() {
     b.rounds = 2U;
     const auto d = b.since(a);
     const auto line = sv::step_family_line(3, d, 1.0e6, 1);
-    CHECK(line.rfind("strix-step-family/v1 window=3 rounds=2 round_ms=3.000", 0) == 0);
+    CHECK(line.rfind("strix-step-family/v1 window=3 rounds=2 round_ms=3.000 device_ms=2.000", 0) == 0);
     CHECK(line.find(" moe_experts_ms=2.000 moe_experts_launches=5.0 moe_experts_stamps=2.0") != std::string::npos);
     CHECK(line.find(" host_ms=1.000") != std::string::npos);
     CHECK(line.find(" skipped=1") != std::string::npos);
@@ -101,6 +101,8 @@ void window_hooks() {
         return true;
     };
     sv::StepFamilyWindow window(2);
+    CHECK(window.round_end().empty() && window_reads == 0);  // hooks not published yet: no read
+    hooks.bound.store(true, std::memory_order_release);
     CHECK(window.round_end().empty());
     const auto first = window.round_end();
     CHECK(first.find("window=0 rounds=2 round_ms=1.000") != std::string::npos);
@@ -109,7 +111,11 @@ void window_hooks() {
     CHECK(second.find("window=1 rounds=2 ") != std::string::npos);  // a delta, not the running total
     CHECK(second.find(" head_ms=1.000") != std::string::npos);
     CHECK(window_reads == 2);
-    hooks = {};
+    hooks.bound.store(false, std::memory_order_release);
+    hooks.context = nullptr;
+    hooks.round_begin = nullptr;
+    hooks.round_end = nullptr;
+    hooks.read = nullptr;
 }
 
 }  // namespace

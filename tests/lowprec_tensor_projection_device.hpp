@@ -373,7 +373,7 @@ inline void local_group_fixture(device::native::Stream stream) {
             }
             const auto status = rp::Image::project_group(x.data(), 0U, rows, members, projections, epilogue, work,
                                                          stream, rows);
-            if (!status) throw std::runtime_error("INT8 local group declined rows=" + std::to_string(rows));
+            if (!status) throw std::runtime_error("INT8 local group refused rows=" + std::to_string(rows));
             gpu::check(*status, "run INT8 local group");
             for (std::size_t i = 0U; i < outputs.size(); ++i) {
                 const auto cells = std::size_t{rows} * outputs[i];

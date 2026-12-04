@@ -1804,7 +1804,7 @@ PreparedMoeExperts prepare_moe_experts(
     const auto wave_rows_required = config.wave_rows ?
         wave_rows_slots_offset(config.intermediate_size, config.hidden_size) +
             2ULL * config.top_k * config.intermediate_size * sizeof(float) : 0ULL;
-    const auto temporary_required = std::max({incumbent_required,
+    const auto temporary_required = std::max<std::uint64_t>({static_cast<std::uint64_t>(incumbent_required),
         static_cast<std::uint64_t>(a8_required), static_cast<std::uint64_t>(wave_rows_required)});
 
     if (hidden.bytes <

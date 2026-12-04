@@ -293,7 +293,7 @@
 {"src/moe_core/grouped_iu4a4_contract.hpp", 0x80b5cfedaaa32887ULL},
 {"src/moe_core/grouped_iu4a4_plan.hpp", 0x39d0682f6b095e15ULL},
 {"src/moe_core/grouped_microscaled.hpp", 0xaa2ebe142f233be1ULL},
-{"src/moe_core/grouped_microscaled_rows.hpp", 0x8ff13b03f9983a11ULL},
+{"src/moe_core/grouped_microscaled_rows.hpp", 0x0770624de8057d8bULL},
 {"src/moe_core/grouped_mxfp8.hpp", 0x25d60a487dc6c740ULL},
 {"src/moe_core/grouped_policy.hpp", 0xc1b1105e1c373098ULL},
 {"src/moe_core/grouped_row_image.hpp", 0x2432afa7ab7f4d85ULL},

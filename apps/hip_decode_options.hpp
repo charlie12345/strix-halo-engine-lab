@@ -2476,13 +2476,15 @@ inline Options parse_options(
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);
             // The shared resolver takes a drafter by default only on a faster path: without the target's batched
-            // verify window every drafted row costs a serial forward. Such a draft binds only explicitly.
+            // verify window every drafted row costs a serial forward. Such a draft binds only on request
+            // (STRIX_MTP=1 or on; its bundle then carries no window options).
             if (profile_drafter) {
                 const auto* profile=find_mtp_draft_profile(profile_drafter->name);
-                if (profile && !profile->target.batched_verify) {
+                const std::string_view requested=speculation.environment ? speculation.environment : "";
+                if (profile && !profile->target.batched_verify && requested!="1" && requested!="on") {
                     rejected_drafters.push_back("draft "+std::string(profile->name)+" at "+profile_drafter->path.string()+
-                        " binds only explicitly (--mtp): this target has no batched verify window, so every drafted row"
-                        " would cost a serial forward");
+                        " binds only on request (STRIX_MTP=1): this target has no batched verify window, so every"
+                        " drafted row would cost a serial forward");
                     profile_drafter.reset();
                 }
             }

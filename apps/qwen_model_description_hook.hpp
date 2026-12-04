@@ -2,6 +2,7 @@
 
 #include "strix/qwen_model_description.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,19 @@ inline void refuse_unless_described(const strix::ModelContract& baked, const str
             mismatches.replace(pos, 3, "; ");
         throw std::runtime_error("model description mismatch: " + mismatches);
     }
+}
+
+// The run's contract from the GGUF header: Flash Next unless the header names another described contract, which
+// is admitted only through STRIX_QWEN_DESCRIBED_MODELS (default empty: refused, as before). A non-default
+// contract, or any run with the switch set, prints one startup receipt line on stderr.
+inline strix::ModelContract resolve_described_model(const strix::gguf::FileInfo& info) {
+    auto model = resolve_gguf_contract(info);
+    const char* admitted = std::getenv("STRIX_QWEN_DESCRIBED_MODELS");
+    if (const auto refusal = strix::admit_described_qwen_contract(model, admitted); !refusal.empty())
+        throw std::invalid_argument(refusal);
+    if (!model.is_qwen38_flash_next() || (admitted && *admitted))
+        std::fprintf(stderr, "%s\n", strix::described_qwen_contract_receipt(model).c_str());
+    return model;
 }
 
 } // namespace strix::qwen_description

@@ -57,13 +57,26 @@ void draft_min_p_profiles() {
 }
 // Drafter discovery binds a registry draft only to the target it was trained for (architecture, layers, hidden).
 void draft_targets() {
+    unsigned flash_next = 0, qwen4 = 0;
     for (const auto& p : strix::mtp_draft_profiles) {
-        check(strix::mtp_draft_target_matches(p, "qwen4exp", 48, 2560));
+        // a draft binds exactly one target; Flash Next drafts never bind Qwen4-35B-A3B and the reverse
+        const bool fn = strix::mtp_draft_target_matches(p, "qwen4exp", 48, 2560);
+        const bool q4 = strix::mtp_draft_target_matches(p, "qwen4exp", 40, 2048);
+        check(fn != q4);
+        flash_next += fn ? 1U : 0U; qwen4 += q4 ? 1U : 0U;
+        check(!strix::mtp_draft_target_matches(p, "qwen4exp", 41, 2048));  // the Qwen4 draft sidecar's own layer count
         check(!strix::mtp_draft_target_matches(p, "qwen4exp", 64, 5120));
         check(!strix::mtp_draft_target_matches(p, "qwen35", 48, 2560));
         check(!strix::mtp_draft_target_matches(p, "qwen4exp", 49, 2560));  // the draft sidecar's own layer count
         check(!strix::mtp_draft_target_matches(p, "", 0, 0));               // unreadable model identity
     }
+    check(flash_next == 3U && qwen4 == 1U);
+    const auto* q = strix::find_mtp_draft_profile("qwen4-base");
+    check(q != nullptr && q->source_path == "MTP/" + std::string(q->logical_name) &&
+          strix::find_mtp_draft_profile_by_sha256(q->sidecar_sha256) == q &&
+          strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);
+    // only the Flash Next target has the batched verify window: the Qwen4 draft binds explicitly, never by default
+    check(strix::find_mtp_draft_profile("base")->target.batched_verify && !q->target.batched_verify);
 }
 int main() try {
     draft_min_p_profiles();

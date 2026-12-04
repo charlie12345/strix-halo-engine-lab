@@ -51,11 +51,11 @@ inline StateHeader state_header(const StatePart& part, std::uint64_t identity,
 template<class Send, class Receive, class Copy>
 std::uint64_t handoff(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
-    Send send, Receive receive, Copy copy) {
-    // Synthetic layer 48 carries only terminal logits. The shared input PLE
+    Send send, Receive receive, Copy copy, std::uint32_t terminal_layer) {
+    // Synthetic layer `terminal_layer` (the model depth) carries only terminal logits. The shared input PLE
     // history belongs to stage A. Check before transport or device copies.
     for (const auto& part : parts)
-        if (part.layer == 48U && part.component != 0xffffffffU)
+        if (part.layer == terminal_layer && part.component != 0xffffffffU)
             throw std::invalid_argument("pair handoff shared input state is owned by stage A");
     std::vector<std::byte> staging(seam_piece_bytes);
     std::uint64_t total = 0, sequence = 0;
@@ -103,13 +103,14 @@ std::unique_ptr<StateStaging> make_hip_state_staging();
 template<class Send, class Receive, class Copy, class Checksum, class Abort>
 std::uint64_t handoff_overlap(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
-    StateStaging& staging, Send send, Receive receive, Copy copy, Checksum checksum, Abort abort) {
+    StateStaging& staging, Send send, Receive receive, Copy copy, Checksum checksum, Abort abort,
+    std::uint32_t terminal_layer) {
     struct Piece { std::size_t part; std::uint64_t offset; StateHeader header; };
     std::vector<Piece> pieces;
     std::uint64_t total = 0;
     for (std::size_t index = 0; index < parts.size(); ++index) {
         const auto& part = parts[index];
-        if (part.layer == 48U && part.component != 0xffffffffU)
+        if (part.layer == terminal_layer && part.component != 0xffffffffU)
             throw std::invalid_argument("pair handoff shared input state is owned by stage A");
         for (std::uint64_t offset = 0; offset < part.bytes;) {
             const auto size = std::min<std::uint64_t>(seam_piece_bytes, part.bytes - offset);

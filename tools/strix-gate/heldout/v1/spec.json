@@ -45,6 +45,10 @@
   "glm5": {
    "begin": "[gMASK]<sop>",
    "turn": "<|user|>{user}<|assistant|><think></think>{assistant}"
+  },
+  "qwen4": {
+   "begin": "",
+   "turn": "<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>{assistant}<|im_end|>\n"
   }
  },
  "docs": [

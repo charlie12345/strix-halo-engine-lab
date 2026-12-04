@@ -847,6 +847,20 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         "MTP draft chain requires the Q8_0 prefetch8 head recipe");
     config.hidden_size=static_cast<std::uint32_t>(m.hidden_size);config.vocab_size=static_cast<std::uint32_t>(m.vocab_size);
     config.max_depth=p.owner->budget().maximum_candidate_depth;
+    if(!exact && !p.head_spec.fast_draft_admitted(m)) {
+        // The fast draft kernels are specialised to the canonical sidecar geometry; this target drafts with the
+        // exact kernels (the proposals change cost, never the emitted tokens: verification is exact either way).
+        exact=true;
+        static bool announced=false;
+        if(!announced) {
+            announced=true;
+            std::fprintf(stderr,"mtp draft kernels: exact (fast draft forms are specialised to H2560/I640/E512/K10/HC4x320; "
+                "this target is H%llu/I%llu/E%llu/K%llu/HC%llux%llu)\n",
+                static_cast<unsigned long long>(m.hidden_size),static_cast<unsigned long long>(m.moe_intermediate_size),
+                static_cast<unsigned long long>(m.num_experts),static_cast<unsigned long long>(m.num_experts_per_token),
+                static_cast<unsigned long long>(m.hc_count),static_cast<unsigned long long>(m.hc_lowrank));
+        }
+    }
     p.draft_exact=exact;
     if(!exact) {
         // The fast MoE is specialized to the canonical sidecar; preflight keeps the exact tensor checks.

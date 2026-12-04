@@ -6884,16 +6884,28 @@ MtpDeviceView mtp_hyper_tensor(MtpTensorView t,unsigned type,std::vector<std::ui
         throw std::invalid_argument("MTP HC tensor format or geometry is invalid");
     MtpDeviceView v{t.runtime->address,t.runtime->bytes,t.runtime->allocation_generation};mtp_hyper_range(v,bytes,16U);return v;
 }
+HipMtpHyperGeometry mtp_hyper_geometry(const ModelContract& m) {
+    if(m.hidden_size>4096U || m.hc_count>4U || m.hc_lowrank>kMaxLowrank)
+        throw std::invalid_argument("MTP HC geometry is outside the exact MTP HC envelope");
+    const HipMtpHyperGeometry g{static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.hc_count),
+        static_cast<std::uint32_t>(m.hc_lowrank)};
+    if(!hip_mtp_hyper_geometry_valid(g)) throw std::invalid_argument("MTP HC geometry is outside the exact MTP HC envelope");
+    return g;
+}
+bool mtp_hyper_canonical(const HipMtpHyperGeometry& g) {
+    return g.hidden==kHcHidden && g.streams==kHcStreams && g.rank==kHcRank;
+}
 MtpHyperPrepared mtp_hyper_prepare(const MtpNativeContext& c,MtpHyperRole role) {
     if(!c.model || !c.plan || !c.tensors || !c.resources ||
        (role!=MtpHyperRole::attention && role!=MtpHyperRole::mlp && role!=MtpHyperRole::head))
         throw std::invalid_argument("MTP HC context or role is invalid");
     c.resources->validate_stage();
     if(c.model!=&c.resources->model() || c.plan!=&c.resources->plan() || c.tensors!=&c.resources->tensors() ||
-       c.position>=c.resources->context_capacity() || c.model->hidden_size!=kHcHidden || c.model->hc_count!=kHcStreams || c.model->hc_lowrank!=kHcRank)
-        throw std::invalid_argument("MTP HC context is not bound to its actual canonical owner");
+       c.position>=c.resources->context_capacity())
+        throw std::invalid_argument("MTP HC context is not bound to its actual owner");
+    const auto g=mtp_hyper_geometry(*c.model);
     const auto& t=*c.tensors;const auto& owner=*c.resources;
-    MtpHyperPrepared p{};p.h=kHcHidden;p.c=kHcStreams;p.rank=kHcRank;
+    MtpHyperPrepared p{};p.h=g.hidden;p.c=g.streams;p.rank=g.rank;
     if(role==MtpHyperRole::attention){p.input=owner.view(HipMtpBuffer::fused_wide);p.norm=t.attention_hc_norm;p.down=t.attention_hc_down;p.up=t.attention_hc_up;p.inject=t.attention_hc_inject;}
     else if(role==MtpHyperRole::mlp){p.input=owner.view(HipMtpBuffer::wide_work);p.norm=t.mlp_hc_norm;p.down=t.mlp_hc_down;p.up=t.mlp_hc_up;p.inject=t.mlp_hc_inject;}
     else {p.input=owner.view(HipMtpBuffer::wide_current);p.norm=t.head_norm;p.down=t.head_down;p.up=t.head_up;}
@@ -6924,7 +6936,8 @@ void launch_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role,void* 
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("MTP HC is eager only");
     check_hip(hipPeekAtLastError(),"MTP HC prior HIP error");
     const bool inject=role!=MtpHyperRole::head;
-    enqueue_hip_mtp_hyper_mix_q8(reinterpret_cast<const std::uint16_t*>(p.input.address),reinterpret_cast<const float*>(p.norm.runtime->address),
+    enqueue_hip_mtp_hyper_mix_q8(HipMtpHyperGeometry{p.h,p.c,p.rank},
+        reinterpret_cast<const std::uint16_t*>(p.input.address),reinterpret_cast<const float*>(p.norm.runtime->address),
         reinterpret_cast<const void*>(p.down.runtime->address),inject?reinterpret_cast<const void*>(p.inject.runtime->address):nullptr,
         reinterpret_cast<const void*>(p.up.runtime->address),reinterpret_cast<float*>(p.workspace.address),
         inject?reinterpret_cast<float*>(p.injection.address):nullptr,reinterpret_cast<std::uint16_t*>(p.output.address),
@@ -6933,6 +6946,8 @@ void launch_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role,void* 
 void launch_hip_mtp_hyper_mix_draft(const MtpNativeContext& c,MtpHyperRole role,const float* inject_f32,void* raw_stream) {
     const auto p=mtp_hyper_prepare(c,role);
     if(!raw_stream || raw_stream!=c.resources->stream())throw std::invalid_argument("MTP HC stream differs from retained owner");
+    if(!mtp_hyper_canonical({p.h,p.c,p.rank}))
+        throw std::invalid_argument("MTP draft HC forms take the canonical HC width only (the draft runs the exact mix)");
     const bool inject=role!=MtpHyperRole::head;
     if(inject && !inject_f32)throw std::invalid_argument("MTP draft HC injection needs its F32 [4][10240] copy");
     check_hip(hipPeekAtLastError(),"MTP draft HC prior HIP error");
@@ -7017,6 +7032,8 @@ void launch_hip_mtp_hyper_mix_draft_rows(std::span<const MtpNativeContext> conte
     HipMtpHyperDraftRows views{};const void* norm=nullptr;const void* down=nullptr;const void* up=nullptr;float epsilon=0.0F;
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];const auto p=mtp_hyper_prepare(c,role);
+        if(!mtp_hyper_canonical({p.h,p.c,p.rank}))
+            throw std::invalid_argument("MTP draft HC rows take the canonical HC width only");
         const void* n=reinterpret_cast<const void*>(p.norm.runtime->address);
         const void* d=reinterpret_cast<const void*>(p.down.runtime->address);const void* u=reinterpret_cast<const void*>(p.up.runtime->address);
         if(!t){norm=n;down=d;up=u;epsilon=c.model->rms_norm_epsilon;}
@@ -7028,6 +7045,28 @@ void launch_hip_mtp_hyper_mix_draft_rows(std::span<const MtpNativeContext> conte
     }
     enqueue_hip_mtp_hyper_mix_q8_rows(views,static_cast<std::uint32_t>(contexts.size()),static_cast<const float*>(norm),down,
         inject?inject_f32:nullptr,up,epsilon,raw_stream);
+}
+void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16_t* input,const float* norm,const void* down,
+    const void* inject,const void* up,float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream) {
+    if(!hip_mtp_hyper_geometry_valid(g)) throw std::invalid_argument("MTP HC geometry is outside the exact MTP HC envelope");
+    if(mtp_hyper_canonical(g)) {
+        enqueue_hip_mtp_hyper_mix_q8(input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream);
+        return;
+    }
+    if(draft) throw std::invalid_argument("MTP draft HC forms take the canonical HC width only (the draft runs the exact mix)");
+    if(!input || !norm || !down || !up || !workspace || !output || !raw_stream || (inject==nullptr)!=(injection==nullptr))
+        throw std::invalid_argument("MTP HC raw views are incomplete");
+    // The exact staged path of the canonical body below, with the geometry at run time.
+    const unsigned h=g.hidden,streams=g.streams,rank=g.rank;
+    const auto stream=static_cast<hipStream_t>(raw_stream);
+    auto* normalized=workspace;auto* low=normalized+h*streams;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<std::uint16_t>),dim3(streams),dim3(kThreads),0,stream,
+        input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized);check_hip(hipGetLastError(),"MTP HC normalization");
+    const unsigned low_blocks=(rank+kStagedOutputs-1U)/kStagedOutputs;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fused_staged_hyper_projection_kernel,dim3(low_blocks+(inject?1U:0U)),dim3(kStagedThreads),0,stream,
+        normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_hyper_output_kernel<std::uint16_t>),dim3((h+255U)/256U),dim3(256U),0,stream,
+        normalized,low,up,8U,h,streams,rank,output);check_hip(hipGetLastError(),"MTP HC Q8 output");
 }
 void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,const void* down,const void* inject,const void* up,
     float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* raw_stream) {

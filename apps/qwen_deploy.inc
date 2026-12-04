@@ -96,7 +96,7 @@ struct QwenDeployment {
             if (o.supplied_options.contains("--session-ram-bytes")) f.extra.emplace_back("session_ram", o.session_ram_bytes);
             else f.elastic_extra.emplace_back("session_ram", o.session_ram_bytes);
             if (pipeline) f.staging = dp::checked_add(f.staging,
-                dp::checked_mul(2ULL*o.known_prefix_prefill_rows, strix::qwen_pp::Seam::row_bytes));
+                dp::checked_mul(2ULL*o.known_prefix_prefill_rows, strix::qwen_pp::SeamGeometry::of(model.hidden_size, model.hc_count).row_bytes()));
             for (const char* identity : {"serial_execution_identity", "serial_kernel_plan_identity",
                                        "prefill_execution_identity", "prefill_kernel_plan_identity"})
                 f.extra.emplace_back(std::string(identity) + ":" + std::to_string(req.organization.at(identity)), 0);

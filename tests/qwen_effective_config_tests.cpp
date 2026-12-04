@@ -4116,7 +4116,7 @@ void pair_deploy_context_tests(const ModelContract& model, const gguf::FileInfo&
                 const auto& plan = *deployment.plan;
                 expect(!plan.refused && plan.chosen.ranks == 2 && plan.chosen.topology == mode,
                     "shared deployment resolves the pair owner inventory");
-                const auto staging = (32ULL << 20) + 2ULL * active.known_prefix_prefill_rows * qwen_pp::Seam::row_bytes;
+                const auto staging = (32ULL << 20) + 2ULL * active.known_prefix_prefill_rows * strix::qwen_pp::SeamGeometry::flash_next().row_bytes();
                 expect(!plan.refused && plan.ranks[0].footprint.staging == staging &&
                     plan.ranks[1].footprint.weights == weight_bytes && compilations == 1U,
                     "both ranks retain the full handoff envelope from one owner inventory");

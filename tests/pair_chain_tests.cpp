@@ -2,6 +2,7 @@
 // Synthetic inventory: a discrete card (4,320 rows/s whole model) and two nodes whose pipeline totals 3,200 rows/s,
 // as in the receipts the design cites; links are the declared classes (1 GbE measured, 2.5 GbE line rate, USB4).
 #include "strix/qwen_prefill_chain.hpp"
+#include "strix/model_contract.hpp"
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -127,6 +128,26 @@ int main() try {
         require(row == 29952.0, "Qwen state bytes per row");
         require(std::fabs(fixed - 116.4e6) < 0.2e6, "Qwen fixed state bytes");
         require(shape.seam_bytes_per_row == 25616.0, "Qwen seam row");
+    }
+    {   // The shape from the contract: Flash Next defaults reproduce the constants; Qwen4-35B-A3B (40 layers, hidden
+        // 2048, 32 GDN value heads) carries its own seam and GDN state (32 x 128 x 128 x 4 + 8,192 x 4 x 2 = 2,162,688 B).
+        const strix::ModelContract flash_contract{};
+        const auto flash = strix::qwen_pp::chain_shape(strix::qwen_pp::ChainModel::of(flash_contract));
+        require(flash.layers == shape.layers && flash.seam_bytes_per_row == shape.seam_bytes_per_row &&
+                flash.state_bytes_per_row == shape.state_bytes_per_row && flash.state_fixed_bytes == shape.state_fixed_bytes,
+                "Flash Next contract shape equals the constant shape");
+        auto q4_contract = flash_contract;
+        q4_contract.hidden_size = 2048U; q4_contract.hidden_layers = 40U; q4_contract.gdn_value_heads = 32U;
+        const auto q4_model = strix::qwen_pp::ChainModel::of(q4_contract);
+        require(q4_model.gdn_fixed_bytes == 2162688.0 && q4_model.qsa_bytes_per_row == 2304.0, "Qwen4 GDN / QSA state");
+        const auto q4 = strix::qwen_pp::chain_shape(q4_model);
+        require(q4.layers == 40U && q4.seam_bytes_per_row == 20496.0, "Qwen4 seam row");
+        double row = 0.0;
+        for (std::uint32_t l = 0; l < q4.layers; ++l) row += q4.state_bytes_per_row[l];
+        require(row == 11.0 * 2304.0, "Qwen4 state bytes per row (10 QSA + MTP)");
+        require(q4.state_fixed_bytes[1] == 2162688.0 + 16384.0 * 9.0, "Qwen4 PLE history");
+        require(q4.state_fixed_bytes[39] == 16384.0 && q4.state_bytes_per_row[39] == 2.0 * 2304.0, "Qwen4 head owner");
+        require(strix::qwen_pp::chain_seed_device("node", 1000.0, {}, 0.0, 40U).layer_ms_per_row.size() == 40U, "Qwen4 seed");
     }
     chain::Request request;
     request.rows = 32768U;

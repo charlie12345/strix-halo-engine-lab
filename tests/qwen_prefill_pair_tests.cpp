@@ -167,7 +167,7 @@ void balance_checks() {
     bool rejected = false;
     try { (void)parse_cut("25", legal); } catch (const std::invalid_argument&) { rejected = true; }
     require(rejected);
-    LayerCosts costs; costs.layers.fill(1); costs.lm_head = 8;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 1); costs.lm_head = 8;
     require(choose_cut(costs, legal).cut == 28U);
     legal[28] = false; require(choose_cut(costs, legal).cut == 27U);
     auto prediction = predict_cut(costs, 24);
@@ -245,11 +245,11 @@ void half_cut_checks() {
     require(whole[1] && !whole[2] && half[1] && !half[2] && !half[3]);
     // Costs: 48 equal layers of 2 units whose attention sub-block is 1 unit, tail 1: whole cuts give 48/49 at best,
     // the half cut 24.5 gives 49/48; with a cheaper attention (0.5) the half cut balances to 48.5/48.5.
-    LayerCosts costs; costs.layers.fill(2.0); costs.lm_head = 1.0;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 2.0); costs.lm_head = 1.0;
     legal_half.fill(true);
     require(!choose_cut(costs, legal, legal_half).half);            // no attention costs: whole cuts only
     require(choose_cut(costs, legal).cut == 24U);
-    costs.attention.fill(0.5); costs.has_attention = true;
+    std::fill(costs.attention.begin(), costs.attention.end(), 0.5); costs.has_attention = true;
     const auto chosen = choose_cut(costs, legal, legal_half);
     require(chosen.cut == 24U && chosen.half && chosen.a == 48.5 && chosen.b == 48.5);
     require(chosen.stage() == StageCut(24U, true));
@@ -319,7 +319,7 @@ void route_checks() {
     r = resolve_pair_route(32768, 16384, nullptr, nullptr, prediction, false, true);
     require(r.route.prefix == 32768U && r.chunk.rows == 4096U && r.tile_rows == 4096U);
     // A transfer-bearing cost file keeps the cost-model route under either policy.
-    LayerCosts costs; costs.layers.fill(0.001); costs.has_transfer = true;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 0.001); costs.has_transfer = true;
     costs.transfer_ms_per_row = 0.01; costs.fixed_ms = 20;
     const auto cut = predict_cut(costs, 24);
     const auto with_costs = resolve_pair_route(32768, 16384, nullptr, &costs, cut, true, true);
@@ -353,7 +353,7 @@ void route_checks() {
 }
 void chunk_checks() {
     using namespace strix::qwen_pp;
-    LayerCosts costs; costs.layers.fill(0.001); costs.has_transfer = true;
+    LayerCosts costs; std::fill(costs.layers.begin(), costs.layers.end(), 0.001); costs.has_transfer = true;
     costs.transfer_ms_per_row = 0.01; costs.fixed_ms = 20;
     const auto prediction = predict_cut(costs, 24);
     require(choose_chunk("auto", 16384, 32768, &costs, prediction).rows == 2048);
@@ -431,8 +431,8 @@ void blocked_send_overlap_checks() {
     for (std::uint64_t i = 0; i < 2U; ++i) {
         auto& frame = producer.acquire(i);
         frame.header[0] = Seam::magic; frame.header[1] = i;
-        frame.header[3] = 16; frame.header[4] = 24; frame.header[41] = 2;
-        frame.bytes.assign(16U * Seam::row_bytes, static_cast<std::byte>(i));
+        frame.header[3] = 16; frame.header[4] = 24; frame.header[41] = 2; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        frame.bytes.assign(16U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), static_cast<std::byte>(i));
         producer.release(i);
         std::unique_lock lock(gate);
         if (i == 0U) require(cv.wait_for(lock, std::chrono::seconds(5), [&] { return sending; }));
@@ -477,8 +477,8 @@ void fault_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             fault == 2U ? 24U : 28U);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 28; sent.header[41] = 1;
-        sent.bytes.assign(700U * Seam::row_bytes, std::byte{37}); producer.release(0);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 28; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.bytes.assign(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), std::byte{37}); producer.release(0);
         bool rejected = false;
         try {
             auto& received = consumer.acquire(0);
@@ -532,8 +532,8 @@ void routed_piece_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             24, [] { return std::make_shared<Staging>(); }, {}, routed);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1;
-        sent.resize(700U * Seam::row_bytes);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.resize(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         std::fill(sent.payload.begin(), sent.payload.end(), std::byte{71});
         sent.staging->seal(sent.payload.size()); producer.release(0);
         bool rejected = false;
@@ -629,8 +629,8 @@ void device_checked_piece_checks() {
         Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
             24, make, {}, routed);
         auto& sent = producer.acquire(0);
-        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1;
-        sent.resize(700U * Seam::row_bytes);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 700; sent.header[4] = 24; sent.header[41] = 1; sent.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
+        sent.resize(700U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         auto& source = static_cast<Staging&>(*sent.staging);
         for (std::size_t n = 0; n < source.device.size(); ++n) source.device[n] = static_cast<std::byte>(n * 131U + (n >> 9U));
         const auto expected = source.device;
@@ -728,9 +728,9 @@ void timeline_checks() {
     std::thread stage_a([&] {
         for (std::uint64_t sequence = 0; sequence < 3U; ++sequence) {
             auto& frame = producer.acquire(sequence);
-            frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence; frame.header[41] = 3U;
+            frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence; frame.header[41] = 3U; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
             frame.header[2] = sequence * 16U; frame.header[3] = 1U; frame.header[4] = 24U;
-            frame.bytes.assign(strix::qwen_pp::Seam::row_bytes, std::byte{1});
+            frame.bytes.assign(strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), std::byte{1});
             producer.release(sequence);
         }
         producer.finish(3);
@@ -799,6 +799,97 @@ void stage_checks() {
     stages[2] = a; stages[3].next_position = 2048U;
     require(strix::qwen_pp::fold_stage_lineages(stages).tainted);
 }
+// Qwen4-35B-A3B (40 layers, hidden 2048, 4 HC streams) on the shared pair core; Flash Next numbers unchanged.
+void geometry_checks() {
+    using namespace strix::qwen_pp;
+    const auto expect_throw = [](auto&& call) {
+        bool rejected = false;
+        try { call(); } catch (const std::exception&) { rejected = true; }
+        require(rejected);
+    };
+    // Seam rows: 4 x 2048 x 2 + 2048 x 2 + 4 x 4 = 20,496 B; Flash Next 25,616 B.
+    const auto flash = PairGeometry::flash_next();
+    const auto q4 = PairGeometry::of(40U, 2048U, 4U);
+    require(flash.seam.row_bytes() == 25616U && flash.seam.hc_bytes() == 20480U && flash.seam.attention_bytes() == 5120U);
+    require(q4.layers == 40U && q4.seam.row_bytes() == 20496U && q4.seam.hc_bytes() == 16384U &&
+            q4.seam.attention_bytes() == 4096U && q4.seam.coefficient_bytes() == 16U);
+    require(PairGeometry::of(48U, 2560U, 4U) == flash && !(q4 == flash));
+    require(Seam(3U, q4.seam).bytes.size() == 3U * 20496U && Seam(1U).bytes.size() == 25616U);
+    expect_throw([] { (void)PairGeometry::of(65U, 2048U, 4U); });
+    expect_throw([] { (void)PairGeometry::of(1U, 2048U, 4U); });
+    expect_throw([] { (void)SeamGeometry::of(2050U, 4U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 0U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 2U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 8U); });
+    // Legal cuts stop at the model depth.
+    struct Step { std::uint32_t layer; int op; };
+    std::vector<Step> steps;
+    for (std::uint32_t layer = 0; layer < 40U; ++layer) { steps.push_back({layer, 0}); steps.push_back({layer, 1}); }
+    const auto legal = legal_cuts(steps, 0, 1, true, q4.layers);
+    for (std::uint32_t layer = 1; layer < 40U; ++layer) require(legal[layer]);
+    for (std::uint32_t layer = 40U; layer <= max_pair_layers; ++layer) require(!legal[layer]);
+    require(!legal[0]);
+    expect_throw([&] { (void)legal_cuts(steps, 0, 1, true, 65U); });
+    // Default cut: Flash Next keeps the measured 23; 40 layers scale it to round(23 x 40 / 48) = 19.
+    LegalCuts all{}; all.fill(true);
+    require(default_cut(all) == 23U && default_cut(all, flash) == 23U && parse_cut(nullptr, all) == 23U);
+    require(default_cut(legal, q4) == 19U && parse_cut(nullptr, legal, q4) == 19U);
+    require(default_cut_is_measured(flash) && !default_cut_is_measured(q4));
+    {
+        auto gap = legal; gap[19] = false;
+        require(default_cut(gap, q4) == 18U); // nearest, ties to the lower layer
+        gap[18] = false; require(default_cut(gap, q4) == 20U);
+        LegalCuts none{};
+        expect_throw([&] { (void)default_cut(none, q4); });
+    }
+    require(parse_cut("39", legal, q4) == 39U);
+    for (const char* bad : {"40", "47", "0"}) expect_throw([&] { (void)parse_cut(bad, legal, q4); });
+    expect_throw([&] { (void)parse_cut("40", all, q4); }); // depth bound even when the table says legal
+    require(parse_stage_cut("39.5", legal, legal, q4) == strix::pair::StageCut(39U, true));
+    expect_throw([&] { (void)parse_stage_cut("40.5", all, all, q4); });
+    require(resolve_stage_cut(nullptr, legal, legal, true, q4) == strix::pair::StageCut(19U, false)); // half cut: Flash Next only
+    require(resolve_stage_cut(nullptr, legal, legal, false, q4) == strix::pair::StageCut(19U, false));
+    require(resolve_stage_cut(nullptr, all, all, true) == strix::pair::StageCut(23U, true));
+    // Cost files: one entry per model layer.
+    const auto costs_json = [](unsigned layers, bool attention) {
+        std::string body = "{";
+        for (unsigned layer = 0; layer < layers; ++layer) body += (layer ? "," : "") + ('"' + std::to_string(layer) + "\":1");
+        body += '}';
+        std::string front = "{";
+        for (unsigned layer = 0; layer < layers; ++layer) front += (layer ? "," : "") + ('"' + std::to_string(layer) + "\":0.5");
+        front += '}';
+        return "{\"buckets\":[{\"context\":8192,\"layers\":" + body + (attention ? ",\"attention\":" + front : std::string()) +
+               ",\"lm_head\":0}]}";
+    };
+    const auto q4_costs = parse_costs(costs_json(40U, true), 8192U, q4.layers);
+    require(q4_costs.layers.size() == 40U && q4_costs.attention.size() == 40U && q4_costs.has_attention);
+    const auto q4_cut = choose_cut(q4_costs, legal);
+    require(q4_cut.cut >= 1U && q4_cut.cut < 40U && q4_cut.a > 0.0 && q4_cut.b > 0.0 && !q4_cut.half);
+    expect_throw([&] { (void)parse_costs(costs_json(48U, false), 8192U, q4.layers); });
+    expect_throw([&] { (void)parse_costs(costs_json(40U, false), 8192U); }); // Flash Next default depth
+    require(parse_costs(costs_json(48U, false), 8192U).layers.size() == 48U);
+    // Seam frames: the producer's row size travels in the header; a peer of another geometry refuses the frame.
+    expect_throw([&] { (void)Pipe(0, 1, [](auto) {}, [](auto) {}, [] {}, 40U, {}, {}, {}, nullptr, q4); });
+    for (const bool same : {true, false}) {
+        Wire forward, backward;
+        const auto abort = [&] { forward.stop(); backward.stop(); };
+        Pipe producer(0, 1, [&](auto bytes) { forward.send(bytes); }, [&](auto bytes) { backward.receive(bytes); }, abort,
+            19U, {}, {}, {}, nullptr, q4);
+        Pipe consumer(1, 1, [&](auto bytes) { backward.send(bytes); }, [&](auto bytes) { forward.receive(bytes); }, abort,
+            19U, {}, {}, {}, nullptr, same ? q4 : PairGeometry{40U, SeamGeometry::flash_next()});
+        auto& sent = producer.acquire(0);
+        sent.header[0] = Seam::magic; sent.header[1] = 0; sent.header[3] = 64; sent.header[4] = 19; sent.header[41] = 1;
+        sent.header[seam_row_bytes_slot] = q4.seam.row_bytes();
+        sent.bytes.assign(64U * q4.seam.row_bytes(), std::byte{11}); producer.release(0);
+        bool rejected = false;
+        try {
+            auto& received = consumer.acquire(0);
+            require(received.payload.size() == 64U * 20496U);
+            consumer.release(0); consumer.finish(1); producer.finish(1);
+        } catch (const std::exception&) { rejected = true; }
+        require(rejected == !same);
+    }
+}
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--route-mode-only") {
@@ -811,7 +902,7 @@ int main(int argc, char** argv) {
             device_checked_piece_checks(); return 0;
         }
         route_mode_checks(); policy_inspection_checks();
-        balance_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
+        balance_checks(); geometry_checks(); half_cut_checks(); route_checks(); chunk_checks(); blocked_send_overlap_checks(); crc_checks(); fault_checks(); routed_piece_checks(); stage_checks(); crc_fold_checks(); device_checked_piece_checks(); timeline_checks(); copy_rows_checks();
         Wire forward, backward;
         std::mutex received_mutex; std::condition_variable received_cv; std::uint64_t received_chunks = 0;
         const auto abort = [&] { forward.stop(); backward.stop(); };
@@ -832,9 +923,9 @@ int main(int argc, char** argv) {
                     else require(addresses[slot] == &frame);
                     const auto rows = static_cast<std::size_t>(sequence + 1U);
                     frame.header[0] = strix::qwen_pp::Seam::magic; frame.header[1] = sequence;
-                    frame.header[41] = 7U;
+                    frame.header[41] = 7U; frame.header[strix::qwen_pp::seam_row_bytes_slot] = 25616U;
                     frame.header[2] = sequence * 16U; frame.header[3] = rows; frame.header[4] = 24U;
-                    frame.bytes.assign(rows * strix::qwen_pp::Seam::row_bytes, static_cast<std::byte>(sequence));
+                    frame.bytes.assign(rows * strix::qwen_pp::SeamGeometry::flash_next().row_bytes(), static_cast<std::byte>(sequence));
                     producer.release(sequence);
                     { std::lock_guard lock(observed_mutex); submitted = sequence + 1U; observed_cv.notify_all(); }
                 }
@@ -857,7 +948,7 @@ int main(int argc, char** argv) {
                     require(submitted == 2U);
                 }
                 require(frame.header[1] == sequence);
-                require(frame.payload.size() == static_cast<std::size_t>(sequence + 1U) * strix::qwen_pp::Seam::row_bytes);
+                require(frame.payload.size() == static_cast<std::size_t>(sequence + 1U) * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
                 require(std::all_of(frame.payload.begin(), frame.payload.end(), [&](auto value) { return value == static_cast<std::byte>(sequence); }));
                 total_bytes += frame.payload.size();
                 consumer.release(sequence);
@@ -866,7 +957,7 @@ int main(int argc, char** argv) {
         } catch (...) { abort(); stage_a.join(); throw; }
         stage_a.join();
         if (producer_error) std::rethrow_exception(producer_error);
-        require(total_bytes == 28U * strix::qwen_pp::Seam::row_bytes);
+        require(total_bytes == 28U * strix::qwen_pp::SeamGeometry::flash_next().row_bytes());
         std::cout << "PASS: chunk policy/transfer schema, blocked-send overlap, cut/model/bucket validation, multi-piece CRC/corruption/cut drift, H2D lookahead before B release, 7 ordered chunks, 2 slots per rank, consumer acknowledgement before reuse, " << total_bytes << " seam bytes\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

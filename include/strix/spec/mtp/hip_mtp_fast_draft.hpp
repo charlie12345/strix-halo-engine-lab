@@ -73,6 +73,17 @@ const void* hip_mtp_draft_q4(const void* q8) noexcept;
 // holds 10240+320 floats.
 void enqueue_hip_mtp_hyper_mix_q8(const std::uint16_t* input,const float* norm,const void* down,const void* inject,const void* up,
     float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* stream);
+// The same raw mix at the target's HC geometry (hidden, streams, low rank; workspace hidden*streams+rank floats).
+// The canonical geometry (2560, 4, 320) runs exactly the call above. Any other geometry runs the exact staged path
+// (Q8 inject), whose kernels take the geometry at run time; the draft split-K / lane-chain forms are specialised to
+// the canonical width and refuse it (draft=true throws).
+struct HipMtpHyperGeometry {std::uint32_t hidden=0,streams=0,rank=0;};
+void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry&,const std::uint16_t* input,const float* norm,const void* down,
+    const void* inject,const void* up,float* workspace,float* injection,std::uint16_t* output,float epsilon,bool draft,void* stream);
+// The exact MTP HC envelope: hidden %32 and <= 4096, 2 or 4 streams, 1 <= rank <= 512.
+[[nodiscard]] constexpr bool hip_mtp_hyper_geometry_valid(const HipMtpHyperGeometry& g) noexcept {
+    return g.hidden && g.hidden<=4096U && g.hidden%32U==0U && (g.streams==2U || g.streams==4U) && g.rank && g.rank<=512U;
+}
 // Multi-session draft batch of enqueue_hip_mtp_hyper_mix_q8(..., draft=true, ...): row t is one session's draft HC
 // mix (its input streams, workspace of 10240+320 floats, 16-aligned, injection or null with inject, output) and
 // equals the one-token draft mix bit for bit. Production draft branch only (hip_mtp_hyper_mix_draft_rows_supported).
@@ -87,10 +98,34 @@ void enqueue_hip_mtp_hyper_mix_q8_rows(const HipMtpHyperDraftRows&,std::uint32_t
 // Flat Q8_0 -> F32 (elements % 32 == 0): out[i]=scale*code, the Q8 loader value.
 void launch_hip_mtp_dequantize_q8(const void* q8,std::uint64_t elements,float* output,void* stream);
 // Raw exact-path sequences behind the MTP routed/shared launchers (no owner
-// checks), shared with the draft benchmark/fixture. Routed temp needs 3840 floats,
-// shared workspace 1280 floats.
+// checks), shared with the draft benchmark/fixture. The geometry is the target
+// contract's (hidden, intermediate, experts, top-k); the kernels take it at run
+// time. Routed temp needs 2*intermediate+hidden floats, shared workspace
+// 2*intermediate floats. The overloads without a geometry run the Flash Next
+// sidecar geometry (2560, 640, 512, 10) with the same launches as before.
+struct HipMtpFfnGeometry {std::uint32_t hidden=0,intermediate=0,experts=0,top_k=0;};
+void enqueue_hip_mtp_routed_experts_q8(const HipMtpFfnGeometry&,const std::uint16_t* input,const std::uint32_t* routes,
+    const float* route_weights,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,
+    std::uint16_t* output,void* stream);
+void enqueue_hip_mtp_shared_expert_q8(const HipMtpFfnGeometry&,const std::uint16_t* input,const void* gate,const void* up,
+    const void* down,const void* scalar_gate,float* workspace,std::uint16_t* output,void* stream);
 void enqueue_hip_mtp_routed_experts_q8(const std::uint16_t* input,const std::uint32_t* routes,const float* route_weights,
     const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,std::uint16_t* output,void* stream);
 void enqueue_hip_mtp_shared_expert_q8(const std::uint16_t* input,const void* gate,const void* up,const void* down,
     const void* scalar_gate,float* workspace,std::uint16_t* output,void* stream);
+// The exact MTP FFN envelope the owner launchers and host tests share: hidden %32 and <= 4096, intermediate %32 and
+// <= 768, 1 <= top_k <= 16, experts >= top_k; and the workspaces it needs.
+[[nodiscard]] constexpr bool hip_mtp_ffn_geometry_valid(const HipMtpFfnGeometry& g) noexcept {
+    return g.hidden && g.hidden<=4096U && g.hidden%32U==0U && g.intermediate && g.intermediate<=768U &&
+        g.intermediate%32U==0U && g.top_k && g.top_k<=16U && g.experts>=g.top_k;
+}
+[[nodiscard]] constexpr std::uint64_t hip_mtp_routed_temp_floats(const HipMtpFfnGeometry& g) noexcept {
+    return 2ULL*g.intermediate+g.hidden;
+}
+[[nodiscard]] constexpr std::uint64_t hip_mtp_shared_workspace_floats(const HipMtpFfnGeometry& g) noexcept {
+    return 2ULL*g.intermediate;
+}
+inline constexpr HipMtpFfnGeometry hip_mtp_flash_next_ffn{2560U,640U,512U,10U};
+static_assert(hip_mtp_routed_temp_floats(hip_mtp_flash_next_ffn)==3840U && hip_mtp_shared_workspace_floats(hip_mtp_flash_next_ffn)==1280U,
+    "the Flash Next sidecar keeps its 3840 / 1280 float workspaces");
 } // namespace strix

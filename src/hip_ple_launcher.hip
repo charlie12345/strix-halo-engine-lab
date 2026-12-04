@@ -326,13 +326,17 @@ void validate_config(
         throw std::invalid_argument(
             "HIP PLE v1 targets canonical BF16 activations only");
     }
+    // Described Qwen PLE geometry: 16 n-gram heads (ngram 3 x 8), conv 4, four HC streams. The gather and the
+    // projections take the head width at run time (multiple of 32: Q8_0 block rows); Flash Next 160, the
+    // described 35B-A3B contract 128.
     if (config.model.ple_head_count() != 16 ||
-        config.model.ple_head_dim() != 160 ||
+        config.model.ple_head_dim() == 0 || config.model.ple_head_dim() % 32U != 0 ||
+        config.model.ple_head_dim() > 160 ||
         config.model.ple_conv_kernel_size != 4 ||
         config.model.ngram_size != 3 ||
         config.model.hc_count != 4) {
         throw std::invalid_argument(
-            "HIP PLE v1 requires pinned Qwen4Exp PLE geometry");
+            "HIP PLE v1 requires the described Qwen PLE geometry (16 heads, width %32 <= 160, conv 4, ngram 3, 4 HC)");
     }
 }
 

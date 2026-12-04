@@ -233,6 +233,28 @@ void gguf_tests() {
     const auto errors = refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(wrong)); });
     expect(errors.find("qwen4exp.embedding_length: expected 2560") != std::string::npos &&
         errors.find("qwen4exp.block_count: expected 48") != std::string::npos, "GGUF multiple dimension/type mismatches");
+    // A pack carrying the MTP layer (published llama.cpp-style file) counts it in block_count and says so with
+    // nextn_predict_layers; block_count = hidden + MTP is admitted only together with that key.
+    auto with_mtp = correct;
+    with_mtp[2] = integer("qwen4exp.block_count", 49);
+    with_mtp.push_back(integer("qwen4exp.nextn_predict_layers", 1));
+    expect(qd::assert_gguf_matches(baked, gguf(with_mtp)).size() == with_mtp.size(), "GGUF pack with its MTP layer admitted");
+    auto no_mtp = correct;
+    no_mtp.push_back(integer("qwen4exp.nextn_predict_layers", 0));
+    expect(qd::assert_gguf_matches(baked, gguf(no_mtp)).size() == no_mtp.size(), "GGUF nextn 0 keeps the hidden depth");
+    auto undeclared = correct;
+    undeclared[2] = integer("qwen4exp.block_count", 49);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(undeclared)); }).find("qwen4exp.block_count: expected 48") !=
+        std::string::npos, "GGUF extra block without nextn_predict_layers refused");
+    auto mtp_but_hidden = no_mtp;
+    mtp_but_hidden.back() = integer("qwen4exp.nextn_predict_layers", 1);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(mtp_but_hidden)); }).find("qwen4exp.block_count: expected 49") !=
+        std::string::npos, "GGUF nextn 1 requires the MTP layer in block_count");
+    auto two_mtp = with_mtp;
+    two_mtp[2] = integer("qwen4exp.block_count", 50);
+    two_mtp.back() = integer("qwen4exp.nextn_predict_layers", 2);
+    expect(refuses([&] { (void)qd::assert_gguf_matches(baked, gguf(two_mtp)); }).find("qwen4exp.nextn_predict_layers: expected 1") !=
+        std::string::npos, "GGUF MTP depth other than the contract's refused");
     expect(!refuses([&] { (void)qd::assert_gguf_matches(baked, gguf({integers("tokenizer.ggml.tokens", {1,2})})); }).empty(), "GGUF tokenizer element type/length refusal");
     auto duplicate = correct; duplicate.push_back(correct[1]);
     bool refused = false;

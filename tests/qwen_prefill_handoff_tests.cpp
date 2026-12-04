@@ -27,7 +27,7 @@ static void test_mtp_handoff(std::uint64_t position) {
                 const auto header=std::as_bytes(std::span(descriptor)).subspan(static_cast<std::size_t>(offset),data.size());
                 std::copy(header.begin(),header.end(),data.begin());
             } else for(std::size_t byte=0;byte<data.size();++byte) data[byte]=pattern(index,offset+byte);
-        });
+        },48U);
     const auto receive=[&](const auto& wire,const auto& parts,const MtpStateDescriptor& expected,bool reject,bool no_install) {
         std::size_t cursor=0,installed=0;
         bool resumed=false;
@@ -52,7 +52,7 @@ static void test_mtp_handoff(std::uint64_t position) {
                         ++installed;
                     }
                     counts[index]+=data.size();
-                });
+                },48U);
             if(bytes!=sent || cursor!=wire.size()) throw std::runtime_error("MTP completion bytes");
             for(std::size_t index=0;index<parts.size();++index)
                 if(counts[index]!=parts[index].bytes) throw std::runtime_error("MTP missing part");
@@ -112,7 +112,7 @@ static void test_overlap_handoff() {
             if(!save) throw std::logic_error("producer direction");
             if(offset==seam_piece_bytes) {std::lock_guard guard(lock);lookahead=true;cv.notify_all();}
             for(std::size_t i=0;i<data.size();++i) data[i]=pattern(part,offset+i);
-        },checksum,[]{});
+        },checksum,[]{},48U);
     if(sent!=2U*seam_piece_bytes+81U || wire.size()!=9U) throw std::runtime_error("overlap framing/total");
     const auto replay=[&](bool corrupt,bool fail_copy,bool truncate) {
         std::size_t cursor=0,acks=0;
@@ -139,7 +139,7 @@ static void test_overlap_handoff() {
                     for(std::size_t i=0;i<data.size();++i)
                         if(data[i]!=pattern(part,offset+i)) throw std::runtime_error("slot reused before install");
                     installed+=data.size();
-                },checksum,[&]{aborted=true;});
+                },checksum,[&]{aborted=true;},48U);
             if(received!=sent || installed!=sent || acks!=1U) throw std::runtime_error("completion before install");
         } catch(const std::runtime_error&) {rejected=true;}
         if(rejected!=(corrupt||fail_copy||truncate) || aborted!=rejected || (rejected && acks))
@@ -162,7 +162,7 @@ int main() {
                     (void)handoff(producer, wrong, 123U, position, 24U,
                         [&](std::span<const std::byte>) { touched = true; },
                         [&](std::span<std::byte>) { touched = true; },
-                        [&](bool, std::size_t, std::uint64_t, std::span<std::byte>) { touched = true; });
+                        [&](bool, std::size_t, std::uint64_t, std::span<std::byte>) { touched = true; }, 48U);
                 } catch (const std::invalid_argument&) { rejected = true; }
                 if (!rejected || touched) throw std::runtime_error("shared PLE owner guard");
             }
@@ -181,7 +181,7 @@ int main() {
                 if (!save || offset != produced[index]) throw std::runtime_error("producer ordering");
                 std::fill(data.begin(), data.end(), static_cast<std::byte>(index + 1U));
                 produced[index] += data.size();
-            });
+            }, 48U);
         if (sent != expected) throw std::runtime_error("producer count");
         auto receive = [&](const auto& frames, const auto& layout, bool expect_failure) {
             std::size_t cursor = 0, acks = 0;
@@ -200,7 +200,7 @@ int main() {
                         for (const auto value : data) if (value != static_cast<std::byte>(index + 1U))
                             throw std::runtime_error("consumer content");
                         consumed[index] += data.size();
-                    });
+                    }, 48U);
                 if (bytes != expected || cursor != frames.size() || acks != 5U)
                     throw std::runtime_error("completion count");
             } catch (const std::runtime_error&) { failed = true; }
@@ -220,9 +220,18 @@ int main() {
             handoff(true, parts, 123U, 32768U, 24U,
                 [](std::span<const std::byte>) {},
                 [](std::span<std::byte> data) { std::fill(data.begin(), data.end(), std::byte{}); },
-                [](bool, std::size_t, std::uint64_t, std::span<std::byte>) {});
+                [](bool, std::size_t, std::uint64_t, std::span<std::byte>) {}, 48U);
         } catch (const std::runtime_error&) { bad_ack = true; }
         if (!bad_ack) throw std::runtime_error("bad ACK accepted");
+        {   // Terminal slot = model depth (Qwen4-35B-A3B: 40): a non-logits part in that slot is refused before transport.
+            const std::vector<strix::qwen_pp::StatePart> shared{{40U, 7U, 64U}};
+            bool refused = false;
+            try {
+                handoff(true, shared, 1U, 0U, 19U, [](std::span<const std::byte>) {}, [](std::span<std::byte>) {},
+                    [](bool, std::size_t, std::uint64_t, std::span<std::byte>) {}, 40U);
+            } catch (const std::invalid_argument&) { refused = true; }
+            if (!refused) throw std::runtime_error("terminal slot 40 accepted a shared state part");
+        }
         test_mtp_handoff(32768U);
         test_mtp_handoff(131072U);
         std::cout << "pair handoff MTP framing PASS: tap, cache rows, frontier, identity, corruption, completion\n";

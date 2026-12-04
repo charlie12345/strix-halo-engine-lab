@@ -1,0 +1,244 @@
+// Host test of the shared fused-row split (strix/gguf_fused_rows.hpp) and of the Qwen family rules
+// (strix/qwen_fused_rows.hpp) on the published Qwen4 UD-Q4_K_XL geometry.
+#include "strix/gguf_fused_rows.hpp"
+#include "strix/qwen_fused_rows.hpp"
+#include "strix/qwen_weight_packs.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "FAIL: %s\n", what);
+        ++failures;
+    }
+}
+
+using strix::gguf::FileInfo;
+using strix::gguf::MetadataEntry;
+using strix::gguf::TensorInfo;
+
+constexpr std::uint32_t q8_0 = 8, q5_k = 13, f32 = 0;
+
+MetadataEntry u(const std::string& key, std::uint64_t value) {
+    MetadataEntry e;
+    e.key = key;
+    e.type = strix::gguf::ValueType::uint32;
+    e.unsigned_value = value;
+    return e;
+}
+
+std::uint64_t row_bytes(std::uint32_t type, std::uint64_t columns) {
+    const auto g = strix::gguf::tensor_type_geometry(type);
+    return columns / g->block_elements * g->block_bytes;
+}
+
+// Tensors laid out back to back from `base` (relative offsets from 0), like a reader result.
+struct Builder {
+    FileInfo info;
+    std::uint64_t at = 0;
+    std::uint64_t base = 4096;
+    void add(const std::string& name, std::uint32_t type, std::uint64_t columns, std::uint64_t rows) {
+        TensorInfo t;
+        t.name = name;
+        t.ggml_type = type;
+        t.dimensions = {columns, rows};
+        t.byte_size = row_bytes(type, columns) * rows;
+        t.relative_offset = at;
+        t.absolute_offset = base + at;
+        t.absolute_end = t.absolute_offset + t.byte_size;
+        at += (t.byte_size + 31U) / 32U * 32U;
+        info.tensors.push_back(t);
+    }
+};
+
+Builder qwen4_geometry() {
+    Builder b;
+    MetadataEntry arch;
+    arch.key = "general.architecture";
+    arch.type = strix::gguf::ValueType::string;
+    arch.string_value = "qwen4exp";
+    b.info.metadata = {arch, u("qwen4exp.ssm.inner_size", 4096), u("qwen4exp.ssm.time_step_rank", 32),
+                       u("qwen4exp.hyper_connection.low_rank", 256), u("qwen4exp.hyper_connection.count", 4)};
+    b.add("blk.0.attn_norm.weight", f32, 2048, 1);
+    b.add("blk.0.attn_qkv_gate.weight", q8_0, 2048, 12288);
+    b.add("blk.0.ssm_beta_alpha.weight", q8_0, 2048, 64);
+    b.add("blk.0.hc_attn_down_inject.weight", q8_0, 8192, 260);
+    b.add("blk.0.hc_ffn_down_inject.weight", q8_0, 8192, 260);
+    b.add("blk.40.hc_ffn_down_inject.weight", q5_k, 8192, 260);
+    return b;
+}
+
+const TensorInfo* find(const FileInfo& info, const std::string& name) {
+    for (const auto& t : info.tensors)
+        if (t.name == name) return &t;
+    return nullptr;
+}
+
+bool throws(FileInfo info, const char* needle) {
+    try {
+        (void)strix::gguf::split_fused_rows(info, strix::qwen_fused::rules);
+    } catch (const std::runtime_error& e) {
+        return std::string(e.what()).find(needle) != std::string::npos;
+    }
+    return false;
+}
+
+}  // namespace
+
+int main() {
+    {  // the published geometry splits into the engine's names, byte ranges tile the fused tensor exactly
+        auto b = qwen4_geometry();
+        const auto fused = b.info.tensors;
+        const auto receipt = strix::gguf::split_fused_rows(b.info, strix::qwen_fused::rules);
+        check(receipt.splits.size() == 5U, "five fused tensors split");
+        check(b.info.tensors.size() == fused.size() + 5U, "each fused tensor becomes two");
+        check(b.info.tensors[0].name == "blk.0.attn_norm.weight", "unrelated tensor untouched and in place");
+        check(b.info.tensors[1].name == "blk.0.attn_qkv.weight" && b.info.tensors[2].name == "blk.0.attn_gate.weight",
+              "parts take the fused tensor's position, first part first");
+        const auto* qkv = find(b.info, "blk.0.attn_qkv.weight");
+        const auto* z = find(b.info, "blk.0.attn_gate.weight");
+        const std::uint64_t r = row_bytes(q8_0, 2048);
+        check(qkv && qkv->dimensions[1] == 8192U && qkv->dimensions[0] == 2048U, "attn_qkv = 8192 rows (rest)");
+        check(z && z->dimensions[1] == 4096U, "attn_gate = ssm.inner_size rows");
+        check(qkv && z && qkv->absolute_offset == fused[1].absolute_offset &&
+                  z->absolute_offset == fused[1].absolute_offset + 8192U * r &&
+                  z->absolute_end == fused[1].absolute_end && qkv->byte_size + z->byte_size == fused[1].byte_size,
+              "qkv/gate byte ranges tile the fused bytes");
+        check(z && z->relative_offset == fused[1].relative_offset + 8192U * r, "relative offset follows");
+        check(z && z->ggml_type == q8_0, "type kept (no requantisation)");
+        const auto* beta = find(b.info, "blk.0.ssm_beta.weight");
+        const auto* alpha = find(b.info, "blk.0.ssm_alpha.weight");
+        check(beta && alpha && beta->dimensions[1] == 32U && alpha->dimensions[1] == 32U &&
+                  alpha->absolute_offset == beta->absolute_end,
+              "beta = first 32 rows, alpha = next 32");
+        const auto* down = find(b.info, "blk.0.hc_attn_down.weight");
+        const auto* inject = find(b.info, "blk.0.hc_attn_inject.weight");
+        check(down && inject && down->dimensions[1] == 256U && inject->dimensions[1] == 4U &&
+                  inject->absolute_offset == down->absolute_offset + 256U * row_bytes(q8_0, 8192),
+              "hc down = low_rank rows, inject = count rows");
+        const auto* mtp_down = find(b.info, "blk.40.hc_ffn_down.weight");
+        check(mtp_down && mtp_down->ggml_type == q5_k && mtp_down->byte_size == 256U * row_bytes(q5_k, 8192),
+              "K-quant rows split the same way (Q5_K, MTP block)");
+        check(find(b.info, "blk.0.attn_qkv_gate.weight") == nullptr, "fused name no longer listed");
+        check(receipt.line() ==
+                  "fused-rows: 5 tensors split into row views (attn_qkv_gate.weight x1, ssm_beta_alpha.weight x1, "
+                  "hc_attn_down_inject.weight x1, hc_ffn_down_inject.weight x2)",
+              "receipt line");
+    }
+    {  // split layout (every file the engine reads today): no change at all
+        Builder b;
+        MetadataEntry arch;
+        arch.key = "general.architecture";
+        arch.string_value = "qwen4exp";
+        b.info.metadata = {arch};
+        b.add("blk.0.attn_qkv.weight", q8_0, 2048, 8192);
+        b.add("blk.0.attn_gate.weight", q8_0, 2048, 4096);
+        const auto before = b.info.tensors;
+        const auto receipt = strix::gguf::split_fused_rows(b.info, strix::qwen_fused::rules);
+        check(receipt.splits.empty() && receipt.line() == "fused-rows: none", "split file: empty receipt");
+        check(b.info.tensors.size() == before.size() && b.info.tensors[0].absolute_offset == before[0].absolute_offset &&
+                  b.info.tensors[1].name == before[1].name,
+              "split file: tensors unchanged");
+    }
+    {  // refusals
+        auto mixed = qwen4_geometry();
+        mixed.add("blk.0.attn_gate.weight", q8_0, 2048, 4096);
+        check(throws(mixed.info, "mixed fused/split"), "fused + split name refused");
+
+        auto missing = qwen4_geometry();
+        missing.info.metadata.pop_back();  // hyper_connection.count
+        check(throws(missing.info, "hyper_connection.count is missing"), "missing key refused");
+
+        auto rows = qwen4_geometry();
+        rows.info.tensors[2].dimensions[1] = 66;
+        rows.info.tensors[2].byte_size = 66U * row_bytes(q8_0, 2048);
+        check(throws(rows.info, "66 rows != declared 64"), "beta/alpha rows must add up");
+
+        auto rest = qwen4_geometry();
+        rest.info.tensors[1].dimensions[1] = 4096;
+        rest.info.tensors[1].byte_size = 4096U * row_bytes(q8_0, 2048);
+        check(throws(rest.info, "leave nothing"), "remainder part must be non-empty");
+
+        auto size = qwen4_geometry();
+        size.info.tensors[3].byte_size += 34U;
+        check(throws(size.info, "byte size"), "byte size must be rows x row bytes");
+
+        auto rank = qwen4_geometry();
+        rank.info.tensors[2].dimensions = {2048, 64, 1};
+        check(throws(rank.info, "2-D"), "non 2-D refused");
+
+        auto noarch = qwen4_geometry();
+        noarch.info.metadata.erase(noarch.info.metadata.begin());
+        check(throws(noarch.info, "general.architecture"), "architecture needed");
+
+        // crafted metadata: low_rank + count wraps around to the fused row count (260)
+        auto wrap = qwen4_geometry();
+        wrap.info.metadata[3].unsigned_value = UINT64_MAX;
+        wrap.info.metadata[4].unsigned_value = 261;
+        check(throws(wrap.info, "exceeds 260 rows"), "part rows > fused rows refused (no wrap)");
+
+        auto sum = qwen4_geometry();
+        sum.info.metadata[3].unsigned_value = 200;
+        sum.info.metadata[4].unsigned_value = 100;
+        check(throws(sum.info, "declared part rows exceed"), "part rows summing past the fused rows refused");
+
+        auto big = qwen4_geometry();
+        big.info.tensors[2].dimensions = {std::uint64_t{1} << 60, 64};
+        check(throws(big.info, "overflow"), "rows x row bytes overflow refused");
+
+        auto end = qwen4_geometry();
+        end.info.tensors[2].absolute_end -= 34U;
+        check(throws(end.info, "ends outside the fused tensor"), "view past the fused tensor end refused");
+    }
+    {  // no rules: nothing happens even on a fused file
+        auto b = qwen4_geometry();
+        const auto receipt = strix::gguf::split_fused_rows(b.info, {});
+        check(receipt.splits.empty() && find(b.info, "blk.0.attn_qkv_gate.weight") != nullptr, "no rules: no change");
+    }
+    {  // the published UD inventory (one layer of each kind, split names) is the UD pack; our q4_k mix is not
+        auto ud = qwen4_geometry();
+        (void)strix::gguf::split_fused_rows(ud.info, strix::qwen_fused::rules);
+        constexpr std::uint32_t q4_k = 12, q6_k = 14, iq4_nl = 20, bf16 = 30, f16 = 1, q5_1 = 7;
+        ud.add("token_embd.weight", iq4_nl, 2048, 8);
+        ud.add("per_layer_token_embd.weight", iq4_nl, 128, 8);
+        ud.add("output.weight", q6_k, 2048, 8);
+        ud.add("output_hc_down.weight", q8_0, 8192, 256);
+        ud.add("blk.0.ffn_gate_exps.weight", q4_k, 2048, 512);
+        ud.add("blk.0.ffn_up_exps.weight", q4_k, 2048, 512);
+        ud.add("blk.0.ffn_down_exps.weight", q6_k, 512, 2048);
+        ud.add("blk.1.ffn_gate_exps.weight", q5_k, 2048, 512);
+        ud.add("blk.1.ffn_up_exps.weight", q5_k, 2048, 512);
+        ud.add("blk.1.ffn_down_exps.weight", q5_k, 512, 2048);
+        ud.add("blk.3.attn_output.weight", q8_0, 4096, 2048);
+        ud.add("blk.3.indexer.k_proj.weight", bf16, 2048, 128);
+        ud.add("blk.1.ple_conv1d.weight", f16, 4, 128);
+        ud.add("blk.40.attn_q.weight", q5_k, 2048, 8192);
+        const auto admitted = strix::qwen_packs::admit_qwen4_ud(ud.info);
+        check(admitted.pack && admitted.pack->id == "qwen4-ud-q4kxl-v1" && admitted.pack->arithmetic == "exact",
+              "UD inventory admitted by the UD declaration");
+        auto ours = ud;
+        for (auto& t : ours.info.tensors)
+            if (t.name == "blk.0.ffn_down_exps.weight") t.ggml_type = q5_1;
+        const auto declined = strix::qwen_packs::admit_qwen4_ud(ours.info);
+        check(!declined.pack && declined.reason.find("blk.0.ffn_down_exps.weight (type 7)") != std::string::npos,
+              "our q4_k mix (Q5_1 down) is not the UD pack");
+        auto head = ud;
+        for (auto& t : head.info.tensors)
+            if (t.name == "output.weight") t.ggml_type = q8_0;
+        check(!strix::qwen_packs::admit_qwen4_ud(head.info).pack, "lm head rule is the head only (attn_output is dense)");
+    }
+    if (failures != 0) {
+        std::fprintf(stderr, "gguf fused rows tests: %d failure(s)\n", failures);
+        return EXIT_FAILURE;
+    }
+    std::printf("gguf fused rows tests: PASS\n");
+    return EXIT_SUCCESS;
+}

@@ -57,10 +57,12 @@ int main() try {
         for (const bool named : {false, true}) {
             RequestedOptions request; request.options.http_serve = http; request.options.context_tokens = context;
             auto config = initialize_prefill_config(request);
-            require(!config.options.qwen_router_bf16, "opt-in is on by default");
+            require(config.options.qwen_router_bf16, "exact default is off");
+            request.environment["STRIX_QWEN_ROUTER_BF16"] = "0";
+            require(!initialize_prefill_config(request).options.qwen_router_bf16, "opt-out ignored");
             request.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
             config = initialize_prefill_config(request);
-            require(config.options.qwen_router_bf16, "opt-in not on");
+            require(config.options.qwen_router_bf16, "explicit on not on");
             const auto json = serve::parse_json(effective_config_json(config));
             require(json.find("qwen_router_bf16")->find("enabled")->as_bool(), "resolver report");
             PrefillRequirements r; r.runtime_payload = 100U; r.device_base = 200U;

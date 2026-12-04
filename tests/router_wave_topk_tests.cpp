@@ -154,7 +154,15 @@ int main() try {
         if (strix::staged_router_one_row_eligible(2560,512,address,0x1000U) ||
             strix::staged_router_one_row_eligible(2560,512,0x2000U,address))
             throw std::runtime_error("one-row staged router accepted a missing or misaligned address");
-    // Steps trait: 2560 -> 20 always; 2048 -> 16 only when opted in; every other width or a bad address -> 0.
+    // Steps trait = hidden / 128: 2560 -> 20 always; 2048 -> 16 by default (steps16 = true, the launcher default),
+    // 0 when opted out (STRIX_ROUTER_STAGED_STEPS16=0); every other width or a bad address -> 0.
+    for (const auto hidden : {std::uint64_t{2048},std::uint64_t{2560}})
+        if (strix::staged_router_one_row_steps(hidden,512,0x2000U,0x1000U,true) != hidden / 128U)
+            throw std::runtime_error("one-row staged router Steps is not hidden / 128");
+    if (strix::staged_router_one_row_steps(2048,512,0x2000U,0x1008U,true) != 0U ||
+        strix::staged_router_one_row_steps(2048,512,0U,0x1000U,true) != 0U ||
+        strix::staged_router_one_row_steps(2048,512,0x2000U,0x1000U,false) != 0U)
+        throw std::runtime_error("one-row staged router 2048 default/opt-out mismatch");
     if (strix::staged_router_one_row_steps(2560,512,0x2000U,0x1000U,false) != 20U ||
         strix::staged_router_one_row_steps(2560,512,0x2000U,0x1000U,true) != 20U ||
         strix::staged_router_one_row_steps(2048,256,0x2000U,0x1000U,true) != 16U ||

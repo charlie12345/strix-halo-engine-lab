@@ -1342,13 +1342,14 @@ ExecutionBufferAddress prepare_parallel_router_workspace(
 // the same ascending fused chain per expert as parallel_moe_route_logits_kernel, so the logits are bit-identical.
 // The parallel form waits one DRAM round trip per 256-feature tile (41 us per 2560 x 512 F32 router in the Qwen
 // Flash decode trace); the staged form keeps 64 KB per block in flight. bf16: the registered BF16 copy of
-// BF16-exact F32 weights (half the bytes, the loaders widen them before LDS), else nullptr. STRIX_ROUTER_STAGED=0: off.
+// BF16-exact F32 weights (half the bytes, the loaders widen them before LDS), else nullptr. STRIX_ROUTER_STAGED=0: off;
+// STRIX_ROUTER_STAGED_STEPS16=0: hidden 2048 keeps the parallel form.
 // Returns false when not eligible (the caller keeps its form).
 template <typename Activation>
 bool launch_staged_router_one_row(const void* hidden, const float* f32, const void* bf16,
     std::uint32_t hidden_size, std::uint32_t expert_count, float* workspace, hipStream_t stream) {
     static const bool staged = strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
-    static const bool steps16 = strix::envcfg::flag("STRIX_ROUTER_STAGED_STEPS16", false);
+    static const bool steps16 = strix::envcfg::flag("STRIX_ROUTER_STAGED_STEPS16", true);
     const auto weights = bf16 ? reinterpret_cast<std::uintptr_t>(bf16) : reinterpret_cast<std::uintptr_t>(f32);
     const auto steps = staged_router_one_row_steps(hidden_size, expert_count,
         reinterpret_cast<std::uintptr_t>(hidden), weights, steps16);

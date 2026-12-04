@@ -577,7 +577,10 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     };
     result.options.early_setup = exact_defaults && request.options.early_setup && enabled("STRIX_QPF2K_EARLY_SETUP");
     result.options.eager_code_load = exact_defaults && request.options.eager_code_load && enabled("STRIX_EAGER_CODE_LOAD");
-    result.options.qwen_router_bf16 = exact_defaults && env_is(result.environment, "STRIX_QWEN_ROUTER_BF16", "1") && enabled("STRIX_Q6P");
+    // Exact BF16 router copy: default on under the exact defaults (the per-tensor bf16_storage_exact check keeps every
+    // coefficient identical, so the logits are bitwise); STRIX_QWEN_ROUTER_BF16=0 opts out, STRIX_Q6P=0 too.
+    result.options.qwen_router_bf16 = exact_defaults && !(result.environment.contains("STRIX_QWEN_ROUTER_BF16") &&
+        result.environment.at("STRIX_QWEN_ROUTER_BF16").starts_with('0')) && enabled("STRIX_Q6P");
     {   // all-on record: the router copy is declined under the baseline, the defaults-off switch and the registry switch
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QWEN_ROUTER_BF16", result.options.qwen_router_bf16,

@@ -571,6 +571,40 @@ void resident_cohort_plan_tests() {
           "resident recount preserves the lazy first slot and screen-plane decision");
 }
 
+// STRIX_HIP_VERIFY_ONE_PASS: C8 at depth K=4 (5-row lane windows, 40 rows) with a 16-row chunk. OFF keeps the
+// chunk-bound placement (16-row passes = 15+15+10); armed, the whole round is one 40-row pass.
+void hip_verify_one_pass_plan() {
+    CohortRowGeometry geometry{.decode_rows = 8U, .short_verify_rows = 16U, .native_verify_rows = 64U,
+        .split_decode_rows = 16U, .slots = 8U, .packed = true, .wide_rows = true, .wide_cohort_enabled = true};
+    const auto off = plan_cohort_rows(geometry, {}, false);
+    check(off.one_pass_rows == 0U && off.mixed_rows(16U, 8U, 5U) == 16U && off.mixed_rows(16U, 8U, 8U) == 16U,
+          "one-pass OFF keeps the chunk-bound mixed rows");
+    const auto pass_rows = off.mixed_rows(16U, 8U, 5U);
+    unsigned passes = 0U;
+    for (unsigned lanes = 8U; lanes != 0U; ++passes) lanes -= std::min(lanes, pass_rows / 5U);
+    check(passes == 3U, "one-pass OFF splits a 40-row round into 15+15+10");
+    geometry.one_pass_verify = true;
+    const auto on = plan_cohort_rows(geometry, {}, false);
+    check(on.decode_pass == off.decode_pass && on.verify_pass == off.verify_pass &&
+              on.mixed_capacity == off.mixed_capacity && on.round_limit == off.round_limit &&
+              on.extend_mixed_to_chunk == off.extend_mixed_to_chunk && on.wide_cohort == off.wide_cohort,
+          "one-pass ON leaves decode and verify placement unchanged");
+    check(on.one_pass_rows == 64U && on.mixed_rows(16U, 8U, 5U) == 40U && on.mixed_rows(16U, 8U, 8U) == 64U &&
+              on.mixed_rows(16U, 1U, 5U) == 0U && on.mixed_rows(512U, 8U, 8U) == 64U,
+          "one-pass ON verifies a 40-row round in ONE pass, capped at 64 rows");
+    check(plan_cohort_rows(geometry, {32U, 0U}, false).mixed_rows(16U, 8U, 5U) == 32U,
+          "one-pass respects the shared token budget");
+    geometry.wide_rows = false;
+    check(plan_cohort_rows(geometry, {}, false).one_pass_rows == 0U, "one-pass needs packed wide rows");
+    geometry.wide_rows = true;
+    geometry.packed = false;
+    check(plan_cohort_rows(geometry, {}, false).one_pass_rows == 0U, "one-pass needs packed decode");
+    geometry.packed = true;
+    geometry.split_decode_rows = 0U;
+    check(plan_cohort_rows(geometry, {}, false).one_pass_rows == 0U, "one-pass binds split (HIP) backends only");
+    check(!hip_verify_one_pass_requested(false), "EXACT never arms one-pass verify");
+}
+
 void hip_decode_pass_widths() {
     constexpr auto replay = strix::exec::CohortProgramPolicy{.widths = strix::exec::CohortWidthMode::exact};
     for (const bool wide : {false, true}) {
@@ -872,6 +906,7 @@ int main() {
     monotone_tests(); limit_tests(); table_tests(); starvation_tests(); snap_tests(); drain_tests();
     plane_slot_tests(); secondary_target_capacity_tests(); wide_reservation_tests(); resident_cohort_plan_tests(); drafting_lane_tests();
     hip_decode_pass_widths();
+    hip_verify_one_pass_plan();
     hip_live_cohort_tiles();
     resident_window_program_budget_tests();
     resident_window_admission_tests();

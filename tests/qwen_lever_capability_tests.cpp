@@ -1,0 +1,292 @@
+// Capability-based qualification of the Qwen decode lever set (strix/qwen_lever_capability.hpp) and its resolver path
+// (apps/hip_decode_options.hpp resolve_capability_profile): a lever is set iff its own startup admission accepts the
+// file; the qualified Flash Next path is unchanged by the switch; CLI and HTTP resolve the same lever set; the A8
+// routed identity is only taken by the explicit fast mode; slot-parallel Q5_1 admission follows the contract envelope.
+#include "../apps/hip_decode_options.hpp"
+
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace strix;
+using namespace strix::decode_cli;
+
+namespace {
+int failures = 0;
+void expect(bool good, const std::string& message) {
+    if (!good) { ++failures; std::cerr << "FAIL: " << message << '\n'; }
+}
+void set_mode(const char* value) {
+#ifdef _WIN32
+    _putenv_s("STRIX_QWEN_LEVER_CAPABILITY", value ? value : "");
+#else
+    if (value) setenv("STRIX_QWEN_LEVER_CAPABILITY", value, 1); else unsetenv("STRIX_QWEN_LEVER_CAPABILITY");
+#endif
+}
+Options parse(std::initializer_list<const char*> args) {
+    std::vector<std::string> storage;
+    for (const auto* arg : args) storage.emplace_back(arg);
+    std::vector<char*> argv;
+    for (auto& arg : storage) argv.push_back(arg.data());
+    return parse_options(static_cast<int>(argv.size()), argv.data());
+}
+
+struct PackTypes {
+    std::uint32_t head = 8U;        // Q8_0 (our q4_k pack); 14 = Q6_K (UD)
+    std::uint32_t hc_down = 8U;
+    std::uint32_t hc_inject = 0U;
+    std::uint32_t gate_up = 12U;    // Q4_K
+    std::uint32_t down = 7U;        // Q5_1 (our q4_k pack); 14 = Q6_K (UD)
+};
+
+std::uint64_t q_bytes(std::uint32_t type, std::uint64_t input, std::uint64_t rows) {
+    switch (type) {
+    case 8U: return input / 32U * 34U * rows;
+    case 7U: return input / 32U * 24U * rows;
+    case 12U: return input / 256U * 144U * rows;
+    case 14U: return input / 256U * 210U * rows;
+    case 0U: return input * 4U * rows;
+    default: return input * rows;
+    }
+}
+
+// The tensors the capability predicates read, laid out like the converter's output for this contract.
+ModelManifest qwen_manifest(const ModelContract& m, const PackTypes& p) {
+    ModelManifest manifest;
+    manifest.architecture = "qwen4exp";
+    std::uint64_t offset = 0;
+    const auto add = [&](std::string name, std::vector<std::uint64_t> dims, std::uint32_t type, TensorRole role,
+                         std::optional<std::uint32_t> layer, std::uint64_t bytes) {
+        ManifestTensor t;
+        t.name = std::move(name);
+        t.dimensions = std::move(dims);
+        t.ggml_type = type;
+        t.byte_size = bytes;
+        t.absolute_offset = offset;
+        t.role = role;
+        t.layer = layer;
+        offset += (bytes + 255U) / 256U * 256U;
+        manifest.tensors.push_back(std::move(t));
+    };
+    const auto width = m.hidden_size * m.hc_count;
+    for (const auto& step : build_serial_decode_execution_plan(m).steps) {
+        if (step.op != SerialOp::attn_hyper_mix && step.op != SerialOp::mlp_hyper_mix &&
+            step.op != SerialOp::final_hyper_mix) continue;
+        const bool final = step.op == SerialOp::final_hyper_mix;
+        const std::string stem = final ? std::string("output_hc_") :
+            "blk." + std::to_string(*step.layer) + (step.op == SerialOp::attn_hyper_mix ? ".hc_attn_" : ".hc_ffn_");
+        const auto layer = final ? std::optional<std::uint32_t>{} : std::optional<std::uint32_t>{*step.layer};
+        add(stem + "up.weight", {m.hc_lowrank, width}, 8U, TensorRole::dense_projection, layer,
+            q_bytes(8U, m.hc_lowrank, width));
+        add(stem + "down.weight", {width, m.hc_lowrank}, p.hc_down, TensorRole::dense_projection, layer,
+            q_bytes(p.hc_down, width, m.hc_lowrank));
+        if (!final)
+            add(stem + "inject.weight", {width, m.hc_count}, p.hc_inject, TensorRole::dense_projection, layer,
+                q_bytes(p.hc_inject, width, m.hc_count));
+    }
+    add("output.weight", {m.hidden_size, m.vocab_size}, p.head, TensorRole::output_head, std::nullopt,
+        q_bytes(p.head, m.hidden_size, m.vocab_size));
+    for (std::uint32_t l = 0; l < m.hidden_layers; ++l) {
+        const auto b = "blk." + std::to_string(l);
+        const auto gu = q_bytes(p.gate_up, m.hidden_size, m.moe_intermediate_size * m.num_experts);
+        add(b + ".ffn_gate_exps.weight", {m.hidden_size, m.moe_intermediate_size, m.num_experts}, p.gate_up,
+            TensorRole::moe_expert, l, gu);
+        add(b + ".ffn_up_exps.weight", {m.hidden_size, m.moe_intermediate_size, m.num_experts}, p.gate_up,
+            TensorRole::moe_expert, l, gu);
+        add(b + ".ffn_down_exps.weight", {m.moe_intermediate_size, m.hidden_size, m.num_experts}, p.down,
+            TensorRole::moe_expert, l, q_bytes(p.down, m.moe_intermediate_size, m.hidden_size * m.num_experts));
+    }
+    manifest.layout_identity = model_manifest_layout_identity(manifest);
+    return manifest;
+}
+
+struct Levers {
+    bool v[24];
+    bool operator==(const Levers& o) const {
+        for (int i = 0; i < 24; ++i) if (v[i] != o.v[i]) return false;
+        return true;
+    }
+};
+Levers levers(const Options& o) {
+    return {{o.parallel_hyper_mix, o.staged_hyper_projections, o.fused_staged_hyper_mix, o.typed_hyper_projection,
+        o.prefetch_typed_hyper_rows, o.prefetch_q8_hyper_output, o.lane_chain_hyper_output, o.parallel_moe_router,
+        o.wave_moe_router_topk, o.deferred_moe_status, o.virtual_q8_lm_head, o.virtual_q8_gdn_input,
+        o.prefetch_q8_gdn_input, o.virtual_q8_gdn_output, o.prefetch_q8_qsa_input, o.prefetch_q8_shared_expert,
+        o.q4k_a8g32_gate_up, o.grouped_exact_q51_down, o.q51_slot_parallel_down, o.batched_moe_activation,
+        o.wave8_q8_gdn_input, o.gdn_islands, o.prepared_eager, o.wave8_q8_lm_head}};
+}
+} // namespace
+
+int main() try {
+    const auto q4 = ModelContract::qwen4_35b_a3b();
+    const auto fn = ModelContract::qwen38_flash_next();
+    expect(q4.validate().empty(), "qwen4 contract validates");
+    const gguf::FileInfo info;
+    const auto q4k = qwen_manifest(q4, PackTypes{});
+    PackTypes ud_types; ud_types.head = 14U; ud_types.down = 14U;
+    const auto ud = qwen_manifest(q4, ud_types);
+
+    // 1. Capability = the levers' own admissions, at the Qwen4 geometry (hidden 2048, hc 4 x rank 256, E 256, K 8).
+    {
+        const auto c = qwen_lever::capability(q4, q4k, info, true);
+        expect(c.hyper_parallel && c.hyper_typed && c.hyper_q8_output, "qwen4 q4_k: hyper chain admitted");
+        expect(c.hyper_lane_chain, "qwen4 q4_k: lane chain admitted (LDS 4 x (34 x 256 + 128) = 35,328 B)");
+        expect(lane_chain_hyper_output_lds(4, 256) == 35328U, "lane chain LDS arithmetic");
+        expect(c.router_parallel && c.router_wave, "qwen4: parallel + wave router admitted (E 256, K 8)");
+        expect(c.lm_head_q8 && c.lm_head_wave8, "qwen4 q4_k: Q8_0 head admitted");
+        expect(c.a8_gate_up && c.a8_q51_down, "qwen4 q4_k: A8 routed set admitted (Q4_K gate/up, Q5_1 down)");
+        // No GDN/QSA/shared tensors in this fixture: their admissions refuse, the capability says so.
+        expect(!c.gdn_input_q8 && !c.gdn_output_q8 && !c.qsa_input_prefetch && !c.shared_expert_prefetch,
+            "absent projections are not admitted");
+        expect(!c.exact_complete() && !c.first_missing.empty(), "first missing lever is reported");
+        const auto r = qwen_lever::receipt(qwen_lever::Mode::exact, c);
+        expect(r.starts_with("qwen lever capability: exact digest ") && r.find(" missing ") != std::string::npos,
+            "startup receipt form: " + r);
+        expect(qwen_lever::capability(q4, q4k, info, true).digest() == c.digest(), "digest is deterministic");
+        expect(!qwen_lever::capability(q4, q4k, info, false).a8_gate_up, "no A8 runtime -> no A8 set");
+    }
+    {
+        const auto c = qwen_lever::capability(q4, ud, info, true);
+        expect(c.hyper_lane_chain && c.router_wave, "qwen4 UD: hyper + router admitted");
+        expect(!c.lm_head_q8 && !c.lm_head_wave8, "qwen4 UD: Q6_K head refused");
+        expect(!c.a8_gate_up && !c.a8_q51_down, "qwen4 UD: Q6_K down refused by the A8 runtime");
+    }
+    {
+        PackTypes bad; bad.hc_down = 14U;
+        const auto c = qwen_lever::capability(q4, qwen_manifest(q4, bad), info, true);
+        expect(c.hyper_parallel && !c.hyper_typed && !c.hyper_q8_output && !c.hyper_lane_chain,
+            "non-Q8_0 hc down: typed chain refused, parallel kept");
+        expect(c.first_missing.starts_with("hc-typed"), "first missing names hc-typed: " + c.first_missing);
+        auto stale = q4k; stale.layout_identity ^= 1U;
+        expect(!qwen_lever::capability(q4, stale, info, true).hyper_parallel, "stale layout identity refused");
+    }
+    expect(qwen_lever::parse_mode(nullptr) == qwen_lever::Mode::off && qwen_lever::parse_mode("0") == qwen_lever::Mode::off &&
+        qwen_lever::parse_mode("exact") == qwen_lever::Mode::exact && qwen_lever::parse_mode("fast") == qwen_lever::Mode::fast,
+        "mode parse");
+    {
+        bool threw = false;
+        try { (void)qwen_lever::parse_mode("turbo"); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "unknown mode refused");
+    }
+
+    // 2. Switch off (default): Qwen4 keeps today's reason and no lever.
+    set_mode(nullptr);
+    {
+        auto o = parse({"decoder", "m", "1"});
+        const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
+        expect(!r.automatic_applied && r.reason == "checkpoint-content-not-qualified" && !o.parallel_hyper_mix &&
+            r.capability_receipt.empty(), "off: qwen4 unchanged (" + r.reason + ")");
+    }
+    // 3. Flash Next qualified content: the switch changes nothing (options, name, reason, context).
+    {
+        const ModelManifest empty_manifest = [] { ModelManifest m; m.architecture = "qwen3next";
+            m.layout_identity = model_manifest_layout_identity(m); return m; }();
+        for (const bool generation : {false, true}) {
+            set_mode(nullptr);
+            auto a = parse({"decoder", "m", "1"});
+            if (generation) { a.tokens.assign(8, 1); a.generate_tokens = 16; }
+            auto b = a;
+            const auto ra = resolve_optimization_profile(a, fn, info, empty_manifest, validated_model_content_identity, true);
+            set_mode("fast");
+            const auto rb = resolve_optimization_profile(b, fn, info, empty_manifest, validated_model_content_identity, true);
+            expect(levers(a) == levers(b) && ra.selected == rb.selected && ra.reason == rb.reason &&
+                a.context_tokens == b.context_tokens && rb.capability_receipt.empty(),
+                "flash next qualified path identical under the switch (" + ra.selected + " / " + rb.selected + ")");
+        }
+    }
+    // 4. exact: every admitted EXACT lever, no A8 set, context left as resolved.
+    set_mode("exact");
+    {
+        auto o = parse({"decoder", "m", "1"});
+        const auto context = o.context_tokens;
+        const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
+        expect(r.automatic_applied && r.selected == "capability-exact-v1" && r.reason == "capability-exact",
+            "exact: selected " + r.selected + " reason " + r.reason);
+        expect(o.parallel_hyper_mix && o.staged_hyper_projections && o.fused_staged_hyper_mix &&
+            o.typed_hyper_projection && o.prefetch_typed_hyper_rows && o.prefetch_q8_hyper_output &&
+            o.lane_chain_hyper_output && o.parallel_moe_router && o.wave_moe_router_topk && o.deferred_moe_status &&
+            o.virtual_q8_lm_head, "exact: admitted levers set");
+        expect(!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down && !o.batched_moe_activation,
+            "exact: A8 routed identity never taken");
+        expect(!o.virtual_q8_gdn_input && !o.virtual_q8_gdn_output && !o.prefetch_q8_qsa_input &&
+            !o.prefetch_q8_shared_expert, "exact: refused levers stay off");
+        expect(o.context_tokens == context, "exact: context not pinned to 8192");
+        expect(!r.capability_receipt.empty(), "exact: receipt present");
+        // The resolved organization passes the existing resolved-option validators.
+        validate_resolved_gdn_islands(o);
+    }
+    // 5. CLI == HTTP: one resolver, same lever set and name (generation request and plain).
+    for (const char* mode : {"exact", "fast"}) {
+        set_mode(mode);
+        for (const bool generation : {false, true}) {
+            auto cli = parse({"decoder", "m", "1"});
+            if (generation) { cli.tokens.assign(8, 1); cli.generate_tokens = 16; }
+            auto http = cli;
+            http.http_serve = true;
+            const auto rc = resolve_optimization_profile(cli, q4, info, q4k, "qwen4-content", true);
+            const auto rh = resolve_optimization_profile(http, q4, info, q4k, "qwen4-content", true);
+            expect(levers(cli) == levers(http) && rc.selected == rh.selected && rc.capability_receipt == rh.capability_receipt,
+                std::string("CLI == HTTP lever set (") + mode + ", " + rc.selected + " / " + rh.selected + ")");
+        }
+    }
+    // 6. fast + ordinary generation: A8 routed set + output organization; islands only with the wave8 GDN pair.
+    set_mode("fast");
+    {
+        auto o = parse({"decoder", "m", "1"});
+        o.tokens.assign(8, 1);
+        o.generate_tokens = 16;
+        const auto r = resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
+        expect(r.selected == "capability-fast-a8-v1-output", "fast generation name: " + r.selected);
+        expect(o.q4k_a8g32_gate_up && o.grouped_exact_q51_down && o.q51_slot_parallel_down && o.batched_moe_activation,
+            "fast: A8 routed set");
+        expect(o.prepared_eager && o.moe_shared_overlap && o.prefetch_q8_lm_head && o.wave8_q8_lm_head,
+            "fast generation: output organization");
+        expect(!o.wave8_q8_gdn_input && !o.wave8_q8_gdn_output && !o.gdn_islands,
+            "no GDN Q8 tensors: no wave8 GDN, no islands");
+        validate_resolved_gdn_islands(o);
+        auto u = parse({"decoder", "m", "1"});
+        (void)resolve_optimization_profile(u, q4, info, ud, "qwen4-ud", true);
+        expect(u.parallel_hyper_mix && !u.q4k_a8g32_gate_up && !u.virtual_q8_lm_head, "fast on UD: no A8, no Q8 head");
+    }
+    // 7. Ranked routing keeps its algorithm on the capability path too.
+    {
+        auto o = parse({"decoder", "m", "1"});
+        o.ranked_moe_router_topk = true;
+        (void)resolve_optimization_profile(o, q4, info, q4k, "qwen4-content", true);
+        expect(!o.wave_moe_router_topk, "ranked router keeps ranked");
+    }
+    set_mode(nullptr);
+
+    // 8. Slot-parallel Q5_1 admission: contract envelope for other contracts, Flash Next layer map unchanged.
+    {
+        moe_q4k_a8::RuntimeLayerClassification uniform;
+        for (std::uint32_t l = 0; l < q4.hidden_layers; ++l) {
+            uniform.quantized_layers.push_back(l);
+            uniform.q4k_with_q51_down_layers.push_back(l);
+        }
+        bool ok = true;
+        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, uniform); } catch (const std::exception&) { ok = false; }
+        expect(ok, "qwen4 uniform Q5_1 pack admitted for slot-parallel");
+        auto partial = uniform;
+        partial.q4k_with_q51_down_layers.pop_back();
+        bool threw = false;
+        try { moe_q4k_a8::validate_slot_parallel_manifest(q4, partial); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "qwen4 mixed down types refused");
+        auto wide = q4;
+        wide.num_experts_per_token = 12;
+        threw = false;
+        try { moe_q4k_a8::validate_slot_parallel_manifest(wide, uniform); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "K > 10 refused");
+        threw = false;
+        try { moe_q4k_a8::validate_slot_parallel_manifest(fn, uniform); } catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "flash next keeps its canonical layer map");
+    }
+
+    if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
+    std::cout << "qwen lever capability tests PASS\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "exception: " << e.what() << '\n';
+    return 1;
+}

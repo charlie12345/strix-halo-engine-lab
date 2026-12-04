@@ -1871,6 +1871,8 @@ static int run_decode_entry(
     }
     auto optimization_profile = effective.organization;
     const auto base_optimization_profile = optimization_profile.selected;
+    if (!optimization_profile.capability_receipt.empty())
+        std::cerr << optimization_profile.capability_receipt << " selected " << optimization_profile.selected << "\n";
     strix::decode_cli::apply_numerical_profile(options, model, manifest,
         admitted_content, has_auto_a8_runtime, optimization_profile);
     strix::decode_cli::apply_model_copy_profile(options, optimization_profile);
@@ -1965,6 +1967,8 @@ static int run_decode_entry(
         "  \"numerical_profile_pair_identity\": " +
         std::to_string(strix::numerical_profile_pair_identity(strix::decode_cli::numerical_profile_pair(options))) + ",\n" +
         "  \"optimization_profile_reason\": \"" + optimization_profile.reason + "\",\n" +
+        (optimization_profile.capability_receipt.empty() ? std::string{} :
+            "  \"optimization_profile_capability\": \"" + strix::decode_cli::json_safe_receipt(optimization_profile.capability_receipt) + "\",\n") +
         "  \"optimization_profile_automatic_applied\": " +
         (optimization_profile.automatic_applied ? "true" : "false") + ",\n" + ple_cpu_helper_receipt;
     if (!qsa_output_plans->empty())

@@ -1,0 +1,234 @@
+#pragma once
+
+// Capability of a Qwen-family checkpoint for the decode lever set, from its described contract and its tensor types.
+// Backend-neutral: every predicate is the existing whole-model admission of that lever (the same function the decode
+// startup runs before residency), so a lever is admitted here exactly when its startup admission would accept the file.
+// EXACT levers are bitwise the lever-off arithmetic (each has a device test against its off path); the A8 routed set is
+// a separate numerical identity (int8 activations) and is reported apart so that only an explicit FAST request uses it.
+
+#include "strix/gdn_output_admission.hpp"
+#include "strix/hip_model_residency.hpp"
+#include "strix/lane_chain_hyper_output.hpp"
+#include "strix/model_contract.hpp"
+#include "strix/model_manifest.hpp"
+#include "strix/moe_q4k_a8_runtime.hpp"
+#include "strix/q8_projection_manifest.hpp"
+#include "strix/qsa_input_prefetch.hpp"
+#include "strix/shared_expert_prefetch.hpp"
+#include "strix/wave_router_contract.hpp"
+
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace strix::qwen_lever {
+
+enum class Mode : std::uint8_t { off, exact, fast };
+
+// STRIX_QWEN_LEVER_CAPABILITY: unset/0 = off (only the qualified Flash Next content gets the automatic profile),
+// exact = capability-admitted EXACT levers for any described Qwen contract, fast = exact + the A8 routed set.
+[[nodiscard]] inline Mode parse_mode(const char* value) {
+    if (value == nullptr) return Mode::off;
+    const std::string_view v(value);
+    if (v.empty() || v == "0" || v == "off") return Mode::off;
+    if (v == "exact" || v == "1") return Mode::exact;
+    if (v == "fast") return Mode::fast;
+    throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast");
+}
+[[nodiscard]] constexpr std::string_view mode_name(Mode m) noexcept {
+    return m == Mode::exact ? "exact" : m == Mode::fast ? "fast" : "off";
+}
+
+struct Capability {
+    // EXACT hyper-connection chain (parallel -> staged -> fused -> typed -> prefetch rows -> Q8 output -> lane chain).
+    bool hyper_parallel = false;       // parallel + staged + fused projections: runtime hc/rank/hidden
+    bool hyper_typed = false;          // typed projection + typed row prefetch: Q8_0 down, F32 inject
+    bool hyper_q8_output = false;      // Q8_0 up, rank % 32
+    bool hyper_lane_chain = false;     // >= 1 lane-chain eligible mixer
+    // EXACT router.
+    bool router_parallel = false;
+    bool router_wave = false;          // no expert groups / selection bias, E <= 512, K <= 32
+    // EXACT Q8 projection views.
+    bool lm_head_q8 = false;           // virtual Q8 head (single Q8_0 head)
+    bool lm_head_wave8 = false;        // prefetch + wave8 head
+    bool gdn_input_q8 = false;         // virtual + prefetch GDN input
+    bool gdn_input_wave8 = false;
+    bool gdn_output_q8 = false;
+    bool gdn_output_wave8 = false;
+    bool qsa_input_prefetch = false;
+    bool qsa_output_wave8 = false;
+    bool shared_expert_prefetch = false;
+    // A8 routed identity (FAST unless the content is the qualified one): Q4_K gate/up A8, grouped exact Q5_1 down,
+    // slot-parallel Q5_1 down, batched activation.
+    bool a8_gate_up = false;
+    bool a8_q51_down = false;
+    std::string first_missing;         // first lever the file cannot take, with the admission's reason
+
+    [[nodiscard]] bool exact_complete() const noexcept {
+        return hyper_parallel && hyper_typed && hyper_q8_output && hyper_lane_chain && router_parallel && router_wave &&
+            lm_head_q8 && lm_head_wave8 && gdn_input_q8 && gdn_input_wave8 && gdn_output_q8 && gdn_output_wave8 &&
+            qsa_input_prefetch && qsa_output_wave8 && shared_expert_prefetch;
+    }
+    // Stable digest of the admitted set (both pair ranks must print the same one).
+    [[nodiscard]] std::uint32_t digest() const noexcept {
+        const bool bits[] = {hyper_parallel, hyper_typed, hyper_q8_output, hyper_lane_chain, router_parallel,
+            router_wave, lm_head_q8, lm_head_wave8, gdn_input_q8, gdn_input_wave8, gdn_output_q8, gdn_output_wave8,
+            qsa_input_prefetch, qsa_output_wave8, shared_expert_prefetch, a8_gate_up, a8_q51_down};
+        std::uint32_t d = 0;
+        for (std::uint32_t i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) d |= (bits[i] ? 1U : 0U) << i;
+        return d;
+    }
+    [[nodiscard]] std::string admitted_list() const {
+        std::string s;
+        const auto add = [&](bool on, const char* name) { if (on) { if (!s.empty()) s += ','; s += name; } };
+        add(hyper_parallel, "hc-parallel"); add(hyper_typed, "hc-typed"); add(hyper_q8_output, "hc-q8-output");
+        add(hyper_lane_chain, "hc-lane-chain"); add(router_parallel, "router-parallel"); add(router_wave, "router-wave");
+        add(lm_head_q8, "head-q8"); add(lm_head_wave8, "head-wave8"); add(gdn_input_q8, "gdn-in-q8");
+        add(gdn_input_wave8, "gdn-in-wave8"); add(gdn_output_q8, "gdn-out-q8"); add(gdn_output_wave8, "gdn-out-wave8");
+        add(qsa_input_prefetch, "qsa-in-prefetch"); add(qsa_output_wave8, "qsa-out-wave8");
+        add(shared_expert_prefetch, "shared-prefetch"); add(a8_gate_up, "a8-gate-up"); add(a8_q51_down, "a8-q51-down");
+        return s.empty() ? std::string("none") : s;
+    }
+};
+
+namespace detail {
+template <typename F>
+bool admits(F&& admission, std::string& first_missing, const char* lever) {
+    try {
+        admission();
+        return true;
+    } catch (const std::exception& e) {
+        if (first_missing.empty()) first_missing = std::string(lever) + ": " + e.what();
+        return false;
+    }
+}
+inline bool hc_tensor(std::string_view name, std::string_view kind) {
+    // blk.N.hc_{attn,ffn}_<kind>.weight and output_hc_<kind>.weight (the final mixer has no injection).
+    const std::string attn = "hc_attn_" + std::string(kind) + ".", ffn = "hc_ffn_" + std::string(kind) + ".";
+    return name.find(attn) != std::string_view::npos || name.find(ffn) != std::string_view::npos ||
+        name.starts_with("output_hc_" + std::string(kind) + ".");
+}
+} // namespace detail
+
+// Trunk tensors only: the MTP layer (layer >= hidden_layers) has its own sidecar admission.
+[[nodiscard]] inline Capability capability(const ModelContract& model, const ModelManifest& manifest,
+    const gguf::FileInfo& info, bool has_a8_runtime) {
+    Capability c;
+    auto& miss = c.first_missing;
+    if (const auto error = model.validate(); !error.empty()) {
+        miss = "contract: " + error;
+        return c;
+    }
+    if (!manifest.layout_identity || model_manifest_layout_identity(manifest) != manifest.layout_identity) {
+        miss = "manifest: layout identity";
+        return c;
+    }
+    const auto trunk = [&](const ManifestTensor& t) { return !t.layer || *t.layer < model.hidden_layers; };
+    // Hyper-connection chain: the launcher's bounds (hc <= 8, rank <= 512) and per-tensor formats.
+    c.hyper_parallel = detail::admits([&] {
+        if (model.hc_count < 2 || model.hc_count > 8 || model.hc_lowrank == 0 || model.hc_lowrank > 512 ||
+            model.hidden_size % 32U)
+            throw std::invalid_argument("hc count 2..8, rank 1..512, hidden % 32");
+    }, miss, "hc-parallel");
+    c.hyper_typed = c.hyper_parallel && detail::admits([&] {
+        std::uint32_t downs = 0;
+        for (const auto& t : manifest.tensors) {
+            if (!trunk(t)) continue;
+            if (detail::hc_tensor(t.name, "down")) {
+                ++downs;
+                if (t.ggml_type != 8U) throw std::invalid_argument("hc down " + t.name + " is not Q8_0");
+            }
+            if (detail::hc_tensor(t.name, "inject") && t.ggml_type != 0U)
+                throw std::invalid_argument("hc inject " + t.name + " is not F32");
+        }
+        if (downs == 0) throw std::invalid_argument("no hc down tensor");
+    }, miss, "hc-typed");
+    c.hyper_q8_output = c.hyper_typed && detail::admits([&] {
+        if (model.hc_lowrank % 32U) throw std::invalid_argument("hc rank % 32");
+        for (const auto& t : manifest.tensors)
+            if (trunk(t) && detail::hc_tensor(t.name, "up") && t.ggml_type != 8U)
+                throw std::invalid_argument("hc up " + t.name + " is not Q8_0");
+    }, miss, "hc-q8-output");
+    c.hyper_lane_chain = c.hyper_q8_output && detail::admits([&] {
+        HipModelResidencyPolicy policy;  // registered file mapping: the only residency the automatic profile admits
+        (void)lane_chain_hyper_output_steps(model, manifest, policy);
+    }, miss, "hc-lane-chain");
+    // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
+    c.router_parallel = detail::admits([&] {
+        if (model.num_experts == 0 || model.num_experts > 512 || model.num_experts_per_token == 0 ||
+            model.num_experts_per_token > 16 || model.num_experts_per_token > model.num_experts)
+            throw std::invalid_argument("parallel router E 1..512, K 1..16");
+    }, miss, "router-parallel");
+    c.router_wave = c.router_parallel && detail::admits([&] {
+        validate_wave_router_model_inputs(info);
+        validate_wave_router_manifest(manifest);
+        validate_wave_router_selection_contract(model.num_experts, model.num_experts_per_token, true, false);
+    }, miss, "router-wave");
+    // Q8 projection views: the startup admissions of hip_decode_token_main (single Q8_0 head; >= 1 Q8_0 GDN input).
+    c.lm_head_q8 = detail::admits([&] {
+        std::uint32_t heads = 0;
+        for (const auto& t : manifest.tensors) {
+            if (t.role != TensorRole::output_head) continue;
+            ++heads;
+            if (t.ggml_type != 8U || model.hidden_size % 32U) throw std::invalid_argument("output head is not aligned Q8_0");
+        }
+        if (heads != 1U) throw std::invalid_argument("not exactly one output head");
+    }, miss, "head-q8");
+    c.lm_head_wave8 = c.lm_head_q8 && detail::admits([&] {
+        (void)q8_projection_organization::build_manifest_plan(model, manifest, true, false, false, false);
+    }, miss, "head-wave8");
+    c.gdn_input_q8 = detail::admits([&] {
+        if (model.full_attention_interval == 0U || model.hidden_size % 32U)
+            throw std::invalid_argument("GDN interval / hidden alignment");
+        for (const auto& t : manifest.tensors)
+            if (t.role == TensorRole::attention_projection && t.layer && trunk(t) &&
+                ((*t.layer + 1U) % model.full_attention_interval) != 0U && t.ggml_type == 8U &&
+                (t.name.ends_with(".attn_qkv.weight") || t.name.ends_with(".attn_gate.weight")))
+                return;
+        throw std::invalid_argument("no Q8_0 GDN input projection");
+    }, miss, "gdn-in-q8");
+    c.gdn_input_wave8 = c.gdn_input_q8 && detail::admits([&] {
+        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, true, false, false);
+    }, miss, "gdn-in-wave8");
+    c.gdn_output_q8 = detail::admits([&] { validate_virtual_q8_gdn_output_manifest(model, manifest); },
+        miss, "gdn-out-q8");
+    c.gdn_output_wave8 = c.gdn_output_q8 && detail::admits([&] {
+        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, true, false);
+    }, miss, "gdn-out-wave8");
+    c.qsa_input_prefetch = detail::admits([&] { (void)qsa_input_prefetch::build_plan(model, manifest); },
+        miss, "qsa-in-prefetch");
+    c.qsa_output_wave8 = detail::admits([&] {
+        (void)q8_projection_organization::build_manifest_plan(model, manifest, false, false, false, true);
+    }, miss, "qsa-out-wave8");
+    c.shared_expert_prefetch = detail::admits([&] { (void)shared_expert_prefetch::build_plan(model, manifest); },
+        miss, "shared-prefetch");
+    // A8 routed identity: the runtime's own classification (paired Q4_K/Q5_K gate/up, >= 1 Q4_K layer, H/I/E/K
+    // envelope), then the grouped Q5_1 down needs >= 1 Q4_K layer with Q5_1 down and the slot-parallel admission.
+    if (has_a8_runtime) {
+        std::string a8_miss;
+        moe_q4k_a8::RuntimeLayerClassification layers;
+        c.a8_gate_up = detail::admits([&] { layers = moe_q4k_a8::classify_runtime_manifest(model, manifest); },
+            a8_miss, "a8-gate-up");
+        c.a8_q51_down = c.a8_gate_up && detail::admits([&] {
+            if (layers.q4k_with_q51_down_layers.empty()) throw std::invalid_argument("no Q4_K layer with Q5_1 down");
+            moe_q4k_a8::validate_slot_parallel_manifest(model, layers);
+        }, a8_miss, "a8-q51-down");
+        if (miss.empty()) miss = a8_miss;
+    } else if (miss.empty()) {
+        miss = "a8-gate-up: build lacks the Q4K A8 runtime";
+    }
+    return c;
+}
+
+[[nodiscard]] inline std::string receipt(Mode mode, const Capability& c) {
+    char digest[16];
+    static constexpr char hex[] = "0123456789abcdef";
+    const auto d = c.digest();
+    for (int i = 0; i < 8; ++i) digest[i] = hex[(d >> (28 - 4 * i)) & 0xFU];
+    digest[8] = '\0';
+    return "qwen lever capability: " + std::string(mode_name(mode)) + " digest " + digest + " admitted " +
+        c.admitted_list() + " missing " + (c.first_missing.empty() ? std::string("none") : c.first_missing);
+}
+
+} // namespace strix::qwen_lever

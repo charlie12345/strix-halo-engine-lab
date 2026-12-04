@@ -1348,20 +1348,29 @@ template <typename Activation>
 bool launch_staged_router_one_row(const void* hidden, const float* f32, const void* bf16,
     std::uint32_t hidden_size, std::uint32_t expert_count, float* workspace, hipStream_t stream) {
     static const bool staged = strix::envcfg::flag("STRIX_ROUTER_STAGED", true);
+    static const bool steps16 = strix::envcfg::flag("STRIX_ROUTER_STAGED_STEPS16", false);
     const auto weights = bf16 ? reinterpret_cast<std::uintptr_t>(bf16) : reinterpret_cast<std::uintptr_t>(f32);
-    if (!staged || workspace == nullptr || !staged_router_one_row_eligible(hidden_size, expert_count,
-            reinterpret_cast<std::uintptr_t>(hidden), weights))
+    const auto steps = staged_router_one_row_steps(hidden_size, expert_count,
+        reinterpret_cast<std::uintptr_t>(hidden), weights, steps16);
+    if (!staged || workspace == nullptr || steps == 0U)
         return false;
     RouterRowsArgs args{};
     args.hidden[0] = hidden;
     args.workspace[0] = workspace;
     constexpr std::uint32_t experts = 16U, loaders = 8U;
     const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U>() + loaders));
-    if (bf16)
+    // Steps is the trait of the one staged kernel (20 x 128 = 2560, 16 x 128 = 2048 features); same chain order.
+    if (steps == 20U && bf16)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, true, experts, true>),
             grid, block, 0, stream, args, bf16, expert_count);
-    else
+    else if (steps == 20U)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, false, experts, true>),
+            grid, block, 0, stream, args, f32, expert_count);
+    else if (bf16)
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 16U, loaders, true, experts, true>),
+            grid, block, 0, stream, args, bf16, expert_count);
+    else
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 16U, loaders, false, experts, true>),
             grid, block, 0, stream, args, f32, expert_count);
     return true;
 }

@@ -61,6 +61,7 @@
 #include <string_view>
 #include <vector>
 #include <utility>
+#include "strix/qwen_lever_capability.hpp"
 
 namespace strix::decode_cli {
 inline std::uint64_t parse_u64(
@@ -135,6 +136,8 @@ struct OptimizationProfileResolution {
     std::string selected = "manual";
     std::string reason = "not-resolved";
     bool automatic_applied = false;
+    // Startup receipt of the capability path (strix/qwen_lever_capability.hpp); empty on the qualified Flash Next path.
+    std::string capability_receipt;
 };
 // Local, externally pinned MTP assets and independent replay evidence are
 // mandatory. None of these fields is an execution/qualification override.
@@ -4267,6 +4270,89 @@ inline Options parse_options(
 inline constexpr std::string_view validated_model_content_identity =
     "3726d6f0d9ba30b9d655ba303595118941baeca5e6945fc8785f938e0f5455e4";
 
+// Concurrent submission is an ordinary CPU-output generation default only (one predicate for every profile path).
+// Explicit options are never disabled to make a request eligible. The caller excludes diagnostic target-input export,
+// which is not in Options.
+inline bool ordinary_cpu_generation(const Options& options, bool permit_generation_defaults) {
+    return permit_generation_defaults && options.generate_tokens && !options.tokens.empty() &&
+        !options.mtp.enabled && options.serving_prefix_files.empty() && !options.prompt_lookup && !options.known_prefix_window &&
+        !options.prefix_cache_roundtrip && options.raw_recording_path.empty() && !options.gpu_greedy_token &&
+        options.logprob_token_ids.empty() && !options.device_queue_trace && !options.moe_token_cost_policy && !options.ranked_moe_router_topk &&
+        options.offline_tuning_cache_path.empty() && options.offline_compile_provenance_path.empty() &&
+        options.gdn_recurrent_layout == HipGdnRecurrentLayout::baseline &&
+        options.gdn_recurrent_storage == GdnRecurrentStorage::key_value &&
+        !options.qsa_hierarchical_selection && options.qsa_gqa_heads_per_block == 1 &&
+        !options.prefetch_hc_projection_next_tile && !options.prefetch_q8_lm_head && !options.wave8_q8_lm_head &&
+        !options.wave8_q8_qsa_output;
+}
+
+// A receipt string inside a JSON string field: admission reasons are free text.
+inline std::string json_safe_receipt(std::string text) {
+    for (auto& c : text)
+        if (c == '"' || c == '\\' || static_cast<unsigned char>(c) < 0x20U) c = '\'';
+    return text;
+}
+
+// Capability path (STRIX_QWEN_LEVER_CAPABILITY=exact|fast) for a described Qwen contract other than the qualified
+// Flash Next content: every lever whose own startup admission accepts this file (strix/qwen_lever_capability.hpp).
+// exact: only levers that are bitwise the lever-off arithmetic, so the ids equal the generic route. fast: adds the A8
+// routed set (int8 activations: a FAST numerical identity, gate v2 before any default). Context is left as resolved:
+// the 8,192 pin is the measured Flash Next contract, not a lever prerequisite. The same function serves the CLI, the
+// HTTP server and both pair ranks (one resolver, no caller-specific input).
+inline OptimizationProfileResolution resolve_capability_profile(
+    Options& options, const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
+    qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
+    OptimizationProfileResolution result;
+    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime);
+    result.capability_receipt = qwen_lever::receipt(mode, cap);
+    if (!cap.hyper_parallel || !cap.router_parallel) {
+        result.reason = "capability-not-admitted";
+        return result;
+    }
+    const bool fast = mode == qwen_lever::Mode::fast;
+    const bool a8 = fast && cap.a8_gate_up;
+    const bool a8_down = a8 && cap.a8_q51_down;
+    options.parallel_hyper_mix = true;
+    options.staged_hyper_projections = true;
+    options.fused_staged_hyper_mix = true;
+    options.typed_hyper_projection = cap.hyper_typed;
+    options.prefetch_typed_hyper_rows = cap.hyper_typed;
+    options.prefetch_q8_hyper_output = cap.hyper_q8_output;
+    options.lane_chain_hyper_output = cap.hyper_lane_chain;
+    options.parallel_moe_router = true;
+    options.deferred_moe_status = true;
+    if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;
+    options.virtual_q8_lm_head = cap.lm_head_q8;
+    options.virtual_q8_gdn_input = cap.gdn_input_q8;
+    options.prefetch_q8_gdn_input = cap.gdn_input_q8;
+    options.virtual_q8_gdn_output = cap.gdn_output_q8;
+    options.prefetch_q8_qsa_input = cap.qsa_input_prefetch;
+    options.prefetch_q8_shared_expert = cap.shared_expert_prefetch;
+    options.q4k_a8g32_gate_up = a8;
+    options.grouped_exact_q51_down = a8_down;
+    result.automatic_applied = true;
+    const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
+    result.selected = base;
+    result.reason = std::string("capability-") + std::string(qwen_lever::mode_name(mode));
+    if (ordinary_cpu_generation(options, permit_generation_defaults)) {
+        options.q51_slot_parallel_down = a8_down;
+        options.batched_moe_activation = a8;
+        const bool wave8_gdn = cap.gdn_input_wave8 && cap.gdn_output_wave8;  // islands need the pair
+        options.wave8_q8_gdn_input = wave8_gdn;
+        options.wave8_q8_gdn_output = wave8_gdn;
+        options.gdn_islands = wave8_gdn && cap.gdn_input_q8 && cap.gdn_output_q8 &&
+            !numerical_profile_dense_a8(options.numerical_profile);
+        options.prepared_eager = true;
+        options.moe_shared_overlap = true;
+        options.prefetch_q8_lm_head = cap.lm_head_wave8;
+        options.wave8_q8_lm_head = cap.lm_head_wave8;
+        options.wave8_q8_qsa_output = cap.qsa_output_wave8;
+        result.selected = base + "-output";
+        result.reason += "-ordinary-cpu-generation";
+    }
+    return result;
+}
+
 inline OptimizationProfileResolution resolve_optimization_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info,
     const ModelManifest& manifest, std::string_view content_identity,
@@ -4290,11 +4376,18 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         return fallback("residency-not-qualified");
     if (!options.reference_path.empty())
         return fallback("explicit-replay-reference");
-    if (!has_q4k_a8_runtime)
-        return fallback("a8-runtime-not-built");
     // STRIX_GSQ_Q20_A8=1: the operator admits a GSQ-RCO file (or a GSQ/production composite) to the same
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
     const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    // Every other described Qwen contract takes the capability path when STRIX_QWEN_LEVER_CAPABILITY asks for it
+    // (default off: the reasons below stay exactly as before). The qualified Flash Next content never enters it.
+    if (const auto lever_mode = qwen_lever::parse_mode(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
+        lever_mode != qwen_lever::Mode::off && !(model.is_qwen38_flash_next() &&
+            (content_identity == validated_model_content_identity || (gsq_admit && std::string_view(gsq_admit) == "1"))))
+        return resolve_capability_profile(options, model, info, manifest, lever_mode, has_q4k_a8_runtime,
+            permit_generation_defaults);
+    if (!has_q4k_a8_runtime)
+        return fallback("a8-runtime-not-built");
     if (content_identity != validated_model_content_identity && !(gsq_admit && std::string_view(gsq_admit) == "1"))
         return fallback("checkpoint-content-not-qualified");
     if (options.context_explicit && options.context_tokens != 8192 && !options.unqualified_context)
@@ -4351,21 +4444,8 @@ inline OptimizationProfileResolution resolve_optimization_profile(
     result.selected = options.ranked_moe_router_topk ? "canonical-a8-ranked-qsa-hc-shared-deferred-v3" :
                                                     "canonical-a8-wave-qsa-hc-shared-deferred-v3";
     result.reason = options.ranked_moe_router_topk ? "explicit-ranked-router" : "qualified-checkpoint";
-    // Concurrent submission is an ordinary CPU-output generation default only. Keep the existing
-    // v3 policy for other controllers/intents or additional numerical choices;
-    // explicit options are never disabled to make a request eligible. The
-    // caller excludes diagnostic target-input export, which is not in Options.
-    const bool concurrency_generation = permit_generation_defaults && options.generate_tokens && !options.tokens.empty() &&
-        !options.mtp.enabled && options.serving_prefix_files.empty() && !options.prompt_lookup && !options.known_prefix_window &&
-        !options.prefix_cache_roundtrip && options.raw_recording_path.empty() && !options.gpu_greedy_token &&
-        options.logprob_token_ids.empty() && !options.device_queue_trace && !options.moe_token_cost_policy && !options.ranked_moe_router_topk &&
-        options.offline_tuning_cache_path.empty() && options.offline_compile_provenance_path.empty() &&
-        options.gdn_recurrent_layout == HipGdnRecurrentLayout::baseline &&
-        options.gdn_recurrent_storage == GdnRecurrentStorage::key_value &&
-        !options.qsa_hierarchical_selection && options.qsa_gqa_heads_per_block == 1 &&
-        !options.prefetch_hc_projection_next_tile && !options.prefetch_q8_lm_head && !options.wave8_q8_lm_head &&
-        !options.wave8_q8_qsa_output;
-    if (concurrency_generation) {
+    // Keep the existing v3 policy for other controllers/intents or additional numerical choices.
+    if (ordinary_cpu_generation(options, permit_generation_defaults)) {
         options.q51_slot_parallel_down = true;
         options.batched_moe_activation = true;
         options.wave8_q8_gdn_input = true;

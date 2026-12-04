@@ -103,10 +103,8 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
         }
         std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
                                                 serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
-                  << '
-';
-        if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '
-';
+                  << '\n';
+        if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
         if (decision.grouped) bound_grouped = grouped;
     }
 #else

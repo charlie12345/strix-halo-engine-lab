@@ -223,6 +223,15 @@ int main() {
                 [](bool, std::size_t, std::uint64_t, std::span<std::byte>) {});
         } catch (const std::runtime_error&) { bad_ack = true; }
         if (!bad_ack) throw std::runtime_error("bad ACK accepted");
+        {   // Terminal slot = model depth (Qwen4-35B-A3B: 40): a non-logits part in that slot is refused before transport.
+            const std::vector<strix::qwen_pp::StatePart> shared{{40U, 7U, 64U}};
+            bool refused = false;
+            try {
+                handoff(true, shared, 1U, 0U, 19U, [](std::span<const std::byte>) {}, [](std::span<std::byte>) {},
+                    [](bool, std::size_t, std::uint64_t, std::span<std::byte>) {}, 40U);
+            } catch (const std::invalid_argument&) { refused = true; }
+            if (!refused) throw std::runtime_error("terminal slot 40 accepted a shared state part");
+        }
         test_mtp_handoff(32768U);
         test_mtp_handoff(131072U);
         std::cout << "pair handoff MTP framing PASS: tap, cache rows, frontier, identity, corruption, completion\n";

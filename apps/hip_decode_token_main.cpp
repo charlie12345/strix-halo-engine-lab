@@ -3608,6 +3608,10 @@ static int run_decode_entry(
     std::uint64_t pair_bucket = 0;
     std::optional<strix::qwen_pp::LayerCosts> pair_cost_bucket;
     strix::qwen_pp::PromptRoute pair_prompt_route;
+    // Pair geometry of the model contract (decoder depth, seam row of hidden x HC streams); Flash Next = 48 x 2560 x 4.
+    strix::qwen_pp::PairGeometry pair_geometry;
+    if (strix::qwen_pp::pipe_enabled())
+        pair_geometry = strix::qwen_pp::PairGeometry::of(model.hidden_layers, model.hidden_size, model.hc_count);
     const char* pair_cut_env = std::getenv("STRIX_QWEN_PF_PIPE_CUT");
     const char* pair_cost_env = std::getenv("STRIX_QWEN_PF_PIPE_COSTS");
     // PR-3 stage emulation: the pair chunk (STRIX_QWEN_PF_PIPE_CHUNK) is the tile, as the pair route sets it.
@@ -3616,7 +3620,7 @@ static int run_decode_entry(
             options.known_prefix_prefill_rows = static_cast<std::uint32_t>(std::strtoul(emulate_chunk, nullptr, 10));
     if (strix::qwen_pp::pipe_enabled()) {
         strix::qwen_pp::LegalCuts pair_legal{};
-        for (std::uint32_t pair_layer = 1; pair_layer < 48U; ++pair_layer) {
+        for (std::uint32_t pair_layer = 1; pair_layer < pair_geometry.layers; ++pair_layer) {
             const auto pair_first = std::find_if(compiled.execution.steps.begin(), compiled.execution.steps.end(),
                 [&](const auto& pair_step) { return pair_step.layer == pair_layer; });
             const bool pair_inject = std::any_of(compiled.execution.steps.begin(), compiled.execution.steps.end(),
@@ -3625,17 +3629,17 @@ static int run_decode_entry(
                 pair_first->op == strix::SerialOp::attn_hyper_mix && pair_inject;
         }
         const auto pair_legal_half = strix::qwen_pp::legal_cuts(compiled.execution.steps,
-            strix::SerialOp::mlp_hyper_mix, strix::SerialOp::mlp_inject, false);
+            strix::SerialOp::mlp_hyper_mix, strix::SerialOp::mlp_inject, false, pair_geometry.layers);
         if (pair_cost_env) {
-            const auto pair_costs = strix::qwen_pp::load_costs(pair_cost_env, options.tokens.size());
+            const auto pair_costs = strix::qwen_pp::load_costs(pair_cost_env, options.tokens.size(), pair_geometry.layers);
             pair_bucket = pair_costs.context;
             pair_cost_bucket = pair_costs;
             pair_prediction = pair_cut_env ? strix::qwen_pp::predict_cut(pair_costs,
-                strix::qwen_pp::parse_stage_cut(pair_cut_env, pair_legal, pair_legal_half)) :
+                strix::qwen_pp::parse_stage_cut(pair_cut_env, pair_legal, pair_legal_half, pair_geometry)) :
                 strix::qwen_pp::choose_cut(pair_costs, pair_legal, pair_legal_half, strix::pair::chain::process_stage_cost_scale());
         } else {
             const auto pair_cut = strix::qwen_pp::resolve_stage_cut(pair_cut_env, pair_legal, pair_legal_half,
-                pair_policy->half_cut.on);
+                pair_policy->half_cut.on, pair_geometry);
             pair_prediction.cut = pair_cut.layer;
             pair_prediction.half = pair_cut.half;
         }
@@ -5949,6 +5953,7 @@ static int run_decode_entry(
         std::optional<std::vector<float>> pair_decode_logits;
         // Canonical state resolvers include all retained KV/index capacity; no
         // assumption about token-major packing or inactive padding is needed.
+        const auto pair_model_layers = static_cast<std::uint32_t>(model.hidden_layers);
         const auto pair_state_views = [&](std::uint32_t begin, std::uint32_t end) {
             std::vector<std::pair<strix::qwen_pp::StatePart, strix::SessionStateAddress>> views;
             for (std::uint32_t layer = begin; layer < end; ++layer) {
@@ -5970,7 +5975,7 @@ static int run_decode_entry(
             if (begin == 0U) {
                 const auto shared = strix::resolve_session_state(state_layout, memory.state(),
                     strix::SessionStateComponent::ple_convolution);
-                views.push_back({{48U, static_cast<std::uint32_t>(strix::SessionStateComponent::ple_convolution), shared.bytes}, shared});
+                views.push_back({{pair_model_layers, static_cast<std::uint32_t>(strix::SessionStateComponent::ple_convolution), shared.bytes}, shared});
             }
             return views;
         };
@@ -6009,9 +6014,9 @@ static int run_decode_entry(
                 throw std::invalid_argument("stage emulation requires the 48-layer tiled model and a prompt");
             strix::pair::StageMap emulate_map;
             if (const char* map_text = strix::envcfg::text("STRIX_PAIR_STAGE_MAP"); map_text && *map_text && emulate_v)
-                emulate_map = strix::pair::StageMap::parse(map_text, 48U);
-            else if (emulate_v) emulate_map = strix::qwen_pp::even_map(emulate_v, 48U);
-            else emulate_map.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(48U)};
+                emulate_map = strix::pair::StageMap::parse(map_text, pair_model_layers);
+            else if (emulate_v) emulate_map = strix::qwen_pp::even_map(emulate_v, pair_model_layers);
+            else emulate_map.cuts = {strix::pair::StageCut(0U), strix::pair::StageCut(pair_model_layers)};
             const auto emulate_stages = emulate_map.stages();
             strix::KnownPromptChunkRequest emulate_req;
             emulate_req.prompt_tokens = options.tokens;
@@ -6048,7 +6053,7 @@ static int run_decode_entry(
             for (const auto& step : strix::qwen_pp::local_order(emulate_stages, emulate_units)) {
                 emulate_swap(step.stage);
                 strix::qwen_pp::pipe_step = {true, step.stage, emulate_stages, step.chunk, emulate_stages == 1U ?
-                    strix::qwen_pp::LayerRange{0U, 48U, false} : strix::qwen_pp::stage_range(emulate_map, step.stage)};
+                    strix::qwen_pp::LayerRange{0U, pair_model_layers, false} : strix::qwen_pp::stage_range(emulate_map, step.stage)};
                 const bool ran = emulate_chunks.advance();
                 strix::qwen_pp::pipe_step = {};
                 emulate_swap(step.stage);
@@ -6066,7 +6071,7 @@ static int run_decode_entry(
             check_hip(hipDeviceSynchronize(), "stage emulation state digest fence");
             std::uint64_t emulate_state = 14695981039346656037ULL, emulate_state_bytes = 0;
             std::vector<std::uint64_t> emulate_staging(strix::qwen_pp::seam_piece_bytes / sizeof(std::uint64_t));
-            for (const auto& view : pair_state_views(0U, 48U))
+            for (const auto& view : pair_state_views(0U, pair_model_layers))
                 for (std::uint64_t offset = 0; offset < view.second.bytes;) {
                     const auto size = static_cast<std::size_t>(std::min<std::uint64_t>(
                         emulate_staging.size() * sizeof(std::uint64_t), view.second.bytes - offset));
@@ -6088,24 +6093,27 @@ static int run_decode_entry(
         }
         if (strix::qwen_pp::pipe_enabled() && (!strix::qwen_pp::decode_enabled() || pair_prompt_route.prefix)) {
             const auto pair_prompt_size = strix::qwen_pp::decode_enabled() ? pair_prompt_route.prefix : options.tokens.size();
-            if (!known_prefill_plan || !known_prefix_owner || model.hidden_layers != 48 || options.tokens.empty() ||
+            if (!known_prefill_plan || !known_prefix_owner || options.tokens.empty() ||
                 pair_prompt_size % 8U != 0U || (pair_prompt_size % known_prefill_plan->logical_rows != 0U &&
                 pair_prompt_size % known_prefill_plan->logical_rows < 16U))
-                throw std::invalid_argument("pair prefill requires the 48-layer tiled model and full tiles or a 16+ row multiple-of-8 tail (prefill-only mode has no handoff for a remainder; set STRIX_QWEN_PF_PIPE_DECODE=1 for any prompt length)");
+                throw std::invalid_argument("pair prefill requires the tiled model and full tiles or a 16+ row multiple-of-8 tail (prefill-only mode has no handoff for a remainder; set STRIX_QWEN_PF_PIPE_DECODE=1 for any prompt length)");
             const unsigned pair_rank = std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0] == '0' ? 0U : 1U;
             if (pair_cost_bucket && session.next_position != 0U)
                 throw std::invalid_argument("pair prefill cost-driven chunk selection requires a fresh prompt");
             const auto pair_cut_text = pair_prediction.stage().text();
-            const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":48";
+            const auto pair_range = pair_rank == 0U ? "0:" + pair_cut_text : pair_cut_text + ":" + std::to_string(pair_geometry.layers);
 #if defined(_WIN32)
             if (_putenv_s("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str()) != 0)
 #else
             if (::setenv("STRIX_QWEN_PF_LAYER_RANGE", pair_range.c_str(), 1) != 0)
 #endif
                 throw std::runtime_error("pair prefill layer range update failed");
-            std::fprintf(stderr, "qwen-pair rank=%u cut=%s cut-source=%s cost-bucket=%llu predicted-A-ms=%.3f predicted-B-ms=%.3f prediction=%s\n",
-                pair_rank, pair_cut_text.c_str(), pair_cut_env ? "explicit" : (pair_cost_env ? "cost-model" :
-                    (pair_policy && pair_policy->half_cut.on ? "measured-default-half" : "measured-default")),
+            std::fprintf(stderr, "qwen-pair rank=%u layers=%u seam-row-bytes=%llu cut=%s cut-source=%s cost-bucket=%llu predicted-A-ms=%.3f predicted-B-ms=%.3f prediction=%s\n",
+                pair_rank, pair_geometry.layers, static_cast<unsigned long long>(pair_geometry.seam.row_bytes()),
+                pair_cut_text.c_str(), pair_cut_env ? "explicit" : (pair_cost_env ? "cost-model" :
+                    strix::qwen_pp::default_cut_is_measured(pair_geometry)
+                        ? (pair_policy && pair_policy->half_cut.on ? "measured-default-half" : "measured-default")
+                        : "geometry-scaled-default"),
                 static_cast<unsigned long long>(pair_bucket), pair_prediction.a * static_cast<double>(options.tokens.size()),
                 pair_prediction.b * static_cast<double>(options.tokens.size()), pair_cost_env ? "compute-only" : "unavailable");
             // Deployment may already have exchanged measured facts and plan IDs on its own link.
@@ -6148,13 +6156,13 @@ static int run_decode_entry(
                 [&] { pair_link->abort("pair prefill stopped"); }, pair_prediction.stage(),
                 [&] {
                     auto staging = strix::qwen_pp::make_hip_pipe_staging(
-                        static_cast<std::size_t>(known_prefill_plan->logical_rows) * strix::qwen_pp::Seam::row_bytes);
+                        static_cast<std::size_t>(known_prefill_plan->logical_rows) * pair_geometry.seam.row_bytes());
                     staging->route_device([link = pair_link.get()](std::size_t bytes) { return link->device_checked(bytes); });
                     return staging; },
                 [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
                 [&](bool sending, strix::qwen_pp::PipeStaging& staging, std::size_t offset, std::size_t bytes) {
                     return pair_link->piece(sending, staging, offset, bytes);
-                }, &pair_timeline);
+                }, &pair_timeline, pair_geometry);
             auto& pair_context = strix::qwen_pp::pipe_context;
             pair_context = {&pair_pipe, pair_rank, 0U, known_prefill_plan->prefill_execution_identity, pair_prediction.cut,
                 pair_timeline.enabled() ? &pair_timeline : nullptr, pair_prediction.half};
@@ -6186,7 +6194,7 @@ static int run_decode_entry(
                     }
                     std::fprintf(stderr, "qwen-pair rank=%u chunk=%llu position=%llu rows=%llu seam-bytes=%llu chunk-ms=%.3f\n",
                         pair_rank, static_cast<unsigned long long>(pair_context.sequence), static_cast<unsigned long long>(pair_position),
-                        static_cast<unsigned long long>(pair_rows), static_cast<unsigned long long>(pair_rows * strix::qwen_pp::Seam::row_bytes),
+                        static_cast<unsigned long long>(pair_rows), static_cast<unsigned long long>(pair_rows * pair_geometry.seam.row_bytes()),
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pair_chunk_start).count());
                     ++pair_context.sequence;
                     pair_position += pair_rows;
@@ -6205,10 +6213,10 @@ static int run_decode_entry(
                 check_hip(hipDeviceSynchronize(), "pair handoff state producer fence");
                 // A half-layer cut leaves the attention state of the cut layer with stage A.
                 const auto pair_state_begin = pair_prediction.stage().state_begin();
-                const auto views = pair_state_views(pair_state_begin, 48U);
+                const auto views = pair_state_views(pair_state_begin, pair_geometry.layers);
                 std::vector<strix::qwen_pp::StatePart> parts;
                 for (const auto& view : views) parts.push_back(view.first);
-                parts.push_back({48U, 0xffffffffU, model.vocab_size * sizeof(float)});
+                parts.push_back({pair_geometry.layers, 0xffffffffU, model.vocab_size * sizeof(float)});
                 if (pair_rank == 0U) pair_final_logits.resize(static_cast<std::size_t>(model.vocab_size));
                 auto pair_staging = strix::qwen_pp::make_hip_state_staging();
                 const auto handoff_bytes = strix::qwen_pp::handoff_overlap(pair_rank == 1U, parts,
@@ -6226,9 +6234,9 @@ static int run_decode_entry(
                             pair_staging->copy_device(save, device, data);
                         }
                     }, [](std::span<const std::byte> data) { return strix::dist::crc32c(data); },
-                    [&] { pair_link->abort("pair handoff state transfer failed"); });
+                    [&] { pair_link->abort("pair handoff state transfer failed"); }, pair_geometry.layers);
                 check_hip(hipDeviceSynchronize(), "pair handoff installed state fence");
-                pair_dump_state(pair_rank == 0U ? 0U : pair_state_begin, 48U, pair_rank == 0U ? "handoff-r0" : "handoff-r1");
+                pair_dump_state(pair_rank == 0U ? 0U : pair_state_begin, pair_geometry.layers, pair_rank == 0U ? "handoff-r0" : "handoff-r1");
                 std::fprintf(stderr, "qwen-handoff rank=%u handoff-bytes=%llu handoff-seconds=%.6f prefill-handoff-seconds=%.6f\n",
                     pair_rank, static_cast<unsigned long long>(handoff_bytes),
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - handoff_start).count(),
@@ -6367,7 +6375,7 @@ static int run_decode_entry(
             const auto initial_generation_start = std::chrono::steady_clock::now();
             if(strix::mtp_step_logits_digest_enabled() && serial_step_ledger.empty())
                 serial_step_ledger.row(session.next_position-1U,chunks.frontier().logits);
-            pair_dump_state(0U, 48U, "handoff-single");
+            pair_dump_state(0U, pair_model_layers, "handoff-single");
             if(session_registry && strix::decode_cli::prompt_state_digest_request()) {
                 const auto frontier=chunks.frontier();
                 const auto pending=strix::select_greedy_token(frontier.logits,model.vocab_size);

@@ -2778,6 +2778,19 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             }
         }
         if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs, store_taps);
+#if !defined(__HIPCC__)
+        // Receipt (once per width class): a wide mixed verify pass (STRIX_SERVE_WIDE_MIXED_GRAPHS) above the verify rows.
+        if (graphs && width > kMaxVerifyRows && kind == ResidentAppendKind::verify) {
+            static std::array<bool, exec::kCohortTableMaxRows + 1U> wide_seen{};
+            if (auto& seen = wide_seen[std::min<std::size_t>(width, exec::kCohortTableMaxRows)]; !seen) {
+                seen = true;
+                std::fprintf(stderr, "strix-wide-mixed-graph/v1 rows=%u width=%u capacity=%u lanes=%zu graphed=%d "
+                             "captures=%u
+", rows, static_cast<unsigned>(width), mixed_verify_rows_, lanes.size(),
+                             graphed ? 1 : 0, graphs->instantiations() - captures_before);
+            }
+        }
+#endif
         if (!graphed) {
             // Receipt (once per live row count and reason): the mixed round ran eagerly. no_width: no program width
             // (mixed_program_width / graph_width gave 0); width_refused: the width cache refused (policy width, unstable

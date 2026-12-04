@@ -69,3 +69,8 @@ strix_servespec_host_test(NAME strix-fixed-spec-round-tests
 strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
     SOURCES tests/serve/fixed_serve_depth_tests.cpp
     LIBS strix_serve)
+# Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
+# padded class up to the pass budget; off keeps the incumbent clamp.
+strix_servespec_host_test(NAME strix-wide-mixed-graph-tests
+    SOURCES tests/serve/wide_mixed_graph_tests.cpp
+    LIBS strix_serve)

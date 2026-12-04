@@ -2920,7 +2920,8 @@ private:
         if (cohort_policy_.widths != exec::CohortWidthMode::exact) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
-            if (kind == ResidentAppendKind::verify) capacity = std::min(capacity, kMaxVerifyRows);
+            capacity = serve::mixed_graph_capacity(kind == ResidentAppendKind::verify, capacity, kMaxVerifyRows,
+                                                   serve::wide_mixed_graphs_enabled());
 #endif
             if (serve::dense_verify_buckets_enabled())
                 return cohort_policy_.limit_padding(rows, serve::padded_verify_width(rows, capacity));
@@ -2935,7 +2936,8 @@ private:
         }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
-        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify) return rows;
+        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !serve::wide_mixed_graphs_enabled())
+            return rows;
 #endif
         return width;
     }

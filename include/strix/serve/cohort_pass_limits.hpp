@@ -161,6 +161,33 @@ struct WideRoundInputs {
         : nullptr;
 }
 
+// Convolution tapes of the served slots 1.. (slot 0 binds its own). The
+// incumbent tapes them under the verify rows lever or a wide verify limit.
+// On CUDA an admitted wide plan also stages every lane's history tape; its
+// slot tapes match slot 0's rows (one tape offset for every slot) and hold
+// one wide lane. HIP keeps the incumbent rule (slot bytes and multi-slot
+// window programs unchanged).
+struct ServedSlotTapes {
+    bool slot_windows = false;     // served verify windows are on
+    bool model_tapes = false;      // the model binds served slot tapes
+    bool verify_rows = false;      // the verify rows lever is effective
+    bool wide_limit = false;       // the verify limit exceeds the window rows
+    bool wide_plan = false;        // a wide verify plan is admitted
+    unsigned slot0_rows = 0U;      // rows of slot 0's tape
+    unsigned slot_rows = 0U;       // rows of each served slot tape
+    bool cuda = false;             // the wide plan binds slot tapes on CUDA only
+};
+
+[[nodiscard]] constexpr bool served_slot_tapes(ServedSlotTapes in) noexcept {
+    const bool incumbent = in.verify_rows || (in.wide_limit && in.slot0_rows != 0U);
+    const bool wide = in.cuda && in.wide_plan && in.slot0_rows == in.slot_rows && in.slot_rows >= WideVerifyPlan::lane_rows;
+    return in.slot_windows && in.model_tapes && (incumbent || wide);
+}
+
+// HIP: an admitted wide plan alone binds no served slot tapes.
+static_assert(!served_slot_tapes({true, true, false, false, true, 8U, 8U, false}));
+static_assert(served_slot_tapes({true, true, false, false, true, 8U, 8U, true}));
+
 // Candidate for wide packed serving. The slot reservation is independent of
 // the rows executed by one pass.
 struct LiveCohortTiles {

@@ -2840,9 +2840,11 @@ private:
     void bind_eager_slot_tapes();
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
-        const bool taped = verify_rows_ || (verify_limit_ > kMaxVerifyRows && tape_rows_ != 0U);
-        return slot_windows_ && taped && Model::serve_slot_tapes()
-            ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
+        // Model::serve_slot_tapes reads its setting only for served windows, as before.
+        const ServedSlotTapes in{slot_windows_, slot_windows_ && Model::serve_slot_tapes(), verify_rows_,
+            verify_limit_ > kMaxVerifyRows, wide_verify_.rows != 0U, tape_rows_, max_verify_rows(),
+            !Backend::kBackendHip};
+        return served_slot_tapes(in) ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
     }
 
     // Head inputs and pitched score rows of the last pick that skipped its scores (materialize_scores).

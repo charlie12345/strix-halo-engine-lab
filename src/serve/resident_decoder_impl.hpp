@@ -313,6 +313,11 @@ void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
     for (std::size_t slot = 1U; slot < slots_.size(); ++slot)
         slots_[slot]->bind_convolution_tape(tape.span().subspan((slot - 1U) * per_slot, per_slot),
                                             max_verify_rows());
+    // An admitted wide plan stages every lane's history tape; the tapes exist before any round capture.
+    if (replacement && wide_verify_.rows != 0U)
+        std::fprintf(stderr, "strix-wide-verify-tapes/v1 model=%s slots_taped=%zu rows=%u bytes_per_slot=%llu\n",
+                     Model::model_id, slots_.size() - 1U, max_verify_rows(),
+                     static_cast<unsigned long long>(per_slot * sizeof(float)));
     if (replacement) eager_slot_tapes_ = std::move(replacement);
 }
 

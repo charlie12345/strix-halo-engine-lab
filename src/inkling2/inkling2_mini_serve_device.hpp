@@ -45,10 +45,9 @@ inline MiniServeCohort make_mini_device_cohort(
     const MiniServeOptions& opt, const device::Bound& device_binding, std::string_view backend,
     unsigned cold_layers = 0U,
     lowprec::GroupedDecodeCapability wide_grouped_moe = {}) {
-    const auto arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, kServeHip);
-    if (!arithmetic.allow_width_dependent_trial(wide_grouped_moe.min_rows != 0U,
-                                               kMiniWideGroupedMoe, std::cerr))
-        wide_grouped_moe = {};
+    const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(opt.tier, kServeHip);
+    if (!kServeHip)
+        wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);
     const auto& budget = device_binding.budget;
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
@@ -207,7 +206,7 @@ inline MiniServeCohort make_mini_device_cohort(
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
             auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
                                                       extent, tensor_run);
-            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast;
+            tensor_formats.fixed_cuda_a16 = arithmetic.cuda_fast();
             tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
                                                                                    kMiniWideBf16Head, std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
@@ -229,7 +228,20 @@ inline MiniServeCohort make_mini_device_cohort(
 #endif
             decoder->set_wide_served_rows(wide_rows);
             decoder->bind_live_cohort_tiles(live_tiles);
-            decoder->set_wide_grouped_decode(wide_grouped_moe);
+            if (wide_grouped_moe.min_rows != 0U) {
+                // Binding: the pretile image is admitted after the KV/slot promise of the slot cap (shared resolver).
+                // Windows are bound later (set_slot_windows); the promise counts the requested tapes so the image
+                // never takes the bytes the admitted speculation needs.
+                const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
+                    : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
+                decoder->set_wide_grouped_decode(wide_grouped_moe,
+                    serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
+                std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                    envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+            } else {
+                decoder->set_wide_grouped_decode(wide_grouped_moe);
+            }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (weight_selection.per_request)
                     throw std::runtime_error("request weight residency requires the admitted emits-first route");
@@ -335,7 +347,7 @@ inline MiniServeCohort make_mini_device_cohort(
                                          std::to_string(memory.free) + ")");
             if (!capacity_probe && (last || lanes >= slot_cap))
                 require_mini_weight_slot_capacity(lanes, slot_cap, calibrated && !automatic_weights);
-            decoder->bind_group_tap_default(kServeHip, round_tap_rows == 0U ? lane_policy.limit(packed_decode, lanes) : 1U);
+            decoder->bind_group_tap_default();
             levers.head = decoder->head();
 #if !defined(__HIPCC__)
             programs = decoder->cohort_programs();
@@ -472,7 +484,7 @@ inline MiniServeCohort make_mini_device_cohort(
         }
         chunk_rows = admitted.chunk;
         return std::move(admitted.service);
-    });
+    }, arithmetic);
     // The served route lever as admitted: at the command line's chunk only (a smaller candidate runs held-back).
     const bool served_route = opt.served_cli_route && chunk_rows == opt.prefill_rows;
     const auto admitted_lane_policy = serve::admit_served_lane_policy(lane_policy, *cohort, packed_decode, resident_block);

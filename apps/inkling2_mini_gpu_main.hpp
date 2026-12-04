@@ -48,6 +48,53 @@ inline constexpr bool kMiniHipSchedule = true;
 inline constexpr bool kMiniHipSchedule = false;
 #endif
 
+// HIP grouped MoE decode of the command line: ONE binder for generation and the gate, the same shared switch and
+// pretile resolver as strix-serve (make_mini_hip_cohort), so the receipt's grouped identity is what runs.
+struct CliGroupedMoeRequest {
+    bool wide = false;          // tier row STRIX_INK_WIDE_GROUPED_MOE (FAST default on HIP RDNA3)
+    bool register_arm = false;  // =wmma
+    std::string_view device;
+};
+
+inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, std::string_view device) {
+    return {.wide = mini_wide_grouped_moe(tier), .register_arm = mini_hip_register_grouped_moe(tier), .device = device};
+}
+
+inline void bind_cli_hip_grouped_moe(MiniResidentDecoder& decoder, const CliGroupedMoeRequest& request,
+                                     bool packed_decode) {
+#if defined(__HIPCC__)
+    if (!request.wide) return;
+    const auto* bound = device::hip_bound();
+    const auto arch = bound ? bound->visible.arch : request.device;
+    const auto grouped = request.register_arm ? lowprec::hip_register_decode_capability(arch)
+        : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(arch)));
+    if (request.register_arm && !grouped.register_wmma)
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
+    const char* wide_text = envcfg::text(serve::kHipWideGroupedSwitch.data());
+    const auto decision = serve::resolve_hip_grouped_switch(true, wide_text,
+        {.backend = "hip", .grouped_device = grouped.min_rows != 0U, .packed_route = packed_decode});
+    if (!decision.grouped)
+        serve::report_hip_grouped_decision(decision, std::cerr);
+    if (decision.grouped && grouped.min_rows == 0U)
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires an RDNA3 or RDNA3.5 HIP device");
+    if (decision.grouped && !packed_decode)
+        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
+    if (decision.grouped) {
+        // The command line's one session slot is resident before the image: nothing left to reserve.
+        const auto slot = decoder.slot_bytes();
+        decoder.set_wide_grouped_decode(grouped, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
+    }
+    std::cerr << serve::require_hip_moe_arm(decoder.hip_moe_receipt(), wide_text,
+                                            serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data())))
+              << '\n';
+    if (decision.grouped) std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
+#else
+    (void)decoder;
+    (void)request;
+    (void)packed_decode;
+#endif
+}
+
 class DeviceCliDecoder final : public serve::SerialGenerationDecoder {
 public:
     DeviceCliDecoder(const serve::SerialGenerationLoad& load, bool step_graphs, weight::RoleStorage storage,
@@ -64,7 +111,8 @@ public:
                      weight::microscaled::Nvfp4ScaleSearch narrow_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2,
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
                      bool block_scaled_moe_decode = false, bool named_block_verify = false,
-                     bool expert_width_route = false, std::string_view cost_device = {})
+                     bool expert_width_route = false, std::string_view cost_device = {},
+                     CliGroupedMoeRequest grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -78,6 +126,7 @@ public:
         decoder_.set_integer_projection(integer, tier);
         decoder_.set_request_expert_weights(expert_width_route);
         decoder_.bind_dense_profile(tier, kMiniCudaDenseBands, cost_device);
+        bind_cli_hip_grouped_moe(decoder_, grouped_moe, load.packed_decode);
 #if defined(__HIPCC__)
         decoder_.step_program_backend().bind_hip_attention_profile(tier);
 #endif
@@ -359,9 +408,16 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
     if (const auto* bound = device::hip_bound()) arch = bound->visible.arch;
 #endif
     if (options.weights.tier.backend != "hip" || options.weights.tier.startup_device == arch) return;
-    options.weights.tier.startup_device = arch;
-    const auto resolved = resolve_mini_weight_profile(options.weights, options.weights.tier);
+    // The startup ladder rows decide with the device named, as strix-serve (mini_bind_hip_startup_device): the expert
+    // image cell and the grouped MoE FAST default (recorded so the receipt and the binding below read what runs).
+    const bool engaged = mini_wide_grouped_moe(options.tier);
+    bool wide = engaged;
+    const bool overrides = mini_route_prune(options.tier) ||
+                           mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off;
+    const auto resolved = mini_bind_hip_startup_device(options.weights, arch, wide, overrides, std::cerr);
     if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
+    if (wide && !engaged)
+        if (const auto* grouped = resolved.find(kMiniWideGroupedMoe)) mini_record_decode_entry(options.tier, *grouped);
 }
 
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
@@ -439,15 +495,9 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         decoder->set_request_expert_weights(mini_expert_width_trial(options.tier));
         decoder->set_integer_projection(mini_integer_selection(options.tier), options.tier.profile);
         decoder->bind_dense_profile(options.tier.profile, kMiniCudaDenseBands, product);
+        bind_cli_hip_grouped_moe(*decoder, cli_grouped_moe_request(options.tier, device),
+                                 options.generation.packed_decode);
 #if defined(__HIPCC__)
-        if (mini_hip_register_grouped_moe(options.tier)) {
-            const auto* bound = device::hip_bound();
-            const auto grouped = lowprec::hip_register_decode_capability(bound ? bound->visible.arch : device);
-            if (!grouped.register_wmma)
-                throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
-            decoder->set_wide_grouped_decode(grouped);
-            std::cerr << "Inkling grouped MoE " << grouped.identity() << '\n';
-        }
         decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
 #endif
         levers = configure_mini_decoder(*decoder, options.tier);
@@ -889,7 +939,7 @@ int main(int argc, char** argv) {
                                         loaded->plan.roles(), lowbit, mini_expert_nvfp4_policy(options.tier),
                                         mini_prompt_fp8_attention(options.tier));
                 });
-                const bool pack_declined = weight_options.governed_sp4 &&
+                const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
                     loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
                 mini_record_decode_entry(options.tier, selected,
                                          pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
@@ -958,14 +1008,15 @@ int main(int argc, char** argv) {
                             mini_expert_nvfp4_policy(options.tier).value_or(strix::weight::microscaled::Nvfp4ScaleSearch::mse_radius2),
                             mini_expert_affine4_dir(options.tier, load.checkpoint), mini_prompt_fp8_attention(options.tier),
                             block_scaled_moe_decode, named_block_verify, expert_width_route,
-                            loaded->scope.cost_device);
+                            loaded->scope.cost_device,
+                            cli::cli_grouped_moe_request(options.tier, loaded->scope.device_class));
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });
                 return std::move(admitted.service);
             });
             if (options.kv_capacity) emit_kv(effective);
-            const bool pack_declined = weight_options.governed_sp4 &&
+            const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
             mini_record_decode_entry(options.tier, lowbit_head,
                                      pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});

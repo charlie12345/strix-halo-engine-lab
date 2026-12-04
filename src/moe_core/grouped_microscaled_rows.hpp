@@ -3,6 +3,7 @@
 #include "strix/moe/activation_policy.hpp"
 #if defined(__HIPCC__)
 #include "strix/env_flags.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #endif
 
 #include "strix/weight/formats/microscaled.hpp"
@@ -80,14 +81,27 @@ constexpr Schedule pretile_schedule(unsigned rows, bool prefill) {
 
 #if defined(__HIPCC__)
 namespace register_wmma {
+// An explicit STRIX_HIP_MOE_PRETILE_WIDE wins ("1" on, anything else off). Unset, the wide program follows the
+// serve's single load-time pretile decision (serve::hip_pretile_load, admitted by memory): the wide program reads
+// the same pretile image and its ids equal W2 in every measured cell (fx_pretilewide), so it rides the image.
 inline bool wide_pretile_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_PRETILE_WIDE", false, EnvFlagMatch::exact);
-    return enabled;
+    static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
+    return forced >= 0 ? forced == 1 : ::strix::serve::hip_pretile_load::enabled();
 }
 
+// What the image is sized for before the load decision exists: an explicit switch, else the wide program
+// (it runs whenever the image is admitted).
+inline bool wide_pretile_planned() {
+    const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_WIDE"));
+    return forced >= 0 ? forced == 1 : true;
+}
+
+// The <= 8-row WMMA program on the pretile image. An explicit STRIX_HIP_MOE_SHORT_WMMA wins ("1" on, anything else
+// off); unset, it follows the wide program, i.e. the same memory-admitted load-time pretile decision (tk_runner37
+// ladder S3 measured SHORT_WMMA=1 + PRETILE_WIDE=1: C1 +3.7 %, C8/C32/C64 +20 %, ids == W2).
 inline bool short_wmma_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SHORT_WMMA", false, EnvFlagMatch::exact);
-    return wide_pretile_enabled() || enabled;
+    static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SHORT_WMMA"));
+    return forced >= 0 ? forced == 1 : wide_pretile_enabled();
 }
 
 }  // namespace register_wmma

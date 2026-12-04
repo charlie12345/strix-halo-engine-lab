@@ -9,6 +9,8 @@
 #include "core/resident_q8_rows.hpp"
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
+#include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "inkling2_mini_row_weights.hpp"
@@ -30,6 +32,7 @@
 #include <array>
 #include <deque>
 #include <cstdio>
+#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -598,7 +601,8 @@ public:
     }
 
     // False: nothing ran (programs off, a gate tap or order-null arm, or this width declined); run eagerly.
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps) {
+    // kv_reserve_bytes: what the KV/slot plan still needs after the pretile image (serve binding).
+    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, [[maybe_unused]] std::uint64_t kv_reserve_bytes = 0U) {
 #if defined(__HIPCC__)
         const auto bank = [this](unsigned image) -> std::span<const MiniMoeExpert> {
             const unsigned layer = image % kPhysicalLayers;
@@ -610,6 +614,35 @@ public:
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
+        // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load.
+        if (caps.min_rows != 0U && !caps.register_wmma) {
+            serve::HipGroupedMoeInputs in;
+            in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
+            in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
+                banks, bank, kExperts, moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+            in.reserve_bytes = kv_reserve_bytes;
+            const auto memory = mini_gpu::memory_info();
+            in.free_bytes = memory.free;
+            serve::HipGroupedMoeDecision grouped{.grouped = true, .pretile = false, .identity = "grouped-bf16", .decline = {}};
+            grouped = serve::resolve_hip_pretile(in, grouped);
+            const auto rebound = serve::hip_pretile_load::rebind(grouped.pretile);
+            if (rebound.agrees) {
+                std::fprintf(stderr, "strix-hip-moe-default identity=%s pretile_wide=%d short_wmma=%d%s%s\n",
+                             grouped.identity.c_str(),
+                             moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? 1 : 0,
+                             moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? 1 : 0,
+                             grouped.decline.empty() ? "" : " decline=", grouped.decline.c_str());
+            } else {
+                // The process identity was decided by an earlier candidate; this one's memory verdict differs.
+                profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",
+                    rebound.bound ? "1" : "0", profile::DeclineOrigin::memory, "load",
+                    "process-pretile-identity-bound-earlier"}, std::cerr);
+                // The kernels read the bound image, which no longer fits: refuse this candidate as a device
+                // allocation failure so the chunk ladder tries fewer rows (never run on a stale memory verdict).
+                if (rebound.bound)
+                    throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
+            }
+        }
         if (!sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile());
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
@@ -629,6 +662,18 @@ public:
 #endif
         wide_grouped_decode_ = caps;
         programs_.invalidate_width_graphs();
+    }
+
+    // Binding: what the bound grouped decode runs, for the shared strict receipt (serve and command line).
+    [[nodiscard]] serve::HipGroupedMoeReceipt hip_moe_receipt() const {
+        serve::HipGroupedMoeReceipt receipt;
+        receipt.grouped = wide_grouped_decode_.min_rows != 0U;
+        receipt.register_wmma = wide_grouped_decode_.register_wmma;
+        receipt.pretile_decided = serve::hip_pretile_load::enabled();
+#if defined(__HIPCC__)
+        if (sparse_pretile_) receipt.pretile_bytes = sparse_pretile_->device_bytes();
+#endif
+        return receipt;
     }
 
     void enable_block_scaled_moe_decode() {

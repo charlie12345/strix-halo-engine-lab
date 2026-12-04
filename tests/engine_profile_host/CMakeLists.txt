@@ -35,6 +35,9 @@ profile_host_test(strix-minimax-route-identity-tests "${STRIX_ROOT}/tests/minima
     "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp")
 add_test(NAME strix-minimax-route-source-audit COMMAND strix-minimax-route-identity-tests --audit-sources)
 set_tests_properties(strix-minimax-route-source-audit PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
+add_test(NAME strix-inkling2-cli-grouped-binder
+    COMMAND "${CMAKE_COMMAND}" "-DSTRIX_ROOT=${STRIX_ROOT}" -P "${CMAKE_CURRENT_LIST_DIR}/inkling2_cli_grouped_binder.cmake")
+set_tests_properties(strix-inkling2-cli-grouped-binder PROPERTIES LABELS "cpu;profile" TIMEOUT 60)
 target_compile_definitions(strix-minimax-route-identity-tests PRIVATE STRIX_ROUTE_SOURCE_DIR="${STRIX_ROOT}")
 profile_host_test(strix-minimax-sp4-attn-tests "${STRIX_ROOT}/tests/minimax_sp4_attn_tests.cpp"
     "${STRIX_ROOT}/src/minimax/engine/mm_defaults.cpp" "${STRIX_ROOT}/src/weight/calib_provenance.cpp"

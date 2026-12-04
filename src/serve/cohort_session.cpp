@@ -328,6 +328,9 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 }
 
 void CohortSession::turn(SessionRuntime& owner) {
+    // The listener has opened before the owner runs. Publish the table at
+    // this idle boundary, before taking the first queued request.
+    cohort_.calibrate_startup();
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.

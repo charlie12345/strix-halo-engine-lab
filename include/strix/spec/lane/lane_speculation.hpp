@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/spec/cost/cost_table_cache.hpp"
 #include "strix/spec/selector/arm_selector.hpp"
 #include "strix/spec/block/block_drafter.hpp"
 
@@ -24,6 +25,11 @@ namespace strix::device { struct Visible; }
 
 namespace strix::serve {
 
+struct LaneDepthCalibration {
+    std::uint64_t vocabulary = 0;
+    CostTableKey key;
+};
+
 // Read one immutable C1 calibration for this target program and its named drafters.
 // The v1 text format starts with "strix-lane-depth-cost/v1". Subsequent lines are
 // "verify <rows> <ms>" and "draft <arm> <depth> <ms> <conditional acceptance>".
@@ -37,6 +43,10 @@ void bind_lane_depth_costs(CohortConfig::LaneSpeculation&, bool admitted, const 
 [[nodiscard]] std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
     std::uint64_t vocabulary, std::string_view engine, const device::Visible&,
     std::span<const std::filesystem::path> assets, std::string_view program);
+// Default STRIX_SERVE_CHAIN_CALIBRATION_MS. The budget is a safety cap read only between whole stages (verify, then
+// one stage per draft arm): a published table always holds the fixed sample counts. 5 s fell back on a cold start
+// on cluster1 (4.69-4.78 s measured, tk_runner35 12-03); 20 s keeps the first start priced.
+inline constexpr unsigned kChainCalibrationBudgetMs = 20000U;
 void calibrate_lane_depth(CohortBackend&, CohortConfig::LaneSpeculation&, std::uint32_t max_rows,
                           std::uint32_t prompt_slice);
 

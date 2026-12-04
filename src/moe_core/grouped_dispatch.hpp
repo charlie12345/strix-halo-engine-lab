@@ -234,7 +234,8 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
 }
 
 inline bool uses_wide_pretile() {
-    return grouped_microscaled::register_wmma::short_wmma_enabled();
+    using namespace grouped_microscaled::register_wmma;
+    return wide_pretile_enabled() || short_wmma_enabled();
 }
 
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
@@ -262,6 +263,22 @@ class SparsePretileBank {
         std::size_t gate_bytes{};
     };
 public:
+    // Bytes the image would hold, before allocating it (load-time memory admission).
+    template<class Bank>
+    [[nodiscard]] static std::size_t resident_bytes(unsigned banks, Bank source, unsigned experts, bool wide = false) {
+        namespace tile = core::microscaled_pretile;
+        std::size_t total = 0U;
+        for (unsigned bank = 0; bank < banks; ++bank) {
+            const auto matrices = source(bank);
+            if (matrices.empty() || matrices.size() != experts) continue;
+            const auto& first = matrices.front();
+            const unsigned columns = wide ? tile::kWideColumns : tile::kColumns;
+            total += (tile::matrix_bytes(first.gate_up.columns, first.gate_up.rows, columns) +
+                      tile::matrix_bytes(first.down.columns, first.down.rows, columns)) * experts;
+        }
+        return total;
+    }
+
     template<class Bank>
     SparsePretileBank(unsigned banks, Bank source, std::span<const ExpertWeights> device_matrices,
                       unsigned experts, hipStream_t stream, bool wide = false) : banks_(banks), wide_(wide) {
@@ -304,12 +321,16 @@ public:
             else pack.template operator()<false>();
             resident_bytes += bytes;
         }
+        device_bytes_ = resident_bytes;
         if (resident_bytes == 0U) return;
         device::native::synchronize(stream);
         const auto millis = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::fprintf(stderr, "strix-hip-moe-pretile bytes=%zu load_ms=%.3f panel=%u\n",
                      resident_bytes, millis, wide ? tile::kWideColumns : tile::kColumns);
     }
+
+    // Bytes the built image holds (0: no NVFP4 bank was eligible, the image is inactive).
+    [[nodiscard]] std::size_t device_bytes() const { return device_bytes_; }
 
     [[nodiscard]] SparsePretile view(unsigned bank) const {
         const auto& image = banks_[bank];
@@ -329,6 +350,7 @@ private:
 
     std::vector<Image> banks_;
     bool wide_;
+    std::size_t device_bytes_ = 0U;
 };
 
 #endif
@@ -528,7 +550,9 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
     using enum weight::microscaled::MatrixFormat;
     const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
         (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
-    if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4) {
+    // STRIX_HIP_MOE_SHORT_WMMA=0 keeps the <= 8-row passes on the sparse program even when the wide program runs.
+    const bool short_off = pretile_schedule(rows, prefill) == Schedule::short_wmma && !register_wmma::short_wmma_enabled();
+    if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4 && !short_off) {
         const auto candidate = pretile_schedule(rows, prefill);
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);

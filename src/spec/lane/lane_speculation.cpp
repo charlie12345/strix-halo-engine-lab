@@ -34,11 +34,6 @@ struct LaneDepthCosts {
     bool startup = false;
 };
 
-struct LaneDepthCalibration {
-    std::uint64_t vocabulary = 0;
-    CostTableKey key;
-};
-
 std::shared_ptr<const LaneDepthCalibration> lane_depth_calibration(
     std::uint64_t vocabulary, std::string_view engine, const device::Visible& device,
     std::span<const std::filesystem::path> assets, std::string_view program) {
@@ -520,8 +515,10 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
         // Include both the one-row decode and all legal verify widths. Alternate
         // traversal order so a shape does not always get a colder frontier.
         std::vector<LanePriceSample> verify_samples(width);
-        for (unsigned sweep = 0U; sweep < calibration_sweeps && !expired(); ++sweep) {
-            for (std::uint32_t i = 0U; i < width && !expired(); ++i) {
+        // Stages run whole: the budget is read only before a stage starts, so a published table always holds
+        // the same fixed sample counts (no wall-clock-dependent partial table).
+        for (unsigned sweep = 0U; sweep < calibration_sweeps; ++sweep) {
+            for (std::uint32_t i = 0U; i < width; ++i) {
                 const auto rows_to_verify = sweep % 2U == 0U ? i + 1U : width - i;
                 exec::GraphCaptureWatch capture;
                 const auto elapsed = verify(rows_to_verify);
@@ -564,8 +561,8 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                     const auto cap = std::min(width - 1U, policy.chain_max_k());
                     samples.resize(cap);
                     std::uint32_t admitted_depth = 0U;
-                    for (unsigned sweep = 0U; sweep < calibration_sweeps && !expired(); ++sweep) {
-                        for (std::uint32_t i = 0U; i < cap && !expired(); ++i) {
+                    for (unsigned sweep = 0U; sweep < calibration_sweeps; ++sweep) {
+                        for (std::uint32_t i = 0U; i < cap; ++i) {
                             const auto k = sweep % 2U == 0U ? i + 1U : cap - i;
                             if (position + 1U >= positions) break;
                             if (arm.available && !arm.available(position, k + 1U)) continue;
@@ -578,7 +575,6 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                             const bool full_offer = drafts.size() == k;
                             if (full_offer) admitted_depth = std::max(admitted_depth, k);
                             samples[k - 1U].add(elapsed, sweep != 0U && !capture.captured() && full_offer);
-                            if (expired()) break;
                             (void)verify(1U);
                             for (const auto& follower : arms)
                                 if (follower.chain) follower.chain->accept(std::span(&anchor, 1U));
@@ -593,8 +589,8 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                     for (unsigned i = 0U; i < 4U; ++i) lookup.commit(pattern);
                     lookup.commit(std::span(pattern).first(width));
                     samples.resize(width - 1U);
-                    for (unsigned sweep = 0U; sweep < calibration_sweeps && !expired(); ++sweep) {
-                        for (std::uint32_t k = 1U; k < width && !expired(); ++k) {
+                    for (unsigned sweep = 0U; sweep < calibration_sweeps; ++sweep) {
+                        for (std::uint32_t k = 1U; k < width; ++k) {
                             spec::StepParams params;
                             params.context = position;
                             params.max_rows = params.remaining = k + 1U;
@@ -610,7 +606,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
                                                       arm.chain ? verify_quantum / 4.0 : 0.01))
                     complete = false;
             }
-            if (!complete || expired()) costs.reset();
+            if (!complete) costs.reset();
         } else costs.reset();
     } catch (...) {
         failure = std::current_exception();
@@ -653,7 +649,7 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
     if (width < 2U) return;
     const auto start = CalibrationClock::now();
     const auto budget = std::chrono::milliseconds(envcfg::number<unsigned>(
-        "STRIX_SERVE_CHAIN_CALIBRATION_MS", 5000U, 1U, 30000U));
+        "STRIX_SERVE_CHAIN_CALIBRATION_MS", kChainCalibrationBudgetMs, 1U, 60000U));
 
     std::optional<CostTableCache> cache;
     if (!input->key.device.empty()) {

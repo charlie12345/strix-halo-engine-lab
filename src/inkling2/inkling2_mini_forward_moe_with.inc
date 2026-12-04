@@ -143,7 +143,7 @@
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
-                                                         chunk_w4a4_ && !dense_policy_.arithmetic.cuda_fast,
+                                                         chunk_w4a4_ && !dense_policy_.arithmetic.cuda_fast(),
                                                          integer_moe<MiniMoeConfig>(layer),
                                                          block_scaled_decode));
 #endif

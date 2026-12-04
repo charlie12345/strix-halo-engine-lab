@@ -14,6 +14,8 @@
 
 namespace strix::serve {
 
+[[nodiscard]] constexpr std::uint32_t padded_verify_width(std::uint32_t active, std::uint32_t capacity) noexcept;
+
 [[nodiscard]] inline bool dynamic_draft_depth_enabled(bool default_on = true) {
     return envcfg::flag("STRIX_SERVE_DYNAMIC_DRAFT_DEPTH", default_on);
 }
@@ -108,6 +110,32 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
     return 1U + ((uniform ? width : rows) - 1U) / per_pass;
 }
 
+// Price the physical row classes of a uniform split. For ragged splits
+// the pass bound also bounds padding at one full bucket per pass.
+[[nodiscard]] constexpr std::uint32_t round_verify_physical_rows(
+    std::uint32_t width, const spec::MeasuredRoundDepth::Shape& shape,
+    std::uint32_t capacity, std::uint32_t passes) noexcept {
+    if (passes == 0U) return 0U;
+    if (passes == 1U) return padded_verify_width(width + shape.draft_rows, capacity);
+    if (shape.draft_lanes != width || shape.draft_rows != std::uint64_t{width} * shape.depth)
+        return passes * capacity;
+    const auto window = shape.depth + 1U;
+    const auto lanes_per_pass = capacity / window;
+    const auto tail = width - (passes - 1U) * lanes_per_pass;
+    return (passes - 1U) * padded_verify_width(lanes_per_pass * window, capacity) +
+        padded_verify_width(tail * window, capacity);
+}
+
+struct RoundWorkQuote {
+    std::uint32_t depth, verify_rows, verify_passes;
+    double ms;
+};
+
+struct MeasuredRoundWorkBand {
+    double plain_ms = 0.0;
+    std::span<const RoundWorkQuote> drafts{};
+};
+
 [[nodiscard]] inline double plain_round_work_ms(const CycleCost& prior, std::uint32_t width,
                                                  std::uint32_t passes) noexcept {
     return prior.fixed_ms * passes + (prior.row_ms + prior.lane_ms) * width;
@@ -115,25 +143,39 @@ inline void observe_proposal_depth(double& tried, double& kept, bool accepted, b
 
 // Price deterministic work with the configured coefficients. The marginal
 // cost of a speculative verify row can differ from that of a plain anchor.
-// A calibrated price also charges padding observed for this shape.
+// Planned and previously executed physical rows bound the target work.
+// A measured band prices the entire cycle, including proposal and commit.
 [[nodiscard]] inline spec::MeasuredRoundDepth::Choice choose_round_work(
     const spec::RoundWorkHistory& history, const CycleCost& prior,
     std::uint32_t width, std::uint32_t plain_passes,
-    std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0) {
+    std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0,
+    const MeasuredRoundWorkBand* measured = nullptr) {
     const auto anchors = static_cast<double>(width);
-    const double plain = plain_round_work_ms(prior, width, plain_passes);
+    const double plain = measured ? measured->plain_ms : plain_round_work_ms(prior, width, plain_passes);
     spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
+    if (!(plain > 0.0)) return best;
     auto probe = best;
     for (const auto& candidate : candidates) {
         if (candidate.verify_passes == 0U) continue;
         const auto& shape = candidate.shape;
         const auto quote = history.quote(shape);
         const auto passes = std::max(candidate.verify_passes, quote.verify_passes);
-        const auto extra_rows = std::max(shape.draft_rows, quote.verify_rows > width ? quote.verify_rows - width : 0U);
-        const double row_cost = verify_row_ms > 0.0 ? prior.row_ms * anchors + verify_row_ms * extra_rows
-                                                   : prior.row_ms * (anchors + shape.draft_rows);
-        const double cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
-            row_cost + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
+        const auto physical_rows = std::max({width + shape.draft_rows, candidate.verify_rows,
+            candidate.verify_rows != 0U || verify_row_ms > 0.0 || measured ? quote.verify_rows : 0U});
+        double cost;
+        if (measured) {
+            const auto price = std::ranges::find(measured->drafts, shape.depth, &RoundWorkQuote::depth);
+            if (price == measured->drafts.end() || physical_rows > price->verify_rows ||
+                passes > price->verify_passes) continue;
+            cost = price->ms;
+        } else {
+            const auto extra_row_ms = verify_row_ms > 0.0 ? verify_row_ms : prior.row_ms;
+            const double row_cost = verify_row_ms > 0.0
+                ? prior.row_ms * anchors + extra_row_ms * (physical_rows - width)
+                : prior.row_ms * physical_rows;
+            cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
+                row_cost + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
+        }
         if (!(cost > 0.0) || !(plain * candidate.expected > anchors * cost)) continue;
         const double local = candidate.expected - anchors;
         // Two prior rounds keep very short previous periods from dominating

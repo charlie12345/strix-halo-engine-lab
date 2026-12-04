@@ -96,7 +96,7 @@ private:
 }
 
 [[nodiscard]] inline bool hip_full_step_graph_requested() {
-    static const bool requested = envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", false, EnvFlagMatch::exact);
+    static const bool requested = envcfg::flag("STRIX_HIP_FULL_STEP_GRAPH", true, EnvFlagMatch::exact);
     return requested;
 }
 

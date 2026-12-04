@@ -1,4 +1,5 @@
 #include "inkling2_mini_serve_device.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/device/cuda_enumerator.hpp"
 
 namespace strix::inkling2 {
@@ -15,10 +16,17 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const auto& arch = bound->visible.arch;
     const auto device = arch == "sm_120" || arch == "sm_121" ? lowprec::Device::sm_120 : lowprec::Device::unknown;
     const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device));
-    if (opt.wide_grouped_moe && grouped.min_rows == 0U)
+    // Binding: the FAST profile default is HIP-only (shared resolver); an explicit setting keeps its CUDA route.
+    bool wide = opt.wide_grouped_moe;
+    if (wide && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
+        const auto decision = serve::resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda"});
+        serve::report_hip_grouped_decision(decision, std::cerr);
+        wide = decision.grouped;
+    }
+    if (wide && grouped.min_rows == 0U)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
     return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers,
-                                  opt.wide_grouped_moe ? grouped : lowprec::GroupedDecodeCapability{});
+                                  wide ? grouped : lowprec::GroupedDecodeCapability{});
 }
 
 } // namespace strix::inkling2

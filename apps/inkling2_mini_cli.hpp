@@ -186,7 +186,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (register_gate && (backend != "hip" || !generation.packed_decode || mini_route_prune(options.tier) ||
                           mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma gate requires packed HIP decode without MoE overrides");
-    mini_cli_decline_served_route(options.tier, register_gate);
+    mini_cli_decline_served_route(options.tier, register_gate, native && backend == "hip");
     if (options.gate_order_null && (!gate || options.tier.profile != profile::Name::standard))
         throw std::invalid_argument("--gate-order-null requires an exact gate arm");
     if (!backend.empty()) options.moe_w4a4 = admit_mini_moe_w4a4(options.tier, backend);

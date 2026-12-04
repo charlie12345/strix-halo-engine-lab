@@ -4,6 +4,7 @@
 #include "core/microscaled_pretile.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
 
@@ -36,9 +37,11 @@ inline bool sparse_scale_cache() {
     return enabled;
 }
 
+// An explicit STRIX_HIP_MOE_SPARSE_PRETILE wins; unset, the serve's single load-time decision
+// (serve::hip_pretile_load, bound by the shared FAST default resolver) decides.
 inline bool sparse_pretile() {
-    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_PRETILE", false, EnvFlagMatch::exact);
-    return enabled;
+    static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SPARSE_PRETILE"));
+    return forced >= 0 ? forced == 1 : ::strix::serve::hip_pretile_load::enabled();
 }
 
 inline bool sparse_early_lookahead() {

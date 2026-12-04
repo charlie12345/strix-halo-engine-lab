@@ -492,6 +492,29 @@ void narrow_bits(std::mt19937& rng, cudaStream_t stream) {
     }
 }
 
+// Narrow smoke (--narrow-smoke, opt-in; the engine switch STRIX_MOE_CUDA_NARROW stays 0 by default): the r16 form alone,
+// ordered launches only (no graph, no PDL, no timing), R1 / R2 / R8 / R16 at the served Inkling gate-up shape (NVFP4
+// K = N = 2304, R1 = 8 experts x 1 row), both decodes, bits against the decode body. Small enough for compute-sanitizer
+// (memcheck / racecheck) in seconds; it is the first launch of every r16 instance the engine binds.
+void narrow_smoke() {
+    std::mt19937 rng(0x16a1U);
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    for (const unsigned r : {1U, 2U, 8U, 16U}) {
+        NarrowVisit<Format::nvfp4> v(2304U, 2304U, narrow_runs(r), 1U, rng);
+        for (const auto decode : {view::Decode::shift, view::Decode::reference}) {
+            const auto ref = narrow_run(v, Arm::staged, decode, stream);
+            char label[128];
+            std::snprintf(label, sizeof label, "narrow-smoke nvfp4 R%u K=2304 N=2304 %s r16 vs decode body", r,
+                          decode == view::Decode::shift ? "shift" : "reference");
+            const bool same = narrow_same(ref, narrow_run(v, Arm::r16, decode, stream), label);
+            if (!same) ++failures;
+            std::printf("%s %s\n", same ? "PASS" : "FAIL", label);
+        }
+    }
+    CK(cudaStreamDestroy(stream));
+}
+
 // Ordered vs PDL in a captured graph with poisoned scratch: graph = poison(input rows, output) -> slow producer (copies the
 // pristine rows into the input rows, triggering its dependents first) -> projection (PDL arm) ; replayed twice, each replay's
 // output memcmp against the ordered stream run. R8 binds r16 (narrow), R64 (one expert, 64 rows) binds r64.
@@ -1061,6 +1084,11 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--narrow") == 0) {
         narrow_fixture();
         std::printf("grouped_tall_cuda --narrow: %s (%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
+        return failures != 0 ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--narrow-smoke") == 0) {
+        narrow_smoke();
+        std::printf("grouped_tall_cuda --narrow-smoke: %s (%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
         return failures != 0 ? 1 : 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--narrow-bench") == 0) {

@@ -74,9 +74,6 @@ struct Form {
     // ring stages per output sit in two chunk buffers, refilled asynchronously one chunk ahead ("block scales" below). A 256-row
     // CTA has no shared memory for whole-K scales (95 KiB with chunks, 109 KiB with the whole K at K = 2304).
     bool chunked_scales = false;
-    // Weight code copies with the L2 evict-first policy (bit-neutral): a narrow pass streams every expert byte once, so its
-    // codes should not displace the activations, routes and dense weights the rest of the round reads again.
-    bool streaming_codes = false;
     // Minimum resident CTAs per SM the body is compiled for (launch bounds; bit-neutral). 1 = the incumbent forms.
     unsigned min_blocks = 1U;
 
@@ -101,7 +98,10 @@ STRIX_TALL_HD constexpr Form form(FormId id) {
     case FormId::r256_k32_s3: return {256U, 32U, 3U, 8U, 2U, true, true};
     // 8 warps along N, warp tile 16 x 16: one m16 block (the incumbent decode body's row positions), 6 ring slots so a
     // CTA keeps 5 stages (10 KiB of NVFP4 codes) in flight, direct scales, two CTAs per SM (42,624 B NVFP4 shared memory).
-    case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, false, false, true, 2U};
+    // Plain code copies: an L2 evict-first cache-hinted 8-byte cp.async here faulted on sm_120 ("illegal instruction"): ptxas
+    // (CUDA 13.0) encodes it with a uniform shared-offset register and drops the policy descriptor (desc[UR1], policy
+    // registers dead), in the exponent-shift instance only. The copies are the same bytes every proven form issues.
+    case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, false, false, 2U};
     }
     return {128U, 32U, 4U, 4U, 2U, true};
 }

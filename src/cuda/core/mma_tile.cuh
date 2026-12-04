@@ -553,7 +553,6 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
     static_assert(tall::valid(F, Operand::kNvfp4));
     constexpr unsigned kWM = F.warp_m_blocks(), kWN = F.warp_n_blocks();
     constexpr bool kChunked = F.chunked_scales;  // (a constexpr member read inside a lambda is not a constant expression)
-    constexpr bool kStreaming = F.streaming_codes;
     constexpr bool kActWhole = tall::act_chunks_whole(F);
     constexpr unsigned kActLoads = tall::act_chunks_per_thread(F), kCodeLoads = tall::code_chunks_per_thread(F);
     constexpr unsigned kColumns = tall::decode_columns(F), kPairs = kColumns / 2U;
@@ -653,11 +652,6 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
         }
     };
 
-    // L2 evict-first policy of the code copies (Form::streaming_codes only; the other forms emit no policy instruction).
-    [[maybe_unused]] const std::uint64_t code_policy = [] {
-        if constexpr (kStreaming) return ptx::cp_async_streaming_policy();
-        else return std::uint64_t{0};
-    }();
     const auto issue = [&](unsigned stage) {
         const std::uint32_t slot = tall::slot(F, stage) * L.stage_bytes;
 #pragma unroll
@@ -669,15 +663,7 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
 #pragma unroll
         for (unsigned j = 0; j < kCodeLoads; ++j) {
             if (!tall::code_chunk_live(F, thread, j)) continue;
-            if constexpr (kStreaming) {
-                // Same bytes into the same slot, L2 evict-first (Form::streaming_codes).
-                if constexpr (Operand::kNvfp4)
-                    ptx::cp_async_small_streaming<8U>(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride,
-                                                      code_policy);
-                else
-                    ptx::cp_async16_streaming(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride,
-                                              code_policy);
-            } else if constexpr (Operand::kNvfp4) {
+            if constexpr (Operand::kNvfp4) {
                 ptx::cp_async8_zfill(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride, true);
             } else {
                 ptx::cp_async16_zfill(code_dst[j] + slot, code_src[j] + std::size_t{stage} * kCodeStride, true);

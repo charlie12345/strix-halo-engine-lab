@@ -79,6 +79,7 @@ void draft_targets() {
     check(strix::find_mtp_draft_profile("base")->target.batched_verify && q->target.batched_verify);
     // the Qwen4 window verifies without the A8 expert union (its EXACT MoE is the per-row chain)
     check(strix::find_mtp_draft_profile("base")->target.window_expert_union && !q->target.window_expert_union);
+    check(strix::find_mtp_draft_profile("base")->target.window_hyper_rows && !q->target.window_hyper_rows);
 }
 int main() try {
     draft_min_p_profiles();

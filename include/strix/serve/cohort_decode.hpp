@@ -23,6 +23,7 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <chrono>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -444,6 +445,14 @@ public:
     virtual std::uint32_t grow_lanes(std::span<const std::uint32_t>, std::uint32_t) { return 0U; }
     virtual void prepare_lane(std::uint32_t) {}
     virtual std::uint32_t settle_startup_lanes() { return 0U; }
+    // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
+    // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
+    virtual std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) { return 0U; }
+    // Lazy lanes: one strix-lazy-memory/v1 receipt line (phase = ready, startup-calibrated, first-wave, idle-release).
+    virtual void report_lane_memory(const char*) {}
+    [[nodiscard]] virtual std::optional<std::chrono::steady_clock::time_point> next_idle_release() const {
+        return std::nullopt;
+    }
     [[nodiscard]] virtual std::uint64_t lane_prefix_bytes(std::uint32_t, std::uint64_t) { return 0U; }
     [[nodiscard]] virtual std::unique_ptr<const CohortPrefixImage> capture_lane_prefix(std::uint32_t, std::uint64_t) {
         return {};
@@ -1086,6 +1095,10 @@ public:
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
     [[nodiscard]] std::uint64_t lazy_lane_declines() const noexcept { return lazy_lane_declines_; }
     void step(std::uint64_t external_queued = 0U, CohortHostStep* timing = nullptr);
+    // Lazy lanes: return the lanes whose idle hold expired (between forwards; step() calls it too). The owner of an
+    // idle cohort waits at most until idle_release_due() instead of blocking, so an idle server shrinks.
+    std::uint32_t release_idle_lanes();
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> idle_release_due() const;
     void run();                               // steps until idle
     std::vector<CohortResult> take_finished();
 

@@ -73,6 +73,8 @@ struct CostTableDirectory {std::optional<std::filesystem::path> path;CostTableSo
 // SHA-256 hex of `configuration` plus the sorted STRIX_/HIP_/HSA_/AMD_/ROCR_/GPU_ environment, without the
 // cost-table variables themselves, the per-window diagnostic log (STRIX_CYCLE_LOG) and the GPU-turn wrapper ids.
 [[nodiscard]] std::string cost_table_policy_identity(std::string_view configuration);
+// Memory-only lane residency switches (STRIX_SERVE_KV_LAZY / _RELEASE_IDLE / _IDLE_*): left out of the policy key.
+[[nodiscard]] bool cost_table_memory_only_switch(std::string_view environment_entry) noexcept;
 [[nodiscard]] std::string cost_table_hash_hex(std::string_view bytes);
 
 class CostTableCache {

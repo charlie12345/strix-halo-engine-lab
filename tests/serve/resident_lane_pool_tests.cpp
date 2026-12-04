@@ -5,6 +5,7 @@
 #include "strix/serve/row_budget.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -165,11 +166,36 @@ void test_lazy_planners() {
     require(lazy_growth_wave(0U, 8U, 56U) == 0U && lazy_growth_wave(4U, 8U, 0U) == 0U, "no demand, no growth");
 }
 
+void idle_lane_hysteresis() {
+    using namespace std::chrono_literals;
+    using strix::serve::IdleLaneHold;
+    IdleLaneHold hold;
+    hold.configure(6U, {.hold = 10s, .keep_warm = 2U});
+    const auto t0 = IdleLaneHold::Clock::time_point{} + 1h;
+    hold.released(0U, t0);  // slot 0 anchors the decoder: never a candidate
+    hold.released(3U, t0);
+    hold.released(1U, t0 + 2s);
+    hold.released(4U, t0 + 4s);
+    require(!hold.idle(0U) && hold.idle(3U), "slot 0 is never held idle");
+    require(hold.due(t0 + 9s, 6U).empty(), "nothing is returned before the hold expires");
+    require(hold.next_due(6U) == t0 + 10s, "the first held lane becomes due after the hold");
+    require((hold.due(t0 + 13s, 6U) == std::vector<std::uint32_t>{3U, 1U}), "due lanes oldest idle first");
+    require((hold.due(t0 + 13s, 3U) == std::vector<std::uint32_t>{3U}), "never below keep_warm backed lanes");
+    require(hold.due(t0 + 60s, 2U).empty() && !hold.next_due(2U), "at keep_warm nothing is pending");
+    hold.claimed(3U);  // admitted again before its hold expired
+    require((hold.due(t0 + 13s, 6U) == std::vector<std::uint32_t>{1U}), "a claimed lane is no longer idle");
+    hold.released(1U, t0 + 12s);
+    require((hold.due(t0 + 13s, 6U) == std::vector<std::uint32_t>{1U}), "a second release keeps the first idle time");
+    hold.released(9U, t0);
+    require(!hold.idle(9U), "lanes outside capacity are ignored");
+}
+
 int main() {
     pool_lifecycle();
     test_lazy_planners();
     pressure_budget();
     precision_fallback();
     lazy_switch_gates_pressure();
+    idle_lane_hysteresis();
     std::puts("resident_lane_pool_tests PASS");
 }

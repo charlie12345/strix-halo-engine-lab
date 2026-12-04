@@ -142,6 +142,19 @@ public:
     void invalidate_width_graphs() noexcept;
 
     void invalidate_window_graphs() noexcept { window_graphs_.invalidate(); }
+    // Cohort-width programs only (cohort, wide, mixed): window programs stay installed.
+    void invalidate_cohort_width_graphs() noexcept;
+    // Window programs of the matching bindings only (one evicted lane's history/tape/taps); the other slots keep their
+    // prewarmed windows. Without a keyed window cache every window program is dropped.
+    template <class Predicate>
+    std::size_t invalidate_window_graphs_if([[maybe_unused]] Predicate matches) noexcept {
+#if defined(__HIPCC__)
+        return window_graphs_.invalidate_if(matches);
+#else
+        window_graphs_.invalidate();
+        return 0U;
+#endif
+    }
     void release_window_graphs() noexcept {
         invalidate_window_graphs();
         window_graphs_.release_input();

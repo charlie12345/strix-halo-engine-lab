@@ -656,6 +656,7 @@ struct CohortDecoder::StepScratch {
     bool round_work_pricing = false;
     bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
+    bool lazy_first_wave_reported = false;  // strix-lazy-memory/v1 phase=first-wave printed once
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
     WideVerifyPlan wide_verify;
     StartupWorkTable startup_work_prices;
@@ -1234,6 +1235,7 @@ void CohortDecoder::calibrate_startup() {
     warm_speculative_replay();
     calibrate_startup_depth();
     if (step_scratch_->pending_round_work) {
+        if (!step_scratch_->startup_trial && backend_.lazy_resident_lanes()) backend_.report_lane_memory("ready");
         measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
     }
     if (step_scratch_->pending_wide_work)
@@ -1281,12 +1283,39 @@ CohortDecoder::~CohortDecoder() {
                      static_cast<unsigned long long>(window_nofit_), static_cast<unsigned long long>(window_retried_));
 }
 
+std::uint32_t CohortDecoder::release_idle_lanes() {
+    if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return 0U;
+    const auto due = backend_.next_idle_release();
+    const auto now = std::chrono::steady_clock::now();
+    if (!due || *due > now) return 0U;
+    std::uint32_t released = 0U;
+    try {
+        released = backend_.release_idle_lanes(now);
+    } catch (const std::runtime_error& ex) {
+        // Optional work: a lane that cannot be returned stays backed (no request is affected).
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=idle-release-failed error=%s\n", ex.what());
+        return 0U;
+    }
+    if (released != 0U) {
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=idle-release released=%u live=%zu\n", released,
+                     static_cast<std::size_t>(live()));
+        backend_.report_lane_memory("idle-release");
+    }
+    return released;
+}
+
+std::optional<std::chrono::steady_clock::time_point> CohortDecoder::idle_release_due() const {
+    if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return std::nullopt;
+    return backend_.next_idle_release();
+}
+
 void CohortDecoder::settle_lazy_startup() {
     // Lazy resident lanes price every width on real lanes like eager ones (the same ladder and cache, so the same
     // tables and ids), then return the lanes the calibration grew: memory follows real demand from here on.
     if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return;
     const auto evicted = backend_.settle_startup_lanes();
     std::fprintf(stderr, "strix-lazy-lanes/v1 event=startup-calibrated evicted=%u\n", evicted);
+    backend_.report_lane_memory("startup-calibrated");
 }
 
 bool CohortDecoder::frozen_round_work_table() const {
@@ -1390,12 +1419,20 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
         return;
     }
     using Clock = std::chrono::steady_clock;
-    // Lazy lanes: back the widest ladder width before the clock starts, so lane growth (allocation, directory
-    // publish, window captures) is never charged to the calibration deadline and every width eager prices is
-    // priced here too. Best effort: lanes that do not fit grow later inside the trial, as before.
-    if (backend_.lazy_resident_lanes()) {
+    auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
+        envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
+    auto deadline = work_pricing && !warm_ladder ? Clock::now() + remaining : Clock::time_point::max();
+    const auto expired = [&] { return work_pricing && Clock::now() >= deadline; };
+    // Lazy lanes: back exactly the lanes the next priced width uses, immediately before its trial, and move the
+    // deadline by the growth time, so growth (allocation, directory publish, window captures) is never charged to
+    // the clock. The transient peak is the widest width actually priced (not every admitted lane); the same widths
+    // are priced as eager, so the tables and ids are unchanged. Best effort: lanes that do not fit grow later inside
+    // the trial, as before. settle_lazy_startup returns them all afterwards.
+    std::uint32_t ladder_backed = 1U;
+    const auto grow_ladder = [&](std::uint32_t width) {
+        if (!backend_.lazy_resident_lanes() || width <= ladder_backed) return;
         const auto grow_start = Clock::now();
-        const auto width = std::min<std::uint32_t>(max_width, static_cast<std::uint32_t>(lanes_.size()));
+        width = std::min<std::uint32_t>(width, static_cast<std::uint32_t>(lanes_.size()));
         std::vector<std::uint32_t> ladder_lanes(width);
         std::iota(ladder_lanes.begin(), ladder_lanes.end(), 0U);
         std::uint32_t grown = 0U;
@@ -1406,15 +1443,16 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                 grown += wave;
             }
         } catch (const std::runtime_error& ex) {
-            std::fprintf(stderr, "strix-lazy-lanes/v1 event=calibration-grow-failed error=%s\n", ex.what());
+            std::fprintf(stderr, "strix-lazy-lanes/v1 event=calibration-grow-failed width=%u error=%s\n", width,
+                         ex.what());
         }
+        ladder_backed = width;
+        const auto spent = Clock::now() - grow_start;
+        if (work_pricing && deadline != Clock::time_point::max())
+            deadline += std::chrono::duration_cast<Clock::duration>(spent);
         std::fprintf(stderr, "strix-lazy-lanes/v1 event=calibration-grow width=%u grown=%u ms=%.1f\n", width, grown,
-                     std::chrono::duration<double, std::milli>(Clock::now() - grow_start).count());
-    }
-    auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
-        envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
-    auto deadline = work_pricing && !warm_ladder ? Clock::now() + remaining : Clock::time_point::max();
-    const auto expired = [&] { return work_pricing && Clock::now() >= deadline; };
+                     std::chrono::duration<double, std::milli>(spent).count());
+    };
     const auto depth_cap = [&](std::uint32_t width) {
         const auto draft_limit = work_pricing ? config_.max_draft : max_draft_for_live(config_, width);
         return std::min({spec::round_depth_limit(width, logical, physical),
@@ -1451,6 +1489,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
             std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=short-context\n", key, width);
             continue;
         }
+        grow_ladder(width);
         const auto trial_outputs = std::min(outputs + warm_outputs, positions - prompt_rows);
         if (narrow_first && quote_needed && prefill_ms_per_row > 0.0) {
             const auto predicted = std::chrono::duration<double, std::milli>(
@@ -1999,7 +2038,10 @@ void CohortDecoder::admit() {
         // Best effort: a wave that fails (any runtime error: capacity, allocation, capture, directory copy) only
         // leaves lanes unbacked; prepare_lane below decides each request alone. Logic errors stay fatal.
         try {
-            (void)backend_.grow_lanes(free_lanes, static_cast<std::uint32_t>(waiting_.size()));
+            const auto grown = backend_.grow_lanes(free_lanes, static_cast<std::uint32_t>(waiting_.size()));
+            if (grown != 0U && !step_scratch_->startup_trial &&
+                !std::exchange(step_scratch_->lazy_first_wave_reported, true))
+                backend_.report_lane_memory("first-wave");
         } catch (const std::runtime_error& ex) {
             ++lazy_lane_declines_;
             std::fprintf(stderr, "strix-lazy-lanes/v1 event=grow-failed live=%zu error=%s\n",
@@ -2309,6 +2351,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const CohortHostTimingScope timing_scope(timing);
     if (timing) timing->step_start = CohortHostStep::now();
     using Clock = std::chrono::steady_clock;
+    (void)release_idle_lanes();  // between forwards: no lane of this step has been admitted or run yet
     const bool receipt_on = cycle_receipt_enabled();
     const bool spec_receipt_on = spec::round_receipt_enabled();
     auto* const startup_trial = step_scratch_->startup_trial;

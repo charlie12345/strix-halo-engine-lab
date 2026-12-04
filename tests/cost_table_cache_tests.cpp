@@ -313,6 +313,16 @@ void test_policy_identity() {
     set_env("STRIX_CYCLE_LOG","1");
     expect(a==strix::cost_table_policy_identity("cli"),"the per-window diagnostic log is not keyed");
     set_env("STRIX_CYCLE_LOG",nullptr);
+    // Lane residency is memory only: a lazy / idle-release server reuses the eager table (no recalibration).
+    for(const auto* name:{"STRIX_SERVE_KV_LAZY","STRIX_SERVE_KV_RELEASE_IDLE","STRIX_SERVE_KV_IDLE_RELEASE_MS",
+                          "STRIX_SERVE_KV_IDLE_KEEP"}) {
+        set_env(name,"1");
+        expect(a==strix::cost_table_policy_identity("cli"),"lane residency switches are not keyed");
+        set_env(name,nullptr);
+    }
+    set_env("STRIX_SERVE_KV_FORM","fp8");
+    expect(a!=strix::cost_table_policy_identity("cli"),"other STRIX_SERVE_KV_ switches stay keyed");
+    set_env("STRIX_SERVE_KV_FORM",nullptr);
 }
 
 // Controller side: the table is a bootstrap prior, kept apart from the measured samples (no sample weight).

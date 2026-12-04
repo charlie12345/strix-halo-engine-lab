@@ -399,6 +399,8 @@ public:
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] std::uint64_t runs() const noexcept { return runs_; }
     void clear() noexcept { cache_.clear(); }
+    template <class Predicate>
+    std::size_t erase_if(Predicate matches) noexcept { return cache_.erase_if(matches); }
 
 private:
     exec::WidthGraphLru<Key, Programs, Capacity> cache_;

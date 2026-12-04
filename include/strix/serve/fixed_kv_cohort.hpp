@@ -404,6 +404,32 @@ public:
         if constexpr (requires(Decoder& d, std::uint32_t n) { d.prepare_served_slot(n); })
             decoder_->prepare_served_slot(lane);
     }
+    // Idle release (lazy decoders): the decoder lists lanes idle for its hold; a lane live here or still waiting for
+    // a deferred release is never returned. The lane's drafter context goes with its decoder slot, in one batch.
+    std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point now) override {
+        if constexpr (requires(Decoder& d, const Decoder& v, std::span<const std::uint32_t> ids) {
+                          v.due_idle_slots(now); d.evict_idle_slots(ids); }) {
+            if (staged_) return 0U;
+            auto due = decoder_->due_idle_slots(now);
+            std::erase_if(due, [&](std::uint32_t lane) {
+                return lane >= lanes_ || generations_.at(lane).live ||
+                    std::ranges::find(pending_releases_, lane) != pending_releases_.end();
+            });
+            if (due.empty()) return 0U;
+            discard_decode_advance();
+            if (lanes_binding_)
+                for (const auto lane : due) lanes_binding_->release_round_draft_lane(lane);
+            return decoder_->evict_idle_slots(due);
+        }
+        return 0U;
+    }
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_idle_release() const override {
+        if constexpr (requires(const Decoder& d) { d.next_idle_release(); }) return decoder_->next_idle_release();
+        return std::nullopt;
+    }
+    void report_lane_memory(const char* phase) override {
+        if constexpr (requires(const Decoder& d) { d.report_lazy_memory(phase); }) decoder_->report_lazy_memory(phase);
+    }
     std::uint32_t settle_startup_lanes() override {
         if constexpr (requires(Decoder& d) { d.evict_startup_slots(); }) {
             // The calibration bound drafter contexts at first grant on the lanes it grew: return them with the
@@ -1878,15 +1904,7 @@ private:
     }
 
     void release_slot(std::uint32_t lane) {
-        if constexpr (kReleases) {
-            if constexpr (requires(const Decoder& d) { d.evicts_idle_slot(lane); }) {
-                if (lanes_binding_ && decoder_->evicts_idle_slot(lane)) {
-                    discard_decode_advance();
-                    lanes_binding_->release_round_draft_lane(lane);
-                }
-            }
-            decoder_->release_slot(lane);
-        }
+        if constexpr (kReleases) decoder_->release_slot(lane);
     }
 
     // Deferred releases (kReleases) reach the decoder once no window is staged.

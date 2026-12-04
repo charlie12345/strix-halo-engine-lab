@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -60,5 +62,57 @@ private:
     if (demand == 0U || unbacked_free == 0U) return 0U;
     return std::min(unbacked_free, std::max(demand, backed));
 }
+
+// Idle-lane hysteresis for lazy resident lanes (STRIX_SERVE_KV_RELEASE_IDLE). A released lane stays backed for `hold`;
+// only then may it be returned, oldest idle first, and never below `keep_warm` backed lanes (slot 0 included). Lane 0
+// and live lanes are never candidates (a lane is marked only once the cohort released it, and unmarked when it is
+// prepared again or evicted). Residency only: which lane serves a request, and so every id, is unchanged.
+struct IdleLanePolicy {
+    std::chrono::milliseconds hold{30000};
+    std::uint32_t keep_warm = 8U;
+};
+
+class IdleLaneHold {
+public:
+    using Clock = std::chrono::steady_clock;
+
+    void configure(std::uint32_t lanes, IdleLanePolicy policy) {
+        policy_ = policy;
+        idle_since_.assign(lanes, std::nullopt);
+    }
+    [[nodiscard]] const IdleLanePolicy& policy() const noexcept { return policy_; }
+    void released(std::uint32_t lane, Clock::time_point now) {
+        if (lane != 0U && lane < idle_since_.size() && !idle_since_[lane]) idle_since_[lane] = now;
+    }
+    void claimed(std::uint32_t lane) noexcept {
+        if (lane < idle_since_.size()) idle_since_[lane].reset();
+    }
+    [[nodiscard]] bool idle(std::uint32_t lane) const noexcept {
+        return lane < idle_since_.size() && idle_since_[lane].has_value();
+    }
+    // Lanes to return at `now`, oldest idle first; `backed` counts every backed lane (live, idle and slot 0).
+    [[nodiscard]] std::vector<std::uint32_t> due(Clock::time_point now, std::uint32_t backed) const {
+        std::vector<std::uint32_t> lanes;
+        if (backed <= policy_.keep_warm) return lanes;
+        for (std::uint32_t lane = 1U; lane < idle_since_.size(); ++lane)
+            if (idle_since_[lane] && now - *idle_since_[lane] >= policy_.hold) lanes.push_back(lane);
+        std::ranges::stable_sort(lanes, [&](std::uint32_t a, std::uint32_t b) { return *idle_since_[a] < *idle_since_[b]; });
+        lanes.resize(std::min<std::size_t>(lanes.size(), backed - policy_.keep_warm));
+        return lanes;
+    }
+    // Earliest instant a held lane becomes due (none while at or below keep_warm, or nothing is idle).
+    [[nodiscard]] std::optional<Clock::time_point> next_due(std::uint32_t backed) const {
+        std::optional<Clock::time_point> first;
+        if (backed <= policy_.keep_warm) return first;
+        for (std::uint32_t lane = 1U; lane < idle_since_.size(); ++lane)
+            if (idle_since_[lane] && (!first || *idle_since_[lane] < *first)) first = idle_since_[lane];
+        if (first) *first += policy_.hold;
+        return first;
+    }
+
+private:
+    IdleLanePolicy policy_{};
+    std::vector<std::optional<Clock::time_point>> idle_since_;
+};
 
 }  // namespace strix::serve

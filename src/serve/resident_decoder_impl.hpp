@@ -217,7 +217,12 @@ void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
     // Default OFF until the memory/ids/speed ticket passes: the eager incumbent is unchanged.
     lazy_served_slots_ = Backend::kBackendHip && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
         device::served_kv_lazy();
-    release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", false);
+    // Idle release is the lazy default (memory only, ids unchanged): a lane idle for the hold is returned, keeping
+    // keep_warm backed lanes. STRIX_SERVE_KV_RELEASE_IDLE=0 keeps the high-water mark for the process life.
+    release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", true);
+    idle_lanes_.configure(slots, {std::chrono::milliseconds(
+        envcfg::number<unsigned>("STRIX_SERVE_KV_IDLE_RELEASE_MS", 30000U, 0U, 3600000U)),
+        envcfg::number<std::uint32_t>("STRIX_SERVE_KV_IDLE_KEEP", 8U, 1U, 4096U)});
     allocate_slots(slots);
     report_slot_memory("startup");
 }
@@ -302,6 +307,7 @@ bool ResidentDecoder<Binding>::lazy_slot_fits(unsigned slot, std::string_view or
 template <class Binding>
 void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
     if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
+    idle_lanes_.claimed(slot);  // admitted again: no longer an idle-release candidate
     bool allocated = false;
     if (!slots_.get_if(slot)) {
         if (!lazy_slot_fits(slot, "prepare"))
@@ -368,6 +374,7 @@ void ResidentDecoder<Binding>::evict_slot(unsigned slot) {
         mixed_kv_[slot].reset();
     }
     --resident_slots_;
+    idle_lanes_.claimed(slot);
 }
 
 template <class Binding>
@@ -377,19 +384,70 @@ void ResidentDecoder<Binding>::release_slot(unsigned slot) {
     auto* owner = slots_.get_if(slot);
     if (!owner) return;
     if (layout_.paged()) owner->release_pages();
-    if (!release_idle_slots_ || slot == 0U) return;
+    // Idle release: mark only. The lane stays backed through the hold, so a returning burst reuses it without a
+    // stall; the cohort returns due lanes in one batch between forwards (evict_idle_slots).
+    if (release_idle_slots_ && slot != 0U) idle_lanes_.released(slot, std::chrono::steady_clock::now());
+}
+
+template <class Binding>
+std::vector<std::uint32_t> ResidentDecoder<Binding>::due_idle_slots(std::chrono::steady_clock::time_point now) const {
+    if (!release_idle_slots_ || staged_window_) return {};
+    auto due = idle_lanes_.due(now, resident_slots_);
+    std::erase_if(due, [&](std::uint32_t slot) { return slot >= slots_.size() || !slots_.get_if(slot); });
+    return due;
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::evict_slot_batch(std::span<const std::uint32_t> slots) {
+    // One stream drain, one directory publish. Only the evicted lanes' window programs are dropped (their bindings
+    // name the freed history): slot 0 and the other backed lanes keep their prewarmed windows, so nothing is
+    // captured again inside a decode step. Cohort-width programs are dropped once (they bind lane buffers).
     discard_decode_advance();
     synchronize();
-    backend_.programs().invalidate_width_graphs();
+    std::vector<const void*> histories;
+    histories.reserve(slots.size());
+    for (const auto slot : slots)
+        if (auto* owner = slots_.get_if(slot)) histories.push_back(owner->history().data());
+    const auto windows = backend_.programs().invalidate_window_graphs_if([&](const auto& binding) {
+        return std::ranges::find(histories, static_cast<const void*>(binding.history)) != histories.end();
+    });
+    backend_.programs().invalidate_cohort_width_graphs();
     speculative_round_graph_.reset();
     speculative_round_histories_.clear();
     speculative_round_history_slots_.clear();
-    evict_slot(slot);
+    for (const auto slot : slots)
+        if (slots_.get_if(slot)) evict_slot(slot);
     if (!slot_directory_.span().empty()) {
         slot_directory_dirty_ = true;
         publish_slot_directory();
     }
-    report_slot_memory("idle-release", slot);
+    std::cerr << "strix-lazy-windows/v1 event=evict lanes=" << slots.size() << " window_programs_dropped=" << windows
+              << '\n';
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::report_lazy_memory(std::string_view phase) const {
+    if (!lazy_served_slots_) return;
+    const auto memory = device::native::memory_info();
+    constexpr double mib = 1024.0 * 1024.0;
+    std::cerr << "strix-lazy-memory/v1 phase=" << phase << " backed=" << resident_slots_ << " capacity=" << slots_.size()
+              << " idle_release=" << release_idle_slots_ << " hold_ms=" << idle_lanes_.policy().hold.count()
+              << " keep_warm=" << idle_lanes_.policy().keep_warm
+              << " device_free_mib=" << static_cast<double>(memory.device_free) / mib
+              << " free_mib=" << static_cast<double>(memory.free) / mib
+              << " total_mib=" << static_cast<double>(memory.total) / mib << '\n';
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_t> slots) {
+    if (!release_idle_slots_ || staged_window_ || slots.empty()) return 0U;
+    std::vector<std::uint32_t> backed;
+    for (const auto slot : slots)
+        if (slot != 0U && slot < slots_.size() && slots_.get_if(slot) && idle_lanes_.idle(slot)) backed.push_back(slot);
+    if (backed.empty()) return 0U;
+    evict_slot_batch(backed);
+    report_slot_memory("idle-release", static_cast<unsigned>(backed.size()));
+    return static_cast<unsigned>(backed.size());
 }
 
 template <class Binding>
@@ -397,25 +455,15 @@ unsigned ResidentDecoder<Binding>::evict_startup_slots() {
     // The startup calibration priced every width on real lanes (a profile run); give their memory back so the
     // server keeps only slot 0 until real demand. The cohort calls this with no live lane.
     if (!lazy_served_slots_ || staged_window_) return 0U;
-    discard_decode_advance();
-    synchronize();
-    unsigned evicted = 0U;
-    for (unsigned slot = 1U; slot < slots_.size(); ++slot) {
-        if (!slots_.get_if(slot)) continue;
-        evict_slot(slot);
-        ++evicted;
-    }
-    if (evicted == 0U) return 0U;
-    backend_.programs().invalidate_width_graphs();
-    speculative_round_graph_.reset();
-    speculative_round_histories_.clear();
-    speculative_round_history_slots_.clear();
-    if (!slot_directory_.span().empty()) {
-        slot_directory_dirty_ = true;
-        publish_slot_directory();
-    }
+    std::vector<std::uint32_t> grown;
+    for (unsigned slot = 1U; slot < slots_.size(); ++slot)
+        if (slots_.get_if(slot)) grown.push_back(slot);
+    if (grown.empty()) return 0U;
+    const auto evicted = static_cast<unsigned>(grown.size());
+    evict_slot_batch(grown);
     report_slot_memory("startup-evict", evicted);
-    // invalidate_width_graphs also dropped slot 0's prewarmed windows: capture the load-time keys again.
+    // Startup only (no live lane): re-run the load-time window plan as before (it resets the window cache to the
+    // load-time budget and captures slot 0's keys). Idle releases never get here: they keep the other windows.
     if (slot_windows_ && window_programs()) {
         auto& state = slots_.front()->state();
         if (!state.staged() && state.committed() != 0U) reset_slot(0U);

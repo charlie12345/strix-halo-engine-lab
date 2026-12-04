@@ -400,7 +400,8 @@ void CohortSession::turn(SessionRuntime& owner) {
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
     const bool from_idle = cohort_.idle();
-    bool wait = from_idle && !owner_.idle;
+    // Lazy lanes held idle: never block past the next idle-release instant (the wait below is bounded by it).
+    bool wait = from_idle && !owner_.idle && !cohort_.idle_release_due();
     const auto admit = [&] {
         while (owner.live() < slots_ && owner.reserve_ordered(wait, queue_selection_, queue_max_wait_ms_)) {
             wait = false;
@@ -483,6 +484,13 @@ void CohortSession::turn(SessionRuntime& owner) {
             last_idle_ = std::chrono::steady_clock::now();
         } else if (owner.blocking_turn()) {  // step(false) never blocks
             queue_.wait_for_work_until(last_idle_ + owner_.idle_interval);
+        }
+    }
+    // An idle server returns the lanes whose hold expired (lazy lanes; the busy path does it inside step()).
+    if (cohort_.idle() && owner.live() == 0 && !owner.reservation()) {
+        if (const auto due = cohort_.idle_release_due()) {
+            if (*due <= std::chrono::steady_clock::now()) (void)cohort_.release_idle_lanes();
+            else if (!owner_.idle && owner.blocking_turn()) queue_.wait_for_work_until(*due);
         }
     }
     auto finished = cohort_.take_finished();

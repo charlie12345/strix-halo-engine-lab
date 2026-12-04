@@ -357,6 +357,13 @@ void keyed_widths() {
     const Key rebound{fewer_lanes.shape, 1U};
     check(submit(rebound, 13U) == 13U && submit(fewer_lanes, 99U) == 12U, "binding generation aliased");
     check(cache.size() == ex::kWidthGraphCacheEntries, "cache capacity grew on eviction");
+    // Selective erase (an evicted lane's bindings): only matching keys lose their programs; the others keep theirs
+    // and the freed entries are reused before any eviction.
+    check(cache.erase_if([](const Key& key) { return key.generation == 1U; }) == 1U &&
+          cache.size() == ex::kWidthGraphCacheEntries - 1U && submit(fewer_lanes, 99U) == 12U &&
+          submit(cohort, 99U) == 10U, "erase_if dropped a key it did not match");
+    check(submit(rebound, 14U) == 14U && cache.size() == ex::kWidthGraphCacheEntries && resident(fewer_lanes),
+          "an erased binding replayed a stale executable or its entry was not reused");
     cache.clear();
     check(cache.size() == 0U && submit(decode, 99U) == 99U, "clear retained an executable");
 

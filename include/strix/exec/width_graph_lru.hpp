@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 namespace strix::exec {
 
@@ -56,7 +57,10 @@ public:
             }
         }
         if (size_ < limit_) {
-            order_[rank] = size_;
+            // First free index: erase_if may leave holes below size_.
+            std::size_t index = 0U;
+            while (entries_[index]) ++index;
+            order_[rank] = index;
             ++size_;
         } else {
             --rank;
@@ -79,6 +83,21 @@ public:
     void clear() noexcept {
         for (auto& entry : entries_) entry.reset();
         size_ = 0U;
+    }
+
+    // Drop only the matching keys (their programs are destroyed); the others keep their programs and LRU order.
+    // The owner retires submissions first, as for clear().
+    template <class Predicate>
+    std::size_t erase_if(Predicate matches) noexcept {
+        std::size_t kept = 0U;
+        const auto size = size_;
+        for (std::size_t rank = 0U; rank < size; ++rank) {
+            auto& entry = entries_[order_[rank]];
+            if (matches(std::as_const(entry->key))) entry.reset();
+            else order_[kept++] = order_[rank];
+        }
+        size_ = kept;
+        return size - kept;
     }
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }

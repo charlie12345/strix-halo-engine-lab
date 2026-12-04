@@ -293,6 +293,12 @@ public:
         last_program_ = nullptr;
         graphs_.reset_limit(limit);
     }
+    // Drop only the programs bound to matching bindings (e.g. one evicted slot's buffers); the rest stay installed.
+    template <class Predicate>
+    std::size_t invalidate_if(Predicate matches) noexcept {
+        last_program_ = nullptr;
+        return graphs_.erase_if([&](const Key& key) { return matches(key.binding); });
+    }
 
 private:
     struct Key {

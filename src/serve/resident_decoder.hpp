@@ -389,9 +389,18 @@ public:
     void configure_served_slots(unsigned slots);
     void set_resident_device_budget(std::uint64_t bytes) noexcept { resident_device_budget_ = bytes; }
     [[nodiscard]] bool lazy_served_slots() const noexcept { return lazy_served_slots_; }
-    [[nodiscard]] bool evicts_idle_slot(unsigned slot) const noexcept {
-        return release_idle_slots_ && slot != 0U;
+    // Idle release (lazy only, STRIX_SERVE_KV_RELEASE_IDLE, default on with lazy): release_slot only marks a lane
+    // idle; due_idle_slots lists the backed lanes idle for the hold (never slot 0, never a live lane, keep_warm kept)
+    // and evict_idle_slots returns them in one batch (one sync, one directory publish, the evicted lanes' window
+    // programs only). next_idle_release: when the next held lane becomes due (none: nothing to wait for).
+    [[nodiscard]] std::vector<std::uint32_t> due_idle_slots(std::chrono::steady_clock::time_point now) const;
+    [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_idle_release() const {
+        if (!release_idle_slots_) return std::nullopt;
+        return idle_lanes_.next_due(resident_slots_);
     }
+    unsigned evict_idle_slots(std::span<const std::uint32_t> slots);
+    // strix-lazy-memory/v1: backed lanes and device memory at a named phase (GTT is read from the same snapshot).
+    void report_lazy_memory(std::string_view phase) const;
     void report_slot_memory(std::string_view event, unsigned slot = 0U) const;
     // Lazy served slots (STRIX_SERVE_KV_LAZY=1). The cohort prepares a lane before it publishes the request
     // (prepare_served_slot throws ResidentKvCapacityError / DeviceAllocationError for that request only), grows a
@@ -2642,6 +2651,8 @@ private:
     void prewarm_grown_slot_windows(std::span<const std::uint32_t> slots);
     bool lazy_served_slots_ = false;
     bool release_idle_slots_ = false;
+    IdleLaneHold idle_lanes_;
+    void evict_slot_batch(std::span<const std::uint32_t> slots);
     bool slot_directory_dirty_ = false;
     unsigned resident_slots_ = 0U;
     std::uint64_t resident_device_budget_ = 0U;

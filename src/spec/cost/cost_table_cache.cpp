@@ -290,6 +290,14 @@ std::string cost_table_executable_identity() {
     }();
     return identity;
 }
+// Lane residency switches move memory only (when a lane is backed and when an idle one is returned): the same
+// widths are priced on the same kernels and ids, so they must not split the table key (a lazy start reuses the
+// eager table and skips the calibration and its transient).
+bool cost_table_memory_only_switch(std::string_view value) noexcept {
+    for(const auto prefix:{"STRIX_SERVE_KV_LAZY=","STRIX_SERVE_KV_RELEASE_IDLE=","STRIX_SERVE_KV_IDLE_"})
+        if(value.starts_with(prefix)) return true;
+    return false;
+}
 std::string cost_table_policy_identity(std::string_view configuration) {
     std::vector<std::string> env;
 #ifdef _WIN32
@@ -300,7 +308,7 @@ std::string cost_table_policy_identity(std::string_view configuration) {
     for(;p && *p;++p) {
         const std::string_view value(*p);
         if(value.starts_with("STRIX_COST_TABLE_") || value.starts_with("STRIX_CYCLE_LOG=") || value.starts_with("GPU_TURN_") ||
-            value.starts_with("GPU_WINDOW=")) continue;
+            value.starts_with("GPU_WINDOW=") || cost_table_memory_only_switch(value)) continue;
         for(const auto prefix:{"STRIX_","HIP_","HSA_","AMD_","ROCR_","GPU_"})
             if(value.starts_with(prefix)) {env.emplace_back(value);break;}
     }

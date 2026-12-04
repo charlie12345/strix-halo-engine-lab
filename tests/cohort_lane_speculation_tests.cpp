@@ -146,6 +146,7 @@ public:
     bool lazy_resident_lanes() const override { return lazy_residency; }
     std::uint32_t grow_lanes(std::span<const std::uint32_t> free, std::uint32_t queued) override {
         grow_waves.push_back(static_cast<std::uint32_t>(std::min<std::size_t>(queued, free.size())));
+        grow_calls.emplace_back(free.size(), queued);
         if (grow_throws) throw std::runtime_error("test wave capture failed");
         return 0U;
     }
@@ -162,6 +163,17 @@ public:
         ++settles;
         return lanes_ - 1U;
     }
+    std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) override {
+        ++idle_releases;
+        idle_due.reset();
+        return 3U;
+    }
+    std::optional<std::chrono::steady_clock::time_point> next_idle_release() const override { return idle_due; }
+    void report_lane_memory(const char* phase) override { memory_phases.emplace_back(phase); }
+    std::optional<std::chrono::steady_clock::time_point> idle_due;
+    unsigned idle_releases = 0U;
+    std::vector<std::string> memory_phases;
+    std::vector<std::pair<std::size_t, std::uint32_t>> grow_calls;  // (free lanes offered, queued)
     bool lazy_residency = false;
     std::uint32_t backed_limit = UINT32_MAX;  // lanes at or above it never fit (lazy preparation refuses them)
     unsigned settles = 0U;
@@ -2391,6 +2403,18 @@ void test_lazy_startup_work_prices() {
         if (lazy) {
             check(!engine.grow_waves.empty() && std::ranges::max(engine.grow_waves) == capacity,
                 "the widest calibration width grows as one wave");
+            // Growth follows the priced ladder: the first wave backs width 2 only (not every admitted lane), and
+            // the calibration's own waves (offered exactly their width) ascend 2, 4, ..., capacity.
+            check(engine.grow_calls.front() == std::pair<std::size_t, std::uint32_t>{2U, 2U},
+                "the calibration backs the first priced width only");
+            std::vector<std::uint32_t> ladder;
+            for (const auto& [offered, queued] : engine.grow_calls)
+                if (offered == queued && offered < capacity && (ladder.empty() || ladder.back() != queued))
+                    ladder.push_back(queued);
+            check(std::ranges::is_sorted(ladder) && std::ranges::adjacent_find(ladder) == ladder.end() &&
+                ladder.front() == 2U, "calibration growth ascends with the priced width");
+            check(engine.memory_phases.size() >= 2U && engine.memory_phases[0] == "ready" &&
+                engine.memory_phases[1] == "startup-calibrated", "lazy memory receipts at ready and after startup");
             for (const auto width : {1U, 2U}) {
                 engine.group_rows.clear();
                 for (auto lane = 0U; lane < width; ++lane)
@@ -2410,6 +2434,34 @@ void test_lazy_startup_work_prices() {
     const auto lazy = probed_widths(true);
     check(!lazy.empty() && *lazy.rbegin() == capacity, "cold lazy startup prices the widest width");
     check(lazy == probed_widths(false), "cold lazy startup probes the eager width ladder");
+}
+
+void test_lazy_idle_release() {
+    // Idle release is asked for only on lazy lanes, only once the backend's hold has expired, and never during the
+    // startup calibration; a release batch prints the idle-release memory receipt.
+    const auto config = batch_config(4U);
+    SpecBackend eager(4U, false, false);
+    eager.idle_due = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    CohortDecoder eager_decoder(eager, config);
+    check(eager_decoder.release_idle_lanes() == 0U && eager.idle_releases == 0U &&
+        !eager_decoder.idle_release_due(), "eager lanes are never released idle");
+    SpecBackend lazy(4U, false, false);
+    lazy.lazy_residency = true;
+    CohortDecoder decoder(lazy, config);
+    check(decoder.release_idle_lanes() == 0U && lazy.idle_releases == 0U, "nothing held: nothing released");
+    lazy.idle_due = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    check(decoder.release_idle_lanes() == 0U && lazy.idle_releases == 0U && decoder.idle_release_due(),
+        "a hold that has not expired keeps its lanes (and bounds the idle wait)");
+    lazy.idle_due = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    check(decoder.release_idle_lanes() == 3U && lazy.idle_releases == 1U && !decoder.idle_release_due(),
+        "an expired hold returns its lanes once");
+    check(!lazy.memory_phases.empty() && lazy.memory_phases.back() == "idle-release", "idle-release memory receipt");
+    lazy.idle_due = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
+    decoder.submit(request(1U, {3U, 1U, 1U}, 12U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    check(lazy.idle_releases == 2U && results.size() == 1U && results.front().error.empty() &&
+        results.front().ids == solo(request(1U, {3U, 1U, 1U}, 12U)), "a step returns due lanes; ids unchanged");
 }
 
 void test_lazy_lane_prepare_failure() {
@@ -3368,6 +3420,7 @@ int main() {
     test_startup_work_price_cache();
     test_lazy_startup_work_prices();
     test_lazy_lane_prepare_failure();
+    test_lazy_idle_release();
     test_round_proposer_deterministic(8U);
     test_round_proposer_deterministic(64U);
     test_round_proposer_admission(32U, false);

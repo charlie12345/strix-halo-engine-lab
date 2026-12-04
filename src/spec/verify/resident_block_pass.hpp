@@ -10,7 +10,6 @@
 #include "strix/spec/selector/drafting.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/forward_graphs.hpp"
-#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/spec/verify/draft_verify_runner.hpp"
 #include "strix/spec/verify/resident_block_policy.hpp"
 
@@ -312,7 +311,6 @@ public:
         const ResidentBlockProposalStorage storage{choice_ids_.span(), choice_probabilities_.span(), sampled_batch_.data()};
         const auto decide = [&](const exec::ResidentDraftVerifyInput* verify, const ResidentBlockProposals& proposal,
                                 Output* result) {
-            serve::step_family(serve::StepFamily::other, stream_);  // STRIX_STEP_FAMILY_TIMER: verify preparation
             resident_block_detail::prepare_verify({
                 .input = verify, .greedy_proposals = sampler ? nullptr : proposal.ids,
                 .sampled_proposals = proposal.batch, .draft_failure = proposal.failure,
@@ -320,7 +318,6 @@ public:
                 .greedy_count = width - 1U,
             }, stream_);
             forward();
-            serve::step_family(serve::StepFamily::sampler, stream_);
             if (sampler) {
                 sampler_->enqueue_resident(sampler->policy(), sampler->options().acceptance,
                     {verify, metadata_.data(), proposal.batch, scores_.data(), stride_, width, result}, stream_);
@@ -367,7 +364,6 @@ public:
                 slot.bind(ahead_key);
                 *chain.seed.data = {input.verify, input.context, true};
                 device::native::copy(next, chain.seed.data, sizeof(*next), device::native::host_to_device, stream_);
-                serve::step_family(serve::StepFamily::drafter, stream_);
                 propose(&next->verify, &next->context, storage);
             }
             auto work = [&] {
@@ -380,13 +376,11 @@ public:
                 mark(RoundMark::begin);
                 decide(&next->verify, proposal, output_.data());
                 mark(RoundMark::verified);
-                serve::step_family(serve::StepFamily::other, stream_);
                 serve::advance_speculative_frontier({&next->verify, &next->context, output_.data(), next,
                                                      width, draft_block}, stream_);
                 if (!chain.copy) copy_reply(stream_, output_.data());
                 mark(RoundMark::accepted);
                 if (!chain.marks) chain.ready.record(stream_, capturing);
-                serve::step_family(serve::StepFamily::drafter, stream_);
                 propose(&next->verify, &next->context, storage);
                 if (chain.marks) {
                     mark(RoundMark::drafted);
@@ -432,9 +426,7 @@ public:
         }
 
         const auto work = [&](const Input* device_input) {
-            serve::step_family(serve::StepFamily::drafter, stream_);
-            const auto drafted = propose(&device_input->verify, &device_input->context, storage);
-            decide(&device_input->verify, drafted, output_.data());
+            decide(&device_input->verify, propose(&device_input->verify, &device_input->context, storage), output_.data());
             if (graph_io_) copy_reply(stream_, output_.data());
         };
         if (graph_enabled_) {

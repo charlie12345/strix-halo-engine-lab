@@ -17,7 +17,6 @@
 #include "core/row_transforms.hpp"
 #include "core/lowprec_resident_projection.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/serve/step_family_timer_device.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
 #include "spec/dflash/resident_plan.hpp"
@@ -2302,7 +2301,6 @@ private:
     template <class Input = exec::ResidentDraftVerifyInput>
     void forward_block(std::uint32_t token, std::uint32_t anchor, unsigned k, bool fuse_tail,
                        const Input* device_input = nullptr) {
-        serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER (a static load when off)
         const auto R = c_.block;
         const auto elements = std::size_t{R} * c_.hidden;
         const device_ops::EmbedBlock embedding{target_.embed_table(), token, c_.mask_token, c_.hidden, x_.data()};

@@ -28,7 +28,6 @@
 #include "strix/exec/route_counters.hpp"
 
 #include "strix/device_allocation_error.hpp"
-#include "strix/serve/step_family_timer_device.hpp"
 #endif
 
 #include "strix/device/declaration.hpp"
@@ -195,7 +194,6 @@ private:
 
 inline void copy(void* destination, const void* source, std::size_t bytes, CopyKind kind, Stream stream) {
     if (bytes == 0U) return;
-    const serve::StepFamilyCopyScope family(stream);  // STRIX_STEP_FAMILY_TIMER=2 only
     if (auto* stats = transfer_detail::current) {
         const auto start = TransferStats::Clock::now();
         const auto status = STRIX_DEVICE_RT(MemcpyAsync)(destination, source, bytes, kind, stream);
@@ -213,9 +211,7 @@ inline void copy(void* destination, const void* source, std::size_t bytes, CopyK
 }
 
 inline void clear(void* destination, std::size_t bytes, Stream stream) {
-    if (bytes == 0U) return;
-    const serve::StepFamilyCopyScope family(stream);  // STRIX_STEP_FAMILY_TIMER=2 only
-    check(STRIX_DEVICE_RT(MemsetAsync)(destination, 0, bytes, stream), "device clear");
+    if (bytes != 0U) check(STRIX_DEVICE_RT(MemsetAsync)(destination, 0, bytes, stream), "device clear");
 }
 
 class StreamOwner {
@@ -243,7 +239,6 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
         if (cause) *cause = why;
         return STRIX_DEVICE_RT(Graph_t){};
     };
-    serve::step_family_prepare();  // STRIX_STEP_FAMILY_TIMER: device totals exist before the capture
     if (STRIX_DEVICE_RT(StreamBeginCapture)(stream, STRIX_DEVICE_RT(StreamCaptureModeThreadLocal)) !=
             STRIX_DEVICE_RT(Success)) return failed("begin-capture");
 

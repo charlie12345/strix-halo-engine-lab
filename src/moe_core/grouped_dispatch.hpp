@@ -16,7 +16,6 @@
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profile/moe_prefill.hpp"
-#include "strix/serve/step_family_timer_device.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
 #include "moe_core/grouped_microscaled.hpp"
@@ -1667,10 +1666,8 @@ inline typename Backend::Status enqueue_resident(
                      gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
                      down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
     }
-    serve::step_family(serve::StepFamily::moe_route, stream);  // STRIX_STEP_FAMILY_TIMER (a static load when off)
     auto status = select(logits, bias, route, rows, stream);
     if (status != Backend::success) return status_at("expert routing", status);
-    serve::step_family(serve::StepFamily::moe_plan, stream);
     status = [&] {
 #if defined(__HIPCC__)
         if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
@@ -1681,7 +1678,6 @@ inline typename Backend::Status enqueue_resident(
         return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
     }();
     if (status != Backend::success) return status_at("CSR materialization", status);
-    serve::step_family(serve::StepFamily::moe_experts, stream);
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if (projection_override) {
             if (workspace.calibration) return Backend::invalid_value;

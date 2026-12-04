@@ -444,6 +444,8 @@ public:
     // request only. settle_startup_lanes: return the lanes the startup calibration grew (no live lane).
     virtual std::uint32_t grow_lanes(std::span<const std::uint32_t>, std::uint32_t) { return 0U; }
     virtual void prepare_lane(std::uint32_t) {}
+    // Lazy lanes: this lane already holds its memory (preparing it allocates nothing). False when unknown.
+    [[nodiscard]] virtual bool lane_backed(std::uint32_t) const { return false; }
     virtual std::uint32_t settle_startup_lanes() { return 0U; }
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
@@ -1269,6 +1271,7 @@ private:
     std::unique_ptr<StepScratch> step_scratch_;
     std::uint64_t order_ = 0, steps_ = 0, rows_ = 0, used_bytes_ = 0;
     std::uint64_t admission_blocked_ = 0;
+    std::chrono::steady_clock::time_point idle_release_retry_{};  // after a release that returned nothing
     std::uint64_t lazy_lane_declines_ = 0;  // lazy lane preparations refused (request requeued or failed alone)
     std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;

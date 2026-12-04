@@ -407,6 +407,9 @@ public:
     // whole admission wave at once (grow_served_slots: one directory publish, stops at the first lane that does not
     // fit) and returns the startup calibration's lanes (evict_startup_slots). No-ops on eager slots.
     void prepare_served_slot(unsigned slot) { ensure_slot(slot); }
+    [[nodiscard]] bool served_slot_backed(unsigned slot) const noexcept {
+        return lazy_served_slots_ && slots_.get_if(slot) != nullptr;
+    }
     // Lazy slots the startup calibration backed (slot 0 excluded): the lanes evict_startup_slots will return.
     [[nodiscard]] bool startup_slot_evictable(unsigned slot) const noexcept {
         return lazy_served_slots_ && !staged_window_ && slot != 0U && slot < slots_.size() &&
@@ -2646,7 +2649,9 @@ private:
     ResidentLanePool<Slot> slots_;
     void ensure_slot(unsigned slot);
     bool allocate_slot(unsigned slot);
-    [[nodiscard]] bool lazy_slot_fits(unsigned slot, std::string_view origin);
+    [[nodiscard]] bool lazy_slot_fits(unsigned slot, std::string_view origin,
+                                      std::uint64_t pool_limit = std::numeric_limits<std::uint64_t>::max());
+    bool lane_decline_reported_ = false;  // one decline line per pressure episode
     void evict_slot(unsigned slot);
     void prewarm_grown_slot_windows(std::span<const std::uint32_t> slots);
     bool lazy_served_slots_ = false;

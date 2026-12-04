@@ -166,6 +166,18 @@ void test_lazy_planners() {
     require(lazy_growth_wave(0U, 8U, 56U) == 0U && lazy_growth_wave(4U, 8U, 0U) == 0U, "no demand, no growth");
 }
 
+void lane_host_floor() {
+    using strix::serve::resident_lane_fits;
+    constexpr std::uint64_t gib = 1ULL << 30U;
+    require(!resident_lane_fits(7U * gib + gib / 2U, 7U * gib + gib / 2U, 2U * gib, true),
+            "integrated: the host floor refuses a lane free/8 admits");
+    require(resident_lane_fits(7U * gib + gib / 2U, 7U * gib + gib / 2U, 2U * gib, false),
+            "discrete: the relative headroom alone decides");
+    require(resident_lane_fits(8U * gib, 8U * gib, 2U * gib, true), "exactly the floor is admitted");
+    require(!resident_lane_fits(80U * gib, 80U * gib, 71U * gib, true), "the relative headroom still holds");
+    require(!resident_lane_fits(80U * gib, gib, 2U * gib, true), "a pool below the lane refuses without underflow");
+}
+
 void idle_lane_hysteresis() {
     using namespace std::chrono_literals;
     using strix::serve::IdleLaneHold;
@@ -197,5 +209,6 @@ int main() {
     precision_fallback();
     lazy_switch_gates_pressure();
     idle_lane_hysteresis();
+    lane_host_floor();
     std::puts("resident_lane_pool_tests PASS");
 }

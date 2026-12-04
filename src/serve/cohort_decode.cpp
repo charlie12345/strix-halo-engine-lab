@@ -50,6 +50,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <bit>
 #include <utility>
 
 namespace strix::serve {
@@ -1287,15 +1288,18 @@ std::uint32_t CohortDecoder::release_idle_lanes() {
     if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return 0U;
     const auto due = backend_.next_idle_release();
     const auto now = std::chrono::steady_clock::now();
-    if (!due || *due > now) return 0U;
+    if (!due || *due > now || now < idle_release_retry_) return 0U;
+    const auto retry_later = [&] { idle_release_retry_ = now + std::chrono::seconds(1); };  // never spin the owner
     std::uint32_t released = 0U;
     try {
         released = backend_.release_idle_lanes(now);
     } catch (const std::runtime_error& ex) {
         // Optional work: a lane that cannot be returned stays backed (no request is affected).
+        retry_later();
         std::fprintf(stderr, "strix-lazy-lanes/v1 event=idle-release-failed error=%s\n", ex.what());
         return 0U;
     }
+    if (released == 0U) retry_later();
     if (released != 0U) {
         std::fprintf(stderr, "strix-lazy-lanes/v1 event=idle-release released=%u live=%zu\n", released,
                      static_cast<std::size_t>(live()));
@@ -1306,7 +1310,8 @@ std::uint32_t CohortDecoder::release_idle_lanes() {
 
 std::optional<std::chrono::steady_clock::time_point> CohortDecoder::idle_release_due() const {
     if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return std::nullopt;
-    return backend_.next_idle_release();
+    const auto due = backend_.next_idle_release();
+    return due ? std::optional{std::max(*due, idle_release_retry_)} : std::nullopt;
 }
 
 void CohortDecoder::settle_lazy_startup() {
@@ -2095,20 +2100,37 @@ void CohortDecoder::admit() {
         // request only after its blocks are allocated). A lane that does not fit never reaches a forward, so a
         // failure is this request's alone: it waits for a finishing lane, or fails if nothing runs to free memory.
         if (lazy_lanes) {
-            const auto index = static_cast<std::uint32_t>(free - lanes_.begin());
+            auto index = static_cast<std::uint32_t>(free - lanes_.begin());
             std::string declined;
-            try {
-                backend_.prepare_lane(index);
-            } catch (const std::runtime_error& ex) {
-                // Capacity, allocation and any other runtime failure of this lane's preparation (capture, graph,
-                // directory copy) decline this request only; logic errors stay fatal.
-                declined = ex.what();
-                if (declined.empty()) declined = "lane preparation failed";
+            const auto prepare = [&] {
+                declined.clear();
+                try {
+                    backend_.prepare_lane(index);
+                } catch (const std::runtime_error& ex) {
+                    // Capacity, allocation and any other runtime failure of this lane's preparation (capture, graph,
+                    // directory copy) decline this request only; logic errors stay fatal.
+                    declined = ex.what();
+                    if (declined.empty()) declined = "lane preparation failed";
+                }
+            };
+            prepare();
+            if (!declined.empty()) {
+                // Idle release leaves gaps: a free lane that is already backed needs no memory, use it first.
+                for (auto other = lanes_.begin(); other != lanes_.end(); ++other) {
+                    const auto candidate = static_cast<std::uint32_t>(other - lanes_.begin());
+                    if (*other || candidate == index || !backend_.lane_backed(candidate)) continue;
+                    free = other;
+                    index = candidate;
+                    prepare();
+                    break;
+                }
             }
             if (!declined.empty()) {
                 ++lazy_lane_declines_;
                 const bool requeue = live() != 0U;
-                std::fprintf(stderr, "strix-lazy-lanes/v1 event=prepare-declined lane=%u live=%zu action=%s\n",
+                // Retried every step while waiting: log the 1st, 2nd, 4th, 8th... and every real failure.
+                if (!requeue || std::has_single_bit(lazy_lane_declines_))
+                    std::fprintf(stderr, "strix-lazy-lanes/v1 event=prepare-declined lane=%u live=%zu action=%s\n",
                              index, static_cast<std::size_t>(live()), requeue ? "requeue" : "fail");
                 if (requeue) {
                     ++admission_blocked_;

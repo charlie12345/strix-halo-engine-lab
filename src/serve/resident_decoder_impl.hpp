@@ -293,14 +293,22 @@ void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
 }
 
 template <class Binding>
-bool ResidentDecoder<Binding>::lazy_slot_fits(unsigned slot, std::string_view origin) {
-    const auto memory = device::native::memory_info();
+bool ResidentDecoder<Binding>::lazy_slot_fits(unsigned slot, std::string_view origin, std::uint64_t pool_limit) {
+    auto memory = device::native::memory_info();
+    memory.free = static_cast<std::size_t>(std::min<std::uint64_t>(memory.free, pool_limit));
     const auto free = resident_device_free(memory.free, memory.total, resident_device_budget_);
     const auto needed = slot_footprint(slot_windows_).bytes_for_slot(slot);
-    if (needed <= free - resident_memory_headroom(free)) return true;
+    // Slot 0 is the server itself: its load is admitted by the slot plan, not by the host floor.
+    const bool floored = slot != 0U && memory.host_available.has_value();
+    if (resident_lane_fits(free, memory.free, needed, floored)) {
+        lane_decline_reported_ = false;
+        return true;
+    }
+    if (std::exchange(lane_decline_reported_, true)) return false;
     profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::backend,
         "slot=" + std::to_string(slot) + " " + std::string(origin), "resident lane needs " + std::to_string(needed) +
-            " B, free " + std::to_string(free) + " B before headroom"}, std::cerr);
+            " B, free " + std::to_string(free) + " B before headroom, host floor " +
+            std::to_string(floored ? kResidentHostFloor : 0U) + " B"}, std::cerr);
     return false;
 }
 
@@ -343,12 +351,16 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
     const auto wave = lazy_growth_wave(demand, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
     std::vector<std::uint32_t> grown;
     grown.reserve(wave);
+    // The free figure may lag the allocations of this wave (and their drafter contexts are bound later): charge every
+    // granted lane against the figure read before the wave as well.
+    std::uint64_t pool = wave == 0U ? 0U : device::native::memory_info().free;
     for (std::uint32_t i = 0U; i < wave; ++i) {
         // Stop at the first lane that does not fit: the admission's own prepare_served_slot then decides that
         // request alone (requeue or fail), never a member of a running forward.
-        if (!lazy_slot_fits(unbacked[i], "wave")) break;
+        if (!lazy_slot_fits(unbacked[i], "wave", pool)) break;
         try {
             if (allocate_slot(unbacked[i])) grown.push_back(unbacked[i]);
+            pool -= std::min(pool, slot_footprint(slot_windows_).bytes_for_slot(unbacked[i]));
         } catch (const DeviceAllocationError& error) {
             profile::record_decline({"STRIX_SERVE_KV_LAZY", "on", "lane-declined", profile::DeclineOrigin::memory,
                 "slot=" + std::to_string(unbacked[i]) + " wave", error.what()}, std::cerr);
@@ -361,6 +373,9 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
               << " grown=" << grown.size() << " backed=" << resident_slots_ << '\n';
     for (const auto slot : grown) report_slot_memory("grow", slot);
     prewarm_grown_slot_windows(grown);
+    // Geometric surplus may never be admitted: hold it like a released lane (prepare_served_slot claims it).
+    if (release_idle_slots_)
+        for (const auto slot : grown) idle_lanes_.released(slot, std::chrono::steady_clock::now());
     return static_cast<unsigned>(grown.size());
 }
 

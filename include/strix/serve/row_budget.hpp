@@ -128,6 +128,18 @@ struct CohortRowPlan {
     return limit == 0U ? free : std::min(free, limit > used ? limit - used : 0U);
 }
 
+// A lazy lane on integrated memory must also leave this much of the shared pool: GTT pages are invisible to the OOM
+// killer, so free/8 alone (which shrinks with what is left) is no protection for the host.
+inline constexpr std::uint64_t kResidentHostFloor = std::uint64_t{6U} << 30U;
+
+// True when a lane of `needed` bytes keeps the relative headroom of the device budget and, on integrated memory
+// (`integrated`), the fixed host floor of the shared pool (`pool_free`: min(device free, host available)).
+[[nodiscard]] constexpr bool resident_lane_fits(std::uint64_t free, std::uint64_t pool_free, std::uint64_t needed,
+                                                bool integrated) noexcept {
+    if (needed > free - resident_memory_headroom(free)) return false;
+    return !integrated || (pool_free >= needed && pool_free - needed >= kResidentHostFloor);
+}
+
 void report_resident_budget(const device::MemoryBudgetSnapshot& memory,
     unsigned admitted, unsigned requested, std::uint64_t pretile, std::uint64_t window_programs);
 

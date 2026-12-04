@@ -86,8 +86,7 @@ inline MiniServeCohort make_mini_device_cohort(
         step_limits.rows(row_limit), MiniResidentModel::model_id);
     if (mini_resident_sampling_tier(opt.tier))
         if (const auto warning = spec::missing_block_drafter_warning(drafters.block); !warning.empty())
-            std::cerr << warning << '
-';
+            std::cerr << warning << '\n';
     const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, drafters.route, slot_cap,
         serve::wide_cohort_enabled(), opt.tier == profile::Name::standard, drafters.dspark.enabled(), wide_verify);
     std::uint64_t wide_target_row_bytes = 0U;

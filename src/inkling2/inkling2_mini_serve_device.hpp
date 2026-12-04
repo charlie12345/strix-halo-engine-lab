@@ -12,8 +12,8 @@
 #include "inkling2_mini_weight_device.hpp"
 #if defined(__HIPCC__)
 #include "moe_core/hip_grouped_round_receipt.hpp"
-#endif
 #include "core/bf16_rows_plan.hpp"
+#endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
 #include "strix/serve/fixed_weight_image.hpp"
@@ -637,8 +637,12 @@ inline MiniServeCohort make_mini_device_cohort(
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")
               << " wide_dense_candidate " << dense_policy.candidate_name()
+#if defined(__HIPCC__)
               << " bf16_fixed_rows32 " << (dense_policy.hip_fixed_wmma() && core::fma_rows::bf16_fixed_rows32_enabled()
                     ? "on" : "off")
+#else
+              << " bf16_fixed_rows32 off"
+#endif
               << " sp4_head_fixed_image " << (fixed_weight_image ? serve::kFixedWeightImageIdentity
                     : serve::fixed_weight_image_requested() ? "declined" : "off")
               << " cuda_router_mma " << (dense_policy.cuda_router != serve::ResidentCudaRouterBand::off

@@ -52,7 +52,7 @@ struct DigestArgs {
     bool post;  // false: input digest before the call; true: input after + every member's output
 };
 
-__global__ __launch_bounds__(kDigestThreads)
+static __global__ __launch_bounds__(kDigestThreads)
 void reserve_kernel(Record* records, unsigned long long* cursor, unsigned* cell, std::uint32_t capacity, Meta meta) {
     __shared__ unsigned base;
     const unsigned count = meta.M * meta.members;
@@ -84,7 +84,7 @@ void reserve_kernel(Record* records, unsigned long long* cursor, unsigned* cell,
 
 // grid (M, 1 + members): y = 0 digests input row x; y = 1 + m digests member m's output row x (post) or, before the
 // call, member m's weight row 0 (block x = 0 only; stored in every row record of the member).
-__global__ __launch_bounds__(kDigestThreads)
+static __global__ __launch_bounds__(kDigestThreads)
 void digest_kernel(Record* records, const unsigned* cell, DigestArgs args) {
     __shared__ std::uint64_t partial[kDigestThreads];
     const unsigned base = *cell;

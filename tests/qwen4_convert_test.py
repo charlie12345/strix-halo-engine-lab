@@ -175,6 +175,24 @@ def test_layout(tmp):
     gq = gq_quant.dequant_q4_k(T4["blk.0.ffn_gate_exps.weight"][2], 4 * 32, tc["hidden_size"]).reshape(4, 32, -1)
     err4 = np.abs(gq - G("blk.0.ffn_gate_exps.weight")).max()
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
+    # --ple-type: the PLE table in a gather block type, everything else byte-equal to the BF16-PLE q4_k pack
+    table = np.concatenate(shards).astype(np.float32)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+        outp = os.path.join(tmp, "m4-%s.gguf" % name)
+        recp = cv.convert(hf, outp, "q4_k", ple_type=name)
+        _, TP = read_gguf(outp)
+        pt = TP["per_layer_token_embd.weight"]
+        check(pt[0] == gt and recp["ple_type"] == name, "ple type %s stored" % name)
+        check(all(TP[n] == T4[n] for n in T4 if n != "per_layer_token_embd.weight"), "only the PLE table changes (%s)" % name)
+        y = deq(pt[2], table.shape[0], table.shape[1])
+        rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
+        check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+    for pack in ("bf16", "q8_0"):
+        try:
+            cv.convert(hf, os.path.join(tmp, "x.gguf"), pack, plan_only=True, ple_type="iq4_nl")
+            raise AssertionError("lossy PLE accepted for " + pack)
+        except cv.Refused as e:
+            check("q4_k FAST/TURBO pack only" in str(e), "lossy PLE refusal: %s" % e)
 
 
 def test_refusals(tmp):
@@ -249,6 +267,83 @@ def test_ref_quantizers(tmp):
     check(np.all(e1 <= e0 + 1e-4), "make_qkx2 search does not lose to its start")
 
 
+def _iq4nl_scalar(xb):
+    """Direct sequential float32 port of ggml quantize_row_iq4_nl_impl for one 32-block (no imatrix, ntry 7)."""
+    f = np.float32
+    v = [int(t) for t in gq_quant.IQ4NL_VALUES]
+
+    def idx(a):
+        if a <= v[0]:
+            return 0
+        if a >= v[15]:
+            return 15
+        ml, mu = 0, 15
+        while mu - ml > 1:
+            mav = (ml + mu) // 2
+            if a < v[mav]:
+                mu = mav
+            else:
+                ml = mav
+        return mu - 1 if a - f(v[mu - 1]) < f(v[mu]) - a else mu
+
+    amax, mx = f(0), f(0)
+    for t in xb:
+        if abs(t) > amax:
+            amax, mx = f(abs(t)), f(t)
+    if amax < f(1e-15):
+        d = f(0)
+    else:
+        def fit(inv):
+            sqx, sq2 = f(0), f(0)
+            for t in xb:
+                q = f(v[idx(f(inv * t))])
+                w = f(t * t)
+                sqx, sq2 = f(sqx + f(f(w * q) * t)), f(sq2 + f(f(w * q) * q))
+            return sqx, sq2
+        sqx, sq2 = fit(f(f(1) / f(-mx / f(v[0]))))
+        d = f(sqx / sq2)
+        best = f(d * sqx)
+        for itry in range(-7, 8):
+            sqx, sq2 = fit(f(f(itry + v[0]) / mx))
+            if sq2 > 0 and f(sqx * sqx) > f(best * sq2):
+                d = f(sqx / sq2)
+                best = f(d * sqx)
+    inv = f(1) / d if d else f(0)
+    L = [idx(f(inv * t)) for t in xb]
+    return np.float16(d).tobytes() + bytes(L[j] | (L[16 + j] << 4) for j in range(16))
+
+
+def test_iq4_nl(tmp):
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((6, 128)).astype(np.float32)
+    x[1] = 0.0                       # flat block: scale 0, every index the table entry nearest 0
+    x[2, :32] = 1e-3                 # one repeated value
+    x[3] *= np.float32(40)           # large magnitude
+    raw = gq_quant.quant_iq4_nl(x)
+    check(len(raw) == 6 * 4 * 18, "iq4_nl size")
+    y = gq_quant.dequant_iq4_nl(raw, 6, 128)
+    check(np.all(y[1] == 0), "iq4_nl flat block is zero")
+    rel = np.sqrt(((y - x) ** 2).mean()) / np.sqrt((x ** 2).mean())
+    check(rel < 0.12, "iq4_nl relative rms error %g" % rel)
+    # vectorised = ggml's sequential algorithm; numpy's pairwise sums may only flip an exact tie, so the weighted
+    # error of any differing block must equal the scalar one to float precision
+    B = x.reshape(-1, 32)
+    same = 0
+    for i, xb in enumerate(B):
+        a, s = raw[18 * i:18 * i + 18], _iq4nl_scalar(xb)
+        if a == s:
+            same += 1
+            continue
+        def objective(enc):  # ggml's selection score (sum w q x)^2 / sum w q^2 of the stored indices, float64
+            L = np.frombuffer(enc[2:], np.uint8)
+            q = gq_quant.IQ4NL_VALUES[np.concatenate([L & 0x0F, L >> 4])].astype(np.float64)
+            w = xb.astype(np.float64) ** 2
+            return (w * q * xb).sum() ** 2 / (w * q * q).sum()
+        oa, os_ = objective(a), objective(s)
+        check(abs(oa - os_) <= 1e-5 * os_, "iq4_nl block %d differs from the scalar port beyond a tie (%g vs %g)" % (i, oa, os_))
+    check(same >= len(B) - 1, "iq4_nl byte-equal to the scalar port on %d/%d blocks" % (same, len(B)))
+
+
 def test_golden_compare(tmp):
     import golden_compare as gc
     g = {"gen": [5, 6, 7, 8], "steps": [{"margin": 1.0}, {"margin": 0.01}, {"margin": 2.0}, {"margin": 2.0}]}
@@ -261,7 +356,7 @@ def test_golden_compare(tmp):
 
 
 def main():
-    for fn in (test_golden_compare, test_ref_quantizers, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

@@ -3,7 +3,8 @@
 
   quant_q5_1(x)  x float32 [rows, K], K % 32 == 0  -> bytes   (ggml quantize_row_q5_1_ref)
   quant_q4_k(x)  x float32 [rows, K], K % 256 == 0 -> bytes   (ggml quantize_row_q4_K_ref, make_qkx2_quants)
-  dequant_q5_1 / dequant_q4_k                                    (ggml dequantize_row_*)
+  quant_iq4_nl(x) x float32 [rows, K], K % 32 == 0 -> bytes   (ggml quantize_row_iq4_nl_ref: no imatrix, ntry 7)
+  dequant_q5_1 / dequant_q4_k / dequant_iq4_nl                   (ggml dequantize_row_*)
 
 The algorithms are ggml's reference ones, vectorised over blocks. Rounding is RNE like ggml's nearest_int for the
 scale search and truncation of (x + 0.5) for Q5_1, as in ggml. Sums are numpy reductions, so a block whose choice sits
@@ -142,3 +143,61 @@ def dequant_q4_k(raw, rows, k):
     qs = b[:, 16:].reshape(nb, 4, 32)
     q = np.stack([qs & 0x0F, qs >> 4], axis=2).reshape(nb, 8, 32).astype(np.float32)
     return (q * (d * sc)[:, :, None] - (m * mn)[:, :, None]).reshape(rows, k)
+
+
+# ----------------------------------------------------------------------------- IQ4_NL
+IQ4NL_VALUES = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+
+
+def _iq4nl_index(a):
+    """ggml best_index_int8(16, kvalues_iq4nl, a): nearest table value, the lower one wins only when strictly nearer."""
+    v = IQ4NL_VALUES
+    mu = np.clip(np.searchsorted(v, a, side="right"), 1, 15)
+    lower = (a - v[mu - 1]) < (v[mu] - a)
+    i = np.where(lower, mu - 1, mu)
+    return np.where(a <= v[0], 0, np.where(a >= v[15], 15, i)).astype(np.uint8)
+
+
+def quant_iq4_nl(x):
+    """quantize_row_iq4_nl_impl(32, 32, ..., quant_weights=NULL, ntry=7): weights x^2, scale -max/v0, 15 tried
+    inverse scales (itry + v0)/max, the weighted least-squares scale of the best, final indices from 1/scale."""
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 32)
+    w = b * b
+    amax_i = np.abs(b).argmax(1)  # first index of the largest |x| (ggml: strict >)
+    mx = b[np.arange(b.shape[0]), amax_i]
+    live = np.abs(mx) >= np.float32(1e-15)  # GROUP_MAX_EPS
+    safe = np.where(live, mx, np.float32(1))
+    v0 = IQ4NL_VALUES[0]
+
+    def fit(inv):
+        q = IQ4NL_VALUES[_iq4nl_index(inv[:, None] * b)]
+        return (w * q * b).sum(1, dtype=np.float32), (w * q * q).sum(1, dtype=np.float32)
+
+    d0 = (-safe / v0).astype(np.float32)
+    sqx, sq2 = fit((np.float32(1) / d0).astype(np.float32))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        d = np.where(sq2 > 0, sqx / sq2, np.float32(0)).astype(np.float32)
+    best = (d * sqx).astype(np.float32)
+    for itry in range(-7, 8):
+        sqx, sq2 = fit(((np.float32(itry) + v0) / safe).astype(np.float32))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            better = (sq2 > 0) & (sqx * sqx > best * sq2)
+            dn = np.where(sq2 > 0, sqx / sq2, np.float32(0)).astype(np.float32)
+        d = np.where(better, dn, d)
+        best = np.where(better, (dn * sqx).astype(np.float32), best)
+    d = np.where(live, d, np.float32(0)).astype(np.float32)
+    with np.errstate(divide="ignore"):
+        inv = np.where(d != 0, np.float32(1) / d, np.float32(0)).astype(np.float32)
+    L = _iq4nl_index(inv[:, None] * b)
+    out = np.empty((b.shape[0], 18), dtype=np.uint8)
+    out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = L[:, :16] | (L[:, 16:] << 4)
+    return out.tobytes()
+
+
+def dequant_iq4_nl(raw, rows, k):
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 18)
+    d = b[:, 0:2].copy().view(np.float16).astype(np.float32)
+    qs = b[:, 2:]
+    L = np.concatenate([qs & 0x0F, qs >> 4], axis=1)
+    return (IQ4NL_VALUES[L] * d).reshape(rows, k)

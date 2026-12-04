@@ -42,9 +42,13 @@ sys.path.insert(0, os.path.join(_here, "..", "weight"))
 import ggml_ref_quant  # noqa: E402
 
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
-GGML_Q5_1, GGML_Q4_K = 7, 12
-TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K"}
+GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
+TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
+              GGML_IQ4_NL: "IQ4_NL"}
 PACKS = ("bf16", "q8_0", "q4_k")
+# PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). BF16 keeps the
+# release values; Q5_1 / IQ4_NL are lossy and only for the q4_k (FAST / TURBO) pack, judged by gate v2 vs BF16.
+PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
 LM = "model.language_model."
@@ -101,8 +105,12 @@ def rope_dims(tc):
 class Plan:
     """Ordered engine tensors: (name, shape, ggml type, producer of row chunks). Producers yield float32 / BF16 raw."""
 
-    def __init__(self, st, pack):
-        self.st, self.pack, self.items, self.used = st, pack, [], set()
+    def __init__(self, st, pack, ple_type="bf16"):
+        if ple_type not in PLE_TYPES:
+            raise Refused("unknown PLE table type " + str(ple_type))
+        if ple_type != "bf16" and pack != "q4_k":
+            raise Refused("a lossy PLE table (%s) is for the q4_k FAST/TURBO pack only; %s keeps BF16" % (ple_type, pack))
+        self.st, self.pack, self.ple_type, self.items, self.used = st, pack, ple_type, [], set()
 
     def src(self, name):
         if name not in self.st.index:
@@ -220,7 +228,8 @@ def add_gdn(p, blk, src, tc):
     p.add(blk + "ssm_conv1d.weight", (len(qkv_rows), tc["linear_conv_kernel_dim"]), GGML_F32,
           lambda: [base.as_f32(p.st.read(conv))[:, 0, :][qkv_rows]])
     alog = p.src(g + "A_log")
-    # ssm_a = -exp(A_log), computed in float64 and rounded once to float32.
+    # ssm_a = -exp(A_log), computed in float64 and rounded once to float32. Deliberate: 7 tensors then differ by 1 ulp
+    # from the third-party Q8_0 file (which rounds through float32); ours is the correctly rounded value, keep it.
     p.add(blk + "ssm_a", (len(perm),), GGML_F32,
           lambda: [(-np.exp(base.as_f32(p.st.read(alog)).astype(np.float64))).astype(np.float32)[perm]])
     p.gain(blk + "ssm_dt.bias", g + "dt_bias", perm=perm)
@@ -256,7 +265,7 @@ def ple_table(p, src):
             n = p.st.shape(k)[0]
             for r0 in range(0, n, chunk):
                 yield p.st.read(k, r0, min(n, r0 + chunk))
-    p.add("per_layer_token_embd.weight", (rows, dim), GGML_BF16, prod)
+    p.add("per_layer_token_embd.weight", (rows, dim), PLE_TYPES[p.ple_type], prod)
     return rows, dim
 
 
@@ -376,8 +385,16 @@ def _rows_parallel(fn):
     return run
 
 
+def _shutdown_pool():
+    global _POOL
+    if _POOL is not None:
+        _POOL.shutdown()
+        _POOL = None
+
+
 class Writer(base.GGUFWriter):
-    quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: ggml_ref_quant.quant_q5_1}
+    quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
+                  GGML_IQ4_NL: _rows_parallel(ggml_ref_quant.quant_iq4_nl)}
 
     def kv(self, key, typ, val):
         self.kvs.append(_kv_u64_array_patch()(key, typ, val))
@@ -385,7 +402,7 @@ class Writer(base.GGUFWriter):
 
 def nbytes(shape, gtype):
     n = int(np.prod(shape, dtype=np.int64))
-    block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144)}.get(gtype)
+    block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18)}.get(gtype)
     if block:
         if shape[-1] % block[0]:
             raise Refused("%s needs rows %% %d" % (TYPE_NAMES[gtype], block[0]))
@@ -394,8 +411,8 @@ def nbytes(shape, gtype):
 
 
 # ----------------------------------------------------------------------------- build
-def plan_main(st, tc, pack):
-    p = Plan(st, pack)
+def plan_main(st, tc, pack, ple_type="bf16"):
+    p = Plan(st, pack, ple_type)
     kinds = layer_kinds(tc)
     ple_i = ple_layer(tc)
     p.matrix("token_embd.weight", LM + "embed_tokens.weight")
@@ -451,11 +468,11 @@ def write(p, path, tc, tok, blocks, nextn, ple):
             for n, s, t, _ in p.items]
 
 
-def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False):
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type="bf16"):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
-    p, ple = plan_main(st, tc, pack)
+    p, ple = plan_main(st, tc, pack, ple_type)
     pm = plan_mtp(st, tc, pack) if mtp_out else None
     used = p.used | (pm.used if pm else set())
     skipped = sorted(k for k in st.index if k not in used)
@@ -463,7 +480,7 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False):
     stray = [k for k in skipped if not k.startswith("model.visual.") and not (k.startswith("mtp.") and not mtp_out)]
     if stray:
         raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
-    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "source": os.path.abspath(hf_dir),
+    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": ple_type, "source": os.path.abspath(hf_dir),
            "release_tensors": len(st.index), "skipped_vision": len(vision),
            "skipped_mtp": 0 if mtp_out else sum(1 for k in skipped if k.startswith("mtp.")),
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
@@ -590,7 +607,7 @@ def synthetic_hf(out, seed=7):
     for n in ("norm_key", "norm_query", "norm_conv"):
         w(x + n + ".weight", hc)
     for s in range(12):  # > 10 shards: the numeric order differs from the lexicographic one
-        w(x + "ple_embedding.ngram_embedding.shard_%d.weight" % s, 3 + s % 2, 16)
+        w(x + "ple_embedding.ngram_embedding.shard_%d.weight" % s, 3 + s % 2, 32)  # width % 32: block PLE types
     T[x + "ple_embedding.layer_multipliers"] = np.array([3, 5, 7], dtype=np.int64)
     T[x + "ple_embedding.ngram_heads_offsets"] = np.array([0, 11, 22, 33], dtype=np.int64)
     T[x + "ple_embedding.ngram_heads_vocab_sizes"] = np.array([11, 11, 11, 11], dtype=np.int64)
@@ -636,7 +653,9 @@ def main(argv=None):
     ap.add_argument("--mtp-out")
     ap.add_argument("--receipt")
     ap.add_argument("--plan-only", action="store_true", help="check the map and print sizes, write nothing")
-    ap.add_argument("--jobs", type=int, default=1, help="worker processes for the Q4_K experts (same bytes)")
+    ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default="bf16",
+                    help="PLE n-gram table storage (q5_1 / iq4_nl: q4_k pack only, lossy, gate v2 vs the BF16 reference)")
+    ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
     a = ap.parse_args(argv)
     global JOBS
@@ -647,12 +666,12 @@ def main(argv=None):
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
-        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only)
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]
-                print("qwen4 convert %s: pack=%s tensors=%d bytes=%d%s" % (
-                    part, a.pack, r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+                print("qwen4 convert %s: pack=%s ple=%s tensors=%d bytes=%d%s" % (
+                    part, a.pack, a.ple_type, r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
         print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
             rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
             rec["tokenizer"]["merges"]))
@@ -660,6 +679,8 @@ def main(argv=None):
     except Refused as e:
         print("qwen4 convert refused: %s" % e, file=sys.stderr)
         return 2
+    finally:
+        _shutdown_pool()
 
 
 if __name__ == "__main__":

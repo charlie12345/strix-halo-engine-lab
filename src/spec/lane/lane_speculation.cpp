@@ -676,7 +676,7 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
         !envcfg::flag("STRIX_SERVE_CHAIN_STEADY_ARMS", true, EnvFlagMatch::exact) ||
         !envcfg::flag("STRIX_SERVE_CHAIN_STARTUP_CALIBRATION", true, EnvFlagMatch::exact))
         return;
-    config.arm_selector.steady_plain_floor = envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", true, EnvFlagMatch::exact);
+    config.arm_selector.steady_plain_floor = envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", false, EnvFlagMatch::exact);
     const auto width = std::min({calibration_width, max_rows, backend.max_window(0U)});
     if (width < 2U) return;
     const LaneCalibrationBudget budget{config.arm_selector.clock_ms, std::chrono::milliseconds(

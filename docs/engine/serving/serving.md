@@ -129,7 +129,7 @@ An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
 `STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
 (default 8000). A device operation already submitted at the deadline completes
 before the slot is released. An incomplete table uses ordinary greedy scalar
-decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=0` restores the previous arm selection
+decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` enables this floor (off by default); 0 keeps the previous arm selection
 and lets an incomplete calibration use the incumbent costs.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.

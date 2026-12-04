@@ -779,7 +779,7 @@ std::map<std::uint64_t, CohortResult> run_all(CohortDecoder& dec) {
 }
 
 void test_chain_plain_floor_serving() {
-    const bool floor = strix::envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", true, strix::EnvFlagMatch::exact);
+    const bool floor = strix::envcfg::flag("STRIX_SERVE_CHAIN_PLAIN_FLOOR", false, strix::EnvFlagMatch::exact);
     constexpr std::array<double, 8> prices{25.0, 34.0, 42.0, 50.0, 64.0, 72.0, 80.0, 109.0};
     constexpr std::array<double, 7> prior{0.95, 0.9, 0.9, 0.8, 0.7, 0.6, 0.5};
     const auto input = request(901U, 12U, 32U, 9U);

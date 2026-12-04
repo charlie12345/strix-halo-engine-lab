@@ -217,14 +217,19 @@ The wide price compares the wide K round with plain only. With
 the narrow priced depth the same width runs without wide verify: per context
 class and live width, committed ids per decode ms of clean rounds (no capture,
 prompt rows or riders) of each route; wide is tried first, then narrow, then
-the higher yield serves and the other route is re-measured by two rounds every
-`STRIX_SERVE_WIDE_ARBITER_PROBE` rounds (default 64). The first round after a
-route switch is not a sample. `strix-wide-arbiter/v1` prints the setting and
-the wide trace reports `narrow:arbiter`. Ids do not depend on the route.
+the higher yield serves and the other route is re-measured by three rounds
+(two samples) every `STRIX_SERVE_WIDE_ARBITER_PROBE` rounds (default 64). The
+first round after a route switch is not a sample. The route is a wall-clock
+decision, so the arbiter is refused (startup decline, `reason=` in
+`strix-wide-arbiter/v1`) unless the engine binds deterministic mixed arithmetic
+and the backend's mixed arithmetic does not follow the row count; where it
+engages, ids do not depend on the route. The wide trace reports
+`narrow:arbiter`.
 `STRIX_SPEC_FIXED_DEPTH_PRICED=1` (default 0) turns `STRIX_SPEC_FIXED_DEPTH`
-from a forced depth into one more priced candidate: the untrimmed K shape runs
-only in rounds where its priced yield beats the incumbent depths
-(`strix-spec-fixed-depth-priced/v1`).
+from a forced depth into one more priced candidate at every chooser (lane
+round depth, cohort measured depth, round work price, block row trim, block
+arbiter, proposal planner): K is offered and runs only in rounds where its
+priced yield beats the incumbent depths (`strix-spec-fixed-depth-priced/v1`).
 The device and context receipts record the table used for a run.
 
 The successor draft uses committed taps and can run while the reply copies

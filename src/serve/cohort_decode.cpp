@@ -92,12 +92,6 @@ unsigned wide_plain_refresh_rounds() {
     return rounds;
 }
 
-// Wide vs narrow route arbiter (default off). Read once; the receipt prints with strix-wide-verify/v1.
-bool wide_route_arbiter() {
-    static const bool on = envcfg::flag("STRIX_SERVE_WIDE_ARBITER", false, EnvFlagMatch::exact);
-    return on;
-}
-
 unsigned wide_route_probe_period() {
     static const auto rounds = envcfg::number<unsigned>("STRIX_SERVE_WIDE_ARBITER_PROBE",
         WideRouteArbiter::default_probe_period, 2U * WideRouteArbiter::probe_rounds, 1U << 20U);
@@ -1038,6 +1032,15 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         config_.deterministic_mixed_rounds = envcfg::flag("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS",
             config_.round_calibration_vocabulary == 0U, EnvFlagMatch::exact);
     }
+    // The wide/narrow route arbiter decides by wall clock, so it needs routes whose ids agree: refused unless the
+    // engine bound deterministic mixed arithmetic and the backend's mixed arithmetic does not follow the row count.
+    const char* const wide_route_reason = !envcfg::flag("STRIX_SERVE_WIDE_ARBITER", config_.wide_route_arbiter,
+                                                        EnvFlagMatch::exact) ? "off"
+        : !bound_mixed_arithmetic ? "mixed-arithmetic-unbound"
+        : config_.width_dependent_mixed_arithmetic ? "width-dependent-mixed-arithmetic"
+        : "bound-mixed-arithmetic";
+    const bool wide_route_requested = std::string_view(wide_route_reason) != "off";
+    config_.wide_route_arbiter = std::string_view(wide_route_reason) == "bound-mixed-arithmetic";
     calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
         cohort_schedule_calibration_enabled(config_.exact_schedule);
     // FAST/TURBO: the fixed cohort plan is opt-in (STRIX_SERVE_FIXED_COHORT_PLAN=1). An engaged table without a
@@ -1176,9 +1179,13 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
                      step_scratch_->wide_verify.rows,
                      wide_pricing ? "startup" : "plain", wide_plain_refresh_rounds());
     if (wide_verify)
-        std::fprintf(stderr, "strix-wide-arbiter/v1 enabled=%u probe_period=%u probe_rounds=%u min_samples=%u "
-                     "key=context_class,width statistic=committed_ids_per_decode_ms\n", wide_route_arbiter() ? 1U : 0U,
-                     wide_route_probe_period(), WideRouteArbiter::probe_rounds, WideRouteArbiter::min_samples);
+        std::fprintf(stderr, "strix-wide-arbiter/v1 enabled=%u reason=%s probe_period=%u probe_rounds=%u "
+                     "min_samples=%u key=context_class,width statistic=committed_ids_per_decode_ms\n",
+                     config_.wide_route_arbiter ? 1U : 0U, wide_route_reason, wide_route_probe_period(),
+                     WideRouteArbiter::probe_rounds, WideRouteArbiter::min_samples);
+    if (wide_verify && wide_route_requested && !config_.wide_route_arbiter)
+        profile::record_decline({"STRIX_SERVE_WIDE_ARBITER", "1", "0", profile::DeclineOrigin::backend,
+            profile::decline_regime("decode", config_.prompt_slice, n), wide_route_reason}, std::cerr);
     if (bound_mixed_arithmetic && !wide_verify) {
         step_scratch_->startup_pricing = !config_.deterministic_mixed_rounds && n > 1U &&
             config_.round_calibration_vocabulary != 0U &&
@@ -1765,6 +1772,14 @@ std::uint64_t CohortDecoder::piece_rows(Lane& l, std::uint64_t want, std::uint32
         // and the remainder (a chunk the backend runs on its own) is the next call, after a decode round
         return (bounded ? l.chunk_end : l.region_end) - l.prompt_read;
     return prompt_piece_rows(l.chunk_end - l.prompt_read, want, full_slice, backend_.prompt_piece_rule());
+}
+
+std::array<std::uint64_t, 2> CohortDecoder::wide_route_samples() const {
+    std::array<std::uint64_t, 2> total{};
+    if (step_scratch_)
+        for (const auto& [key, route] : step_scratch_->wide_route)
+            for (std::size_t i = 0; i < total.size(); ++i) total[i] += route.samples[i];
+    return total;
 }
 
 double CohortDecoder::now_ms() {
@@ -3905,12 +3920,16 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
     // STRIX_SERVE_WIDE_ARBITER: an eligible round takes the wide route only while its realized yield is at least the
     // narrow route's at this key; startup trials keep the incumbent (wide whenever eligible).
-    WideRouteArbiter* wide_route = nullptr;
-    if (wide_eligible && !startup_trial && wide_route_arbiter()) {
+    // Context class of the wide keys (mean lane position): the route arbiter and the wide live price share it.
+    std::size_t wide_context = wide_context_ends.size();
+    if (wide_eligible) {
         std::uint64_t context_sum = 0U;
         for (const Lane* lane : run) context_sum += lane->position;
-        wide_route = &round.wide_route[{wide_context_class(context_sum / n), width}];
+        wide_context = wide_context_class(context_sum / n);
     }
+    WideRouteArbiter* wide_route = nullptr;
+    if (wide_eligible && !startup_trial && config_.wide_route_arbiter)
+        wide_route = &round.wide_route[{wide_context, width}];
     const bool wide_round = wide_eligible && (wide_route == nullptr || wide_route->take_wide(wide_route_probe_period()));
     const bool startup_policy = (round.startup_pricing || (wide_round && !startup_trial)) && width > 1U;
     std::size_t startup_context_band = 0U;
@@ -4046,12 +4065,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // An unpriced bucket uses the nearest priced class, lower first; with no
     // quote at all the round keeps the reference policy (K granted) and the
     // live price below learns from it.
-    std::size_t wide_context = wide_context_ends.size();
+    if (!wide_round) wide_context = wide_context_ends.size();
     bool wide_priced = false;
     if (wide_round) {
-        std::uint64_t context_sum = 0U;
-        for (const Lane* lane : run) context_sum += lane->position;
-        wide_context = wide_context_class(context_sum / n);
         const auto classes = round.wide_work_prices.size();
         const auto top = std::min(wide_context, classes - 1U);
         for (std::size_t distance = 0U; distance < classes && !wide_priced; ++distance) {
@@ -4259,6 +4275,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (fixed_lane_prefix({run[k]->tried, run[k]->kept}, rooms[k], fixed_k, fixed_min, config_.accept_prior,
                                   std::max(1.0, config_.accept_weight)).depth != 0U)
                 fixed_round = fixed_k;
+    // Priced fixed depth (STRIX_SPEC_FIXED_DEPTH_PRICED): K stays offered (candidate ladder) but no chooser forces it.
+    const auto forced_round = spec::draft::forced_fixed_depth(fixed_round, spec::draft::fixed_depth_priced());
     if (full_round_price) {
         const bool idle_width = measured_width && prompt_rows == 0U;
         if (idle_width) measured_width->probes.advance();
@@ -4464,7 +4482,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         lanes.clear();
         for (const Lane* lane : run) lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
         round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior, config_.accept_weight,
-                                  fixed_round, fixed_min);
+                                  forced_round, fixed_min);
     } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
     }

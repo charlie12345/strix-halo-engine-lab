@@ -19,6 +19,7 @@
 #include "strix/spec/chain_arm.hpp"
 #include "strix/token_sampling.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -982,6 +983,11 @@ struct CohortConfig {
     // The backend's mixed pass picks its arithmetic by physical row count (ResidentArithmeticPolicy::
     // width_dependent_mixed_kind, e.g. CUDA TURBO): prompt windows decline, their ids would depend on live width.
     bool width_dependent_mixed_arithmetic = false;
+    // Wide-verify route arbiter (STRIX_SERVE_WIDE_ARBITER overrides at construction, default off): wide vs narrow
+    // verify per round by realized yield, a wall-clock decision. Refused unless the engine bound deterministic mixed
+    // arithmetic (deterministic_mixed_rounds as bound, before its env override) on a backend whose mixed arithmetic
+    // does not follow the row count: only then are the ids of both routes the same.
+    bool wide_route_arbiter = false;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
@@ -1190,6 +1196,10 @@ public:
     void set_fake_clock(double ms_per_read) noexcept { fake_clock_ms_ = ms_per_read; }
     // Test hook: advances the fake clock by `ms` (a backend's modelled pass cost); no effect on the wall clock.
     void advance_fake_clock(double ms) noexcept { fake_now_ += ms; }
+    // The wide route arbiter as resolved at construction (refused without bound mixed arithmetic), and the clean
+    // samples its keys took per route, [narrow, wide].
+    [[nodiscard]] bool wide_route_arbiter() const noexcept { return config_.wide_route_arbiter; }
+    [[nodiscard]] std::array<std::uint64_t, 2> wide_route_samples() const;
 
 private:
     struct Lane;

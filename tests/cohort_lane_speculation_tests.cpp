@@ -1778,7 +1778,8 @@ void test_resident_wide_round() {
             startup_plain_delay = std::chrono::milliseconds(8);
         }
         static constexpr unsigned max_rows() { return WideVerifyPlan::max_rows; }
-        WideVerifyPlan wide_verify_plan() const override { return {max_rows()}; }
+        WideVerifyPlan wide_verify_plan() const override { return narrow_only ? WideVerifyPlan{} : WideVerifyPlan{max_rows()}; }
+        bool narrow_only = false;  // forced narrow: no wide verify plan
         bool prefers_device_greedy_prefix() const override { return true; }
         std::uint32_t max_window(std::uint32_t lane) const override {
             return lane == short_slot ? 1U : SpecBackend::max_window(lane);
@@ -2053,6 +2054,46 @@ void test_resident_wide_round() {
         const auto job = churn_request(index);
         check(results.contains(job.id) && results.at(job.id).error.empty() && results.at(job.id).ids == solo(job),
               "C8 churn preserves full IDs, including the sampled anchor neighbours");
+    }
+
+    // Wide route arbiter (rf_refaudit review P2): forced narrow (no wide plan), forced wide (arbiter off) and the
+    // arbiter (route by wall clock, both routes taken) emit the same ids; without bound mixed arithmetic it refuses.
+    const auto route_request = [](unsigned index) { return request(900U + index, {3U, index % kVocab, 1U}, 40U); };
+    const auto run_routes = [&](ResidentBackend& backend, CohortConfig route_config, bool narrow_only) {
+        backend.narrow_only = narrow_only;
+        auto decoder_ptr = std::make_unique<CohortDecoder>(backend, route_config);
+        backend.measured_decoder = decoder_ptr.get();
+        decoder_ptr->set_fake_clock(1.0);
+        for (unsigned index = 0U; index < 24U; ++index) decoder_ptr->submit(route_request(index));
+        decoder_ptr->run();
+        return std::pair{collect(*decoder_ptr), std::move(decoder_ptr)};
+    };
+    auto route_config = churn_config;
+    route_config.wide_route_arbiter = false;
+    ResidentBackend narrow_backend(8U), wide_backend(8U), arbiter_backend(8U), refused_backend(8U);
+    const auto narrow_run = run_routes(narrow_backend, route_config, true);
+    const auto wide_run = run_routes(wide_backend, route_config, false);
+    auto arbiter_config = route_config;
+    arbiter_config.deterministic_mixed_rounds = true;  // the engine binds width-independent mixed arithmetic
+    arbiter_config.wide_route_arbiter = true;
+    const auto arbiter_run = run_routes(arbiter_backend, arbiter_config, false);
+    auto refused_config = route_config;
+    refused_config.wide_route_arbiter = true;
+    const auto refused_run = run_routes(refused_backend, refused_config, false);
+    check(narrow_backend.wide_calls.empty() && !wide_backend.wide_calls.empty(), "forced routes are narrow / wide");
+    check(arbiter_run.second->wide_route_arbiter(), "arbiter engages on bound mixed arithmetic");
+    const auto samples = arbiter_run.second->wide_route_samples();
+    check(samples[0] != 0U && samples[1] != 0U, "arbiter measured both routes (narrow " + std::to_string(samples[0]) +
+          ", wide " + std::to_string(samples[1]) + ")");
+    check(!refused_run.second->wide_route_arbiter() && refused_run.second->wide_route_samples()[1] == 0U,
+          "arbiter refused without bound mixed arithmetic");
+    for (unsigned index = 0U; index < 24U; ++index) {
+        const auto job = route_request(index);
+        const auto same = [&](const auto& finished) {
+            return finished.contains(job.id) && finished.at(job.id).error.empty() && finished.at(job.id).ids == solo(job);
+        };
+        check(same(narrow_run.first) && same(wide_run.first) && same(arbiter_run.first) && same(refused_run.first),
+              "forced narrow, forced wide, arbiter and refused arbiter emit the same ids");
     }
     std::filesystem::remove_all(directory);
 

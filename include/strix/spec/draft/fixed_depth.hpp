@@ -60,10 +60,20 @@ struct FixedDepthCaps {
 [[nodiscard]] inline bool fixed_depth_priced() {
     static const bool value = [] {
         const bool on = envcfg::flag("STRIX_SPEC_FIXED_DEPTH_PRICED", false, EnvFlagMatch::exact);
-        if (fixed_depth() != 0U) std::fprintf(stderr, "strix-spec-fixed-depth-priced/v1 priced=%u\n", on ? 1U : 0U);
+        if (fixed_depth() != 0U)
+            std::fprintf(stderr, "strix-spec-fixed-depth-priced/v1 priced=%u "
+                         "sites=round_depth,measured_depth,round_work,block_trim,block_arbiter,proposal_planner\n",
+                         on ? 1U : 0U);
         return on;
     }();
     return value;
 }
+
+// The depth a chooser forces: K when the fixed depth is forced, 0 when it is off or priced. Every chooser that
+// forces K reads this one value; the sites that only offer K as a candidate read fixed_depth().
+[[nodiscard]] constexpr std::uint32_t forced_fixed_depth(std::uint32_t fixed, bool priced) noexcept {
+    return priced ? 0U : fixed;
+}
+[[nodiscard]] inline std::uint32_t forced_fixed_depth() { return forced_fixed_depth(fixed_depth(), fixed_depth_priced()); }
 
 }  // namespace strix::spec::draft

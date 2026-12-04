@@ -167,7 +167,8 @@ BlockDrafter::Plan BlockDrafter::plan(const StepParams& params, bool price_draft
     in.content = params.content;
     in.price_draft_arm = price_draft_arm;
     b.decision = arbiter_.decide(in);
-    if (const auto fixed = draft::fixed_depth(); fixed != 0U && use_chain) {
+    if (const auto fixed = draft::forced_fixed_depth(); fixed != 0U && use_chain) {
+        // Priced fixed depth: decide() above already priced every model depth up to its widest window, K included.
         // Fixed-K round: the model drafts K rows every round (no arbiter depth, no lookup preference).
         const auto k = draft::fixed_depth_k(fixed, {.max_block = config_.max_block, .max_rows = max_rows,
             .remaining = params.remaining, .chain_max_k = config_.chain_max_k});

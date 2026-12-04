@@ -277,7 +277,8 @@ struct WideLivePrice {
 // route's tail (successor draft) and is not a sample. Emitted ids never depend on the route: wide admission requires
 // the fixed (width-independent) arithmetic both routes run; only the rows per round change.
 struct WideRouteArbiter {
-    static constexpr unsigned min_samples = 2U, default_probe_period = 64U, probe_rounds = 2U;
+    // A probe yields probe_rounds - 1 samples (its first round is a switch round): 3 keeps two per period.
+    static constexpr unsigned min_samples = 2U, default_probe_period = 64U, probe_rounds = 3U;
     std::array<double, 2> yield{};       // [narrow, wide] committed ids per ms
     std::array<unsigned, 2> samples{};
     unsigned served = 0U, probing = 0U;
@@ -333,9 +334,9 @@ struct WideRouteArbiter {
     // Fixed-K rounds take the deepest offered shape within K, whatever its price. Priced (fixed_priced): the
     // fixed shape is offered by the caller's ladder and competes on the same price as every other depth.
     std::uint32_t fixed = 0U;
-    if (fixed_depth != 0U && !fixed_priced)
+    if (const auto forced = spec::draft::forced_fixed_depth(fixed_depth, fixed_priced); forced != 0U)
         for (const auto& candidate : candidates)
-            if (candidate.verify_passes != 0U && candidate.shape.depth <= fixed_depth)
+            if (candidate.verify_passes != 0U && candidate.shape.depth <= forced)
                 fixed = std::max(fixed, candidate.shape.depth);
     auto probe = best;
     for (const auto& candidate : candidates) {

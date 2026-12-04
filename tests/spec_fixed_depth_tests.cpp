@@ -1,6 +1,7 @@
 // Fixed-K draft rounds: the backend-neutral policy pieces (depth cap, chooser, planner, per-lane admission).
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
+#include "strix/spec/lane/round_depth.hpp"
 
 #include <algorithm>
 #include <array>
@@ -109,13 +110,20 @@ void test_wide_route_arbiter() {
     const auto first = serve(loses, 1.0, 1.1, 5U);
     expect(first == "WWNNN", "explore wide twice, then narrow past its switch round");
     expect(loses.settled() && loses.samples[0] == 2U && loses.samples[1] == 2U, "switch round is not a sample");
-    // Narrow wins (C8 -4.2 %, C64 -12.1 % cells): the wide route only runs as a 2-round probe per period.
+    // Narrow wins (C8 -4.2 %, C64 -12.1 % cells): the wide route only runs as a probe_rounds probe per period.
     // One cycle = period - 1 served rounds + probe_rounds probe rounds.
-    constexpr unsigned cycle = period - 1U + WideRouteArbiter::probe_rounds;
+    constexpr unsigned probe = WideRouteArbiter::probe_rounds;
+    constexpr unsigned cycle = period - 1U + probe;
     const auto steady = serve(loses, 1.0, 1.1, 4U * cycle);
-    expect(static_cast<std::size_t>(std::count(steady.begin(), steady.end(), 'W')) == 4U * WideRouteArbiter::probe_rounds,
+    expect(static_cast<std::size_t>(std::count(steady.begin(), steady.end(), 'W')) == 4U * probe,
            "losing wide route runs probe_rounds per cycle only");
-    expect(steady.find("WW") != std::string::npos && steady.find("WWW") == std::string::npos, "probes are 2 rounds");
+    expect(steady.find(std::string(probe, 'W')) != std::string::npos &&
+           steady.find(std::string(probe + 1U, 'W')) == std::string::npos, "probes are probe_rounds rounds");
+    // Every probe re-measures the losing route by probe_rounds - 1 samples (the switch round is dropped), and the
+    // return round to the served route is dropped too.
+    expect(probe >= 3U && loses.samples[1] == 2U + 4U * (probe - 1U), "a probe yields probe_rounds - 1 samples");
+    // Narrow: 4 cycles of period - 1 served rounds, the first round of cycles 2..4 returns from a probe.
+    expect(loses.samples[0] == 2U + 4U * (period - 1U) - 3U, "the round back from a probe is not a sample");
     // Wide wins: it serves, narrow is the probe.
     WideRouteArbiter wins;
     const auto won = serve(wins, 1.2, 1.0, 5U + cycle);
@@ -124,7 +132,9 @@ void test_wide_route_arbiter() {
            "winning wide route keeps serving, narrow probed");
     // A change of yield flips the route within the EWMA horizon.
     const auto flipped = serve(wins, 0.5, 1.0, 3U * period);
-    expect(static_cast<std::size_t>(std::count(flipped.begin(), flipped.end(), 'N')) >= 2U * period && flipped.back() == 'N',
+    // Three wide rounds (one switch round, two EWMA samples) flip it; then two probes of probe_rounds in 3 periods.
+    expect(static_cast<std::size_t>(std::count(flipped.begin(), flipped.end(), 'N')) >= 3U * period - 3U - 2U * probe &&
+           flipped.back() == 'N',
            "yield drop moves the key to narrow");
     // Unclean rounds (captures, prompt rows, riders) never price a route.
     WideRouteArbiter unclean;
@@ -203,7 +213,51 @@ void test_candidate_ladder() {
 
 }  // namespace
 
+// Every chooser that forces K reads forced_fixed_depth(): K when forced, 0 when priced (rf_refaudit review P2).
+// The process switches are read once, so the site checks run in the ctest entries that set
+// STRIX_SPEC_FIXED_DEPTH=7 with and without STRIX_SPEC_FIXED_DEPTH_PRICED=1.
+void test_forced_sites() {
+    using strix::spec::draft::forced_fixed_depth;
+    static_assert(forced_fixed_depth(7U, false) == 7U && forced_fixed_depth(7U, true) == 0U &&
+                  forced_fixed_depth(0U, false) == 0U && forced_fixed_depth(0U, true) == 0U);
+    const auto fixed = strix::spec::draft::fixed_depth();
+    const bool priced = strix::spec::draft::fixed_depth_priced();
+    expect(forced_fixed_depth() == (priced ? 0U : fixed), "one forced value for every site");
+    if (fixed != 7U) return;
+    // Lane round depth: arms 0, 1, 2, 4, 8 and the offered K = 7; K is priced far below depth 2.
+    strix::spec::RoundDepth lane(8U, 4U);
+    lane.observe(0U, 0.0, 8.0);
+    lane.observe(1U, 0.8, 9.0);
+    lane.observe(2U, 1.9, 10.0);
+    lane.observe(4U, 2.0, 30.0);
+    lane.observe(7U, 1.0, 60.0);
+    lane.observe(8U, 1.0, 70.0);
+    const auto lane_pick = lane.choose(false).depth;
+    expect(priced ? lane_pick == 2U : lane_pick == 7U, "lane depth: forced takes K, priced takes the best arm");
+    // Cohort measured depth (cohort_decode measured_depth path): K's shape costs far above plain.
+    strix::spec::MeasuredRoundDepth cohort;
+    using Shape = strix::spec::MeasuredRoundDepth::Shape;
+    cohort.observe(Shape{}, 10.0, 1.0);
+    cohort.observe(Shape{7U, 1U, 7U}, 1000.0, 2.0);
+    const std::array candidates{strix::spec::MeasuredRoundDepth::Candidate{Shape{7U, 1U, 7U}, 2.0}};
+    const auto cohort_pick = cohort.choose(1U, candidates, false).shape.depth;
+    expect(priced ? cohort_pick == 0U : cohort_pick == 7U, "measured depth: forced takes K, priced keeps plain");
+    // Proposal planner (cohort_decode dynamic depth): priced passes 0, so no lane is forced to K.
+    const strix::serve::CycleCost prior;
+    strix::serve::ProposalDepthPlanner planner;
+    const std::vector<strix::serve::ProposalDepthLane> lanes(2U);
+    std::array<std::uint32_t, 2> rooms{7U, 7U};
+    planner.plan(rooms, lanes, 20U, 0U, prior, 0.05, 1.0, forced_fixed_depth());
+    expect(priced ? rooms[0] < 7U : rooms[0] == 7U, "planner: forced K untrimmed, priced trims a low-acceptance lane");
+}
+
 int main() {
+    test_forced_sites();
+    if (strix::spec::draft::fixed_depth() != 0U) {  // the forced / priced site entries run the site checks only
+        if (failures != 0) return 1;
+        std::puts("spec fixed depth site tests PASS");
+        return 0;
+    }
     test_fixed_depth_k();
     test_round_work_fixed();
     test_round_work_fixed_priced();

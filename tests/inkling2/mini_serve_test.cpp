@@ -2461,12 +2461,25 @@ void cuda_served_route_incumbent() {
             "the measured cohort route is bound on the HIP server only");
     for (const auto* block : {&absent, &discovered, &sibling, &named}) {
         const bool is_named = block->source == spec::DrafterSource::explicit_file;
-        // CUDA: the production tiers resolve the incumbent route (= the EXACT branch).
+        const bool installed = block->enabled() && spec::is_auto_drafter(block->source);
         const auto cuda = served_route(*block, false, true);
-        require(cuda == spec::resolve_block_route(*block, false, true) && !cuda.measured_cohort &&
-                    cuda.model_only == (block->enabled() && is_named && cuda.resident) &&
-                    (is_named || (!cuda.resident && !cuda.model_only)),
-                "CUDA serve keeps the named-only served block route (a discovered drafter: chain, not model-only)");
+        if (installed) {
+            // rf_cudac1: an installed drafter has no incumbent route; it takes the measured cohort route (resident
+            // block, model-only) = the cs + floor0 route (C1 decode 95.5 vs 68.9 tok/s as a chain arm, same ids).
+            require(cuda == spec::resolve_block_route(*block, true, true, true) && cuda.measured_cohort &&
+                        cuda.resident == spec::served_block_verify_enabled(true) && cuda.model_only == cuda.resident &&
+                        !cuda.legacy_named,
+                    "CUDA serve: an installed drafter takes the measured cohort route, never a chain arm by default");
+            // EXACT stays on the incumbent branch.
+            require(served_route(*block, false, false) == spec::resolve_block_route(*block, false, true) &&
+                        !served_route(*block, false, false).resident,
+                    "CUDA EXACT keeps the incumbent route for an installed drafter");
+        } else {
+            // CUDA: the production tiers resolve the incumbent route (= the EXACT branch).
+            require(cuda == spec::resolve_block_route(*block, false, true) && !cuda.measured_cohort &&
+                        cuda.model_only == (block->enabled() && is_named && cuda.resident),
+                    "CUDA serve keeps the named-only served block route for a named drafter");
+        }
         // HIP: unchanged against the measured cohort binding (75141c6122).
         require(served_route(*block, true, true) == spec::resolve_block_route(*block, true, false),
                 "HIP serve keeps the measured cohort route");
@@ -2476,12 +2489,20 @@ void cuda_served_route_incumbent() {
                     for (const auto slots : {1U, 2U, 4U, 8U, 16U, 32U, 63U, 64U, 128U}) {
                         const auto policy = sv::resolve_served_lane_policy(false, *block,
                             served_route(*block, false, !exact), slots, wide, exact, sidecar);
+                        if (installed && !exact) {
+                            // The cs + floor0 lane policy: the measured cohort route resolved as on d7d79ed187.
+                            require(same_lane_policy(policy, sv::resolve_served_lane_policy(false, *block,
+                                        spec::resolve_block_route(*block, true, true, true), slots, wide, exact,
+                                        sidecar)),
+                                    "CUDA served lane policy of an installed drafter = the measured cohort route");
+                            continue;
+                        }
                         require(same_lane_policy(policy,
                                     incumbent_served_lane_policy(false, *block, slots, wide, exact, sidecar)),
                                 "CUDA served lane policy equals the incumbent at every slot count");
                         // The startup chain calibration needs model_only off (lane_speculation calibrate_lane_depth).
                         require(is_named || !policy.model_only,
-                                "CUDA zero-flag: model-only stays off, so the chain startup calibration runs");
+                                "CUDA without an installed drafter: model-only stays off, the chain calibration runs");
                     }
                 }
             }
@@ -2496,13 +2517,21 @@ void cuda_served_route_incumbent() {
     require(served_route(discovered, false, true).measured_cohort && !served_route(discovered, false, true).resident,
             "STRIX_SERVE_BLOCK_ROUTE=chain selects the measured cohort chain on CUDA");
     set_env("STRIX_SERVE_BLOCK_ROUTE", "auto");
-    require(!served_route(discovered, false, true).measured_cohort && served_route(discovered, true, true).measured_cohort,
-            "STRIX_SERVE_BLOCK_ROUTE=auto is the engine binding");
+    require(!served_route(named, false, true).measured_cohort && served_route(named, true, true).measured_cohort &&
+                served_route(discovered, false, true).measured_cohort,
+            "STRIX_SERVE_BLOCK_ROUTE=auto is the engine binding (an installed drafter: measured cohort route)");
     set_env("STRIX_SERVE_BLOCK_ROUTE", nullptr);
-    require(spec::block_route_receipt(served_route(discovered, false, true), true, false) ==
-                "strix-block-route/v1 production=1 engine_measured_cohort=0 measured_cohort=0 resident=0 "
-                "model_only=0 named=0 source=engine",
-            "the CUDA startup route receipt");
+    {
+        const auto route = served_route(discovered, false, true);
+        const std::string resident = route.resident ? "1" : "0";
+        require(spec::block_route_receipt(route, true, false) ==
+                    "strix-block-route/v1 production=1 engine_measured_cohort=0 measured_cohort=1 resident=" +
+                        resident + " model_only=" + resident + " named=0 source=engine",
+                "the CUDA zero-flag startup route receipt");
+        require(spec::block_route_receipt(served_route(named, false, true), true, false).find(" measured_cohort=0 ") !=
+                    std::string::npos,
+                "the CUDA named route receipt");
+    }
 
     // The speculation floor: the incumbent CUDA server had none; HIP FAST/TURBO keep it; the switch overrides both.
     using strix::profile::Name;

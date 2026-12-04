@@ -68,8 +68,9 @@ namespace strix::inkling2 {
 
 // Served cohort bindings per backend (engine data, scheduling only: the ids do not depend on them).
 // HIP binds the measured cohort block route and the speculation floor in FAST/TURBO. CUDA keeps the incumbent
-// served route (named-only served block, chain startup calibration, the price decides each width, no floor): with
-// both on, zero-flag FAST lost C8 -29 % / C32 -18 % / C64 -53 % against it (RTX receipts 12-04, ids equal), the
+// served route for a named drafter (named-only served block, the price decides each width, no floor); an installed
+// drafter takes the measured cohort route (resident block; as chain arm 0 it decoded C1 68.9 vs 95.5 tok/s). With
+// the floor on too, zero-flag FAST lost C8 -29 % / C32 -18 % / C64 -53 % against it (RTX receipts 12-04, ids equal), the
 // floor drafting unquoted wide rounds at 7.2-7.4 ms/token against plain 0.93-1.33. The command line keeps its
 // singleton route. STRIX_SERVE_BLOCK_ROUTE and STRIX_SERVE_SPEC_FLOOR override either binding.
 [[nodiscard]] constexpr bool mini_served_measured_cohort(bool hip) noexcept { return hip; }

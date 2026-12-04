@@ -12,9 +12,9 @@
 // Values: 0 off; 1 family stamps; 2 also eager copies and clears (runtime.hpp copy/clear) as their own family.
 // STRIX_STEP_FAMILY_TIMER_EVERY (default 32): rounds per receipt window.
 // Receipt per window, one line on stderr:
-//   strix-step-family/v1 window=W rounds=R round_ms=T <family>_ms=X <family>_launches=L <family>_stamps=S ... skipped=K
+//   strix-step-family/v1 window=W rounds=R round_ms=T device_ms=D <family>_ms=X <family>_launches=L <family>_stamps=S ... skipped=K
 // <family>_ms is device wall time per round from that family's stamp to the next stamp (any family), so the families
-// partition the stamped device timeline: their sum equals round_ms. host_ms is round end -> next round begin (host gap
+// partition the stamped device timeline: their sum equals round_ms; device_ms = round_ms - host_ms. host_ms is round end -> next round begin (host gap
 // plus any device work the host issues between rounds). <family>_launches is graph nodes captured between a stamp of
 // that family and the next stamp of the same capture, per round (kernels, copies and clears; stamps excluded); eager
 // launches are not counted (0). Work on a second stream is charged to the family of the newest stamp at the time.
@@ -23,7 +23,9 @@
 
 #include <array>
 #include <cstdint>
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 #include <string>
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -129,8 +131,9 @@ inline std::string step_family_line(std::uint64_t window, const StepFamilyTotals
     for (const auto t : delta.ticks) total += static_cast<double>(t);
     std::string out = "strix-step-family/v1 window=" + std::to_string(window);
     char buf[160];
-    std::snprintf(buf, sizeof buf, " rounds=%llu round_ms=%.3f", static_cast<unsigned long long>(delta.rounds),
-                  total * scale);
+    const double host = static_cast<double>(delta.ticks[static_cast<unsigned>(StepFamily::host)]);
+    std::snprintf(buf, sizeof buf, " rounds=%llu round_ms=%.3f device_ms=%.3f",
+                  static_cast<unsigned long long>(delta.rounds), total * scale, (total - host) * scale);
     out += buf;
     for (unsigned f = 0; f < kStepFamilies; ++f) {
         std::snprintf(buf, sizeof buf, " %s_ms=%.3f %s_launches=%.1f %s_stamps=%.1f", step_family_names[f],
@@ -165,6 +168,7 @@ struct StepFamilyHooks {
     void (*round_end)(void*) = nullptr;
     // Copies the device totals (synchronous copy, at a host point between rounds); false when unavailable.
     bool (*read)(void*, StepFamilyTotals&, double& ticks_per_ms, std::uint64_t& skipped) = nullptr;
+    std::atomic<bool> bound{false};  // set (release) once the fields above are written; readers acquire it first
 };
 inline StepFamilyHooks& step_family_hooks() noexcept {
     static StepFamilyHooks hooks;
@@ -178,6 +182,7 @@ public:
     // Returns the receipt line when this round closes a window (empty otherwise).
     std::string round_end() {
         auto& hooks = step_family_hooks();
+        if (!hooks.bound.load(std::memory_order_acquire)) return {};
         if (hooks.round_end) hooks.round_end(hooks.context);
         if (++pending_ < every_ || !hooks.read) return {};
         pending_ = 0;
@@ -202,13 +207,19 @@ private:
 inline void step_family_round_begin() noexcept {
     if (step_family_timer_level() == 0U) return;
     auto& hooks = step_family_hooks();
-    if (hooks.round_begin) hooks.round_begin(hooks.context);
+    if (hooks.bound.load(std::memory_order_acquire) && hooks.round_begin) hooks.round_begin(hooks.context);
 }
 inline void step_family_round_end() noexcept {
     if (step_family_timer_level() == 0U) return;
     try {
         static StepFamilyWindow window(static_cast<std::uint32_t>(envcfg::integer("STRIX_STEP_FAMILY_TIMER_EVERY", 32)));
-        if (const auto line = window.round_end(); !line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+        static std::mutex window_mutex;  // serving threads may close rounds concurrently
+        std::string line;
+        {
+            std::lock_guard lock(window_mutex);
+            line = window.round_end();
+        }
+        if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
     } catch (...) {
     }
 }

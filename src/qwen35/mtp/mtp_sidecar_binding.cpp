@@ -22,12 +22,18 @@ struct Hash {
     void text(std::string_view v) {word(v.size());for(char b:v) n=(n^static_cast<unsigned char>(b))*1099511628211ULL;}
     std::uint64_t done() const {return n?n:1U;}
 };
+// The sidecar profile is derived from the target contract (specs() below); this is the structural envelope the
+// MTP head kernels take at runtime (hidden <= 4096 and %32, HC 2 or 4 streams, rank <= 512, 256-wide attention
+// heads, one 128-wide indexer key head), not one model's numbers.
 void model_scope(const ModelContract& m) {
-    require(m.validate().empty() && m.hidden_layers==48 && m.hidden_size==2560 && m.hc_count==4 && m.hc_lowrank==320 &&
-        m.attention_heads==24 && m.kv_heads==2 && m.head_dim==256 && m.num_experts==512 && m.num_experts_per_token==10 && m.moe_intermediate_size==640 &&
-        m.shared_expert_intermediate_size==640 && m.indexer_n_heads==4 && m.indexer_kv_heads==1 &&
-        m.indexer_head_dim==128 && m.indexer_budget==2048,
-        "MTP sidecar conversion profile requires the canonical model envelope");
+    require(m.validate().empty() && m.hidden_layers>0 && m.hidden_size>0 && m.hidden_size<=4096 && m.hidden_size%32==0 &&
+        (m.hc_count==2 || m.hc_count==4) && m.hc_lowrank>0 && m.hc_lowrank<=512 && m.hc_lowrank%4==0 &&
+        m.head_dim==256 && m.attention_heads>0 && m.kv_heads>0 && m.attention_heads%m.kv_heads==0 &&
+        m.num_experts>0 && m.num_experts_per_token>0 && m.num_experts_per_token<=m.num_experts &&
+        m.moe_intermediate_size>0 && m.moe_intermediate_size%32==0 &&
+        m.shared_expert_intermediate_size>0 && m.shared_expert_intermediate_size%32==0 &&
+        m.indexer_n_heads>0 && m.indexer_kv_heads==1 && m.indexer_head_dim==128 && m.indexer_budget>0,
+        "MTP sidecar conversion profile requires a described Qwen MTP envelope");
 }
 struct Spec {std::string name;std::uint32_t type;std::vector<std::uint64_t> dims;};
 std::vector<Spec> specs(const ModelContract& m) {

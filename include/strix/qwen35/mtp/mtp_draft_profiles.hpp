@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <string_view>
 
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+
 namespace strix {
 // Qualified MTP draft sidecars and their decode profile (docs/engine/speculative/decode-defaults.md, D-055).
 //
@@ -25,8 +27,17 @@ namespace strix {
 struct MtpDraftTarget {
     std::string_view architecture;
     std::uint64_t layers, hidden;
+    // The HIP engine verifies the drafted rows of this target in one batched window (known window,
+    // src/spec/verify/compiled_speculative_verify.cpp compile_known_prefix_window). Without it every drafted row
+    // costs a full serial forward, speculation cannot beat plain decode, and the shared resolver must not pick it
+    // by default (the draft stays discoverable for an explicit --mtp run).
+    bool batched_verify = false;
 };
-inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U};  // models/qwen3.8-flash-next.toml
+inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
+// models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets).
+inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), false};
 
 struct MtpDraftProfile {
     std::string_view name;
@@ -40,7 +51,7 @@ struct MtpDraftProfile {
     MtpDraftTarget target;
 };
 
-inline constexpr std::array<MtpDraftProfile, 3> mtp_draft_profiles{{
+inline constexpr std::array<MtpDraftProfile, 4> mtp_draft_profiles{{
     // The published draft sidecar (D-022: min-p 0.85).
     {"base", "5ff54097406a905cf3a724c709124ceb0e3e10235ee862298969e91c96fa96e6",
      "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", 2786568256ULL,
@@ -67,6 +78,18 @@ inline constexpr std::array<MtpDraftProfile, 3> mtp_draft_profiles{{
      "5dfead6ba7840f708945c1da3a288a3292e22e4dceb70630ccefab00cbba1366",
      "4ea7af3e68357e554eb75f47e40275d882f48406fcaced18af1eba71acbfac0c", 0.7F, 0.7F,
      mtp_flash_next_target},
+    // Qwen4-35B-A3B: the release MTP block as the engine's sidecar profile (32 tensors, shared target embedding /
+    // head), converted by tools/qwen4/convert.py --pack q8_0 --mtp-out --mtp-only at 2ec73a5fdb from the official
+    // BF16 (revision 849378c8); the norms are re-based (+1) by the same converter (converter = norm converter).
+    // min-p: the unprofiled HIP default until a Qwen4 acceptance receipt.
+    {"qwen4-base", "9dfa86d8a892f80d465b736379cced4d6888594037ab48562d83bd7f2c6f22a9",
+     "qwen4-35b-a3b-mtp-q8_0.gguf", 926117472ULL,
+     "Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920",
+     "MTP/qwen4-35b-a3b-mtp-q8_0.gguf",
+     "2ec73a5fdb",
+     "bb17b81ad442026ada7546f8b8b2336c9c6678fd830eb83b8b2d6a4ba68fbfd9",
+     "bb17b81ad442026ada7546f8b8b2336c9c6678fd830eb83b8b2d6a4ba68fbfd9", 0.5F, 0.7F,
+     mtp_qwen4_35b_a3b_target},
 }};
 
 // The recommended draft (final campaign: +10 % decode over the base draft at min-p 0.85).

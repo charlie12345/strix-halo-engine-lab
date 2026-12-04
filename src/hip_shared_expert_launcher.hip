@@ -2647,19 +2647,25 @@ void shared_expert_serving_cohort_launch(std::span<const ExecutionDispatchContex
 
 namespace strix {
 namespace {
+HipMtpFfnGeometry mtp_shared_geometry(const ModelContract& m){
+    if(m.hidden_size>4096U || m.shared_expert_intermediate_size>768U)
+        throw std::invalid_argument("MTP shared expert geometry is unsupported");
+    return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.shared_expert_intermediate_size),1U,1U};
+}
 void mtp_shared_prepare(const MtpNativeContext& c){
     mtp_native::context(c);
-    if(c.model->hidden_size!=2560U || c.model->shared_expert_intermediate_size!=640U)
-        throw std::invalid_argument("MTP shared expert geometry is unsupported");
-    const auto input=mtp_native::buffer(c,HipMtpBuffer::hidden0,5120U,2U);
-    const auto output=mtp_native::buffer(c,HipMtpBuffer::hidden1,5120U,2U);
-    const auto workspace=mtp_native::buffer(c,HipMtpBuffer::moe_workspace,5120U,4U);
+    const auto g=mtp_shared_geometry(*c.model);
+    if(!hip_mtp_ffn_geometry_valid(g))throw std::invalid_argument("MTP shared expert geometry is unsupported");
+    const std::uint64_t h=g.hidden,f=g.intermediate;
+    const auto input=mtp_native::buffer(c,HipMtpBuffer::hidden0,h*2U,2U);
+    const auto output=mtp_native::buffer(c,HipMtpBuffer::hidden1,h*2U,2U);
+    const auto workspace=mtp_native::buffer(c,HipMtpBuffer::moe_workspace,hip_mtp_shared_workspace_floats(g)*4U,4U);
     mtp_native::disjoint({input,output,workspace});
     const auto& t=*c.tensors;const std::array tensors{t.shared_gate,t.shared_up,t.shared_down,t.shared_scalar_gate};
     for(std::size_t i=0;i<tensors.size();++i){const auto pair=tensors[i];const bool scalar=i==3U,down=i==2U;
-        const std::vector<std::uint64_t> shape=scalar?std::vector<std::uint64_t>{2560U}:
-            std::vector<std::uint64_t>{down?640U:2560U,down?2560U:640U};
-        const std::uint64_t bytes=scalar?10240U:static_cast<std::uint64_t>(shape[0]/32U)*34U*shape[1];
+        const std::vector<std::uint64_t> shape=scalar?std::vector<std::uint64_t>{h}:
+            std::vector<std::uint64_t>{down?f:h,down?h:f};
+        const std::uint64_t bytes=scalar?h*4U:static_cast<std::uint64_t>(shape[0]/32U)*34U*shape[1];
         if(!pair.manifest || !pair.runtime || pair.manifest->ggml_type!=(scalar?0U:8U) || pair.manifest->dimensions!=shape ||
            pair.manifest->byte_size!=bytes || !runtime_tensor_gpu_visible(pair.runtime->storage) || !pair.runtime->address ||
            !pair.runtime->allocation_generation || pair.runtime->bytes<bytes || pair.runtime->address%16U ||
@@ -2679,7 +2685,7 @@ void launch_hip_mtp_shared_expert(const MtpNativeContext& c,void* raw_stream){
     if(capture!=hipStreamCaptureStatusNone)throw std::invalid_argument("MTP shared expert is eager only");
     check_hip(hipPeekAtLastError(),"MTP shared prior HIP error");
     const auto& owner=*c.resources;const auto& t=*c.tensors;
-    enqueue_hip_mtp_shared_expert_q8(reinterpret_cast<const std::uint16_t*>(owner.view(HipMtpBuffer::hidden0).address),
+    enqueue_hip_mtp_shared_expert_q8(mtp_shared_geometry(*c.model),reinterpret_cast<const std::uint16_t*>(owner.view(HipMtpBuffer::hidden0).address),
         reinterpret_cast<const void*>(t.shared_gate.runtime->address),reinterpret_cast<const void*>(t.shared_up.runtime->address),
         reinterpret_cast<const void*>(t.shared_down.runtime->address),reinterpret_cast<const void*>(t.shared_scalar_gate.runtime->address),
         reinterpret_cast<float*>(owner.view(HipMtpBuffer::moe_workspace).address),
@@ -2687,21 +2693,29 @@ void launch_hip_mtp_shared_expert(const MtpNativeContext& c,void* raw_stream){
 }
 void enqueue_hip_mtp_shared_expert_q8(const std::uint16_t* input,const void* gate,const void* up_weights,const void* down,
     const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream) {
-    const auto stream=static_cast<hipStream_t>(raw_stream);auto* up=workspace+640U;
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(640U),dim3(kThreads),0,stream,
-        input,gate,2560U,640U,workspace);
+    enqueue_hip_mtp_shared_expert_q8(hip_mtp_flash_next_ffn,input,gate,up_weights,down,scalar,workspace,output,raw_stream);
+}
+// Same kernels for every geometry; for (2560, 640) the grids (640 / 640 / 3 / 1 / 2560 blocks) and the arguments are
+// those of the former Flash-Next-only body. Only hidden and intermediate are read from the geometry.
+void enqueue_hip_mtp_shared_expert_q8(const HipMtpFfnGeometry& g,const std::uint16_t* input,const void* gate,
+    const void* up_weights,const void* down,const void* scalar,float* workspace,std::uint16_t* output,void* raw_stream) {
+    if(!g.hidden || g.hidden>4096U || g.hidden%32U || !g.intermediate || g.intermediate>768U || g.intermediate%32U)
+        throw std::invalid_argument("MTP shared expert geometry is unsupported");
+    const auto stream=static_cast<hipStream_t>(raw_stream);const unsigned h=g.hidden,f=g.intermediate;auto* up=workspace+f;
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
+        input,gate,h,f,workspace);
     check_hip(hipGetLastError(),"MTP shared Q8 gate projection");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(640U),dim3(kThreads),0,stream,
-        input,up_weights,2560U,640U,up);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(core::gemv_tree::rows_kernel<ProjectionToFp32<std::uint16_t,WeightKind::q8_0>>),dim3(f),dim3(kThreads),0,stream,
+        input,up_weights,h,f,up);
     check_hip(hipGetLastError(),"MTP shared Q8 up projection");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_activation_kernel,dim3(3U),dim3(kThreads),0,stream,workspace,640U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_activation_kernel,dim3((f+kThreads-1U)/kThreads),dim3(kThreads),0,stream,workspace,f);
     check_hip(hipGetLastError(),"MTP shared activation");
     // Scalar replaces up[0] ONLY after activation consumed the complete up row.
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(scalar_projection_kernel<std::uint16_t,WeightKind::f32>),dim3(1U),dim3(kThreads),0,stream,
-        input,scalar,2560U,up);
+        input,scalar,h,up);
     check_hip(hipGetLastError(),"MTP shared F32 scalar gate");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(2560U),dim3(kThreads),0,stream,
-        workspace,up,down,640U,2560U,output);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_projection_kernel<std::uint16_t,WeightKind::q8_0>),dim3(h),dim3(kThreads),0,stream,
+        workspace,up,down,f,h,output);
     check_hip(hipGetLastError(),"MTP shared Q8 down output");
 }
 } // namespace strix

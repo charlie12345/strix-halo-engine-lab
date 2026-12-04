@@ -2475,6 +2475,17 @@ inline Options parse_options(
             if (!candidates.empty())
                 profile_drafter=strix::session::discover_drafter_sidecar(argv[1],candidates,
                     mtp_recommended_draft_profile,&rejected_drafters);
+            // The shared resolver takes a drafter by default only on a faster path: without the target's batched
+            // verify window every drafted row costs a serial forward. Such a draft binds only explicitly.
+            if (profile_drafter) {
+                const auto* profile=find_mtp_draft_profile(profile_drafter->name);
+                if (profile && !profile->target.batched_verify) {
+                    rejected_drafters.push_back("draft "+std::string(profile->name)+" at "+profile_drafter->path.string()+
+                        " binds only explicitly (--mtp): this target has no batched verify window, so every drafted row"
+                        " would cost a serial forward");
+                    profile_drafter.reset();
+                }
+            }
         }
         speculation.assets_found=!bundle.empty() || bundle_json_present || profile_drafter.has_value();
         auto decision=strix::session::resolve_speculation_default(capability,speculation);

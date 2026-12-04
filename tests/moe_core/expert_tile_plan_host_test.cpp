@@ -36,6 +36,22 @@ void reference(const std::vector<int>& ids, unsigned experts, etp::Plan p, std::
     tiles[2u * p.max_ctas] = live;
 }
 
+// Reference tile by TOKEN count (vLLM 7cb5dae22 inkling2/nvidia/ops/trtllm_bmm.py:66 _TILES, tokens <= 4096 here).
+unsigned reference_tile(unsigned tokens) {
+    return tokens <= 8u ? 8u : tokens <= 128u ? 16u : tokens <= 384u ? 32u : tokens <= 768u ? 64u : tokens <= 4096u ? 128u : 256u;
+}
+
+// Plan tiles = expert weight passes (each live tile streams one expert's N x K weights once per N block).
+unsigned weight_passes(const std::vector<int>& ids, unsigned experts, unsigned tile) {
+    unsigned tiles = 0u;
+    for (unsigned e = 0; e < experts; ++e) {
+        unsigned c = 0u;
+        for (int id : ids) c += id == static_cast<int>(e) ? 1u : 0u;
+        tiles += (c + tile - 1u) / tile;
+    }
+    return tiles;
+}
+
 }  // namespace
 
 int main() {
@@ -57,6 +73,12 @@ int main() {
                     unsigned c = 0u;
                     for (int id : ids) c += id == static_cast<int>(e) ? 1u : 0u;
                     if (c > max_count) max_count = c;
+                }
+                // moeport D item a (wave4/merge/moeport-DIFFS.md): the max-rows tile never takes more weight passes (CTAs per
+                // N block) than the reference token-count tile.
+                if (weight_passes(ids, experts, etp::tile_rows(max_count)) > weight_passes(ids, experts, reference_tile(rows))) {
+                    ++failures;
+                    std::printf("FAIL passes experts=%u rows=%u variant=%d\n", experts, rows, variant);
                 }
                 for (unsigned tile : {16u, 64u, 128u, etp::tile_rows(max_count)}) {
                     const etp::Plan p = etp::plan_for(rows, top_k, experts, tile);

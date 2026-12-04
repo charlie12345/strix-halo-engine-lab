@@ -2362,7 +2362,10 @@ void resident_arithmetic_band() {
             for (const bool pending : {false, true}) {
                 inputs.allow_pending = pending;
                 const auto resolved = p::resolve(engine, inputs);
-                require(resolved.find(mini::kMiniLowBitHead)->value == "0",
+                // The serial sp4t-attn receipt supplies nothing; the FAST sp4t head row is a served one-lane
+                // instance receipt (main decision 2026-12-03 22:51), so it binds a one-lane resident server only.
+                const auto value = resolved.find(mini::kMiniLowBitHead)->value;
+                require(value == "0" || (value == "sp4t" && tier != p::Name::standard && width == 1U),
                         "a serial receipt cannot supply arithmetic at any served width");
             }
             inputs.allow_pending = false;

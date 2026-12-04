@@ -553,8 +553,11 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
 
         // Warm and measure one physical width at a time. Interleaving cold
         // widths can evict a just-captured program before its first warm replay.
+        // The verify widths are the first stage: the budget is read before it starts, so a prompt that exhausted
+        // it buys no verify (the empty samples publish no table).
         std::vector<LanePriceSample> verify_samples(width);
-        for (std::uint32_t count = 1U; count <= width; ++count)
+        const bool verify_stage = !budget.expired();
+        for (std::uint32_t count = 1U; verify_stage && count <= width; ++count)
             verify_samples[count - 1U] = warm_lane_price(budget, [&] { return verify(count); });
         costs = std::make_shared<LaneDepthCosts>();
         costs->startup = true;

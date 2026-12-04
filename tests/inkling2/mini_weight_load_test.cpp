@@ -581,7 +581,10 @@ void test_pack_admission() {
                 gate_receipt.str().find("retrying the FAST SP4 pack") != std::string::npos,
             "a rejected gate pack retries the pinned lower image");
     auto gate_resolution = mini::resolve_mini_profile(gate, true);
-    mini::mini_record_loaded_decode_entry(gate_resolution, selected, gate, gate_plan);
+    // The gate arm is an explicit setting (no column default): its decode entry names sp4t-attn-gate.
+    auto gate_entry = selected;
+    gate_entry.value = "sp4t-attn-gate";
+    mini::mini_record_loaded_decode_entry(gate_resolution, gate_entry, gate, gate_plan);
     const auto* lowered = gate_resolution.find(mini::kMiniLowBitHead);
     require(lowered && lowered->value == "sp4t-attn" && lowered->requested == "sp4t-attn-gate" &&
                 profile::entry_declined(*lowered),

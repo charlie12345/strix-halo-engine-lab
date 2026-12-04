@@ -1551,14 +1551,20 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true);
                     const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
                                                std::string_view(tier) != "exact" && loaded->context <= 32832U;
-                    require(!options.governed_sp4 && (options.qualify != nullptr) == explicit_pack &&
+                    // Zero-flag FAST (TURBO inherits) may bind the SP4 head instance (sp4t, one lane) at load; the
+                    // serial sp4t-attn receipt never governs a server; an explicit sp4t-attn keeps its qualification.
+                    const bool head = options.governed_head;
+                    require(!head || (!setting && std::string_view(tier) != "exact" &&
+                                      options.qualify == &mini::kMiniSp4HeadPolicy && cell.value == "sp4t"),
+                            "only zero-flag FAST/TURBO binds the governed SP4 head instance");
+                    require(!options.governed_sp4 && (options.qualify != nullptr) == (explicit_pack || head) &&
                                 (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
-                            "server defaults to BF16 at every capacity and keeps explicit qualification");
+                            "the serial SP4 attention receipt never governs a server; explicit qualification is kept");
                     if (!setting) {
                         std::ostringstream receipt;
                         factory->inspect(selection, receipt);
-                        require(receipt.str().find("weight_status pending-device") == std::string::npos,
-                                "a serial receipt does not make server weights pending");
+                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == head,
+                                "only the governed head instance leaves server weights pending on the device");
                     }
                     using Format = strix::serve::ResidentCompactWeights;
                     for (unsigned width = 1U; width <= 64U; ++width) {
@@ -2005,11 +2011,15 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        if (one.str().find("weight_storage plain.bf16@1 weight_status pending") == std::string::npos)
+        // FAST binds the SP4 head instance (sp4t, one lane, 175..32,832 positions) at the native load: a one-slot
+        // instance defers its pack admission to the device; one whose whole extent lies below the band reports BF16.
+        const bool below_bands = shape.context && *shape.context < 175U;
+        const auto* one_expected = below_bands ? "weight_storage plain.bf16@1 weight_status pending"
+                                               : "weight_status pending-device";
+        if (one.str().find(one_expected) == std::string::npos)
             std::fprintf(stderr, "%s%s%s", one.str().c_str(), one_error.str().c_str(), "\n");
-        require(one_rc == 0 && !created &&
-                    one.str().find("weight_storage plain.bf16@1 weight_status pending") != std::string::npos,
-                "one-slot FAST inspection uses the same BF16 incumbent as wider serving");
+        require(one_rc == 0 && !created && one.str().find(one_expected) != std::string::npos,
+                "one-slot FAST inspection defers the SP4 head instance to the native load");
     };
     inspect();
 

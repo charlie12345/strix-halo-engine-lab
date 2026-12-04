@@ -1029,16 +1029,21 @@ public:
 private:
 #if defined(__HIPCC__)
     bool residual_read_norm_enabled(MiniConstRows current) const {
-        return exec::hip_decode::residual_fusion_admitted(chunk_kind_ == serve::ResidentAppendKind::prefill,
-                                                          current.size() == kHiddenWidth);
+        const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
+        return exec::hip_decode::residual_fusion_admitted(prefill, current.size() == kHiddenWidth) ||
+               exec::hip_decode::prefill_read_norm_admitted(
+                   prefill, !current.empty() && current.size() % kHiddenWidth == 0U &&
+                                current.size() / kHiddenWidth <= core::residual_mix::kTransitionMaxRows);
     }
 
     bool try_residual_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                                 std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                                 std::span<const std::uint16_t* const> gains) {
+        // A prefill chunk binds all its rows (one transition block per row); decode keeps its one row.
+        const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
         const auto result = core::residual_mix::try_launch_residual_read_norm(
             blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
-            stream_);
+            stream_, rows);
         if (!result) return false;
         check(*result);
         return true;

@@ -97,6 +97,8 @@ struct BankJob {
 
 // Widest row a transition owns in one block (16 strided register values per virtual lane of 256).
 inline constexpr unsigned kTransitionMaxWidth = 4096;
+// Rows of one HIP transition launch (one block per row, a grid dimension).
+inline constexpr unsigned kTransitionMaxRows = 65535;
 
 // Epilogue of one readout query of a transition: the RMSNorm its consumer applies to the raw readout (BF16 gain
 // [width], null = unit gain, output rounded to BF16 and widened: the rms.bf16_gain.f32_image leaf, epsilon
@@ -183,14 +185,25 @@ inline bool fits(const BankBatchArgs& args) {
 // One launch owns the token's row. Images written by the launch (the add output, the raw rows, the norm rows) are
 // disjoint from each other and from the images it reads after the prologue (banks, queries); the add operands are
 // read before any store and may alias any image. A norm with codes or deltas stores its a8g32-v1 image (width % 32).
-inline bool fits(const TransitionArgs& args) {
+// max_rows > 1 (the HIP body's row grid): mix.rows rows of [width] per bank, raw output and normalized output (the
+// query vectors stay [width] each); the add prologue only for one row. Every overlap rule holds over the whole rows.
+inline bool fits(const TransitionArgs& args, unsigned max_rows = 1U) {
     const auto& mix = args.mix;
-    if (mix.rows != 1U || mix.width > kTransitionMaxWidth || !fits(mix)) return false;
+    if (mix.rows == 0U || mix.rows > max_rows || mix.width > kTransitionMaxWidth || !fits(mix)) return false;
+    if (has_prologue(args) && mix.rows != 1U) return false;
     const auto width = std::size_t{mix.width};
+    const auto rows_bytes = std::size_t{mix.rows} * width * sizeof(float);
+    // Queries are [query_count][width] whatever the row count; every other image spans the rows.
+    const auto q0 = reinterpret_cast<std::uintptr_t>(mix.queries);
+    const auto q1 = q0 + std::size_t{mix.query_count} * width * sizeof(float);
+    const auto extent = [&](const void* p) {
+        const auto x = reinterpret_cast<std::uintptr_t>(p);
+        return x >= q0 && x < q1 ? width * sizeof(float) : rows_bytes;
+    };
     const auto overlaps = [&](const void* a, const void* b) {
         const auto a0 = reinterpret_cast<std::uintptr_t>(a);
         const auto b0 = reinterpret_cast<std::uintptr_t>(b);
-        return a0 < b0 + width * sizeof(float) && b0 < a0 + width * sizeof(float);
+        return a0 < b0 + extent(b) && b0 < a0 + extent(a);
     };
     // Images that are read after the prologue.
     const float* read[kMaxBanks + kMaxQueries]{};
@@ -263,10 +276,12 @@ struct LowRankController {
 };
 
 // Admission of the HIP transition body (residual_mix::launch_transition): the contract, a paired-bank block of at
-// least 256 threads (bank_count >= 2, the readout launch_mix runs for one row of more than one bank), the register
-// width of that readout, and no a8g32 image (the HIP decode leaves store none). Anything else runs the separate leaves.
+// least 256 threads (bank_count >= 2, the readout launch_mix runs for one row of more than one bank; its serial
+// schedule for more rows keeps the same reduction tree, so a row grid stores the leaves' bits), the register width of
+// that readout, up to kTransitionMaxRows rows (one block each), and no a8g32 image (the HIP decode leaves store none).
+// Anything else runs the separate leaves.
 [[nodiscard]] inline bool hip_transition_admits(const TransitionArgs& args) {
-    if (!fits(args) || args.mix.bank_count < 2U || args.mix.width > kTransitionMaxWidth) return false;
+    if (!fits(args, kTransitionMaxRows) || args.mix.bank_count < 2U || args.mix.width > kTransitionMaxWidth) return false;
     for (const auto& norm : args.norm)
         if (norm.codes || norm.deltas || norm.sums) return false;
     return true;

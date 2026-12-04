@@ -2,6 +2,8 @@
 
 #include "strix/env_flags.hpp"
 
+#include <cstdio>
+
 namespace strix::exec::hip_decode {
 
 // Launch fusions under evaluation in the integrated decode measurement. Resolve
@@ -20,6 +22,23 @@ inline bool residual_fusion_enabled() {
 // site whose rows the engine has bound to the fused body's shape.
 inline bool residual_fusion_admitted(bool prefill, bool bound) {
     return bound && !prefill && residual_fusion_enabled();
+}
+
+// The add-free bank readout + layer-input RMS of a prefill chunk as one launch, one block per row
+// (core/residual_transition_hip.hpp: the separate leaves' bits, so the program's identity is unchanged; the readout
+// row is not re-read by a separate norm leaf). STRIX_HIP_PREFILL_READ_NORM=1, default off; receipt once per process.
+inline bool prefill_read_norm_enabled() {
+    static const bool enabled = [] {
+        const bool on = env_flag_default_off("STRIX_HIP_PREFILL_READ_NORM");
+        std::fprintf(stderr, "strix-hip-prefill-read-norm/v1 enabled=%d grid=rows class=exact\n", on ? 1 : 0);
+        return on;
+    }();
+    return enabled;
+}
+
+// Admission of the prefill read + norm: a prefill chunk whose rows the engine has bound (whole rows of the width).
+inline bool prefill_read_norm_admitted(bool prefill, bool bound) {
+    return bound && prefill && prefill_read_norm_enabled();
 }
 
 constexpr bool fuse_small_ops(bool enabled, unsigned rows) {

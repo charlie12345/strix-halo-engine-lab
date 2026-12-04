@@ -370,16 +370,19 @@ int main(int argc,char** argv) try {
         // (its EXACT MoE is the per-row chain; its HC injection is Q8_0): the same bundle minus exactly those options.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool window=false,union_rows=false,hyper_rows=false,chain=false,pinned=false;
+        bool window=false,union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
         for(const auto& argument:q4.argv) {
             window|=argument=="--mtp-target-window-rows";
             union_rows|=argument.starts_with("--mtp-window-expert-union");
             hyper_rows|=argument=="--mtp-window-hyper-mix";
+            context_head|=argument=="--mtp-draft-context-vocab" || argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
         }
-        // dropped: the union switch, the union bytes (2 words), the HC rows switch and the draft vocabulary (2 words)
-        require(window && !union_rows && !hyper_rows && chain && pinned && q4.argv.size()+6U==built.argv.size(),
+        // dropped: the union switch, the union bytes (2 words), the HC rows switch, the draft vocabulary (2 words) and
+        // the context head (context vocab 2 words, Q4 head switch 1 or 2 words): the full Q8 draft head
+        require(window && !union_rows && !hyper_rows && !context_head && chain && pinned &&
+                (q4.argv.size()+9U==built.argv.size() || q4.argv.size()+10U==built.argv.size()),
             "the Qwen4 registry bundle drops exactly the union and HC rows window options");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});

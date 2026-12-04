@@ -38,6 +38,10 @@ struct MtpDraftTarget {
     // The window's batched HC rows kernels (hip_hyper_mix_launcher.hip rows_* kernels) read an F32 injection only; a
     // target whose pack ships a Q8_0 HC injection (Qwen4) mixes its window rows with the single-row HC path instead.
     bool window_hyper_rows = true;
+    // Without a shipped draft vocabulary the draft head may fall back to a context vocabulary (only ids already seen in
+    // prompt+output, --mtp-draft-context-vocab) or keep the full head. A context head can never propose a first-seen
+    // token, which caps acceptance on short prompts; a target without a profiled context head keeps the full Q8 head.
+    bool context_draft_vocab = true;
 };
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
 // models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
@@ -46,6 +50,7 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, false, false, false};
 
 struct MtpDraftProfile {
     std::string_view name;

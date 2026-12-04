@@ -256,6 +256,9 @@ FixedGroupedRun fixed_grouped_run(profile::Name tier, const char* grouped, const
     out.resolution = profile::resolve(mini::kMiniProfile, args);
     out.before = out.resolution.fingerprint();
     std::ostringstream receipt;
+    // The process decline ledger prints a row once per process: each run starts from an empty ledger so its own
+    // receipt is checked (test_cuda_fixed_grouped_regime records the same route-override row first).
+    profile::process_declines().clear();
     out.bound = mini::mini_bind_cuda_fixed_grouped(out.resolution, cuda, grouped_flag, regime, receipt);
     out.receipt = receipt.str();
     return out;

@@ -1889,12 +1889,14 @@ void test_resident_wide_round() {
                     }) && !reserved.empty(), "sampled anchors share the drafted greedy target");
                 }
             }
+            max_bucket = std::max(max_bucket, bucket);
             if (bucket == max_rows()) wide_calls.push_back({std::move(depths), capture});
         }
         CohortVerifyWork verify_work() const override { return work; }
         std::array<bool, std::bit_width(WideVerifyPlan::max_rows)> installed{};
         std::vector<std::pair<std::vector<std::uint32_t>, bool>> wide_calls;
         std::vector<CohortProposal> reserved;
+        unsigned max_bucket = 0U;
         CohortVerifyWork work;
     } engine(width);
     auto config = batch_config(8U);
@@ -2080,7 +2082,10 @@ void test_resident_wide_round() {
     auto refused_config = route_config;
     refused_config.wide_route_arbiter = true;
     const auto refused_run = run_routes(refused_backend, refused_config, false);
-    check(narrow_backend.wide_calls.empty() && !wide_backend.wide_calls.empty(), "forced routes are narrow / wide");
+    // Any wide bucket counts (24 short requests on 8 lanes reach M64, not the M512 that wide_calls records).
+    check(narrow_backend.max_bucket == 0U && wide_backend.max_bucket != 0U, "forced routes are narrow / wide (max bucket narrow " +
+          std::to_string(narrow_backend.max_bucket) + ", wide " + std::to_string(wide_backend.max_bucket) + ", drafted " +
+          std::to_string(wide_backend.active_drafted_rounds) + ")");
     check(arbiter_run.second->wide_route_arbiter(), "arbiter engages on bound mixed arithmetic");
     const auto samples = arbiter_run.second->wide_route_samples();
     check(samples[0] != 0U && samples[1] != 0U, "arbiter measured both routes (narrow " + std::to_string(samples[0]) +

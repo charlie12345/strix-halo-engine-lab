@@ -35,13 +35,17 @@ struct ResidentArithmeticPolicy {
         unsigned lanes = 1U;
     };
 
-    // Recorded thresholds (receipts tk_runner45 rf_gmoe2 on the RTX PRO, 64x256 ABBA, FAST zero flags + STEP=0):
-    // speculation on, grouped >= packed at C1 (+5.2 %), C32 (+43 %), C64 (+60 %), C8 -5.4 % inside the packed
-    // arm's own 9 % spread (265.7 / 290.3) -> every lane count. Speculation off: C64 x128 +81 %, C1/C2/C4 -24/-12/-18 %
-    // (single run), C8/C32 unmeasured -> from 32 lanes (the speculation-on C32 width, inference; the ticket's
-    // speculation-off C8/C32 cells set it).
-    static constexpr unsigned kCudaFixedGroupedSpeculationMinLanes = 1U;
-    static constexpr unsigned kCudaFixedGroupedPlainMinLanes = 32U;
+    // Measured crossovers by configured lanes (one data table; the regime never reads the live width). A crossover
+    // binds grouped at exactly one configured lane when `single_lane`, and from `min_lanes` configured lanes up.
+    struct CudaGroupedCrossover {
+        bool single_lane = false;
+        unsigned min_lanes = 0U;
+    };
+    // Speculation on (RTX PRO, FAST zero flags): grouped vs packed C1 +5.2 % (tk_runner45), C8 -10.6 % AB+BA
+    // (tk_runner48 t48-zk1/zk2), C32 +43 %, C64 +60 % (tk_runner45); C2/C4/C16 unmeasured stay packed (main's image).
+    static constexpr CudaGroupedCrossover kCudaFixedGroupedSpeculation{.single_lane = true, .min_lanes = 32U};
+    // Speculation off: C1/C2/C4 -24/-12/-18 % (single run), C64 x128 +81 %; C8/C16/C32 unmeasured -> from 32 lanes.
+    static constexpr CudaGroupedCrossover kCudaFixedGroupedPlain{.single_lane = false, .min_lanes = 32U};
 
     bool fixed_fast = false;
     bool hip = false;
@@ -67,9 +71,21 @@ struct ResidentArithmeticPolicy {
         return mode == CudaFixedGroupedMode::regime && FixedSpecRound::active() ? CudaFixedGroupedMode::on : mode;
     }
 
+    [[nodiscard]] static constexpr CudaGroupedCrossover cuda_fixed_grouped_crossover(bool speculation) noexcept {
+        return speculation ? kCudaFixedGroupedSpeculation : kCudaFixedGroupedPlain;
+    }
+
+    // Which measured side of the crossover the configured lanes fall on (the receipt's reason).
+    [[nodiscard]] static constexpr std::string_view cuda_fixed_grouped_reason(ServedMoeRegime regime) noexcept {
+        const CudaGroupedCrossover rule = cuda_fixed_grouped_crossover(regime.speculation);
+        if (regime.lanes >= rule.min_lanes) return regime.speculation ? "spec-wide" : "plain-wide";
+        if (rule.single_lane && regime.lanes <= 1U) return "spec-one-lane";
+        return regime.speculation ? "spec-narrow" : "plain-narrow";
+    }
+
     [[nodiscard]] static constexpr bool cuda_fixed_grouped_wins(ServedMoeRegime regime) noexcept {
-        return regime.lanes >= (regime.speculation ? kCudaFixedGroupedSpeculationMinLanes
-                                                   : kCudaFixedGroupedPlainMinLanes);
+        const CudaGroupedCrossover rule = cuda_fixed_grouped_crossover(regime.speculation);
+        return regime.lanes >= rule.min_lanes || (rule.single_lane && regime.lanes <= 1U);
     }
 
     [[nodiscard]] static constexpr bool cuda_fixed_grouped_requested(CudaFixedGroupedMode mode,
@@ -89,8 +105,11 @@ struct ResidentArithmeticPolicy {
         out << "strix-cuda-grouped-moe/v1 mode="
             << (mode == CudaFixedGroupedMode::on ? "forced-on" : mode == CudaFixedGroupedMode::off ? "forced-off" : "regime")
             << " speculation=" << (regime.speculation ? "on" : "off") << " lanes=" << regime.lanes
-            << " rule=speculation>=" << kCudaFixedGroupedSpeculationMinLanes << ",plain>="
-            << kCudaFixedGroupedPlainMinLanes << " choice="
+            << " rule=speculation:" << (kCudaFixedGroupedSpeculation.single_lane ? "1|" : "") << ">="
+            << kCudaFixedGroupedSpeculation.min_lanes << ",plain:" << (kCudaFixedGroupedPlain.single_lane ? "1|" : "")
+            << ">=" << kCudaFixedGroupedPlain.min_lanes << " reason="
+            << (mode == CudaFixedGroupedMode::regime ? cuda_fixed_grouped_reason(regime) : std::string_view{"switch"})
+            << " choice="
             << (on ? lowprec::kCudaFixedGroupedBf16DecodeIdentity : std::string_view{"packed-r1"}) << '\n';
         return on;
     }

@@ -346,6 +346,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;
     config.exact_schedule = opt.tier == profile::Name::standard;
+    config.width_dependent_mixed_arithmetic = serve::ResidentArithmeticPolicy::served(opt.tier, hip).width_dependent_mixed_kind();
     config.deterministic_mixed_rounds = mixed_rounds && opt.tier == profile::Name::fast;
     config.admission_first_drafts = lane_policy.admission_first;
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;

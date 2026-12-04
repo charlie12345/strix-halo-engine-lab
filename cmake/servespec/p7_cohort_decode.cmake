@@ -28,6 +28,11 @@ endif()
 strix_servespec_host_test(NAME strix-cohort-decode-tests
     SOURCES tests/cohort_decode_tests.cpp
     LIBS strix_serve)
+# Prompt windows (one token budget per step: running rows first, waiting prompts fill the same verify forward as
+# kept windows): pure policy plus a fake engine, ids == solo, running lanes advance on every step.
+strix_servespec_host_test(NAME strix-mixed-prompt-windows-tests
+    SOURCES tests/mixed_prompt_windows_tests.cpp
+    LIBS strix_serve)
 strix_servespec_host_test(NAME strix-cohort-allocation-tests
     SOURCES tests/cohort_allocation_tests.cpp
     LIBS strix_serve)

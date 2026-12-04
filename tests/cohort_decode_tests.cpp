@@ -1602,6 +1602,8 @@ public:
         capacity.rows = 3U * 4096U;
         capacity.member_rows = 4096;
         capacity.passes = passes_;
+        capacity.max_members_per_pass = one_pass_members;  // 0: no certified one-pass limits (the default fake)
+        capacity.max_rows_per_pass = one_pass_members != 0U ? 4096U : 0U;
         return capacity;
     }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
@@ -1636,6 +1638,7 @@ public:
     }
     void release(std::uint32_t) override {}
     unsigned solo_prefills = 0;
+    std::uint64_t one_pass_members = 0;
     bool track_weights = false;
     bool track_weight_widths = false;
     std::vector<std::uint32_t> weight_turns;
@@ -1657,6 +1660,44 @@ CohortConfig passes_config() {
     cfg.prompt_group.short_rows = 4097;  // whole prompts of up to one slice group
     cfg.prompt_group.max_rows = 3U * 4096U;
     return cfg;
+}
+
+// One-pass burst (CohortConfig::burst_one_pass): nine 50-row prompts waiting on an executor that certifies nine members
+// x 4,096 rows in one physical pass. Off: the policy's 8-member group, the ninth later. On: ONE pass of all nine.
+// Ids equal solo either way (scheduling only).
+void test_burst_one_pass() {
+    for (const bool on : {false, true}) {
+        GroupPassesBackend be(1U);
+        be.one_pass_members = 9U;
+        auto cfg = passes_config();
+        cfg.burst_one_pass = on;
+        CohortDecoder dec(be, cfg);
+        check(dec.burst_one_pass() == on, "burst one pass: the engine data resolves");
+        std::vector<CohortRequest> burst;
+        for (std::uint64_t i = 0; i < 9; ++i) {
+            CohortRequest r;
+            r.id = i + 1U;
+            r.max_tokens = 3;
+            for (std::uint32_t k = 0; k < 50U; ++k)
+                r.prompt.push_back((k * 5U + static_cast<std::uint32_t>(i) * 3U) % GroupPassesBackend::kVocab);
+            burst.push_back(std::move(r));
+        }
+        for (const auto& r : burst) dec.submit(r);
+        dec.run();
+        const auto done = dec.take_finished();
+        check(done.size() == 9U, "burst one pass: all nine finish");
+        for (const auto& r : done)
+            check(r.error.empty() && r.ids == solo(burst.at(r.id - 1U), GroupPassesBackend::kVocab),
+                  "burst one pass: ids == solo");
+        if (on)
+            check(be.group_members == std::vector<std::size_t>{9U} && be.group_rows == std::vector<std::uint64_t>{450U} &&
+                      be.solo_prefills == 0U,
+                  "burst one pass: the whole burst is ONE pass of nine members");
+        else
+            check(!be.group_members.empty() && be.group_members.front() == 8U,
+                  "burst one pass off: the policy's 8-member group");
+    }
+    std::cout << "burst one pass: nine members in one pass, ids == solo\n";
 }
 
 void test_group_passes() {
@@ -3510,6 +3551,7 @@ int main(int argc, char** argv) {
     test_group_gap_room(false);
     test_group_gap_room(true);
     test_group_passes();
+    test_burst_one_pass();
     test_group_gap_cold();
     test_gap_forward_price();
     test_bounded_slices_keep_forms();

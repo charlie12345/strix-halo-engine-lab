@@ -662,6 +662,8 @@ public:
             if constexpr (!kStageWholeRound) {
                 const bool lone_window = kWindows && groups.size() == 1U;
                 mixed = !lone_window && std::ranges::any_of(groups, [](const CohortGroup& g) { return g.rows != 1U; });
+                // A prompt window always takes the mixed pass (its route never depends on the lanes beside it).
+                mixed = mixed || std::ranges::any_of(groups, &CohortGroup::prompt_window);
             }
             if constexpr (kSelectiveMixedScores) {
                 mixed = mixed || (decoder_->mixed_slot_scores_supported() &&
@@ -841,6 +843,26 @@ public:
     [[nodiscard]] std::uint32_t max_batch_verify_rows() const override {
         if constexpr (kMixed) return decoder_->max_mixed_rows();
         else return 0U;
+    }
+
+    // Prompt windows: a decoder that starts a fresh sequence without rows serves prompts as kept windows of its
+    // mixed verify (the same pass, so a window's bits are its lone window's).
+    [[nodiscard]] bool supports_prompt_windows() const override {
+        if constexpr (kPromptWindows) return max_batch_verify_rows() >= 2U;
+        else return false;
+    }
+
+    [[nodiscard]] bool begin_prompt_window(std::uint32_t lane) override {
+        if constexpr (kPromptWindows) {
+            if (lane >= lanes_) return false;
+            discard_staged();  // before any backend work, as prefill does
+            if (lane < generations_.size()) generations_[lane] = {};
+            withdraw();
+            decoder_->begin_prompt_window(lane);
+            return true;
+        } else {
+            return false;
+        }
     }
 
     [[nodiscard]] std::uint32_t max_round_verify_rows() const override {
@@ -1496,6 +1518,9 @@ private:
     static constexpr bool kCoForward = requires(const Decoder& view, const CohortPrefillScope& scope) {
         { view.co_forward_limits() } -> std::same_as<ForwardPromptRows>;
         { view.co_forward_prompt_eligible(scope) } -> std::same_as<bool>;
+    };
+    static constexpr bool kPromptWindows = kMixed && requires(Decoder& decoder) {
+        decoder.begin_prompt_window(unsigned{});
     };
     static constexpr bool kLegacyCoForward = kCoForward && requires(Decoder& decoder,
         std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {

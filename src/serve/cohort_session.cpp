@@ -146,6 +146,13 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
         owner_.arrival_gather = std::chrono::milliseconds(ms);
     if (owner_.arrival_gather < std::chrono::microseconds::zero())
         throw std::invalid_argument("cohort session arrival gather must not be negative");
+    if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MAX_MS", -1L, 0L, 1000L); ms >= 0L)
+        owner_.arrival_gather_max = std::chrono::milliseconds(ms);
+    if (cohort_.burst_one_pass())
+        std::fprintf(stderr, "strix-burst-gather/v1 gather_us=%lld max_us=%lld grows=%u\n",
+                     static_cast<long long>(owner_.arrival_gather.count()),
+                     static_cast<long long>(owner_.arrival_gather_max.count()),
+                     static_cast<unsigned>(owner_.arrival_gather_max > owner_.arrival_gather));
     if (owner_.idle && owner_.idle_interval <= std::chrono::milliseconds::zero())
         throw std::invalid_argument("cohort session idle interval must be positive");
     cohort_.calibrate_startup();
@@ -441,12 +448,19 @@ void CohortSession::turn(SessionRuntime& owner) {
     };
     admit();
     // A control wakeup or a refused request can leave every free slot
-    // unchanged. Keep collecting until the original deadline or capacity.
+    // unchanged. Keep collecting until the deadline or capacity. A one-pass
+    // burst restarts the window on each admitted arrival, up to its cap.
     if (from_idle && !cohort_.idle() && owner_.arrival_gather.count() > 0) {
-        const auto deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
+        const auto start = std::chrono::steady_clock::now();
+        const bool grows = cohort_.burst_one_pass() && owner_.arrival_gather_max > owner_.arrival_gather;
+        const auto cap = start + (grows ? owner_.arrival_gather_max : owner_.arrival_gather);
+        auto deadline = start + owner_.arrival_gather;
         while (owner.live() < slots_ && !owner.stopping() && std::chrono::steady_clock::now() < deadline) {
+            const auto before = owner.live();
             queue_.wait_for_work_until(deadline);
             admit();
+            if (grows && owner.live() > before)
+                deadline = std::min(cap, std::chrono::steady_clock::now() + owner_.arrival_gather);
         }
     }
     const bool ran_step = !cohort_.idle();

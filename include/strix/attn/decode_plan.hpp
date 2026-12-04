@@ -244,6 +244,8 @@ struct RowSplitWork {
     static constexpr unsigned max_rows = 1024U;
     static constexpr unsigned writes_bit = 1U << 8U;
     static constexpr unsigned continues_bit = 1U << 9U;
+    // Shards live in the low 8 bits: launchers refuse a split bound above this (it would alias the flags).
+    static constexpr unsigned max_shards = 0xffU;
 
     STRIX_DECODE_PLAN_HD static constexpr unsigned word(bool writes, bool continues, unsigned splits,
                                                         unsigned bound) {

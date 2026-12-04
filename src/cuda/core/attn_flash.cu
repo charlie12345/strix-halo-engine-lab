@@ -2633,6 +2633,7 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     if (slice == 0U) return cudaErrorInvalidValue;
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
     if (row_split_compact_grid()) {
+        if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
         if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
             return status;
         // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.

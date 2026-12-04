@@ -4222,6 +4222,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto fixed_k = spec::draft::fixed_depth();
     const double fixed_min = fixed_k != 0U ? spec::draft::fixed_depth_min_accept() : 0.0;
     std::uint32_t fixed_round = 0U;
+    // Admission reads rooms[k] before the draft cap clamps it; the planner re-evaluates the rooms afterwards.
     if (fixed_k != 0U && !wide_round)
         for (std::size_t k = 0; k < n && fixed_round == 0U; ++k)
             if (fixed_lane_prefix({run[k]->tried, run[k]->kept}, rooms[k], fixed_k, fixed_min, config_.accept_prior,

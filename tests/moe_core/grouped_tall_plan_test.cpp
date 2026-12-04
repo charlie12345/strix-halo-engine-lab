@@ -691,7 +691,6 @@ void csr_publication() {
 
 }  // namespace
 
-// 10: the narrow form and policy.
 // Plan tile (grouped_plan_tile.hpp, STRIX_MOE_CUDA_PLAN_TILE): Inkling top-8 of 128. Off and chunks of <= 64 rows keep the
 // incumbent panel; 65 .. 1024 rows (mean <= 64) take 64-row panels and the existing r64 form; never the narrow window.
 void plan_tile() {
@@ -762,6 +761,7 @@ void plan_tile() {
     check(ok, "plan tile: 512-row Inkling launches take r64 (one slice), incumbent r128", id, true);
 }
 
+// 10: the narrow form and policy.
 void narrow() {
     const tall::FormId id = tall::FormId::r16_k32_s6;
     const tall::Form f = tall::form(id);

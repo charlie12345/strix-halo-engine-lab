@@ -126,6 +126,7 @@ It makes `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` and `STRIX_SER
 `1` (an explicit `0` or `1` of any of them still wins) and grants the full depth instead of pricing each round.
 EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v1 state=... reason=...`. The verify
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
+Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 
 ## Further reading
 

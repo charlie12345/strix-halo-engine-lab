@@ -849,7 +849,7 @@ void fixed_bf16_rows(hipStream_t stream) {
                 read_and_compare(rows, false);
             }
             // Register-direct placement (STRIX_HIP_BF16_FIXED_REGISTER): every row count 1..64 in one CTA per
-            // 128-column panel, B straight from global memory; the bits of every other placement, hence of M1.
+            // 64-column panel, B straight from global memory; the bits of every other placement, hence of M1.
             for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16RegisterRowsShape::rows; ++rows) {
                 poison_output();
                 f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};

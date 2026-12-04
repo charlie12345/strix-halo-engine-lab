@@ -780,14 +780,17 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         cudaEvent_t a, b;
         CK(cudaEventCreate(&a));
         CK(cudaEventCreate(&b));
-        for (unsigned i = 0; i < kArmsTimed; ++i) CK(run<F>(timed[i], args_of(timed[i]), nullptr));  // warm-up
+        // A created (blocking) stream: the PDL arms run on created streams only; it still orders with the memsets.
+        cudaStream_t timed_stream = nullptr;
+        CK(cudaStreamCreate(&timed_stream));
+        for (unsigned i = 0; i < kArmsTimed; ++i) CK(run<F>(timed[i], args_of(timed[i]), timed_stream));  // warm-up
         CK(cudaDeviceSynchronize());
         for (unsigned rep = 0; rep < 15U; ++rep) {
             for (unsigned i = 0; i < kArmsTimed; ++i) {
                 const unsigned arm = (i + rep) % kArmsTimed;  // rotate the order between repetitions
-                CK(cudaEventRecord(a));
-                CK(run<F>(timed[arm], args_of(timed[arm]), nullptr));
-                CK(cudaEventRecord(b));
+                CK(cudaEventRecord(a, timed_stream));
+                CK(run<F>(timed[arm], args_of(timed[arm]), timed_stream));
+                CK(cudaEventRecord(b, timed_stream));
                 CK(cudaEventSynchronize(b));
                 float t = 0.F;
                 CK(cudaEventElapsedTime(&t, a, b));
@@ -796,7 +799,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         }
         for (unsigned i = 0; i < kArmsTimed; ++i) {
             CK(cudaMemset(out, 0xff, std::size_t{assignments} * p.outputs * 4U));
-            CK(run<F>(timed[i], args_of(timed[i]), nullptr));
+            CK(run<F>(timed[i], args_of(timed[i]), timed_stream));
             CK(cudaMemset(diff, 0, sizeof(unsigned long long)));
             count_diff<<<1024, 256>>>(out_ref, out, std::size_t{assignments} * p.outputs, diff);
             CK(cudaMemcpy(&mismatch[i], diff, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
@@ -823,6 +826,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         }
         CK(cudaEventDestroy(a));
         CK(cudaEventDestroy(b));
+        CK(cudaStreamDestroy(timed_stream));
         CK(cudaFree(codes));
         CK(cudaFree(scales));
         CK(cudaFree(input));

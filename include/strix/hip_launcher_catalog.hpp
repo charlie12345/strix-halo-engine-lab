@@ -35,6 +35,7 @@ struct HipLauncherCatalogConfig {
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
     bool moe_wave_rows = false;
+    bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
     bool splitk_hyper_projection_fp64 = false;

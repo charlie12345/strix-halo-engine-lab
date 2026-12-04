@@ -659,114 +659,170 @@ __device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32
 // chunk share one 32-feature group, so the group factors and the scale halves are read once per lane and the eight
 // codes are adjacent bytes; each weight is load_k_weight's / load_weight<q5_1>'s expression on the same operands and
 // each leaf adds `a * w` in the incumbent order, so the bits are the per-feature loaders'.
-template <typename Input>
+// Rows (STRIX_QWEN_MOE_WAVE_PAIR: 2): the wave owns Rows output rows of the same tensor; the activation is read once
+// per leaf and every row's leaf keeps its own `partial[r][j] += a * w` chain, so each row's bits are the Rows = 1 bits.
+template <unsigned Rows, typename Input>
 __device__ __forceinline__ void q4k_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
-    std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, float (&partial)[8]) {
-    const auto& block = static_cast<const Q4KBlock*>(weights)[row * (width / 256U) + chunk / 256U];
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
     const auto group = lane / 4U;  // ((8 * lane + j) % 256) / 32 for every j < 8
-    std::uint32_t scale = 0, minimum = 0;
-    k_group_factors(block.scales, group, scale, minimum);
-    const float d = __half2float(block.d), dmin = __half2float(block.dmin);
-    const auto* codes = block.qs + (group / 2U) * 32U + (8U * lane) % 32U;
+    float a[8];
 #pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) {
-        const auto byte = codes[j];
-        const auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
-        partial[j] += load_activation(&input[chunk + 8U * lane + j]) *
-            ((d * static_cast<float>(scale)) * static_cast<float>(code) - dmin * static_cast<float>(minimum));
+    for (unsigned j = 0; j < 8U; ++j) a[j] = load_activation(&input[chunk + 8U * lane + j]);
+    std::uint32_t scale[Rows], minimum[Rows];
+    float d[Rows], dmin[Rows];
+    std::uint64_t packed[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {  // every row's factors and codes issued before the first FMA
+        const auto& block = static_cast<const Q4KBlock*>(weights)[rows[r] * (width / 256U) + chunk / 256U];
+        scale[r] = 0; minimum[r] = 0;
+        k_group_factors(block.scales, group, scale[r], minimum[r]);
+        d[r] = __half2float(block.d); dmin[r] = __half2float(block.dmin);
+        const auto* codes = block.qs + (group / 2U) * 32U + (8U * lane) % 32U;
+        packed[r] = 0;
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) packed[r] |= static_cast<std::uint64_t>(codes[j]) << (8U * j);
+    }
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto byte = static_cast<std::uint32_t>(packed[r] >> (8U * j)) & 255U;
+            const auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+            partial[r][j] += a[j] *
+                ((d[r] * static_cast<float>(scale[r])) * static_cast<float>(code) - dmin[r] * static_cast<float>(minimum[r]));
+        }
     }
 }
 
+template <unsigned Rows>
 __device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const void* weights, std::uint32_t width,
-    std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, float (&partial)[8]) {
-    const auto& block = static_cast<const Q51Block*>(weights)[row * (width / 32U) + (chunk + 8U * lane) / 32U];
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
     const auto first = (8U * lane) % 32U;  // in-block position of leaf j = 0
-    const float d = __half2float(block.d), m = __half2float(block.m);
+    float a[8];
 #pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) {
-        const auto position = first + j;
-        const auto byte = block.qs[position % 16U];
-        const auto low = position < 16U ? byte & 15U : byte >> 4U;
-        const auto high = (block.qh[position / 8U] >> (position % 8U)) & 1U;
-        partial[j] += intermediate[chunk + 8U * lane + j] * (d * static_cast<float>(low | (high << 4U)) + m);
+    for (unsigned j = 0; j < 8U; ++j) a[j] = intermediate[chunk + 8U * lane + j];
+    const Q51Block* blocks[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r)
+        blocks[r] = &static_cast<const Q51Block*>(weights)[rows[r] * (width / 32U) + (chunk + 8U * lane) / 32U];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        const auto& block = *blocks[r];
+        const float d = __half2float(block.d), m = __half2float(block.m);
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto position = first + j;
+            const auto byte = block.qs[position % 16U];
+            const auto low = position < 16U ? byte & 15U : byte >> 4U;
+            const auto high = (block.qh[position / 8U] >> (position % 8U)) & 1U;
+            partial[r][j] += a[j] * (d * static_cast<float>(low | (high << 4U)) + m);
+        }
     }
 }
 
 // moe-wave-rows (STRIX_QWEN_LEVER_EXT, default all; 0 = off): selected_projection_kernel with one wave per output row. Leaf
 // t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
-// same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight rows per 256-thread
+// same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight waves per 256-thread
 // block; blockIdx.y = 2 slot + role: role 0 runs the gate tensor into slots[slot][0, width), role 1 the up tensor
 // into slots[slot][width, 2 width) (the batched_routed_activation_kernel layout, 2 width floats per slot).
-template <typename Input, WeightKind Kind>
+// Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR=1, default off): each wave owns output rows 2 w and 2 w + 1 (an odd tail row
+// repeats the first row and is not stored); each row's chain, tree and store are the Rows = 1 ones.
+template <unsigned Rows, typename Input, WeightKind Kind>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
     std::uint32_t expert_count, float* slots, const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
-    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= output_width) return;  // wave-uniform: complete waves leave together
     const auto slot = static_cast<std::uint32_t>(blockIdx.y) / 2U, role = static_cast<std::uint32_t>(blockIdx.y) % 2U;
     const auto expert = route_indices[slot];
     if (expert >= expert_count) return;
     const void* weights = role == 0U ? gate : up;
-    const auto row = static_cast<std::uint64_t>(expert) * output_width + out;
-    float partial[8] = {};
+    std::uint64_t rows[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r)
+        rows[r] = static_cast<std::uint64_t>(expert) * output_width + (out + r < output_width ? out + r : out);
+    float partial[Rows][8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
         if constexpr (Kind == WeightKind::q4_k) {
             if (input_width % 256U == 0U) {
-                q4k_wave_chunk(input, weights, input_width, row, chunk, lane, partial);
+                q4k_wave_chunk<Rows>(input, weights, input_width, rows, chunk, lane, partial);
                 continue;
             }
         }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = chunk + 8U * lane + j;
-            if (feature < input_width)
-                partial[j] += load_activation(&input[feature]) * load_weight<Kind>(weights, input_width, row, feature);
+            if (feature < input_width) {
+                const float a = load_activation(&input[feature]);
+#pragma unroll
+                for (unsigned r = 0; r < Rows; ++r)
+                    partial[r][j] += a * load_weight<Kind>(weights, input_width, rows[r], feature);
+            }
         }
     }
-    virtual256_tree(partial, lane);
-    if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = partial[0];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        virtual256_tree(partial[r], lane);
+        if (lane == 0U && out + r < output_width)
+            slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out + r] = partial[r][0];
+    }
 }
 
 // moe-wave-rows: the top_k selected_down_accumulate_kernel launches as one wave per output row looping the slots in
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
-template <WeightKind Kind>
+// Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
+template <unsigned Rows, WeightKind Kind>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
     std::uint32_t expert_count, float* output, const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
-    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto out = (static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U) * Rows;
     if (out >= hidden_size) return;
-    float current = 0.0F;
+    float current[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) current[r] = 0.0F;
     for (std::uint32_t slot = 0; slot < top_k; ++slot) {
         const auto expert = route_indices[slot];
         if (expert >= expert_count) return;  // the same-stream validator has already set status
-        const auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
+        std::uint64_t rows[Rows];
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r)
+            rows[r] = static_cast<std::uint64_t>(expert) * hidden_size + (out + r < hidden_size ? out + r : out);
         const float* intermediate = slots + 2ULL * slot * intermediate_size;
-        float partial[8] = {};
+        float partial[Rows][8] = {};
         for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
             if constexpr (Kind == WeightKind::q5_1) {
                 if (intermediate_size % 256U == 0U) {
-                    q51_wave_chunk(intermediate, weights, intermediate_size, row, chunk, lane, partial);
+                    q51_wave_chunk<Rows>(intermediate, weights, intermediate_size, rows, chunk, lane, partial);
                     continue;
                 }
             }
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = chunk + 8U * lane + j;
-                if (feature < intermediate_size)
-                    partial[j] += intermediate[feature] * load_weight<Kind>(weights, intermediate_size, row, feature);
+                if (feature < intermediate_size) {
+                    const float a = intermediate[feature];
+#pragma unroll
+                    for (unsigned r = 0; r < Rows; ++r)
+                        partial[r][j] += a * load_weight<Kind>(weights, intermediate_size, rows[r], feature);
+                }
             }
         }
-        virtual256_tree(partial, lane);
-        if (lane == 0U) current = current + partial[0] * route_weights[slot];
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            virtual256_tree(partial[r], lane);
+            if (lane == 0U) current[r] = current[r] + partial[r][0] * route_weights[slot];
+        }
     }
-    if (lane == 0U) output[out] = current;
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r)
+        if (lane == 0U && out + r < hidden_size) output[out + r] = current[r];
 }
 
 bool contains(
@@ -1021,12 +1077,15 @@ bool wave_rows_kinds(std::uint32_t gate, std::uint32_t up, std::uint32_t down) n
 template <typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
-    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status) {
-    const dim3 grid((output_width + 7U) / 8U, 2U * top_k);
-#define STRIX_WAVE_GATE_UP_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<Input, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair) {
+    const std::uint32_t rows_per_block = pair ? 16U : 8U;  // eight waves per block, one or two rows per wave
+    const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
+#define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
+#define STRIX_WAVE_GATE_UP_CASE(kind_name) \
+    do { if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, kind_name); else STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name); } while (false)
     switch (kind) {
     case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
     case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
@@ -1034,18 +1093,22 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
     default: throw std::logic_error("moe-wave-rows gate/up kind outside wave_rows_kinds");
     }
 #undef STRIX_WAVE_GATE_UP_CASE
+#undef STRIX_WAVE_GATE_UP_LAUNCH
     check_hip(hipGetLastError(), "HIP wave-row routed-expert gate/up launch");
 }
 
 void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
-    const std::uint32_t* status) {
-    const dim3 grid((hidden_size + 7U) / 8U);
-#define STRIX_WAVE_DOWN_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+    const std::uint32_t* status, bool pair) {
+    const std::uint32_t rows_per_block = pair ? 16U : 8U;
+    const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
+#define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
+#define STRIX_WAVE_DOWN_CASE(kind_name) \
+    do { if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, kind_name); else STRIX_WAVE_DOWN_LAUNCH(1U, kind_name); } while (false)
     switch (kind) {
     case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
     case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
@@ -1053,6 +1116,7 @@ void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint3
     default: throw std::logic_error("moe-wave-rows down kind outside wave_rows_kinds");
     }
 #undef STRIX_WAVE_DOWN_CASE
+#undef STRIX_WAVE_DOWN_LAUNCH
     check_hip(hipGetLastError(), "HIP wave-row routed-expert down launch");
 }
 
@@ -1114,14 +1178,14 @@ void launch_typed(
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
         launch_wave_rows_gate_up(weight_kind(tensors.gate.manifest->ggml_type), input, routes, config.top_k,
             *tensors.gate.runtime, *tensors.up.runtime, config.hidden_size, config.intermediate_size,
-            config.expert_count, slots, status);
+            config.expert_count, slots, status, config.wave_pair);
         STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
             dim3((config.intermediate_size + kThreads - 1U) / kThreads, config.top_k), dim3(kThreads), 0,
             hip_execution_stream(), slots, config.intermediate_size, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
         launch_wave_rows_down(weight_kind(tensors.down.manifest->ggml_type), slots, routes, weights, config.top_k,
             *tensors.down.runtime, config.intermediate_size, config.hidden_size, config.expert_count,
-            accumulation, status);
+            accumulation, status, config.wave_pair);
     }
     for (std::uint32_t slot = 0; !wave_rows &&
          slot < config.top_k;
@@ -1985,6 +2049,7 @@ std::uint64_t implementation_identity(
         static_cast<std::uint64_t>(
             config.activation));
     if (config.wave_rows) hash_u64(hash,0x5741564552305731ULL);
+    if (config.wave_rows && config.wave_pair) hash_u64(hash,0x5741564550414952ULL);
     if (config.q4k_a8g32_gate_up) hash_u64(hash,0x51344b4138473332ULL);
     if (config.grouped_exact_q51_down) hash_u64(hash,0x5135314752505631ULL);
     if (config.q51_slot_parallel_down) hash_u64(hash,0x5135315350415231ULL);
@@ -3788,13 +3853,13 @@ Result run_typed(const Case& c, Rng& rng) {
             rs + 2ULL * slot * c.intermediate + c.intermediate, st);
     }
     launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
-        static_cast<float*>(wave_slots.p), st);
+        static_cast<float*>(wave_slots.p), st, c.pair);
     const auto* inter = static_cast<const float*>(d_inter.p);
     for (std::uint32_t slot = 0; slot < c.top_k; ++slot)
         launch_down_by_kind<float>(dk, inter + 2ULL * slot * c.intermediate, r, rw, slot, bd, c.intermediate,
             c.hidden, c.experts, static_cast<float*>(ref_out.p), st);
     launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
-        static_cast<float*>(wave_out.p), st);
+        static_cast<float*>(wave_out.p), st, c.pair);
     check_hip(hipDeviceSynchronize(), "moe-wave-rows probe drain");
     Result result;
     result.gate_up_bytes = slot_bytes;

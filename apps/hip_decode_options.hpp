@@ -383,6 +383,10 @@ struct Options {
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
     bool moe_wave_rows = false;
+    // STRIX_QWEN_MOE_WAVE_PAIR read once by parse_options (unset / 0 = off, the default; 1 = on): moe-wave-rows with
+    // two output rows per wave (bitwise the one-row wave path). Applies only where moe_wave_rows is admitted.
+    bool moe_wave_pair_request = false;
+    bool moe_wave_pair = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
@@ -4289,6 +4293,13 @@ inline Options parse_options(
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
     options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));
+    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
+    options.lever_ext = qwen_lever::parse_extensions(std::getenv("STRIX_QWEN_LEVER_EXT"));
+    if (const char* pair = std::getenv("STRIX_QWEN_MOE_WAVE_PAIR"); pair != nullptr && pair[0] != 0) {
+        const std::string_view v(pair);
+        if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
+        options.moe_wave_pair_request = v == "1";
+    }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4353,6 +4364,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.hc_q8_injection = options.lever_ext.hc_q8_inject && cap.hyper_typed;
     options.hc_lane_chain_projection = cap.hyper_lane_projection;
     options.moe_wave_rows = cap.moe_wave_rows;
+    options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
+    if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)
     options.parallel_moe_router = true;
     options.deferred_moe_status = true;
     if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;

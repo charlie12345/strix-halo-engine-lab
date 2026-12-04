@@ -257,6 +257,80 @@ struct TopMergeTail {
     }
 };
 
+// A top-k list of exactly K entries in canonical order; insertion is fully unrolled so a device thread keeps it in
+// registers. Holds the same multiset TopList<kMaxTopK> holds with k == K (padding (-inf, ~0) included).
+template <unsigned K>
+struct RegTopList {
+    static_assert(K >= 1U && K <= kMaxTopK);
+    float value[K];
+    std::uint32_t id[K];
+    STRIX_DFLASH_HD void clear() {
+        for (unsigned i = 0; i < K; ++i) {
+            value[i] = negative_infinity();
+            id[i] = 0xffffffffU;
+        }
+    }
+    STRIX_DFLASH_HD void offer(float v, std::uint32_t token) {
+        if (!better(v, token, value[K - 1U], id[K - 1U])) return;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (unsigned i = 0; i < K; ++i) {
+            const bool take = better(v, token, value[i], id[i]);
+            const float kept_v = take ? value[i] : v;
+            const std::uint32_t kept_id = take ? id[i] : token;
+            value[i] = take ? v : value[i];
+            id[i] = take ? token : id[i];
+            v = kept_v;
+            token = kept_id;
+        }
+    }
+};
+
+// One-pass top-k (HIP drafter): one workgroup of `threads` per row. Thread t scans logits[row][t + i * threads]
+// (coalesced) into a RegTopList<K>, then the workgroup halves the lists through LDS (absorb) until thread 0 holds the
+// row's list. `better` is a strict total order over (value, id) with distinct ids, so the k best of a row are unique
+// and every merge tree yields them in the same order: the output equals TopChunks + MergeTop bit for bit (ids, value
+// bits, tie order, padding) and the failure word is raised on the same non-finite logits.
+struct TopOnePass {
+    static constexpr unsigned threads = 256U;
+    const float* logits;   // [rows][vocab]
+    unsigned vocab;
+    float* out_values;     // [rows][K]
+    std::uint32_t* out_ids;
+    unsigned* failure;
+
+    template <unsigned K>
+    STRIX_DFLASH_HD void scan(unsigned row, unsigned t, RegTopList<K>& list) const {
+        list.clear();
+        const float* in = logits + std::size_t{row} * vocab;
+        bool bad = false;
+        for (std::size_t j = t; j < vocab; j += threads) {
+            const float v = in[j];
+            if (!finite(v)) { bad = true; continue; }
+            list.offer(v, static_cast<std::uint32_t>(j));
+        }
+        if (bad) reject(failure);
+    }
+
+    // Merge a canonical list of K stored at (values, ids) into `list`; stops at the first entry that cannot enter.
+    template <unsigned K>
+    STRIX_DFLASH_HD static void absorb(RegTopList<K>& list, const float* values, const std::uint32_t* ids) {
+        for (unsigned j = 0; j < K; ++j) {
+            if (!better(values[j], ids[j], list.value[K - 1U], list.id[K - 1U])) return;
+            list.offer(values[j], ids[j]);
+        }
+    }
+
+    template <unsigned K>
+    STRIX_DFLASH_HD static void store(const RegTopList<K>& list, float* values, std::uint32_t* ids) {
+        for (unsigned j = 0; j < K; ++j) {
+            values[j] = list.value[j];
+            ids[j] = list.id[j];
+        }
+    }
+};
+
 #if defined(__HIPCC__)
 template <unsigned Threads>
 __global__ __launch_bounds__(Threads) void top_merge_tail_kernel(TopMergeTail tail) {

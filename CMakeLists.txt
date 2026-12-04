@@ -5720,6 +5720,12 @@ int main() { return 0; }"
             target_include_directories(strix-hip-dense-decode-sink-share-tests PRIVATE src include)
             target_compile_options(strix-hip-dense-decode-sink-share-tests PRIVATE ${STRIX_HIP_EXACT_FP_OPTIONS})
             add_test(NAME strix-hip-dense-decode-sink-share-tests COMMAND strix-hip-dense-decode-sink-share-tests)
+            # One-pass DFlash drafter top-k (one launch) == the staged chunks + merge + tail path bit for bit (ids, value
+            # bits, ties, failure word) for k 1..kMaxTopK; --bench VOCAB ROWS K times both (no model).
+            add_executable(strix-hip-dflash-topk-onepass-tests tests/hip_dflash_topk_onepass_tests.hip)
+            set_target_properties(strix-hip-dflash-topk-onepass-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+            target_include_directories(strix-hip-dflash-topk-onepass-tests PRIVATE src include)
+            add_test(NAME strix-hip-dflash-topk-onepass-tests COMMAND strix-hip-dflash-topk-onepass-tests)
         endif()
         if(STRIX_CHECK_KERNEL_SCRATCH)
             strix_check_kernel_scratch(strix-hip-qwen35-decode)

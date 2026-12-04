@@ -24,6 +24,7 @@
 #include <limits>
 #include <numeric>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -317,6 +318,57 @@ void test_row_weight_graph_geometry() {
         expect(!is_context_projection(layer_linear_name(layer, LayerLinear::q)) &&
                !is_context_projection(layer_linear_name(layer, LayerLinear::down)),
                "joint graph admits packed draft-only projections");
+    }
+}
+
+// The one-pass HIP top-k (TopOnePass) as its kernel runs it: 256 register lists, LDS halving merge.
+template <unsigned K>
+void onepass_top_k(const std::vector<float>& logits, unsigned rows, unsigned vocab, std::vector<float>& values,
+                   std::vector<std::uint32_t>& ids, unsigned& failure) {
+    constexpr unsigned T = TopOnePass::threads;
+    failure = 0U;
+    values.assign(std::size_t{rows} * K, 0.0F);
+    ids.assign(values.size(), 0U);
+    const TopOnePass pass{logits.data(), vocab, values.data(), ids.data(), &failure};
+    std::vector<RegTopList<K>> lists(T);
+    std::vector<float> lds_values(T * K);
+    std::vector<std::uint32_t> lds_ids(T * K);
+    for (unsigned row = 0U; row < rows; ++row) {
+        for (unsigned t = 0U; t < T; ++t) pass.scan(row, t, lists[t]);
+        for (unsigned s = T / 2U; s > 0U; s >>= 1U) {
+            for (unsigned t = s; t < 2U * s; ++t) TopOnePass::store(lists[t], &lds_values[t * K], &lds_ids[t * K]);
+            for (unsigned t = 0U; t < s; ++t) TopOnePass::absorb(lists[t], &lds_values[(t + s) * K], &lds_ids[(t + s) * K]);
+        }
+        TopOnePass::store(lists[0], &values[std::size_t{row} * K], &ids[std::size_t{row} * K]);
+    }
+}
+
+template <unsigned K>
+void check_onepass_equals_staged(const std::vector<float>& logits, unsigned rows, unsigned vocab) {
+    std::vector<float> sv, ov;
+    std::vector<std::uint32_t> si, oi;
+    unsigned sf = 0U, of = 0U;
+    staged_top_k(logits, rows, vocab, K, sv, si, sf);
+    onepass_top_k<K>(logits, rows, vocab, ov, oi, of);
+    expect(si == oi && sv.size() == ov.size() && std::memcmp(sv.data(), ov.data(), sv.size() * sizeof(float)) == 0,
+           "one-pass top-k equals the staged ids and value bits");
+    expect(sf == of, "one-pass top-k raises the same failure word");
+}
+
+template <unsigned... I>
+void test_onepass_top_k(std::integer_sequence<unsigned, I...>) {
+    for (const unsigned vocab : {1U, 7U, 255U, 1023U, 5003U, 70001U}) {
+        const unsigned rows = 3U;
+        std::mt19937 rng(11U + vocab);
+        std::uniform_int_distribution<int> level(-12, 12);  // heavy ties
+        std::vector<float> logits(std::size_t{rows} * vocab);
+        for (auto& x : logits) x = static_cast<float>(level(rng)) * 0.5F;
+        logits[0] = -0.0F;
+        if (vocab > 3U) logits[std::size_t{rows - 1U} * vocab + 3U] = std::numeric_limits<float>::quiet_NaN();
+        if (vocab > 9U) logits[vocab + 9U] = std::numeric_limits<float>::infinity();
+        (check_onepass_equals_staged<I + 1U>(logits, rows, vocab), ...);
+        for (auto& x : logits) x = std::isfinite(x) ? x : 0.0F;  // all finite: failure stays clear on both
+        (check_onepass_equals_staged<I + 1U>(logits, rows, vocab), ...);
     }
 }
 
@@ -936,6 +988,7 @@ int main() {
     test_row_weight_graph_geometry();
     test_top_merge_admission();
     test_top_k();
+    test_onepass_top_k(std::make_integer_sequence<unsigned, kMaxTopK>{});
     test_radix_order();
     test_conv();
     test_batched_conv();

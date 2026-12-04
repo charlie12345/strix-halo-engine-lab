@@ -19,6 +19,9 @@
 #include "strix/env_flags.hpp"
 #include "spec/dflash/context_graph.hpp"
 #include "spec/dflash/dflash_rows.hpp"
+#if defined(__HIPCC__)
+#include "spec/dflash/dflash_topk_onepass_hip.hpp"
+#endif
 #include "spec/dflash/resident_plan.hpp"
 #include "spec/lane/resident_block_replies.hpp"
 #include "core/weight_slice_loader.hpp"
@@ -790,6 +793,7 @@ private:
         device_ops::gpu::synchronize(stream_);
         reserve_solo_reply();
 #if defined(__HIPCC__)
+        static_cast<void>(topk_onepass());
         if (tier == profile::Name::fast || tier == profile::Name::turbo) {
             static const bool fused = envcfg::flag("STRIX_HIP_DFLASH_TOPK_FUSED", true, EnvFlagMatch::exact);
             namespace arch = strix::hip::arch;
@@ -2231,6 +2235,14 @@ private:
             device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
         else
 #endif
+#if defined(__HIPCC__)
+        if (topk_onepass()) {
+            check(row_ops::launch_top_k_onepass(K, k,
+                      row_ops::TopOnePass{logits_.data(), vocab_out_, unary_.data(), cand_.data(), failure_.data()},
+                      stream_), "DFlash top-k one-pass");
+            return;
+        }
+#endif
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
         using Tail = TopMergeTail;
@@ -2259,6 +2271,19 @@ private:
         transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), Tail::local_lists, Tail::local_lists, K,
                                   unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
     }
+
+#if defined(__HIPCC__)
+    // STRIX_HIP_DFLASH_TOPK_ONEPASS: one launch per call (row_ops::TopOnePass) instead of chunks + merge + tail;
+    // bitwise equal by construction (tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
+    [[nodiscard]] static bool topk_onepass() {
+        static const bool on = [] {
+            const bool v = envcfg::flag("STRIX_HIP_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
+            std::fprintf(stderr, "strix-dflash-topk/v1 onepass=%u\n", v ? 1U : 0U);
+            return v;
+        }();
+        return on;
+    }
+#endif
 
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
         const auto taps = target_.committed_taps();

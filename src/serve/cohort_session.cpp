@@ -473,14 +473,22 @@ void CohortSession::turn(SessionRuntime& owner) {
         const auto start = std::chrono::steady_clock::now();
         const bool grows = cohort_.burst_one_pass() && owner_.arrival_gather_max > owner_.arrival_gather;
         const auto cap = start + (grows ? owner_.arrival_gather_max : owner_.arrival_gather);
-        auto deadline = start + owner_.arrival_gather;
+        // A forming burst (2+ admitted) widens its quiet window with the admitted count (burst_gather_quiet).
+        const auto quiet = [&] {
+            return grows ? burst_gather_quiet(owner_.arrival_gather, owner.live(), owner_.arrival_gather_max)
+                         : owner_.arrival_gather;
+        };
+        auto deadline = std::min(cap, start + quiet());
         while (owner.live() < slots_ && !owner.stopping() && std::chrono::steady_clock::now() < deadline) {
             const auto before = owner.live();
             queue_.wait_for_work_until(deadline);
             admit();
-            if (grows && owner.live() > before)
-                deadline = std::min(cap, std::chrono::steady_clock::now() + owner_.arrival_gather);
+            if (grows && owner.live() > before) deadline = std::min(cap, std::chrono::steady_clock::now() + quiet());
         }
+        if (grows && cycle_receipt_enabled())
+            std::fprintf(stderr, "strix-burst-gather/v1 gathered=%zu waited_us=%lld\n", owner.live(),
+                         static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - start).count()));
     }
     if (owner_.live_requests) owner_.live_requests(owner.live());
     const bool ran_step = !cohort_.idle();

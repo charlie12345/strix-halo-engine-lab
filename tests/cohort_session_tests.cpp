@@ -1192,6 +1192,15 @@ void exercise_step_budget() {
     exercise_graph_stage_charge();
 }
 
+// rf_pfcuda2: a forming one-pass burst widens its quiet window with the admitted count; a lone request keeps the base.
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 0U, std::chrono::microseconds{300000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 1U, std::chrono::microseconds{300000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 2U, std::chrono::microseconds{300000}).count() == 30000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 8U, std::chrono::microseconds{300000}).count() == 120000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 64U, std::chrono::microseconds{300000}).count() == 300000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{15000}, 4U, std::chrono::microseconds{10000}).count() == 15000);
+static_assert(strix::serve::burst_gather_quiet(std::chrono::microseconds{0}, 4U, std::chrono::microseconds{300000}).count() == 0);
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--bench-host-step") {

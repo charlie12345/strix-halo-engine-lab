@@ -78,6 +78,18 @@ struct CohortSessionHooks {
     std::function<void(std::size_t)> live_requests;
 };
 
+// The quiet window of a one-pass burst gather after `admitted` requests (the reference V1 scheduler takes every
+// arrival of a step; a client burst reaches the server spread over HTTP accept and tokenization): one base window
+// per admitted request, so a burst that is clearly forming (2+ admitted) waits longer for its tail, bounded by the
+// gather cap. A lone request (admitted <= 1) keeps the base window: C1 latency is unchanged.
+[[nodiscard]] constexpr std::chrono::microseconds burst_gather_quiet(std::chrono::microseconds base, std::size_t admitted,
+                                                                     std::chrono::microseconds cap) noexcept {
+    if (admitted <= 1U || base.count() <= 0) return base;
+    const auto room = cap.count() / base.count();
+    const auto scale = static_cast<long long>(admitted) < room ? static_cast<long long>(admitted) : room;
+    return scale > 1 ? std::chrono::microseconds(base.count() * scale) : base;
+}
+
 [[nodiscard]] Json cohort_timeline_json(const CohortTimelineEvent&);
 
 class CohortSession final : private session::Engine {

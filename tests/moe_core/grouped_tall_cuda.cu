@@ -72,7 +72,8 @@ std::uint16_t bf16_bits(float v) { return strix::weight::scalar_float::bf16_enco
 
 // Schedules under test: the incumbent, the default resolution, explicit tall, and every instantiated form.
 // r16_pdl / r64_pdl: the same forms launched with a programmatic dependency (entry wait), run on created streams only.
-enum class Arm { staged, automatic, tall, r128_s4, r128_s3, r128_w16, r64, r128_n4, r128_direct, r256, r16, r16_pdl, r64_pdl };
+enum class Arm { staged, automatic, tall, r128_s4, r128_s3, r128_w16, r64, r128_n4, r128_direct, r256, r16, r16_pdl, r64_pdl,
+                 plan, plan_pdl };
 constexpr Arm kArms[] = {Arm::staged, Arm::automatic, Arm::tall, Arm::r128_s4, Arm::r128_s3, Arm::r128_w16, Arm::r64,
                          Arm::r128_n4, Arm::r128_direct, Arm::r16};
 const char* arm_name(Arm a) {
@@ -90,6 +91,8 @@ const char* arm_name(Arm a) {
     case Arm::r16: return tall::name(tall::FormId::r16_k32_s6);
     case Arm::r16_pdl: return "r16.k32.s6+pdl";
     case Arm::r64_pdl: return "r64.k32.s4+pdl";
+    case Arm::plan: return "plan64.auto";
+    case Arm::plan_pdl: return "plan64.r64+pdl";
     }
     return "?";
 }
@@ -110,6 +113,9 @@ cudaError_t run(Arm arm, view::Args args, cudaStream_t stream) {
     case Arm::r16: return tile::detail::launch_tall_form<F, tall::FormId::r16_k32_s6>(args, stream);
     case Arm::r16_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r16_k32_s6, true>(args, stream);
     case Arm::r64_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r64_k32_s4, true>(args, stream);
+    // Plan tile (grouped_plan_tile.hpp): the caller passes the runs cut at 64 rows (max_tile_rows 64).
+    case Arm::plan: args.schedule = view::Schedule::automatic; return tile::launch<F>(args, stream);
+    case Arm::plan_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r64_k32_s4, true>(args, stream);
     }
     return cudaErrorInvalidValue;
 }
@@ -709,7 +715,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         else fill_bytes<<<1024, 256>>>(scales, w_scales * kExperts, 9U, 120U, 14U);
         fill_bf16<<<1024, 256>>>(input, std::size_t{assignments} * p.inputs, 3U);
         // Two descriptor sets over the same rows (one per output buffer), expert-major, cut at 128 rows.
-        std::vector<view::TileRows> ref_tiles, arm_tiles, tiles256_h;
+        std::vector<view::TileRows> ref_tiles, arm_tiles, tiles256_h, tiles64_h;
         unsigned first = 0;
         for (unsigned e = 0; e < kExperts; ++e) {
             const packed::PackedMatrix w{codes + w_codes * e, scales + w_scales * e, p.outputs, p.inputs, 0.01F, p.order};
@@ -724,9 +730,20 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
                 const std::size_t row = first + r;
                 tiles256_h.push_back({w, input + row * p.inputs, out + row * p.outputs, p.inputs, p.outputs, live});
             }
+            for (unsigned r = 0; r < counts[e]; r += 64U) {  // the same runs cut at 64 rows (the plan tile)
+                const unsigned live = std::min(64U, counts[e] - r);
+                const std::size_t row = first + r;
+                tiles64_h.push_back({w, input + row * p.inputs, out + row * p.outputs, p.inputs, p.outputs, live});
+            }
             first += counts[e];
         }
         const auto count = static_cast<unsigned>(ref_tiles.size());
+        const auto count64 = static_cast<unsigned>(tiles64_h.size());
+        view::TileRows* d_plan = nullptr;
+        CK(cudaMalloc(&d_plan, count64 * sizeof(view::TileRows)));
+        CK(cudaMemcpy(d_plan, tiles64_h.data(), count64 * sizeof(view::TileRows), cudaMemcpyHostToDevice));
+        view::Args plan_args{d_plan, count64, p.inputs, p.outputs, nullptr, nullptr, 64U};
+        plan_args.decode = decode;
         const auto count256 = static_cast<unsigned>(tiles256_h.size());
         view::TileRows *d_ref = nullptr, *d_arm = nullptr, *d_wide = nullptr;
         CK(cudaMalloc(&d_wide, count256 * sizeof(view::TileRows)));
@@ -745,6 +762,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         view::Args wide_args{d_wide, count256, p.inputs, p.outputs, nullptr, nullptr, tall::kWideRows};
         wide_args.decode = decode;
         const auto args_of = [&](Arm a) {
+            if (a == Arm::plan || a == Arm::plan_pdl) return plan_args;
             return a == Arm::r256 || (a == Arm::automatic && wide_cut) ? wide_args : arm_args;
         };
         CK(run<F>(Arm::staged, ref_args, nullptr));
@@ -754,6 +772,8 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         if (tall::fits_shape(tall::form(tall::FormId::r256_k32_s3), p.inputs, p.outputs, Operand::kNvfp4))
             timed.push_back(Arm::r256);
         timed.push_back(Arm::automatic);
+        timed.push_back(Arm::plan);
+        timed.push_back(Arm::plan_pdl);
         const auto kArmsTimed = static_cast<unsigned>(timed.size());
         std::vector<std::vector<float>> ms(kArmsTimed);
         std::vector<unsigned long long> mismatch(kArmsTimed, 0ULL);
@@ -794,7 +814,9 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
                 std::snprintf(name, sizeof name, "%s", arm_name(timed[i]));
             std::printf("BENCH T=%u %s %s.%s rows %u mean %u tiles %u %-16s %.3f ms %6.1f TFLOPS x%.2f %s\n", tokens, p.name,
                         Operand::kNvfp4 ? "nvfp4" : "mxfp8", decode == view::Decode::shift ? "shift" : "ref", assignments,
-                        mean_rows, timed[i] == Arm::r256 || (timed[i] == Arm::automatic && wide_cut) ? count256 : count, name,
+                        mean_rows,
+                        timed[i] == Arm::plan || timed[i] == Arm::plan_pdl ? count64
+                        : timed[i] == Arm::r256 || (timed[i] == Arm::automatic && wide_cut) ? count256 : count, name,
                         med, flops / med / 1e9, base / med,
                         mismatch[i] == 0 ? "bitwise EQUAL" : "BITS DIFFER");
             if (mismatch[i] != 0) ++failures;
@@ -810,6 +832,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         CK(cudaFree(d_ref));
         CK(cudaFree(d_arm));
         CK(cudaFree(d_wide));
+        CK(cudaFree(d_plan));
     }
 }
 

@@ -2,7 +2,10 @@
         if (cold_load_) cold_load_(visit.physical_layer);
         namespace route = moe_core::device_grouped;
         const auto rows = rows_of(input);
-        const auto count = route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
+        // Descriptors launched for this chunk: the 64-row plan bound where STRIX_MOE_CUDA_PLAN_TILE cuts it (CUDA only).
+        const auto count = kBackendHip ? route::tile_bound(rows, kExpertsPerToken, kExperts, Moe::rows_per_tile)
+                                       : moe_core::grouped_plan_tile::chunk_capacity(moe_core::grouped_plan_tile::process_mode(),
+                                             rows, kExpertsPerToken, kExperts, Moe::rows_per_tile);
         const auto assignments = std::size_t{max_rows_} * kExpertsPerToken;
         auto bits = route_data_->span();
         const auto take = [&](std::size_t size) {

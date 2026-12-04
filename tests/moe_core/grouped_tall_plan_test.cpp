@@ -25,6 +25,7 @@
 #include "cuda/core/mma_tile.cuh"
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_tall_plan.hpp"
+#include "moe_core/grouped_plan_tile.hpp"
 
 #include <array>
 #include <cstdint>
@@ -691,6 +692,76 @@ void csr_publication() {
 }  // namespace
 
 // 10: the narrow form and policy.
+// Plan tile (grouped_plan_tile.hpp, STRIX_MOE_CUDA_PLAN_TILE): Inkling top-8 of 128. Off and chunks of <= 64 rows keep the
+// incumbent panel; 65 .. 1024 rows (mean <= 64) take 64-row panels and the existing r64 form; never the narrow window.
+void plan_tile() {
+    namespace pt = strix::moe_core::grouped_plan_tile;
+    using strix::moe_core::device_grouped::tile_bound;
+    constexpr unsigned top_k = 8U, experts = 128U, incumbent = mma::microscaled::kRowsPerTile;
+    const tall::FormId id = tall::FormId::r64_k32_s4;
+    bool ok = incumbent == 128U && pt::mode_of(0) == pt::Mode::off && pt::mode_of(1) == pt::Mode::plan &&
+              pt::mode_of(2) == pt::Mode::plan_pdl && pt::mode_of(3) == pt::Mode::off && pt::mode_of(-1) == pt::Mode::off &&
+              !pt::pdl(pt::Mode::plan) && pt::pdl(pt::Mode::plan_pdl) && !pt::plans(pt::Mode::off) &&
+              pt::plan_rows_limit(top_k, experts) == 1024U && pt::mean_rows(512U, top_k, experts) == 32U &&
+              pt::mean_rows(0U, top_k, experts) == 0U && pt::mean_rows(1U, top_k, experts) == 1U;
+    check(ok, "plan tile: modes, mean rows, 1024-row limit", id, true);
+    ok = true;
+    for (unsigned rows = 1; rows <= 4096U; ++rows) {
+        const unsigned roomy = tile_bound(rows, top_k, experts, 16U);
+        const unsigned off = pt::descriptor_rows(pt::Mode::off, rows, top_k, experts, roomy, incumbent);
+        for (const auto mode : {pt::Mode::plan, pt::Mode::plan_pdl}) {
+            const unsigned on = pt::descriptor_rows(mode, rows, top_k, experts, roomy, incumbent);
+            const unsigned want = rows > 64U && rows <= 1024U ? 64U : incumbent;
+            ok = ok && on == want && on > tall::kNarrowRows;  // never the narrow window (NARROW untouched)
+            // The launched capacity holds the bound of the cut it takes; the reservation for any max_rows holds every chunk.
+            const unsigned chunk = pt::chunk_capacity(mode, rows, top_k, experts, incumbent);
+            ok = ok && chunk == tile_bound(rows, top_k, experts, want) &&
+                 pt::descriptor_rows(mode, rows, top_k, experts, chunk, incumbent) == want;
+            // A capacity sized for the incumbent cut only keeps the incumbent (no reallocation under a captured graph).
+            const unsigned tight = tile_bound(rows, top_k, experts, incumbent);
+            if (rows > 64U && rows <= 1024U && tile_bound(rows, top_k, experts, 64U) > tight)
+                ok = ok && pt::descriptor_rows(mode, rows, top_k, experts, tight, incumbent) == incumbent;
+        }
+        ok = ok && off == incumbent && pt::chunk_capacity(pt::Mode::off, rows, top_k, experts, incumbent) ==
+                                         tile_bound(rows, top_k, experts, incumbent);
+        ok = ok && pt::descriptor_rows(pt::Mode::plan, rows, top_k, experts, roomy, 64U) == 64U;  // incumbent <= 64: kept
+    }
+    check(ok, "plan tile: 65..1024 rows -> 64-row panel, else incumbent; capacity fallback", id, true);
+    ok = true;
+    for (const unsigned max_rows : {1U, 64U, 65U, 512U, 1024U, 1025U, 2048U, 8192U}) {
+        const unsigned reserved = pt::tile_capacity(pt::Mode::plan, max_rows, top_k, experts, incumbent);
+        ok = ok && pt::tile_capacity(pt::Mode::off, max_rows, top_k, experts, incumbent) ==
+                       tile_bound(max_rows, top_k, experts, incumbent) &&
+             reserved <= strix::moe_core::grouped_microscaled::kMaxTiles;
+        for (unsigned rows = 1; rows <= max_rows; ++rows)
+            ok = ok && pt::chunk_capacity(pt::Mode::plan, rows, top_k, experts, incumbent) <= reserved;
+    }
+    ok = ok && pt::tile_capacity(pt::Mode::plan, 1024U, top_k, experts, incumbent) == 255U &&
+         pt::tile_capacity(pt::Mode::off, 1024U, top_k, experts, incumbent) == 191U;
+    check(ok, "plan tile: reservation holds every chunk (1024 rows: 255 vs 191 descriptors)", id, true);
+    // The launch form: Inkling gate-up 2304 -> 2304 and down 1152 -> 2304 at 512 rows take r64 (one slice) with the plan
+    // panel and r128 with the incumbent panel; both forms store the same bits (device fixture grouped_tall_cuda).
+    const auto budget = [] { return kSm120OptinShared; };
+    view::Args args{};
+    args.outputs = 2304U;
+    args.count = pt::chunk_capacity(pt::Mode::plan, 512U, top_k, experts, incumbent);
+    args.schedule = view::Schedule::automatic;
+    ok = args.count == tile_bound(512U, top_k, experts, 64U);
+    for (const bool nvfp4 : {true, false})
+        for (const unsigned inputs : {2304U, 1152U}) {
+            args.inputs = inputs;
+            args.max_tile_rows = std::min(512U, pt::descriptor_rows(pt::Mode::plan, 512U, top_k, experts, args.count, incumbent));
+            const auto on = mma::microscaled::choose_projection(args, nvfp4, budget);
+            args.max_tile_rows = std::min(512U, incumbent);
+            const auto off = mma::microscaled::choose_projection(args, nvfp4, budget);
+            ok = ok && on.kind == mma::microscaled::ProjectionKind::tall && on.tall_id == id && on.geometry.blocks[1] == 1U &&
+                 off.kind == mma::microscaled::ProjectionKind::tall &&
+                 (off.tall_id == tall::FormId::r128_k32_s4 || off.tall_id == tall::FormId::r128_k32_s4_direct) &&
+                 tall::layout(tall::form(id), nvfp4).smem < tall::layout(tall::form(tall::FormId::r128_k32_s4), nvfp4).smem;
+        }
+    check(ok, "plan tile: 512-row Inkling launches take r64 (one slice), incumbent r128", id, true);
+}
+
 void narrow() {
     const tall::FormId id = tall::FormId::r16_k32_s6;
     const tall::Form f = tall::form(id);
@@ -774,11 +845,12 @@ int main() {
     wide_cut();
     csr_publication();
     narrow();
+    plan_tile();
     if (failures != 0) {
         std::printf("grouped_tall_plan_test: FAIL (%d)\n", failures);
         return 1;
     }
     std::printf("grouped_tall_plan_test: PASS (8 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
-                "chunked scales, wide cut, CSR publication, narrow policy)\n");
+                "chunked scales, wide cut, CSR publication, narrow policy, plan tile)\n");
     return 0;
 }

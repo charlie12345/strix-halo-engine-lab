@@ -9,6 +9,7 @@
 #include "moe_core/grouped_calibration.hpp"
 #endif
 #include "moe_core/grouped_iu4a4_plan.hpp"
+#include "moe_core/grouped_plan_tile.hpp"
 #include "moe_core/grouped_mxfp8.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
@@ -118,6 +119,8 @@ struct HipBackend {
 #if !defined(__HIPCC__)
 struct CudaBackend {
     static constexpr unsigned rows_per_tile = cuda::core::mma::microscaled::kRowsPerTile;
+    // The tall body takes the plan tile (grouped_plan_tile.hpp): a 64-row panel runs its r64 form.
+    static constexpr bool tall_plan_tile = true;
     static constexpr auto fits = cuda::core::mma::microscaled::fits;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = cuda::core::mma::microscaled::fits_tile<Format>;
@@ -1365,6 +1368,21 @@ inline typename Backend::Status enqueue_resident(
         descriptor_rows = pretile_rows;
         out.tile_capacity = std::min(out.tile_capacity,
             device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+    }
+    // Plan tile of the BF16 tall body (grouped_plan_tile.hpp; backend opt-in, process switch, bits unchanged): panels of
+    // 64 rows while the mean routed rows per expert fit them, on the plain automatic/tall BF16 tile route only.
+    if constexpr (requires { Backend::tall_plan_tile; }) {
+        bool overridden = false;
+        if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
+            overridden = static_cast<bool>(projection_override);
+        if (!overridden && !block_scaled_decode && !native_mxfp8 && !iu4.images && !fp16 && pretile_rows == 0U &&
+            form == grouped_microscaled::Form::bf16_tile && activations == grouped_w4a4::Activations::bf16 &&
+            (schedule == grouped_microscaled::Schedule::automatic || schedule == grouped_microscaled::Schedule::tall)) {
+            const unsigned panel = grouped_plan_tile::descriptor_rows(grouped_plan_tile::process_mode(), rows, Config::top_k,
+                                                                      Config::experts, out.tile_capacity, descriptor_rows);
+            grouped_plan_tile::bind_receipt(rows, Config::top_k, Config::experts, panel, descriptor_rows);
+            descriptor_rows = panel;
+        }
     }
     if (block_scaled_decode) {
         using Format = weight::microscaled::MatrixFormat;

@@ -143,7 +143,11 @@ public:
         : weights_(weights), stream_(stream), max_rows_(checked_chunk_rows(max_rows)), packed_decode_(packed_decode),
           cohort_rows_(mini_packed_cohort_rows(kBackendHip, packed_decode, cohort_rows)),
           lowbit_arithmetic_(lowbit_arithmetic), cold_load_(std::move(cold_load)),
-          tiles_(moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)),
+          // CUDA: room for the 64-row plan panels when STRIX_MOE_CUDA_PLAN_TILE is on (grouped_plan_tile.hpp).
+          tiles_(kBackendHip ? moe_core::device_grouped::tile_bound(max_rows_, kExpertsPerToken, kExperts, Moe::rows_per_tile)
+                             : moe_core::grouped_plan_tile::tile_capacity(moe_core::grouped_plan_tile::process_mode(),
+                                                                         max_rows_, kExpertsPerToken, kExperts,
+                                                                         Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
           attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),

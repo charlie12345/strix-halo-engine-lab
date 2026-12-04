@@ -22,6 +22,7 @@
 
 #include "../../moe_core/grouped_microscaled_rows.hpp"
 #include "../../moe_core/grouped_tall_plan.hpp"
+#include "../../moe_core/grouped_plan_tile.hpp"
 #include "native_mma.hpp"
 
 #include <array>
@@ -990,7 +991,9 @@ inline cudaError_t launch(const view::Args& args, cudaStream_t stream) {
     if (narrow != tall::NarrowMode::off) detail::narrow_bind_receipt(args, Format == packed::MatrixFormat::nvfp4, narrow, choice);
     switch (choice.kind) {
     case ProjectionKind::tall:
-        if (tall::tall_pdl(narrow)) return detail::launch_tall<Format, true>(choice, args, stream, budget);
+        // PDL on every tall launch: NARROW=2, or the plan tile mode plan+pdl (same Pdl instances, bits unchanged).
+        if (tall::tall_pdl(narrow) || ::strix::moe_core::grouped_plan_tile::pdl(::strix::moe_core::grouped_plan_tile::process_mode()))
+            return detail::launch_tall<Format, true>(choice, args, stream, budget);
         return detail::launch_tall<Format>(choice, args, stream, budget);
     case ProjectionKind::tile:
         return detail::launch_form<Format, native_mma::kTileMBlocks, kTileOutputs>(args, stream, choice.geometry);

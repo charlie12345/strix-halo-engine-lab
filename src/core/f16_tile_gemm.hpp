@@ -73,6 +73,21 @@ struct Bf16TileShape {
 };
 using Bf16FewRowsShape = Bf16TileShape<false, true>;
 
+// Two waves share one activation tile and each owns 16 columns of the panel.
+struct Bf16ShortRowsShape {
+    static constexpr unsigned row_tiles = 1U, col_tiles = 1U;
+    static constexpr unsigned rows = 16U, panel = 32U, threads = 64U;
+};
+
+// Opt-in placement of the fixed identity for rows 17..32: the 64-row tile's fragments and 64-column panel on two row
+// waves. Each thread stages one activation row half and two weight column halves (columns c and c + 32).
+struct Bf16Rows32Shape {
+    static constexpr unsigned row_tiles = 1U, col_tiles = 4U;
+    static constexpr unsigned rows = 32U, panel = 64U, threads = 64U;
+    static constexpr unsigned weight_stages = panel / (threads / 2U);
+    static_assert(panel == kBN / 2U && weight_stages == 2U);
+};
+
 enum class Layout { NK, KN };  // weight element (n, k) at w[n * ldw + k] (NK) or w[k * ldw + n] (KN)
 
 // Strides in elements. a: (b, r, k) at a + b * a_batch + r * a_row + k; w: as Layout, + b * w_batch; y: (b, r, n) at
@@ -271,9 +286,10 @@ struct ProjectionGroup {
     unsigned first_panel[Capacity + 1U];
     unsigned count;
 
+    template <unsigned Panel = kProjectionPanel>
     constexpr void append(const Projection& projection) {
         projections[count] = projection;
-        const unsigned panels = projection.outputs / kProjectionPanel + (projection.outputs % kProjectionPanel != 0U);
+        const unsigned panels = projection.outputs / Panel + (projection.outputs % Panel != 0U);
         first_panel[count + 1U] = first_panel[count] + panels;
         ++count;
     }
@@ -317,6 +333,17 @@ struct alignas(16) Bf16FewRowsStorage {
 };
 static_assert(sizeof(Bf16FewRowsStorage) == 10240U);
 
+struct alignas(16) Bf16ShortRowsStorage {
+    std::uint32_t a[Bf16ShortRowsShape::rows][kPitch];
+    std::uint32_t b[Bf16ShortRowsShape::panel][kPitch];
+};
+
+struct alignas(16) Bf16Rows32Storage {
+    std::uint32_t a[Bf16Rows32Shape::rows][kPitch];
+    std::uint32_t b[Bf16Rows32Shape::panel][kPitch];
+};
+static_assert(sizeof(Bf16Rows32Storage) == 7680U);
+
 #define STRIX_F16_TILE_PLAIN_BF16
 #include "f16_tile_gemm_core.inc"
 #undef STRIX_F16_TILE_PLAIN_BF16
@@ -353,6 +380,24 @@ void bf16_few_rows_projection_kernel(const float* a, unsigned rows, unsigned K, 
     const Args p{a, nullptr, K, 0U, nullptr, w_ld, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ Bf16FewRowsStorage lds;
     core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, false, true>(p, lds, group);
+}
+
+template <bool kHalfTail, RoundStore Round, unsigned Capacity>
+__global__ __launch_bounds__(Bf16ShortRowsShape::threads)
+void bf16_short_rows_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                       Bf16ProjectionGroup<Capacity> group) {
+    const Args p{a, nullptr, K, 0U, nullptr, w_ld, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
+    __shared__ Bf16ShortRowsStorage lds;
+    core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, false, false, true>(p, lds, group);
+}
+
+template <bool kHalfTail, RoundStore Round, unsigned Capacity>
+__global__ __launch_bounds__(Bf16Rows32Shape::threads)
+void bf16_rows32_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                   Bf16ProjectionGroup<Capacity> group) {
+    const Args p{a, nullptr, K, 0U, nullptr, w_ld, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
+    __shared__ Bf16Rows32Storage lds;
+    core<kHalfTail, Capacity, false, false, Round, AccumulatorTap, false, false, false, true>(p, lds, group);
 }
 
 // The projections on a BF16 operand image a16 ([rows][K] u16, K % kBK == 0, 16-byte aligned rows): every output has
@@ -409,6 +454,36 @@ inline hipError_t gemm_bf16_few_rows_projections(const float* a, unsigned rows, 
                                      <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
     else
         STRIX_HIP_LAUNCH(Rdna3Layout, bf16_few_rows_projection_kernel<true, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    return hipGetLastError();
+}
+
+template <RoundStore Round, unsigned Capacity>
+inline hipError_t gemm_bf16_short_rows_projections(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                                  const Bf16ProjectionGroup<Capacity>& group, hipStream_t stream) {
+    const dim3 grid(group.first_panel[group.count]);
+    constexpr unsigned threads = Bf16ShortRowsShape::threads;
+    if (K % kBK == 0U)
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_short_rows_projection_kernel<false, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    else
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_short_rows_projection_kernel<true, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    return hipGetLastError();
+}
+
+// Same group and panels (kProjectionPanel) as gemm_bf16_few_rows_projections; rows <= Bf16Rows32Shape::rows.
+template <RoundStore Round, unsigned Capacity>
+inline hipError_t gemm_bf16_rows32_projections(const float* a, unsigned rows, unsigned K, std::size_t w_ld,
+                                              const Bf16ProjectionGroup<Capacity>& group, hipStream_t stream) {
+    if (rows == 0U || rows > Bf16Rows32Shape::rows) return hipErrorInvalidValue;
+    const dim3 grid(group.first_panel[group.count]);
+    constexpr unsigned threads = Bf16Rows32Shape::threads;
+    if (K % kBK == 0U)
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_rows32_projection_kernel<false, Round>
+                                     <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
+    else
+        STRIX_HIP_LAUNCH(Rdna3Layout, bf16_rows32_projection_kernel<true, Round>
                                      <<<grid, threads, 0, stream>>>(a, rows, K, w_ld, group));
     return hipGetLastError();
 }

@@ -123,7 +123,7 @@
             : core::Sp4SplitKWorkspace{};
         const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageBackend>> adapter{
             {{{{stream_}, prepared_round_fold_,
-                dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_), dense_policy_,
+                controller_rows().packed_decode, dense_policy_,
                 programs_.packs_resident_verify_dense()},
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
@@ -407,7 +407,8 @@
                                          });
             if (!adapter.null_applications && ((single && can_project(*single)) || projected_group)) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
-                    projected{{{{{{stream_}, prepared_round_fold_}, operand_image}}, chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
+                    projected{{{{{{stream_}, prepared_round_fold_, false, dense_policy_}, operand_image}},
+                                chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
                               lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k,
                               adapter.sp4_batched};
                 check(prepare(projected));

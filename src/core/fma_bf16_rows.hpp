@@ -96,7 +96,8 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
     const auto path = bf16_rows_path(input_width, rows, projections, max_outputs, purpose);
     if (path == Bf16RowsPath::refused) return hipErrorInvalidValue;
     const bool wide_verify = purpose == Bf16RowsPurpose::verify && rows > gemv_rows::max_rows;
-    if (wide_verify && !image_routes_order_free(input, input_width, rows, projections, true))
+    const bool fixed_wmma = purpose == Bf16RowsPurpose::fixed_wmma;
+    if ((wide_verify || fixed_wmma) && !image_routes_order_free(input, input_width, rows, projections, true))
         return hipErrorInvalidValue;
 
     const bool round_bf16 = projections.front().round_bf16;
@@ -145,17 +146,27 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
     if (path == Bf16RowsPath::wmma) {
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> wmma_group{};
         const auto pitch = effective_pitch(projections.front());
-        const bool split = Schedule == Bf16RowsSchedule::compact_narrow &&
+        // The fixed identity places by launch rows only (bf16_fixed_placement); the placements store the same bits.
+        const auto placement = fixed_wmma ? bf16_fixed_placement(rows, bf16_fixed_rows32_enabled())
+                                          : Bf16FixedPlacement::tile;
+        const bool short_rows = fixed_wmma && placement == Bf16FixedPlacement::short_rows;
+        const bool split = !fixed_wmma && Schedule == Bf16RowsSchedule::compact_narrow &&
             bf16_compact_call_split(input, input_width, rows, projections);
         f16_tile_gemm::Bf16ProjectionGroup<kGroupMax> compact_group{};
         for (const auto& projection : projections) {
             auto& dst = split && admits_bf16_compact_projection(input_width, rows, projection)
                 ? compact_group : wmma_group;
-            dst.append({projection.weights, projection.outputs, projection.output, projection.round_bf16});
+            const f16_tile_gemm::Bf16Projection member{
+                projection.weights, projection.outputs, projection.output, projection.round_bf16};
+            if (short_rows) dst.template append<f16_tile_gemm::Bf16ShortRowsShape::panel>(member);
+            else dst.append(member);
         }
         return with_round_store(projections.front(), [&](auto policy) {
             constexpr RoundStore round = decltype(policy)::value;
             if (store_used) *store_used = round;
+            if (short_rows)
+                return f16_tile_gemm::gemm_bf16_short_rows_projections<round>(input, rows, input_width,
+                    pitch / sizeof(std::uint16_t), wmma_group, stream);
             if constexpr (Schedule == Bf16RowsSchedule::compact_narrow) {
                 if (compact_group.count != 0U) {
                     f16_tile_gemm::gemm_bf16_compact_projections<round>(input, rows, input_width, compact_group, stream);
@@ -163,8 +174,13 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
                     if (wmma_group.count == 0U) return hipSuccess;
                 }
             }
-            if (env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
-                bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151())
+            if (fixed_wmma && placement == Bf16FixedPlacement::rows32)
+                return f16_tile_gemm::gemm_bf16_rows32_projections<round>(input, rows, input_width,
+                    pitch / sizeof(std::uint16_t), wmma_group, stream);
+            const bool few_rows = fixed_wmma ? placement == Bf16FixedPlacement::few_rows :
+                env_flag_default_on("STRIX_HIP_BF16_FEW_ROWS") &&
+                    bf16_wmma_few_rows(input, input_width, rows, projections) && bf16_rows_gfx1151();
+            if (few_rows)
                 return f16_tile_gemm::gemm_bf16_few_rows_projections<round>(input, rows, input_width,
                                                                          pitch / sizeof(std::uint16_t), wmma_group, stream);
             if (pitch == natural_row_bytes)

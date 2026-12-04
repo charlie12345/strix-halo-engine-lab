@@ -35,6 +35,7 @@
 #include "core/hip_screened_head.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "moe_core/microscaled_r1.hpp"
+#include "serve/resident_dense_rows.hpp"
 #include "strix/serve/packed_head_width.hpp"
 #else
 #include "cuda/core/head_argmax.cuh"
@@ -395,6 +396,18 @@ public:
     // The calibrated image is used only for the admitted decode regime.
     // Ordinary prompt pieces and incumbent wide decode can use their own KV paths.
     void bind_decode_only_weight_routes() noexcept { decode_only_weight_routes_ = true; }
+
+    // The loader identifies a compact image that supports only the group-scale
+    // reduction. Its timing lookup cannot select a different eligible form.
+    // Returns whether the image was bound, so the loader's route and receipt follow the decoder's decision.
+    [[nodiscard]] bool bind_fixed_decode_weight_image() {
+        fixed_decode_weight_image_ = calibrated_decode_ &&
+            backend_.lowbit_arithmetic() == core::LowBitArithmetic::f16_group_scale &&
+            backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
+            backend_.lowbit_applies(ResidentAppendKind::verify, max_verify_rows());
+        if (fixed_decode_weight_image_) lowbit_timing_.reset();
+        return fixed_decode_weight_image_;
+    }
 
     [[nodiscard]] bool incumbent_decode_weight_route() const {
         return decode_only_weight_routes_ && !backend_.lowbit_applies(ResidentAppendKind::decode, 1U);
@@ -1523,6 +1536,15 @@ public:
                                            ResidentArithmeticPolicy arithmetic = {}) {
         dense_policy_ = ResidentDensePolicy::for_resident_width(Model::integer_tier(tier), Backend::kBackendHip,
             std::max({decode_rows_, mixed_verify_rows_, max_verify_rows()}), cuda_bands, device);
+#if defined(__HIPCC__)
+        if (dense_policy_.hip_fixed_wmma() && !core::fma_rows::bf16_rows_gfx1151()) {
+            profile::record_decline({ResidentDensePolicy::candidate_control, "on", "off", profile::DeclineOrigin::backend,
+                "HIP", "the fixed BF16 row schedule requires gfx1151"}, std::cerr);
+            dense_policy_.candidate = false;
+        }
+        // The BF16 head and its screen keep the tight-row reduction at every row count (width-independent up to the
+        // cohort table); the fixed WMMA identity covers the dense projections only.
+#endif
         dense_policy_.cuda_controller = decode_step_.controller_band(dense_policy_.cuda_controller);
         dense_policy_.bind_arithmetic(arithmetic, std::cerr);
         backend_.bind_dense_policy(dense_policy_);
@@ -1996,7 +2018,8 @@ private:
         const bool cuda_paged = decode_step_.async && !Backend::kBackendHip && layout_.paged() &&
             form == kv::Form::bf16 && replayable_kv();
         const bool extended = passes > 1U || hip_paged;
-        const bool stable_image = decode_only_weight_routes_ ? incumbent : !calibrated_decode_;
+        const bool stable_image = fixed_decode_weight_image_ ||
+            (decode_only_weight_routes_ ? incumbent : !calibrated_decode_);
         if (!decode_step_.async_output(backend_.programs().advances_greedy()) ||
             (!preview_kv_is_preallocated() && !hip_paged && !cuda_paged) ||
             (extended && !extended_decode_advance_enabled()) ||
@@ -2601,6 +2624,7 @@ private:
     bool sliced_prefill_group_ = false;
     bool calibrated_decode_;            // calibrated decode-only image bound (BF16 prefill rows, compact decode rows)
     bool decode_only_weight_routes_ = false;
+    bool fixed_decode_weight_image_ = false;
     core::ResidentGreedy greedy_;
     CohortVerifyWork decode_advance_work_{};
     unsigned long long plain_advance_submitted_ = 0U, plain_advance_used_ = 0U, plain_advance_discarded_ = 0U;

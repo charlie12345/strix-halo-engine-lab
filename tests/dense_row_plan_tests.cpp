@@ -8,6 +8,7 @@
 #include "cuda/core/dense/bf16_row_abi.hpp"
 #include "cuda/core/dense/row_plan.hpp"
 #include "strix/serve/resident_arithmetic.hpp"
+#include "strix/serve/fixed_weight_image.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_lowbit_calibration.hpp"
 
@@ -25,6 +26,7 @@
 #include <random>
 #include <span>
 #include <sstream>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -888,7 +890,7 @@ static bool check_resident_arithmetic() {
         !turbo.allow_width_dependent_trial(true, "fixture", receipt) || !receipt.str().empty())
         return false;
     for (const auto* setting : {"STRIX_MOE_EXPERTS_NVFP4", "STRIX_SP4_SPLIT_K",
-             "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE", "resident-lowbit-timing", "serve.chunked-prefill",
+             "resident-lowbit-timing", "serve.chunked-prefill",
              "inkling2-mini-prompt-batch@1", "STRIX_HIP_DECODE_WMMA"}) {
         if (fast_hip.allow_width_dependent_trial(true, setting, receipt) ||
             !fast_trial.allow_width_dependent_trial(true, setting, receipt)) return false;
@@ -925,7 +927,7 @@ static bool check_resident_dense_rows() {
     constexpr auto cuda64 = ResidentDensePolicy::resolve(Tier::fast, false, true, false, ResidentCudaDenseBand::rows33_to64);
     constexpr auto cuda_wide = ResidentDensePolicy::resolve(Tier::turbo, false, true, false, ResidentCudaDenseBand::wide);
     constexpr auto exact_hip = ResidentDensePolicy::resolve(Tier::exact, true, true, true);
-    constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::turbo, true, true, true);
+    constexpr auto fast_hip = ResidentDensePolicy::resolve(Tier::fast, true, true, true);
     static constexpr std::array receipts{
         strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 64U, 128U, true},
         strix::profile::DecodeWidthBand{ResidentDensePolicy::cuda_candidate_identity, "fixture", 256U, 512U, false},
@@ -970,10 +972,11 @@ static bool check_resident_dense_rows() {
     static_assert(fast_cuda.graph_width(1U, 64U) == 1U && fast_cuda.graph_width(32U, 64U) == 64U);
     static_assert(fast_cuda.graph_width(1U, 0U) == 0U && fast_cuda.graph_width(8U, 16U) == 16U);
     static_assert(fast_cuda.graph_width(33U, 64U) == 64U && fast_hip.graph_width(32U, 64U) == 64U);
-    static_assert(fast_hip.graph_width(31U, 32U) == 31U);
+    static_assert(fast_hip.graph_width(31U, 32U) == 32U);
     static_assert(!exact.prefers_candidate(64U) && !off.prefers_candidate(64U) && fast_cuda.prefers_candidate(64U));
     static_assert(!exact_hip.prefers_candidate(32U) && !exact_hip.prefers_candidate(64U));
-    static_assert(!fast_hip.prefers_candidate(31U) && fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
+    static_assert(fast_hip.prefers_candidate(1U) && fast_hip.prefers_candidate(31U) &&
+                  fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
     static_assert(!exact.cuda_candidate() && !fast_hip.cuda_candidate());
     static_assert(!fast_cuda.prefers_cuda_router(31U) && fast_cuda.prefers_cuda_router(32U));
     static_assert(fast_cuda.prefers_cuda_router(64U) && !fast_cuda.prefers_cuda_router(65U));
@@ -992,8 +995,8 @@ static bool check_resident_dense_rows() {
     using strix::core::Bf16RowProjection;
     using strix::core::fma_rows::plan_wide_bf16_verify;
     using strix::core::fma_rows::WideBf16Verify;
-    const auto plan = [&](const auto& group, unsigned rows, bool candidate) {
-        return plan_wide_bf16_verify(input.data(), 64U, rows, group, 32U, true, true, false, candidate);
+    const auto plan = [&](const auto& group, unsigned rows) {
+        return plan_wide_bf16_verify(input.data(), 64U, rows, group, 32U, true, true, false);
     };
     const std::array valid{Bf16RowProjection{weights.data(), 32U, output.data()}};
     const std::array scalar{Bf16RowProjection{weights.data() + 1U, 32U, output.data()}};
@@ -1003,14 +1006,87 @@ static bool check_resident_dense_rows() {
         fused_bf16_rows_admitted({input.data(), 64U, valid}, 1025U) ||
         fused_bf16_rows_admitted({input.data(), 64U, scalar}, 1024U) ||
         fused_bf16_rows_admitted({input.data(), 64U, alias}, 1024U)) return false;
-    return plan(valid, 32U, false) == WideBf16Verify::tight &&
-        plan(valid, 32U, fast_hip.prefers_candidate(32U)) == WideBf16Verify::automatic &&
-        plan(valid, 64U, fast_hip.prefers_candidate(64U)) == WideBf16Verify::automatic &&
-        plan(scalar, 64U, true) == WideBf16Verify::tight &&
-        plan(alias, 64U, true) == WideBf16Verify::refused;
+    auto bound = fast_hip;
+    std::ostringstream receipt;
+    bound.bind_arithmetic(strix::serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, true), receipt);
+    if (!bound.hip_fixed_wmma() || !receipt.str().empty() || bound.candidate_name() !=
+        std::string_view{"resident-hip-dense-gemm-candidate@3"}) return false;
+    using strix::core::fma_rows::bf16_fixed_wmma_group_admitted;
+    for (unsigned rows = 1U; rows <= 64U; ++rows) {
+        if (bound.graph_width(rows, 64U) != 64U || !bound.prefers_candidate(rows) ||
+            !bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, valid, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data() + 1U, 64U, rows, valid, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, scalar, 32U) ||
+            bf16_fixed_wmma_group_admitted(input.data(), 64U, rows, alias, 32U))
+            return false;
+    }
+    return plan(valid, 1U) == WideBf16Verify::automatic &&
+        plan(valid, 32U) == WideBf16Verify::tight && plan(scalar, 64U) == WideBf16Verify::tight &&
+        plan(alias, 64U) == WideBf16Verify::refused;
+}
+
+// rf_dense2: the fixed WMMA identity's placements, the controller kept fused-tight on packed decode, the fallback
+// receipt and the SP4 head-only fixed-image gate.
+static bool check_fixed_wmma_bindings() {
+    using strix::core::fma_rows::Bf16FixedPlacement;
+    using strix::core::fma_rows::bf16_fixed_placement;
+    using strix::serve::ResidentDensePolicy;
+    namespace tile = strix::core::f16_tile_gemm;
+    static_assert(tile::Bf16Rows32Shape::rows == 32U && tile::Bf16Rows32Shape::panel == tile::kBN / 2U);
+    static_assert(tile::Bf16Rows32Shape::threads / 2U == tile::Bf16Rows32Shape::rows);  // one A row per thread pair
+    static_assert(tile::Bf16Rows32Shape::panel == tile::Bf16FewRowsShape::panel &&
+                  tile::Bf16Rows32Shape::col_tiles == tile::Bf16FewRowsShape::col_tiles &&
+                  tile::Bf16Rows32Shape::row_tiles == tile::Bf16FewRowsShape::row_tiles);
+    for (unsigned rows = 1U; rows <= 65U; ++rows) {
+        for (const bool rows32 : {false, true}) {
+            const auto want = rows <= 16U ? Bf16FixedPlacement::short_rows :
+                rows <= 32U && rows32 ? Bf16FixedPlacement::rows32 :
+                rows <= 64U ? Bf16FixedPlacement::few_rows : Bf16FixedPlacement::tile;
+            if (bf16_fixed_placement(rows, rows32) != want) {
+                std::cerr << "fixed placement rows " << rows << " rows32 " << rows32 << '\n';
+                return false;
+            }
+        }
+    }
+    // Packed decode: fused tight controller at every row count of the cohort table, the fixed identity included.
+    constexpr auto fixed = ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, true);
+    static_assert(fixed.hip_fixed_wmma());
+    static_assert(!ResidentDensePolicy::hip_controller_tiled(true) && ResidentDensePolicy::hip_controller_tiled(false));
+    static_assert(ResidentDensePolicy::hip_controller_fused_rows(true, 16U) == strix::exec::kCohortTableMaxRows);
+    static_assert(ResidentDensePolicy::hip_controller_fused_rows(false, 16U) == 16U);
+    for (unsigned rows = 1U; rows <= strix::exec::kCohortTableMaxRows; ++rows)
+        if (rows > ResidentDensePolicy::hip_controller_fused_rows(true, 16U)) return false;
+    // Fallback receipt: one line at the first refusal, every refusal counted.
+    auto& fallbacks = strix::core::fma_rows::bf16_fixed_fallbacks();
+    const auto before = fallbacks.count.load();
+    std::ostringstream receipt;
+    strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 7U, 2U, receipt);
+    strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 9U, 1U, receipt);
+    if (receipt.str() != "strix-hip-dense-fixed-fallback/v1 identity=resident-hip-dense-gemm-candidate@3 width=64 "
+                         "rows=7 projections=2 route=incumbent\n" || fallbacks.count.load() != before + 2U) {
+        std::cerr << "fixed fallback receipt: " << receipt.str();
+        return false;
+    }
+    // SP4 head-only fixed image: only the HIP decode-only calibrated SP4T head over BF16 attention and gates, and
+    // only when requested.
+    using strix::serve::FixedWeightImagePack;
+    constexpr FixedWeightImagePack head_only{true, true, true, true, true, true};
+    static_assert(head_only.binds(true) && !head_only.binds(false));
+    static_assert(!FixedWeightImagePack{false, true, true, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, false, true, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, false, true, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, false, true, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, true, false, true}.binds(true));
+    static_assert(!FixedWeightImagePack{true, true, true, true, true, false}.binds(true));
+    return !strix::serve::fixed_weight_image_requested() ||
+        std::string_view{strix::serve::kFixedWeightImageControl} == "STRIX_SERVE_SP4_HEAD_FIXED_IMAGE";
 }
 
 int main() {
+    if (!check_fixed_wmma_bindings()) {
+        std::cerr << "Fixed WMMA bindings failed\n";
+        return 1;
+    }
     if (!check_row_chunks() || !check_projection_groups() || !check_cuda_bf16_paths() || !check_hip_few_rows_schedule() ||
         !check_cuda_bf16_fast_terms() || !check_reported_planes() || !check_exact_operand_planes() || !check_image_routes() ||
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||

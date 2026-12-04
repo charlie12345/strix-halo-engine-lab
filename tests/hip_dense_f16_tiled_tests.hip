@@ -11,6 +11,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "../src/hip_q8_rows_gemv.hpp"
 #include "../src/hip_dense_f16_tiled.hpp"
+#include "serve/resident_dense_rows.hpp"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -768,12 +770,146 @@ void bench(hipStream_t stream) {
         }
     }
 }
+
+void fixed_bf16_rows(hipStream_t stream) {
+    using namespace core;
+    constexpr unsigned max_rows = 65U;
+    constexpr unsigned a_cols = 41U, b_cols = 67U;
+    constexpr auto policy = serve::ResidentDensePolicy::resolve(profile::all_on::Tier::fast, true, false, true);
+    std::mt19937 rng(347U);
+    for (const unsigned width : {80U, 2304U}) {
+        const unsigned pitch = width == 80U ? width + 8U : width;
+        auto inputs = make_inputs(max_rows, width, false, 0U, rng);
+        std::normal_distribution<float> dist(0.0F, 0.1F);
+        std::vector<std::uint16_t> weights(std::size_t{pitch} * (a_cols + b_cols));
+        for (auto& value : weights) value = bf16(dist(rng));
+        Buffer dinput(inputs.size() * sizeof(float)), dweights(weights.size() * sizeof(std::uint16_t));
+        dinput.upload(inputs);
+        dweights.upload(weights);
+        std::vector<float> a(max_rows * a_cols), b(max_rows * b_cols);
+        Buffer da(a.size() * sizeof(float)), db(b.size() * sizeof(float));
+        Buffer solo_a(da.bytes), solo_b(db.bytes);
+        const auto projections = [&](float* pa, float* pb, bool round) {
+            return std::array{
+                Bf16RowProjection{dweights.as<std::uint16_t>(), a_cols, pa, round, pitch * sizeof(std::uint16_t), round},
+                Bf16RowProjection{dweights.as<std::uint16_t>() + a_cols * pitch, b_cols, pb, round,
+                                  pitch * sizeof(std::uint16_t), round}};
+        };
+        for (const bool round : {false, true}) {
+            const auto group = projections(da.as<float>(), db.as<float>(), round);
+            for (unsigned row = 0U; row < max_rows; ++row) {
+                const auto solo = projections(solo_a.as<float>() + row * a_cols, solo_b.as<float>() + row * b_cols, round);
+                check(serve::enqueue_resident_hip_dense(policy, dinput.as<float>() + row * width,
+                    width, 1U, solo, b_cols, stream), "fixed BF16 M1");
+            }
+            const auto download = [&](const Buffer& buffer, std::vector<float>& out) {
+                check(hipMemcpy(out.data(), buffer.p, buffer.bytes, hipMemcpyDeviceToHost), "fixed BF16 download");
+            };
+            std::vector<float> ref_a(a.size()), ref_b(b.size());
+            check(hipStreamSynchronize(stream), "fixed BF16 M1 reference");
+            download(solo_a, ref_a);
+            download(solo_b, ref_b);
+            const auto read_and_compare = [&](unsigned rows, bool ragged) {
+                check(hipStreamSynchronize(stream), "fixed BF16 output");
+                download(da, a);
+                download(db, b);
+                for (unsigned row = 0U; row < rows; ++row) {
+                    if (ragged && row % 3U == 1U) continue;
+                    require(std::memcmp(a.data() + row * a_cols, ref_a.data() + row * a_cols, a_cols * sizeof(float)) == 0 &&
+                            std::memcmp(b.data() + row * b_cols, ref_b.data() + row * b_cols, b_cols * sizeof(float)) == 0,
+                            "fixed BF16 M" + std::to_string(rows) + " row " + std::to_string(row) + " differs from M1");
+                }
+                const auto untouched = [](float value) { return std::bit_cast<std::uint32_t>(value) == 0xa5a5a5a5U; };
+                require(std::ranges::all_of(std::span(a).subspan(rows * a_cols), untouched) &&
+                        std::ranges::all_of(std::span(b).subspan(rows * b_cols), untouched), "fixed BF16 tail store");
+            };
+            const auto poison_output = [&] {
+                check(hipMemsetAsync(da.p, 0xa5, da.bytes, stream), "poison fixed BF16 output A");
+                check(hipMemsetAsync(db.p, 0xa5, db.bytes, stream), "poison fixed BF16 output B");
+            };
+            for (unsigned rows = 1U; rows <= max_rows; ++rows) {
+                poison_output();
+                const serve::ResidentHipDenseRows dense{policy, b_cols, rows % 2U != 0U, true, true};
+                require(dense.admits(dinput.as<float>(), width, rows, group), "fixed BF16 admission");
+                check(dense.enqueue(dinput.as<float>(), width, rows, group, stream), "fixed BF16 projection");
+                read_and_compare(rows, false);
+            }
+            // Opt-in rows32 placement (STRIX_HIP_BF16_FIXED_M32): the 64-row tile's fragments on two waves store
+            // the bits of every other placement, hence of M1, at rows 17..32 (and below).
+            for (unsigned rows = 1U; rows <= f16_tile_gemm::Bf16Rows32Shape::rows; ++rows) {
+                poison_output();
+                f16_tile_gemm::Bf16ProjectionGroup<fma_rows::kGroupMax> placed{};
+                for (const auto& member : group)
+                    placed.append({member.weights, member.outputs, member.output, member.round_bf16});
+                fma_rows::with_round_store(group.front(), [&](auto store) {
+                    check(f16_tile_gemm::gemm_bf16_rows32_projections<decltype(store)::value>(
+                              dinput.as<float>(), rows, width, pitch, placed, stream), "fixed BF16 rows32 placement");
+                    return 0;
+                });
+                read_and_compare(rows, false);
+            }
+            hipGraph_t graph = nullptr;
+            hipGraphExec_t executable = nullptr;
+            const serve::ResidentHipDenseRows padded{policy, b_cols, true, true, true};
+            check(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal), "capture fixed BF16 M64");
+            poison_output();
+            check(padded.enqueue(dinput.as<float>(), width, 64U, group, stream), "capture fixed BF16 projection");
+            check(hipStreamEndCapture(stream, &graph), "end fixed BF16 capture");
+            check(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate fixed BF16 capture");
+            check(hipGraphLaunch(executable, stream), "fixed BF16 first replay");
+            read_and_compare(64U, false);
+            auto ragged_input = inputs;
+            for (unsigned row = 1U; row < 64U; row += 3U)
+                std::ranges::fill(std::span(ragged_input).subspan(row * width, width),
+                                  std::numeric_limits<float>::quiet_NaN());
+            dinput.upload(ragged_input);
+            check(hipGraphLaunch(executable, stream), "fixed BF16 ragged replay");
+            read_and_compare(64U, true);
+            check(hipGraphExecDestroy(executable), "destroy fixed BF16 executable");
+            check(hipGraphDestroy(graph), "destroy fixed BF16 graph");
+            dinput.upload(inputs);
+        }
+    }
+    std::cout << "BF16 fixed WMMA rows M1..65 (and the rows32 placement M1..32): byte-identical across positions, pitches, stores and replay\n";
+}
+
+void bench_fixed_bf16_rows(hipStream_t stream) {
+    using strix::core::Bf16RowProjection;
+    constexpr unsigned width = 2304U, max_rows = 64U, q = 3072U, kv = 1024U;
+    constexpr auto tier = profile::all_on::Tier::fast;
+    constexpr auto baseline = serve::ResidentDensePolicy::resolve(tier, true, false, false);
+    constexpr auto fixed = serve::ResidentDensePolicy::resolve(tier, true, false, true);
+    Buffer input(max_rows * width * sizeof(float)), weights((q + 2U * kv) * width * sizeof(std::uint16_t));
+    Buffer output(max_rows * (q + 2U * kv) * sizeof(float)), flush(128U << 20U);
+    std::mt19937 rng(349U);
+    input.upload(make_inputs(max_rows, width, false, 0U, rng));
+    std::normal_distribution<float> dist(0.0F, 0.02F);
+    std::vector<std::uint16_t> image((q + 2U * kv) * width);
+    for (auto& value : image) value = bf16(dist(rng));
+    weights.upload(image);
+    const auto* w = weights.as<std::uint16_t>();
+    auto* out = output.as<float>();
+    const std::array group{Bf16RowProjection{w, q, out},
+                           Bf16RowProjection{w + q * width, kv, out + max_rows * q},
+                           Bf16RowProjection{w + (q + kv) * width, kv, out + max_rows * (q + kv)}};
+    for (const unsigned rows : {1U, 8U, 16U, 32U, 64U}) {
+        const auto enqueue = [&](const serve::ResidentDensePolicy& policy) {
+            const serve::ResidentHipDenseRows dense{policy, q, rows > 16U, true, true};
+            check(dense.enqueue(input.as<float>(), width, rows, group, stream), "bench BF16 rows");
+        };
+        const auto times = time_ab([&] { enqueue(baseline); }, [&] { enqueue(fixed); }, stream, &flush, 12U);
+        std::cout << "BF16 QKV cold M" << rows << " tight_us=" << stat(times[0]).med
+                  << " fixed_us=" << stat(times[1]).med << " paired_ratio=" << stat(times[2]).med << '\n';
+    }
+}
 }  // namespace
 
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
+    if (std::getenv("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
+    else if (std::getenv("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
+    else if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
     else if (std::getenv("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
     else gates(stream);
     check(hipStreamDestroy(stream), "destroy stream");

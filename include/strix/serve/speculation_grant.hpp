@@ -269,9 +269,10 @@ template <class Map>
 }
 
 // FAST/TURBO fixed cohort plan (an empty qualified-schedule table: one target
-// row per lane at every width above one). Opt-in rollback only; default off.
-[[nodiscard]] inline bool fixed_cohort_plan_requested() {
-    return envcfg::flag("STRIX_SERVE_FIXED_COHORT_PLAN", false, EnvFlagMatch::exact);
+// row per lane at every width above one). The engine binds the default per backend (CohortConfig::fixed_cohort_plan);
+// STRIX_SERVE_FIXED_COHORT_PLAN=1/0 overrides the binding for every engine.
+[[nodiscard]] inline bool fixed_cohort_plan_requested(bool engine_default = false) {
+    return envcfg::flag("STRIX_SERVE_FIXED_COHORT_PLAN", engine_default, EnvFlagMatch::exact);
 }
 
 // Startup round prices: every arm (plain and each draft depth) keeps its best

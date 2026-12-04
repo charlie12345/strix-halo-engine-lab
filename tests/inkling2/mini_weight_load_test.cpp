@@ -410,30 +410,10 @@ void test_lowbit_receipts() {
     const auto pick = [&](weight::WeightLoadScope scope, weight::WeightLoadExtent shape) {
         return mini::resolve_mini_resident_weight_load(profile::Name::turbo, options, scope, shape);
     };
-    // No TURBO default (slower than FAST at B=1 with the screened BF16 head): the row loads only on explicit request.
-    options.lowbit_turbo = mini::mini_lowbit_turbo(mini::resolve_mini_profile(options, true));
-    require(!options.lowbit_turbo && !is_q4(pick(turbo.scope, extent)),
-            "TURBO defaults to the incumbent with a matching receipt");
-    require(mini::mini_lowbit_row_decline(profile::Name::turbo, options, weight::Backend::hip, {16384U, 0U}).empty(),
-            "an unrequested row prints no decline");
-
-    options.tier.env = [](std::string_view key) { return key == "STRIX_INK_LOWBIT_TURBO" ? "1" : nullptr; };
-    options.lowbit_turbo = mini::mini_lowbit_turbo(mini::resolve_mini_profile(options, true));
-    // The row states its current receipt (slower than FAST at B=1 with the screened head): not a gain, so even the
-    // explicit opt-in loads the incumbent inside the measured regime and the receipt says why.
+    // No switch loads the row (slower than FAST at B=1 with the screened BF16 head): TURBO keeps the incumbent.
     require(!profile::ladder_gain(turbo.evidence.speedup, turbo.evidence.noise), "the current receipt is not a gain");
-    require(options.lowbit_turbo && !is_q4(pick(turbo.scope, extent)) && !is_q4(pick(turbo.scope, {8192U, 1U})),
-            "explicit TURBO opt-in declines a row whose current receipt is not faster");
-    require(mini::mini_lowbit_row_decline(profile::Name::turbo, options, weight::Backend::hip, extent)
-                    .find("current receipt") != std::string::npos,
-            "inside the measured regime the decline names the receipt");
-    require(!mini::mini_lowbit_row_decline(profile::Name::turbo, options, weight::Backend::cuda, extent).empty(),
-            "other backends decline");
-    for (const auto below : {profile::Name::standard, profile::Name::fast}) {
-        auto lower = options;
-        lower.tier.profile = below;
-        require(!mini::mini_lowbit_turbo(mini::resolve_mini_profile(lower, true)), "EXACT and FAST keep BF16 weights");
-    }
+    require(!is_q4(pick(turbo.scope, extent)) && !is_q4(pick(turbo.scope, {8192U, 1U})),
+            "TURBO loads the incumbent with a matching receipt");
     // Band and scope mechanics of the shared decision table, on a copy of the row that states a gain.
     auto win = turbo;
     win.evidence.speedup = 1.2;
@@ -923,24 +903,16 @@ void test_block_lead_per_backend() {
 }
 
 void test_calibrated_row_speculation_admission() {
-    // One rule for the command line and the server (mini_speculation_policy): speculation and a requested low-bit row
-    // never share a run; the explicit request wins.
-    constexpr auto none = mini::mini_speculation_policy(false, false, true);
-    require(!none.admitted && none.lowbit && none.reason.empty(), "no speculation: the low-bit row stays requested");
-    constexpr auto row = mini::mini_speculation_policy(true, false, true);
-    require(!row.admitted && row.lowbit && row.reason == mini::kMiniSpeculationLowbitDecline,
-            "row default speculation yields to a requested low-bit row (plain decode on its target)");
-    constexpr auto flag = mini::mini_speculation_policy(true, true, true);
-    require(flag.admitted && !flag.lowbit && flag.reason == mini::kMiniLowbitSpeculationDecline,
-            "explicit speculation declines the low-bit row (incumbent weights)");
-    constexpr auto plain = mini::mini_speculation_policy(true, false, false);
-    require(plain.admitted && !plain.lowbit && plain.reason.empty(), "speculation without a low-bit row is admitted");
-    constexpr auto cuda = mini::mini_speculation_policy(true, true, true, "backend cuda");
-    require(!cuda.admitted && cuda.lowbit && cuda.reason == "backend cuda",
-            "a backend without windows declines and keeps the low-bit row");
+    // One rule for the command line and the server (mini_speculation_policy).
+    constexpr auto none = mini::mini_speculation_policy(false, false);
+    require(!none.admitted && none.reason.empty(), "no speculation requested");
+    constexpr auto plain = mini::mini_speculation_policy(true, false);
+    require(plain.admitted && plain.reason.empty(), "requested speculation is admitted");
+    constexpr auto cuda = mini::mini_speculation_policy(true, true, "backend cuda");
+    require(!cuda.admitted && cuda.reason == "backend cuda", "a backend without windows declines");
+    constexpr auto row = mini::mini_speculation_policy(true, false, "backend cuda");
     require(mini::mini_speculation_line(row, 0U) ==
-                "strix-speculation/v1 requested auto source row effective off verify_rows 0 declined "
-                "calibrated low-bit target requested",
+                "strix-speculation/v1 requested auto source row effective off verify_rows 0 declined backend cuda",
             "the effective speculation line");
     require(mini::mini_speculation_line(plain, 1U) ==
                 "strix-speculation/v1 requested auto source row effective auto verify_rows 1",

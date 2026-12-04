@@ -139,8 +139,7 @@
                 operand_image},
                  chunk_a4w4_ ? &a4w4_ : nullptr},
             gate_order_null_ ? &null_applications_ : nullptr, lowbit_arithmetic_, integer_dense,
-            tensor_layer, tensor_workspace, sp4_split_k,
-            compact_weight_format() == serve::ResidentCompactWeights::sp4_dense};
+            tensor_layer, tensor_workspace, sp4_split_k};
         const auto prepare_with = [&](const auto& body) { return body(adapter); };
         auto* operand_failure = failure;
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -420,8 +419,7 @@
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedHipA4w4<detail::MiniPreparedHipImageProjectedBackend>>
                     projected{{{{{{stream_}, prepared_round_fold_, false, dense_policy_}, operand_image}},
                                 chunk_a4w4_ ? &a4w4_ : nullptr}, nullptr,
-                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k,
-                              adapter.sp4_batched};
+                              lowbit_arithmetic_, integer_dense, tensor_layer, tensor_workspace, sp4_split_k};
                 check(prepare(projected));
                 if (single) {
                     check(enqueue_mini_hip_attention_projected<true>(visit, image_of(*single, 0U), cache_of(*single),

@@ -27,10 +27,6 @@ constexpr unsigned mini_verify_limit(bool requested, bool packed) noexcept {
     return requested && packed ? kMiniWideVerifyRows : kMiniMaxVerifyRows;
 }
 
-inline unsigned mini_verify_limit(bool packed) {
-    return mini_verify_limit(envcfg::flag("STRIX_INKLING_VERIFY16", false), packed);
-}
-
 // Decode expert form default of the command line (and of a server running its route through the served route lever,
 // kMiniServedCliRoute): the packed one-row form (moe_core::microscaled_r1), whose row bits equal a one-row launch at any
 // cohort width. --grouped-decode selects the grouped tile kernel on the command line and on a CUDA server

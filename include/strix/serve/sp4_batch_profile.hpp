@@ -5,18 +5,6 @@
 
 namespace strix::serve {
 
-inline constexpr char kSp4BatchDenseIdentity[] = "sp4t-attention-cohort@1";
-
-inline constexpr profile::Lever kSp4BatchDenseLever{
-    .name = kSp4BatchDenseIdentity, .env = "STRIX_HIP_SP4_BATCH_DENSE", .option = "",
-    .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
-    .runnable = {false, true, false, true}, .target = "1", .off = "0",
-    .source = "explicit HIP FAST/TURBO candidate for live cohorts with resident SP4 attention weights",
-    .omit_builtin_fingerprint = true,
-    .identity = {{{"0", "v1"}, {"1", kSp4BatchDenseIdentity}}},
-    .omit_builtin_ladder = true,
-};
-
 // A qualification arm may bypass throughput qualification for cohort width,
 // while keeping the device and position band of the pack's workload receipt.
 [[nodiscard]] constexpr bool sp4_capacity_covered(std::span<const profile::LadderRow> ladder,
@@ -38,20 +26,6 @@ inline constexpr profile::Lever kSp4BatchDenseLever{
     cell.reason = "resident context outside the SP4 pack's qualified device and position band";
     cell.ladder.clear();
     return false;
-}
-
-[[nodiscard]] inline bool live_sp4_batch_requested(const profile::Resolution& tier, bool hip) {
-    const auto* entry = tier.find(kSp4BatchDenseLever.name);
-    if (!hip || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo) ||
-        !entry || entry->value == "0" || entry->value == "off") return false;
-    if (entry->value != "1") throw std::invalid_argument("STRIX_HIP_SP4_BATCH_DENSE requires 1 or 0");
-    return true;
-}
-
-inline void decline_live_sp4_batch(bool requested, std::ostream& out) {
-    if (requested)
-        profile::record_decline({kSp4BatchDenseIdentity, "1", "0", profile::DeclineOrigin::load, "decode",
-            "the trial changes the resident image with live width; qualify one image over the cohort"}, out);
 }
 
 }  // namespace strix::serve

@@ -1318,8 +1318,7 @@ public:
     [[nodiscard]] device::native::Stream resident_draft_stream() const { return stream_.get(); }
     [[nodiscard]] std::uint64_t resident_draft_identity() const {
         const auto format = backend_.compact_weight_format();
-        return (static_cast<std::uint64_t>(format == ResidentCompactWeights::sp4_dense) << 32U) |
-               (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
+        return (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
                static_cast<std::uint64_t>(format == ResidentCompactWeights::all);
     }
 

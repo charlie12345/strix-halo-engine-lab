@@ -13,8 +13,7 @@ vocabulary=200058
 # A low-bit candidate pins its calibrated pack: STRIX_LOWBIT_PACK = the pack file (required; every case of CAND and CANDF
 # must load that one file, its engine receipt must name a calibrated identity). "qual" writes OUT/qual-MODE.receipt:
 # the reducer source digest and command, the pack digest and the reducer output; a decision row cites that file.
-# STRIX_INKLING_GATE_ROUTE=row scores the admitted TURBO row with STRIX_INK_LOWBIT_TURBO=1 on a decode manifest
-# within its receipt caps. decode-arm (the low-bit default) uses --qualify-decode-weights to collect evidence on
+# STRIX_INKLING_GATE_ROUTE=decode-arm (the low-bit default) uses --qualify-decode-weights to collect evidence on
 # BF16 prefill plus compact decode without a decision row. arm uses --qualify-weights (one image for all chunks).
 # STRIX_INKLING_GATE_ROUTE=route-prune qualifies the TURBO route cap with BF16 weights in decode mode.
 # STRIX_INKLING_GATE_ROUTE=hip-iu4 qualifies rotated IU4A4 on HIP prefill with the checkpoint's experts.
@@ -44,7 +43,7 @@ case "$cand_route" in
         cand_storage=plain.bf16@1
         lowbit_candidate=0
         export STRIX_INK_KV_PAGED=1 STRIX_MOE_EXPERTS_NVFP4=0 STRIX_MOE_EXPERTS_SP3=0
-        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_LOWBIT_TURBO=0 STRIX_INK_CUDA_SP4=0
+        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_CUDA_SP4=0
         export STRIX_INK_MOE_W4A4=0 STRIX_INKLING_DECODE_SPLIT=0 STRIX_INK_PREFILL_FP8=0 STRIX_INK_VERIFY_ROWS=0
         export STRIX_INK_DENSE_A4W4=0
         ;;
@@ -65,14 +64,14 @@ case "$cand_route" in
         export STRIX_INK_MOE_W4A4=0 STRIX_INK_PREFILL_BATCH=0 STRIX_INK_PREFILL_FP8=0 STRIX_INK_DENSE_A4W4=0
         export STRIX_INK_KV_PAGED=0 STRIX_MOE_EXPERTS_NVFP4=0 STRIX_MOE_EXPERTS_SP3=0 STRIX_MOE_EXPERTS_C1=0
         export STRIX_INK_INTEGER_PREFILL_DENSE=0 STRIX_INK_INTEGER_PREFILL_MOE=0
-        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_LOWBIT_TURBO=0 STRIX_INK_CUDA_SP4=0
+        export STRIX_INK_LOWBIT_HEAD=0 STRIX_INK_CUDA_SP4=0
         export STRIX_INK_TENSOR_HEAD=0 STRIX_INK_TENSOR_ATTENTION=0 STRIX_INK_TENSOR_DRAFT=0
         ;;
-    row|decode-arm) [[ $lowbit_candidate == 1 ]] || { echo "$cand_route needs a low-bit candidate policy" >&2; exit 2; } ;;
+    decode-arm) [[ $lowbit_candidate == 1 ]] || { echo "$cand_route needs a low-bit candidate policy" >&2; exit 2; } ;;
     resolved)
         [[ $pack_identity =~ ^[0-9a-f]{64}$ ]] || { echo "resolved route needs a complete pack fingerprint" >&2; exit 2; }
         ;;
-    *) echo "STRIX_INKLING_GATE_ROUTE must be row, decode-arm, arm, resolved, route-prune, hip-iu4 or kv" >&2; exit 2 ;;
+    *) echo "STRIX_INKLING_GATE_ROUTE must be decode-arm, arm, resolved, route-prune, hip-iu4 or kv" >&2; exit 2 ;;
 esac
 ticket_settings="tier=$cand_tier policy=$weight_policy storage=$cand_storage route=$cand_route"
 if [[ $cand_route == resolved ]]; then ticket_settings+=" pack=$pack_identity"; fi
@@ -262,11 +261,6 @@ case "$action" in
             CAND|CANDF)
                 tier=$cand_tier
                 case "$cand_route" in
-                    row)
-                        [[ $mode == decode && $tier == turbo && ${STRIX_INK_LOWBIT_TURBO:-0} == 1 ]] ||
-                            fail "row requires decode mode, the turbo tier and STRIX_INK_LOWBIT_TURBO=1"
-                        weight_args=()
-                        ;;
                     decode-arm)
                         [[ $mode == decode ]] || fail "decode-arm requires decode mode"
                         weight_args=(--qualify-decode-weights "$weight_policy")

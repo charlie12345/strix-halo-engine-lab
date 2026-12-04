@@ -38,7 +38,6 @@ struct MiniServeOptions {
     // a CUDA server declines). Only the admitted route reads the three fields below it.
     bool served_route_requested = false;
     bool served_cli_route = false;
-    bool sp4_batch_requested = false;
     bool co_forward_requested = false;
     bool sliced_prefill = false;
     bool fp8_attention = false;
@@ -80,7 +79,6 @@ struct MiniServeOptions {
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
     bool experts_nvfp4 = false, experts_sp3 = false, expert_width_trial = false;
-    bool hip_explicit_tall_chunk = false;
     std::filesystem::path expert_affine4_dir;
     weight::microscaled::Nvfp4ScaleSearch expert_nvfp4_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     // Resolved exact down-image lever (mini_combine_image): the HIP resident prefill stores the BF16 down image where the
@@ -115,7 +113,7 @@ struct MiniServeOptions {
 inline profile::Resolution mini_bind_hip_startup_device(MiniServeOptions& opt, std::string_view arch, std::ostream& log) {
     const bool overrides = opt.grouped_decode_flag || opt.route_prune ||
                            opt.integer_projection.decode_moe != MiniIntegerMode::off;
-    return mini_bind_hip_startup_device(opt.weight_options, opt.hip_explicit_tall_chunk ? std::string_view{} : arch,
+    return mini_bind_hip_startup_device(opt.weight_options, arch,
                                         opt.wide_grouped_moe, overrides, log);
 }
 
@@ -227,23 +225,6 @@ struct MiniServeCohort {
     std::optional<session::kv_precision::Resolution> kv{};
     std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
 };
-
-// The HIP tall prompt chunk (STRIX_INK_HIP_SERVED_TALL_CHUNK=1) of the HELD-BACK served route: the command line's chunk
-// although HIP is not declared chunk-invariant. ONE rule for the server and the optimization catalogue, every tier:
-// - the held-back route is requested (an explicit STRIX_INK_SERVED_CLI_ROUTE=0; the command line's route already runs
-//   the command line's chunk) and no explicit --prefill-rows, a context above the incumbent 128 rows;
-// - the BF16 expert tile (no W4A4 class bound) and checkpoint experts: a bound W4A4 class, the NVFP4 narrow image or a
-//   calibrated decode-only image serve every prompt emits-first (mini_served_prompt_emits_first), so there is no
-//   held-back route to widen; the decoder refuses the calibrated image on the held-back route.
-// - the tier is FAST or TURBO: the lever changes the decode ids (a different chunk in the HIP prefill: ids differ from
-//   token 114 of a 128-token chat decode), so its catalogue class is fast and EXACT never takes it. FAST and TURBO take it
-//   wherever they run the BF16 tile (the tier is no longer a reason to refuse; the old gate admitted EXACT only).
-constexpr bool mini_served_tall_chunk_admitted(bool hip, profile::Name tier, bool served_cli_route, bool explicit_rows,
-                                               unsigned context, bool bf16_expert_tile, bool experts_nvfp4,
-                                               bool decode_only_image, bool requested) noexcept {
-    return hip && tier != profile::Name::standard && requested && !served_cli_route && !explicit_rows && bf16_expert_tile && !experts_nvfp4 &&
-           !decode_only_image && context > kMiniServedHeldBackChunk;
-}
 
 // On the HIP CLI route a server reservation only sizes the resident workspaces.
 inline MiniPromptExecution mini_served_prompt_execution(MiniPromptExecution resident, bool hip_cli_route,

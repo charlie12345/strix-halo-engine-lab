@@ -80,7 +80,6 @@ struct MiniWeightOptions {
     // Automatic SP4 head arm (the FAST column, sp4t): the head copy of the same governed pack beside the model, one
     // load-time instance image (no live-width routing).
     bool governed_head{};
-    bool lowbit_turbo{};  // resolved from the shared profile lever
 };
 
 // The bindings a qualification key may name: the model's Q8_0 binding (legacy id included), the shared low-bit mixes and
@@ -207,13 +206,6 @@ inline weight::WeightLoadPlan mini_lowbit_receipt_plan(
                                                                              {}, extent, {1, 1}}, decisions);
 }
 
-inline bool mini_lowbit_turbo(const profile::Resolution& tier) {
-    const auto* entry = tier.find(kMiniLowBitTurbo);
-    if (entry == nullptr || entry->value == "0") return false;
-    if (entry->value != "1") throw std::invalid_argument("STRIX_INK_LOWBIT_TURBO must be 0 or 1");
-    return tier.profile == profile::Name::turbo;
-}
-
 // STRIX_INK_LOWBIT_HEAD, in FAST or TURBO: "sp4t" selects the SP4 head arm (kMiniSp4HeadPolicy); "sp4t-attn" the SP4
 // attention projections + head arm (weights.attention_head.sp4t@1, the arm of --qualify-decode-weights); "sp4t-attn-gate"
 // the same arm plus the attention output gate (weights.attention_gate_head.sp4t@1); "0" leaves the weights unchanged.
@@ -265,7 +257,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
         return;
     }
     const bool explicit_arm = mini_lowbit_head_explicit(*tier.find(kMiniLowBitHead));
-    const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.lowbit_turbo || options.disable_q8;
+    const bool other_arm = options.qualify != nullptr || options.qualify_q8 || options.disable_q8;
     if (other_arm && !explicit_arm) return;
     if (other_arm) throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD combines with no other weight arm");
     const weight::RoleStorage pack{policy->target, policy->head_target(), policy->gate_target(), policy->scope};
@@ -278,41 +270,6 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     options.qualify_decode_only = true;
     options.governed_sp4 = !explicit_arm && mini_governed_sp4_pack(policy) != nullptr;
     options.governed_head = !explicit_arm && policy == &kMiniSp4HeadPolicy;
-}
-
-inline bool mini_may_load_lowbit_row(profile::Name tier, const MiniWeightOptions& options,
-                                    weight::Backend backend, weight::WeightLoadExtent extent) {
-    return tier == profile::Name::turbo && options.lowbit_turbo && !options.disable_q8 &&
-           !options.qualify && !options.qualify_q8 &&
-           std::ranges::any_of(kMiniLowBitDecisions, [backend, extent](const auto& row) {
-               return backend == row.scope.backend && weight::weight_load_gain_selects(row, extent) &&
-                      profile::ladder_gain(row.evidence.speedup, row.evidence.noise);
-           });
-}
-
-// Why a requested TURBO low-bit row does not load (empty: it may load, or it was not requested): the receipt line the
-// command line and the server print before loading the incumbent weights. The bands are the decision row's evidence.
-inline std::string mini_lowbit_row_decline(profile::Name tier, const MiniWeightOptions& options,
-                                           weight::Backend backend, weight::WeightLoadExtent extent) {
-    if (tier != profile::Name::turbo || !options.lowbit_turbo || mini_may_load_lowbit_row(tier, options, backend, extent))
-        return {};
-    if (options.disable_q8) return "--no-weight-q8 keeps every role BF16";
-    if (options.qualify != nullptr || options.qualify_q8) return "an explicit qualification arm names its own weights";
-    if (backend != weight::Backend::hip) return "measured on HIP gfx1151 only";
-    if (std::ranges::none_of(kMiniLowBitDecisions, [](const auto& row) {
-            return profile::ladder_gain(row.evidence.speedup, row.evidence.noise);
-        }))
-        return "the row's current receipt is not faster than FAST (screened BF16 head); no admission until a new receipt";
-    const auto& measured = kMiniLowBitMeasuredExtent;
-    if (extent.context == 0U || extent.context > measured.context)
-        return "context " + std::to_string(extent.context) + " outside the measured 1.." +
-               std::to_string(measured.context);
-    if (extent.lanes == 0U)
-        return "lanes not known (slot count left to the memory budget; --slots 1.." + std::to_string(measured.lanes) +
-               " admits it)";
-    if (extent.lanes > measured.lanes)
-        return "lanes " + std::to_string(extent.lanes) + " above the measured " + std::to_string(measured.lanes);
-    return "outside the row's measured regime";
 }
 
 // The served prompt form of a resident decoder (serve::FixedKvCohort reads it once, at its construction): emits-first
@@ -598,36 +555,21 @@ inline unsigned mini_speculation_verify_rows(unsigned verify_rows, bool speculat
 
 // The effective speculation of one run, the one rule of the command line and the server. `requested`: the run asks
 // for speculation (an explicit --speculation / --dspark, else the row kMiniSpeculation); `explicit_request`: it came
-// from the run's own flags. The calibrated low-bit TURBO row (the q4 row) and speculation never share a run: its receipt
-// measured plain decode only (an explicit decode-only qualification arm verifies on its own low-bit copies and may
-// speculate, apps/inkling2_mini_gpu_main.hpp). The explicit request wins: an
-// explicit speculation declines the low-bit row (incumbent weights, as before); a row default yields to the requested
-// low-bit row (plain decode on that target). A backend without verify windows declines with its own reason.
+// from the run's own flags. A backend without verify windows declines with its own reason.
 struct MiniSpeculationPolicy {
     bool requested = false;
     bool explicit_request = false;
     bool admitted = false;      // this run speculates
-    bool lowbit = false;        // the low-bit row stays requested
-    std::string_view reason{};  // why a requested speculation or low-bit row was declined (empty: nothing declined)
+    std::string_view reason{};  // why a requested speculation was declined (empty: nothing declined)
 };
 
-inline constexpr std::string_view kMiniSpeculationLowbitDecline = "calibrated low-bit target requested";
-inline constexpr std::string_view kMiniLowbitSpeculationDecline = "speculative verification needs incumbent weights";
-
 inline constexpr MiniSpeculationPolicy mini_speculation_policy(bool requested, bool explicit_request,
-                                                               bool lowbit_requested,
                                                                std::string_view backend_decline = {}) noexcept {
-    MiniSpeculationPolicy policy{requested, explicit_request, requested, lowbit_requested, {}};
+    MiniSpeculationPolicy policy{requested, explicit_request, requested, {}};
     if (!requested) return policy;
     if (!backend_decline.empty()) {
         policy.admitted = false;
         policy.reason = backend_decline;
-    } else if (lowbit_requested && explicit_request) {
-        policy.lowbit = false;
-        policy.reason = kMiniLowbitSpeculationDecline;
-    } else if (lowbit_requested) {
-        policy.admitted = false;
-        policy.reason = kMiniSpeculationLowbitDecline;
     }
     return policy;
 }
@@ -1263,7 +1205,7 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     }
     if (selected.value != "mma1") return selected;
     if (!mini_lowbit_head_explicit(selected) && selected.status == profile::Status::set && !selected.ladder.empty() &&
-        !options.qualify && !options.qualify_q8 && !options.lowbit_turbo && !options.disable_q8) {
+        !options.qualify && !options.qualify_q8 && !options.disable_q8) {
         options.qualify = &weight::kAttentionHeadSP4TPolicy;
         options.qualify_decode_only = true;
         options.governed_sp4 = true;
@@ -1405,13 +1347,6 @@ inline weight::WeightLoadPlan resolve_mini_resident_weight_load(profile::Name ti
         : std::span<const weight::FormatId>(cuda_consumers).first(cuda_sp4 ? 3U : 2U);
     const auto& policy = mini_weight_load_policy(options);
     const bool qualify = options.qualify_q8 || options.qualify != nullptr;
-    if (mini_may_load_lowbit_row(tier, options, scope.backend, extent)) {
-        auto candidate = mini_lowbit_receipt_plan(tier, scope, extent);
-        if (mini_lowbit_storage(candidate.head_storage)) {
-            candidate.strixpack = strixpack;
-            return candidate;
-        }
-    }
     // The resident image serves every request from one position and one lane up to extent.
     auto plan = weight::resolve_weight_load(weight::builtin_registry(), policy,
         {tier, scope, formats, !options.disable_q8, qualify, kMiniWeightLoadRegimes, extent, {1, 1}}, kMiniWeightLoadDecisions);
@@ -1444,7 +1379,6 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.governed_sp4 = false;
     incumbent.governed_head = false;
     incumbent.require_decode_pack = false;
-    incumbent.lowbit_turbo = false;
     auto plan = resolve_mini_resident_weight_load(tier, incumbent, scope, extent);
     plan.reason = reason;
     return plan;

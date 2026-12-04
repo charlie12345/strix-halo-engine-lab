@@ -20,7 +20,6 @@ struct MiniResidentGqaBackend : Base {
     tensor_projection::Workspace* tensor_workspace{};
 #if defined(__HIPCC__)
     core::Sp4SplitKWorkspace sp4_split_k{};
-    bool sp4_batched{};
 #endif
 
     Status linear(const float* input, unsigned width, unsigned rows,
@@ -58,7 +57,7 @@ struct MiniResidentGqaBackend : Base {
 #endif
                     , lowbit_arithmetic
 #if defined(__HIPCC__)
-                    , this->dense_rows(rows).preserves_decode_rows(rows), sp4_split_k, sp4_batched
+                    , this->dense_rows(rows).preserves_decode_rows(rows), sp4_split_k
 #endif
                 );
             },
@@ -69,7 +68,7 @@ struct MiniResidentGqaBackend : Base {
                 return core::resident_q8_projections_admitted<MiniProjectionWeights::role_count>(
                     input, width, rows, group, lowbit_arithmetic
 #if defined(__HIPCC__)
-                    , sp4_split_k, sp4_batched
+                    , sp4_split_k
 #endif
                 );
             }

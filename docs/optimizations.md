@@ -6431,26 +6431,6 @@ BF16 tile; CUDA declines the class.
 | 8K (8,236 / 8,234 tokens) | 2,181 tok/s | 2,380 tok/s (x1.092) | 2,037 tok/s | 2,229 tok/s (x1.094) |
 | 32K (32,760 / 32,758 tokens) | 1,939 tok/s | 2,072 tok/s (x1.069) | 1,890 tok/s | 2,053 tok/s (x1.086) |
 
-<a id="inkling2-hip-served-tall-chunk"></a>
-
-## Inkling 2 Mini HIP held-back prefill chunk
-
-`STRIX_INK_HIP_SERVED_TALL_CHUNK=1` tries the CLI's 8,192-row chunk on the HIP HTTP held-back route
-(`STRIX_INK_SERVED_CLI_ROUTE=0`; the default server already runs the command line's chunk). It is a FAST / TURBO
-candidate with its gate v2 pending, never EXACT: an integrated device check found the decode ids of a 128-token
-chat differ from token 114 (HIP prefill is not chunk-invariant). One admission rule serves the server and the
-catalogue (`mini_served_tall_chunk_admitted`).
-The context caps the chunk. The server keeps its lane cap and retries with 128 rows if device allocation fails,
-if no lane fits, or if the trial would cost a requested `--slots` lane. An explicit `--prefill-rows` takes precedence.
-Leave the variable unset or set it to `0` to use the incumbent chunk. The option is off by default in every tier.
-The server loads it through the shared served chunk ladder (candidates 8,192 then 128 rows; the larger is kept only
-when its whole load keeps the 128-row slot capacity). The HIP held-back route cannot cut a chunk into pieces, so a
-decoding lane beside an admitted prompt waits for one whole chunk.
-
-The source receipt on gfx1151 compared complete greedy IDs on seven prompts of 2,280, 9,116 and 35,170 tokens.
-It measured served prefill of 602 → 2,030 tok/s at 8K and 578 → 1,870 tok/s at 32K. Device qualification of the
-integrated server is pending.
-
 <a id="hip-bf16-compact-narrow"></a>
 
 ## HIP compact WMMA for narrow BF16 projections

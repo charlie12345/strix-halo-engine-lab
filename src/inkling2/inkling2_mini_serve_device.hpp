@@ -149,18 +149,6 @@ inline MiniServeCohort make_mini_device_cohort(
             profile::DeclineOrigin::load, profile::decline_regime("decode", cohort_extent.context, cohort_extent.lanes),
             profile::entry_decline_reason(lowbit_head)}, std::cerr);
     }
-    serve::decline_live_sp4_batch(opt.sp4_batch_requested, std::cerr);
-    // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
-    // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
-    if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
-        !decline.empty()) {
-        const auto requested_tier = profile::resolve(kMiniProfile, opt.weight_options.tier);
-        profile::decline_admission(
-            profile::Decline{std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
-                             profile::decline_regime("decode", extent.context, extent.lanes), decline},
-            requested_tier.find(kMiniLowBitTurbo), std::cerr);
-        std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
-    }
     const auto scope = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);
     auto weights = resolve_mini_resident_weight_load(opt.tier, weight_options, scope.view(), extent);
     if (!(scope.checkpoint == weight::Digest256{})) std::cerr << weight::weight_load_scope_receipt(scope.view()) << '\n';
@@ -241,14 +229,14 @@ inline MiniServeCohort make_mini_device_cohort(
             // and every partial commit replayed its kept rows: served code 100.9 tok/s vs 180.6 on the command line.
 #if defined(__HIPCC__)
             const unsigned tape_rows = resident_draft || (wide_verify.rows != 0U && wants_windows && kv_windows)
-                ? mini_verify_limit(packed_decode) : 0U;
+                ? kMiniMaxVerifyRows : 0U;
 #else
             const unsigned tape_rows = wants_windows && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
-                ? mini_verify_limit(packed_decode) : 0U;
+                ? kMiniMaxVerifyRows : 0U;
 #endif
             const auto mixed_verify_rows = wants_windows
                 ? wide_verify.reserve(row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows),
-                                      spec_limit, mini_verify_limit(packed_decode)) : 0U;
+                                      spec_limit, kMiniMaxVerifyRows) : 0U;
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
             auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
                                                       extent, tensor_run);
@@ -264,7 +252,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 packed_decode, step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
-                wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
+                false,
                 kServeHip && packed_decode, kv_form, opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft, wide, live_experts,

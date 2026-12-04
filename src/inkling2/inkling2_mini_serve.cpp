@@ -166,8 +166,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.tier != requested_tier)
         (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
-    out.sp4_batch_requested = serve::live_sp4_batch_requested(resolution,
-        resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
     out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
@@ -188,7 +186,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     const bool regime_speculation =
         !no_mtp && !session::speculation_environment_requested_off() &&
         mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
-                                explicit_speculation.has_value(), mini_lowbit_turbo(resolution)).admitted;
+                                explicit_speculation.has_value()).admitted;
     out.cuda_fixed_grouped_bound = mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda",
         out.grouped_decode_flag, {.speculation = regime_speculation, .lanes = configured_lanes}, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
@@ -205,7 +203,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");
     if (out.hip_register_moe) out.packed_decode_flag = true;
-    out.weight_options.lowbit_turbo = mini_lowbit_turbo(resolution);
     // STRIX_INK_LOWBIT_HEAD=sp4t|sp4t-attn (FAST / TURBO, explicit): the SP4 head or attention + head decode arm through the same
     // resolver and weight load as the command line (BF16 image prefills, the SP4 copies decode; needs
     // STRIX_LOWBIT_PACK, else the shared loader declines to the incumbent weights with its receipt line).
@@ -235,7 +232,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.weight_options.qualify_decode_only && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_LOWBIT_HEAD: the SP4 decode arms are qualified on HIP only");
     // One speculation rule for the command line and the server (mini_speculation_policy: an explicit --speculation
-    // wins over the row; speculation and a requested low-bit row never share a run). Admitted served speculation is the
+    // wins over the row). Admitted served speculation is the
     // shared lone-lane speculator on either backend (mini_served_lane_speculation, with the backend's probe loss as the
     // command line's). The admitted windows take the verify rows body; a run that does not speculate keeps the row's level.
     // SCL: the command line's resolver over the same model row (mini_scl_defaults; --scl, else STRIX_SCL, else off). The
@@ -246,8 +243,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
                      "line's serial decode does)\n";
     if (no_mtp || session::speculation_environment_requested_off()) explicit_speculation = false;
     out.speculation_policy = mini_speculation_policy(explicit_speculation.value_or(mini_speculation(resolution)),
-                                                     explicit_speculation.has_value(), out.weight_options.lowbit_turbo);
-    out.weight_options.lowbit_turbo = out.speculation_policy.lowbit;
+                                                     explicit_speculation.has_value());
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
     using GroupedMode = serve::ResidentArithmeticPolicy::CudaFixedGroupedMode;
@@ -282,26 +278,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     // route: the command line's chunk where the backend's prefill is chunk-invariant (CUDA), else 128 rows; the lever:
     // the command line's chunk and tail rule), clamped to the context. Lanes: mini_serve_lane_rows.
     auto schedule = mini_served_prefill_schedule_from_env(hip, out.served_cli_route, out.tier);
-    // Explicit HIP option (STRIX_INK_HIP_SERVED_TALL_CHUNK=1, off by default; mini_served_tall_chunk_admitted: FAST and TURBO
-    // that run the BF16 expert tile; not bitwise, so never an EXACT lever): the held-back BF16 route tries
-    // the command line's chunk although HIP is not declared chunk-invariant (a distinct identity); the shared chunk
-    // ladder keeps it only where its whole load keeps the 128-row chunk's slot capacity, else the incumbent 128 rows.
-    const bool tall_requested = env_flag_default_off("STRIX_INK_HIP_SERVED_TALL_CHUNK");
-    const bool hip_tall_chunk = mini_served_tall_chunk_admitted(
-        hip, out.tier, out.served_cli_route, explicit_rows.has_value(), out.context,
-        out.moe_w4a4 == moe_core::grouped_w4a4::Activations::bf16, out.experts_nvfp4 || out.experts_sp3 ||
-            !out.expert_affine4_dir.empty(),
-        out.weight_options.qualify != nullptr && out.weight_options.qualify_decode_only,
-        tall_requested);
-    // One record with --all-on: an exported tall chunk this server does not run says so (all_on_engaged.hpp).
-    if (tall_requested)
-        (void)profile::all_on::engaged("STRIX_INK_HIP_SERVED_TALL_CHUNK", hip_tall_chunk,
-                                       out.served_cli_route ? "the served command line route already runs its own chunk"
-                                       : out.tier == profile::Name::standard ? "EXACT: the tall chunk changes decode ids"
-                                                                             : "not admitted for this route, tile or context",
-                                       std::cerr);
-    out.hip_explicit_tall_chunk = hip_tall_chunk;
-    if (hip_tall_chunk) schedule.chunk = mini_prefill_schedule(hip, out.tier).chunk;
     out.prefill_rows = std::min(explicit_rows.value_or(schedule.chunk), out.context);
     if (!out.served_cli_route) {
         // Held-back route: the lane cap stays the incumbent one (an explicit --prefill-rows, else 128 rows, clamped),
@@ -322,10 +298,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     // An implicit chunk retries at the fallback rows when its slots fall short (serve::load_with_chunk_ladder): the
     // command line's fallback rows on a chunk-invariant backend (CUDA), the held-back 128 rows on HIP; with the lever
-    // those smaller candidates run the held-back route. The explicit HIP tall-chunk option falls back to the same 128 rows.
-    out.prefill_fallback_rows = explicit_rows    ? 0U
-                                : hip_tall_chunk ? kMiniServedHeldBackChunk
-                                                 : mini_served_prefill_fallback_rows(hip, out.tier);
+    // those smaller candidates run the held-back route.
+    out.prefill_fallback_rows = explicit_rows ? 0U : mini_served_prefill_fallback_rows(hip, out.tier);
     return resolved;
 }
 
@@ -622,7 +596,6 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             });
             const bool device_dependent = opt.tier != profile::Name::standard && !opt.weight_options.disable_q8 &&
                 (sp4_pending || (opt.weight_options.qualify != nullptr && !opt.weight_options.qualify_q8) ||
-                 mini_may_load_lowbit_row(opt.tier, opt.weight_options, backend, extent) ||
                  std::ranges::any_of(kMiniWeightLoadDecisions, [&](const weight::WeightLoadDecision& row) {
                      return of_backend(row) && weight::weight_load_gain_selects(row, extent);
                  }));

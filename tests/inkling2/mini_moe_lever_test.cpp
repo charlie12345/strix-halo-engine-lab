@@ -616,8 +616,17 @@ void test_row() {
                 mini::kMiniLevers[15].name == strix::weight::kAttentionHeadSP2Lever.name &&
                 mini::kMiniLevers[16].name == strix::weight::kLowBitFoldedScaleLever.name &&
                 mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
+    require(mini::kMiniProfile.table.size() == 46U, "Inkling profile includes the W6 draft head and the HIP FP16 trial");
+    require(mini::kMiniLevers[10].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
+    require(mini::kMiniLevers[11].name == strix::spec::kBlockDraftLever.name &&
+                mini::kMiniLevers[12].name == strix::weight::kAttentionHeadSP4Lever.name &&
+                mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP3Lever.name &&
+                mini::kMiniLevers[14].name == strix::weight::kAttentionHeadSP2Lever.name &&
+                mini::kMiniLevers[15].name == strix::weight::kLowBitFoldedScaleLever.name &&
+                mini::kMiniLevers[16].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
     require(mini::kMiniLevers[18].name == strix::weight::kCudaW6PostScaleLever.name && mini::kMiniLevers[19].name == mini::kMiniLowBitHead, "the CUDA W6 post-scale row follows rows-select, then the SP4 fixed-table head row");
+    require(mini::kMiniLevers[17].name == mini::kMiniLowBitHead, "the SP4 fixed-table head row follows rows-select");
     const auto split_row = std::ranges::find_if(mini::kMiniLevers, [](const profile::Lever& lever) {
         return lever.name == mini::kMiniDecodeSplit;
     });
@@ -1371,7 +1380,7 @@ void test_verify_rows() {
     const auto& row = *std::find_if(mini::kMiniLevers.begin(), mini::kMiniLevers.end(),
                                     [](const auto& lever) { return lever.name == mini::kMiniVerifyRows; });
     require(row.name == mini::kMiniVerifyRows && row.name == "inkling2-mini-verify-rows@1", "verify rows row identity");
-    require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name, "the block-candidate row follows the image recipe");
+    require(mini::kMiniLevers[11].name == strix::spec::kBlockDraftLever.name, "the block-candidate row follows the image recipe");
     require(row.env == "STRIX_INK_VERIFY_ROWS" && row.off == "0" && row.builtin == "0" &&
                 row.kind == profile::Kind::exact, "verify rows row is an exact lever with an off switch");
     for (std::size_t column = 0; column < profile::kProfileColumns; ++column)
@@ -1605,7 +1614,7 @@ void test_screened_head_row() {
         }
     require(lever != nullptr && lever->name == "inkling2-mini-screened-head@1" && index == 7U &&
                 mini::kMiniProfile.table[6].name == mini::kMiniServedCliRoute &&
-                mini::kMiniProfile.table[12].name == strix::spec::kBlockDraftLever.name,
+                mini::kMiniProfile.table[11].name == strix::spec::kBlockDraftLever.name,
             "screened head row identity and position (the block-candidate row follows the image recipe)");
     require(lever->env == "STRIX_INK_SCREENED_HEAD" && lever->off == "0" && lever->builtin == "0" &&
                 lever->kind == profile::Kind::exact && lever->omit_builtin_fingerprint && lever->option.empty(),

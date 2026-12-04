@@ -353,11 +353,11 @@ void needs_slower_tests() {
 
 // The engine side of the one record: a switch exported by --all-on that the engine does not engage prints its line.
 void engaged_tests() {
-    put(ao::kLeversEnv, "x_a:X_A,ink_hip_tall_chunk:STRIX_INK_HIP_SERVED_TALL_CHUNK");
+    put(ao::kLeversEnv, "x_a:X_A,x_b:X_B");
     std::ostringstream out;
     require(ao::engaged("X_A", true, "unused", out) && out.str().empty(), "an engaged lever prints nothing");
-    require(!ao::engaged("STRIX_INK_HIP_SERVED_TALL_CHUNK", false, "tier fast route", out) &&
-                out.str() == "all-on: lever ink_hip_tall_chunk source=all-on applied=no reason=tier fast route\n",
+    require(!ao::engaged("X_B", false, "tier fast route", out) &&
+                out.str() == "all-on: lever x_b source=all-on applied=no reason=tier fast route\n",
             "an exported lever the engine does not engage says so under its catalogue name: got\n" + out.str());
     std::ostringstream quiet;
     require(!ao::engaged("X_OTHER", false, "r", quiet) && quiet.str().empty(), "a switch all-on did not export prints nothing");
@@ -372,26 +372,22 @@ void explicit_catalogue_tests(const std::filesystem::path& root) {
     require(!expert_formats.empty() && ao::model_values(&ink_description, "weights.format.experts") == expert_formats,
             "legacy model predicates read the migrated role data");
     const auto& levers = ao::catalogue();
-    const auto run = [&](const std::string& model, ao::Tier tier, EnvValue env, std::string band = "any") {
+    const auto run = [&](const std::string& model, ao::Tier tier, EnvValue env, std::string band = "any",
+                         std::vector<std::string> args = {}) {
         const auto desc = description(root, model);
         ao::Query query;
         query.tier = tier;
         query.backend = "hip";
         query.engines = ao::engines_of(&desc);
         query.env_value = std::move(env);
+        query.args = std::move(args);
         query.band = ao::parse_band(band);
         query.model_values = [desc](std::string_view key) { return ao::model_values(&desc, key); };
         return ao::resolve(levers, query).text();
     };
-    // The low-bit arithmetic levers need resident q4 / q6 weights (the shipped model has none): with the TURBO low-bit
-    // row requested they are admitted.
-    const auto lowbit = [](std::string key, std::string value) -> EnvValue {
-        return [key = std::move(key), value = std::move(value)](std::string_view name) -> std::optional<std::string> {
-            if (name == key) return value;
-            if (name == "STRIX_INK_LOWBIT_TURBO") return std::string("1");
-            return std::nullopt;
-        };
-    };
+    // The low-bit arithmetic levers need resident q4 / q6 weights (the shipped model has none): with a q4 / q6
+    // qualification arm they are admitted.
+    const std::vector<std::string> qualify{"--qualify-weights"};
     // A1: TURBO --all-on never selects a low-bit lever the shipped weights cannot run (the server refused to start).
     const auto shipped = run("inkling2-mini", ao::Tier::turbo, {});
     for (const char* lever : {"ink_lowbit_rows_select", "ink_lowbit_folded_scale", "ink_lowbit_head_sp4t"})
@@ -425,29 +421,20 @@ void explicit_catalogue_tests(const std::filesystem::path& root) {
                     std::string::npos &&
                 qwen_plain.find("lever qwen_moe_tiers source=all-on") != std::string::npos,
             "TURBO all-on never runs route I8 with the tier split: got\n" + qwen_plain);
-    // A5: the served tall chunk is not bitwise: never an EXACT all-on lever; TURBO takes it (gate pending for FAST) on
-    // the held-back route only, which is what the server admits (mini_served_tall_chunk_admitted): on the default
-    // command line route it would be printed but not run.
-    const auto ink_exact = run("inkling2-mini", ao::Tier::exact, only("STRIX_INK_SERVED_CLI_ROUTE", "0"));
-    const auto ink_turbo = run("inkling2-mini", ao::Tier::turbo, only("STRIX_INK_SERVED_CLI_ROUTE", "0"));
-    const auto ink_route = run("inkling2-mini", ao::Tier::turbo, {});
-    require(ink_exact.find("ink_hip_tall_chunk") == std::string::npos &&
-                ink_turbo.find("lever ink_hip_tall_chunk source=all-on gate=pending") != std::string::npos &&
-                ink_route.find("lever ink_hip_tall_chunk source=refused reason=precondition env:STRIX_INK_SERVED_CLI_ROUTE=0 "
-                               "unmet") != std::string::npos,
-            "the tall chunk is a FAST-class lever of the held-back route: got\n" + ink_exact + ink_turbo + ink_route);
     const auto qwen = run("qwen3.8-flash-next", ao::Tier::fast, only("STRIX_QPF2K_HC_RECOMPUTE_NORM", "0"));
     require(qwen.find("lever qwen_hc_recompute source=explicit reason=explicit setting kept: off\n") != std::string::npos &&
                 qwen.find("lever qwen_hc_inverse_reuse source=refused reason=requires qwen_hc_recompute\n") != std::string::npos,
             "an explicitly disabled requirement refuses its dependant: got\n" + qwen);
-    const auto ink = run("inkling2-mini", ao::Tier::turbo, lowbit("STRIX_LOWBIT_FOLDED_SCALE", "f16_folded_scale"));
+    const auto ink = run("inkling2-mini", ao::Tier::turbo, only("STRIX_LOWBIT_FOLDED_SCALE", "f16_folded_scale"), "any",
+                         qualify);
     require(ink.find("lever ink_lowbit_rows_select source=refused reason=incompatible with ink_lowbit_folded_scale\n") !=
                     std::string::npos &&
                 ink.find("lever ink_lowbit_folded_scale source=explicit reason=explicit setting kept\n") != std::string::npos,
             "an explicit later peer refuses the earlier incompatible lever: got\n" + ink);
     // An explicit value equal to the switch's incumbent (the default low-bit scale named by its own word) is an
     // explicit off: it neither runs the lever nor refuses its incompatible peer.
-    const auto incumbent = run("inkling2-mini", ao::Tier::turbo, lowbit("STRIX_LOWBIT_FOLDED_SCALE", "f16_group_scale"));
+    const auto incumbent = run("inkling2-mini", ao::Tier::turbo, only("STRIX_LOWBIT_FOLDED_SCALE", "f16_group_scale"),
+                               "any", qualify);
     require(incumbent.find("lever ink_lowbit_folded_scale source=explicit reason=explicit setting kept: off\n") !=
                     std::string::npos &&
                 incumbent.find("lever ink_lowbit_rows_select source=all-on") != std::string::npos,

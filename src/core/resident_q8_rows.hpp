@@ -39,14 +39,10 @@ inline bool sp4_m32_requested() {
     return enabled;
 }
 
-inline bool sp4_wide_block(unsigned live_rows, unsigned panels, bool batched = false) {
+inline bool sp4_wide_block(unsigned live_rows, unsigned panels) {
     if (live_rows <= 16U) return false;
     if (lowbit_wide_block(live_rows, panels, current_lowbit_row_plan(false))) return true;
-    static const bool automatic = [] {
-        const auto* value = envcfg::lookup_unrecorded("STRIX_HIP_SP4_BATCH_M32");
-        return value == nullptr || *value == '\0';
-    }();
-    if (!(sp4_m32_requested() || (batched && automatic)) || live_rows > rows::kWideVerifyRows) return false;
+    if (!sp4_m32_requested() || live_rows > rows::kWideVerifyRows) return false;
     namespace arch = ::strix::hip::arch;
     const auto& device = arch::detail::current_device_caps();
     return sp4_m32_rows(live_rows, panels, arch::compute_units_from(device.arch, device.compute_units));
@@ -186,7 +182,7 @@ inline bool resident_q8_projections_admitted(const float* input, unsigned width,
                                              std::span<const ResidentRowProjection> projections,
                                              [[maybe_unused]] LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
 #if defined(__HIPCC__)
-                                             , Sp4SplitKWorkspace sp4_split_k = {}, bool sp4_batched = false
+                                             , Sp4SplitKWorkspace sp4_split_k = {}
 #endif
 ) {
     if (projections.empty() || projections.size() > Capacity) return false;
@@ -205,7 +201,7 @@ inline bool resident_q8_projections_admitted(const float* input, unsigned width,
                          !valid_resident_lowbit_rows(*matrix, projection.outputs, input, rows, projection.output, arithmetic)
                    : !valid_resident_q8_rows(*matrix, projection.outputs, input, rows, projection.output))
             return false;
-        if (!sp4_batched && sp4_split_k.compute_units && matrix->storage == weight::kSP4TWeightStorage)
+        if (sp4_split_k.compute_units && matrix->storage == weight::kSP4TWeightStorage)
             sp4_panels += sp4_projection_panels(projection.outputs);
 #else
         if (matrix->storage == weight::kSP4TWeightStorage) {
@@ -234,13 +230,13 @@ inline row_transforms::Status enqueue_resident_q8_projections(
 #endif
     , LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep
 #if defined(__HIPCC__)
-    , bool q8_decode_rows = false, Sp4SplitKWorkspace sp4_split_k = {}, bool sp4_batched = false
+    , bool q8_decode_rows = false, Sp4SplitKWorkspace sp4_split_k = {}
 #endif
 ) {
     // Every descriptor is checked before submission. A live prefix uses the standalone entry.
     if (!resident_q8_projections_admitted<Capacity>(input, width, rows, projections, arithmetic
 #if defined(__HIPCC__)
-                                                   , sp4_split_k, sp4_batched
+                                                   , sp4_split_k
 #endif
         ))
         return row_transforms::invalid;
@@ -273,7 +269,7 @@ inline row_transforms::Status enqueue_resident_q8_projections(
             const auto panels = group.first_panel[group.count];
             // Cohort targets use the same increasing-K chain in one-row,
             // batched, padded and verifier passes.
-            const auto plan = plan_sp4_split_k(rows, panels, width, sp4_batched ? 0U : sp4_split_k.compute_units);
+            const auto plan = plan_sp4_split_k(rows, panels, width, sp4_split_k.compute_units);
             namespace small = f16_tile_gemm::small_m;
             hipError_t status;
             switch (plan.slices) {
@@ -281,7 +277,7 @@ inline row_transforms::Status enqueue_resident_q8_projections(
                 case 2U: status = small::gemm_sp4_split<2U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
                 default:
                     status = small::gemm_sp4(input, rows, width, group, outer, stream,
-                        detail::sp4_wide_block(rows, panels, sp4_batched));
+                        detail::sp4_wide_block(rows, panels));
                     break;
             }
             if (status != success) return status;

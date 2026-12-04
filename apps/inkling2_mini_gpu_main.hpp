@@ -184,8 +184,7 @@ public:
                      CliGroupedMoeRequest grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
-                   load.verify_rows > kMiniMaxVerifyRows &&
-                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
+                   false, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
@@ -936,20 +935,12 @@ int main(int argc, char** argv) {
             strix::weight::WeightLoadPlan plan;
         };
         auto weight_options = options.weights;
-        // The server's rule (mini_speculation_policy): an explicit speculation declines the low-bit row, the row default
-        // yields to a requested low-bit row.
-        // A decode-only weight arm (explicit qualification) decodes and verifies on its low-bit copies (backend
-        // lowbit_applies: every verify window reads them, bitwise per row across row counts), so a speculating run keeps
-        // the arm's target and its speculation is not declined. The TURBO row keeps the server's rule.
+        // The server's rule (mini_speculation_policy). A decode-only weight arm (explicit qualification) decodes and
+        // verifies on its low-bit copies (backend lowbit_applies: every verify window reads them, bitwise per row across
+        // row counts), so a speculating run keeps the arm's target and its speculation is not declined.
         const auto speculation_policy = mini_speculation_policy(
             options.generation.speculation != serve::CliSpeculation::off,
-            options.generation.speculation_requested || options.dspark != nullptr || options.dflash != nullptr,
-            weight_options.lowbit_turbo);
-        if (weight_options.lowbit_turbo && !speculation_policy.lowbit) {
-            weight_options.lowbit_turbo = false;
-            std::cerr << "strix-lowbit-pack/v2 declined (" << kMiniLowbitSpeculationDecline
-                      << "); using incumbent weights\n";
-        }
+            options.generation.speculation_requested || options.dspark != nullptr || options.dflash != nullptr);
         if (speculation_policy.requested && !speculation_policy.admitted)
             options.generation.speculation = serve::CliSpeculation::off;
         const auto resolve_weights = [&options, &weight_options, model = checkpoint](strix::weight::WeightLoadExtent extent) {
@@ -1100,10 +1091,6 @@ int main(int argc, char** argv) {
                 serial_greedy ? kMiniProfile : kMiniProfileWithoutSerialGate);
             if (!lowbit_head.ladder.empty()) std::cerr << lowbit_head.ladder << '\n';
             const bool decode_split = mini_decode_split_in_regime(parsed_weights, device, extent, run);
-            if (const auto decline = mini_lowbit_row_decline(options.tier.profile, weight_options, kMiniWeightBackend,
-                                                             extent);
-                !decline.empty())
-                std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
             loaded = resolve_weights(extent);
             const auto moe_w4a4 = mini_prompt_moe(weight_options, loaded->scope.device_class,
                                                  load.prompt_tokens, false, &options.tier,

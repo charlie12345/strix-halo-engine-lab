@@ -270,9 +270,7 @@ void check_grouped(std::mt19937& rng) {
     };
     for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U, 9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U,
                                 17U, 32U, 33U, 63U, 64U}) {
-        // A thin split-K workspace must be ignored by the cohort's fixed K chain.
-        const auto batch = rows > 1U;
-        const core::Sp4SplitKWorkspace split{batch ? 256U : 0U, {}};
+        const core::Sp4SplitKWorkspace split{};
         std::vector<core::ResidentRowProjection> list;
         for (std::size_t p = 0; p < outputs.size(); ++p)
             list.push_back({views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data});
@@ -288,12 +286,12 @@ void check_grouped(std::mt19937& rng) {
             [&](auto run) {
                 if (run.size() != outputs.size()) return hipErrorInvalidValue;
                 return core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, run, nullptr,
-                    core::LowBitArithmetic::f16_group_scale, false, split, batch);
+                    core::LowBitArithmetic::f16_group_scale, false, split);
             },
             [](auto run) { return run.size() == 1U; },
             [&](auto run) {
                 return core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, run,
-                    core::LowBitArithmetic::f16_group_scale, split, batch);
+                    core::LowBitArithmetic::f16_group_scale, split);
             }, true), "sp4 grouped across BF16");
         for (std::size_t p = 0; p < outputs.size(); ++p)
             hip_check(core::enqueue_resident_q8_rows(views[p], static_cast<unsigned>(outputs[p]), dx.data, rows,
@@ -556,7 +554,7 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
             if (splits == 2U)
                 return small::gemm_sp4_split<2U>(input.data, rows, k, group, outer, workspace, nullptr);
             return small::gemm_sp4(input.data, rows, k, group, outer, nullptr,
-                                   cohort && core::detail::sp4_wide_block(rows, panels, true));
+                                   cohort && core::detail::sp4_wide_block(rows, panels));
         };
         for (const unsigned rows : bench_rows) {
             const std::array columns{0U, 5U, n / 2U - 1U, n / 2U, n - 1U};
@@ -605,7 +603,7 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
                     hip_check(hipEventElapsedTime(&samples[index][round], start, stop), "SP4 split elapsed");
                 }
             }
-            const bool m32 = cohort && core::detail::sp4_wide_block(rows, panels, true);
+            const bool m32 = cohort && core::detail::sp4_wide_block(rows, panels);
             std::cout << label << " bench n=" << n << " k=" << k << " rows=" << rows << " bytes=" << bytes.size();
             if (cohort) std::cout << " row_tile=" << (m32 ? 32U : 16U);
             for (std::size_t arm = 0U; arm < arms; ++arm) {

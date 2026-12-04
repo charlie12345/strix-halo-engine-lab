@@ -18,7 +18,7 @@ namespace strix::serve {
 enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
 enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automatic };
 enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64, rows32_to64 };
-enum class ResidentCompactWeights { incumbent, all, sp4_dense };
+enum class ResidentCompactWeights { incumbent, all };
 
 [[nodiscard]] constexpr ResidentCompactWeights resident_compact_weight_pass(
     bool compact, bool bf16, ResidentCompactWeights request, bool fixed_decode,
@@ -26,8 +26,6 @@ enum class ResidentCompactWeights { incumbent, all, sp4_dense };
     using Format = ResidentCompactWeights;
     if (fixed_decode) return kind == ResidentAppendKind::prefill ? Format::incumbent : Format::all;
     if (!compact || request == Format::incumbent) return Format::incumbent;
-    if (request == Format::sp4_dense)
-        return rows != 0U && kind != ResidentAppendKind::prefill ? request : Format::incumbent;
     if (!bf16) return Format::all;
     const bool narrow = rows >= 1U && rows <= legacy_max_rows;
     const bool admitted = cohort_rows != 0U ? narrow && cohort_rows <= legacy_max_rows :

@@ -65,3 +65,7 @@ strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests
     SOURCES tests/serve/fixed_spec_round_tests.cpp
     LIBS strix_serve)
+# Fixed served depth switch (STRIX_SERVE_FIXED_DEPTH): K for every live lane, structural caps only, receipt.
+strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
+    SOURCES tests/serve/fixed_serve_depth_tests.cpp
+    LIBS strix_serve)

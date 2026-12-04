@@ -132,6 +132,16 @@ EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v2 s
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 
+## Fixed served depth
+
+`STRIX_SERVE_FIXED_DEPTH=1` (default off) applies the reference speculation rule to the ordinary served cohort
+round: every live lane of a batched round (two or more lanes) is offered 7 drafts every step, capped only by the
+structural limits (verify rows, physical pass rows, each lane's window, positions and remaining tokens). The
+measured lane-cost gate, the startup price table, the round depth chooser and the speculation floor are bypassed.
+Wide rounds keep `STRIX_SERVE_FIXED_ROUND`. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
+cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
+in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

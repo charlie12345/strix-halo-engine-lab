@@ -163,6 +163,36 @@ public:
     if (!envcfg::flag(control, prefer_single || require_single, match)) return MixedVerifyPass::split;
     return require_single || env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
+// STRIX_SERVE_FIXED_DEPTH (exact "1", default OFF; a FAST default waits for gate v2): the reference rule (vLLM V1
+// DFlash2 speculator: K drafts for every request every step, no cost gate). Every live lane of a batched served
+// round (two or more lanes, not a wide round) is offered depth min(max_draft, K) capped only by the structural
+// limits (verify budget, physical rows, the lane's window/positions/tokens); the measured lane-cost policy, the
+// startup price table, the round depth chooser, the speculation floor and the acceptance trim are bypassed. Off,
+// the incumbent policy runs unchanged. Scheduling only: verify keeps the target's ids.
+struct FixedServeDepth {
+    static constexpr auto control = "STRIX_SERVE_FIXED_DEPTH";
+    static constexpr std::uint32_t depth = 7U;
+
+    [[nodiscard]] static bool requested() {
+        static const bool on = envcfg::flag(control, false, EnvFlagMatch::exact);
+        return on;
+    }
+    // The depth a fixed round offers: the configured maximum, capped by K and by the structural round limit.
+    [[nodiscard]] static constexpr std::uint32_t offer(std::uint32_t max_draft, std::uint32_t structural) noexcept {
+        return std::min({max_draft, depth, structural});
+    }
+    // A fixed round needs a batched drafter, two or more lanes and the ordinary (not wide) route.
+    [[nodiscard]] static constexpr bool applies(bool on, bool startup_trial, bool wide_round, bool adaptive,
+                                                bool batch_speculate, std::uint32_t width) noexcept {
+        return on && !startup_trial && !wide_round && adaptive && batch_speculate && width > 1U;
+    }
+    [[nodiscard]] static std::string receipt(bool on, bool served_block, bool round_proposer) {
+        return std::string("strix-fixed-depth/v1 fixed_depth=") + (on ? "on" : "off") +
+               " depth=" + std::to_string(on ? depth : 0U) + " cap=structural cost_gate=" + (on ? "bypassed" : "on") +
+               " served_block=" + (served_block ? "1" : "0") + " round_proposer=" + (round_proposer ? "1" : "0");
+    }
+};
+
 struct ServedLanePolicy {
     std::uint32_t max_live = 1U;
     bool served_block = false;
@@ -243,6 +273,8 @@ struct ServedLanePolicy {
     policy.round_proposer = policy.round_proposer && policy.max_live > 1U && backend.proposes_in_round();
     policy.admission_first = policy.admission_first && policy.round_proposer;
     policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
+    if (FixedServeDepth::requested())
+        std::cerr << FixedServeDepth::receipt(true, policy.served_block, policy.round_proposer) << '\n';
     return policy;
 }
 

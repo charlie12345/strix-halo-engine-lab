@@ -4135,7 +4135,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto spare = verify_budget > width ? verify_budget - width : 0U;
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.
-    auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round
+    // STRIX_SERVE_FIXED_DEPTH: every live lane is offered K; only structural limits cap it (no live-width table).
+    const bool fixed_serve = FixedServeDepth::applies(FixedServeDepth::requested(), startup_trial != nullptr,
+        wide_round, adaptive, batch_speculate, static_cast<std::uint32_t>(width));
+    auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round || fixed_serve
         ? config_.max_draft : max_draft_for_live(config_, live_lanes), spare);
     if (wide_round && batch_speculate)
         draft_cap = std::min({config_.max_draft, WideVerifyPlan::max_drafts, spare});
@@ -4160,6 +4163,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // The structural cap is final here; a price below may only pick a depth, or plain under the live loss guard
     // (speculation_grant.hpp). Wide rounds keep their measured wide decision: never floored.
+    const auto fixed_cap = fixed_serve
+        ? FixedServeDepth::offer(draft_cap, spec::round_depth_limit(width, verify_budget, physical)) : 0U;
     const auto spec_floor = speculation_floor({.enabled = step_scratch_->speculation_floor,
         .exact_schedule = config_.exact_schedule, .startup_trial = startup_trial != nullptr,
         .width = static_cast<std::uint32_t>(width), .cap = wide_round ? 0U : draft_cap});
@@ -4210,7 +4215,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     spec::MeasuredRoundDepth::Choice measured_choice{};
     std::uint32_t priced_cap = 0U;
-    if (adaptive) {
+    if (fixed_serve) {
+        // The reference rule: no cost gate, no floor, no chooser. The rooms below apply the per-lane limits.
+        priced_cap = fixed_cap;
+        draft_cap = fixed_cap;
+        lane_cost_reason = "fixed-depth";
+    } else if (adaptive) {
         // One anchor per lane is reserved before buying any drafts. A partial
         // layer spends at most the remaining budget, in rotating lane order.
         const auto cap = std::min({draft_cap, physical - 1U, spare / width + (spare % width != 0U)});
@@ -4404,7 +4414,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 fixed_round = fixed_k;
     // Priced fixed depth (STRIX_SPEC_FIXED_DEPTH_PRICED): K stays offered (candidate ladder) but no chooser forces it.
     const auto forced_round = spec::draft::forced_fixed_depth(fixed_round, spec::draft::fixed_depth_priced());
-    if (full_round_price) {
+    if (full_round_price && !fixed_serve) {
         const bool idle_width = measured_width && prompt_rows == 0U;
         if (idle_width) measured_width->probes.advance();
         const bool probe = idle_width && measured_width->probe_ready();
@@ -4594,7 +4604,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         backend_.max_batch_verify_rows() > 1U &&
         (drafts_on_device || block_offers) &&
         (wide_round || std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); }));
-    const bool dynamic_depth = dynamic_depth_available && !priced_depth && !startup_policy && !startup_trial;
+    const bool dynamic_depth = dynamic_depth_available && !priced_depth && !startup_policy && !startup_trial &&
+        !fixed_serve;
     const auto base_row_cost = fitted_cost(sums_, config_, width);
     auto row_cost = base_row_cost;
     if (schedule && schedule->mixed_cost) row_cost = *schedule->mixed_cost;
@@ -5467,7 +5478,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A floored round whose shape was not priced (adaptive depth floor, unquoted round, trimmed candidate) is not a
     // sample of any priced arm; the depth policy and the floor guard observe it below.
     const bool unpriced_floor = spec_floored && !floor_priced_shape;
-    if (startup_cost && !wide_round && config_.learn_cost && !captured && !captured_draft && !window_step &&
+    if (startup_cost && !wide_round && !fixed_serve && config_.learn_cost && !captured && !captured_draft && !window_step &&
         !unpriced_floor && std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
         // fewer rows. Learn only already calibrated arms; no blind probes.

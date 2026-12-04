@@ -5,6 +5,7 @@ the engine call structure is honoured, and gate_v2 qual scores the arms end to e
 the BF16 reference (same router hook as tools/qwen4/ref_forward.py). Exit 77 = skipped (no numpy / torch)."""
 import contextlib
 import io
+import json
 import pathlib
 import struct
 import sys
@@ -78,6 +79,39 @@ def test_null_formula():
             check(int(b) - int(a) == (1 if up else -1), f"weight {i}: one ulp in the hashed direction")
 
 
+def test_null_bf16():
+    """bf16 unit: w +- 2^(E-8) for |w| in [2^(E-1), 2^E), same hashed direction as f32; it survives BF16 rounding
+    (the f32 ulp does not); parse_null defaults to bf16, f32 stays selectable; the receipt names the unit."""
+    w = np.array([0.5, 0.75, 0.125, 1.0, 0.3, 0.0, -0.25], np.float32)
+    out = gc.ulp_nudge(w, 7, 100, "bf16")
+    f32 = gc.ulp_nudge(w, 7, 100)
+    for i in range(w.size):
+        up = gc.mix64(7 ^ gc.mix64(100 + i)) & 1
+        step = 2.0 ** -133 if w[i] == 0 else 2.0 ** (np.frexp(np.float32(abs(w[i])))[1] - 8)
+        check(float(out[i]) - float(w[i]) == (step if up else -step), f"weight {i}: one bf16 ulp, hashed direction")
+        check((out[i] > w[i]) == (f32[i] > w[i]), f"weight {i}: same direction as the engine's f32 nudge")
+
+    def bf16(x):  # round to nearest even BF16, back to FP32
+        u = np.asarray(x, np.float32).view(np.uint32).astype(np.uint64)
+        return (((u + 0x7FFF + ((u >> 16) & 1)) >> 16) << 16).astype(np.uint32).view(np.float32)
+    exact = w[:4]   # BF16-representable
+    check(np.array_equal(bf16(gc.ulp_nudge(exact, 7, 100)), exact), "an f32 ulp vanishes under BF16 rounding")
+    check(not np.any(bf16(gc.ulp_nudge(exact, 7, 100, "bf16")) == exact), "a bf16 ulp survives BF16 rounding")
+    check(gc.parse_null("0:1") == (0, 1, "bf16") and gc.parse_null("3") == (3, 0, "bf16"), "default unit bf16")
+    check(gc.parse_null("0:1:f32") == (0, 1, "f32"), "f32 unit selectable")
+    for bad in ("0:1:fp8", "x", "0:1:bf16:2", "0:-1"):
+        try:
+            gc.parse_null(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"parse_null accepted {bad!r}")
+    tap = gc.RouteTap(null=(0, 1, "bf16"))
+    tap.on_call(0, np.array([[0, 1]], np.uint32), np.array([[0.75, 0.25]], np.float32))
+    r = json.loads(tap.receipt(tap.records).split(" ", 1)[1])
+    check(r["null"] == {"layer": 0, "seed": 1, "nudged": 2, "unit": "bf16"}, f"receipt names the unit: {r['null']}")
+    check(gc.RouteTap(null=(0, 1)).null == (0, 1) and gc.null_unit((0, 1)) == "f32", "a 2-tuple null is the f32 one")
+
+
 def make_manifest(d, cases=13, tokens=72):
     g = np.random.default_rng(5)
     lines = []
@@ -124,7 +158,8 @@ def test_end_to_end(chunks, noise=0.02):
             for case in cases:
                 engine_arm(noise, out, man, case, "Q4F", False, head_rows, chunks)
         with contextlib.redirect_stdout(io.StringIO()):
-            gc.run_reference(gc.tapped(Stub)(0), man, cases, head_rows, out, ["REF", "NULL", "NULLF"], (0, 1),
+            gc.run_reference(gc.tapped(Stub)(0), man, cases, head_rows, out, ["REF", "NULL", "NULLF"],
+                             gc.parse_null("0:1"),
                              "Q4F" if chunks > 1 else None)
         case = cases[0]
         rows = list(read_spool(out / "logits" / f"{case}.REF.bin", ids=man[case], head_rows=head_rows))
@@ -156,6 +191,7 @@ def test_end_to_end(chunks, noise=0.02):
 
 def main():
     test_null_formula()
+    test_null_bf16()
     rc0 = test_end_to_end(1, noise=0.0)
     check(rc0 == 0, f"a candidate equal to the reference passes (rc {rc0})")
     rc1 = test_end_to_end(1)

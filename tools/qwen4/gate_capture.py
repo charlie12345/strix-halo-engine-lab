@@ -5,13 +5,20 @@ The engine cannot hold the BF16 file with its KV on one node, so the reference a
 (tools/qwen4/ref_forward.py) and are written in the engine's own capture formats; the engine arms replay the
 reference's expert routes exactly as for an engine-vs-engine gate:
 
-  ref     HF_DIR --manifest M --head-rows R --out OUT [--arms REF,NULL,NULLF] [--null L:SEED] [--cases ...]
+  ref     HF_DIR --manifest M --head-rows R --out OUT [--arms REF,NULL,NULLF] [--null L:SEED[:UNIT]] [--cases ...]
           one prefill per window (one router call per MoE layer, rows = the window) ->
             OUT/logits/<case>.<ARM>.bin   spool rows of the prompt tail (positions n-R .. n-2, records.read_spool)
             OUT/routes/<case>.<ARM>.rte   strix-route-file/v1 (REF and NULLF: free routes, after the null nudge)
             OUT/positions/<case>.positions  the engine's --teacher-logits-rows file
-          REF free; NULL replays REF's routes then nudges layer L by one FP32 ulp (the engine's STRIX_MOE_ROUTE_NULL,
-          include/strix/moe/route_file.hpp, bit for bit); NULLF runs free with the same nudge.
+          REF free; NULL replays REF's routes then nudges every selected weight of layer L by one ulp; NULLF runs free
+          with the same nudge. Site, seed, hashed direction and index order are the engine's STRIX_MOE_ROUTE_NULL
+          (include/strix/moe/route_file.hpp) bit for bit. UNIT is the ulp: bf16 (default here) or f32 (the engine's).
+          Why bf16 for this reference: gate v2's null is one ulp of the format the reference arithmetic rounds to
+          (DS41: one BF16 ulp of the stream; Qwen3.8: one FP16 ulp of a residual element). This reference keeps
+          FP32 activations from BF16 release weights and never rounds, so an FP32 ulp (2^-24 relative) is 2^16
+          below the rounding of any BF16 implementation of the release; measured: free-run route weights move by
+          RMS 7e-8, 0 route flips in 15 x 163840 slots, every window's null se 0 (q4_run gate). One BF16 ulp of
+          the release dtype (2^-8 .. 2^-7 relative, same sign hash) is the documented unit; it is not a tuned size.
           --chunk-like ARM: when the engine splits a window into several router calls, the reference files take the
           call sequence of the engine's free arm routes/<case>.ARM.rte (same layers, consecutive rows per layer, the
           engine's call order), and NULL replays that file; run the engine's free arms first (they need nothing).
@@ -51,19 +58,47 @@ def mix64(x):
     return x ^ (x >> 31)
 
 
-def ulp_nudge(w, seed, index):
-    """One FP32 ulp up or down per weight; the sign of weight i is the hash of (index + i)."""
+NULL_UNITS = ("f32", "bf16")
+BF16_DENORM_MIN = np.float32(2.0 ** -133)
+
+
+def bf16_ulp(w):
+    """The BF16 ulp at |w| as an FP32 power of two (8 significand bits): |w| in [2^(E-1), 2^E) -> 2^(E-8);
+    zero and values below the BF16 normal range take the BF16 denorm min."""
+    w = np.asarray(w, dtype=np.float32)
+    _, e = np.frexp(w)
+    step = np.maximum(np.ldexp(np.float32(1.0), e - 8).astype(np.float32), BF16_DENORM_MIN)
+    return np.where(w == 0, BF16_DENORM_MIN, step).astype(np.float32)
+
+
+def ulp_nudge(w, seed, index, unit="f32"):
+    """One ulp up or down per weight; the sign of weight i is the hash of (index + i). unit f32: nextafter in FP32
+    (the engine's STRIX_MOE_ROUTE_NULL); unit bf16: w +- the BF16 ulp at |w|, added exactly in FP32."""
+    if unit not in NULL_UNITS:
+        raise ValueError(f"null unit {unit!r}: one of {NULL_UNITS}")
     w = np.asarray(w, dtype=np.float32)
     up = np.array([(mix64(seed ^ mix64(index + i)) & 1) != 0 for i in range(w.size)]).reshape(w.shape)
-    out = np.where(up, np.nextafter(w, np.float32(np.inf)), np.nextafter(w, np.float32(-np.inf))).astype(np.float32)
+    if unit == "f32":
+        out = np.where(up, np.nextafter(w, np.float32(np.inf)), np.nextafter(w, np.float32(-np.inf)))
+    else:
+        step = bf16_ulp(w)
+        out = np.where(up, w + step, w - step)
+    out = out.astype(np.float32)
     return np.where(np.isfinite(out), out, w).astype(np.float32)
 
 
-def parse_null(text):
-    layer, _, seed = text.partition(":")
-    if not layer.isdigit() or (seed and not seed.isdigit()):
-        raise ValueError(f"--null must be LAYER or LAYER:SEED, got {text!r}")
-    return int(layer), int(seed or 0)
+def parse_null(text, default_unit="bf16"):
+    """LAYER[:SEED[:UNIT]] -> (layer, seed, unit); UNIT f32 or bf16 (default: the external reference's bf16)."""
+    parts = text.split(":")
+    layer, seed, unit = parts[0], parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else default_unit
+    if len(parts) > 3 or not layer.isdigit() or (seed and not seed.isdigit()) or unit not in NULL_UNITS:
+        raise ValueError(f"--null must be LAYER, LAYER:SEED or LAYER:SEED:UNIT (UNIT {'/'.join(NULL_UNITS)}), "
+                         f"got {text!r}")
+    return int(layer), int(seed or 0), unit
+
+
+def null_unit(null):
+    return null[2] if len(null) > 2 else "f32"
 
 
 class RouteTap:
@@ -95,7 +130,7 @@ class RouteTap:
             self.in_rows += ids.shape[0]
         if self.null is not None and layer == self.null[0]:
             flat = weights.reshape(-1)
-            out = ulp_nudge(flat, self.null[1], self.null_index)
+            out = ulp_nudge(flat, self.null[1], self.null_index, null_unit(self.null))
             self.nudged += int((out.view(np.uint32) != flat.view(np.uint32)).sum())
             weights = out.reshape(weights.shape)
             self.null_index += flat.size
@@ -123,7 +158,8 @@ class RouteTap:
                                 "rows_changed": sum(f[2] for f in self.flips.values()),
                                 "per_layer": [[k, *v[:2]] for k, v in sorted(self.flips.items())]}
         if self.null is not None:
-            r["null"] = {"layer": self.null[0], "seed": self.null[1], "nudged": self.nudged}
+            r["null"] = {"layer": self.null[0], "seed": self.null[1], "nudged": self.nudged,
+                         "unit": null_unit(self.null)}
         return "strix-route-file/v1 " + json.dumps(r, separators=(",", ":"))
 
 
@@ -229,7 +265,8 @@ def run_reference(model, manifest, cases, head_rows, out, arms, null, chunk_like
             (out / "log" / f"{case}.{arm}.stderr").write_text(
                 f"q4_gate reference arm {arm} (tools/qwen4/gate_capture.py)\n{tap.receipt(stored)}\n", encoding="utf-8")
             print(f"q4_gate ref {case} {arm}: tokens {len(ids)} rows {len(pos)} calls {len(stored)}"
-                  f" nudged {tap.nudged}", flush=True)
+                  f" nudged {tap.nudged}" + (f" unit {null_unit(null)}" if tap.null is not None else ""),
+                  flush=True)
         model.tap = None
 
 
@@ -299,7 +336,7 @@ def main(argv=None):
     r.add_argument("--head-rows", type=int, default=64)
     r.add_argument("--out", required=True)
     r.add_argument("--arms", default="REF,NULL,NULLF")
-    r.add_argument("--null", default="0:1")
+    r.add_argument("--null", default="0:1:bf16", help="LAYER[:SEED[:UNIT]], UNIT bf16 (default) or f32")
     r.add_argument("--cases", nargs="*")
     r.add_argument("--threads", type=int, default=0)
     r.add_argument("--chunk-like", help="engine free arm whose route file gives the router call sequence (e.g. Q4F)")

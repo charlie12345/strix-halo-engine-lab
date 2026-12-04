@@ -16,6 +16,7 @@
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/speculation_grant.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/block_setup.hpp"
 #include "strix/spec/greedy_continuation.hpp"
@@ -2499,9 +2500,87 @@ void test_joint_failure() {
         check(result.error.empty() && result.ids == solo(result.id == a.id ? a : b), "slots are reusable after joint failure");
 }
 
+// rf_spec: the served speculation floor and its helpers (speculation_grant.hpp).
+void test_speculation_floor_resolver() {
+    for (const unsigned width : {2U, 4U, 8U, 16U, 32U, 64U}) {
+        check(speculation_floor({.width = width, .cap = 7U}) == kSpeculationFloorDepth,
+              "floor: FAST/TURBO drafts at every width, C" + std::to_string(width));
+        check(speculation_floor({.width = width, .cap = 1U}) == 1U, "floor: depth within the structural cap");
+    }
+    check(speculation_floor({.width = 1U, .cap = 7U}) == 0U, "floor: the singleton keeps its own chain policy");
+    check(speculation_floor({.width = 8U, .cap = 0U}) == 0U, "floor: a structural refusal stays plain");
+    check(speculation_floor({.exact_schedule = true, .width = 8U, .cap = 7U}) == 0U, "floor: EXACT keeps its schedule");
+    check(speculation_floor({.enabled = false, .width = 8U, .cap = 7U}) == 0U, "floor: switch 0 restores the price");
+    check(speculation_floor({.startup_trial = true, .width = 8U, .cap = 7U}) == 0U,
+          "floor: a startup trial runs the depth it prices");
+    // One statistic for every arm: the best warm round, plain and drafted alike.
+    check(keeps_round_price(1.0, 2.0) && !keeps_round_price(3.0, 2.0) && !keeps_round_price(2.0, 2.0),
+          "startup prices keep the best round on every arm");
+    struct Group { std::uint32_t rows; };
+    const std::array<Group, 5> groups{{{3U}, {3U}, {1U}, {3U}, {2U}}};
+    const std::array<std::uint32_t, 5> keep{1U, 3U, 1U, 0U, 1U};
+    check(partial_commit_lanes(keep, groups) == 2U, "partial commits: 0 < keep < rows only");
+    {
+        const ScopedEnv unset_plan("STRIX_SERVE_FIXED_COHORT_PLAN", nullptr);
+        const ScopedEnv unset_floor("STRIX_SERVE_SPEC_FLOOR", nullptr);
+        check(!fixed_cohort_plan_requested() && speculation_floor_enabled(),
+              "defaults: no fixed cohort plan, speculation floor on");
+    }
+}
+
+// A drafted round whose measured price loses to plain (draft_ms 1000 per round) still drafts under the floor, for a
+// named-route policy (legacy, engine table engaged) and for the discovered-route policy (measured) alike; the ids
+// stay those of plain decode. STRIX_SERVE_FIXED_COHORT_PLAN=1 restores one row per lane for the named route.
+void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool fixed_plan) {
+    const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
+    const ScopedEnv floor("STRIX_SERVE_SPEC_FLOOR", "1");
+    const ScopedEnv plan("STRIX_SERVE_FIXED_COHORT_PLAN", fixed_plan ? "1" : "0");
+    SpecBackend engine(width, false, false);
+    engine.native_drafts = true;
+    engine.physical_rows = engine.mixed_rows = width * 4U;
+    engine.split_rows = width * 4U;
+    engine.draft_round_ms = 1000.0;
+    auto config = batch_config(4U);
+    config.lane_speculation.max_live = width;
+    config.lane_speculation.cost_policy = policy;
+    config.lane_speculation.select_by_live = true;
+    config.context_draft = true;
+    config.adaptive_draft_depth = true;
+    config.qualified_schedules.emplace();  // the named engine binding's empty table
+    CohortDecoder decoder(engine, config);
+    decoder.set_fake_clock(0.01);
+    engine.measured_decoder = &decoder;
+    for (unsigned i = 0U; i < width; ++i) decoder.submit(request(i + 1U, {3U, i, 1U}, 128U));
+    decoder.run();
+    const auto results = decoder.take_finished();
+    const std::string label = std::string("speculation floor ") + (policy == LaneCostPolicy::legacy ? "named" : "discovered") +
+        (fixed_plan ? " fixed-plan" : "") + " C" + std::to_string(width);
+    check(results.size() == width, label + ": all lanes finish");
+    for (const auto& result : results)
+        check(result.error.empty() && result.ids == solo(request(result.id, {3U,
+              static_cast<std::uint32_t>(result.id - 1U), 1U}, 128U)), label + ": IDs equal plain");
+    std::size_t drafted = 0U;
+    for (const auto& rows : engine.group_rows)
+        drafted += std::ranges::any_of(rows, [](std::uint32_t r) { return r > 1U; }) ? 1U : 0U;
+    if (fixed_plan && policy == LaneCostPolicy::legacy)
+        check(drafted == 0U, label + ": the opt-in fixed plan keeps one row per lane");
+    else
+        check(drafted * 2U >= engine.group_rows.size(), label + ": most rounds draft although plain is cheaper (" +
+              std::to_string(drafted) + "/" + std::to_string(engine.group_rows.size()) + ")");
+}
+
 }  // namespace
 
 int main() {
+    test_speculation_floor_resolver();
+    for (const unsigned width : {2U, 8U, 32U})
+        for (const auto policy : {LaneCostPolicy::legacy, LaneCostPolicy::measured})
+            test_speculation_floor_rounds(width, policy, false);
+    test_speculation_floor_rounds(8U, LaneCostPolicy::legacy, true);
+    // The fixtures below price the incumbent policies themselves: they run with the price free to choose plain and
+    // with the engine's fixed plan honoured, i.e. the two rollback switches of the new defaults.
+    const ScopedEnv floor_off("STRIX_SERVE_SPEC_FLOOR", "0");
+    const ScopedEnv fixed_plan("STRIX_SERVE_FIXED_COHORT_PLAN", "1");
     check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
     test_one_lane(true, false, 120, 11);
     test_one_lane(true, true, 120, 11);

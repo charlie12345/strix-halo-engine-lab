@@ -154,6 +154,56 @@ STRIX_GW4_HD unsigned live_blocks(unsigned warp, unsigned rows) {
     return n < fragments ? n : fragments;
 }
 
+
+// Small-M tile policy (moeport B; table adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay moe_sm120.py, bmm tile table):
+// BM = routed rows per CTA (mma n side here: activations), BN = outputs per CTA (mma m side: weights), BK = inputs per
+// pipeline stage (two 128-input panels), Stages = cp.async ring depth. A policy is a trait of `projection` (grouped_w4a4.cuh,
+// small_m_projection): the same m16n8k64 block-scaled body, the same MMA order per accumulator, so every policy produces the
+// bits of the incumbent tile for a given (row, output).
+//   plan tile rows <= 16, K <= 1152: BM 16, BN 32 | <= 16, K > 1152: BM 16, BN 64 | <= 64: BM 64, BN 64 | > 64: BM 128, BN 64.
+template <unsigned BM, unsigned BN, unsigned BK = 256U, unsigned Stages = 3U>
+struct TilePolicy {
+    static_assert(BM == 16U || BM == 64U || BM == 128U, "BM 16 / 64 / 128");
+    static_assert(BN == 32U || BN == 64U, "BN 32 / 64");
+    static_assert(BK % kStageInputs == 0U && BK / kStageInputs <= 2U, "BK = one or two 128-input panels");
+    static constexpr unsigned kBM = BM, kBN = BN, kBK = BK, kStages = Stages, kPanels = BK / kStageInputs;
+    static constexpr unsigned kThreads = transfer_threads<BN, BM, kPanels>;
+    static constexpr unsigned kSmemBytes = tile_smem_bytes(BN, BM, Stages, 1U, kPanels);
+    static_assert(kSmemBytes <= kMaxSharedBytes, "policy fits one CTA");
+};
+using SmallM16N32 = TilePolicy<16U, 32U>;
+using SmallM16N64 = TilePolicy<16U, 64U>;
+using SmallM64N64 = TilePolicy<64U, 64U>;
+using SmallM128N64 = TilePolicy<128U, 64U>;
+inline constexpr unsigned kSmallMNarrowK = 1152U;
+
+// Runtime image of a policy (the dispatch key of the launch table).
+struct SmallMTile {
+    unsigned rows, outputs, stages, input_panels;
+    constexpr bool operator==(const SmallMTile&) const = default;
+};
+template <class P>
+STRIX_GW4_HD constexpr SmallMTile small_m_tile_of() { return {P::kBM, P::kBN, P::kStages, P::kPanels}; }
+// Selection by plan tile rows (rows per expert tile) and K (the projection's inputs).
+STRIX_GW4_HD constexpr SmallMTile select_small_m_tile(unsigned plan_tile_rows, unsigned inputs) {
+    if (plan_tile_rows <= 16U) return inputs <= kSmallMNarrowK ? small_m_tile_of<SmallM16N32>() : small_m_tile_of<SmallM16N64>();
+    return plan_tile_rows <= 64U ? small_m_tile_of<SmallM64N64>() : small_m_tile_of<SmallM128N64>();
+}
+static_assert(select_small_m_tile(1U, 1152U) == small_m_tile_of<SmallM16N32>() &&
+              select_small_m_tile(16U, 2304U) == small_m_tile_of<SmallM16N64>() &&
+              select_small_m_tile(17U, 1152U) == small_m_tile_of<SmallM64N64>() &&
+              select_small_m_tile(65U, 2304U) == small_m_tile_of<SmallM128N64>());
+
+// Expert-tile plan (moe_align form; producer moe_core/expert_tile_plan.hpp): words [0, max_ctas) expert of plan tile i,
+// [max_ctas, 2 max_ctas) row_end (exclusive) of tile i, word 2 max_ctas = live tile count. Plan tile i covers sorted
+// assignment rows [i tile_rows, row_end); padding assignments are kPlanPadding and never inside a live range.
+inline constexpr std::uint32_t kPlanPadding = 0xffffffffU;
+STRIX_GW4_HD constexpr unsigned plan_expert_word(unsigned tile) { return tile; }
+STRIX_GW4_HD constexpr unsigned plan_row_end_word(unsigned max_ctas, unsigned tile) { return max_ctas + tile; }
+STRIX_GW4_HD constexpr unsigned plan_live_word(unsigned max_ctas) { return 2U * max_ctas; }
+STRIX_GW4_HD constexpr unsigned plan_words(unsigned max_ctas) { return 2U * max_ctas + 1U; }
+STRIX_GW4_HD constexpr unsigned cdiv(unsigned a, unsigned b) { return (a + b - 1U) / b; }
+
 }  // namespace strix::cuda::core::grouped_w4a4::sm120
 
 #undef STRIX_GW4_HD

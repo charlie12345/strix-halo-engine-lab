@@ -491,8 +491,25 @@ public:
         }
         moe_w4a4_ = enabled;
         moe_w4a4_class_ = activations;
+        // moeport B (wave4/merge/moeport-SPEC.md 3.5): with an NVFP4 W4A4 class bound, CUDA FAST decode / verify rows run
+        // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
+        // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
+        // Two-step landing: STRIX_INK_MOE_W4A4_DECODE=1 opts in until the device gate passes.
+        if (enabled && !mx && w4a4_decode_rows_requested() && !moe_decode_image_ && wide_grouped_decode_.min_rows == 0U &&
+            !route_prune_ && !(integer_ && integer_->moe_active(MiniAppendKind::decode)) &&
+            lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available()) {
+            enable_block_scaled_moe_decode();
+            narrow_decode_expert_tiles_ = true;
+        }
 #endif
     }
+
+#if !defined(__HIPCC__)
+    [[nodiscard]] static bool w4a4_decode_rows_requested() {
+        static const bool requested = ::strix::env_flag_default_off("STRIX_INK_MOE_W4A4_DECODE");
+        return requested;
+    }
+#endif
 
 #if !defined(__HIPCC__)
     [[nodiscard]] moe_core::grouped_w4a4::Activations moe_w4a4_class(unsigned layer) const noexcept {

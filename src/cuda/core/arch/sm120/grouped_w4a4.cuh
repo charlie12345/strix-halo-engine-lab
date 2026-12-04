@@ -65,6 +65,12 @@ __global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArg
     }
 }
 
+__device__ __forceinline__ std::uint16_t bf16_bits(float value) {
+    std::uint16_t bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(value));
+    return bits;
+}
+
 __device__ __forceinline__ std::uint16_t e4m3_pair(float lo, float hi) {
     std::uint16_t bits;
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(bits) : "f"(lo), "f"(hi));
@@ -195,13 +201,14 @@ __device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, 
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
           unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false,
-          bool EvictFirst = false, unsigned Panels = 1U>
+          bool EvictFirst = false, unsigned Panels = 1U, bool Bf16Out = false>
 __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) projection(const contract::Args a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
     static_assert(!Activate || (Terms == 1U && Outputs >= 64U));
     static_assert(Panels == 1U || (Panels == 2U && Terms == 1U && !MxFp8));
+    static_assert(!Bf16Out || (!MxFp8 && !Activate), "BF16 store: the NVFP4 projection epilogue");
     constexpr auto kInputsPerStage = MxFp8 ? contract::kMxStageInputs : kStageInputs;
     constexpr auto kScaleGroup = MxFp8 ? contract::kMxGroup : contract::kGroup;
     using Layout = TileLayout<Outputs, Rows>;
@@ -403,11 +410,69 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
             if (row >= rows) continue;
             const float rs = MxFp8 ? 1.0F : a.input.row_scale[image_row(row)];
 #pragma unroll
-            for (unsigned mt = 0; mt < kM; ++mt)
-                tile.output[std::size_t{row} * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z)] =
-                    MxFp8 ? acc[mt][nt][z] : __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
+            for (unsigned mt = 0; mt < kM; ++mt) {
+                const std::size_t at = std::size_t{row} * tile.output_row + first_output + acc_output<Outputs>(warp, mt, lane, z);
+                const float value = MxFp8 ? acc[mt][nt][z] : __fmul_rn(acc[mt][nt][z], __fmul_rn(outer, rs));
+                // BF16 store (small-M policy): output_row counts BF16 elements, round to nearest even of the FP32 value.
+                if constexpr (Bf16Out) reinterpret_cast<std::uint16_t*>(tile.output)[at] = ::strix::cuda::core::grouped_w4a4::sm120::bf16_bits(value);
+                else tile.output[at] = value;
+            }
         }
     }
+}
+
+
+// ---- Small-M expert-tile launch (moeport B; tile table and grid adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay
+// moe_sm120.py _expert_gemm). A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
+template <class Policy, bool Bf16Out = false>
+constexpr auto small_m_projection() {
+    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, false, false, Policy::kPanels, Bf16Out>;
+}
+
+// Plan -> tile descriptors (one thread per plan tile): plan tile i < live = TileRows{weights of expert plan[i], rows
+// [i tile_rows, row_end) of the expert-sorted assignment list}. Image row of sorted row s = Args::row_index[s] (padding
+// entries kPlanPadding lie past row_end and are never read). Writes the live count the projection bounds blockIdx.z by.
+struct PlanDescriptorArgs {
+    const std::uint32_t* plan{};
+    unsigned max_ctas{}, tile_rows{};
+    const packed::PackedMatrix* experts{};
+    const std::uint16_t* row_base{};  // Args::row_base: sorted row s at row_base + s input_row (an index base, never read)
+    float* output{};                  // sorted row s at output + s output_row (FP32 or BF16 elements)
+    std::size_t input_row{}, output_row{};
+    unsigned output_bytes{4U};        // 4: FP32 rows, 2: BF16 rows (Bf16Out)
+    contract::TileRows* tiles{};
+    unsigned* tile_count{};
+};
+static __global__ void plan_descriptors(const PlanDescriptorArgs a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned word = a.plan[plan_live_word(a.max_ctas)];
+    const unsigned live = word < a.max_ctas ? word : a.max_ctas;
+    if (i == 0U) *a.tile_count = live;
+    if (i >= live) return;
+    const unsigned start = i * a.tile_rows, end = a.plan[plan_row_end_word(a.max_ctas, i)];
+    const unsigned rows = end > start ? (end - start < a.tile_rows ? end - start : a.tile_rows) : 0U;
+    a.tiles[i] = contract::TileRows{a.experts[a.plan[plan_expert_word(i)]], a.row_base + std::size_t{start} * a.input_row,
+                                    reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(a.output) +
+                                                             std::size_t{start} * a.output_row * a.output_bytes),
+                                    a.input_row, a.output_row, rows};
+}
+
+// Grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas), the reference grid with x and z swapped (z bounded by the live count).
+// args.tiles: descriptors from plan_descriptors, count = max_ctas, tile_count = the live word they wrote.
+template <class Policy, bool Bf16Out = false>
+cudaError_t launch_small_m(const contract::Args& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
+    if (args.tiles.outputs % Policy::kBN != 0U || args.tiles.inputs % Policy::kBK != 0U || args.terms != 1U ||
+        max_ctas == 0U || max_ctas > 65535U || tile_rows == 0U)
+        return cudaErrorInvalidValue;
+    const auto kernel = small_m_projection<Policy, Bf16Out>();
+    if (Policy::kSmemBytes > kDefaultSharedBytes) {
+        const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               static_cast<int>(Policy::kSmemBytes));
+        if (attr != cudaSuccess) return attr;
+    }
+    const dim3 grid(args.tiles.outputs / Policy::kBN, cdiv(tile_rows, Policy::kBM), max_ctas);
+    return ::strix::cuda_core::resident_tail::launch_step(kernel, grid, Policy::kThreads, Policy::kSmemBytes, stream, args);
 }
 
 }  // namespace strix::cuda::core::grouped_w4a4::sm120

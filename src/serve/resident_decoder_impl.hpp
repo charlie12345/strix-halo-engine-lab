@@ -393,7 +393,11 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
     // Install a finished backfill batch; wait for an unfinished one only when this wave must grow (its lanes are
     // already under way; one allocator at a time keeps the free-memory figure exact).
     // Deferred growth never waits here: finished lanes are installed, the batch keeps running.
-    if (backfill_.in_flight() && adopt_backfilled_slots(wanted > backed_free && !lazy_defer_) != 0U) count();
+    // A step that will not defer (deferral off, or defer_lazy_growth declines) grows on the owner thread: it must wait
+    // for the in-flight batch first (review P2: one allocator at a time, no lane charged twice).
+    const auto pre_demand = wanted > backed_free ? wanted - backed_free : 0U;
+    const bool will_defer = lazy_defer_ && defer_lazy_growth(pre_demand, served_live_, backed_free);
+    if (backfill_.in_flight() && adopt_backfilled_slots(wanted > backed_free && !will_defer) != 0U) count();
     const auto demand = wanted > backed_free ? wanted - backed_free : 0U;
     const auto wave = lazy_growth_wave(demand, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
     if (lazy_defer_ && defer_lazy_growth(demand, served_live_, backed_free)) {

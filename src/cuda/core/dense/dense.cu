@@ -429,11 +429,11 @@ cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const flo
         // Row tiles of one output block reuse its weight block from L2: keep the default cache policy (a hint only).
         args.stream_weights = false;
         for (auto& end : args.row_end) end = plan.warp_groups(out);
-        const auto raster = device::decode_geometry::dense_fma_raster(plan);
+        const auto launch = device::decode_geometry::dense_fma_raster(plan);
         if (plan.outputs_per_warp == 2U)
-            return launch_pdl(dense_bf16_fp32_softcap_raster<16, 2>, raster.grid<dim3>(), raster.block<dim3>(), stream,
+            return launch_pdl(dense_bf16_fp32_softcap_raster<16, 2>, launch.grid<dim3>(), launch.block<dim3>(), stream,
                               args, input, in, rows, pitch, cap, plan.tiles);
-        return launch_pdl(dense_bf16_fp32_softcap_raster<16, 1>, raster.grid<dim3>(), raster.block<dim3>(), stream,
+        return launch_pdl(dense_bf16_fp32_softcap_raster<16, 1>, launch.grid<dim3>(), launch.block<dim3>(), stream,
                           args, input, in, rows, pitch, cap, plan.tiles);
     }
     const auto geometry = device::decode_geometry::dense_fma(out, 1U + (rows - 1U) / tile);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/hip_expert_tile_plan.hpp"
 #include "moe_core/microscaled_r1.hpp"
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -414,8 +415,11 @@ template<packed::MatrixFormat Format, unsigned Experts, unsigned TopK>
 
     auto plan = grouped_decode::compact_tile_output(scratch.routes.data(), rows, TopK, Experts, height);
     plan.local_slots = false;
-    if (const auto status = grouped_decode::enqueue_compact<Experts>(
-            {args.ids, args.failure, rows * TopK, TopK, 0U, Experts}, plan, stream);
+    const grouped_decode::CompactRoutes whole_routes{args.ids, args.failure, rows * TopK, TopK, 0U, Experts};
+    // Shared expert_tile_plan at the same height: identical compact tables (bit-exact).
+    if (const auto status = hip_expert_tiles::selected() && hip_expert_tiles::fits<Experts>(rows, TopK, height)
+            ? hip_expert_tiles::enqueue<Experts>(whole_routes, plan, rows, stream)
+            : grouped_decode::enqueue_compact<Experts>(whole_routes, plan, stream);
         status != kVerifyUnionSuccess) return status;
 
     auto* projections = reinterpret_cast<std::uint16_t*>(scratch.projections.data());

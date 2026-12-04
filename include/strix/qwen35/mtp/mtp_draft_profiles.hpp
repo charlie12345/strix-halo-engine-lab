@@ -32,6 +32,9 @@ struct MtpDraftTarget {
     // costs a full serial forward, speculation cannot beat plain decode, and the shared resolver must not pick it
     // by default (the draft stays discoverable for an explicit --mtp run).
     bool batched_verify = false;
+    // The window's grouped expert union runs the A8 gate/up kernels (validate_resolved_mtp_cli). A target whose EXACT
+    // MoE is the per-row chain (no certified A8 union, q4_pfcap) verifies its window rows without the union.
+    bool window_expert_union = true;
 };
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
 // models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
@@ -39,7 +42,7 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 // (qwen_lever::prompt_capability); a bound native drafter bundle turns that route on by default (hip_decode_options).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, false};
 
 struct MtpDraftProfile {
     std::string_view name;

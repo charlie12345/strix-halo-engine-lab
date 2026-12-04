@@ -251,6 +251,7 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         // A target without the batched verify window verifies row by row: no window options.
         if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
             continue;
+        if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
         if (key=="--mtp-draft-vocab") {
             if (!in.vocabulary_dir.empty()) put(key,"auto:"+in.vocabulary_dir.string());
             continue;

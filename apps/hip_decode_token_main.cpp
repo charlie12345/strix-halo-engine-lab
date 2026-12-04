@@ -1505,11 +1505,9 @@ static int run_decode_entry(
     if (!fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
-        std::cerr << fused_rows.line() << "
-"
+        std::cerr << fused_rows.line() << "\n"
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
-                                                   : "undeclared (" + pack.reason + ")") << "
-";
+                                                   : "undeclared (" + pack.reason + ")") << "\n";
     }
     strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;

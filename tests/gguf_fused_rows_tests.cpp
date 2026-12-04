@@ -4,6 +4,7 @@
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -177,6 +178,25 @@ int main() {
         auto noarch = qwen4_geometry();
         noarch.info.metadata.erase(noarch.info.metadata.begin());
         check(throws(noarch.info, "general.architecture"), "architecture needed");
+
+        // crafted metadata: low_rank + count wraps around to the fused row count (260)
+        auto wrap = qwen4_geometry();
+        wrap.info.metadata[3].unsigned_value = UINT64_MAX;
+        wrap.info.metadata[4].unsigned_value = 261;
+        check(throws(wrap.info, "exceeds 260 rows"), "part rows > fused rows refused (no wrap)");
+
+        auto sum = qwen4_geometry();
+        sum.info.metadata[3].unsigned_value = 200;
+        sum.info.metadata[4].unsigned_value = 100;
+        check(throws(sum.info, "declared part rows exceed"), "part rows summing past the fused rows refused");
+
+        auto big = qwen4_geometry();
+        big.info.tensors[2].dimensions = {std::uint64_t{1} << 60, 64};
+        check(throws(big.info, "overflow"), "rows x row bytes overflow refused");
+
+        auto end = qwen4_geometry();
+        end.info.tensors[2].absolute_end -= 34U;
+        check(throws(end.info, "ends outside the fused tensor"), "view past the fused tensor end refused");
     }
     {  // no rules: nothing happens even on a fused file
         auto b = qwen4_geometry();

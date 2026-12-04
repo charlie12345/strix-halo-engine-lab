@@ -1,5 +1,6 @@
 #include "strix/gguf_fused_rows.hpp"
 
+#include <cstdint>
 #include <map>
 #include <stdexcept>
 #include <utility>
@@ -88,7 +89,11 @@ FusedRowReceipt split_fused_rows(FileInfo& info, const FileInfo& metadata_source
         const std::uint64_t columns = tensor.dimensions[0];
         const std::uint64_t total_rows = tensor.dimensions[1];
         if (columns % geometry->block_elements != 0U) refuse(tensor.name, "row is not a whole number of blocks");
-        const std::uint64_t row_bytes = columns / geometry->block_elements * geometry->block_bytes;
+        const std::uint64_t blocks = columns / geometry->block_elements;
+        if (geometry->block_bytes != 0U && blocks > UINT64_MAX / geometry->block_bytes)
+            refuse(tensor.name, "row bytes overflow");
+        const std::uint64_t row_bytes = blocks * geometry->block_bytes;
+        if (total_rows != 0U && row_bytes > UINT64_MAX / total_rows) refuse(tensor.name, "rows x row bytes overflow");
         if (row_bytes * total_rows != tensor.byte_size) refuse(tensor.name, "byte size is not rows x row bytes");
 
         FusedRowSplit split;
@@ -106,6 +111,11 @@ FusedRowReceipt split_fused_rows(FileInfo& info, const FileInfo& metadata_source
                 rest = part;
             } else {
                 split.rows[part] = rows_of(metadata_source, arch, declared.rows_key, tensor.name);
+                if (split.rows[part] > total_rows)
+                    refuse(tensor.name, std::string(declared.rows_key) + " = " + std::to_string(split.rows[part]) + " exceeds " +
+                                            std::to_string(total_rows) + " rows");
+                if (split.rows[part] > total_rows - fixed)
+                    refuse(tensor.name, "declared part rows exceed " + std::to_string(total_rows) + " rows");
                 fixed += split.rows[part];
             }
         }
@@ -127,6 +137,9 @@ FusedRowReceipt split_fused_rows(FileInfo& info, const FileInfo& metadata_source
             view.absolute_offset = tensor.absolute_offset + row0 * row_bytes;
             view.byte_size = split.rows[part] * row_bytes;
             view.absolute_end = view.absolute_offset + view.byte_size;
+            if (view.absolute_offset < tensor.absolute_offset || view.absolute_end < view.absolute_offset ||
+                view.absolute_end > tensor.absolute_end)
+                refuse(tensor.name, "row view " + view.name + " ends outside the fused tensor");
             out.push_back(std::move(view));
             row0 += split.rows[part];
         }

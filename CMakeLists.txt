@@ -3007,6 +3007,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-shared-expert-rows-diagnostic-contract-tests)
     add_test(NAME strix-shared-expert-rows-diagnostic-contract-tests COMMAND strix-shared-expert-rows-diagnostic-contract-tests)
 
+    add_executable(strix-shared-expert-fused-policy-tests tests/shared_expert_fused_policy_tests.cpp)
+    target_link_libraries(strix-shared-expert-fused-policy-tests PRIVATE strix_core)
+    strix_target_warnings(strix-shared-expert-fused-policy-tests)
+    add_test(NAME strix-shared-expert-fused-policy-tests COMMAND strix-shared-expert-fused-policy-tests)
+
     add_executable(strix-moe-fork-join-arena-tests tests/moe_fork_join_arena_tests.cpp)
     target_link_libraries(strix-moe-fork-join-arena-tests PRIVATE strix_core)
     strix_target_warnings(strix-moe-fork-join-arena-tests)
@@ -6136,6 +6141,12 @@ int main() { return 0; }"
             NAME strix-hip-shared-expert-launcher-tests
             COMMAND strix-hip-shared-expert-launcher-tests
         )
+
+        add_executable(strix-hip-shared-fused-gateup-probe tests/hip_shared_fused_gateup_probe.hip)
+        set_target_properties(strix-hip-shared-fused-gateup-probe PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON
+            HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_link_libraries(strix-hip-shared-fused-gateup-probe PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-shared-fused-gateup-probe)
 
         add_executable(strix-hip-shared-known-window-rows-tests tests/hip_shared_known_window_rows_tests.hip)
         set_target_properties(strix-hip-shared-known-window-rows-tests PROPERTIES

@@ -67,6 +67,14 @@ struct ResidentDensePolicy {
         if (hip) candidate = arithmetic.allow_width_dependent_trial(candidate, candidate_control, out);
         if (!arithmetic.allow_width_dependent_trial(cuda_router != ResidentCudaRouterBand::off, cuda_router_control, out))
             cuda_router = ResidentCudaRouterBand::off;
+        // The fixed CUDA FAST grouped image (STRIX_CUDA_FAST_GROUPED_MOE=1) promises ids that do not depend on the
+        // live width: every dense tensor band switches arithmetic at a row count (32/33), so it declines there
+        // (STRIX_FAST_WIDTH_TRIALS=1 keeps it for qualification). Switch off: unchanged.
+        if (!hip && arithmetic.cuda_fixed_grouped &&
+            !arithmetic.allow_width_dependent_trial(cuda_candidate(), cuda_candidate_control, out)) {
+            cuda_band = ResidentCudaDenseBand::off;
+            cuda_receipts = {};
+        }
     }
 
     [[nodiscard]] static constexpr ResidentDensePolicy resolve(profile::all_on::Tier tier, bool hip,

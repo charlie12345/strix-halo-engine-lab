@@ -167,6 +167,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.kv_host_tail_rows >= out.context)
         throw std::invalid_argument("Inkling --kv-host-tail must be smaller than --context");
     out.route_prune = mini_route_prune(resolution);
+    // STRIX_CUDA_FAST_GROUPED_MOE=1 (CUDA FAST): the resolution holds `all` from here on (receipts, fingerprint, the
+    // cohort binding); the command line rewrites its resolution with the same function.
+    (void)mini_bind_cuda_fixed_grouped(resolution, resolved.backend == "cuda", out.grouped_decode_flag, std::cerr);
     out.wide_grouped_moe = mini_wide_grouped_moe(resolution);
     out.cuda_fixed_grouped_moe = mini_cuda_fixed_grouped_moe(resolution);
     if (out.cuda_fixed_grouped_moe && resolved.backend != "cuda")
@@ -536,9 +539,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                         ? std::string_view(experts->value) : "checkpoint", controller, opt.kv_paged, tail,
                     opt.packed_decode_flag, opt.block_scaled_moe_decode,
                     opt.wide_grouped_moe ? lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::Device::sm_120),
-                        opt.cuda_fixed_grouped_moe || serve::ResidentArithmeticPolicy::from_env(opt.tier, false)
-                            .binds_cuda_fixed_grouped(envcfg::text(serve::kHipWideGroupedSwitch.data()) != nullptr
-                                ? envcfg::text(serve::kHipWideGroupedSwitch.data()) : ""))
+                        opt.cuda_fixed_grouped_moe)
                         : lowprec::GroupedDecodeCapability{}, graphs, advance, opt.speculation}, "config");
             }
             out << opt.kv.receipt() << '\n';
@@ -563,7 +564,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 : mini_hip_cohort_capacity(opt);
             if (backend == weight::Backend::cuda)
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
-                    << " wide_moe_requested " << (opt.wide_grouped_moe ? "on" : "off");
+                    << " wide_moe_requested " << (opt.cuda_fixed_grouped_moe ? lowprec::kCudaFixedGroupedBf16DecodeIdentity
+                                                  : opt.wide_grouped_moe ? std::string_view("on") : std::string_view("off"));
             if (opt.hip_moe_fp16)
                 out << " hip_moe_requested " << lowprec::kHipGroupedFp16DecodeIdentity;
             if (opt.hip_register_moe)

@@ -192,6 +192,8 @@ void resident_decode_step() {
     CHECK(!diagnostic.programs({}).enabled && !diagnostic.target_graphs(true) && !diagnostic.async_output(true));
     CHECK(!diagnostic.block_scaled() && diagnostic.head && diagnostic.attention);
     CHECK(std::string_view(diagnostic.bind(on, settings)("draft")) == "0");
+    // STEP_MOE=0 is the packed control: the plan binds the grouped setting to "0" (never a default or switch image).
+    CHECK(std::string_view(diagnostic.bind(on, settings)("group")) == "0");
 }
 
 void step_block() {

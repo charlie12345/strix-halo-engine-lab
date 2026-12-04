@@ -196,7 +196,11 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     if (register_gate && (backend != "hip" || !generation.packed_decode || mini_route_prune(options.tier) ||
                           mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma gate requires packed HIP decode without MoE overrides");
-    mini_cli_decline_served_route(options.tier, register_gate, options.decode_step.enabled, native && backend == "hip");
+    // STRIX_CUDA_FAST_GROUPED_MOE=1: the same resolution rewrite as strix-serve (one fixed image, named by the receipt
+    // and the fingerprint); the command line then keeps it (resident route, mini_cli_binds_fixed_grouped_moe).
+    const bool cuda_fixed_grouped = native && mini_bind_cuda_fixed_grouped(options.tier, backend == "cuda", false, std::cerr);
+    mini_cli_decline_served_route(options.tier, register_gate, options.decode_step.enabled, native && backend == "hip",
+                                  cuda_fixed_grouped);
     if (options.gate_order_null && (!gate || options.tier.profile != profile::Name::standard))
         throw std::invalid_argument("--gate-order-null requires an exact gate arm");
     if (!backend.empty()) options.moe_w4a4 = admit_mini_moe_w4a4(options.tier, backend);

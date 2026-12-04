@@ -17,8 +17,8 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const auto device = arch == "sm_120" || arch == "sm_121" ? lowprec::Device::sm_120 : lowprec::Device::unknown;
     opt.decode_step.require_native(device == lowprec::Device::sm_120);
     // Binding: the shared CUDA grouped rule (serve::ResidentArithmeticPolicy::bind_cuda_grouped_switch, also the command
-    // line). The FAST default declines to packed R1 unless STRIX_CUDA_FAST_GROUPED_MOE=1 binds the fixed image; the
-    // resident step plan requests `all` through the resolution, not through the raw setting.
+    // line). The FAST default declines to packed R1; the fixed image comes only from the resolution (`all`: explicit,
+    // the resident step plan, or STRIX_CUDA_FAST_GROUPED_MOE=1 through mini_bind_cuda_fixed_grouped).
     const auto grouped = serve::ResidentArithmeticPolicy::from_env(opt.tier, false).bind_cuda_grouped_switch(
         opt.wide_grouped_moe, opt.cuda_fixed_grouped_moe, envcfg::text(serve::kHipWideGroupedSwitch.data()),
         !opt.grouped_decode_flag && !opt.route_prune && opt.integer_projection.decode_moe == MiniIntegerMode::off,

@@ -277,7 +277,9 @@ inline MiniServeCohort make_mini_device_cohort(
                 throw std::logic_error("calibrated decode image on the held-back served prompt route");
             }
             // Held-back route: every prompt row on the prefill form whatever chunk or piece cuts it (CUDA; HIP no-op).
-            if (!route) decoder->keep_prefill_grouped();
+            // The fixed CUDA FAST image (STRIX_CUDA_FAST_GROUPED_MOE / `all`) keeps it on the served CLI route too: a
+            // one-row prompt chunk or tail takes the same tile as every other row, never packed R1.
+            if (!route || bound_grouped_moe.cuda_fixed) decoder->keep_prefill_grouped();
 #if defined(__HIPCC__)
             // A TURBO load whose prompts may select the rotated integer class builds its images now, not in the first
             // prompt.

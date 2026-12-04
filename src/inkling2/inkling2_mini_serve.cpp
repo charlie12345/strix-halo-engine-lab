@@ -244,7 +244,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.speculation_requested = out.speculation_policy.requested;
     out.speculation = out.speculation_policy.admitted;
     using GroupedMode = serve::ResidentArithmeticPolicy::CudaFixedGroupedMode;
-    if (resolved.backend == "cuda" && out.tier == profile::Name::fast && out.speculation != regime_speculation &&
+    if (resolved.backend == "cuda" && profile::includes_fast(out.tier) && out.speculation != regime_speculation &&
         serve::ResidentArithmeticPolicy::cuda_fixed_grouped_mode() == GroupedMode::regime)
         std::cerr << "strix-cuda-grouped-moe/v1 note: the MoE image was chosen for speculation="
                   << (regime_speculation ? "on" : "off") << ", admitted speculation=" << (out.speculation ? "on" : "off")
@@ -386,7 +386,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.calibrated_round_work = hip && config.deterministic_mixed_rounds;
     const bool wide_verify = backend.wide_verify_plan().rows != 0U;
     if (wide_verify) config.wide_verify_calibration = device.scalar_depth_calibration;
-    if (mixed_rounds && (wide_verify || serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fast()))
+    if (mixed_rounds && (wide_verify || serve::ResidentArithmeticPolicy::served(opt.tier, hip).cuda_fixed_family()))
         config.round_calibration_vocabulary = kVocabulary;
     if (mixed_rounds) {
         config.context_draft = native_drafts;

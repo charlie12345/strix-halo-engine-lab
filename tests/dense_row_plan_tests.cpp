@@ -948,7 +948,12 @@ static bool check_resident_arithmetic() {
     static_assert(fast_cuda.mixed_kind(ResidentAppendKind::prefill) == ResidentAppendKind::prefill);
     static_assert(fast_hip.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
     static_assert(exact.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
-    static_assert(turbo.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::decode);
+    // TURBO nests FAST on CUDA: the same fixed mixed-pass kind (ids independent of the live width); HIP TURBO unchanged.
+    static_assert(turbo.mixed_kind(ResidentAppendKind::decode) == ResidentAppendKind::verify);
+    static_assert(!turbo.width_dependent_mixed_kind() && exact.width_dependent_mixed_kind());
+    static_assert(ResidentArithmeticPolicy::served(Name::turbo, true).mixed_kind(ResidentAppendKind::decode) ==
+                  ResidentAppendKind::decode);
+    static_assert(turbo.cuda_fixed_family() && !turbo.cuda_fast() && !exact.cuda_fixed_family());
     static_assert(fast_cuda.cuda_fast() && !fast_hip.cuda_fast());
     constexpr auto fast_trial = ResidentArithmeticPolicy::served(Name::fast, true, true);
     std::ostringstream receipt;

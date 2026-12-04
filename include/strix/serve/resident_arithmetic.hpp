@@ -47,12 +47,16 @@ struct ResidentArithmeticPolicy {
     bool hip = false;
     bool width_trials = false;
     bool cuda_fixed_grouped = false;
+    // TURBO nests FAST (profile::includes_fast): on CUDA it binds the FAST fixed image and the FAST fixed mixed-pass
+    // kind (cuda_fixed_family). `fixed_fast` stays FAST only: TURBO still admits explicit width-dependent trials.
+    bool turbo = false;
 
     [[nodiscard]] static constexpr ResidentArithmeticPolicy served(profile::Name tier, bool hip,
                                                                     bool width_trials = false,
                                                                     bool cuda_fixed_grouped = false) noexcept {
         const bool fast = tier == profile::Name::fast;
-        return {fast, hip, width_trials, fast && !hip && cuda_fixed_grouped};
+        return {fast, hip, width_trials, profile::includes_fast(tier) && !hip && cuda_fixed_grouped,
+                tier == profile::Name::turbo};
     }
 
     [[nodiscard]] static constexpr CudaFixedGroupedMode cuda_fixed_grouped_mode(const char* text) noexcept {
@@ -108,15 +112,18 @@ struct ResidentArithmeticPolicy {
     }
 
     [[nodiscard]] constexpr bool cuda_fast() const noexcept { return fixed_fast && !hip; }
+    // CUDA FAST or TURBO (TURBO nests FAST): the tiers that bind the fixed grouped image and the fixed mixed-pass kind.
+    [[nodiscard]] constexpr bool cuda_fixed_family() const noexcept { return (fixed_fast || turbo) && !hip; }
 
     // The one CUDA grouped-image rule of strix-serve and the command line. `requested`: the
     // STRIX_INK_WIDE_GROUPED_MOE text, empty for the FAST profile default. `all` is always the fixed image; with the
-    // switch on, FAST also binds it for the default and for 1 (STRIX_FAST_WIDTH_TRIALS=1 keeps an explicit 1 on its
-    // 33-row qualification form). TURBO and the switch off keep their incumbent forms.
+    // switch on, FAST and TURBO (TURBO nests FAST) bind it for the profile default, and FAST also for 1
+    // (STRIX_FAST_WIDTH_TRIALS=1 keeps an explicit 1 on its 33-row qualification form). An explicit 1 in TURBO and the
+    // switch off keep their incumbent forms.
     [[nodiscard]] constexpr bool binds_cuda_fixed_grouped(std::string_view requested) const noexcept {
         if (requested == lowprec::kCudaFixedGroupedBf16Value) return true;
-        if (!cuda_fast() || !cuda_fixed_grouped) return false;
-        return requested.empty() || (requested == "1" && !width_trials);
+        if (!cuda_fixed_family() || !cuda_fixed_grouped) return false;
+        return requested.empty() || (requested == "1" && cuda_fast() && !width_trials);
     }
 
     // The explicit text of a resolved STRIX_INK_WIDE_GROUPED_MOE entry (environment, --set, or the resident step
@@ -131,24 +138,25 @@ struct ResidentArithmeticPolicy {
     // STRIX_CUDA_FAST_GROUPED_MOE (1, or unset in a winning regime) binds the fixed image into the resolution itself, once, before anything reads it:
     // the entry then holds `all`, so the profile receipt, the configuration receipt, every later binding (strix-serve,
     // the command line, the decode-step gate) and the profile fingerprint name one MoE identity. An explicit 0 (the
-    // environment, or the step plan's STEP_MOE=0 control), TURBO, an explicit 1 under STRIX_FAST_WIDTH_TRIALS=1 and
-    // the switch off keep their entry. `route_ok`: no MoE route override (route prune, the grouped decode flag,
+    // environment, or the step plan's STEP_MOE=0 control), an explicit 1 in TURBO or under STRIX_FAST_WIDTH_TRIALS=1
+    // and the switch off keep their entry; the TURBO profile default binds as FAST's does (TURBO nests FAST). `route_ok`: no MoE route override (route prune, the grouped decode flag,
     // integer MoE decode); with one the switch declines (receipt) and that route keeps its own MoE.
     bool bind_fixed_grouped_entry(profile::Entry* entry, bool route_ok, std::ostream& out) const {
-        if (entry == nullptr || !cuda_fast() || !cuda_fixed_grouped) return false;
+        if (entry == nullptr || !cuda_fixed_family() || !cuda_fixed_grouped) return false;
         const auto text = explicit_grouped_text(*entry);
         if (text == lowprec::kCudaFixedGroupedBf16Value) return true;
         if (!binds_cuda_fixed_grouped(text)) return false;
         const std::string setting = entry->lever ? std::string(entry->lever->name) : std::string(kHipWideGroupedSwitch);
         const std::string requested = text.empty() ? std::string("fast-default") : std::string(text);
         if (!route_ok) {
-            profile::record_decline({setting, requested, entry->value, profile::DeclineOrigin::conflict, "CUDA FAST",
+            profile::record_decline({setting, requested, entry->value, profile::DeclineOrigin::conflict,
+                turbo ? "CUDA TURBO" : "CUDA FAST",
                 "STRIX_CUDA_FAST_GROUPED_MOE: the route has a MoE override (route prune, grouped or integer decode)"},
                 out);
             return false;
         }
         profile::record_decline({setting, requested, std::string(lowprec::kCudaFixedGroupedBf16DecodeIdentity),
-            profile::DeclineOrigin::backend, "CUDA FAST",
+            profile::DeclineOrigin::backend, turbo ? "CUDA TURBO" : "CUDA FAST",
             "STRIX_CUDA_FAST_GROUPED_MOE binds one width-independent grouped image"}, out);
         entry->value = std::string(lowprec::kCudaFixedGroupedBf16Value);
         entry->requested = entry->value;  // bound, not declined (entry_declined)
@@ -182,13 +190,13 @@ struct ResidentArithmeticPolicy {
     }
 
     [[nodiscard]] constexpr ResidentAppendKind mixed_kind(ResidentAppendKind width_kind) const noexcept {
-        return cuda_fast() && width_kind == ResidentAppendKind::decode ? ResidentAppendKind::verify : width_kind;
+        return cuda_fixed_family() && width_kind == ResidentAppendKind::decode ? ResidentAppendKind::verify : width_kind;
     }
 
-    // The mixed pass picks its append kind by row count unless FAST fixes it (CUDA: decode kind above the verify
-    // width); the HIP mixed pass always appends with the verify kind. A width-dependent kind makes a prompt that
-    // shares a pass with live lanes width-dependent.
-    [[nodiscard]] constexpr bool width_dependent_mixed_kind() const noexcept { return !hip && !fixed_fast; }
+    // The mixed pass picks its append kind by row count unless FAST (or TURBO, which nests it) fixes it (CUDA: decode
+    // kind above the verify width); the HIP mixed pass always appends with the verify kind. A width-dependent kind
+    // makes a prompt that shares a pass with live lanes width-dependent.
+    [[nodiscard]] constexpr bool width_dependent_mixed_kind() const noexcept { return !hip && !cuda_fixed_family(); }
 
     [[nodiscard]] bool allow_width_dependent_trial(bool requested, std::string_view setting, std::ostream& out) const {
         if (!requested || !fixed_fast) return requested;

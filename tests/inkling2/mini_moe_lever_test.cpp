@@ -181,16 +181,22 @@ void test_cuda_fixed_grouped_switch() {
     const auto trials_on = Policy::served(profile::Name::fast, false, true, true);
     const auto turbo_on = Policy::served(profile::Name::turbo, false, false, true);
     const auto hip_on = Policy::served(profile::Name::fast, true, false, true);
-    require(fast_on.cuda_fixed_grouped && !turbo_on.cuda_fixed_grouped && !hip_on.cuda_fixed_grouped &&
+    require(fast_on.cuda_fixed_grouped && turbo_on.cuda_fixed_grouped && !hip_on.cuda_fixed_grouped &&
             !Policy::served(profile::Name::standard, false, false, true).cuda_fixed_grouped,
-            "the switch binds only CUDA FAST");
+            "the switch binds CUDA FAST and TURBO (TURBO nests FAST), never EXACT or HIP");
+    require(fast_on.cuda_fixed_family() && turbo_on.cuda_fixed_family() && !hip_on.cuda_fixed_family() &&
+            !Policy::served(profile::Name::turbo, true).cuda_fixed_family() &&
+            !Policy::served(profile::Name::standard, false).cuda_fixed_family() && !turbo_on.cuda_fast(),
+            "CUDA fixed family = FAST + TURBO; cuda_fast stays FAST only");
     require(fast_on.binds_cuda_fixed_grouped("") && fast_on.binds_cuda_fixed_grouped("1") &&
             fast_on.binds_cuda_fixed_grouped("all") && !fast_on.binds_cuda_fixed_grouped("0") &&
             !fast_off.binds_cuda_fixed_grouped("") && !fast_off.binds_cuda_fixed_grouped("1") &&
             fast_off.binds_cuda_fixed_grouped("all") && !trials_on.binds_cuda_fixed_grouped("1") &&
             trials_on.binds_cuda_fixed_grouped("") && !turbo_on.binds_cuda_fixed_grouped("1") &&
-            !turbo_on.binds_cuda_fixed_grouped("") && turbo_on.binds_cuda_fixed_grouped("all"),
-            "fixed image: all always; default and 1 only under CUDA FAST with the switch (trials keep 1 on v1)");
+            turbo_on.binds_cuda_fixed_grouped("") && turbo_on.binds_cuda_fixed_grouped("all") &&
+            !Policy::served(profile::Name::turbo, false).binds_cuda_fixed_grouped(""),
+            "fixed image: all always; the default under CUDA FAST and TURBO with the switch, 1 only under FAST "
+            "(trials keep 1 on v1, TURBO keeps an explicit 1 on its incumbent form)");
 
     std::ostringstream out;
     // Raw texts never select the fixed image; only the resolved entry (`all`) does. Switch off or on, an unbound entry
@@ -285,13 +291,26 @@ void test_cuda_fixed_grouped_resolution() {
             entry(one.resolution)->status == profile::Status::explicit_env, "explicit 1 + switch: all, still explicit");
     auto all = fixed_grouped_run(profile::Name::fast, "all", "1", false, true, false);
     require(all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(), "explicit all is unchanged");
-    // The controls: STEP_MOE=0 (the plan binds "0") / explicit 0, width trials with 1, TURBO, HIP and switch off keep
-    // their entry and fingerprint.
+    // TURBO nests FAST: its profile default (the FAST cell) binds the same fixed image with a TURBO receipt.
+    auto turbo = fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, true, false);
+    require(turbo.bound && mini::mini_cuda_fixed_grouped_moe(turbo.resolution) &&
+                turbo.resolution.fingerprint() != turbo.before &&
+                turbo.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos &&
+                turbo.receipt.find("CUDA TURBO") != std::string::npos,
+            "TURBO default + switch: the entry holds all (the FAST image), the receipt names TURBO");
+    require(Policy::bound(profile::Name::turbo, false, turbo.bound).cuda_fixed_grouped,
+            "the TURBO bound fact is the policy's fixed-image fact");
+    // The controls: STEP_MOE=0 (the plan binds "0") / explicit 0, width trials with 1, an explicit 1 in TURBO, TURBO 0,
+    // EXACT, HIP and switch off keep their entry and fingerprint.
     const std::array controls{fixed_grouped_run(profile::Name::fast, "0", "1", false, true, false),
                               fixed_grouped_run(profile::Name::fast, "1", "1", true, true, false),
-                              fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, "1", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, "0", "1", false, true, false),
+                              fixed_grouped_run(profile::Name::standard, nullptr, "1", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, nullptr, "1", false, false, false),
                               fixed_grouped_run(profile::Name::fast, nullptr, "1", false, false, false),
-                              fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false)};
+                              fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false),
+                              fixed_grouped_run(profile::Name::turbo, nullptr, "0", false, true, false)};
     for (const auto& r : controls)
         require(!r.bound && !mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() == r.before,
                 "controls keep their entry");
@@ -352,6 +371,24 @@ void test_cuda_fixed_grouped_regime() {
         require(Policy::bound(profile::Name::fast, false, r.bound).cuda_fixed_grouped,
                 "the bound fact is the policy's fixed-image fact (dense bands then decline)");
     }
+    // TURBO nests FAST: the zero-flag TURBO default takes the same regime rule and the same fixed image (it served
+    // packed R1 with EXACT ids before: RTX receipts 12-04, TURBO 164/288/317 vs FAST 232/403/465 at C8/C32/C64).
+    for (const auto& regime : {spec_c1, plain_c64}) {
+        auto r = fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, regime);
+        require(r.bound && mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() != r.before &&
+                    r.receipt.find("strix-cuda-grouped-moe/v1 mode=regime") != std::string::npos &&
+                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
+                "unset switch, winning regime: the TURBO default binds the FAST fixed image with a receipt");
+        const auto policy = Policy::bound(profile::Name::turbo, false, r.bound);
+        require(policy.cuda_fixed_grouped && policy.cuda_fixed_family() && !policy.width_dependent_mixed_kind() &&
+                    policy.mixed_kind(strix::serve::ResidentAppendKind::decode) ==
+                        strix::serve::ResidentAppendKind::verify,
+                "TURBO binds the FAST fixed mixed-pass kind with the fixed image (ids independent of live width)");
+    }
+    auto turbo_lose = fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, plain_c4);
+    require(!turbo_lose.bound && turbo_lose.resolution.fingerprint() == turbo_lose.before &&
+                turbo_lose.receipt.find("choice=packed-r1") != std::string::npos,
+            "TURBO losing regime: packed R1 as FAST, fingerprint unchanged");
     // Unset + losing regime: packed R1, the resolution and fingerprint unchanged, the receipt says packed-r1.
     auto lose = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, plain_c4);
     require(!lose.bound && !mini::mini_cuda_fixed_grouped_moe(lose.resolution) &&
@@ -378,13 +415,13 @@ void test_cuda_fixed_grouped_regime() {
     auto all = fixed_grouped_run(profile::Name::fast, "all", nullptr, false, true, false, spec_c1);
     require(!all.bound && all.resolution.fingerprint() == all.before && all.receipt.empty(),
             "explicit all under the regime: unchanged, no policy fact");
-    // EXACT, TURBO and HIP never bind, whatever the regime; no receipt.
+    // EXACT and HIP (FAST or TURBO) never bind, whatever the regime; no receipt. TURBO on CUDA binds as FAST (above).
     const std::array others{fixed_grouped_run(profile::Name::standard, nullptr, nullptr, false, true, false, spec_c1),
-                            fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, true, false, plain_c64),
+                            fixed_grouped_run(profile::Name::turbo, nullptr, nullptr, false, false, false, plain_c64),
                             fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, false, false, spec_c1)};
     for (const auto& r : others)
         require(!r.bound && r.resolution.fingerprint() == r.before && r.receipt.empty(),
-                "EXACT / TURBO / HIP: the regime binds nothing");
+                "EXACT / HIP: the regime binds nothing");
     // A MoE route override still declines with its receipt.
     auto routed = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, true, spec_c1);
     require(!routed.bound && routed.resolution.fingerprint() == routed.before &&

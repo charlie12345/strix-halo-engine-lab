@@ -198,6 +198,14 @@ def test_layout(tmp):
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
+        # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release
+        outb = os.path.join(tmp, "m4-bf16ple.gguf")
+        if not os.path.exists(outb):
+            cv.convert(hf, outb, "q4_k", ple_type="bf16")
+        outk = os.path.join(tmp, "m4-%s-repack.gguf" % name)
+        reck = cv.repack_ple(outb, outk, name)
+        check(reck["bytes"] == recp["main"]["bytes"] and open(outk, "rb").read() == open(outp, "rb").read(),
+              "--repack-ple gives the converter's bytes (%s)" % name)
         # --reuse: the same file when every other tensor is copied from the default pack
         outr = os.path.join(tmp, "m4-%s-reuse.gguf" % name)
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)

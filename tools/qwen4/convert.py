@@ -467,6 +467,93 @@ def reuse_from(p, path):
     return reused
 
 
+def repack_ple(src, out, ple_type):
+    """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
+    key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
+    pack written by convert() this gives the bytes convert() writes with --ple-type (tested); it needs no release."""
+    import struct
+    gt_new = PLE_TYPES[ple_type]
+    with open(src, "rb") as f:
+        head = f.read(1 << 26)
+    pos = [4]
+
+    def take(fmt):
+        v = struct.unpack_from("<" + fmt, head, pos[0])
+        pos[0] += struct.calcsize("<" + fmt)
+        return v[0]
+
+    def skip_s():
+        n = take("Q")
+        pos[0] += n
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def skip_val(t):
+        if t == 8:
+            skip_s()
+        elif t == 9:
+            et, n = take("I"), take("Q")
+            for _ in range(n):
+                skip_val(et)
+        else:
+            pos[0] += sizes[t]
+    if head[:4] != b"GGUF" or take("I") != 3:
+        raise Refused("not a GGUF v3 file: " + src)
+    nt, nkv = take("Q"), take("Q")
+    kv0 = pos[0]
+    for _ in range(nkv):
+        skip_s()
+        skip_val(take("I"))
+    kv_raw = head[kv0:pos[0]]
+    infos = []
+    for _ in range(nt):
+        n = take("Q")
+        name = head[pos[0]:pos[0] + n].decode("utf-8")
+        pos[0] += n
+        ne = [take("Q") for _ in range(take("I"))]
+        infos.append([name, ne, take("I"), take("Q")])
+    data0 = (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    table = [i for i in infos if i[0] == "per_layer_token_embd.weight"]
+    if len(table) != 1 or table[0][2] != GGML_BF16:
+        raise Refused("repack needs one BF16 per_layer_token_embd.weight in " + src)
+    plan, off = [], 0
+    for name, ne, gt, rel in infos:
+        shape = tuple(reversed(ne))
+        new_gt = gt_new if name == "per_layer_token_embd.weight" else gt
+        nb_old, nb_new = nbytes(shape, gt), nbytes(shape, new_gt)
+        plan.append((name, ne, gt, new_gt, data0 + rel, nb_old, nb_new, off))
+        off += (nb_new + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    hdr = b"GGUF" + struct.pack("<IQQ", 3, nt, nkv) + kv_raw
+    for name, ne, _, new_gt, _, _, _, o in plan:
+        hdr += base._s(name) + struct.pack("<I", len(ne)) + struct.pack("<%dQ" % len(ne), *ne) + struct.pack("<IQ", new_gt, o)
+    hdr += b"\0" * ((-len(hdr)) % base.ALIGN)
+    q = Writer.quantizers.get(gt_new)
+    with open(src, "rb") as fi, open(out, "wb") as fo:
+        fo.write(hdr)
+        for name, ne, gt, new_gt, at, nb_old, nb_new, _ in plan:
+            fi.seek(at)
+            if new_gt == gt:
+                left = nb_old
+                while left:
+                    b = fi.read(min(left, 1 << 26))
+                    if not b:
+                        raise Refused("source pack is truncated: " + src)
+                    fo.write(b)
+                    left -= len(b)
+            else:
+                width, rows, done, step = ne[0], int(np.prod(ne[1:])), 0, 1 << 18
+                for r0 in range(0, rows, step):
+                    n = min(rows, r0 + step) - r0
+                    raw = np.frombuffer(fi.read(n * width * 2), dtype=np.uint16).reshape(n, width)
+                    b = q(base.as_f32(raw))
+                    fo.write(b)
+                    done += len(b)
+                if done != nb_new:
+                    raise RuntimeError("%s: wrote %d bytes, planned %d" % (name, done, nb_new))
+            fo.write(b"\0" * (-nb_new % base.ALIGN))
+    return {"tool": "tools/qwen4/convert.py --repack-ple", "source": os.path.abspath(src), "path": out,
+            "ple_type": ple_type, "tensors": nt, "bytes": sum(p_[6] for p_ in plan)}
+
+
 class Writer(base.GGUFWriter):
     quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
                   GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl}  # compiled loop, threads = --jobs
@@ -743,6 +830,8 @@ def main(argv=None):
                          "product rule for q8_0 / q4_k)")
     ap.add_argument("--reuse", metavar="GGUF", help="copy the stored bytes of every tensor whose name, type and shape "
                     "equal one of this earlier pack (e.g. only the PLE table changes)")
+    ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
+                    "--ple-type (default iq4_nl); no release needed")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
@@ -753,6 +842,23 @@ def main(argv=None):
     try:
         if a.synthetic_hf:
             synthetic_hf(a.synthetic_hf)
+            return 0
+        if a.repack_ple:
+            out = a.out or a.hf_dir  # one positional: OUT
+            if not out or os.path.abspath(out) == os.path.abspath(a.repack_ple):
+                ap.error("--repack-ple PACK OUT (another file)")
+            rec = repack_ple(a.repack_ple, out, a.ple_type or "iq4_nl")
+            h = hashlib.sha256()
+            with open(out, "rb") as f:
+                for b in iter(lambda: f.read(1 << 24), b""):
+                    h.update(b)
+            rec["sha256"] = h.hexdigest()
+            if a.receipt:
+                with open(a.receipt, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, indent=1)
+                    f.write("\n")
+            print("qwen4 repack: ple=%s tensors=%d bytes=%d sha256=%s" % (rec["ple_type"], rec["tensors"], rec["bytes"],
+                                                                           rec["sha256"]))
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")

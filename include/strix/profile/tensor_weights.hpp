@@ -17,6 +17,7 @@ struct TensorWeights {
     bool activation8{};
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
+    bool pad_narrow_head{};
     bool cuda_head_all_rows{};
     bool cuda_attention{};
     lowprec::TensorActivationPolicy head_activation{};
@@ -158,6 +159,9 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
     out.cuda_head_all_rows = out.cuda_head_activation8 &&
         envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", false, EnvFlagMatch::exact);
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
+    // One read for the CLI and the server: the padded MMA head for narrow widths (pad columns are never picked).
+    out.pad_narrow_head = lossy && !hip &&
+        envcfg::flag(std::string(serve::kResidentPadNarrowHeadEnv).c_str(), false, EnvFlagMatch::exact);
     if (out.activation8 && !out.target())
         throw std::invalid_argument(std::string(levers.activation8) + " requires a tensor head or attention image");
     // The existing explicit W8A8 combination on a backend with only native INT8 activation uses INT8 images.

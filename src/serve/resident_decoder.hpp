@@ -2380,8 +2380,17 @@ private:
     }
 
     [[nodiscard]] bool wide_bf16_head(unsigned rows) const noexcept {
-        return !Backend::kBackendHip && tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows &&
-            rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
+        return tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows && padded_bf16_head(rows);
+    }
+
+    // STRIX_HEAD_PAD_NARROW: the same padded MMA head for 2..kResidentWideHeadRows rows.
+    [[nodiscard]] bool narrow_padded_head(unsigned rows) const noexcept {
+        return tensor_formats_.pad_narrow_head && rows != 0U && rows <= kResidentWideHeadRows &&
+            padded_bf16_head(rows);
+    }
+
+    [[nodiscard]] bool padded_bf16_head(unsigned rows) const noexcept {
+        return !Backend::kBackendHip && rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
             kLogitPitch == resident_cuda_mma_head_outputs(Model::hidden_width, Model::output_vocabulary,
                                                           Model::vocabulary) &&
             !tensor_head_preferred(rows) && !(weights_.compact_head_bound() && backend_.lowbit_chunk()) &&
@@ -2402,11 +2411,13 @@ private:
                 pitch, input, rows, scores, Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
             note_resident_head(ResidentHeadPath::compact, rows, 1U);
         } else {
-            const bool wide = wide_bf16_head(rows) && rows <= scores.size() / pitch;
+            const bool fits = rows <= scores.size() / pitch;
+            const bool wide = wide_bf16_head(rows) && fits;
+            const bool narrow = narrow_padded_head(rows) && fits;
             backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
                 {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
-                pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide));
-            note_resident_head(wide ? ResidentHeadPath::wide_bf16 : ResidentHeadPath::bf16, rows, 1U);
+                pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide, narrow));
+            note_resident_head(wide || narrow ? ResidentHeadPath::wide_bf16 : ResidentHeadPath::bf16, rows, 1U);
         }
 #endif
         return true;

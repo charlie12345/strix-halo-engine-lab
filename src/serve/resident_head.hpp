@@ -83,7 +83,7 @@ inline bool resident_head_receipt_enabled() {
 
 inline cudaError_t enqueue_cuda_resident_bf16_head(const float* input, unsigned rows,
     const core::Bf16HeadShape& shape, unsigned pitch, const std::uint16_t* weights, std::span<float> logits,
-    cudaStream_t stream, bool wide_mma = false) {
+    cudaStream_t stream, bool wide_mma = false, bool pad_narrow = false) {
     if (!input || !weights || rows == 0U || shape.input_width == 0U || shape.live_outputs == 0U ||
         shape.live_outputs > shape.stored_outputs || pitch < shape.live_outputs ||
         logits.size() < shape.live_outputs || rows - 1U > (logits.size() - shape.live_outputs) / pitch ||
@@ -92,7 +92,8 @@ inline cudaError_t enqueue_cuda_resident_bf16_head(const float* input, unsigned 
 
     const auto tiled = resident_cuda_mma_head_outputs(shape.input_width, shape.live_outputs, shape.stored_outputs);
     const bool live_mma = tiled == shape.live_outputs;
-    const bool padded_mma = wide_mma && rows > kResidentWideHeadRows && tiled != 0U && pitch == tiled &&
+    // Pad rows of the tile are stored vocabulary rows; argmax and score readers stop at live_outputs.
+    const bool padded_mma = resident_padded_head_rows(rows, wide_mma, pad_narrow) && tiled != 0U && pitch == tiled &&
         rows <= cuda_core::kMaxDecodeRows && rows <= logits.size() / pitch;
     if (!live_mma && !padded_mma) {
         // Keep the FP32 chain of the single-row head for an unaligned live vocabulary.

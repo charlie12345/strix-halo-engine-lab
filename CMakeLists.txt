@@ -1040,6 +1040,13 @@ if(BUILD_TESTING)
     target_compile_features(strix-lowprec-row-weight-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-lowprec-row-weight-tests)
     add_test(NAME strix-lowprec-row-weight-tests COMMAND strix-lowprec-row-weight-tests)
+    # Padded MMA head for narrow widths (STRIX_HEAD_PAD_NARROW): live-only picks, resolver read, route identity.
+    add_executable(strix-resident-head-pad-narrow-tests tests/resident_head_pad_narrow_tests.cpp)
+    target_link_libraries(strix-resident-head-pad-narrow-tests PRIVATE strix-weight)
+    target_include_directories(strix-resident-head-pad-narrow-tests PRIVATE include src)
+    target_compile_features(strix-resident-head-pad-narrow-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-resident-head-pad-narrow-tests)
+    add_test(NAME strix-resident-head-pad-narrow-tests COMMAND strix-resident-head-pad-narrow-tests)
     # Resident KV page pool (strix/session/resident_kv_pages.hpp): byte budget, admission, pins, rollback, restore.
     add_executable(strix-session-resident-kv-pages-tests tests/session_resident_kv_pages_tests.cpp)
     target_link_libraries(strix-session-resident-kv-pages-tests PRIVATE strix_session Threads::Threads)

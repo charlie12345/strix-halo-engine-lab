@@ -236,13 +236,14 @@ public:
     ForwardGraph& operator=(const ForwardGraph&) = delete;
     ForwardGraph(ForwardGraph&& other) noexcept
         : executable_(std::exchange(other.executable_, nullptr)), nodes_(std::exchange(other.nodes_, 0U)),
-          route_counter_(std::exchange(other.route_counter_, {})) {}
+          route_counter_(std::exchange(other.route_counter_, {})), marks_(std::move(other.marks_)) {}
     ForwardGraph& operator=(ForwardGraph&& other) noexcept {
         if (this != &other) {
             reset();
             executable_ = std::exchange(other.executable_, nullptr);
             nodes_ = std::exchange(other.nodes_, 0U);
             route_counter_ = std::exchange(other.route_counter_, {});
+            marks_ = std::move(other.marks_);
         }
         return *this;
     }
@@ -252,11 +253,23 @@ public:
     bool record(Stream stream, bool& capturing, Work& work, bool allow_events = false) {
         reset();
         const exec::GraphRecording recording;
-        const auto graph = device::native::record_step_graph(stream, capturing, work);
+        // STRIX_SERVE_STEP_BUDGET_GRAPH: the stage marks of the captured work become event-record nodes (step_stage_clock).
+        const bool marking = step_graph_capture_begin();
+        STRIX_FORWARD_GRAPH_RT(Graph_t) graph{};
+        try {
+            graph = device::native::record_step_graph(stream, capturing, work);
+        } catch (...) {
+            (void)step_graph_capture_end(marking);
+            throw;
+        }
+        auto marks = step_graph_capture_end(marking);
         if (!graph) return false;
-        const auto status = install(graph, allow_events);
+        const auto status = install(graph, allow_events || marks != nullptr);
         (void)STRIX_FORWARD_GRAPH_RT(GraphDestroy)(graph);
-        if (status == STRIX_FORWARD_GRAPH_RT(Success)) route_counter_.installed(recording);
+        if (status == STRIX_FORWARD_GRAPH_RT(Success)) {
+            route_counter_.installed(recording);
+            marks_ = std::move(marks);
+        }
         return status == STRIX_FORWARD_GRAPH_RT(Success);
     }
 
@@ -277,6 +290,7 @@ public:
     void launch(Stream stream) const {
         step_stage(StepStage::graph, stream);
         device::native::check(STRIX_FORWARD_GRAPH_RT(GraphLaunch)(executable_, stream), "launch forward graph");
+        if (marks_) step_graph_replayed(marks_);
         step_stage(StepStage::other, stream);  // closes the replay interval
         route_counter_.launched();
     }
@@ -286,6 +300,7 @@ public:
         executable_ = nullptr;
         nodes_ = 0U;
         route_counter_ = {};
+        marks_.reset();
     }
 
     [[nodiscard]] bool installed() const noexcept { return executable_ != nullptr; }
@@ -295,6 +310,7 @@ private:
     STRIX_FORWARD_GRAPH_RT(GraphExec_t) executable_{};
     std::size_t nodes_ = 0U;
     exec::GraphRouteCounter route_counter_;
+    StepGraphMarks marks_;  // in-graph stage marks (STRIX_SERVE_STEP_BUDGET_GRAPH only)
 };
 
 // One serial owner per workspace and stream. Stages that share a binding are

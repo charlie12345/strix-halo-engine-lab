@@ -97,8 +97,12 @@ servida en CUDA FAST/TURBO: cada carril propone 7 tokens en cada ronda, la cohor
 rellenadas a la escalera de cubos anchos (hasta 512 filas) con programas reproducidos, y el borrador sucesor corre
 en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` y
 `STRIX_SERVE_SPECULATIVE_REPLAY` (un `0` o `1` explícito de cualquiera sigue mandando) y concede la profundidad
-completa en vez de ponerle precio a cada ronda. EXACT nunca cambia; HIP lo rechaza. Al arrancar imprime
-`strix-fixed-round/v1 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
+completa en vez de ponerle precio a cada ronda. CUDA solo admite la verificación ancha con el paso residente de
+decode y una cabeza tensor fija, así que el interruptor también pone por defecto `STRIX_RESIDENT_DECODE_STEP=1`, con
+la cabeza W8A8 propia del paso apagada y la cabeza tensor A16 fija del modelo encendida (los valores explícitos
+mandan). Sigue la tabla de régimen MoE de CUDA FAST según los carriles configurados: donde gana la imagen empaquetada
+(hoy de 2 a 16 carriles) queda apagado con motivo `moe-regime-packed`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
+imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
 
 ## Lecturas adicionales

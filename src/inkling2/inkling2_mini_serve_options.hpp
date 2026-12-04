@@ -59,6 +59,7 @@ struct MiniServeOptions {
     bool hip_register_moe = false;
     bool hip_moe_fp16 = false;
     bool block_scaled_moe_decode = false;
+    bool block_scaled_moe_column = false;  // selected by the TURBO column (declines instead of refusing)
     serve::ResidentDecodeStepPlan decode_step;
     unsigned prefill_rows_decoding = 0;
     std::optional<double> prefill_gap_ms;

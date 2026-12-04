@@ -50,14 +50,44 @@ void resolution() {
     require(std::string(FixedSpecRound::resolve(true, Name::standard, false).reason) == "requires-fast-or-turbo",
             "EXACT reason");
     require(std::string(FixedSpecRound::resolve(false, Name::fast, false).reason) == "unset", "unset reason");
+    // The MoE regime table: where the packed image wins at the configured lanes the round stays off.
+    static_assert(!FixedSpecRound::resolve(true, Name::fast, false, false).active, "packed regime declines");
+    static_assert(FixedSpecRound::resolve(true, Name::fast, false, true).active);
+    require(std::string(FixedSpecRound::resolve(true, Name::fast, false, false).reason) == "moe-regime-packed",
+            "regime reason");
+    require(std::string(FixedSpecRound::resolve(true, Name::fast, true, false).reason) == "hip-priced-wide-round-slower",
+            "HIP reason first");
+}
+
+void regime() {
+    using Policy = strix::serve::ResidentArithmeticPolicy;
+    (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
+    set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
+    // Speculation regime (RTX PRO measured): grouped at one lane and from 32 lanes, packed at 2-16.
+    require(Policy::fixed_round_grouped_regime(1U), "regime grouped at one lane");
+    require(!Policy::fixed_round_grouped_regime(8U) && !Policy::fixed_round_grouped_regime(16U),
+            "regime packed at 8 and 16 lanes");
+    require(Policy::fixed_round_grouped_regime(32U) && Policy::fixed_round_grouped_regime(64U),
+            "regime grouped from 32 lanes");
+    set_env("STRIX_CUDA_FAST_GROUPED_MOE", "1");
+    require(Policy::fixed_round_grouped_regime(8U), "explicit grouped 1 keeps the round at 8 lanes");
+    set_env("STRIX_CUDA_FAST_GROUPED_MOE", "0");
+    require(!Policy::fixed_round_grouped_regime(64U), "explicit grouped 0 declines the round");
+    set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
+    std::ostringstream out;
+    (void)FixedSpecRound::bind(true, Name::fast, false, &out, Policy::fixed_round_grouped_regime(8U));
+    require(contains(out.str(), "strix-fixed-round/v2 state=off reason=moe-regime-packed") && !FixedSpecRound::active(),
+            "C8 receipt: the round stays off");
+    (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
 }
 
 void receipts() {
     std::ostringstream out;
     (void)FixedSpecRound::bind(true, Name::fast, false, &out);
     const auto on = out.str();
-    require(contains(on, "strix-fixed-round/v1 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
-                         "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant\n"), "on receipt");
+    require(contains(on, "strix-fixed-round/v2 state=on reason=none backend=cuda tier=fast depth=7 lane_rows=8 "
+                         "implies=wide-verify,cuda-fast-grouped-moe,draft-replay,full-depth-grant,"
+                         "resident-decode-step,fixed-a16-head\n"), "on receipt");
     std::ostringstream hip;
     (void)FixedSpecRound::bind(true, Name::fast, true, &hip);
     require(contains(hip.str(), "state=off reason=hip-priced-wide-round-slower backend=hip") &&
@@ -130,6 +160,7 @@ int main() {
     resolution();
     receipts();
     implied_defaults();
+    regime();
     if (failures != 0) {
         std::fprintf(stderr, "fixed_spec_round_tests: %d failure(s)\n", failures);
         return 1;

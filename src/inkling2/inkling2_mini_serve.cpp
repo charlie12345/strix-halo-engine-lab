@@ -136,14 +136,19 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.weight_options.tier.backend = resolved.backend;
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
-    out.decode_step = serve::ResidentDecodeStepPlan::resolve(*out.weight_options.tier.profile,
-        resolved.backend == "cuda", out.weight_options.tier.env);
-    const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
-        return variant.id == kMiniPackedVariant;
-    });
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
     const unsigned configured_lanes =
         out.slots != 0U ? out.slots : std::min(explicit_rows.value_or(kMiniServeLaneRows), out.context);
+    // STRIX_SERVE_FIXED_ROUND: bound with the backend fact and the MoE regime at the configured lanes BEFORE the step
+    // plan, whose defaults it composes (CUDA wide verify needs the step and a fixed head); receipt when set.
+    const auto requested_tier = *out.weight_options.tier.profile;
+    const bool fixed_round_regime = serve::ResidentArithmeticPolicy::fixed_round_grouped_regime(configured_lanes);
+    (void)serve::FixedSpecRound::bind(requested_tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
+    out.decode_step = serve::ResidentDecodeStepPlan::resolve(requested_tier, resolved.backend == "cuda",
+        out.weight_options.tier.env, serve::FixedSpecRound::implied(requested_tier));
+    const bool named_packed = std::ranges::any_of(out.weight_options.tier.variants, [](const auto& variant) {
+        return variant.id == kMiniPackedVariant;
+    });
     if (decode_by_slots && !out.packed_decode_flag && !out.grouped_decode_flag && !named_packed) {
         out.packed_decode_flag =
             out.decode_step.packed_decode(mini_packed_decode_for_slots(resolved.backend == "hip", configured_lanes));
@@ -157,8 +162,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
-    // STRIX_SERVE_FIXED_ROUND: bound with the backend fact before any switch it implies is read (receipt when set).
-    (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr);
+    // A resolution that moved the tier re-binds the round for the resolved tier (its step defaults stay as resolved).
+    if (out.tier != requested_tier)
+        (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     out.sp4_batch_requested = serve::live_sp4_batch_requested(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");
@@ -194,6 +200,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.hip_register_moe && resolved.backend != "hip")
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
+    out.block_scaled_moe_column = out.block_scaled_moe_decode && mini_block_scaled_moe_from_column(resolution);
     if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");

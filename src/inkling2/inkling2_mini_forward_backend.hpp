@@ -52,6 +52,9 @@
 #include "inkling2_mini_moe_hip.hpp"
 #include "moe_core/hip_grouped_round_receipt.hpp"
 #else
+#include "attn_core/prepared_gqa_residual.hpp"
+#include "cuda/core/mix_cuda_read_norm.cuh"
+#include "exec/cuda_decode_residual_fusion.hpp"
 #include "serve/resident_attention_split.hpp"
 #include "inkling2_mini_attention_cuda.hpp"
 #include "cuda/core/dense/controller_block_cuda.hpp"
@@ -904,7 +907,7 @@ public:
         check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
-#if defined(__HIPCC__)
+    // The readout + layer-input RMS of a pass-0 site as one launch (both backends: residual_read_norm_enabled admits).
     bool try_layer_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                              std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                              LayerVisit visit, MessagePath first_path) {
@@ -926,7 +929,6 @@ public:
         return try_residual_read_norm(blocks, current, "attn_res.output_query",
                                       std::span(&raw, 1U), std::span(&normalized, 1U), std::span(&gain, 1U));
     }
-#endif
 
     void capture_message_bank(const std::array<MiniConstRows, 2>& bank,
                               const std::array<MiniMutableRows, 2>& normalized) {
@@ -1053,6 +1055,28 @@ private:
         check(*result);
         return true;
     }
+#else
+    // Decode rows of any count (a cohort step, a verify window): the CUDA body runs one block per row, so a row's bits
+    // do not depend on the live width. A prefill chunk keeps its split chain.
+    bool residual_read_norm_enabled(MiniConstRows current) const {
+        namespace fusion = exec::cuda_decode_fusion;
+        return fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                                !current.empty() && current.size() % kHiddenWidth == 0U &&
+                                    current.size() / kHiddenWidth <= core::residual_mix::kTransitionMaxRows);
+    }
+
+    bool try_residual_read_norm(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
+                                std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
+                                std::span<const std::uint16_t* const> gains) {
+        const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
+        // The epsilons of launch_mini_residual_read and enqueue_mini_cuda_rmsnorm.
+        const auto result = core::residual_mix::try_launch_residual_read_norm(
+            blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniCudaRmsEpsilon,
+            stream_, rows);
+        if (!result) return false;
+        check(*result);
+        return true;
+    }
 #endif
 
     // Key / value convolution tape of a staged append (bound only for verify windows), or none.
@@ -1129,6 +1153,22 @@ public:
         check(*status);
         return true;
     }
+
+    // The lane post convolution with the residual add in its epilogue (one launch instead of two), decode cohorts only.
+    template <class Groups>
+    bool try_convolve_add_lanes(LayerVisit visit, MiniConvolutionStream path, MiniConstRows input,
+                                const Groups& groups, MiniMutableRows convolution, MiniConstRows residual,
+                                MiniMutableRows sum, bool convolution_first, bool round_sum) {
+        namespace fusion = exec::cuda_decode_fusion;
+        if (!fusion::admitted(fusion::enabled(), chunk_kind_ == serve::ResidentAppendKind::prefill,
+                              static_cast<bool>(programs_.active_cohort_lanes()))) return false;
+        if (residual.size() != input.size() || sum.size() != input.size())
+            throw std::invalid_argument("Inkling 2 Mini: incompatible lane residual rows");
+        convolve_lanes(visit, path, input, groups, convolution,
+                       core::residual_mix::ordered_add(convolution.data(), residual.data(), sum.data(), sum.size(),
+                                                       convolution_first, round_sum));
+        return true;
+    }
 #endif
 
     // Lane mode: one post convolution launch over every lane; `history` is lane 0's visit history of this
@@ -1157,6 +1197,11 @@ public:
         check(attn_core::enqueue_prepared_gqa_post_convolution_lanes<MiniPreparedGqaShape>(
             detail::MiniPreparedHipBackend{{stream_}}, rows_of(input), weights, input.data(), lanes, output.data()));
 #else
+        if (add.output) {
+            check(attn_core::launch_prepared_gqa_post_convolution_lanes_add<MiniPreparedGqaShape>(
+                rows_of(input), weights, input.data(), lanes, output.data(), add, stream_));
+            return;
+        }
         check(enqueue_mini_cuda_post_convolution_lanes(rows_of(input), weights, input.data(), lanes, output.data(), stream_));
 #endif
     }

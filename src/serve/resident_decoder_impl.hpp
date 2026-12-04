@@ -907,7 +907,7 @@ void ResidentDecoder<Binding>::commit_slot_rows(std::span<const ::strix::session
         [&](AppendState& state, std::span<const std::uint32_t> kept) {
             (void)append(state, kept, kept.size() == 1U, {}, ResidentAppendKind::verify);
         }, [&](auto prefixes) {
-            return cheap_mixed_verify_ && enqueue_mixed_history_repair(prefixes);
+            return fused_history_repair_ && enqueue_mixed_history_repair(prefixes);
         });
 }
 

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 
 namespace strix::attn_core {
 
@@ -52,8 +53,39 @@ struct PreparedGqaCacheLanes {
     kv::Form form = kv::Form::bf16;
 };
 
+// The fused GQA prologue (clip, relative, K/V convolution, RMS and the KV append as one launch instead of 11-13 per
+// visit) keeps the separate leaves' bits. Default ON where it was measured (CUDA: ids equal EXACT and FAST at every
+// width, both orders); HIP keeps it opt-in until it has its own receipt. STRIX_SERVE_PREPARED_GQA_PROLOGUE=0 disables,
+// =1 enables (exact match); any other value keeps the backend default.
+#if defined(__HIPCC__)
+inline constexpr bool kPreparedGqaPrologueDefault = false;
+inline constexpr const char* kPreparedGqaPrologueBackend = "hip";
+#else
+inline constexpr bool kPreparedGqaPrologueDefault = true;
+inline constexpr const char* kPreparedGqaPrologueBackend = "cuda";
+#endif
+
+struct PreparedGqaPrologueSwitch {
+    bool on = false;
+    bool from_env = false;
+};
+
+[[nodiscard]] inline PreparedGqaPrologueSwitch prepared_gqa_prologue_resolve(const char* raw, bool default_on) {
+    const bool set = ::strix::detail::env_flag_matches(raw, "1", EnvFlagMatch::exact) ||
+                     ::strix::detail::env_flag_matches(raw, "0", EnvFlagMatch::exact);
+    return {envcfg::parse_flag(raw, default_on, EnvFlagMatch::exact), set};
+}
+
 inline bool prepared_gqa_prologue_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_PREPARED_GQA_PROLOGUE", false, EnvFlagMatch::exact);
+    static const bool enabled = [] {
+        constexpr const char* name = "STRIX_SERVE_PREPARED_GQA_PROLOGUE";
+        const char* raw = envcfg::lookup_unrecorded(name);
+        const auto resolved = prepared_gqa_prologue_resolve(raw, kPreparedGqaPrologueDefault);
+        envcfg::record(name, raw, resolved.on ? "1" : "0");
+        std::fprintf(stderr, "strix-gqa-prologue/v1 state=%s source=%s backend=%s class=exact\n",
+                     resolved.on ? "on" : "off", resolved.from_env ? "env" : "default", kPreparedGqaPrologueBackend);
+        return resolved.on;
+    }();
     return enabled;
 }
 

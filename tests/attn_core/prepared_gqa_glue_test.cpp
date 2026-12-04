@@ -157,6 +157,30 @@ void incumbent_count(bool projected_bias) {
     check(Plan::launches_saved(!projected_bias) == probe.stage_launches - Plan::kLaunches, "launches saved");
 }
 
+// STRIX_SERVE_PREPARED_GQA_PROLOGUE: exact "1"/"0" override, anything else keeps the backend default (CUDA on, HIP off).
+void prologue_switch() {
+    using ac::prepared_gqa_prologue_resolve;
+    for (const bool backend_default : {false, true}) {
+        const auto unset = prepared_gqa_prologue_resolve(nullptr, backend_default);
+        check(unset.on == backend_default && !unset.from_env, "unset keeps the backend default");
+        const auto empty = prepared_gqa_prologue_resolve("", backend_default);
+        check(empty.on == backend_default && !empty.from_env, "empty keeps the backend default");
+        const auto other = prepared_gqa_prologue_resolve("2", backend_default);
+        check(other.on == backend_default && !other.from_env, "a non-exact value keeps the backend default");
+        const auto prefixed = prepared_gqa_prologue_resolve("10", backend_default);
+        check(prefixed.on == backend_default && !prefixed.from_env, "exact match only");
+        const auto on = prepared_gqa_prologue_resolve("1", backend_default);
+        check(on.on && on.from_env, "1 enables");
+        const auto off = prepared_gqa_prologue_resolve("0", backend_default);
+        check(!off.on && off.from_env, "0 disables");
+    }
+#if defined(__HIPCC__)
+    check(!ac::kPreparedGqaPrologueDefault, "HIP keeps the prologue opt-in");
+#else
+    check(ac::kPreparedGqaPrologueDefault, "CUDA and host builds default the prologue on");
+#endif
+}
+
 void cache_window_geometry() {
     using ac::prepared_gqa_cache_window_admits;
     check(prepared_gqa_cache_window_admits(12U, true, 5U, 11U, 8U, false), "wrapped prefill with retained prefix");
@@ -234,6 +258,7 @@ int main() {
         plan_covers_every_block_once();
         standalone_kv();
         cache_window_geometry();
+        prologue_switch();
         grouped_prologue();
         for (const bool projected : {false, true}) incumbent_count(projected);
         for (const bool full : {false, true}) {

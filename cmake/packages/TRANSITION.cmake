@@ -56,3 +56,33 @@ if(TARGET strix_exec_cuda_decode_catalog)
         # Device execution is an operator task. Never register this binary with CTest.
     endif()
 endif()
+
+# CUDA cohort decode residual fusions (STRIX_CUDA_DECODE_RESIDUAL_FUSION): host-side switch, admission and binder.
+if(BUILD_TESTING)
+    add_executable(strix-residual-fusion-switch-tests tests/core/residual_fusion_switch_tests.cpp)
+    target_include_directories(strix-residual-fusion-switch-tests PRIVATE include src)
+    target_compile_features(strix-residual-fusion-switch-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-residual-fusion-switch-tests)
+    add_test(NAME residual_fusion_switch COMMAND strix-residual-fusion-switch-tests)
+    set_tests_properties(residual_fusion_switch PROPERTIES LABELS "cpu;plan" TIMEOUT 30)
+endif()
+
+# Device fixture: fused read + norm and lane conv + add vs the separate leaves, bitwise (operator task, not CTest).
+if(TARGET strix_cuda_core_kernels)
+    option(STRIX_RESIDUAL_FUSION_CUDA_FIXTURE "Build the sm_120a residual fusion fixture" OFF)
+    if(STRIX_RESIDUAL_FUSION_CUDA_FIXTURE)
+        add_executable(strix-residual-fusion-cuda-fixture tests/cuda_core/residual_fusion_cuda_fixture.cu)
+        target_include_directories(strix-residual-fusion-cuda-fixture PRIVATE include src)
+        target_link_libraries(strix-residual-fusion-cuda-fixture PRIVATE strix_cuda_core_kernels)
+        set_target_properties(strix-residual-fusion-cuda-fixture PROPERTIES
+            CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES 120a-real)
+        target_compile_options(strix-residual-fusion-cuda-fixture PRIVATE --fmad=false --prec-div=true --prec-sqrt=true
+            --ftz=false --expt-relaxed-constexpr)
+        if(MSVC)
+            target_compile_options(strix-residual-fusion-cuda-fixture PRIVATE -Xcompiler=/W4,/WX,/EHsc,/Zc:preprocessor,/utf-8)
+        else()
+            target_compile_options(strix-residual-fusion-cuda-fixture PRIVATE -Xcompiler=-Wall,-Wextra,-Wconversion,-Wshadow,-Werror)
+        endif()
+        # Device execution is an operator task. Never register this binary with CTest.
+    endif()
+endif()

@@ -57,7 +57,12 @@ inline MiniServeCohort make_mini_device_cohort(
     // Packed rows preserve the same arithmetic when a logical round is divided into different passes.
     const bool packed_decode =
         mini_served_packed_decode(kServeHip, opt.served_cli_route, opt.packed_decode_flag, opt.grouped_decode_flag);
-    if (opt.block_scaled_moe_decode && cold_layers != 0U)
+    // The TURBO column's block-scaled image declines without resident expert banks; an explicit request refuses.
+    const bool block_scaled_moe_decode = opt.block_scaled_moe_decode && !(opt.block_scaled_moe_column && cold_layers != 0U);
+    if (opt.block_scaled_moe_decode && !block_scaled_moe_decode)
+        profile::process_declines().record({"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "0", profile::DeclineOrigin::memory,
+            "", "the block-scaled MoE decode image requires resident expert banks"}, &std::cerr);
+    if (block_scaled_moe_decode && cold_layers != 0U)
         throw std::invalid_argument("block-scaled decode requires resident expert banks");
     const auto geometry = mini_serve_geometry(opt);
     const auto requested = geometry.slot_cap;
@@ -89,7 +94,7 @@ inline MiniServeCohort make_mini_device_cohort(
     const auto wide_verify = serve::WideVerifyPlan::from_env(opt.tier, {
         .packed_target = packed_decode, .stable_weights = cold_layers == 0U,
         .fixed_arithmetic = !arithmetic.width_trials, .dflash = drafters.block.enabled(),
-        .grouped_verify = wide_grouped_moe.includes_verify || opt.block_scaled_moe_decode, .slots = slot_cap},
+        .grouped_verify = wide_grouped_moe.includes_verify || block_scaled_moe_decode, .slots = slot_cap},
         step_limits.rows(row_limit), MiniResidentModel::model_id);
     if (mini_resident_sampling_tier(opt.tier))
         if (const auto warning = spec::missing_block_drafter_warning(drafters.block); !warning.empty())
@@ -264,7 +269,7 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_decode_step(opt.decode_step);
             decoder->set_resident_device_budget(slot_budget.device_limit);
             decoder->set_sampling_profile(opt.tier);
-            decoder->bind_mixed_verify_profile(opt.tier);
+            decoder->bind_mixed_verify_profile(opt.tier, static_cast<unsigned>(slot_cap));
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
             // The route and the startup receipt follow the decoder's decision, not the request.
@@ -321,7 +326,7 @@ inline MiniServeCohort make_mini_device_cohort(
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
-                                            opt.block_scaled_moe_decode);
+                                            block_scaled_moe_decode);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -337,7 +342,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 decoder->max_mixed_rows(), opt.context);
             attention_scan = attention.identity();
 #endif
-            decoder->bind_wide_verify(wide_verify, bound_grouped_moe.includes_verify || opt.block_scaled_moe_decode,
+            decoder->bind_wide_verify(wide_verify, bound_grouped_moe.includes_verify || block_scaled_moe_decode,
 #if defined(__HIPCC__)
                 false, arithmetic.fixed_fast && !arithmetic.width_trials
 #else
@@ -606,7 +611,7 @@ inline MiniServeCohort make_mini_device_cohort(
         opt.decode_step.report(std::cerr, {served_tensors, form, attention_scan, opt.experts_nvfp4 && experts
                 ? std::string_view(experts->value) : "checkpoint",
             serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
-            selected_kv.paged, tail, packed_decode, opt.block_scaled_moe_decode, wide_grouped_moe,
+            selected_kv.paged, tail, packed_decode, block_scaled_moe_decode, wide_grouped_moe,
             served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
     }
 #endif

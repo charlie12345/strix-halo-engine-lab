@@ -84,6 +84,48 @@ void width_classes() {
     CHECK(classes.width(5, 6) == 5U && classes.width(7, 6) == 0U);
 }
 
+// STRIX_SERVE_FIXED_ROUND composes the step (ResidentDecodeStepPlan::resolve `implied`): the unset control reads 1, the
+// step's W8A8 head defaults off and the model's fixed A16 tensor head ("1") is bound; explicit settings win; the plan
+// carries the CUDA wide-verify identity. Not implied, the unset control keeps the incumbent (no step).
+void resident_decode_step_fixed_round() {
+    using strix::profile::Name;
+    using strix::serve::ResidentDecodeStepPlan;
+    using strix::serve::ResidentDecodeStepSettings;
+    const ResidentDecodeStepSettings settings{"group", "block", "coda", "head", "attention", "draft", "pack", "split"};
+    const auto unset = [](const char*) -> const char* { return nullptr; };
+    CHECK(!ResidentDecodeStepPlan::resolve(Name::fast, true, unset).enabled);
+    CHECK(!ResidentDecodeStepPlan::resolve(Name::fast, true, unset, false).enabled);
+    CHECK(!ResidentDecodeStepPlan::resolve(Name::standard, true, unset, true).enabled);
+    CHECK(!ResidentDecodeStepPlan::resolve(Name::fast, false, unset, true).enabled);
+    const auto fast = ResidentDecodeStepPlan::resolve(Name::fast, true, unset, true);
+    CHECK(fast.enabled && fast.moe && fast.attention && fast.graphs && fast.draft && !fast.head && fast.fixed_round_head);
+    CHECK(fast.wide_verify_identity(true) && !fast.wide_verify_identity(false));
+    const auto env = fast.bind(unset, settings);
+    CHECK(std::string_view(env("head")) == "1" && std::string_view(env("group")) == "all");
+    CHECK(std::string_view(env("split")) == "1" && std::string_view(env("attention")) == "1");
+    const auto turbo = ResidentDecodeStepPlan::resolve(Name::turbo, true, unset, true);
+    CHECK(turbo.enabled && !turbo.head && turbo.fixed_round_head && turbo.block_scaled());
+    // An explicit control 0 wins over the round.
+    const auto off = [](const char* key) -> const char* {
+        return std::string_view(key) == strix::serve::kResidentDecodeStepControl ? "0" : nullptr;
+    };
+    CHECK(!ResidentDecodeStepPlan::resolve(Name::fast, true, off, true).enabled);
+    // An explicit step head keeps the step's own W8A8 head.
+    const auto step_head = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_RESIDENT_DECODE_STEP_HEAD" ? "1" : nullptr;
+    };
+    const auto own = ResidentDecodeStepPlan::resolve(Name::fast, true, step_head, true);
+    CHECK(own.enabled && own.head && !own.fixed_round_head);
+    CHECK(std::string_view(own.bind(step_head, settings)("head")) == "w8a8");
+    // An explicit model head value is left alone (no binding, no override).
+    const auto model_head = [](const char* key) -> const char* {
+        return std::string_view(key) == "head" ? "0" : nullptr;
+    };
+    const auto keep = ResidentDecodeStepPlan::resolve(Name::fast, true, model_head, true);
+    CHECK(keep.enabled && keep.fixed_round_head);
+    CHECK(std::string_view(keep.bind(model_head, settings)("head")) == "0");
+}
+
 void resident_decode_step() {
     using strix::profile::Name;
     using strix::serve::ResidentDecodeStepPlan;
@@ -483,6 +525,7 @@ void wide_mixed_graph_rows() {
 int main() {
     width_classes();
     resident_decode_step();
+    resident_decode_step_fixed_round();
     step_block();
     lane_resolution();
     width_policy();

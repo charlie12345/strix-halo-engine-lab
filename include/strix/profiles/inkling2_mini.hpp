@@ -23,6 +23,7 @@
 
 #include <array>
 #include <cstdint>
+#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -385,7 +386,18 @@ inline constexpr std::string_view kMiniExpertsCodaIdentity = "nvfp4-coda-optimal
 inline constexpr std::string_view kMiniGroupedMoeStartupReceipt =
     "HIP gfx1151 grouped BF16 expert decode + sparse pretile (+ wide), served C1/C8/C32/C64 AB+BA "
     "(B2 / PWX): C1 +13..17 %, C8/C32/C64 +24/+21/+20 %, ids == W2; gate v2 FAST PASS 2,268 + 4,572 rows";
-inline constexpr std::array<profile::LadderRow, 3> kMiniStartupLadder{{
+// TURBO cell of the block-scaled MoE decode image (kMiniBlockScaledMoeDecode = 1, grouped-nvfp4-mxfp8-expert-decode),
+// a CUDA startup-scope row (main decision 2026-12-03 "CUDA block-scaled MoE decode -> TURBO default"); the row states
+// the lowest arm (C64, 1.116x) with 3 % noise. HIP never matches it (the TURBO cell stays FAST's there).
+inline constexpr std::string_view kMiniBlockScaledTurboReceipt =
+    "PROVISIONAL (gate v2 TURBO pending). Served timing RTX PRO 6000 sm_120, spec ON, 256 tokens, --slots=C, TURBO zero "
+    "flags vs TURBO + STRIX_INK_MOE_BLOCK_SCALED_DECODE=1, order T SB | SB T (2026-12-04 18:58): C1 92.0 -> 118.2 "
+    "(+28.4 %), C8 279.1 -> 338.9 (+21.4 %), C32 511.8 -> 591.0 (+15.5 %), C64 661.9 -> 738.6 (+11.6 %) tok/s; every "
+    "block-scaled run above every incumbent run; ids stable per arm across both orders.";
+inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
+    {.lever = kMiniBlockScaledMoeDecode, .value = "1", .tier = profile::Name::turbo, .device = "",
+     .speedup = 1.116, .noise = 0.03, .receipt = kMiniBlockScaledTurboReceipt,
+     .identity = lowprec::kBlockScaledDecodeIdentity, .startup_backends = "cuda"},
     {.lever = kMiniWideGroupedMoe, .value = "1", .device = "gfx1151",
      .speedup = 1.13, .noise = 0.03, .receipt = kMiniGroupedMoeStartupReceipt,
      .identity = lowprec::kHipGroupedBf16DecodeIdentity, .startup_backends = "hip"},
@@ -610,10 +622,12 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
      .source = "HIP affine group-16 expert banks; requires Gate v2 and served performance receipts",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
     {.name = kMiniBlockScaledMoeDecode, .env = "STRIX_INK_MOE_BLOCK_SCALED_DECODE", .option = "",
-     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
+     .value = {"", "", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "SM120 grouped NVFP4 and MXFP8 decode and verify; awaits gate v2 and workload receipts",
-     .omit_builtin_fingerprint = true,
+     .source = "SM120 grouped NVFP4 and MXFP8 decode and verify. TURBO column provisional (main decision 2026-12-03, "
+               "kMiniBlockScaledTurboReceipt): CUDA SM120 binds it, HIP declines with a receipt, =0 turns it off; "
+               "FAST stays an explicit opt-in; gate v2 TURBO pending",
+     .provisional = {false, false, false, true}, .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
     serve::kSp4BatchDenseLever,
@@ -810,13 +824,41 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
     return entry && entry->value == "wmma" && mini_wide_grouped_moe(tier);
 }
 
+// The block-scaled MoE decode image runs from the TURBO column (provisional) or an explicit
+// STRIX_INK_MOE_BLOCK_SCALED_DECODE=1. An explicit setting keeps its refusals (EXACT, HIP); the column default declines
+// on HIP with a strix-decline receipt and runs the tier below (TURBO = FAST MoE image there).
+[[nodiscard]] inline bool mini_block_scaled_moe_from_column(const profile::Resolution& tier) {
+    const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
+    return entry && entry->value == "1" &&
+           (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
+}
+
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {
     const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
     if (!entry || entry->value == "0") return false;
     if (entry->value != "1" || (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo))
         throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1 requires --profile fast or turbo");
-    if (backend == "hip")
-        throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires CUDA SM120");
+    const bool column = mini_block_scaled_moe_from_column(tier);
+    if (backend == "hip") {
+        if (!column) throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires CUDA SM120");
+        profile::process_declines().record({std::string(kMiniBlockScaledMoeDecode), "1", "0",
+            profile::DeclineOrigin::backend, "", "the block-scaled MoE decode image requires CUDA SM120"}, &std::cerr);
+        return false;
+    }
+    if (column) {
+        // An explicit decode MoE override (grouped decode image, route prune) wins over the column default.
+        const auto explicit_on = [&tier](std::string_view name) {
+            const auto* other = tier.find(name);
+            return other && other->value != "0" && !other->value.empty() &&
+                   (other->status == profile::Status::explicit_env || other->status == profile::Status::explicit_cli);
+        };
+        if (explicit_on(kMiniWideGroupedMoe) || explicit_on(kMiniRoutePrune)) {
+            profile::process_declines().record({std::string(kMiniBlockScaledMoeDecode), "1", "0",
+                profile::DeclineOrigin::conflict, "", "an explicit decode MoE override (grouped image or route prune) is set"},
+                &std::cerr);
+            return false;
+        }
+    }
     return true;
 }
 

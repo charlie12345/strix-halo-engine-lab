@@ -2,6 +2,7 @@
 
 #include "core/residual_mix.hpp"
 #include "core/short_convolution.hpp"
+#include "core/short_convolution_lanes_residual.hpp"
 #include "strix/exec/route_counters.hpp"
 
 namespace strix::core::causal_conv {
@@ -18,11 +19,6 @@ __global__ __launch_bounds__(LaunchPlan::threads) void convolve_add_kernel(
         // element through both stores.
         add(channel);
     }
-}
-
-template <bool RoundConv, class Ops, class History, class Add>
-__global__ void convolve_lanes_add_kernel(ShortConvolution plan, LaneArgs<History> args, Add add) {
-    convolve_lane_rows<false, RoundConv, false, Ops>(plan, args, 0U, add);
 }
 
 }  // namespace detail
@@ -51,29 +47,6 @@ hipError_t launch_with_residual(const ShortConvolution& plan, const Args& args, 
     return status;
 }
 
-// Each lane (or the head of a taped window) owns both operations on the
-// same element. Padding still writes its transient rows, as in the split
-// chain. Input, weights, history and tape are disjoint from residual and
-// sum. The two add operands are disjoint. Sum may exactly alias either.
-template <bool RoundConv, class Ops = IncumbentOps, class History>
-hipError_t launch_lanes_with_residual(const ShortConvolution& plan, const LaneArgs<History>& args,
-                                      residual_mix::AddArgs add, hipStream_t stream) {
-    if (!valid_lanes(plan, args) || plan.dynamic_groups != 0U || !add.lhs || !add.rhs || !add.output ||
-        (add.lhs == args.output) == (add.rhs == args.output) ||
-        add.elements / args.lanes != plan.channels || add.elements % args.lanes != 0U ||
-        args.input == add.output) return hipErrorInvalidValue;
-    const Args shape{args.lanes, args.input, args.static_weights, nullptr, nullptr, args.output};
-    const dim3 grid(launch_plan(plan, shape).channel_blocks, args.lanes);
-    if (add.round_bf16) {
-        const residual_mix::detail::AddRound tail{add.lhs, add.rhs, add.output};
-        detail::convolve_lanes_add_kernel<RoundConv, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(plan, args, tail);
-    } else {
-        const pointwise::Add tail{add.lhs, add.rhs, add.output};
-        detail::convolve_lanes_add_kernel<RoundConv, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(plan, args, tail);
-    }
-    const auto status = hipGetLastError();
-    if (status == hipSuccess) exec::record_fusion_site(exec::FusionSite::lane_conv_add);
-    return status;
-}
+// launch_lanes_with_residual: core/short_convolution_lanes_residual.hpp (the same body on every backend).
 
 }  // namespace strix::core::causal_conv

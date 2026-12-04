@@ -124,7 +124,11 @@ CUDA FAST/TURBO: every lane drafts 7 tokens every round, the cohort verifies lan
 bucket ladder (up to 512 rows) through replayed programs, and the successor draft runs in the same chained program.
 It makes `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` and `STRIX_SERVE_SPECULATIVE_REPLAY` default to
 `1` (an explicit `0` or `1` of any of them still wins) and grants the full depth instead of pricing each round.
-EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v1 state=... reason=...`. The verify
+CUDA admits the wide verify only with the resident decode step and a fixed tensor head, so the switch also makes
+`STRIX_RESIDENT_DECODE_STEP=1` the default, with the step's own W8A8 head off and the model's fixed A16 tensor head
+on (explicit values win). It follows the CUDA FAST MoE regime table at the configured lanes: where the packed image
+wins (2-16 lanes today) it stays off with reason `moe-regime-packed`.
+EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v2 state=... reason=...`. The verify
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 

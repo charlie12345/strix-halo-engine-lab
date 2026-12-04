@@ -751,7 +751,15 @@ public:
     }
     [[nodiscard]] serve::CohortVerifyWork mixed_slot_work() const noexcept { return mixed_slot_work_; }
 
-    void bind_mixed_verify_profile(profile::Name tier) { cheap_mixed_verify_ = cheap_mixed_verify(tier); }
+    // `lanes`: the configured slot count (startup configuration, never the live width).
+    void bind_mixed_verify_profile(profile::Name tier, unsigned lanes = 1U) {
+        cheap_mixed_verify_ = cheap_mixed_verify(tier);
+        const auto repair = resolve_fused_history_repair(tier, lanes);
+        fused_history_repair_ = repair.on;
+        std::fprintf(stderr, "strix-history-repair/v2 model=%s fused=%u origin=%s lanes=%u cheap_mixed_verify=%u\n",
+                     Model::short_name, unsigned{fused_history_repair_}, repair.origin, lanes,
+                     unsigned{cheap_mixed_verify_});
+    }
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,
                          std::span<std::uint32_t> top, bool reads_scores = false,
                          std::span<const std::span<const std::uint32_t>> stops = {}, std::span<std::uint32_t> keep = {}) {
@@ -3336,6 +3344,7 @@ private:
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
     bool cheap_mixed_verify_ = false;
+    bool fused_history_repair_ = false;
     bool mixed_history_repair_unavailable_ = false;
     std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;
     std::optional<device::native::Buffer<serve::RepairTapedHistory>> mixed_repair_device_;

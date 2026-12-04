@@ -7,8 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <string>
-
 namespace strix::serve {
 
 // STRIX_SERVE_STEP_BUDGET=N: one aggregated step-budget line every N cohort steps (0 = off, the default).
@@ -16,6 +16,16 @@ namespace strix::serve {
 inline std::uint32_t step_budget_steps() {
     static const std::uint32_t steps = envcfg::number<std::uint32_t>("STRIX_SERVE_STEP_BUDGET", 0U, 0U, 1000000U);
     return steps;
+}
+
+// STRIX_SERVE_STEP_BUDGET_GRAPH=1 (exact, default off; only with STRIX_SERVE_STEP_BUDGET): the stage marks issued while
+// a step graph is captured become timing event-record nodes of that graph (CUDA; HIP keeps skipping them), so the
+// budget line also splits the replayed device time by stage (dev.g.*). Event nodes carry no arithmetic: the ids are
+// unchanged; the ~250 extra nodes of a marked step cost device time, so compare it with an unmarked run.
+inline bool step_budget_graph_marks() {
+    static const bool on = step_budget_steps() != 0U &&
+                           envcfg::flag("STRIX_SERVE_STEP_BUDGET_GRAPH", false, EnvFlagMatch::exact);
+    return on;
 }
 
 // Device stages of one cohort step. The interval from a mark to the next mark is charged to the first mark's stage.
@@ -30,8 +40,28 @@ struct StepBudgetDevice {
     std::array<double, static_cast<std::size_t>(StepStage::count)> ms{};
     std::uint64_t steps = 0, marks = 0, skipped_capture = 0, dropped_steps = 0, overflow = 0;
     std::int64_t mark_host_ns = 0;  // host time spent recording marks (the clock's own cost)
+    // Replays of marked graphs (STRIX_SERVE_STEP_BUDGET_GRAPH): ms by stage inside the graph (`graph` = launch to the
+    // first in-graph mark), resolved replays, replays overwritten by a later replay of the same graph before they were
+    // read, and in-graph marks that could not be captured (pool empty, overflow, backend without external records).
+    std::array<double, static_cast<std::size_t>(StepStage::count)> graph_ms{};
+    std::uint64_t graph_replays = 0, graph_overwritten = 0, graph_unmarked = 0;
 };
 
+// Charges one resolved replay of a marked graph. `stages` are the in-graph marks in capture order; `gaps` has
+// stages.size() + 1 entries: [0] the launch mark to the first in-graph mark, [i] (1 <= i < n) mark i-1 to mark i, [n]
+// the last in-graph mark to the mark after the launch. A negative gap (unavailable) is not charged. The interval from
+// a mark to the next is charged to the first mark's stage, as outside graphs.
+inline void charge_graph_replay(StepBudgetDevice& device, std::span<const StepStage> stages,
+                                std::span<const float> gaps) noexcept {
+    if (stages.empty() || gaps.size() != stages.size() + 1U) return;
+    const auto charge = [&](StepStage stage, float ms) {
+        if (ms >= 0.0F) device.graph_ms[static_cast<std::size_t>(stage)] += static_cast<double>(ms);
+    };
+    charge(StepStage::graph, gaps[0]);
+    for (std::size_t i = 1; i < stages.size(); ++i) charge(stages[i - 1U], gaps[i]);
+    charge(stages.back(), gaps[stages.size()]);
+    ++device.graph_replays;
+}
 // Host intervals (ns sums) of the steps of one bucket.
 struct StepBudgetBucket {
     enum Part : unsigned {
@@ -165,6 +195,17 @@ public:
             static_cast<unsigned long long>(d.skipped_capture), static_cast<unsigned long long>(d.dropped_steps),
             static_cast<unsigned long long>(d.overflow));
         out += buf;
+        if (d.graph_replays != 0U || d.graph_overwritten != 0U || d.graph_unmarked != 0U) {
+            for (std::size_t s = 0; s < d.graph_ms.size(); ++s) {
+                std::snprintf(buf, sizeof buf, " dev.g.%s_us=%.1f", step_stage_names[s],
+                    d.steps ? d.graph_ms[s] * 1000.0 / static_cast<double>(d.steps) : 0.0);
+                out += buf;
+            }
+            std::snprintf(buf, sizeof buf, " dev.g.replays=%llu dev.g.overwritten=%llu dev.g.unmarked=%llu",
+                static_cast<unsigned long long>(d.graph_replays), static_cast<unsigned long long>(d.graph_overwritten),
+                static_cast<unsigned long long>(d.graph_unmarked));
+            out += buf;
+        }
         return out;
     }
 

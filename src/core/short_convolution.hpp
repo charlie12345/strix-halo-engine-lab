@@ -593,13 +593,17 @@ inline bool valid_lanes(const ShortConvolution& plan, const LaneArgs<History>& a
            (plan.dynamic_groups == 0) == (args.dynamic_weights == nullptr) && args.input != args.output;
 }
 
+// Grid (channel blocks, lanes) of the lane launches. It lives in this backend header so the SDK-free lane callers
+// (short_convolution_lanes_residual.hpp) name no launch type.
+inline dim3 lanes_grid(unsigned channel_blocks, unsigned lanes) { return dim3(channel_blocks, lanes); }
+
 // One launch for every lane: grid (channel blocks, lanes).
 template <bool RoundOutput, bool RoundInput = false, class Ops = IncumbentOps, class History>
 inline pointwise::Status launch_lanes(const ShortConvolution& plan, const LaneArgs<History>& args,
                                       pointwise::Stream stream) {
     if (!valid_lanes(plan, args)) return pointwise::invalid;
-    const dim3 grid(static_cast<unsigned>(std::min((plan.channels - 1) / LaunchPlan::threads + 1, LaunchPlan::grid_limit)),
-                    args.lanes);
+    const auto grid = lanes_grid(
+        static_cast<unsigned>(std::min((plan.channels - 1) / LaunchPlan::threads + 1, LaunchPlan::grid_limit)), args.lanes);
     const std::size_t group_width = plan.dynamic_groups == 0 ? 0 : plan.channels / plan.dynamic_groups;
     if (plan.dynamic_groups != 0) {
         detail::convolve_lanes<true, RoundOutput, RoundInput, Ops><<<grid, LaunchPlan::threads, 0, stream>>>(

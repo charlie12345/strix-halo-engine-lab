@@ -98,6 +98,14 @@ struct ResidentArithmeticPolicy {
                (mode == CudaFixedGroupedMode::regime && cuda_fixed_grouped_wins(regime));
     }
 
+    // The MoE fact STRIX_SERVE_FIXED_ROUND binds with (FixedSpecRound::bind, before the round is active): the switch's
+    // own text, else the speculation regime at the configured lanes (the round always speculates). The round is then
+    // active only where the grouped image wins, so its implied `on` above never overrides a packed regime.
+    [[nodiscard]] static bool fixed_round_grouped_regime(unsigned configured_lanes) {
+        const auto mode = cuda_fixed_grouped_mode(envcfg::text(cuda_fixed_grouped_control));
+        return cuda_fixed_grouped_requested(mode, {.speculation = true, .lanes = configured_lanes});
+    }
+
     // The decode-step qualification plan reads only the explicit switch (its plan binds `all` or `0` itself).
     [[nodiscard]] static bool cuda_fixed_grouped_forced() {
         return cuda_fixed_grouped_mode() == CudaFixedGroupedMode::on;

@@ -687,6 +687,52 @@ void test_selectorless_batch_scores() {
            "selector scores or a completed unary copy use edge storage");
 }
 
+// A fixed-width pass pads with lanes that borrow the first live lane's slot
+// at position 0. Their block store must leave that lane's ring untouched,
+// even when the live lane's own block maps to the same ring slots.
+void test_padded_lanes_keep_live_ring() {
+    using strix::spec::RoundDraftNext;
+    constexpr unsigned block = 8U, width = 4U, slots = 24U;
+    const auto digest = [](const std::array<std::uint16_t, slots * width>& ring) {
+        std::uint64_t h = 1469598103934665603ULL;
+        for (const auto v : ring) h = (h ^ v) * 1099511628211ULL;
+        return h;
+    };
+    for (const unsigned frontier : {3U, 30U}) {
+        RoundDraftNext live{};
+        live.context.anchor = 7U;
+        live.context.frontier = frontier;
+        live.frontier.ready = true;
+        live.frontier.depth = 7U;
+        live.slot = 2U;
+        RoundDraftNext pad{};
+        pad.slot = live.slot;
+        const std::array inputs{round_lane_input(live, true, true), round_lane_input(pad, true, false),
+                                round_lane_input(live, false, true)};
+        expect(inputs[0].count == 7U && inputs[0].store_rows >= block, "live lane drafts and stores its block");
+        expect(inputs[1].count == 0U && inputs[1].store_rows == 0U && inputs[1].slot == live.slot,
+               "padded lane borrows the slot but neither drafts nor stores");
+        expect(inputs[2].count == 7U && inputs[2].store_rows == ~0U, "an unpadded pass stores every lane");
+
+        std::array<float, 2U * block * width> rows{};
+        for (std::size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<float>(i < block * width ? 1 + i : 1000 + i);
+        std::array<std::uint16_t, slots * width> ring_k{}, ring_v{};
+        unsigned failure = 0U;
+        const auto store = [&](unsigned lane, const unsigned* live_rows) {
+            const auto position = inputs[lane].position;
+            run(block * width, StoreIndirectKv{rows.data() + lane * block * width, rows.data() + lane * block * width,
+                ring_k.data(), ring_v.data(), &position, live_rows, width, slots, &failure});
+        };
+        store(0U, &inputs[0].store_rows);
+        const auto live_digest = digest(ring_k);
+        store(1U, &inputs[1].store_rows);
+        expect(failure == 0U && digest(ring_k) == live_digest && digest(ring_v) == live_digest,
+               "padded store leaves the live lane's ring digest unchanged");
+        store(1U, nullptr);
+        expect(digest(ring_k) != live_digest, "an unmasked padded store would overwrite the live ring");
+    }
+}
+
 void test_replay_reads_current_lane_metadata() {
     using namespace strix::attn::lanes;
     using namespace strix::serve;
@@ -767,6 +813,95 @@ void test_replay_reads_current_lane_metadata() {
            "continuation publishes the slot even when the frontier cannot advance");
 }
 
+// Draft replay pads live lanes to a rung of the verify-row ladder; the cache
+// bounded to the (rung, depth) ladder never answers key-capacity.
+void test_replay_lane_ladder() {
+    using namespace strix::serve;
+    static_assert(replay_lane_rung(0U, 32U) == 0U && replay_lane_rung(33U, 32U) == 0U);
+    static_assert(replay_lane_rung(1U, 32U) == 1U && replay_lane_rung(3U, 32U) == 4U);
+    static_assert(replay_lane_rung(17U, 32U) == 32U && replay_lane_rung(33U, 64U) == 48U);
+    static_assert(replay_lane_rung(17U, 20U) == 20U && replay_lane_rung(20U, 20U) == 20U,
+                  "a non-ladder capacity is the top rung");
+    static_assert(replay_lane_rungs(32U) == 6U && replay_lane_rungs(20U) == 6U && replay_lane_rungs(64U) == 8U);
+    static_assert(replay_draft_ladder(32U, 7U) == 42U);
+    for (const unsigned capacity : {1U, 5U, 20U, 32U, 64U, 100U}) {
+        unsigned last = 0U;
+        for (unsigned live = 1U; live <= capacity; ++live) {
+            const auto rung = replay_lane_rung(live, capacity);
+            expect(rung >= live && rung <= capacity && rung >= last, "rung covers the live lanes, monotone, capped");
+            last = rung;
+        }
+    }
+
+    struct Fake {
+        bool installed = false;
+    };
+    constexpr unsigned capacity = 20U, depths = 7U;
+    SpeculativeReplayCache<StagedDraftReplayKey, Fake, kSpeculativeReplayLadderCeiling> cache;
+    cache.bound(replay_draft_ladder(capacity, depths));
+    cache.reset(1U);
+    unsigned recorded = 0U;
+    const auto submit = [&](unsigned live, unsigned depth) {
+        const StagedDraftReplayKey key{replay_lane_rung(live, capacity), depth, 2U};
+        return cache.submit(key, [&](Fake& graph) {
+            recorded += graph.installed ? 0U : 1U;
+            graph.installed = true;
+            return true;
+        });
+    };
+    // Two sweeps in opposite live order: every live count and depth.
+    for (unsigned sweep = 0U; sweep < 2U; ++sweep)
+        for (unsigned i = 0U; i < capacity; ++i)
+            for (unsigned depth = 1U; depth <= depths; ++depth) {
+                const auto live = sweep == 0U ? i + 1U : capacity - i;
+                const auto result = submit(live, depth);
+                expect(result != SpeculativeReplayResult::capacity, "a ladder key never misses on capacity");
+            }
+    const auto& counts = cache.counts();
+    expect(recorded == replay_draft_ladder(capacity, depths) && counts.capture == recorded,
+           "one capture per (rung, depth)");
+    expect(counts.replay == 2U * capacity * depths - recorded && counts.capacity == 0U, "everything else replays");
+    expect(cache.limit() == replay_draft_ladder(capacity, depths) && cache.size() == cache.limit(),
+           "the runtime limit is the ladder");
+    expect(cache.contains({replay_lane_rung(17U, capacity), 3U, 2U}) && !cache.contains({16U, 3U, 9U}),
+           "contains names captured keys only");
+    expect(cache.receipt_due() == (counts.submissions() % kSpeculativeReplayReceiptPeriod == 0U),
+           "receipt cadence follows the submission count");
+    cache.count_lanes(17U, 20U);
+    expect(cache.counts().live_lanes == 17U && cache.counts().padded_lanes == 20U, "lane receipt counts");
+    cache.bound(1U);
+    expect(cache.size() == 0U && submit(1U, 1U) == SpeculativeReplayResult::capture &&
+           submit(2U, 1U) == SpeculativeReplayResult::capacity, "an unbounded key stream still stops at the limit");
+
+    // A failed capture is retried once, then the key stays eager; a binding
+    // mismatch is counted (and a submission) without touching the cache.
+    SpeculativeReplayCache<StagedDraftReplayKey, Fake, kSpeculativeReplayLadderCeiling> retry;
+    retry.bound(8U);
+    unsigned attempts = 0U;
+    const StagedDraftReplayKey failing{4U, 2U, 2U};
+    const auto fail_first = [&](Fake& graph) {
+        graph.installed = ++attempts >= 2U;
+        return graph.installed;
+    };
+    expect(retry.submit(failing, fail_first) == SpeculativeReplayResult::capture_failed &&
+           retry.submit(failing, fail_first) == SpeculativeReplayResult::capture &&
+           retry.submit(failing, fail_first) == SpeculativeReplayResult::replay && attempts == 3U,
+           "one retry installs a capture that failed once");
+    const StagedDraftReplayKey broken{8U, 2U, 2U};
+    const auto never = [&](Fake&) { ++attempts; return false; };
+    attempts = 0U;
+    expect(retry.submit(broken, never) == SpeculativeReplayResult::capture_failed &&
+           retry.submit(broken, never) == SpeculativeReplayResult::capture_failed &&
+           retry.submit(broken, never) == SpeculativeReplayResult::unavailable && attempts == 2U,
+           "a key that fails twice stays eager without a third capture");
+    const auto same_rung = [](const StagedDraftReplayKey& a, const StagedDraftReplayKey& b) { return a.blocks == b.blocks; };
+    expect(retry.submit_bound({4U, 5U, 2U}, same_rung, fail_first) == SpeculativeReplayResult::binding_mismatch,
+           "another binding of a captured rung runs eagerly");
+    const auto& rc = retry.counts();
+    expect(rc.failed == 3U && rc.capture == 1U && rc.replay == 1U && rc.unavailable == 1U && rc.mismatch == 1U &&
+           rc.submissions() == 7U, "every result is counted once, mismatches included");
+}
+
 }  // namespace
 
 int main() {
@@ -784,6 +919,8 @@ int main() {
     test_batched_proposals();
     test_selectorless_batch_scores();
     test_replay_reads_current_lane_metadata();
+    test_padded_lanes_keep_live_ring();
+    test_replay_lane_ladder();
     if (failures) {
         std::fprintf(stderr, "spec_dflash_rows_tests: %d failures\n", failures);
         return 1;

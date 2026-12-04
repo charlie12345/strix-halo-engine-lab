@@ -249,11 +249,12 @@ void ResidentDecoder<Binding>::stage_mixed_slots(std::span<const ::strix::sessio
     if (!slot_windows_ || lanes.empty() || total != tokens.size() || top.size() != total ||
         total > max_mixed_round_rows())
         throw std::invalid_argument("invalid resident mixed verify");
-    if (reads_scores && (!mixed_slot_scores_supported() || total > max_mixed_score_rows()))
+    const bool wide_score_readers = !usable.empty() && !keep.empty() && !score_readers.empty();
+    if (reads_scores && !wide_score_readers && (!mixed_slot_scores_supported() || total > max_mixed_score_rows()))
         throw std::invalid_argument("resident mixed verify cannot retain score rows");
-    const bool resident_sampled = reads_scores && !usable.empty();
+    const bool resident_sampled = reads_scores && !usable.empty() && keep.empty();
     if ((!stops.empty() || !keep.empty()) &&
-        (stops.size() != lanes.size() || (!resident_sampled && (reads_scores || keep.size() != lanes.size()))))
+        (stops.size() != lanes.size() || (!resident_sampled && ((reads_scores && usable.empty()) || keep.size() != lanes.size()))))
         throw std::invalid_argument("resident mixed verify needs one stop set and prefix per lane");
     if (!usable.empty() && (!speculative_round_draft_ || usable.size() != lanes.size() ||
                             accepted.size() != tokens.size() || total > max_mixed_rows() ||
@@ -267,7 +268,7 @@ void ResidentDecoder<Binding>::stage_mixed_slots(std::span<const ::strix::sessio
 #endif
     mixed_score_windows_.clear();
     retained_mixed_scores_ = reads_scores && total > max_mixed_rows();
-    if (reads_scores && samples_windows_in_round()) {
+    if (reads_scores && (wide_score_readers || samples_windows_in_round())) {
         unsigned offset = 0U;
         for (std::size_t i = 0U; i < lanes.size(); ++i) {
             if (score_readers.empty() || score_readers[i] != 0U)
@@ -1597,7 +1598,8 @@ void ResidentDecoder<Binding>::prepare_banded_head() {
 }
 
 template <class Binding>
-void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits, bool tensor_batch) {
+void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits,
+                                                         bool tensor_batch) {
     if (try_project_batched_head(input, rows, logits)) return;
     const bool packed_head = tensor_head_preferred(rows);
     if (packed_head && (head_policy().fixed_int8() || tensor_batch || tensor_head_w8a8(rows) ||
@@ -1987,7 +1989,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 std::span<float> retained_scores, bool whole_round,
                 std::span<std::uint32_t> usable, std::span<std::uint32_t> accepted) {
     const bool resident = !usable.empty();
-    const bool resident_sampled = resident && reads_scores;
+    const bool resident_sampled = resident && reads_scores && keep.empty();
     const auto rows = static_cast<unsigned>(ids.size());
     static const bool trace_pass = envcfg::flag("STRIX_SERVE_STEP_TRACE", false);
     using Clock = std::chrono::steady_clock;
@@ -2046,15 +2048,21 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     const auto hidden = hidden_.span().first(embeddings.size());
     const auto score_storage = retained_scores.empty() ? logits_.span() : retained_scores;
     const auto logits = score_storage.first(std::size_t{rows} * kLogitPitch);
+    const auto requested_wide_bucket = resident && !resident_sampled && whole_round
+        ? wide_verify_plan().lane_bucket(static_cast<unsigned>(lanes.size())) : 0U;
+    auto wide_bucket = requested_wide_bucket;
+    const char* wide_fallback = "eager:round-setup";
+    if (wide_bucket != 0U && (!prefix || dense_policy_.graph_width(rows, wide_bucket) != wide_bucket)) {
+        decline_wide_verify(!prefix ? "prefix metadata unavailable" : "padding crosses the selected dense regime");
+        wide_fallback = !prefix ? "eager:prefix-metadata" : "eager:dense-regime";
+        wide_bucket = 0U;
+    }
 #if defined(__HIPCC__)
-    // The aggregate may exceed the solo verify width. Every query still
-    // needs the solo verify attention geometry.
-    constexpr auto width_kind = ResidentAppendKind::verify;
+    const auto width_kind = ResidentAppendKind::verify;
 #else
-    const auto width_kind = rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode;
+    const auto width_kind = rows <= kMaxVerifyRows || wide_bucket != 0U
+        ? ResidentAppendKind::verify : ResidentAppendKind::decode;
 #endif
-    // The CUDA FAST eager fallback also needs the solo verify query
-    // geometry. A graph may still use the same physical bucket as before.
     const auto kind = dense_policy_.arithmetic.mixed_kind(width_kind);
     pass_ids_.assign(ids.begin(), ids.end());
 #if defined(__HIPCC__)
@@ -2067,7 +2075,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             !(resident_batched_head_enabled() && head_policy().prefers_batched_bf16(rows)),
         reads_scores, rows, screen_ ? screen_->max_lanes() : 0U);
 #endif
-    const auto width = dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
+    const auto width = wide_bucket != 0U ? wide_bucket
+        : dense_policy_.graph_width(rows, mixed_program_width(lanes, rows, kind, resident));
     const auto calibration = ResidentLowBitShape::mixed_pass(lanes, rows, width);
     select_lowbit_cohort(groups_, calibration);
     const auto bucket = calibration.physical_rows;
@@ -2075,7 +2084,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     auto* graphs = width == 0U ? nullptr : &backend_.programs().mixed_graphs(mixed_verify_rows_);
     const auto captures_before = graphs ? graphs->instantiations() : 0U;
     bool graphed = false;
-    auto* draft = whole_round && prefix && (!reads_scores || resident_sampled) ? speculative_round_draft_ : nullptr;
+    auto* draft = whole_round && prefix && (!reads_scores || resident_sampled || requested_wide_bucket != 0U) ? speculative_round_draft_ : nullptr;
     ResidentRoundInputs sampled_inputs{};
     std::uint64_t draft_key = 0U;
     bool repair_tapes = false;
@@ -2091,13 +2100,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     constexpr bool host_fed_full_step = false;
 #endif
     bool speculative_ready = false;
+    bool round_foreground = false;
     bool optional_host_setup = false;
     if (admits_draft || host_fed_full_step) {
         const bool chain_candidate = admits_draft && resident && !resident_sampled && chained_speculative_round_enabled();
         try {
             if (chain_candidate && !speculative_round_graph_ && bucket <= exec::kCohortTableMaxRows)
                 speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
-                                                 live_cohort_tiles_.chained_spec_round);
+                                                 true);
             if (admits_draft && resident_sampled) {
                 if (bucket <= exec::kCohortTableMaxRows) {
                     if (!sampled_input_reply_) sampled_input_reply_.emplace(exec::kCohortTableMaxRows);
@@ -2108,7 +2118,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 using Phase = SpeculativeRoundGraph::Phase;
                 if (chain_candidate && speculative_round_graph_)
                     speculative_round_graph_->mark_phase(Phase::foreground_begin);
-                draft_key = draft->prepare(lanes, ids, resident);
+                draft_key = draft->prepare(lanes, ids, resident, wide_bucket / WideVerifyPlan::lane_rows);
+                if (wide_bucket != 0U && draft_key != 0U)
+                    round_foreground = !draft->resident_inputs().reuses_prepared;
                 if (chain_candidate && speculative_round_graph_)
                     speculative_round_graph_->mark_phase(Phase::foreground_end);
             }
@@ -2119,7 +2131,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                                                      live_cohort_tiles_.chained_spec_round,
                                                      decode_step_.async_output(decode_advance_enabled()));
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
-                if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes);
+                if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U);
                 speculative_ready = true;
             }
         } catch (const std::runtime_error& error) {
@@ -2155,19 +2167,19 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     Forward forward(backend_, workspace(nullptr, store_taps ? GroupTapCapture::cohort : GroupTapCapture::disabled));
     serve::SpeculativeRoundGraph::Submission speculative{};
     const auto output = [&](const exec::CohortTableRow* resident_table = nullptr, bool device_only = false,
-                            bool decide_prefix = true) {
-        // Batched head (mixed_graph): the mixed pass's picks are read as tokens only (the shared decoder accepts on
-        // ids), so every row picks through the lanes form of the EXACT screened head (one plane read for the pass,
-        // each row bitwise its one-row token, as decode_cohort) instead of one full BF16 head read per row.
-        if (lanes_screened) {
-            enqueue_screened_rows(hidden.data(), rows, greedy_, !device_only);
+                            bool decide_prefix = true, bool padded = false) {
+        const auto head_rows = padded ? wide_bucket : rows;
+        const auto head_input = padded ? hidden_.data() : hidden.data();
+        const auto head_scores = score_storage.first(std::size_t{head_rows} * kLogitPitch);
+        if (!padded && lanes_screened) {
+            enqueue_screened_rows(head_input, head_rows, greedy_, !device_only);
         } else {
 #if defined(__HIPCC__)
-            project_head_rows(hidden.data(), rows, logits);
+            project_head_rows(head_input, head_rows, head_scores);
 #else
-            project_cuda_cohort_scores(hidden.data(), rows, logits, true);
+            project_cuda_cohort_scores(head_input, head_rows, head_scores, true);
 #endif
-            greedy_.enqueue_rows(logits, rows, kLogitPitch, stream_.get(), !device_only);
+            greedy_.enqueue_rows(head_scores, head_rows, kLogitPitch, stream_.get(), !device_only);
         }
         if (prefix && decide_prefix && !resident_sampled)
             mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), resident_table);
@@ -2182,8 +2194,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         submitted_at = stamp();
         if (speculative_ready) {
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
-                draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
-                    run_mixed_program(forward, bucket, kind, cohort_width, table);
+                wide_bucket != 0U, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
+                    run_mixed_program(forward, bucket, kind, cohort_width, table, wide_bucket != 0U);
                 }, output);
             if (speculative.launched) {
                 greedy_.replayed(rows);
@@ -2193,6 +2205,17 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         }
         if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs, store_taps);
         if (!graphed) {
+            // Receipt (once per live row count and reason): the mixed round ran eagerly. no_width: no program width
+            // (mixed_program_width / graph_width gave 0); declined: the width cache refused (policy width, unstable
+            // layout or capture failure).
+            static std::array<bool, 2U * 129U> mixed_eager_seen{};
+            const unsigned reason = graphs ? 1U : 0U;
+            if (auto& seen = mixed_eager_seen[reason * 129U + std::min(rows, 128U)]; !seen) {
+                seen = true;
+                std::fprintf(stderr, "strix-mixed-graph/v1 rows=%u width=%u kind=%u lanes=%zu speculative=%d reason=%s\n",
+                             rows, static_cast<unsigned>(width), static_cast<unsigned>(kind), lanes.size(),
+                             speculative_ready ? 1 : 0, reason ? "declined" : "no_width");
+            }
             if (bucket != rows) select_lowbit_cohort(groups_, ResidentLowBitShape::mixed_pass(lanes, rows, 0U));
             forward.run_batch(groups_, rows, embeddings, hidden, [&] {
                 embed(pass_ids_, embeddings, rows, kind, rows);
@@ -2225,7 +2248,15 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     } else if (resident) {
         if (speculative.launched) {
             if (speculative.chained) {
-                speculative_round_graph_->read_chained_prefixes(lanes, top, accepted, keep, usable);
+                speculative_round_graph_->read_chained_prefixes(lanes, top, accepted, keep, usable, wide_bucket);
+                const bool prepared_miss = wide_bucket != 0U &&
+                    !std::ranges::equal(lanes, usable, {}, &::strix::session::SlotRows::rows);
+                mixed_slot_work_.round_foreground = round_foreground;
+                mixed_slot_work_.round_frontier_miss = prepared_miss;
+                if (speculative.wide_result) {
+                    draft->observe_wide_reply(top, keep, usable, stops);
+                    mixed_slot_work_.wide_result = speculative_replay_result(*speculative.wide_result);
+                }
                 mixed_slot_work_.round_device = speculative_round_graph_->phase_times();
                 mixed_slot_work_.round_readbacks = 1U;
                 mixed_slot_work_.round_draft_lanes = static_cast<unsigned>(draft->resident_inputs().next_lanes);
@@ -2237,7 +2268,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         } else {
             std::ranges::fill(keep, 1U);
             std::ranges::fill(usable, 1U);
-            if (draft_key != 0U) {
+            if (draft_key != 0U && requested_wide_bucket == 0U) {
                 resident_round_launch_failed_ = true;
                 profile::record_decline({"serve-resident-round-inputs", "on", "off", profile::DeclineOrigin::backend,
                     "model=" + std::string(Model::model_id), "target graph unavailable"}, std::cerr);
@@ -2256,11 +2287,13 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             offset += count;
         }
     }
-    if (lanes_screened) {
+    if (lanes_screened && !(speculative.chained && wide_bucket != 0U)) {
         pending_scores_ = {hidden.data(), rows, logits.data()};  // a score read projects from hidden_ (materialize)
         note_resident_head(ResidentHeadPath::screened, rows, 1U);
         ++mixed_screened_;
     }
+    if (requested_wide_bucket != 0U && !speculative.wide_result)
+        mixed_slot_work_.wide_result = wide_fallback;
     const auto physical_rows = graphed || speculative.launched ? bucket : rows;
     if (trace_pass) {
         std::fprintf(stderr,
@@ -2296,7 +2329,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     }
     ++mixed_passes_;
     if (graphed) mixed_slot_work_.h2d_bytes += std::size_t{width} * sizeof(exec::CohortTableRow);
-    mixed_slot_work_.d2h_bytes += (std::size_t{rows} + (speculative.chained ? 1U + 2U * lanes.size() : 0U)) *
+    const auto reply_rows = speculative.chained && wide_bucket != 0U ? wide_bucket : rows;
+    const auto reply_lanes = speculative.chained && wide_bucket != 0U ? wide_bucket / WideVerifyPlan::lane_rows : lanes.size();
+    mixed_slot_work_.d2h_bytes += (std::size_t{reply_rows} + (speculative.chained ? 1U + 2U * reply_lanes : 0U)) *
                                   sizeof(std::uint32_t);
     if (graphs && graphs->instantiations() != captures_before) ++mixed_slot_work_.captures;
     else if (graphed) ++mixed_slot_work_.replays;
@@ -2367,17 +2402,18 @@ bool ResidentDecoder<Binding>::enqueue_mixed_history_repair(
 }
 
 template <class Binding>
-bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes) {
+bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes,
+                                                                bool wide) {
     for (const auto& group : staged_groups_)
         if (!group.state->admits_resident_tape(group.chunk, group.history_checkpoint, group.kv_checkpoint))
             return false;
     const bool staged = stages_speculative_bucket();
-    if (staged) {
+    if (staged && !wide) {
         speculative_round_graph_->reserve_history();
         speculative_round_history_views_.resize(lanes.size());
     }
 #if defined(__HIPCC__)
-    else if (hip_full_step_graph_enabled()) {
+    else if (wide || hip_full_step_graph_enabled()) {
         // Paged rounds keep their existing per-slot repair if optional staging
         // cannot be reserved. A graph may still reuse the incumbent binding.
         speculative_round_history_views_.clear();
@@ -2390,11 +2426,16 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
         }
     }
     const bool stage_history_views = speculative_round_history_views_.size() == lanes.size();
+    if (wide && !stage_history_views) return false;
 #else
-    const bool stage_history_views = staged;
+    if (wide) {
+        speculative_round_graph_->reserve_history();
+        speculative_round_history_views_.resize(lanes.size());
+    }
+    const bool stage_history_views = staged || wide;
 #endif
     bool rebind = false;
-    if (!staged) {
+    if (!stages_speculative_bucket()) {
         rebind = speculative_round_history_slots_.size() != lanes.size() ||
             !std::ranges::equal(lanes, speculative_round_history_slots_, {}, &::strix::session::SlotRows::slot);
         if (rebind) {
@@ -2408,7 +2449,7 @@ bool ResidentDecoder<Binding>::prepare_speculative_histories(std::span<const ::s
         rebind |= bind_round_history(slot, *group.state, group.history_checkpoint);
         if (stage_history_views) speculative_round_history_views_[i] = speculative_round_histories_[slot].plan->view();
     }
-    if (rebind && !staged) ++speculative_round_history_epoch_;
+    if (rebind && !stages_speculative_bucket()) ++speculative_round_history_epoch_;
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include "strix/serve/cohort_session_cli.hpp"
 #include "strix/serve/cohort_passes.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/step_budget.hpp"
 #include "strix/session/checkpoint_io.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
 
@@ -345,8 +346,8 @@ void exercise_startup_owner() {
                   "owner retires the startup lane before preparing the first request");
         };
         sv::CohortSession session(queue, backend, config, std::move(hooks));
-        check(backend.startup_attempts == 0U && backend.releases == 0U,
-              "session construction does not use a device lane before the listener");
+        check(backend.startup_attempts == expected && backend.releases >= expected,
+              "session completes startup calibration before the listener");
         for (unsigned repeat = 0U; repeat < 2U; ++repeat) {
             const auto request = job({11U, 12U, 13U}, 1U);
             auto ticket = queue.submit(request);
@@ -1069,6 +1070,65 @@ void benchmark_steps() {
     }
 }
 
+// STRIX_SERVE_STEP_BUDGET aggregate: host intervals per bucket, inter-turn gap, wait hook only inside a step scope.
+void exercise_step_budget() {
+    sv::StepBudget budget(3U);
+    const auto row = [](std::int64_t t0, std::uint64_t prompt_rows) {
+        sv::CohortHostStep s;
+        s.turn_start = t0;
+        s.step_start = t0 + 100;
+        s.admission_end = t0 + 300;
+        s.proposal_start = t0 + 300;
+        s.proposal_end = t0 + 400;
+        s.plan_end = t0 + 450;
+        s.verify_start = t0 + 450;
+        s.first_submit = t0 + 500;
+        s.verify_end = t0 + 2500;
+        s.readback_ns = 1500;
+        s.decision_end = t0 + 2600;
+        s.commit_end = t0 + 2700;
+        s.output_start = t0 + 2700;
+        s.output_end = t0 + 2900;
+        s.step_end = t0 + 2950;
+        s.turn_end = t0 + 3000;
+        s.prompt_rows = prompt_rows;
+        s.rows = 64U;
+        s.lanes = 64U;
+        return s;
+    };
+    budget.add(row(1000, 0U));
+    budget.add(row(5000, 0U));
+    budget.add(row(9000, 0U));  // the third row flushes the window (every = 3)
+    check(budget.bucket(false).steps == 0U, "step budget: window cleared after its line");
+    budget.add(row(13000, 0U));
+    budget.add(row(17000, 8U));
+    const auto& d = budget.bucket(false);
+    const auto& p = budget.bucket(true);
+    using B = sv::StepBudgetBucket;
+    check(d.steps == 1U && p.steps == 1U, "step budget: prompt and decode steps in separate buckets");
+    check(d.ns[B::inter_turn] == 1000 && p.ns[B::inter_turn] == 1000, "step budget: gap from the previous turn end");
+    check(d.ns[B::submit_lead] == 50 && d.ns[B::verify_host] == 2000 && d.ns[B::wait] == 1500 &&
+          d.ns[B::output] == 200 && d.ns[B::finish] == 50 && d.ns[B::turn] == 3000, "step budget: host intervals");
+    const auto text = budget.line();
+    check(text.find("decode.verify_host_us=2.0") != std::string::npos && text.find("prompt.steps=1") != std::string::npos,
+          "step budget: line fields");
+    budget.idle_turn();
+    budget.flush();
+    budget.add(row(30000, 0U));
+    check(budget.bucket(false).ns[B::inter_turn] == 0, "step budget: an idle turn restarts the gap");
+    int idle = 0;
+    budget.hooks() = {&idle, [](void* c) { ++*static_cast<int*>(c); }, nullptr};
+    { const sv::CohortHostTimingScope::ReplyWait outside; }
+    {
+        const sv::StepBudget::Scope scope(&budget);
+        check(sv::StepBudget::active() == &budget && budget.step_id() == 1U, "step budget: scope names the step");
+        { const sv::CohortHostTimingScope::ReplyWait inside; }
+    }
+    { const sv::CohortHostTimingScope::ReplyWait after; }
+    check(idle == 1 && sv::StepBudget::active() == nullptr && sv::StepWaitHook::mark == nullptr,
+          "step budget: the wait hook runs only inside a step");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--bench-host-step") {
@@ -1090,6 +1150,7 @@ int main(int argc, char** argv) {
         exercise_group_capabilities();
         exercise_arrival_gather();
         exercise_compatibility();
+        exercise_step_budget();
         std::cout << "cohort session: concurrent streams, cancellation, reuse, stop and no-prefix policy PASS\n";
         return 0;
     } catch (const std::exception& error) {

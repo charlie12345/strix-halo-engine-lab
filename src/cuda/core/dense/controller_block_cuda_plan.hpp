@@ -8,6 +8,9 @@
 #include "core/controller_block_plan.hpp"
 #include "core/tall_bf16_plan.hpp"
 #include "strix/device/decode_geometry.hpp"
+#include "strix/exec/cohort_limits.hpp"
+
+#include <algorithm>
 
 namespace strix::cuda_core {
 
@@ -34,7 +37,21 @@ static_assert(kControllerDownSplits * core::controller_block::kRank <= kControll
 
 [[nodiscard]] inline bool controller_block_wide_admits(const core::controller_block::Args& a) noexcept {
     return a.message != nullptr && a.rows > core::controller_block::kMaxRows &&
-           core::controller_block::admits(a, kControllerWideMaxRows);
+           core::controller_block::admits(a, exec::kWideVerifyMaxRows);
+}
+
+// A panel uses the same row-local reductions and scratch layout as M128.
+[[nodiscard]] inline core::controller_block::Args controller_block_panel(
+    const core::controller_block::Args& args, unsigned first) noexcept {
+    auto panel = args;
+    panel.rows = std::min(kControllerWideMaxRows, args.rows - first);
+    const auto offset = std::size_t{first} * args.width;
+    panel.raw += offset;
+    panel.message += offset;
+    panel.output += offset;
+    panel.scratch += core::controller_block::scratch_elements_for(first, args.width);
+    panel.scratch_elements = core::controller_block::scratch_elements_for(panel.rows, args.width);
+    return panel;
 }
 
 [[nodiscard]] inline bool controller_block_admits(const core::controller_block::Args& a, bool wide) noexcept {

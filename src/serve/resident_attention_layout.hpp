@@ -60,6 +60,7 @@ inline bool step_attention_split_candidate(profile::Name tier, const profile::Lo
 struct ResidentCudaDecodeAttention {
     cuda_core::PreparedDecodeLanes layout;
     bool row_split;
+    unsigned workspace_rows = 128U;
 
     [[nodiscard]] constexpr std::string_view identity() const noexcept {
         if (row_split) return kResidentRowSplitIdentity;

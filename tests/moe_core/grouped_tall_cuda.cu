@@ -71,9 +71,10 @@ std::vector<T> to_host(const T* src, std::size_t n) {
 std::uint16_t bf16_bits(float v) { return strix::weight::scalar_float::bf16_encode(v); }
 
 // Schedules under test: the incumbent, the default resolution, explicit tall, and every instantiated form.
-enum class Arm { staged, automatic, tall, r128_s4, r128_s3, r128_w16, r64, r128_n4, r128_direct, r256 };
+// r16_pdl / r64_pdl: the same forms launched with a programmatic dependency (entry wait), run on created streams only.
+enum class Arm { staged, automatic, tall, r128_s4, r128_s3, r128_w16, r64, r128_n4, r128_direct, r256, r16, r16_pdl, r64_pdl };
 constexpr Arm kArms[] = {Arm::staged, Arm::automatic, Arm::tall, Arm::r128_s4, Arm::r128_s3, Arm::r128_w16, Arm::r64,
-                         Arm::r128_n4, Arm::r128_direct};
+                         Arm::r128_n4, Arm::r128_direct, Arm::r16};
 const char* arm_name(Arm a) {
     switch (a) {
     case Arm::staged: return "staged";
@@ -86,6 +87,9 @@ const char* arm_name(Arm a) {
     case Arm::r128_n4: return tall::name(tall::FormId::r128_n4_k32_s4);
     case Arm::r128_direct: return tall::name(tall::FormId::r128_k32_s4_direct);
     case Arm::r256: return tall::name(tall::FormId::r256_k32_s3);
+    case Arm::r16: return tall::name(tall::FormId::r16_k32_s6);
+    case Arm::r16_pdl: return "r16.k32.s6+pdl";
+    case Arm::r64_pdl: return "r64.k32.s4+pdl";
     }
     return "?";
 }
@@ -103,6 +107,9 @@ cudaError_t run(Arm arm, view::Args args, cudaStream_t stream) {
     case Arm::r128_n4: return tile::detail::launch_tall_form<F, tall::FormId::r128_n4_k32_s4>(args, stream);
     case Arm::r128_direct: return tile::detail::launch_tall_form<F, tall::FormId::r128_k32_s4_direct>(args, stream);
     case Arm::r256: return tile::detail::launch_tall_form<F, tall::FormId::r256_k32_s3>(args, stream);
+    case Arm::r16: return tile::detail::launch_tall_form<F, tall::FormId::r16_k32_s6>(args, stream);
+    case Arm::r16_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r16_k32_s6, true>(args, stream);
+    case Arm::r64_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r64_k32_s4, true>(args, stream);
     }
     return cudaErrorInvalidValue;
 }
@@ -324,6 +331,276 @@ void fixture_case(const Case& c, view::Decode decode, std::mt19937& rng) {
     CK(cudaFree(actual));
     CK(cudaFree(tile_count));
     CK(cudaFree(failure));
+}
+
+// ---- Narrow policy (tall::NarrowMode, r16_k32_s6): bits, ordered-vs-PDL in a poisoned captured graph, R8 timing ----
+// Visits of one-request verify windows: every expert holds 1..16 rows (Inkling R8: 12 experts with 2 rows, 40 with 1 =
+// 64 assignments; R1, R2 and R16 draws as well). The decode body (staged schedule at <= 16 rows) is the reference.
+
+__global__ void poison_words(std::uint32_t* p, std::size_t words) {
+    for (std::size_t i = blockIdx.x * std::size_t{blockDim.x} + threadIdx.x; i < words; i += std::size_t{gridDim.x} * blockDim.x)
+        p[i] = 0xffffffffU;  // BF16 / FP32 NaN in every lane
+}
+
+// Producer of the projection's input rows. It signals its dependents FIRST and then spins, so a PDL dependent launches while
+// the rows still hold the poison: only the dependent's entry wait makes it read the copied rows (seeded hazard).
+__global__ void slow_copy(const std::uint16_t* src, std::uint16_t* dst, std::size_t n, long long spin) {
+    strix::cuda_core::pdl_trigger();
+    if (threadIdx.x == 0U) {
+        const long long t0 = clock64();
+        while (clock64() - t0 < spin) {}
+    }
+    __syncthreads();
+    for (std::size_t i = blockIdx.x * std::size_t{blockDim.x} + threadIdx.x; i < n; i += std::size_t{gridDim.x} * blockDim.x)
+        dst[i] = src[i];
+}
+
+std::vector<unsigned> narrow_runs(unsigned rows) {
+    switch (rows) {
+    case 1U: return std::vector<unsigned>(8U, 1U);
+    case 2U: return {2U, 2U, 1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U, 1U};
+    case 8U: {
+        std::vector<unsigned> runs(12U, 2U);
+        runs.resize(52U, 1U);
+        return runs;
+    }
+    default: {  // 16 rows: 128 assignments, one expert at the 16-row ceiling
+        std::vector<unsigned> runs = {16U, 5U, 4U, 4U, 3U, 3U, 3U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U, 2U};
+        unsigned sum = std::accumulate(runs.begin(), runs.end(), 0U);
+        while (sum < 128U) { runs.push_back(1U); ++sum; }
+        return runs;
+    }
+    }
+}
+
+// One projection of a narrow visit: distinct weights per expert (sets x experts matrices, so a timing loop can rotate past
+// the L2), input rows in expert-major order, tiles bound to an output buffer.
+template <Format F>
+struct NarrowVisit {
+    using Operand = packed::PackedOperand<F>;
+    unsigned inputs, outputs, rows, experts, sets;
+    std::vector<unsigned> runs;
+    std::size_t w_codes, w_scales;
+    std::uint8_t *codes = nullptr, *scales = nullptr;
+    std::uint16_t *pristine = nullptr, *input = nullptr;
+    float* output = nullptr;
+    view::TileRows* tiles = nullptr;  // sets x experts descriptors
+    unsigned max_rows = 0;
+
+    NarrowVisit(unsigned k, unsigned n, std::vector<unsigned> r, unsigned weight_sets, std::mt19937& rng)
+        : inputs(k), outputs(n), rows(std::accumulate(r.begin(), r.end(), 0U)), experts(static_cast<unsigned>(r.size())),
+          sets(weight_sets), runs(std::move(r)) {
+        w_codes = std::size_t{outputs} * inputs / (Operand::kNvfp4 ? 2U : 1U);
+        w_scales = std::size_t{outputs} * inputs / Operand::kBlockColumns;
+        const std::size_t matrices = std::size_t{experts} * sets;
+        std::vector<std::uint8_t> h_codes(w_codes * matrices), h_scales(w_scales * matrices);
+        for (auto& code : h_codes) {
+            const auto bits = static_cast<std::uint8_t>(rng() & 0xffU);
+            code = !Operand::kNvfp4 && (bits & 0x7fU) == 0x7fU ? static_cast<std::uint8_t>(bits - 1U) : bits;
+        }
+        for (auto& scale : h_scales) {
+            const auto v = rng() % 1000U;
+            if constexpr (Operand::kNvfp4)
+                scale = static_cast<std::uint8_t>(v < 3U ? 0x00U : v < 6U ? 0x7eU : v < 8U ? 0x7fU : 0x28U + rng() % 24U);
+            else
+                scale = static_cast<std::uint8_t>(v < 4U ? 0x7fU : 120U + rng() % 14U);
+        }
+        std::vector<std::uint16_t> h_input(std::size_t{rows} * inputs);
+        for (auto& in : h_input) {
+            const auto v = rng() % 4000U;
+            float x = static_cast<float>(static_cast<int>(rng() % 4097U) - 2048) / 1024.0F;
+            if (v == 0U) x = -0.0F;
+            else if (v == 1U) x = 1.0e-39F;
+            else if (v == 2U) x = std::numeric_limits<float>::quiet_NaN();
+            in = bf16_bits(x);
+        }
+        codes = device_buffer<std::uint8_t>(h_codes.size());
+        scales = device_buffer<std::uint8_t>(h_scales.size());
+        pristine = device_buffer<std::uint16_t>(h_input.size());
+        input = device_buffer<std::uint16_t>(h_input.size());
+        output = device_buffer<float>(std::size_t{rows} * outputs);
+        tiles = device_buffer<view::TileRows>(matrices);
+        to_device(codes, h_codes);
+        to_device(scales, h_scales);
+        to_device(pristine, h_input);
+        to_device(input, h_input);
+        std::vector<view::TileRows> host;
+        for (unsigned s = 0; s < sets; ++s) {
+            unsigned first = 0;
+            for (unsigned e = 0; e < experts; ++e) {
+                const std::size_t m = std::size_t{s} * experts + e;
+                const packed::PackedMatrix w{codes + w_codes * m, scales + w_scales * m, outputs, inputs, 0.375F,
+                                             packed::RowOrder::contiguous};
+                host.push_back({w, input + std::size_t{first} * inputs, output + std::size_t{first} * outputs, inputs,
+                                outputs, runs[e]});
+                max_rows = std::max(max_rows, runs[e]);
+                first += runs[e];
+            }
+        }
+        to_device(tiles, host);
+    }
+    ~NarrowVisit() {
+        for (void* p : {static_cast<void*>(codes), static_cast<void*>(scales), static_cast<void*>(pristine),
+                        static_cast<void*>(input), static_cast<void*>(output), static_cast<void*>(tiles)})
+            CK(cudaFree(p));
+    }
+    view::Args args(unsigned set, view::Decode decode) const {
+        view::Args a{tiles + std::size_t{set} * experts, experts, inputs, outputs, nullptr, nullptr, max_rows};
+        a.decode = decode;
+        return a;
+    }
+    std::size_t out_elems() const { return std::size_t{rows} * outputs; }
+    std::size_t weight_bytes() const { return std::size_t{experts} * (w_codes + w_scales); }
+};
+
+template <Format F>
+std::vector<float> narrow_run(NarrowVisit<F>& v, Arm arm, view::Decode decode, cudaStream_t stream) {
+    poison_words<<<64, 256, 0, stream>>>(reinterpret_cast<std::uint32_t*>(v.output), v.out_elems());
+    CK(cudaGetLastError());
+    CK(run<F>(arm, v.args(0U, decode), stream));
+    CK(cudaStreamSynchronize(stream));
+    return to_host(v.output, v.out_elems());
+}
+
+bool narrow_same(const std::vector<float>& a, const std::vector<float>& b, const char* label) {
+    if (a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0) return true;
+    std::size_t i = 0;
+    while (i < a.size() && std::memcmp(&a[i], &b[i], sizeof(float)) == 0) ++i;
+    std::printf("FAIL %s: first difference at element %zu (%a vs %a)\n", label, i, static_cast<double>(a[i]),
+                static_cast<double>(b[i]));
+    return false;
+}
+
+// Bits of every narrow arm against the decode body, R1 / R2 / R8 / R16, Inkling gate-up and down shapes.
+template <Format F>
+void narrow_bits(std::mt19937& rng, cudaStream_t stream) {
+    for (const unsigned r : {1U, 2U, 8U, 16U}) {
+        for (const auto [k, n] : {std::pair{2304U, 2304U}, std::pair{1152U, 2304U}}) {
+            NarrowVisit<F> v(k, n, narrow_runs(r), 1U, rng);
+            for (const auto decode : {view::Decode::reference, view::Decode::shift}) {
+                if (F != Format::nvfp4 && decode == view::Decode::shift) continue;
+                const auto ref = narrow_run(v, Arm::staged, decode, stream);
+                for (const Arm arm : {Arm::r16, Arm::r16_pdl, Arm::tall, Arm::r64_pdl}) {
+                    char label[160];
+                    std::snprintf(label, sizeof label, "narrow %s R%u K=%u N=%u %s arm %s vs decode body",
+                                  F == Format::nvfp4 ? "nvfp4" : "mxfp8", r, k, n,
+                                  decode == view::Decode::shift ? "shift" : "reference", arm_name(arm));
+                    if (!narrow_same(ref, narrow_run(v, arm, decode, stream), label)) ++failures;
+                }
+            }
+        }
+    }
+}
+
+// Ordered vs PDL in a captured graph with poisoned scratch: graph = poison(input rows, output) -> slow producer (copies the
+// pristine rows into the input rows, triggering its dependents first) -> projection (PDL arm) ; replayed twice, each replay's
+// output memcmp against the ordered stream run. R8 binds r16 (narrow), R64 (one expert, 64 rows) binds r64.
+template <Format F>
+void pdl_replay(std::mt19937& rng, cudaStream_t stream) {
+    struct Shape { unsigned rows; std::vector<unsigned> runs; Arm ordered, pdl; };
+    const Shape shapes[] = {{8U, narrow_runs(8U), Arm::r16, Arm::r16_pdl},
+                            {64U, std::vector<unsigned>{64U, 33U, 17U, 9U, 1U}, Arm::r64, Arm::r64_pdl}};
+    for (const auto& s : shapes) {
+        NarrowVisit<F> v(2304U, 2304U, s.runs, 1U, rng);
+        const auto ref = narrow_run(v, s.ordered, view::Decode::reference, stream);
+        const std::size_t in_words = std::size_t{v.rows} * v.inputs / 2U;
+        cudaGraph_t graph{};
+        cudaGraphExec_t exec{};
+        CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        poison_words<<<64, 256, 0, stream>>>(reinterpret_cast<std::uint32_t*>(v.input), in_words);
+        poison_words<<<64, 256, 0, stream>>>(reinterpret_cast<std::uint32_t*>(v.output), v.out_elems());
+        slow_copy<<<32, 256, 0, stream>>>(v.pristine, v.input, std::size_t{v.rows} * v.inputs, 2000000LL);
+        CK(run<F>(s.pdl, v.args(0U, view::Decode::reference), stream));
+        CK(cudaStreamEndCapture(stream, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, 0));
+        for (unsigned replay = 0; replay < 2U; ++replay) {
+            CK(cudaGraphLaunch(exec, stream));
+            CK(cudaStreamSynchronize(stream));
+            char label[160];
+            std::snprintf(label, sizeof label, "pdl replay %s R%u arm %s replay %u vs ordered %s",
+                          F == Format::nvfp4 ? "nvfp4" : "mxfp8", s.rows, arm_name(s.pdl), replay, arm_name(s.ordered));
+            if (!narrow_same(ref, to_host(v.output, v.out_elems()), label)) ++failures;
+        }
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+        std::printf("pdl-replay %s R%u %s: %s\n", F == Format::nvfp4 ? "nvfp4" : "mxfp8", s.rows, arm_name(s.pdl),
+                    failures == 0 ? "EQUAL" : "DIFFER");
+    }
+}
+
+void narrow_fixture() {
+    std::mt19937 rng(0x16a0U);
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    narrow_bits<Format::nvfp4>(rng, stream);
+    narrow_bits<Format::mxfp8>(rng, stream);
+    pdl_replay<Format::nvfp4>(rng, stream);
+    pdl_replay<Format::mxfp8>(rng, stream);
+    CK(cudaStreamDestroy(stream));
+}
+
+// R8 visit timing (no model): gate-up 2304 -> 2304 then down 1152 -> 2304, 52 live experts; three weight sets rotate so
+// each visit streams its weights from DRAM (3 x 233 MB > L2). Graph of `visits` visits per arm, replayed `reps` times;
+// us per visit and weight GB/s. Arms alternate A B B A to cancel drift. Cases (narrow_bench): NVFP4 shift = the served
+// decode (moe_cuda.hpp), NVFP4 reference, MXFP8 (r16 holds 52.7 KB shared: one CTA per SM).
+template <Format F>
+void narrow_bench_format(unsigned reps, view::Decode decode) {
+    std::mt19937 rng(0x8b8U);
+    cudaStream_t stream{};
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    constexpr unsigned kSets = 3U, kVisits = 24U;
+    NarrowVisit<F> gate(2304U, 2304U, narrow_runs(8U), kSets, rng);
+    NarrowVisit<F> down(1152U, 2304U, narrow_runs(8U), kSets, rng);
+    const double bytes = static_cast<double>(gate.weight_bytes() + down.weight_bytes());
+    const Arm arms[] = {Arm::staged, Arm::tall, Arm::r16, Arm::r16_pdl};
+    cudaGraphExec_t execs[4]{};
+    for (unsigned a = 0; a < 4U; ++a) {
+        cudaGraph_t graph{};
+        CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (unsigned i = 0; i < kVisits; ++i) {
+            CK(run<F>(arms[a], gate.args(i % kSets, decode), stream));
+            CK(run<F>(arms[a], down.args(i % kSets, decode), stream));
+        }
+        CK(cudaStreamEndCapture(stream, &graph));
+        CK(cudaGraphInstantiate(&execs[a], graph, 0));
+        CK(cudaGraphDestroy(graph));
+        CK(cudaGraphLaunch(execs[a], stream));  // warm-up (smem ceilings, first-touch)
+    }
+    CK(cudaStreamSynchronize(stream));
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    double total[4]{};
+    for (unsigned rep = 0; rep < reps; ++rep) {
+        for (const unsigned order : {0U, 1U}) {
+            for (unsigned j = 0; j < 4U; ++j) {
+                const unsigned a = order == 0U ? j : 3U - j;
+                CK(cudaEventRecord(e0, stream));
+                CK(cudaGraphLaunch(execs[a], stream));
+                CK(cudaEventRecord(e1, stream));
+                CK(cudaEventSynchronize(e1));
+                float ms = 0.0F;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                total[a] += static_cast<double>(ms);
+            }
+        }
+    }
+    for (unsigned a = 0; a < 4U; ++a) {
+        const double us = total[a] * 1000.0 / (2.0 * reps * kVisits);
+        std::printf("narrow-bench R8 %s %s arm=%s us_per_visit=%.1f weight_GBps=%.0f (gate-up+down, 52 experts, %.1f MB)\n",
+                    F == Format::nvfp4 ? "nvfp4" : "mxfp8", decode == view::Decode::shift ? "shift" : "reference",
+                    arm_name(arms[a]), us, bytes / (us * 1.0e3), bytes / 1.0e6);
+        CK(cudaGraphExecDestroy(execs[a]));
+    }
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+    CK(cudaStreamDestroy(stream));
+}
+
+void narrow_bench(unsigned reps) {
+    narrow_bench_format<Format::nvfp4>(reps, view::Decode::shift);  // the served incumbent: the abort rule reads this case
+    narrow_bench_format<Format::nvfp4>(reps, view::Decode::reference);
+    narrow_bench_format<Format::mxfp8>(reps, view::Decode::reference);
 }
 
 void fixture() {
@@ -779,6 +1056,17 @@ int main(int argc, char** argv) {
             for (const bool skew : {false, true}) csr_case(rows, skew, argc > 2 && std::strcmp(argv[2], "--bench") == 0);
         return failures != 0 ? 1 : 0;
     }
+    // Narrow policy: bits (R1/R2/R8/R16 vs the decode body), ordered-vs-PDL poisoned graph replay (R8 r16, R64 r64), and the
+    // R8 visit timing (--narrow-bench [reps], default 20).
+    if (argc > 1 && std::strcmp(argv[1], "--narrow") == 0) {
+        narrow_fixture();
+        std::printf("grouped_tall_cuda --narrow: %s (%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
+        return failures != 0 ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--narrow-bench") == 0) {
+        narrow_bench(argc > 2 ? static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)) : 20U);
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--prefill-conv") == 0) {
         for (const unsigned rows : {2U, 128U, 400U, 4096U}) {
             post_convolution_case(rows, true, false, false);
@@ -793,7 +1081,7 @@ int main(int argc, char** argv) {
         std::printf("grouped_tall_cuda: FAIL (%d)\n", failures);
         return 1;
     }
-    std::printf("grouped_tall_cuda: PASS (7 tall forms + automatic, 128-row and wide cut = staged bitwise; nvfp4 ref/shift, "
+    std::printf("grouped_tall_cuda: PASS (8 tall forms + automatic, 128-row and wide cut = staged bitwise; nvfp4 ref/shift, "
                 "mxfp8; K 32..2304; runs 1..300; tile count, failure word; opt-in shared %d B)\n", optin);
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
         std::vector<unsigned> tokens;

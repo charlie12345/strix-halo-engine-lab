@@ -69,6 +69,13 @@ struct ResidentDecodeStepPlan {
     bool async{};
     bool draft{};
 
+    // Wide verification needs every width-dependent route fixed. The head is
+    // fixed either by the step's own W8A8 binding or by a separately bound
+    // fixed tensor head (W8A8 or A16: one arithmetic for any row count).
+    [[nodiscard]] constexpr bool wide_verify_identity(bool fixed_tensor_head = false) const noexcept {
+        return enabled && moe && (head || fixed_tensor_head) && attention && graphs && draft;
+    }
+
     [[nodiscard]] constexpr bool block_scaled() const noexcept { return moe && turbo; }
     [[nodiscard]] constexpr bool packed_decode(bool incumbent) const noexcept { return incumbent || moe; }
 
@@ -163,7 +170,7 @@ struct ResidentDecodeStepPlan {
             }
             return "unknown"sv;
         };
-        constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv};
+        constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv, "17..512"sv};
         const auto grouped = members.grouped_moe.min_rows == 0U ? "off"sv : members.grouped_moe.identity();
         const auto& tensors = members.tensors;
         const auto head_id = tensors.head == lowprec::TensorWeight::int8_row &&

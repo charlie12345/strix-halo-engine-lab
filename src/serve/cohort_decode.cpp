@@ -10,9 +10,11 @@
 #include "strix/spec/greedy_prefix.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/serve/forward_graphs.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/speculative_replay.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/lane/propose_round.hpp"
@@ -68,9 +70,29 @@ struct RoundWorkCalibration {
 };
 
 constexpr std::uint32_t max_round_work_width = 64U, max_calibration_depth = 7U, round_price_samples = 2U;
+constexpr unsigned wide_price_samples = 4U, wide_foreground_samples = 2U;
+// Back-to-back alone window passes before one wide round (bounds the decode lanes' wait; the rest goes next step).
+constexpr std::size_t kWideWindowPassesMax = 16U;
+constexpr std::array wide_context_ends{128U, 512U, 2048U};
+// Class 0 seeds short enough that four plain/foreground/steady sweeps fit
+// before the generated context leaves the class (16 + 16 warm + 4 x 18 < 128).
+constexpr std::array wide_context_seeds{16U, 256U, 1024U};
+
+// Won wide K rounds between two plain re-measurement rounds. The ids gate
+// sets 2 to alternate K and plain on every bucket (startup receipt).
+unsigned wide_plain_refresh_rounds() {
+    static const auto rounds = envcfg::number<unsigned>("STRIX_SERVE_WIDE_PLAIN_REFRESH",
+        WideLivePrice::default_refresh_period, 2U, 1U << 20U);
+    return rounds;
+}
+
+std::size_t wide_context_class(std::uint64_t position) {
+    return static_cast<std::size_t>(std::ranges::upper_bound(wide_context_ends, position) - wide_context_ends.begin());
+}
 
 struct StartupWorkPrices {
     double plain_ms = 0.0;
+    unsigned plain_rows = 0U, plain_passes = 0U;
     std::vector<RoundWorkQuote> drafts;
 };
 
@@ -88,14 +110,22 @@ struct StartupRoundTrial {
     std::uint32_t width, depth = 0U;
     StartupRoundSample sample;
     bool work_pricing = false;
+    bool wide_ready = false;
 };
 
-StartupWorkTable read_startup_work_prices(const CostTableCache& cache, std::span<const std::uint32_t> widths) {
+StartupWorkTable read_startup_work_prices(const CostTableCache& cache, std::span<const std::uint32_t> widths,
+                                          WideVerifyPlan wide) {
     const auto saved = CostTableCache::read_file(cache.file(), cache.key());
     if (saved.status != CostTableLoad::loaded) return {};
     StartupWorkTable table;
+    // Wide tables also carry "f." entries: the same round entered from a
+    // plain round, where every lane drafts in the foreground.
+    std::map<std::pair<std::uint32_t, std::uint32_t>, double> foreground;
     for (const auto& [name, price] : saved.entries) {
-        if (!name.starts_with("r.") || price.samples < round_price_samples) return {};
+        const bool foreground_entry = wide.rows != 0U && name.starts_with("f.");
+        if ((!foreground_entry && !name.starts_with("r.")) ||
+            price.samples < (foreground_entry ? wide_foreground_samples
+                             : wide.rows != 0U ? wide_price_samples : round_price_samples)) return {};
         std::string_view fields(name);
         fields.remove_prefix(2U);
         std::array<std::uint32_t, 4> shape{};
@@ -113,16 +143,32 @@ StartupWorkTable read_startup_work_prices(const CostTableCache& cache, std::span
         const auto [width, depth, rows, passes] = shape;
         if (std::ranges::find(widths, width) == widths.end() || depth > max_calibration_depth ||
             rows < width * (depth + 1U) || passes == 0U || passes > width) return {};
-        auto& band = table[width];
+        const auto bucket = wide.lane_bucket(width);
+        if (wide.rows != 0U && (bucket == 0U || (depth != 0U && (rows != bucket || passes != 1U)))) return {};
+        if (foreground_entry) {
+            if (depth == 0U || !(price.ms > 0.0) || !foreground.emplace(std::pair{bucket, depth}, price.ms).second)
+                return {};
+            continue;
+        }
+        auto& band = table[bucket != 0U ? bucket : width];
         if (depth == 0U) {
             if (band.plain_ms != 0.0) return {};
             band.plain_ms = price.ms;
+            band.plain_rows = rows;
+            band.plain_passes = passes;
         } else {
             if (std::ranges::find(band.drafts, depth, &RoundWorkQuote::depth) != band.drafts.end()) return {};
-            band.drafts.push_back({depth, rows, passes, price.ms});
+            band.drafts.push_back({depth, rows, passes, price.ms, 0.0});
         }
     }
     if (std::ranges::any_of(table, [](const auto& entry) { return entry.second.plain_ms == 0.0; })) return {};
+    if (wide.rows != 0U && (table.size() != widths.size() || foreground.size() != table.size() ||
+        std::ranges::any_of(table, [](const auto& entry) { return entry.second.drafts.size() != 1U; }))) return {};
+    for (const auto& [shape, ms] : foreground) {
+        const auto band = table.find(shape.first);
+        if (band == table.end() || band->second.drafts.front().depth != shape.second) return {};
+        band->second.drafts.front().foreground_ms = ms;
+    }
     return table;
 }
 
@@ -433,6 +479,9 @@ struct CohortDecoder::Lane {
     bool first_due = false;           // whole prompt restored: the first id is due from the restored last row
     bool prefill_deferred_for_gap = false;
     bool riding = false;              // the prompt is served inside decode forwards (CohortConfig::forward_prompts)
+    bool wide_warm = false;           // the last decode turn left a prepared wide block (no foreground draft next)
+    bool windowed = false;            // the prompt is served as kept verify windows (CohortConfig::mixed_windows)
+    bool window_decided = false;      // the route was chosen at the lane's first step (never revisited)
     std::uint64_t prefix_checked_at = 0U;
     bool home_read = false;           // the shared KV home saw the lane's prompt boundary (CohortLaneHome::prompt_read)
     // CohortConfig::burst_prefix_rows: the shared boundary a waiting request restores (0 = none) and whether the lane
@@ -551,10 +600,13 @@ struct CohortDecoder::StepScratch {
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
     bool round_work_pricing = false;
-    bool pending_round_work = false;
-    bool pending_depth_table = true;  // the scalar startup depth table is still to publish
+    bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
+    bool pending_depth_table = true;
     std::map<std::pair<std::uint32_t, std::size_t>, spec::MeasuredRoundDepth> startup_costs;
+    WideVerifyPlan wide_verify;
     StartupWorkTable startup_work_prices;
+    std::array<StartupWorkTable, wide_context_ends.size()> wide_work_prices;
+    std::map<std::pair<std::size_t, std::uint32_t>, WideLivePrice> wide_live;
     std::size_t startup_work_context = 0U;
     struct PreparedDecode {
         CohortGroup group;
@@ -596,6 +648,13 @@ struct CohortDecoder::StepScratch {
     std::vector<Lane*> run;
     std::vector<char> ride;              // per lane: its prompt rides in this step's decode forward
     std::vector<CohortPrompt> riders;    // the prompt pieces of this step's decode forward
+    struct Windows {                     // prompt windows of this step (CohortConfig::mixed_windows)
+        std::vector<MixedWindowCandidate> candidates, sorted;
+        std::vector<MixedWindowGrant> grants;
+        std::vector<CohortGroup> groups;
+        std::vector<std::uint32_t> tokens, top, keep, terminal;
+        std::vector<Lane*> failed;
+    } windows;
     std::vector<Lane*> rider_run;        // their lanes
     // The current bank stays readable through decision while the GPU callback fills the next one.
     std::vector<std::array<PreparedDecode, 2>> lookahead;
@@ -865,6 +924,25 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
                          "decode_fixed_ms=%.6g decode_lane_ms=%.6g\n", c->prefill.a_ms, c->prefill.b_ms, c->prefill.member_ms,
                          c->decode_fixed_ms, c->decode_lane_ms);
     }
+    // the engine's one-pass burst data, or the A/B switch; one load-time identity line (the burst's widest pass)
+    config_.burst_one_pass =
+        env_number<unsigned>("STRIX_SERVE_BURST_ONE_PASS", config_.burst_one_pass ? 1U : 0U, 0U, 1U) != 0U;
+    {
+        const auto widened = group_policy.widened_for_burst(group);
+        // Rolling prefill owns admission (the one-pass branch requires !rolling): the lever is inert, say so.
+        const bool certified = group_policy.groups() && group.members >= 2U && group.max_members_per_pass >= 2U &&
+            group.max_rows_per_pass >= 2U && n >= 2U && !config_.rolling_prefill;
+        const auto members = certified ? std::min<std::uint64_t>({group.members, widened.max_members, n}) : 1U;
+        const auto rows = certified ? std::min<std::uint64_t>(group.rows, widened.max_rows) : 0U;
+        std::fprintf(stderr, "strix-burst-one-pass/v1 on=%u members=%llu rows=%llu reason=%s\n",
+                     static_cast<unsigned>(config_.burst_one_pass && certified), static_cast<unsigned long long>(members),
+                     static_cast<unsigned long long>(rows),
+                     !config_.burst_one_pass ? "off" : config_.rolling_prefill ? "rolling-prefill"
+                     : !group_policy.groups() ? "policy-solo" : n < 2U ? "one-slot"
+                     : group.members < 2U ? (group.reason ? group.reason : "backend-has-no-group-pass")
+                     : !certified ? "no-one-pass-capacity" : "certified-one-pass");
+        if (!certified) config_.burst_one_pass = false;
+    }
     // the engine's burst prefix sharing data, or the A/B switch (0 = off; rows otherwise); scheduling only
     config_.burst_prefix_rows = env_number<std::uint32_t>("STRIX_SERVE_BURST_PREFIX_ROWS", config_.burst_prefix_rows, 0U,
                                                           std::numeric_limits<std::uint32_t>::max());
@@ -884,6 +962,11 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
         cohort_schedule_calibration_enabled(config_.exact_schedule);
+    // 0 disengages the table: an engaged empty table keeps every width above one at one target row per lane.
+    if (!config_.exact_schedule && !envcfg::flag("STRIX_SERVE_FIXED_COHORT_PLAN", true, EnvFlagMatch::exact)) {
+        config_.qualified_schedules.reset();
+        calibrate_schedules_ = false;
+    }
     if (config_.qualified_schedules) {
         use_qualified_schedules_ = envcfg::flag("STRIX_SERVE_QUALIFIED_SCHEDULE", true, EnvFlagMatch::exact);
         auto& schedules = *config_.qualified_schedules;
@@ -931,6 +1014,40 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
             paged_prefix_home_ = std::make_unique<ConversationLaneCache>(
                 backend_, bytes, config_.prompt_slice, ConversationLaneCache::Storage::paged);
     }
+    // Prompt windows: one load-time identity line. The window is the backend's per-lane verify window; the route
+    // needs a backend that resets a lane for windows and runs several lanes' windows in one verify.
+    config_.mixed_windows =
+        env_number<unsigned>("STRIX_SERVE_MIXED_WINDOWS", config_.mixed_windows ? 1U : 0U, 0U, 1U) != 0U;
+    config_.mixed_window_prompt_rows = env_number<std::uint64_t>("STRIX_SERVE_MIXED_PROMPT_ROWS",
+        config_.mixed_window_prompt_rows, 1U, std::numeric_limits<std::uint32_t>::max());
+    {
+        const auto window = backend_.lanes() != 0U ? std::min(backend_.max_window(0U), backend_.max_batch_verify_rows()) : 0U;
+        const char* reason = !config_.mixed_windows ? "off"
+            : !backend_.supports_prompt_windows() ? "backend-has-no-prompt-window"
+            : window < 2U ? "no-batch-verify-window"
+            : config_.uniform_verify_windows ? "uniform-verify-windows"
+            : config_.lane_home != nullptr ? "lane-home"
+            : backend_.live_decode_weight_routes() ? "live-decode-weight-routes"
+            // EXACT: the window route replaces the prefill program; without a bitwise receipt it stays declined.
+            : config_.exact_schedule ? "exact-route"
+            // TURBO on a width-kind mixed pass: a window's KV and first id would follow the live row count.
+            : config_.width_dependent_mixed_arithmetic ? "width-dependent-mixed-arithmetic"
+            : "certified-windows";
+        const bool on = std::string_view(reason) == "certified-windows";
+        if (on) {
+            prompt_windows_ = {window, config_.mixed_window_prompt_rows};
+            // One mixed path: the windows replace the phase-program co-forward.
+            if (config_.forward_prompts) {
+                config_.forward_prompts = false;
+                std::fprintf(stderr, "strix-mixed-windows/v1 replaces=forward-prompts\n");
+            }
+        } else {
+            config_.mixed_windows = false;
+        }
+        std::fprintf(stderr, "strix-mixed-windows/v1 on=%u window_rows=%u prompt_rows=%llu pass_rows=%u reason=%s\n",
+                     on ? 1U : 0U, on ? window : 0U, static_cast<unsigned long long>(config_.mixed_window_prompt_rows),
+                     backend_.max_batch_verify_rows(), reason);
+    }
     lanes_.resize(n);
     step_scratch_ = std::make_unique<StepScratch>(n, backend_.supports_decode_overlap());
     // Explicit drafters can supply a legacy batch without implementing the
@@ -939,9 +1056,18 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         backend_.device_drafts();
     if (!config_.exact_schedule && config_.deterministic_mixed_rounds && mixed_drafter)
         step_scratch_->round_work_calibration = load_round_work_calibration();
+    if (!config_.exact_schedule && lane_spec.round_proposer && mixed_drafter && !live_weights)
+        step_scratch_->wide_verify = backend_.wide_verify_plan();
+    const bool wide_verify = step_scratch_->wide_verify.rows != 0U;
     step_scratch_->round_work_pricing = config_.calibrated_round_work && !config_.exact_schedule &&
         config_.deterministic_mixed_rounds && n > 1U && mixed_drafter && lane_spec.round_proposer &&
         envcfg::flag("STRIX_SERVE_ROUND_WORK_PRICING", true, EnvFlagMatch::exact);
+    constexpr char startup_setting[] = "STRIX_SERVE_ROUND_STARTUP_CALIBRATION";
+    const char* raw = envcfg::text(startup_setting);
+    const bool plain_only = raw && std::string_view(raw) == "plain";
+    const bool wide_pricing = wide_verify && n > 1U && config_.round_calibration_vocabulary != 0U &&
+        !plain_only && envcfg::flag(startup_setting, true, EnvFlagMatch::exact);
+    step_scratch_->pending_wide_work = wide_pricing;
     step_scratch_->pending_round_work = step_scratch_->round_work_pricing && !live_weights &&
         step_scratch_->round_work_calibration.empty() && lane_spec.startup_depth_calibration != nullptr;
     // Deterministic rounds take work prices only from the frozen startup cost table (keep_first): the first process
@@ -953,10 +1079,11 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         profile::record_decline({"STRIX_SERVE_ROUND_WORK_PRICING", "1", "0", profile::DeclineOrigin::backend,
             profile::decline_regime("decode", config_.prompt_slice, n), "no-frozen-cost-table"}, std::cerr);
     }
-    if (bound_mixed_arithmetic) {
-        constexpr char startup_setting[] = "STRIX_SERVE_ROUND_STARTUP_CALIBRATION";
-        const char* raw = envcfg::text(startup_setting);
-        const bool plain_only = raw && std::string_view(raw) == "plain";
+    if (wide_verify && config_.round_calibration_vocabulary != 0U)
+        std::fprintf(stderr, "strix-wide-verify/v1 bucket_max=%u pricing=%s plain_refresh=%u\n",
+                     step_scratch_->wide_verify.rows,
+                     wide_pricing ? "startup" : "plain", wide_plain_refresh_rounds());
+    if (bound_mixed_arithmetic && !wide_verify) {
         step_scratch_->startup_pricing = !config_.deterministic_mixed_rounds && n > 1U &&
             config_.round_calibration_vocabulary != 0U &&
             (plain_only || envcfg::flag(startup_setting, true, EnvFlagMatch::exact));
@@ -971,26 +1098,72 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         lane_spec.startup_depth_calibration.reset();
         lane_spec.startup_depth_costs.reset();
     }
-    if (!defer_startup_calibration) calibrate_startup_depth();
+    if (!defer_startup_calibration) {
+        if (step_scratch_->pending_wide_work) calibrate_startup();
+        else {
+            warm_speculative_replay();
+            calibrate_startup_depth();
+        }
+    }
 }
 
-// The scalar depth table may publish in the constructor or at the owner's first idle turn; the round
-// work prices wait for the scheduler's first turn. Both read the same startup calibration input, which
-// is released once both are done.
+void CohortDecoder::warm_speculative_replay() {
+    // Trial decoders run with round_calibration_vocabulary 0 and skip this.
+    const auto vocabulary = config_.round_calibration_vocabulary;
+    if (vocabulary == 0U || config_.exact_schedule || !backend_.device_drafts() || !idle() ||
+        !speculative_replay_requested() || !speculative_replay_warm() ||
+        std::exchange(step_scratch_->replay_warmed, true)) return;
+    measure_startup("speculative_replay_warm", [&] {
+        auto scratch_config = config_;
+        scratch_config.round_calibration_vocabulary = 0U;
+        scratch_config.calibrated_round_work = false;
+        scratch_config.wide_verify_calibration.reset();
+        scratch_config.lane_speculation.startup_depth_calibration.reset();
+        CohortDecoder trial(backend_, scratch_config);
+        CohortRequest request;
+        request.id = 1U;
+        request.prompt = startup_warmup_prompt(16U, vocabulary, 0U);
+        request.max_tokens = 2U + 2U * (1U + WideVerifyPlan::max_drafts);
+        request.retain = request.reuse = false;
+        request.retain_resident_reply = false;
+        trial.submit(std::move(request));
+        speculative_replay_startup_flag() = true;
+        try {
+            trial.run();
+        } catch (...) {
+            speculative_replay_startup_flag() = false;
+            throw;
+        }
+        speculative_replay_startup_flag() = false;
+        const auto results = trial.take_finished();
+        std::fprintf(stderr, "strix-speculative-replay-startup/v1 requests=%zu error=%s\n", results.size(),
+                     results.empty() ? "unfinished" : results.front().error.empty() ? "none" : "request");
+    });
+}
+
 void CohortDecoder::calibrate_startup_depth() {
     auto& lane_spec = config_.lane_speculation;
-    if (!lane_spec.startup_depth_calibration || !idle() || !std::exchange(step_scratch_->pending_depth_table, false))
-        return;
+    if (!lane_spec.startup_depth_calibration || !idle() ||
+        !std::exchange(step_scratch_->pending_depth_table, false)) return;
     calibrate_lane_depth(backend_, lane_spec, lane_spec_rows_, config_.prompt_slice);
 }
 
 void CohortDecoder::calibrate_startup() {
-    auto& lane_spec = config_.lane_speculation;
-    if (!lane_spec.startup_depth_calibration || !idle()) return;
+    // All tables are published at startup. An incomplete ladder stays
+    // incomplete for this decoder's lifetime.
+    if (!idle() || std::exchange(step_scratch_->startup_calibrated, true)) return;
+    // Captured before any timed trial: a first capture inside a trial would be priced as work.
+    warm_speculative_replay();
     calibrate_startup_depth();
-    if (std::exchange(step_scratch_->pending_round_work, false))
+    if (step_scratch_->pending_round_work)
         measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
-    lane_spec.startup_depth_calibration.reset();
+    if (step_scratch_->pending_wide_work)
+        measure_startup("wide_verify_calibration", [&] {
+            for (std::size_t length = 0; length < wide_context_seeds.size(); ++length)
+                calibrate_startup_rounds(true, length);
+        });
+    config_.lane_speculation.startup_depth_calibration.reset();
+    config_.wide_verify_calibration.reset();
 }
 
 void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, std::uint64_t slice_first_chunk) {
@@ -1013,8 +1186,16 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
         throw std::invalid_argument("cohort decoder: gap-bounded pieces need prompt_slice_decoding (the first piece)");
 }
 
-CohortDecoder::~CohortDecoder() = default;
-
+CohortDecoder::~CohortDecoder() {
+    // The lever's activity receipt (prompt windows): rows and pieces served, merged into a decode verify or alone.
+    if (prompt_windows_.enabled())
+        std::fprintf(stderr, "strix-mixed-windows/v1 summary rows=%llu pieces=%llu merged_steps=%llu alone_steps=%llu "
+                             "drafted_steps=%llu held_steps=%llu nofit_steps=%llu retried=%llu\n",
+                     static_cast<unsigned long long>(window_rows_), static_cast<unsigned long long>(window_pieces_),
+                     static_cast<unsigned long long>(window_merged_), static_cast<unsigned long long>(window_alone_),
+                     static_cast<unsigned long long>(window_drafted_), static_cast<unsigned long long>(window_held_),
+                     static_cast<unsigned long long>(window_nofit_), static_cast<unsigned long long>(window_retried_));
+}
 
 bool CohortDecoder::frozen_round_work_table() const {
     const auto* input = config_.lane_speculation.startup_depth_calibration.get();
@@ -1022,25 +1203,35 @@ bool CohortDecoder::frozen_round_work_table() const {
         !cost_table_executable_identity().empty();
 }
 
-void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
-    // Measure the actual production forward and its commit. Use short
-    // synthetic prompts, never restore or retain their request state, and
-    // never use their acceptance as evidence about future requests.
-    const auto physical = backend_.max_batch_verify_rows();
+void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<std::size_t> wide_class) {
+    // Measure the production forward and its commit with synthetic prompts.
+    // The sample's acceptance and request state never enter the live owner.
+    const bool wide_pricing = wide_class.has_value();
+    const bool warm_ladder = wide_class == 0U;
+    const auto wide = wide_pricing ? step_scratch_->wide_verify : WideVerifyPlan{};
+    const auto min_samples = wide_pricing ? wide_price_samples : round_price_samples;
+    const auto physical = wide.rows != 0U ? wide.rows : backend_.max_batch_verify_rows();
     const auto logical = std::min({backend_.rows_per_round(), backend_.max_round_verify_rows(),
         config_.max_num_batched_tokens == 0U ? UINT32_MAX : config_.max_num_batched_tokens});
     const auto max_width = static_cast<std::uint32_t>(std::min<std::size_t>(
-        {lanes_.size(), config_.lane_speculation.max_live, max_round_work_width}));
+        {lanes_.size(), config_.lane_speculation.max_live, max_round_work_width,
+         wide.rows == 0U ? max_round_work_width : std::bit_floor(std::min(logical, wide.rows)) / WideVerifyPlan::lane_rows}));
     const auto positions = backend_.max_positions();
     if (positions < 8U || max_width < 2U) return;
-    const auto prompt_rows = envcfg::number<std::uint32_t>("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT",
-        std::min(128U, positions - 6U), 2U, positions - 6U);
-    const auto* input = work_pricing ? config_.lane_speculation.startup_depth_calibration.get() : nullptr;
+    const auto prompt_cap = positions - 6U;
+    const auto prompt_rows = wide_pricing
+        ? std::min(wide_context_seeds[*wide_class], positions > 40U ? positions - 40U : 2U)
+        : envcfg::number<std::uint32_t>("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT",
+            std::min(128U, prompt_cap), 2U, prompt_cap);
+    if (wide_pricing && wide_context_class(prompt_rows) != *wide_class) return;
+    const auto* input = !work_pricing ? nullptr : wide.rows != 0U ? config_.wide_verify_calibration.get()
+        : config_.lane_speculation.startup_depth_calibration.get();
     const auto vocabulary = input ? input->vocabulary : config_.round_calibration_vocabulary;
     if (vocabulary < 4U) return;
     auto scratch_config = config_;
     scratch_config.round_calibration_vocabulary = 0U;
     scratch_config.calibrated_round_work = false;
+    scratch_config.wide_verify_calibration.reset();
     if (work_pricing) scratch_config.lane_speculation.startup_depth_calibration.reset();
     scratch_config.deterministic_mixed_rounds = false;
     scratch_config.round_arms.enabled = false;
@@ -1049,6 +1240,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
     scratch_config.lane_home = nullptr;
     scratch_config.timeline = {};
     scratch_config.make_native_draft_policy = {};
+    if (wide_pricing) scratch_config.forward_prompts = false;
 
     // Sample the width ladder and the admitted endpoint. Keep startup work
     // bounded independently of slot capacity.
@@ -1062,61 +1254,120 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
             auto key = input->key;
             key.binary = cost_table_executable_identity();
             if (!key.binary.empty()) {
-                key.policy = cost_table_policy_identity(key.policy + ";round-work-v1;slots=" + std::to_string(lanes_.size()) +
+                key.policy = cost_table_policy_identity(key.policy +
+                    (wide.rows != 0U ? ";round-wide-verify-v4;slots=" : ";round-work-v1;slots=") +
+                    std::to_string(lanes_.size()) +
                     ";width=" + std::to_string(max_width) + ";prompt=" + std::to_string(prompt_rows) +
                     ";slice=" + std::to_string(config_.prompt_slice) + ";positions=" + std::to_string(positions) +
                     ";verify=" + std::to_string(physical) + ";" + std::to_string(logical) +
                     ";" + std::to_string(backend_.rows_per_forward()) + ";" + std::to_string(backend_.max_window(0U)) +
                     ";draft=" + std::to_string(config_.max_draft) + ";pass=" +
                     std::to_string(static_cast<unsigned>(config_.lane_speculation.verify_pass)));
+                if (wide_pricing)
+                    key.policy = cost_table_policy_identity(key.policy + ";tap-rows=" + std::to_string(wide.tap_rows));
                 cache.emplace(std::move(*directory), std::move(key), CostTableOptions{.recheck_fraction = 0.0,
-                    .keep_first = true, .keep_first_min_samples = round_price_samples});
+                    .keep_first = true, .keep_first_min_samples = min_samples});
             }
         }
     }
-    auto& work_prices = step_scratch_->startup_work_prices;
+    const auto price_key = [&](unsigned width) { return wide.rows == 0U ? width : wide.lane_bucket(width); };
+    auto& work_prices = wide_pricing ? step_scratch_->wide_work_prices[*wide_class] : step_scratch_->startup_work_prices;
     const auto work_context = spec::context_bin(prompt_rows);
-    step_scratch_->startup_work_context = work_context;
-    if (cache) work_prices = read_startup_work_prices(*cache, widths);
+    if (!wide_pricing) step_scratch_->startup_work_context = work_context;
+    bool cached = false;
+    if (cache) {
+        auto saved = read_startup_work_prices(*cache, widths, wide);
+        if (!saved.empty()) {
+            work_prices = std::move(saved);
+            cached = true;
+        }
+    }
+    const auto trial_prompt_rows = warm_ladder && cached ? std::min(prompt_rows, 4U) : prompt_rows;
     const auto report_work_prices = [&](const char* source) {
-        std::fprintf(stderr, "strix-round-work-calibration/v1 source=%s widths=%zu context=%u\n",
-                     source, work_prices.size(), prompt_rows);
+        std::fprintf(stderr, "strix-round-work-calibration/v1 source=%s widths=%zu context=%u max_lanes=%u max_bucket=%u\n",
+                     source, work_prices.size(), prompt_rows, max_width, wide.lane_bucket(max_width));
         for (const auto& [width, band] : work_prices)
             for (const auto& quote : band.drafts)
-                std::fprintf(stderr, "strix-round-work-price/v1 width=%u depth=%u rows=%u passes=%u "
-                    "plain_ms=%.3f cycle_ms=%.3f\n", width, quote.depth, quote.verify_rows,
-                    quote.verify_passes, band.plain_ms, quote.ms);
+                std::fprintf(stderr, "strix-round-work-price/v1 width=%u bucket_key=%u depth=%u rows=%u passes=%u "
+                    "plain_ms=%.3f cycle_ms=%.3f context=%u samples_required=%u\n", wide_pricing ? width / WideVerifyPlan::lane_rows : width,
+                    wide_pricing ? width : 0U, quote.depth, quote.verify_rows,
+                    quote.verify_passes, band.plain_ms, quote.ms, prompt_rows, min_samples);
     };
-    if (!work_prices.empty()) {
+    if (cached && !warm_ladder) {
         report_work_prices("cache");
         return;
     }
     using Clock = std::chrono::steady_clock;
-    const auto deadline = work_pricing ? Clock::now() + std::chrono::milliseconds(
-        envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U))
-        : Clock::time_point::max();
+    auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
+        envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
+    auto deadline = work_pricing && !warm_ladder ? Clock::now() + remaining : Clock::time_point::max();
     const auto expired = [&] { return work_pricing && Clock::now() >= deadline; };
-    for (const auto width : widths) {
-        if (expired()) break;
-        const auto cap = std::min({spec::round_depth_limit(width, logical, physical),
-            work_pricing ? config_.max_draft : max_draft_for_live(config_, width),
-            std::max(backend_.max_window(0U), 1U) - 1U, max_calibration_depth});
+    const auto depth_cap = [&](std::uint32_t width) {
+        const auto draft_limit = work_pricing ? config_.max_draft : max_draft_for_live(config_, width);
+        return std::min({spec::round_depth_limit(width, logical, physical),
+            draft_limit, std::max(backend_.max_window(0U), 1U) - 1U, WideVerifyPlan::max_drafts});
+    };
+    auto sample_widths = widths;
+    // The shortest-context ladder captures every bucket, widest first. A
+    // longer class prices narrow first: its synthetic prompts grow with the
+    // width, and a width whose predicted prefill misses the deadline (and all
+    // wider ones) stays unpriced, which the live policy treats as a K grant.
+    if (warm_ladder) std::ranges::reverse(sample_widths);
+    const bool narrow_first = wide_pricing && !warm_ladder;
+    double prefill_ms_per_row = 0.0;
+    for (const auto width : sample_widths) {
+        if (warm_ladder) deadline = Clock::time_point::max();
+        else if (expired()) break;
+        const auto cap = depth_cap(width);
         if (work_pricing && cap == 0U) continue;
+        const auto key = price_key(width);
+        const bool quote_needed = !wide_pricing || (remaining > Clock::duration::zero() && !work_prices.contains(key));
         std::vector<std::uint32_t> arms{0U};
-        for (const auto depth : {1U, 2U, 4U, cap})
+        if (wide_pricing) arms.push_back(cap);
+        else for (const auto depth : {1U, 2U, 4U, cap})
             if (depth <= cap && depth > arms.back()) arms.push_back(depth);
-        constexpr std::uint32_t sweeps = 4U;
-        const auto outputs = 2U + sweeps * std::accumulate(arms.begin(), arms.end(), 0U,
-            [](std::uint32_t count, std::uint32_t depth) { return count + 1U + depth; });
-        if (outputs > positions - prompt_rows) continue;
+        const std::uint32_t sweeps = wide_pricing ? 2U * wide_price_samples : 4U;
+        // A wide sweep is plain (drains the prior K successor), plain (kept),
+        // foreground K, steady K.
+        const auto outputs = 2U + sweeps * (wide_pricing ? 2U + 2U * (1U + cap)
+            : std::accumulate(arms.begin(), arms.end(), 0U,
+                [](std::uint32_t count, std::uint32_t depth) { return count + 1U + depth; }));
+        const auto warm_outputs = wide_pricing ? 2U * (cap + 1U) : 0U;
+        if (!wide_pricing && outputs > positions - prompt_rows) continue;
+        if (wide_pricing && cap + 2U > positions - prompt_rows) {
+            std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=short-context\n", key, width);
+            continue;
+        }
+        const auto trial_outputs = std::min(outputs + warm_outputs, positions - prompt_rows);
+        if (narrow_first && quote_needed && prefill_ms_per_row > 0.0) {
+            const auto predicted = std::chrono::duration<double, std::milli>(
+                prefill_ms_per_row * static_cast<double>(std::uint64_t{width} * trial_prompt_rows));
+            if (Clock::now() + std::chrono::duration_cast<Clock::duration>(predicted) >= deadline) {
+                std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=prefill-budget "
+                    "predicted_prefill_ms=%.1f context=%u\n", key, width, predicted.count(), prompt_rows);
+                break;
+            }
+        }
         StartupRoundTrial probe{width, 0U, {}, work_pricing};
+        auto quote_started = Clock::time_point{};
         bool cancel = false;
         CohortDecoder trial(backend_, scratch_config);
         trial.step_scratch_->startup_trial = &probe;
+        trial.step_scratch_->wide_verify = wide;
         trial.config_.lane_speculation.select_by_live = false;
         trial.config_.adaptive_draft_depth = false;
         std::vector<StartupRoundSample> prices(arms.size());
         std::vector<unsigned> counts(arms.size());
+        // Wide K is quoted twice: steady (every lane reuses its prepared
+        // block, prices[1]) and entered from a plain round (every lane
+        // drafts in the foreground plus one cold lane, below).
+        StartupRoundSample foreground_price;
+        unsigned foreground_count = 0U;
+        const unsigned required = min_samples;
+        const auto complete_samples = [&] {
+            return wide_pricing && foreground_count >= wide_foreground_samples &&
+                std::ranges::all_of(counts, [&](unsigned count) { return count >= required; });
+        };
         const auto cleanup = [&] {
             cancel = true;
             trial.run();
@@ -1126,60 +1377,134 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
             for (std::uint32_t lane = 0U; lane < width; ++lane) {
                 CohortRequest request;
                 request.id = lane + 1U;
-                request.prompt = startup_warmup_prompt(prompt_rows, vocabulary, lane);
-                request.max_tokens = outputs;
+                request.prompt = startup_warmup_prompt(trial_prompt_rows, vocabulary, lane);
+                request.max_tokens = trial_outputs;
                 request.retain = request.reuse = false;
                 request.retain_resident_reply = false;
                 request.cancelled = [&] { return cancel; };
                 trial.submit(std::move(request));
             }
-            // Finish prefilling all members before taking quotes.
+            const auto still_prefilling = [&] {
+                return std::ranges::any_of(trial.lanes_, [](const auto& lane) {
+                    return lane && (lane->prompt_left() != 0U || lane->first_due);
+                });
+            };
+            // The shortest-context ladder warms every admitted bucket.
+            // A broken prompt route cannot keep the owner in startup.
+            const auto max_prefill_turns = std::uint64_t{width} * (trial_prompt_rows + 2U);
+            const auto prefill_started = Clock::now();
             do {
                 trial.step();
-            } while (!expired() && trial.live() == width && std::ranges::any_of(trial.lanes_, [](const auto& lane) {
-                return lane && (lane->prompt_left() != 0U || lane->first_due);
-            }));
-            // A width is one stage and runs whole: the budget is read only before a width starts, so every
-            // published quote holds the same sweep count (no wall-clock-dependent partial quotes).
-            for (std::uint32_t sweep = 0U; sweep < sweeps && trial.live() == width; ++sweep) {
-                for (std::size_t i = 0U; i < arms.size() && trial.live() == width; ++i) {
-                    const auto arm = sweep % 2U == 0U ? i : arms.size() - i - 1U;
-                    probe.depth = arms[arm];
+            } while (trial.steps() < max_prefill_turns && (warm_ladder || !expired()) &&
+                     trial.live() == width && still_prefilling());
+            if (narrow_first && !still_prefilling() && trial_prompt_rows != 0U)
+                prefill_ms_per_row = std::max(prefill_ms_per_row,
+                    std::chrono::duration<double, std::milli>(Clock::now() - prefill_started).count() /
+                    static_cast<double>(std::uint64_t{width} * trial_prompt_rows));
+            if (wide_pricing && !expired() && trial.live() == width && !still_prefilling()) {
+                probe.depth = cap;
+                for (unsigned warm = 0U; warm < 2U && trial.live() == width && (!expired() || warm_ladder); ++warm)
+                    trial.step();
+                std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=%s\n",
+                             key, width, probe.wide_ready ? "ready" : "unavailable");
+                if (!probe.wide_ready)
+                    WideVerifyPlan::decline("startup replay capture unavailable", "bucket=" + std::to_string(key));
+                if (warm_ladder) {
+                    quote_started = Clock::now();
+                    deadline = quote_started + remaining;
+                }
+            }
+            if (quote_needed && wide_pricing && probe.wide_ready) {
+                // plain after K (unrecorded: it still pays the prior steady
+                // round's successor draft), plain after plain (kept),
+                // foreground K (after plain, one lane forced cold), steady K.
+                for (std::uint32_t turn = 0U; turn < 4U * sweeps && !expired() && !complete_samples() &&
+                     trial.live() == width; ++turn) {
+                    const auto step = turn % 4U;
+                    const auto phase = step == 0U ? 0U : step - 1U;
+                    probe.depth = phase == 0U ? 0U : cap;
+                    if (phase == 1U) backend_.admit_round_draft_lane((turn / 4U) % width);
                     probe.sample = {};
                     exec::GraphCaptureWatch capture;
                     trial.step();
                     const auto& sample = probe.sample;
-                    if (sweep == 0U || capture.captured() || sample.width != width ||
-                        sample.depth != probe.depth || !(sample.ms > 0.0) || !std::isfinite(sample.ms))
+                    if (step == 0U || capture.captured() || sample.width != width || sample.depth != probe.depth ||
+                        !(sample.ms > 0.0) || !std::isfinite(sample.ms) || sample.context_band != *wide_class)
                         continue;
-                    if (counts[arm] != 0U && (sample.context_band != prices[arm].context_band ||
-                        (work_pricing && (sample.physical_rows != prices[arm].physical_rows ||
-                                          sample.passes != prices[arm].passes)))) continue;
-                    auto& price = prices[arm];
-                    if (counts[arm]++ == 0U || (arm == 0U ? sample.ms < price.ms : sample.ms > price.ms))
+                    auto& price = phase == 1U ? foreground_price : prices[phase == 0U ? 0U : 1U];
+                    auto& count = phase == 1U ? foreground_count : counts[phase == 0U ? 0U : 1U];
+                    if (count != 0U && (sample.physical_rows != price.physical_rows || sample.passes != price.passes))
+                        continue;
+                    // Plain and steady keep their best round (the same
+                    // statistic on both sides of the comparison); the
+                    // foreground surcharge keeps its worst round.
+                    if (count++ == 0U || (phase == 1U ? sample.ms > price.ms : sample.ms < price.ms))
                         price = sample;
+                }
+            } else if (quote_needed && !wide_pricing) {
+                // A width is one stage and runs whole: the budget is read only before a width starts, so every
+                // published quote holds the same sweep count (no wall-clock-dependent partial quotes).
+                for (std::uint32_t sweep = 0U; sweep < sweeps && !complete_samples() && trial.live() == width;
+                     ++sweep) {
+                    for (std::size_t i = 0U; i < arms.size() && !complete_samples() && trial.live() == width; ++i) {
+                        const auto arm = sweep % 2U == 0U ? i : arms.size() - i - 1U;
+                        probe.depth = arms[arm];
+                        probe.sample = {};
+                        exec::GraphCaptureWatch capture;
+                        trial.step();
+                        const auto& sample = probe.sample;
+                        if (sweep == 0U || capture.captured() || sample.width != width ||
+                            sample.depth != probe.depth || !(sample.ms > 0.0) || !std::isfinite(sample.ms))
+                            continue;
+                        if (counts[arm] != 0U && ((sample.context_band != prices[arm].context_band) ||
+                            (work_pricing && (sample.physical_rows != prices[arm].physical_rows ||
+                                              sample.passes != prices[arm].passes)))) continue;
+                        auto& price = prices[arm];
+                        if (counts[arm]++ == 0U || (arm == 0U ? sample.ms < price.ms : sample.ms > price.ms))
+                            price = sample;
+                    }
                 }
             }
         } catch (...) {
             cleanup_keeping_contract_error([&] { (void)cleanup(); });
             throw;
         }
+        if (wide_pricing && quote_needed && quote_started != Clock::time_point{})
+            remaining = std::max(Clock::duration::zero(), remaining - (Clock::now() - quote_started));
         const auto results = cleanup();
-        if (counts.front() < round_price_samples || results.size() != width ||
-            (work_pricing && prices.front().context_band != work_context) ||
+        if (wide_pricing && (!probe.wide_ready || results.size() != width ||
+            std::ranges::any_of(results, [](const auto& result) { return !result.error.empty(); }))) {
+            work_prices.erase(key);
+            continue;
+        }
+        if (counts.front() < min_samples || results.size() != width ||
+            (wide_pricing && (counts.back() < min_samples || foreground_count < wide_foreground_samples)) ||
+            (work_pricing && !wide_pricing && prices.front().context_band != work_context) ||
             std::ranges::any_of(results, [](const auto& result) { return !result.error.empty(); })) continue;
         for (std::size_t i = 0U; i < prices.size(); ++i) {
             const auto& sample = prices[i];
-            if (counts[i] < round_price_samples || sample.context_band != prices.front().context_band) continue;
+            if (counts[i] < min_samples ||
+                (!wide_pricing && sample.context_band != prices.front().context_band)) continue;
             const auto k = arms[i];
             const auto offered = width * k;
             if (work_pricing) {
-                auto& band = work_prices[width];
+                auto& band = work_prices[key];
                 const double ms = k == 0U ? std::max(0.001, std::floor(sample.ms * 1000.0) / 1000.0)
                                           : std::ceil(sample.ms * 1000.0) / 1000.0;
-                if (k == 0U) band.plain_ms = ms;
-                else band.drafts.push_back({k, sample.physical_rows, sample.passes, ms});
-                if (cache) cache->record("r." + std::to_string(width) + "." + std::to_string(k) + "." +
+                if (k == 0U) {
+                    band.plain_ms = ms;
+                    band.plain_rows = sample.physical_rows;
+                    band.plain_passes = sample.passes;
+                } else {
+                    const double foreground_ms = wide_pricing
+                        ? std::max(ms, std::ceil(foreground_price.ms * 1000.0) / 1000.0) : 0.0;
+                    band.drafts.push_back({k, sample.physical_rows, sample.passes, ms, foreground_ms});
+                    if (wide_pricing)
+                        std::fprintf(stderr, "strix-wide-price/v2 bucket=%u lanes=%u depth=%u context=%u "
+                            "plain_ms=%.3f steady_ms=%.3f foreground_ms=%.3f steady_samples=%u foreground_samples=%u\n",
+                            key, width, k, prompt_rows, band.plain_ms, ms, foreground_ms, counts[i], foreground_count);
+                }
+                if (cache && !wide_pricing) cache->record("r." + std::to_string(width) + "." + std::to_string(k) + "." +
                     std::to_string(sample.physical_rows) + "." + std::to_string(sample.passes), {ms, counts[i]});
             } else {
                 auto& cost = step_scratch_->startup_costs[{width, prices.front().context_band}];
@@ -1193,10 +1518,34 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
         }
     }
     if (!work_pricing) return;
-    if (cache && cache->store()) {
-        if (auto saved = read_startup_work_prices(*cache, widths); !saved.empty()) work_prices = std::move(saved);
+    if (wide_pricing) {
+        const bool complete = work_prices.size() == widths.size();
+        if (complete && cache && !cached) {
+            for (const auto width : widths) {
+                const auto& band = work_prices.at(price_key(width));
+                const auto& quote = band.drafts.front();
+                const auto prefix = "r." + std::to_string(width);
+                cache->record(prefix + ".0." + std::to_string(band.plain_rows) + "." +
+                    std::to_string(band.plain_passes), {band.plain_ms, min_samples});
+                cache->record(prefix + "." + std::to_string(quote.depth) + "." + std::to_string(quote.verify_rows) +
+                    "." + std::to_string(quote.verify_passes), {quote.ms, min_samples});
+                cache->record("f." + std::to_string(width) + "." + std::to_string(quote.depth) + "." +
+                    std::to_string(quote.verify_rows) + "." + std::to_string(quote.verify_passes),
+                    {quote.foreground_ms, wide_foreground_samples});
+            }
+            if (cache->store()) {
+                auto saved = read_startup_work_prices(*cache, widths, wide);
+                if (!saved.empty()) work_prices = std::move(saved);
+            }
+        }
+        report_work_prices(complete ? (cached ? "cache" : "device") :
+            remaining == Clock::duration::zero() ? "partial-budget" : "partial-unpriced");
+    } else {
+        if (cache && cache->store()) {
+            if (auto saved = read_startup_work_prices(*cache, widths, wide); !saved.empty()) work_prices = std::move(saved);
+        }
+        report_work_prices(work_prices.empty() ? (expired() ? "budget" : "unpriced") : "device");
     }
-    report_work_prices(work_prices.empty() ? (expired() ? "budget" : "unpriced") : "device");
 }
 
 void bind_mixed_service(CohortConfig& config, MixedServicePieces pieces, PromptPieceRule rule, std::uint64_t chunk) {
@@ -1338,7 +1687,7 @@ bool CohortDecoder::burst_prefix_wait(const CohortRequest& request) {
         // The producer uses its ordinary prefill plan. If it passes the
         // checkpoint in a larger pass, the follower is released cold.
         for (const auto& lane : lanes_) {
-            if (!lane || lane->prompt_left() == 0U || lane->prompt_read >= config_.prompt_slice) continue;
+            if (!lane || lane->windowed || lane->prompt_left() == 0U || lane->prompt_read >= config_.prompt_slice) continue;
             if (paged_prefix_home_->common_checkpoint(request, lane->request) != 0U)
                 return !paged_prefix_home_->has_paged_prefix(request);
         }
@@ -1436,14 +1785,44 @@ bool CohortDecoder::preempt_waiter(bool slots_full) {
 void CohortDecoder::recompute_lane(std::uint32_t slot, Lane& lane) {
     const auto prompt = std::span<const std::uint32_t>(lane.request.prompt);
     std::size_t position = 0U;
-    for (const auto& piece : lane.prompt_replay) {
-        backend_.prefill_request(slot, prompt.subspan(position, piece.rows), position == 0U, piece.scope);
-        position += piece.rows;
+    if (lane.windowed) {
+        // A window-route prompt replays as the same kept windows (its bits are its lone windows').
+        std::vector<std::uint32_t> picks;
+        std::uint32_t last = 0U;
+        while (position < lane.prompt_read) {
+            const std::uint32_t rows = prompt_windows_.piece(position, prompt.size());
+            if (rows == 0U) throw std::logic_error("cohort decoder: prompt window replay past the prompt");
+            if (position == 0U && !backend_.begin_prompt_window(slot))
+                throw std::runtime_error("cohort decoder: the backend declined a prompt window replay");
+            const CohortGroup group{slot, rows, false, lane.order + 1U, position, 0U, CohortOutput::greedy, 0U, true};
+            picks.assign(rows, 0U);
+            backend_.verify(std::span(&group, 1U), prompt.subspan(position, rows), picks);
+            last = picks.back();
+            if (backend_.selected_commit_pending()) {
+                // A staged backend's next input: the next prompt row, or the first id the lane already delivered.
+                const bool last_piece = position + rows == prompt.size();
+                const std::uint32_t terminal = !last_piece ? prompt[position + rows]
+                    : lane.result.ids.empty() ? last : lane.result.ids.front();
+                backend_.commit_selected(std::span(&rows, 1U), std::span(&terminal, 1U));
+            } else {
+                backend_.commit(std::span(&rows, 1U));
+            }
+            position += rows;
+        }
+        if (position != lane.prompt_read)
+            throw std::logic_error("cohort decoder: incomplete prompt replay");
+        if (lane.whole && !lane.result.ids.empty() && position == prompt.size() && last != lane.result.ids.front())
+            throw std::runtime_error("cohort decoder: recomputed prefill ID differs from the delivered ID");
+    } else {
+        for (const auto& piece : lane.prompt_replay) {
+            backend_.prefill_request(slot, prompt.subspan(position, piece.rows), position == 0U, piece.scope);
+            position += piece.rows;
+        }
+        if (position != lane.prompt_read)
+            throw std::logic_error("cohort decoder: incomplete prompt replay");
+        if (lane.whole && !lane.result.ids.empty() && backend_.prefill_top(slot) != lane.result.ids.front())
+            throw std::runtime_error("cohort decoder: recomputed prefill ID differs from the delivered ID");
     }
-    if (position != lane.prompt_read)
-        throw std::logic_error("cohort decoder: incomplete prompt replay");
-    if (lane.whole && !lane.result.ids.empty() && backend_.prefill_top(slot) != lane.result.ids.front())
-        throw std::runtime_error("cohort decoder: recomputed prefill ID differs from the delivered ID");
 
     const auto emitted = std::span<const std::uint32_t>(lane.result.ids);
     const auto token = [&](std::size_t row) {
@@ -1523,6 +1902,7 @@ void CohortDecoder::admit() {
         }
         const bool resumed = waiting_[pick].suspended != nullptr;
         auto lane = resumed ? std::move(waiting_[pick].suspended) : std::make_unique<Lane>();
+        lane->wide_warm = false;  // a joined or resumed lane drafts its first wide block in the foreground
         Waiting w = std::move(waiting_[pick]);
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
@@ -1757,7 +2137,6 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const CohortHostTimingScope timing_scope(timing);
     if (timing) timing->step_start = CohortHostStep::now();
     using Clock = std::chrono::steady_clock;
-    calibrate_startup();
     const bool receipt_on = cycle_receipt_enabled();
     const bool spec_receipt_on = spec::round_receipt_enabled();
     auto* const startup_trial = step_scratch_->startup_trial;
@@ -1772,7 +2151,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (paged_prefix_home_) {
         for (std::size_t i = 0; i < lanes_.size(); ++i) {
             auto* lane = lanes_[i].get();
-            if (!lane || lane->position != lane->prompt_read || lane->prompt_read <= lane->prompt_start ||
+            if (!lane || lane->windowed || lane->position != lane->prompt_read || lane->prompt_read <= lane->prompt_start ||
                 lane->prefix_checked_at == lane->prompt_read) continue;
             lane->prefix_checked_at = lane->prompt_read;
             paged_prefix_home_->prefill_checkpoint(static_cast<std::uint32_t>(i), lane->request,
@@ -1870,7 +2249,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // policy, the sampler on its final logits, or its greedy id). The id is not committed: it is the lane's pending row.
     auto& first_done = round.done;
     first_done.clear();
-    const auto emit_first = [&](std::uint32_t index) {
+    const auto emit_first = [&](std::uint32_t index, std::optional<std::uint32_t> known = std::nullopt) {
         Lane& l = *lanes_[index];
         if (!l.whole || l.prompt_left() != 0) {
             if (l.prompt_left() == 0) l.pending = l.request.prompt.back();
@@ -1905,7 +2284,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         } else if (l.sampler) {
             id = sample_lane(backend_, index, *l.sampler, l.position);
         } else {
-            id = backend_.prefill_top(index);
+            id = known ? *known : backend_.prefill_top(index);  // a window route's first id is its last row's pick
         }
         const std::uint32_t one[1] = {id};
         if (receipt_on) ++prefill_emitted;
@@ -2004,6 +2383,27 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     }
 
+    // Prompt windows: the route is chosen once, at the lane's first step, from the request alone (its length, greedy
+    // output, cold whole prompt), never from the live width. Window lanes take no part in the prompt service below.
+    bool windows_waiting = false;
+    if (prompt_windows_.enabled()) {
+        for (std::size_t i = 0; i < lanes_.size(); ++i) {
+            if (!lanes_[i]) continue;
+            Lane& l = *lanes_[i];
+            if (!l.window_decided) {
+                l.window_decided = true;
+                l.windowed = l.whole && !l.sampler && !l.request.selection && !l.pass_selects && !l.riding &&
+                    l.prompt_start == 0U && l.prompt_read == 0U && !l.needs_prefix_checkpoint() &&
+                    prompt_windows_.routes(l.request.prompt.size()) &&
+                    backend_.max_window(static_cast<std::uint32_t>(i)) >= prompt_windows_.window_rows;
+            }
+            if (l.windowed && l.prompt_left() != 0U) {
+                ride[i] = 1;
+                windows_waiting = true;
+            }
+        }
+    }
+
     // 1. Prompt service: decode first, one bounded slice of the chosen prompt (short-first with aging, prompt debt).
     const std::uint32_t full_slice = std::max(config_.prompt_slice, 1U);
     const auto phase_piece = [&](Lane& lane) {
@@ -2012,11 +2412,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         return piece_rows(lane, std::min({target, fwd.piece(lane.prompt_read == 0U), step_token_cap}),
                           full_slice, false, false, over, true);
     };
+    const bool wide_seeding = startup_trial && round.wide_verify.rows != 0U &&
+        std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; });
     auto& step_lanes = round.step_lanes;
     step_lanes.clear();
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         const auto& l = lanes_[i];
-        if (!l || ride[i] != 0) continue;
+        if (!l || ride[i] != 0 || (wide_seeding && l->prompt_left() == 0U)) continue;
         StepLane s;
         s.lane = static_cast<std::uint32_t>(i);
         s.prompt = l->prompt_left() > 0;
@@ -2216,6 +2618,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     auto& group = round.group;
     group.clear();
     bool burst_tail = false;
+    bool burst_pass = false;  // this step's group is a one-pass burst (CohortConfig::burst_one_pass)
     if (!plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         Lane& h = *lanes_[head];
@@ -2234,7 +2637,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
             ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
-        const bool head_first = wide || group_window != 0U;
+        // One-pass burst: nothing decodes, so the group may fill one certified physical pass with every waiting prompt.
+        const bool one_pass_burst = config_.burst_one_pass && !rolling && !lane_decoding && !std::exchange(burst_narrow_, false);
+        const bool head_first = wide || group_window != 0U || one_pass_burst;
         // A whole-prompt group cannot capture a state at an intermediate boundary. Let the ordinary slice stop there
         // so requests already waiting for the checkpoint can restore it in the next admission round.
         const char* head_refusal = nullptr;
@@ -2294,12 +2699,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     return c.id != head && lanes_[c.id]->order < h.order;
                 });
             }
-            PrefillGroupPolicy policy = config_.prompt_group;
+            PrefillGroupPolicy policy =
+                one_pass_burst ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
             const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
-                    prefill_ms_left, capacity, group, rolling ? kPackingLookahead : 0U);
+                    prefill_ms_left, capacity, group, rolling || one_pass_burst ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
                 report_prefill_group_refusal(why, config_.prompt_group.requested_grouping());
             // A final member can lack company after packing a burst into physical
@@ -2311,7 +2717,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 h.whole && first.rows < policy.short_rows && first.rows <= policy.max_rows &&
                 first.rows <= capacity.member_rows && capacity.accepts(first.route_class);
             if (burst_tail) plan.prompt.front().rows = first.rows;
-            if (policy.route_lookahead != 0U || rolling) {
+            burst_pass = one_pass_burst && group.size() > 1U;
+            if (policy.route_lookahead != 0U || rolling || one_pass_burst) {
                 // Charge a waiting prompt once per group that actually bypasses it.
                 std::size_t next_member = 1;
                 for (std::size_t i = 1; i < candidates.size() && next_member < group.size(); ++i) {
@@ -2340,7 +2747,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         fail_lanes(failed, std::string("prefill: ") + ex.what());
     };
     if (group.size() > 1) {
-        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : "group-slice";
+        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : burst_pass ? "burst-one-pass"
+                                                                                                    : "group-slice";
         auto& members = round.members;
         members.clear();
         for (const auto i : group) {
@@ -2350,6 +2758,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                m.result.weight_extent});
             prompt_rows += m.prompt_left();
         }
+        // The lever's activity receipt: one line per cold burst (one per idle -> busy transition).
+        if (burst_pass)
+            std::fprintf(stderr, "strix-burst-one-pass/v1 dispatch members=%zu rows=%llu waiting=%zu\n", group.size(),
+                         static_cast<unsigned long long>(prompt_rows),
+                         static_cast<std::size_t>(std::ranges::count_if(lanes_, [](const auto& lane) {
+                             return lane && lane->prompt_left() != 0U;
+                         })) - group.size());
         account_gap(prompt_rows, false, group.size());
         prompt_rows = 0;
         const double t0 = now_ms();
@@ -2359,6 +2774,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                 cleanup_keeping_contract_error([&] { fail_prompt(std::span<const std::uint64_t>(group), ex); });
                 throw;
+            }
+            if (burst_pass && group.size() > PrefillGroupPolicy::kDefaultMaxMembers) {
+                // Blast radius: no member is failed for a wide pass; the next plan forms ordinary groups (each
+                // whole prompt restarts with first = true), whose failure then fails only its own members.
+                burst_narrow_ = true;
+                ++burst_retries_;
+                std::fprintf(stderr, "strix-burst-one-pass/v1 retry members=%zu reason=%s\n", group.size(), ex.what());
+                return;
             }
             fail_prompt(std::span<const std::uint64_t>(group), ex);
             if (rolling && lane_decoding) round.decode_due_after_prefill = true;
@@ -2598,6 +3021,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto& lane = *lanes_[id];
         return !lane.sampler && !lane.request.selection;
     };
+    const auto planned_wide_bucket = round.wide_verify.lane_bucket(static_cast<unsigned>(plan.decode_lanes.size()));
+    const bool wide_score_storage = planned_wide_bucket != 0U && backend_.supports_final_logits() &&
+        backend_.max_batch_verify_rows() >= planned_wide_bucket;
+    // A prompt piece that is not co-forwarded runs as its own prefill forward
+    // before (or after) the decode round, so the decoding lanes keep their
+    // wide round and their prepared blocks on prefill turns.
+    const bool planned_wide = planned_wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && !any_ride &&
+        std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t slot) {
+            const auto& lane = *lanes_[slot];
+            return !lane.request.selection && (!lane.sampler || wide_score_storage);
+        });
     const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
     const auto* schedule = [&]() -> const QualifiedCohortSchedule* {
         if (!config_.qualified_schedules || config_.qualified_schedules->empty() || !pure_decode ||
@@ -2633,9 +3067,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // burst can draft immediately.
     // Admission first holds every draft path, not only the batched round.
     const bool admission_first = round_proposer && config_.admission_first_drafts;
-    const bool hold_round_drafts = round_proposer &&
-        (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) && (external_queued != 0U || !waiting_.empty() ||
-            std::ranges::any_of(lanes_, [](const auto& lane) { return lane && lane->prompt_left() != 0U; }));
+    // A prompt served by windows rides the drafted forward itself (running rows first, the window fills the rest), so
+    // it never holds the other lanes' drafts; only a prompt that takes the prefill program does.
+    const bool hold_round_drafts = round_proposer && !planned_wide &&
+        (admission_first || (config_.deterministic_mixed_rounds && batch_policy)) &&
+        ((external_queued != 0U && !prompt_windows_.enabled()) ||
+            std::ranges::any_of(waiting_, [&](const Waiting& w) {
+                return prompt_windows_.holds_drafts(prompt_windows_.routes(w.request.prompt.size()));
+            }) ||
+            std::ranges::any_of(lanes_, [&](const auto& lane) {
+                return lane && lane->prompt_left() != 0U && prompt_windows_.holds_drafts(lane->windowed);
+            }));
+    if (windows_waiting && hold_round_drafts) ++window_held_;
     const bool adaptive_geometry = !draft_regime_refused && !hold_round_drafts && config_.adaptive_draft_depth &&
         !step_scratch_->startup_pricing &&
         !any_ride && !config_.uniform_verify_windows &&
@@ -2673,7 +3116,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             lane_cost_reason = "prompt-admission";
         else if (!round_proposer && live_lanes > lane_speculation.max_live) lane_cost_reason = "live-limit";
         else if (width < 2U || (!round_proposer && (any_ride || prompt_rows != 0U)) ||
-                 !std::ranges::all_of(plan.decode_lanes, greedy_lane))
+                 (!planned_wide && !std::ranges::all_of(plan.decode_lanes, greedy_lane)))
             lane_cost_reason = "ineligible-round";
         else if (!ordinary_batch_policy || !backend_.device_drafts() || !backend_.proposes_in_round())
             lane_cost_reason = "no-batched-drafter";
@@ -2914,8 +3357,124 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     if (spec_lanes != 0U) decode_ms_ += spec_ms;
 
+    // Prompt windows of this step: WAITING fills the rows RUNNING left (plan_mixed_windows), staged as kept greedy
+    // windows after the decode groups of the same verify. A lane whose piece starts its prompt is reset first.
+    auto& wnd = round.windows;
+    wnd.grants.clear();
+    const auto plan_windows = [&](std::uint64_t room, std::uint64_t groups) {
+        wnd.candidates.clear();
+        for (std::size_t i = 0; i < lanes_.size(); ++i) {
+            const auto& l = lanes_[i];
+            if (l && l->windowed && l->prompt_left() != 0U && ride[i] != 0)
+                wnd.candidates.push_back({static_cast<std::uint32_t>(i), l->order, l->prompt_read, l->request.prompt.size()});
+        }
+        return plan_mixed_windows(wnd.candidates, prompt_windows_, room, groups, wnd.sorted, wnd.grants);
+    };
+    const auto stage_windows = [&](std::vector<CohortGroup>& groups, std::vector<std::uint32_t>& tokens) {
+        for (const auto& g : wnd.grants) {
+            const Lane& l = *lanes_[g.lane];
+            if (g.first && !backend_.begin_prompt_window(g.lane))
+                throw std::logic_error("cohort decoder: the backend declined a prompt window it certified");
+            groups.push_back({g.lane, g.rows, false, l.order + 1U, l.position, static_cast<std::uint32_t>(tokens.size()),
+                              CohortOutput::greedy, 0U, true});
+            const auto prompt = std::span<const std::uint32_t>(l.request.prompt).subspan(
+                static_cast<std::size_t>(l.prompt_read), g.rows);
+            tokens.insert(tokens.end(), prompt.begin(), prompt.end());
+        }
+    };
+    // keep = every row; the terminal (a staged backend's next input) is the first id or the next prompt row.
+    const auto window_keep = [&](std::vector<std::uint32_t>& keep, std::vector<std::uint32_t>* terminal,
+                                 std::span<const std::uint32_t> top, std::size_t base) {
+        for (const auto& g : wnd.grants) {
+            keep.push_back(g.rows);
+            if (terminal) {
+                const Lane& l = *lanes_[g.lane];
+                terminal->push_back(g.final ? top[base + g.rows - 1U]
+                                            : l.request.prompt[static_cast<std::size_t>(l.prompt_read) + g.rows]);
+            }
+            base += g.rows;
+        }
+    };
+    const auto advance_windows = [&](std::span<const std::uint32_t> top, std::size_t base, double start_ms, double ms) {
+        for (const auto& g : wnd.grants) {
+            Lane& l = *lanes_[g.lane];
+            l.prompt_read += g.rows;
+            l.position += g.rows;
+            timeline("prefill", l, g.rows, start_ms, ms);
+            if (l.request.prefilled) l.request.prefilled(l.prompt_read);
+            window_rows_ += g.rows;
+            prefill_rows_ += g.rows;
+            ++window_pieces_;
+            const auto last = top[base + g.rows - 1U];
+            base += g.rows;
+            if (g.final) emit_first(g.lane, last);
+        }
+    };
+    // The windows in a verify of their own: no lane decodes this step, or its round cannot carry kept windows
+    // (device-proposed drafts). Same pieces and bits as merged ones. A backend failure fails the windows' lanes only.
+    double windows_alone_ms = 0.0;   // walls of the alone window verifies of this step (never decode time)
+    bool windows_alone_done = false;
+    bool windows_alone_ran = false;  // an alone window verify ran (or failed) this step: no price sample, no warm block
+    const auto serve_window_pass = [&]() -> bool {
+        windows_alone_done = true;
+        const auto room = std::min<std::uint64_t>(backend_.max_round_verify_rows(), step_token_cap);
+        if (plan_windows(room, backend_.lanes()) == 0U) return false;
+        windows_alone_ran = true;
+        wnd.groups.clear();
+        wnd.tokens.clear();
+        const double w0 = now_ms();
+        try {
+            stage_windows(wnd.groups, wnd.tokens);
+            wnd.top.assign(wnd.tokens.size(), 0U);
+            backend_.verify(wnd.groups, wnd.tokens, wnd.top);
+            wnd.keep.clear();
+            wnd.terminal.clear();
+            const bool selected = backend_.selected_commit_pending();
+            window_keep(wnd.keep, selected ? &wnd.terminal : nullptr, wnd.top, 0U);
+            if (selected) backend_.commit_selected(wnd.keep, wnd.terminal);
+            else backend_.commit(wnd.keep);
+        } catch (const std::exception& ex) {
+            wnd.failed.clear();
+            for (const auto& g : wnd.grants) wnd.failed.push_back(lanes_[g.lane].get());
+            wnd.grants.clear();
+            const auto fail = [&] {
+                cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
+                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+            };
+            if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
+                cleanup_keeping_contract_error(fail);
+                throw;
+            }
+            fail();
+            windows_alone_ms += now_ms() - w0;
+            return false;
+        }
+        const double ms = now_ms() - w0;
+        prompt_ms += ms;
+        prompt_ms_ += ms;
+        windows_alone_ms += ms;
+        ++window_alone_;
+        advance_windows(wnd.top, 0U, w0, ms);
+        wnd.grants.clear();
+        return true;
+    };
+    const auto serve_windows_alone = [&] { (void)serve_window_pass(); };
+
+    // A planned wide round keeps its padded bucket for the decode lanes: the step's windows run first, alone, outside
+    // the round's wall (as the prefill program did), so the wide prices and the windows' bits are both unchanged.
+    // An alone verify drops the decode lanes' prepared wide continuation (the backend discards its decode advance
+    // before a window), so the waiting prompts are served whole here, back to back (same pieces, same room per pass,
+    // so the same bits): one lost continuation per refill instead of one per piece-step. The decode lanes then draft
+    // their block in the foreground of this round, and are counted so.
+    if (windows_waiting && planned_wide && !decode_ids.empty()) {
+        for (std::size_t pass = 0; pass < kWideWindowPassesMax && serve_window_pass(); ++pass) {
+        }
+        if (windows_alone_ran)
+            for (const auto id : decode_ids) lanes_[id]->wide_warm = false;
+    }
     // 3. Decode round: every decoding lane holds its certain row; draft rows are bought by plan_rows.
     const double t0 = now_ms();
+    const double alone_before_round_ms = windows_alone_ms;
     auto& run = round.run;
     run.clear();
     for (const auto id : decode_ids) run.push_back(lanes_[id].get());
@@ -2983,6 +3542,16 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                      co_forward ? mixed_budget : backend_.rows_per_forward(), work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
                      static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
     };
+    const auto trace_wide_turn = [&](std::size_t decode_lanes, unsigned rows, const char* result) {
+        if (round.wide_verify.rows == 0U || decode_lanes < 2U || !speculative_replay_trace()) return;
+        const auto bucket = WideVerifyPlan{WideVerifyPlan::max_rows}.lane_bucket(static_cast<unsigned>(decode_lanes));
+        std::fprintf(stderr,
+            "strix-speculative-replay/v1 route=speculative_wide_round width=%u rows=%u lanes=%zu epoch=%llu "
+            "result=%s foreground=%u prepared_miss=%u startup=%u turn=%llu\n",
+            bucket, rows, decode_lanes, static_cast<unsigned long long>(serve::launch_epoch()), result,
+            unsigned{work.round_foreground}, unsigned{work.round_frontier_miss},
+            unsigned{startup_trial != nullptr}, static_cast<unsigned long long>(steps_));
+    };
     const auto trace = [&](std::size_t decode_lanes, double decode_ms) {
         if (timing) {
             timing->lanes = decode_lanes;
@@ -3039,10 +3608,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             return;
         }
     }
+    if (run.empty() && windows_waiting && !windows_alone_done) serve_windows_alone();
     if (run.empty()) {
         end_lane_select(spec_ms);
         planner_.account(prompt_ms, spec_ms, 0.0, prompt_rows);
         trace(spec_lanes, spec_ms);
+        trace_wide_turn(spec_lanes, spec_physical, "plain:split");
         receipt.forwards = static_cast<std::uint32_t>(spec_lanes) + (co_forward ? std::max(1U, work.passes) : 0U);
         write_receipt(static_cast<std::uint32_t>(spec_lanes), spec_physical + (co_forward ? rider_rows : 0U), 0.0, 0.0);
         for (auto& [l, error] : done) finish(*l, std::move(error));
@@ -3050,7 +3621,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     const std::size_t n = run.size();
     const auto width = static_cast<std::uint32_t>(n);
-    const bool startup_policy = round.startup_pricing && width > 1U;
+    const auto wide_bucket = round.wide_verify.lane_bucket(width);
+    const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
+    const bool wide_scores = !has_sampler || wide_score_storage;
+    const bool wide_round = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
+        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
+    const bool startup_policy = (round.startup_pricing || (wide_round && !startup_trial)) && width > 1U;
     std::size_t startup_context_band = 0U;
     spec::MeasuredRoundDepth* startup_cost = nullptr;
     const bool settled_cohort = startup_policy && external_queued == 0U && waiting_.empty() &&
@@ -3099,7 +3675,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A native co-forward has a separate compact score budget, below.
     const bool resident_mixed_scores = co_forward && !phase_programs;
     const bool retain_mixed_scores = resident_mixed_scores || scored_rows == 0U || n < scored_rows;
-    const auto backend_rows = !co_forward && scored_rows != 0U && retain_mixed_scores && n > 1U &&
+    const auto backend_rows = !wide_round && !co_forward && scored_rows != 0U && retain_mixed_scores && n > 1U &&
         max_draft_for_live(config_, live_lanes) != 0U && std::ranges::any_of(run, samples_draft_window)
         ? std::min(scored_rows, ordinary_rows) : ordinary_rows;
     const auto batch_rows = config_.uniform_verify_windows
@@ -3129,6 +3705,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // the same spare rows, so it starts from the configured maximum.
     auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round
         ? config_.max_draft : max_draft_for_live(config_, live_lanes), spare);
+    if (wide_round && batch_speculate)
+        draft_cap = std::min({config_.max_draft, WideVerifyPlan::max_drafts, spare});
     if (mixed_lane_policy && batch_speculate) {
         // A lane-only policy can have zero ordinary round depth. Its own
         // depth remains bounded by the unified verify grant.
@@ -3154,6 +3732,31 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     spec::MeasuredRoundDepth* measured_depth = nullptr;
     spec::RoundWorkHistory* round_work = nullptr;
     MeasuredRoundWorkBand work_band;
+    // The class is that of the MEAN lane context (the attention work is the
+    // sum of the contexts), so one long lane does not reprice the cohort.
+    // Past the last class end it is the last class + 1 (live prices only).
+    // An unpriced bucket uses the nearest priced class, lower first; with no
+    // quote at all the round keeps the reference policy (K granted) and the
+    // live price below learns from it.
+    std::size_t wide_context = wide_context_ends.size();
+    bool wide_priced = false;
+    if (wide_round) {
+        std::uint64_t context_sum = 0U;
+        for (const Lane* lane : run) context_sum += lane->position;
+        wide_context = wide_context_class(context_sum / n);
+        const auto classes = round.wide_work_prices.size();
+        const auto top = std::min(wide_context, classes - 1U);
+        for (std::size_t distance = 0U; distance < classes && !wide_priced; ++distance) {
+            for (const bool lower : {true, false}) {
+                if (wide_priced || (lower ? distance > top : distance == 0U || top + distance >= classes)) continue;
+                const auto& prices = round.wide_work_prices[lower ? top - distance : top + distance];
+                const auto quote = prices.find(wide_bucket);
+                if (quote == prices.end()) continue;
+                work_band = {quote->second.plain_ms, quote->second.drafts, 0.0};
+                wide_priced = true;
+            }
+        }
+    }
     spec::MeasuredRoundDepth::Choice measured_choice{};
     std::uint32_t priced_cap = 0U;
     if (adaptive) {
@@ -3165,8 +3768,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         for (const Lane* lane : run) context = std::max(context, lane->position);
         if (startup_policy) {
             priced_cap = std::min(draft_cap, spec::round_depth_limit(width, verify_budget, physical));
-            lane_cost_reason = startup_cost ? "startup-plain" : "startup-unpriced";
-            if (batch_speculate) measured_depth = startup_cost;
+            lane_cost_reason = startup_cost || work_band.plain_ms > 0.0 ? "startup-plain" : "startup-unpriced";
+            if (batch_speculate && !wide_round) measured_depth = startup_cost;
         } else if (full_round_price) {
             // Calibrated rounds can buy ragged prefixes. Each candidate is
             // checked against the aggregate row budget before it is priced.
@@ -3215,7 +3818,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             depth_choice = config_.qualified_schedules ? depth_policy->choose_cached(prompt_rows == 0U)
                                                        : depth_policy->choose(prompt_rows == 0U);
         }
-        draft_cap = full_round_price ? (measured_depth || round_work ? priced_cap : 0U) : depth_choice.depth;
+        draft_cap = full_round_price ? (measured_depth || round_work || wide_round || work_band.plain_ms > 0.0 ? priced_cap : 0U)
+                                     : depth_choice.depth;
     }
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
     const bool device_on = backend_.device_drafts();
@@ -3272,7 +3876,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A surviving nonzero slot can still use the batched drafter with one
     // decoder left. Bind it at its first grant as in a managed wide round.
     const bool lazy_round_binding = round_proposer &&
-        (config_.deterministic_mixed_rounds || admission_first || round.startup_pricing || startup_trial) &&
+        (config_.deterministic_mixed_rounds || admission_first || round.startup_pricing || startup_trial || wide_round) &&
         batch_speculate && (model_round || n == 1U);
     const bool prepare_windows = round.host_pipeline;
     std::size_t lookahead_hits = 0U;
@@ -3303,7 +3907,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool score_window = samples_draft_window(&l) && (n == 1U ||
             (retain_mixed_scores && backend_.reads_mixed_window_rows()));
         const bool one_row = (l.request.selection && (l.request.selection_reads_logits || batch_speculate)) ||
-                             (l.sampler && !score_window);
+                             (l.sampler && (wide_round || !score_window));
         auto window = backend_.max_window(decode_ids[k]);
         if (co_forward && config_.unified_token_budget && fwd.unified_window_rows != 0U)
             window = std::min(window, fwd.unified_window_rows);
@@ -3312,9 +3916,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool ready = lazy_round_binding || !round_proposer || !batch_speculate || draft_cap == 0U ||
             backend_.round_draft_ready(decode_ids[k], l.position);
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row || !ready});
+        if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }
     const auto& work_prior = calibrated_round ? band->prior : config_.prior;
     double work_plain_ms = 0.0;
+    const char* wide_reason = nullptr;
     if (full_round_price) {
         const bool idle_width = measured_width && prompt_rows == 0U;
         if (idle_width) measured_width->probes.advance();
@@ -3322,8 +3928,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const double prior_weight = std::max(1.0, config_.accept_weight);
         auto& candidates = round.depth_candidates;
         candidates.clear();
-        if ((round_work && (!frozen_work || !work_band.drafts.empty())) ||
-            (measured_depth && measured_depth->plain_ms() > 0.0 && (probe || measured_depth->has_draft_prices()))) {
+        if (wide_round) {
+            const auto* quote = work_band.drafts.empty() ? nullptr : &work_band.drafts.front();
+            const auto depth = quote ? quote->depth : std::min(draft_cap, WideVerifyPlan::max_drafts);
+            if (depth != 0U && (!quote || (quote->verify_rows == wide_bucket && quote->verify_passes == 1U))) {
+                for (auto& room : rooms) room = std::min(room, depth);
+                spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
+                spec::MeasuredRoundDepth::Candidate candidate{{depth, 0U, 0U}, static_cast<double>(width), 1U, wide_bucket};
+                for (std::size_t k = 0; k < n; ++k) {
+                    const auto& lane = *run[k];
+                    const auto room = rooms[k];
+                    candidate.shape.draft_lanes += room != 0U;
+                    candidate.shape.draft_rows += room;
+                    candidate.expected += measured_proposal_prefix({lane.tried, lane.kept}, room,
+                        config_.accept_prior, prior_weight).accepted;
+                }
+                if (candidate.shape.draft_rows != 0U) candidates.push_back(candidate);
+            }
+        } else if (!wide_round && ((round_work && (!frozen_work || !work_band.drafts.empty())) ||
+            (measured_depth && measured_depth->plain_ms() > 0.0 && (probe || measured_depth->has_draft_prices())))) {
             const auto max_room = *std::ranges::max_element(rooms);
             for (std::uint32_t depth = 1U; depth <= max_room;
                  depth += calibrated_round || startup_policy ? 1U : std::min(depth, max_room - depth)) {
@@ -3359,7 +3982,55 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 if (depth == max_room) break;
             }
         }
-        if (round_work) {
+        if (wide_round) {
+            // Steady price + the foreground surcharge for the lanes that will
+            // draft in the foreground, spread over the rounds that repay it.
+            // Served rounds replace either side of the startup quote. With no
+            // quote K is granted; a declined K is retried with backoff.
+            auto& live = round.wide_live[{wide_context, width}];
+            work_plain_ms = live.priced() ? live.plain_ms : work_band.plain_ms;
+            if (!candidates.empty()) {
+                const auto& candidate = candidates.front();
+                std::array<RoundWorkQuote, 1> quote{wide_priced ? work_band.drafts.front()
+                    : RoundWorkQuote{candidate.shape.depth, wide_bucket, 1U, 0.0, 0.0}};
+                if (live.priced()) quote.front().ms = live.steady_ms;
+                std::uint32_t foreground_lanes = 0U;
+                double remaining_tokens = 0.0;
+                for (std::size_t k = 0; k < n; ++k) {
+                    foreground_lanes += rooms[k] != 0U && !run[k]->wide_warm;
+                    remaining_tokens += static_cast<double>(token_limit(run[k]->request) - run[k]->result.ids.size());
+                }
+                const double horizon = foreground_amortising_rounds(remaining_tokens / width, candidate.expected / width);
+                const MeasuredRoundWorkBand priced{work_plain_ms, quote,
+                    static_cast<double>(foreground_lanes) / width / horizon};
+                if (!(work_plain_ms > 0.0) || !(quote.front().ms > 0.0)) {
+                    measured_choice = {candidate.shape, false, 0.0, candidate.expected};
+                    wide_reason = "wide-default";
+                } else {
+                    measured_choice = choose_round_work({}, work_prior, width, 1U, candidates, false, 0.0, &priced);
+                    if (measured_choice.shape.depth != 0U) {
+                        live.won();
+                        wide_reason = "wide-wins";
+                    } else if (live.probe_due()) {
+                        measured_choice = {candidate.shape, true,
+                            round_work_quote_ms(quote.front(), priced.foreground_share), candidate.expected};
+                        wide_reason = "wide-probe";
+                    } else wide_reason = "wide-plain";
+                }
+                // A granted K (priced or default) re-measures plain now and then.
+                if (measured_choice.shape.depth != 0U && !measured_choice.probe &&
+                    live.plain_refresh_due(wide_plain_refresh_rounds())) {
+                    measured_choice = {};
+                    wide_reason = "wide-plain-refresh";
+                }
+                if (speculative_replay_trace())
+                    std::fprintf(stderr, "strix-wide-price/v2 decision=%s bucket=%u lanes=%u class=%zu priced=%u "
+                        "plain_ms=%.3f steady_ms=%.3f foreground_ms=%.3f foreground_lanes=%u horizon=%.2f "
+                        "expected=%.2f live_plain=%u live_steady=%u\n", wide_reason, wide_bucket, width, wide_context,
+                        unsigned{wide_priced}, work_plain_ms, quote.front().ms, quote.front().foreground_ms,
+                        foreground_lanes, horizon, candidate.expected, live.plain_samples, live.steady_samples);
+            }
+        } else if (round_work) {
             const auto passes = plan_cohort_passes(width, backend_.rows_per_forward()).count;
             work_plain_ms = frozen_work ? work_band.plain_ms : plain_round_work_ms(work_prior, width, passes);
             measured_choice = choose_round_work(*round_work, work_prior, width, passes, candidates,
@@ -3372,12 +4043,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = measured_choice.shape.depth;
         for (std::size_t k = 0; k < n; ++k) {
             const auto& lane = *run[k];
-            rooms[k] = measured_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], draft_cap),
-                                                config_.accept_prior, prior_weight).depth;
+            rooms[k] = wide_round ? std::min(rooms[k], draft_cap)
+                : measured_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], draft_cap),
+                                            config_.accept_prior, prior_weight).depth;
         }
         if (round_work) {
             lane_cost_reason = frozen_work && work_plain_ms == 0.0 ? "work-unpriced" :
                 measured_choice.probe ? "work-retry" : draft_cap != 0U ? "work-wins" : "work-plain";
+        } else if (wide_reason) {
+            lane_cost_reason = wide_reason;
         } else if (startup_policy) {
             if (draft_cap != 0U) lane_cost_reason = "startup-draft-wins";
         } else if (!measured_depth) lane_cost_reason = "prompt-rider";
@@ -3393,7 +4067,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool dynamic_depth_available = config_.dynamic_draft_depth && !uniform && draft_cap != 0U &&
         backend_.max_batch_verify_rows() > 1U &&
         (drafts_on_device || block_offers) &&
-        std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); });
+        (wide_round || std::ranges::all_of(run, [](const Lane* lane) { return !lane->sampler || lane->sampler->coupled(); }));
     const bool dynamic_depth = dynamic_depth_available && !priced_depth && !startup_policy && !startup_trial;
     const auto base_row_cost = fitted_cost(sums_, config_, width);
     auto row_cost = base_row_cost;
@@ -3422,16 +4096,16 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     backend_.admit_round_draft_lane(decode_ids[k]);
                     lane.round_draft_bound = true;
                 }
-                if (!backend_.round_draft_ready(decode_ids[k], lane.position)) {
-                    rooms[k] = 0U;
-                    continue;
-                }
+            }
+            if ((lazy_round_binding || wide_round) && !backend_.round_draft_ready(decode_ids[k], lane.position)) {
+                rooms[k] = 0U;
+                continue;
             }
             proposals.push_back({decode_ids[k], rooms[k], lane.order + 1U, lane.position, lane.pending,
                 lane.sampler ? CohortOutput::sampled : CohortOutput::greedy, lane.sampler.get()});
         }
     };
-    if (!lazy_round_binding) grant_proposals();
+    if (!lazy_round_binding || wide_round) grant_proposals();
     auto& chain_jobs = round.chain_jobs;
     chain_jobs.clear();
     const auto reserve_resident = [&] {
@@ -3439,11 +4113,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             [](std::size_t count, const Lane* lane) { return count + lane->request.stop.size(); });
         return backend_.reserve_resident_round(proposals, stop_ids);
     };
-    const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const auto resident_eligible = [&](std::size_t k) {
         const auto& lane = *run[k];
-        if (lane.request.selection || (!has_sampler && lane.drafter && !config_.resident_drafts_with_lookup)) return false;
-        if (!lane.sampler) return true;
+        if (lane.request.selection || ((!has_sampler || wide_round) && lane.drafter && !config_.resident_drafts_with_lookup)) return false;
+        if (!lane.sampler || wide_round) return true;
         return lane.sampled_drafts && lane.sampler->coupled() && !lane.sampler->rng_digest() &&
             lane.sampler->options().force_reject_row == TokenSamplerOptions::forced_rejection_off &&
             device_draft_sampling_enabled(lane.sampler->policy()) && rooms[k] < spec::sampled_window_max_rows &&
@@ -3451,15 +4124,21 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     };
     // Managed drafts run after admission and return before the target starts.
     // The resident path can produce draft inputs inside the verify graph.
-    const bool resident_drafts = !model_round && dynamic_depth_available && config_.device_greedy_prefix &&
-        n > 1U && !proposals.empty() &&
+    const bool windows_to_merge = windows_waiting && !windows_alone_done && !wide_round;
+    const bool resident_drafts = (!model_round || wide_round) && dynamic_depth_available && config_.device_greedy_prefix &&
+        n > 1U && !proposals.empty() && !windows_to_merge &&
         !co_forward && !block_offers && resident_round_inputs_enabled() &&
         resident_round_fits(rooms, physical) &&
-        (!has_sampler || (backend_.supports_resident_sampled() && backend_.samples_windows_in_round() &&
+        (!has_sampler || wide_round || (backend_.supports_resident_sampled() && backend_.samples_windows_in_round() &&
             std::ranges::any_of(proposals, [](const auto& proposal) { return proposal.sampler != nullptr; }) &&
             envcfg::flag("STRIX_SERVE_RESIDENT_SAMPLED_DRAFTS", true))) &&
         std::ranges::all_of(std::views::iota(std::size_t{0}, n), resident_eligible) && reserve_resident();
-    const bool resident_sampled = resident_drafts && has_sampler;
+    const bool resident_sampled = resident_drafts && has_sampler && !wide_round;
+    // A lane leaves this turn with a prepared wide block only if it drafts
+    // resident in a wide round now (grant kept, rooms[k] != 0); any other
+    // decode turn ends its prepared block. An eager round clears it below.
+    for (std::size_t k = 0; k < n; ++k)
+        run[k]->wide_warm = wide_round && draft_cap != 0U && rooms[k] != 0U && resident_drafts;
     if (resident_drafts) {
         std::size_t offer = 0;
         for (std::size_t k = 0; k < n; ++k) {
@@ -3469,6 +4148,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 throw std::logic_error("cohort backend expanded or reordered a resident proposal grant");
             rooms[k] = reserved.room;
         }
+    }
+    if (wide_round && !resident_drafts) {
+        proposals.clear();
+        std::ranges::fill(rooms, 0U);
     }
     const auto prepare_drafts = [&] {
         for (std::size_t k = 0; block_offers && k < n; ++k) {
@@ -3494,7 +4177,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (temp.offer->plan.chain_depth != 0U) chain_jobs.push_back(sp.chain_job(*temp.offer));
         }
         if (!chain_jobs.empty()) backend_.draft_chains(chain_jobs);
-        if (lazy_round_binding) grant_proposals();
+        if (lazy_round_binding && !wide_round) grant_proposals();
         if (!resident_drafts && !proposals.empty()) backend_.propose_round(proposals);
     };
     // A few initial samples warm the regime. Regular updates reuse the
@@ -3660,7 +4343,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     }
     RowLimits row_limits;
-    row_limits.rows_per_forward = verify_budget;
+    // RUNNING first, but one window stays unbought while a prompt waits (no starvation under draft demand).
+    const bool merge_windows = windows_to_merge && !resident_drafts && riders.empty();
+    row_limits.rows_per_forward = verify_budget - prompt_windows_.reserve(merge_windows, verify_budget,
+                                                                          static_cast<std::uint32_t>(n));
     if (!adaptive && !dynamic_depth && config_.verify_first_device_draft && row_limits.rows_per_forward / 2U >= n) {
         for (std::size_t k = 0; k < n; ++k)
             if (round.decode[k].device_rows != 0U && demands[k].max_rows > 1U) demands[k].min_rows = 2U;
@@ -3704,6 +4390,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto& drafts = round.decode[k].drafts;
         tokens.insert(tokens.end(), drafts.begin(), drafts.begin() + (rows - 1U));
     }
+    // WAITING fills the rest of the same forward: the verify budget left after the running rows.
+    const std::size_t window_base = tokens.size();
+    bool windows_merged = false;
+    if (merge_windows) {
+        const auto round_rows = std::min<std::uint64_t>(verify_budget, step_token_cap);
+        const std::uint64_t lanes_left = backend_.lanes() > n ? backend_.lanes() - n : 0U;
+        if (round_rows > tokens.size() && plan_windows(round_rows - tokens.size(), lanes_left) != 0U) {
+            const bool round_drafted = window_base > n;
+            stage_windows(groups, tokens);
+            ++window_merged_;
+            windows_merged = true;
+            if (round_drafted) ++window_drafted_;
+        } else {
+            ++window_nofit_;  // the running rows left no window: progress comes from an alone verify
+        }
+    }
+    // Every waiting window advances every step: alone when it could not ride the round (no spare rows, a wide or
+    // resident round, a rider forward). Its wall is prompt time, subtracted from the round below.
+    if (windows_waiting && !windows_merged && !windows_alone_done) serve_windows_alone();
     if (co_forward && fill_after_verify) {
         limits.decode_rows = static_cast<std::uint32_t>(tokens.size());
         limits.prompt_row_budget = fwd.rows;
@@ -3736,6 +4441,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
         std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
         run.insert(run.end(), rider_run.begin(), rider_run.end());
+        for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
+        wnd.grants.clear();
         fail_lanes(run, std::string(what) + ": " + ex.what());
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
@@ -3800,7 +4507,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
                 device_prefixes = !resident_sampled;
             } else if (riders.empty()) {
-                if (config_.device_greedy_prefix && n > 1U && tokens.size() > n &&
+                if (config_.device_greedy_prefix && n > 1U && tokens.size() > n && wnd.grants.empty() &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
                     round.stops.clear();
                     for (const Lane* lane : run) round.stops.push_back(lane->request.stop);
@@ -3812,8 +4519,31 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 backend_.verify_with_prompts(riders, groups, tokens, top);
             }
         };
-        if (round.lookahead.empty()) forward();
-        else backend_.with_decode_overlap(overlap, std::ref(forward));
+        // Both the plain and the overlapped forward (the served route whenever the backend overlaps decode) fail
+        // the same way: the windows are this forward's new demand (fresh pages, reset lanes), they fail alone, as
+        // a failed prefill would, and the running lanes retry their own rows once without the overlap (a missed
+        // continuation is only a lookahead miss: the next step checks its step stamp before reuse).
+        try {
+            if (round.lookahead.empty())
+                forward();
+            else
+                backend_.with_decode_overlap(overlap, std::ref(forward));
+        } catch (const std::logic_error&) {
+            throw;
+        } catch (const std::exception& ex) {
+            if (wnd.grants.empty()) throw;
+            cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
+            wnd.failed.clear();
+            for (const auto& g : wnd.grants) wnd.failed.push_back(lanes_[g.lane].get());
+            wnd.grants.clear();
+            groups.resize(n);
+            tokens.resize(window_base);
+            top.assign(tokens.size(), 0U);
+            device_prefixes = false;
+            fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+            ++window_retried_;
+            forward();
+        }
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
         if (timing) {
@@ -4087,16 +4817,26 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 if (keep[k] != 0U) terminal[k] = top[offset + keep[k] - 1U];
                 offset += groups[k].rows;
             }
+            keep.resize(n);
+            window_keep(keep, &terminal, top, window_base);
             backend_.commit_selected(keep, terminal);
         } else {
+            keep.resize(n);
+            window_keep(keep, nullptr, top, window_base);
             backend_.commit_or_abort(keep);
         }
+        if (wide_round && startup_trial && resident_drafts) backend_.finish_wide_verify_calibration();
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("commit", ex); });
         throw;
     } catch (const std::exception& ex) {
         fail_forward("commit", ex);
         return;
+    }
+    // The merged windows are committed: their rows are the lanes' prompt rows; a final piece emits its first id.
+    if (!wnd.grants.empty()) {
+        advance_windows(top, window_base, now_ms() - receipt.verify_ms, receipt.verify_ms);
+        wnd.grants.clear();
     }
     const double commit_ms = millis(stamp() - commit_begin);
     if (timing) timing->commit_end = CohortHostStep::now();
@@ -4133,27 +4873,63 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     for (auto& selection_receipt : receipts)
         if (selection_receipt) selection_receipt->publish();  // the model prefix is committed: the selection state follows it
-    const double decode_ms = now_ms() - t0;
+    const double decode_ms = now_ms() - t0 - (windows_alone_ms - alone_before_round_ms);
+    // A round beside prompt windows (merged rows, or an alone window verify inside its wall) is no price sample.
+    // Includes the alone verifies before a wide round: they discarded that round's prepared continuation, so its
+    // wall carries a foreground draft that a clean wide price must not learn.
+    const bool window_step = windows_merged || windows_alone_ran;
     decode_ms_ += decode_ms;
     ++decode_passes_;
     std::uint32_t total_rows = 0;
-    for (const auto& g : groups) total_rows += g.rows;
+    for (std::size_t k = 0; k < n; ++k) total_rows += groups[k].rows;
     rows_ += total_rows;
-    total_rows += rider_rows;  // the forward's rows: its prompt rows are priced as rows (the row cost fit)
+    // the forward's rows: its prompt rows (riders or merged windows) are priced as rows (the row cost fit)
+    const auto window_round_rows = static_cast<std::uint32_t>(tokens.size() - window_base);
+    total_rows += rider_rows + window_round_rows;
     // A round that captured a graph prices the capture, not the rows (mixed_why): out of the row fit and the regime walls.
     const bool captured = riders.empty() && work.captures != 0U;
-    const bool drafted = total_rows > static_cast<std::uint32_t>(n);
+    const bool drafted = total_rows - window_round_rows > static_cast<std::uint32_t>(n);
     const double target_ms = std::max(0.0, decode_ms - proposal_ms);
-    if (startup_trial && width == startup_trial->width && prompt_rows == 0U && riders.empty() && !captured &&
+    if (round.wide_verify.rows != 0U && n + spec_lanes >= 2U) {
+        const auto* reason = spec_lanes != 0U ? "plain:split" :
+            work.wide_result ? work.wide_result :
+            wide_bucket == 0U ? "plain:bucket-unavailable" :
+            (prompt_rows != 0U && co_forward) || !riders.empty() ? "plain:prompt" :
+            !wide_scores ? "plain:score-capacity" :
+            !wide_round ? "plain:selection" :
+            draft_cap == 0U ? (lane_cost_reason ? lane_cost_reason : "plain:no-grant") :
+            !resident_drafts ? "plain:resident-admission" : "plain:no-wide-submit";
+        trace_wide_turn(n + spec_lanes, total_rows + spec_physical, reason);
+    }
+    const bool padded_replay = wide_round && resident_drafts && work.round_readbacks != 0U && work.eager == 0U &&
+        work.passes == 1U && work.physical_rows == wide_bucket;
+    // Served prices: a plain wide-eligible round, or a replayed steady K
+    // round in which no lane drafted in the foreground. Captures, foreground
+    // entries and repaired frontiers are not steady prices.
+    // Prefill turns are excluded: the synchronous prompt work lets the prior
+    // successor draft finish outside decode_ms. Keys are the live width.
+    if (wide_round && draft_cap != 0U && !padded_replay)
+        for (std::size_t k = 0; k < n; ++k) run[k]->wide_warm = false;
+    if (wide_round && !startup_trial) {
+        const bool clean = !captured && !captured_draft && riders.empty() && prompt_rows == 0U && !window_step;
+        const bool wide_drafted = draft_cap != 0U;
+        round.wide_live[{wide_context, width}].observe_round(wide_drafted, decode_ms, clean &&
+            (!wide_drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
+    }
+    if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
+        startup_trial->wide_ready = true;
+    if (startup_trial && width == startup_trial->width && prompt_rows == 0U && riders.empty() && !captured && !window_step &&
         (!startup_trial->work_pricing || (work.physical_rows >= total_rows && work.passes != 0U)) &&
-        !captured_draft && std::ranges::all_of(groups, [&](const auto& member) {
+        !captured_draft && (!wide_round || startup_trial->depth == 0U ||
+            (padded_replay && work.replays != 0U && !work.round_frontier_miss)) &&
+        std::ranges::all_of(groups, [&](const auto& member) {
             return member.rows == startup_trial->depth + 1U;
         })) {
         startup_trial->sample = {width, startup_trial->depth,
             work.physical_rows != 0U ? work.physical_rows : total_rows, std::max(work.passes, 1U),
-            startup_context_band, decode_ms, receipt.draft_ms, receipt.verify_ms, resident_drafts};
+            wide_round ? wide_context : startup_context_band, decode_ms, receipt.draft_ms, receipt.verify_ms, resident_drafts};
     }
-    if (startup_cost && config_.learn_cost && !captured && !captured_draft &&
+    if (startup_cost && !wide_round && config_.learn_cost && !captured && !captured_draft && !window_step &&
         std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
         // fewer rows. Learn only already calibrated arms; no blind probes.
@@ -4162,13 +4938,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // Managed depths price recurring work after graph capture. A declined
     // offer still costs its draft attempt and commits only the plain anchors.
-    if (measured_width && measured_depth && !captured_draft && prompt_rows == 0U && riders.empty() &&
+    if (measured_width && measured_depth && !captured_draft && prompt_rows == 0U && riders.empty() && !window_step &&
         std::ranges::find(keep, 0U) == keep.end()) {
         const double committed = std::accumulate(keep.begin(), keep.end(), 0.0);
         measured_width->observe(*measured_depth, width, measured_choice, decode_ms,
                                 committed, receipt.draft_ms, captured);
     }
-    if (round_work && drafted && prompt_rows == 0U &&
+    if (round_work && drafted && prompt_rows == 0U && !window_step &&
         total_rows - width == measured_choice.shape.draft_rows && std::ranges::find(keep, 0U) == keep.end()) {
         const auto committed = std::accumulate(keep.begin(), keep.end(), 0U);
         round_work->observe(measured_choice.shape, committed - width, work.passes, work.physical_rows);
@@ -4177,7 +4953,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A settled unpriced depth needs no more observations.
     if (depth_policy && (priced_depth || !depth_policy->settled()) &&
         (!captured || (priced_depth && draft_cap != 0U)) &&
-        prompt_rows == 0U && riders.empty() && std::ranges::find(keep, 0U) == keep.end() &&
+        prompt_rows == 0U && riders.empty() && !window_step && std::ranges::find(keep, 0U) == keep.end() &&
         (priced_depth || draft_cap == 0U || std::ranges::any_of(rooms, [](auto room) { return room != 0U; }))) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), 0.0) - static_cast<double>(n);
         depth_policy->observe(draft_cap, accepted / static_cast<double>(n), decode_ms);
@@ -4185,7 +4961,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if ((cost_controlled || calibrated_round || startup_policy) && (receipt_on || config_.trace_steps)) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), std::uint64_t{0},
             [](std::uint64_t sum, auto kept) { return sum + (kept == 0U ? 0U : kept - 1U); });
-        const double plain_ms = round_work ? work_plain_ms : startup_cost ? startup_cost->plain_ms()
+        const double plain_ms = wide_round || round_work ? work_plain_ms : startup_cost ? startup_cost->plain_ms()
             : measured_depth ? measured_depth->plain_ms()
             : depth_policy ? depth_policy->choose(false, 1.0, 0U).ms : 0.0;
         const double priced_ms = full_round_price ? measured_choice.ms : depth_choice.ms;
@@ -4201,22 +4977,22 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                      static_cast<unsigned long long>(accepted), decode_ms, plain_ms, priced_ms,
                      full_round_price ? measured_choice.gain : depth_choice.gain, expected,
                      plain_ms / static_cast<double>(width), expected > 0.0 ? priced_ms / expected : 0.0,
-                     lane_cost_reason, startup_policy ? "startup" :
+                     lane_cost_reason, wide_round ? "wide-bucket-startup" : startup_policy ? "startup" :
                         calibrated_round ? "work-calibrated" : round_work && frozen_work ? "work-startup" :
                         round_work ? "work-prior" : "wall",
                      work.physical_rows, calibrated_round ? band->verify_row_ms : 0.0);
     }
-    if (!co_forward && !captured && (!price_mixed || sample_mixed) &&
+    if (!co_forward && !captured && !window_step && (!price_mixed || sample_mixed) &&
         (!(config_.price_mixed_rows || adaptive) || (riders.empty() && !drafted)))
         observe_cost(total_rows, static_cast<std::uint32_t>(n), target_ms);
-    if (mixed_costs && prompt_rows == 0U && !captured) {
+    if (mixed_costs && prompt_rows == 0U && !captured && !window_step) {
         ++mixed_costs->rounds;
         if (sample_mixed && !resident_drafts) {
             mixed_costs->observe(total_rows, width, target_ms);
             if (sample_proposal) mixed_costs->observe_proposal(proposal_ms);
         }
     }
-    if (regime != nullptr && riders.empty() && !captured) {
+    if (regime != nullptr && riders.empty() && !captured && !window_step) {
         const double per_lane = target_ms / static_cast<double>(n);
         if (!price_mixed) {
             double& ema = drafted ? regime->drafted_ms : regime->plain_ms;
@@ -4238,7 +5014,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // rows is priced without them (the fitted row cost per draft row): a prompt arriving raises the live lanes and the
     // next round runs under the by-live draft cap, so a lone lane's long window must not shrink the next prompt's
     // grant. A round without drafts is recorded as measured, as in a cohort that never drafts.
-    const std::uint32_t draft_rows = total_rows - static_cast<std::uint32_t>(n);
+    const std::uint32_t draft_rows = total_rows - window_round_rows - static_cast<std::uint32_t>(n);
     if (!co_forward) last_decode_ms_ = price_mixed ? (drafted || !sample_mixed ? row_cost.fixed_ms : target_ms) : draft_rows == 0U
         ? decode_ms
         : std::max(0.0, decode_ms - static_cast<double>(draft_rows) *

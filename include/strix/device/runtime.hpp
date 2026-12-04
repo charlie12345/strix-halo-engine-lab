@@ -195,9 +195,14 @@ inline void synchronize(Stream stream) {
 // Record without submitting. A declined recording always exits capture mode and destroys
 // its unfinished graph before the serial owner may enter the eager path.
 template <class Work>
-STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work& work) {
+STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work& work,
+                                           const char** cause = nullptr) {
+    const auto failed = [&](const char* why) {
+        if (cause) *cause = why;
+        return STRIX_DEVICE_RT(Graph_t){};
+    };
     if (STRIX_DEVICE_RT(StreamBeginCapture)(stream, STRIX_DEVICE_RT(StreamCaptureModeThreadLocal)) !=
-            STRIX_DEVICE_RT(Success)) return nullptr;
+            STRIX_DEVICE_RT(Success)) return failed("begin-capture");
 
     capturing = true;
     bool enqueued = false;
@@ -218,7 +223,10 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
         check(STRIX_DEVICE_RT(StreamIsCapturing)(stream, &state), "query failed step capture");
         if (state != STRIX_DEVICE_RT(StreamCaptureStatusNone)) check(end, "end step capture");
     }
-    return nullptr;
+    // A throwing body is usually an illegal call during capture (for example
+    // a first-use allocation); the eager fallback then performs it.
+    return failed(!enqueued ? "work-threw" : end == STRIX_DEVICE_RT(ErrorStreamCaptureInvalidated)
+        ? "capture-invalidated" : "end-capture");
 }
 
 inline Status instantiate_step_graph(STRIX_DEVICE_RT(GraphExec_t)* executable, STRIX_DEVICE_RT(Graph_t) graph) {
@@ -322,6 +330,8 @@ public:
 
     [[nodiscard]] unsigned instantiations() const noexcept { return instantiations_; }
     [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
+    // Why the last capture of this graph did not install ("none" after a success).
+    [[nodiscard]] const char* capture_failure() const noexcept { return capture_failure_; }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     // Program replay supplies a stable device block and stages its transfers
@@ -417,16 +427,19 @@ private:
             work();
         };
         const exec::GraphRecording recording;
-        const auto graph = record_step_graph(stream, capturing_, capture);
+        const auto graph = record_step_graph(stream, capturing_, capture, &capture_failure_);
         if (!graph) return false;
         std::size_t count{};
-        const bool instantiated = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident,
-                                                          count_kinds_ ? &node_kinds_ : nullptr) &&
-                                  instantiate(graph, rows);
+        const bool inspected = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident,
+                                                       count_kinds_ ? &node_kinds_ : nullptr);
+        const bool instantiated = inspected && instantiate(graph, rows);
         (void)STRIX_DEVICE_RT(GraphDestroy)(graph);
         if (instantiated) {
             nodes_ = count;
             route_counter_.installed(recording);
+            capture_failure_ = "none";
+        } else {
+            capture_failure_ = inspected ? "instantiate" : "graph-inspection";
         }
         return instantiated;
     }
@@ -453,6 +466,7 @@ private:
     bool capturing_{};
     unsigned instantiations_{};
     std::size_t nodes_{};
+    const char* capture_failure_ = "none";
     GraphNodeCounts node_kinds_;
     bool count_kinds_{};
     exec::StepGraphSubmissions submissions_;

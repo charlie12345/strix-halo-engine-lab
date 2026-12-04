@@ -1,5 +1,6 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
+#include "strix/serve/step_budget.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 
@@ -81,8 +82,12 @@ Json route_counters_json(const exec::RouteCounters& counts, std::uint64_t finish
 struct CohortSession::HostTiming {
     std::array<CohortHostStep, 512> rows{};
     std::size_t used = 0, dropped = 0;
+    // STRIX_SERVE_STEP_BUDGET: aggregated lines, every step counted (no row limit).
+    std::unique_ptr<StepBudget> budget;
+    CohortHostStep budget_row{};
 
     void flush() {
+        if (budget) budget->flush();
         for (std::size_t i = 0; i < used; ++i) {
             const auto& r = rows[i];
             const auto ns = [](std::int64_t value) { return static_cast<long long>(value); };
@@ -141,8 +146,16 @@ CohortSession::CohortSession(GenerationQueue& queue, CohortBackend& backend, Coh
         owner_.arrival_gather = std::chrono::milliseconds(ms);
     if (owner_.arrival_gather < std::chrono::microseconds::zero())
         throw std::invalid_argument("cohort session arrival gather must not be negative");
+    if (const long ms = env_number<long>("STRIX_SERVE_ARRIVAL_GATHER_MAX_MS", -1L, 0L, 1000L); ms >= 0L)
+        owner_.arrival_gather_max = std::chrono::milliseconds(ms);
+    if (cohort_.burst_one_pass())
+        std::fprintf(stderr, "strix-burst-gather/v1 gather_us=%lld max_us=%lld grows=%u\n",
+                     static_cast<long long>(owner_.arrival_gather.count()),
+                     static_cast<long long>(owner_.arrival_gather_max.count()),
+                     static_cast<unsigned>(owner_.arrival_gather_max > owner_.arrival_gather));
     if (owner_.idle && owner_.idle_interval <= std::chrono::milliseconds::zero())
         throw std::invalid_argument("cohort session idle interval must be positive");
+    cohort_.calibrate_startup();
 }
 
 session::Capabilities CohortSession::caps() const {
@@ -367,18 +380,22 @@ session::StepResult CohortSession::decode(session::KvHandle&, const session::Sam
 }
 
 void CohortSession::turn(SessionRuntime& owner) {
-    // The listener has opened before the owner runs. Publish the table at
-    // this idle boundary, before taking the first queued request.
-    cohort_.calibrate_startup();
     CohortHostStep* timing = nullptr;
-    if (host_step_timing_enabled()) {
+    const bool row_timing = host_step_timing_enabled();
+    const auto budget_steps = step_budget_steps();
+    if (row_timing || budget_steps != 0U) {
         if (!host_timing_) host_timing_ = std::make_unique<HostTiming>();
-        if (host_timing_->used < host_timing_->rows.size()) {
+        if (budget_steps != 0U && !host_timing_->budget) host_timing_->budget = std::make_unique<StepBudget>(budget_steps);
+        if (row_timing && host_timing_->used < host_timing_->rows.size())
             timing = &host_timing_->rows[host_timing_->used];
+        else if (host_timing_->budget)
+            timing = &host_timing_->budget_row;
+        if (timing) {
             *timing = {};
             timing->turn_start = CohortHostStep::now();
         }
     }
+    StepBudget* const budget = host_timing_ ? host_timing_->budget.get() : nullptr;
     const bool count_routes = exec::route_counters_enabled();
     const exec::RouteCounterScope count(count_routes ? &route_counters_ : nullptr);
     // With an idle hook the owner never blocks in the queue: it waits at most idle_interval below.
@@ -431,19 +448,32 @@ void CohortSession::turn(SessionRuntime& owner) {
     };
     admit();
     // A control wakeup or a refused request can leave every free slot
-    // unchanged. Keep collecting until the original deadline or capacity.
+    // unchanged. Keep collecting until the deadline or capacity. A one-pass
+    // burst restarts the window on each admitted arrival, up to its cap.
     if (from_idle && !cohort_.idle() && owner_.arrival_gather.count() > 0) {
-        const auto deadline = std::chrono::steady_clock::now() + owner_.arrival_gather;
+        const auto start = std::chrono::steady_clock::now();
+        const bool grows = cohort_.burst_one_pass() && owner_.arrival_gather_max > owner_.arrival_gather;
+        const auto cap = start + (grows ? owner_.arrival_gather_max : owner_.arrival_gather);
+        auto deadline = start + owner_.arrival_gather;
         while (owner.live() < slots_ && !owner.stopping() && std::chrono::steady_clock::now() < deadline) {
+            const auto before = owner.live();
             queue_.wait_for_work_until(deadline);
             admit();
+            if (grows && owner.live() > before)
+                deadline = std::min(cap, std::chrono::steady_clock::now() + owner_.arrival_gather);
         }
     }
     const bool ran_step = !cohort_.idle();
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
         const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
-        cohort_.step(waiting, timing);
+        if (budget) {
+            const StepBudget::Scope budget_scope(budget);
+            cohort_.step(waiting, timing);
+            budget->end_step();  // the step's last device mark
+        } else {
+            cohort_.step(waiting, timing);
+        }
         if (timing) timing->step_end = CohortHostStep::now();
         if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {
@@ -505,9 +535,12 @@ void CohortSession::turn(SessionRuntime& owner) {
         if (timing && timing->step_start != 0) {
             timing->finished = static_cast<unsigned>(finished.size());
             timing->turn_end = CohortHostStep::now();
-            ++host_timing_->used;
+            if (budget) budget->add(*timing);
+            if (timing != &host_timing_->budget_row) ++host_timing_->used;
         } else if (!timing && ran_step) {
             ++host_timing_->dropped;
+        } else if (!ran_step && budget) {
+            budget->idle_turn();
         }
         if (cohort_.idle()) host_timing_->flush();
     }

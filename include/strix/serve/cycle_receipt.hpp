@@ -54,6 +54,9 @@ struct CohortVerifyWork {
     std::uint64_t h2d_bytes = 0, d2h_bytes = 0, d2d_bytes = 0;
     std::uint32_t max_pass_rows = 0;
     std::uint32_t round_readbacks = 0, round_draft_lanes = 0;
+    bool round_foreground = false;
+    bool round_frontier_miss = false;
+    const char* wide_result = nullptr;
     std::optional<spec::RoundDeviceTimes> round_device{};
 };
 

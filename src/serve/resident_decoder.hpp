@@ -707,6 +707,15 @@ public:
         stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
     }
 
+    void stage_wide_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
+                              std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                              std::span<std::uint32_t> keep, std::span<std::uint32_t> usable,
+                              std::span<const std::uint8_t> score_readers) {
+        if (wide_verify_plan().rows == 0U || score_readers.size() != lanes.size())
+            throw std::logic_error("wide resident verify: invalid score reader set");
+        stage_mixed_slots(lanes, tokens, top, true, stops, keep, usable, tokens, score_readers);
+    }
+
     void stage_resident_sampled_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
                                          std::span<std::uint32_t> top,
                                          std::span<const std::span<const std::uint32_t>> stops,
@@ -781,6 +790,10 @@ public:
         last_logit_rows_ = project ? 1U : 0U;
         return token;
     }
+    // Prompt windows (serve::CohortConfig::mixed_windows): a fresh sequence with nothing committed, as
+    // prefill_slot_piece(first = true) starts one; the prompt rows then follow as kept verify windows.
+    void begin_prompt_window(unsigned slot) { reset_slot(slot); }
+
     void set_co_forward(bool enabled) {
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
@@ -929,21 +942,34 @@ public:
         }
     }
     [[nodiscard]] bool window_programs() const noexcept {
+        return window_programs_decline() == serve::ResidentWindowDecline::none;
+    }
+    // The first declining term of the shared admission (serve/resident_window_policy.hpp). A lone HIP served window
+    // replays beside the independent cohort step cache; a CUDA chain does so only under STRIX_SERVE_CHAIN_WINDOWS.
+    [[nodiscard]] serve::ResidentWindowDecline window_programs_decline() const noexcept {
+        static const bool chain_beside_cohort = serve::chain_windows_beside_cohort_requested();
         const auto& programs = backend_.programs();
-        // A lone HIP served window can replay beside the independent cohort
-        // step cache. The existing CUDA admission still prefers cohort steps.
-        if ((!Backend::kBackendHip || !slot_windows_) && slots_.size() > 1U &&
-            programs.cohort_step_graphs() && cohort_policy_.enabled) return false;
-        const bool available = window_programs_ && programs.step_graphs() && programs.admits_resident_window() &&
-                               kv_windows_supported();
+        serve::ResidentWindowAdmission in{};
+        in.hip = Backend::kBackendHip;
+        in.requested = window_programs_;
+        in.slot_windows = slot_windows_;
+        in.chain_beside_cohort = chain_beside_cohort;
+        in.slots = static_cast<unsigned>(slots_.size());
+        in.cohort_step_graphs = programs.cohort_step_graphs();
+        in.cohort_enabled = cohort_policy_.enabled;
+        in.step_graphs = programs.step_graphs();
+        in.stable = programs.admits_resident_window();
+        in.kv_windows = kv_windows_supported();
+        in.tape_rows = tape_rows_;
 #if defined(__HIPCC__)
         // set_verify_rows binds the served tape independently of the
         // constructor's resident-drafter tape reservation.
-        return available && verify_rows_ && (slot_windows_ || tape_rows_ > 1U);
+        in.verify_rows = verify_rows_;
 #else
-        // The CUDA taped program is qualified on device-resident linear BF16 KV.
-        return available && !layout_.paged() && !window_integer_projection_ && tape_rows_ > 1U;
+        in.paged = layout_.paged();
+        in.integer_projection = window_integer_projection_;
 #endif
+        return serve::resident_window_admission(in);
     }
 
     // Capture the supported taped widths on the empty first slot. A budgeted
@@ -1419,7 +1445,43 @@ public:
     }
 
     void bind_live_cohort_tiles(LiveCohortTiles tiles) noexcept { live_cohort_tiles_ = tiles; }
+    void bind_wide_verify(WideVerifyPlan plan, bool grouped_target, bool row_split, bool hip_fixed) {
+        if (plan.rows == 0U) return;
+        const char* reason = !grouped_target ? "resident grouped MoE must include verify"
+            : Backend::kBackendHip && !hip_fixed ? "HIP requires the fixed FAST resident arithmetic"
+            : !Backend::kBackendHip && !row_split ? "CUDA requires admitted resident row-split attention"
+            : !Backend::kBackendHip && (!has_tensor_head() || !head_policy().fixed_int8() ||
+                !decode_step_.wide_verify_identity(true)) ? "CUDA requires the fixed resident step and a fixed tensor head"
+            : nullptr;
+        if (reason) {
+            decline_wide_verify(reason);
+            return;
+        }
+        wide_verify_ = {std::bit_floor(std::min(plan.rows, mixed_verify_rows_))};
+    }
+
+    [[nodiscard]] std::uint64_t wide_verify_target_row_bytes() const noexcept {
+        return activations_.span().size_bytes() + embeddings_.span().size_bytes() + hidden_.span().size_bytes() +
+               logits_.span().size_bytes() + token_ids_.span().size_bytes();
+    }
+
+    static void decline_wide_verify(const char* reason) {
+        WideVerifyPlan::decline(reason, Model::model_id);
+    }
+
+    [[nodiscard]] WideVerifyPlan configured_wide_verify() const noexcept { return wide_verify_; }
+    [[nodiscard]] WideVerifyPlan wide_verify_plan() const {
+        if (wide_verify_.rows == 0U) return {};
+        if (speculative_round_draft_ && speculative_round_draft_->supports_wide_verify() &&
+            !cohort_window_program_declined_ && max_mixed_rows() > 1U && admits_speculative_round())
+            return {wide_verify_.rows, cohort_tap_rows_};
+        decline_wide_verify("resident verify window, DFlash, or graph unavailable");
+        return {};
+    }
+
     [[nodiscard]] unsigned limit_verify_rows(unsigned live, unsigned offered) const {
+        if (const auto plan = wide_verify_plan(); plan.rows != 0U && live > 1U && live <= WideVerifyPlan::max_lanes)
+            return plan.limit(live, offered);
         const bool chained = live > 1U && chained_speculative_round_enabled();
         return live_cohort_tiles_.verify_rows(live, chained ? std::min(offered, max_mixed_rows()) : offered, chained);
     }
@@ -2826,8 +2888,8 @@ private:
     }
 
     [[nodiscard]] bool chained_speculative_round_enabled() const {
-        return live_cohort_tiles_.chained_spec_round && !resident_round_launch_failed_ &&
-               !speculative_round_allocation_failed_ && admits_speculative_round();
+        return (live_cohort_tiles_.chained_spec_round || wide_verify_plan().rows != 0U) &&
+            !resident_round_launch_failed_ && !speculative_round_allocation_failed_ && admits_speculative_round();
     }
 
     [[nodiscard]] bool stages_speculative_bucket() const {
@@ -2840,7 +2902,7 @@ private:
 
     template <class Forward>
     void run_mixed_program(Forward& forward, unsigned width, ResidentAppendKind kind, unsigned cohort_width,
-                           const exec::CohortTableRow* table) {
+                           const exec::CohortTableRow* table, bool wide = false) {
         padded_groups_.assign(groups_.begin(), groups_.end());
         for (auto rows = static_cast<std::uint32_t>(pass_ids_.size()); rows < width; ++rows)
             padded_groups_.push_back({groups_.front().state, {groups_.front().chunk.first_position, 1U}});
@@ -2849,32 +2911,39 @@ private:
         forward.run_batch(padded_groups_, width, embeddings, hidden_.span().first(elements), [&] {
 #if defined(__HIPCC__)
             (void)table;
+            (void)wide;
             embed(pass_ids_, embeddings, width, kind, cohort_width);
 #else
-            embed_lanes(embeddings, width, kind, nullptr, table, cohort_width, static_cast<unsigned>(pass_ids_.size()));
+            embed_lanes(embeddings, width, kind, nullptr, table, cohort_width,
+                        wide ? width : static_cast<unsigned>(pass_ids_.size()));
 #endif
         });
     }
 
-    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes);
+    bool prepare_speculative_histories(std::span<const ::strix::session::SlotRows> lanes, bool wide);
     bool bind_round_history(unsigned slot, const AppendState& state, std::span<const float> checkpoint);
     bool enqueue_mixed_history_repair(std::span<const typename AppendState::StagedPrefix> prefixes);
 
     template <class Forward, class Output>
     serve::SpeculativeRoundGraph::Submission submit_speculative_round(
         std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> ids,
-        unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened,
+        unsigned width, ResidentAppendKind kind, unsigned cohort_width, bool screened, bool wide,
         std::uint64_t draft_key, bool repair_tapes, bool resident, const ResidentRoundInputs& sampled_inputs,
         [[maybe_unused]] const float* score_data, Forward&& forward, Output&& output) {
         if (width > exec::kCohortTableMaxRows) return {};
-        backend_.prepare_route(width, kind, cohort_width, static_cast<unsigned>(ids.size()));
+        backend_.prepare_route(width, kind, cohort_width, wide ? width : static_cast<unsigned>(ids.size()));
         const auto taped = describe_mixed_windows(lanes);
         const bool records = taped < lanes.size();
         speculative_round_table_.resize(width);
         const auto submission = exec::fill_cohort_window_table(speculative_round_table_, mixed_windows_, ids,
             static_cast<unsigned>(slots_.size()), cohort_context_);
-        const auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
+        auto attention_requests = backend_.programs().attention_request_shape(mixed_windows_);
         const auto rows = static_cast<unsigned>(ids.size());
+        const auto active_lanes = static_cast<unsigned>(lanes.size());
+        const auto launch_lanes = wide ? width / WideVerifyPlan::lane_rows : active_lanes;
+        // Wide uses the fixed row-split plan. The table still defines every
+        // actual query window and visible KV use during replay.
+        if (wide) attention_requests = {};
         const auto tape_base = records ? reinterpret_cast<std::uintptr_t>(groups_[taped].state->convolution_tape_data()) : 0U;
         const auto enqueue_target = [&](const exec::CohortTableRow* table) {
             auto lane_view = cohort_lanes(lanes.front().slot, width, table);
@@ -2891,7 +2960,7 @@ private:
         const auto enqueue_inputs = [&](auto* table) {
             if (resident)
                 speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail->resident_inputs(),
-                                                                 table, *mixed_greedy_prefix_, lanes.size());
+                                                                 table, *mixed_greedy_prefix_, launch_lanes);
         };
         const auto enqueue_reply = [&](bool capturing) {
             if (sampled) sampled_input_reply_->enqueue(speculative_round_graph_->device_table(), rows, stream_.get());
@@ -2920,11 +2989,11 @@ private:
             resident_draft_identity(), static_cast<unsigned>(kind), cohort_width, tape_rows,
             attention_requests.graph_key()};
         // The chained reply stages and repairs its own histories.
-        const bool stage_histories = stages_speculative_bucket();
+        const bool stage_histories = wide || stages_speculative_bucket();
         const auto stage_chain_history = [&] {
             std::size_t history_work = 0U;
             if (repair_tapes && stage_histories) {
-                speculative_round_graph_->stage_history(speculative_round_history_views_);
+                speculative_round_graph_->stage_history(speculative_round_history_views_, launch_lanes);
                 for (const auto& history : speculative_round_history_views_)
                     history_work = std::max(history_work, history.elements());
             }
@@ -2933,7 +3002,7 @@ private:
         const auto repair_history = [&](std::size_t history_work) {
             if (!repair_tapes) return;
             if (stage_histories) {
-                speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);
+                speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, launch_lanes, history_work);
             } else {
                 for (unsigned i = 0U; i < lanes.size(); ++i)
                     speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
@@ -2943,18 +3012,17 @@ private:
             tail->resident_inputs().next_lanes != 0U) {
             using Phase = SpeculativeRoundGraph::Phase;
             const auto history_work = stage_chain_history();
-            return speculative_round_graph_->submit(submission.rows, key, true, rows,
-                [&](auto* table, bool capturing) {
+            const auto round = [&](auto* table, bool capturing) {
                     const auto mark = [&](Phase phase) { speculative_round_graph_->mark_phase(phase, capturing); };
                     mark(Phase::verify_begin);
                     enqueue_inputs(table);
                     enqueue_target(table);
-                    output(table, true, false);
+                    output(table, true, false, wide);
                     mark(Phase::accept_begin);
-                    mixed_greedy_prefix_->enqueue(lanes.size(), greedy_, stream_.get(), table);
+                    mixed_greedy_prefix_->enqueue(launch_lanes, greedy_, stream_.get(), table);
                     repair_history(history_work);
                     speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
-                        greedy_.device_picks(), rows, &*mixed_greedy_prefix_, static_cast<unsigned>(lanes.size()));
+                        greedy_.device_picks(), wide ? width : rows, &*mixed_greedy_prefix_, launch_lanes, wide);
                     mark(Phase::successor_begin);
                     tail->enqueue(*mixed_greedy_prefix_, greedy_, true);
                     // The lookahead has latched the prefix metadata. Let the
@@ -2964,7 +3032,33 @@ private:
                     enqueue_draft(capturing);
                     mark(Phase::successor_end);
                     if (timed) speculative_round_graph_->signal_reply(capturing);
-                }, SpeculativeRoundGraph::ChainedReply{static_cast<unsigned>(lanes.size()), binding});
+            };
+            if (wide) {
+                if (!is_indirect_draft_shape(draft_key) || tail->resident_inputs().next_lanes != launch_lanes)
+                    throw std::logic_error("invalid padded speculative draft binding");
+                // Only an already enabled controller extends to the wide
+                // panels, and only while recording or executing this round.
+                const bool panels = width > kCudaControllerMaxRows &&
+                    dense_policy_.cuda_controller == ResidentCudaControllerBand::all;
+                struct RestoreDense {
+                    Backend& backend;
+                    const ResidentDensePolicy& policy;
+                    bool bound;
+                    ~RestoreDense() { if (bound) backend.bind_dense_policy(policy); }
+                } restore{backend_, dense_policy_, panels};
+                if (panels) {
+                    auto policy = dense_policy_;
+                    policy.cuda_controller = ResidentCudaControllerBand::verify_to512;
+                    backend_.bind_dense_policy(policy);
+                }
+                return speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+            }
+            return speculative_round_graph_->submit(submission.rows, key, true, rows, round,
+                SpeculativeRoundGraph::ChainedReply{active_lanes, binding});
+        }
+        if (wide) {
+            decline_wide_verify("padded chained reply or tape staging unavailable");
+            return {};
         }
         // The provisional target owns its own device table. The epilogue
         // reads the current lane geometry after that target has been queued.
@@ -3217,6 +3311,7 @@ private:
     serve::CohortVerifyWork decode_slot_work_{};
     exec::CohortProgramPolicy cohort_policy_{exec::resolve_cohort_programs(backend_.packed_decode())};
     ResidentDensePolicy dense_policy_{};
+    WideVerifyPlan wide_verify_;
     LiveCohortTiles live_cohort_tiles_{};
     ResidentDecodeStepPlan decode_step_{};
     // Packed decode and wide serving replay the mixed pass by default.

@@ -131,7 +131,7 @@ An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
 (the verify widths, then one stage per draft arm); a started stage runs its
 fixed sample count, so every published table has the same counts. An incomplete
 table (a budget exhausted before a stage starts) uses ordinary greedy scalar
-decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=0` restores the previous arm selection
+decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` enables this floor (off by default); 0 keeps the previous arm selection
 and lets an incomplete calibration use the incumbent costs.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.
@@ -151,7 +151,9 @@ Requests use these prices and verified prefix outcomes throughout serving.
 
 `STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
 `STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over
-startup measurements. `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
+startup measurements. Deterministic work pricing requires a persistent cost table
+for startup measurements. Without one it records `no-frozen-cost-table`.
+`STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
 budget in milliseconds (default 12000), read only before each width starts; a
 started width runs all its sweeps. The `strix-round-work-calibration/v1`
 and `strix-lane-cost/v1` receipts show the price source and round decisions.
@@ -159,6 +161,69 @@ The prices come only from the frozen cost table (`keep_first`): the first
 process for a key measures once and every later process reads the same quotes.
 Without a cost table (`STRIX_COST_TABLE=0`, a baseline run, or no binary
 identity) the lever declines with `no-frozen-cost-table` and nothing is timed.
+
+### Resident wide verify
+
+`STRIX_SERVE_WIDE_VERIFY=1` opts into padded resident verification on admitted
+FAST or TURBO routes with a resident DFlash drafter and width-stable target
+arithmetic. The unset default is off in both tiers until its own timing
+receipt; the startup line `strix-wide-verify/v1` and
+`strix-wide-verify-reservation/v1 status=admitted` show that a run used it.
+On CUDA the admission also needs the resident decode step
+(`STRIX_RESIDENT_DECODE_STEP=1`), a fixed tensor head (W8A8 or A16) and BF16
+KV for the draft/verify graph. The launch uses eight physical rows per lane in
+buckets M16 through M512. Padded lanes borrow a live lane's draft slot but
+never write its draft KV ring. A request can use an anchor alone when it
+reaches its token, position or tap limit. Sampled requests use an anchor and
+read its scores when the target can retain all score rows for the pass.
+
+The owner calibrates once before opening the listener. It freezes prices
+by physical bucket and context class (the mean live context of the round).
+The three context classes end at 128, 512 and 2048 positions, exclusive.
+Each class has its own cost table identity and a bounded quote window
+governed by `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS`. A bucket and class
+without a quote grants the draft depth; a declined grant is retried with
+backoff. The shortest-context ladder also warms the graph executables. A
+cache hit warms the short ladder with four-token seeds and skips the medium-
+and long-context trials. Set `STRIX_COST_TABLE_DIR` to reuse the same quotes
+across service restarts.
+A startup sweep is plain after a draft round (not recorded), plain after
+plain, a foreground draft round with one cold lane, and a steady draft round.
+Plain and steady keep their fastest of four samples; the foreground surcharge
+keeps its slowest of two. During service, decode turns without prompt rows
+replace both sides of the quote together once each side has two samples at
+the same live width; while the draft keeps winning, two plain rounds every
+256 won rounds re-measure plain (the second is the price).
+`STRIX_SERVE_WIDE_PLAIN_REFRESH` sets that period (minimum 2, which the ids
+gate uses to alternate the two routes); the startup line prints it.
+The device and context receipts record the table used for a run.
+
+The successor draft uses committed taps and can run while the reply copies
+to the host. A new lane or a lane that advanced through plain decode only
+refreshes the projection it needs. Each target submission follows the
+scheduler's next grant.
+
+`strix-wide-verify-reservation/v1` reports the admitted width, slots, device
+bytes in the target row buffers, bytes charged for window programs,
+the slot footprint and the free memory observed at admission. Enable
+`STRIX_SERVE_SPECULATIVE_REPLAY_TRACE=1` for one replay or fallback receipt
+per multi-lane decode turn, including turns that also served prompt rows.
+The replay gate uses all eligible service turns and excludes startup trials.
+
+`STRIX_SERVE_SPECULATIVE_REPLAY=1` (FAST or TURBO, default off) replays the
+staged draft pass from a bounded ladder: live lanes pad to a rung of the
+verify-row ladder with copies of the first live lane that read its draft
+rings but never store into them. With `STRIX_SERVE_SPECULATIVE_REPLAY_WARM`
+(default on) the owner runs one short single-lane request before listening,
+which records every (rung, depth) of the first binding;
+`strix-speculative-replay-warm/v1` reports its host time, device MiB,
+captures and failures, and `startup=1`. Other dense or sampled bindings
+record on first use. A failed capture prints
+`strix-speculative-replay-capture-failed/v1` with its cause and is retried
+once. The ladder line states whether the cache limit can miss on capacity;
+a final counter receipt prints when the drafter closes. The continuation
+draft at eight or more lanes is captured only through the wide verify route.
+
 
 ## Grouped prompt prefill
 
@@ -226,6 +291,36 @@ reason, gap target and elapsed time since the oldest token delivery.
 `STRIX_SERVE_ARRIVAL_GATHER_MS` sets the idle cohort's initial wait in milliseconds.
 The window closes when the slots fill or the deadline elapses. Queue control
 wakeups leave the deadline in effect.
+
+`STRIX_SERVE_BURST_ONE_PASS=1` (default off) lets an idle cohort's prompt group
+fill the executor's certified single physical pass (up to 64 members), and
+`STRIX_SERVE_ARRIVAL_GATHER_MAX_MS` (default 300) caps an idle gather that
+restarts its wait on each admitted arrival. The load line
+`strix-burst-one-pass/v1` states whether the lever applies and why not
+(for example `rolling-prefill`). A failed pass wider than an ordinary group is
+retried once in ordinary groups.
+
+`STRIX_SERVE_MIXED_WINDOWS=1` (default off) serves whole greedy prompts of at
+most `STRIX_SERVE_MIXED_PROMPT_ROWS` rows (default 256) as kept verify windows
+of the backend's window width inside the decode forward: running lanes take
+their rows first, waiting prompts fill the remaining verify budget of the same
+forward, and no running lane waits for a separate prompt pass. The route is
+chosen per prompt, never by load. It replaces the phase-program co-forward
+when both are requested. The load line `strix-mixed-windows/v1` states the
+window, the row limit and the reason; a summary line at exit counts the rows,
+pieces, merged and standalone steps, merged steps that also carried drafts,
+steps that held drafts, steps with no spare window and failed merged forwards.
+
+A window prompt never holds the other lanes' drafts. Every waiting window
+advances every step: in the decode forward when the running rows leave room,
+otherwise in a verify of its own (also before a wide round, whose padded
+bucket carries decode lanes only); that verify is timed as prompt work, and
+no cost learner samples a round that carried windows. Every window verify,
+alone, merged or replayed after a KV preemption, takes the backend's mixed
+pass, so a prompt's rows have one arithmetic route. A merged forward that
+fails fails the window lanes only; the running lanes retry once. Window lanes
+neither read nor publish the paged prefix cache. EXACT declines the route
+(`reason=exact-route`).
 
 ## Replica routing
 

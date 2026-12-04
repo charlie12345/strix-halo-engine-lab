@@ -176,7 +176,7 @@ void wide_controller(const Weights& weights, cudaStream_t stream) {
     namespace cuda = strix::cuda_core;
     constexpr unsigned guard = 4U;
     const bool saved_pdl = cuda::pdl_enabled();
-    for (const unsigned rows : {17U, 32U, 33U, 64U, 65U, 127U, 128U}) {
+    for (const unsigned rows : {17U, 32U, 33U, 64U, 65U, 127U, 128U, 129U, 256U, 512U}) {
         const auto count = std::size_t{rows} * kWidth;
         const auto scratch_count = block::scratch_elements_for(rows, kWidth);
         Device<float> raw(count + 2U * guard), message(count), reference(count), scratch(scratch_count + 2U * guard);
@@ -375,7 +375,7 @@ void bench_wide(unsigned reps) {
         weights.push_back(std::make_unique<Weights>());
         fill_weights(*weights.back(), cs, 100U + i);
     }
-    for (const unsigned rows : {17U, 32U, 64U, 128U}) {
+    for (const unsigned rows : {17U, 32U, 64U, 128U, 256U, 512U}) {
         const auto count = std::size_t{rows} * kWidth;
         Device<float> raw(count), message(count), output(count), scratch(layout.scratch_elements(rows));
         std::vector<float> raw_values(count), message_values(count);

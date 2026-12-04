@@ -185,6 +185,11 @@ struct ResidentDensePolicy {
     // and cohort launches store each row's one-row bits); otherwise the grouped tiles stay as they are.
     [[nodiscard]] constexpr bool hip_grouped_expert_decode() const noexcept { return !hip_fixed_wmma(); }
 
+    // Fused BF16 router + top-k (moe_core::try_enqueue_*bf16_route_topk) runs the tight per-output sweep, the same
+    // bits as the separate tight router only. Under the fixed WMMA candidate the separate router runs the fixed
+    // WMMA rows, so the fused entries stand down and both settings launch the same router: ids equal fused/unfused.
+    [[nodiscard]] constexpr bool hip_fused_router() const noexcept { return !hip_fixed_wmma(); }
+
     // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
     // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too
     // (its separate launches cost 22.4 / 39.4 / 75.6 us against 15.5 / 22.3 / 32.1 fused at rows 1 / 8 / 16,

@@ -1255,6 +1255,22 @@ static bool check_fixed_wmma_bindings() {
     // Packed decode: fused tight controller at every row count of the cohort table, the fixed identity included.
     constexpr auto fixed = ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, true);
     static_assert(fixed.hip_fixed_wmma());
+    // Fused router + top-k: tight sweep only. Candidate on -> declined, so the fused and unfused settings launch
+    // the same fixed WMMA router (ids equal); candidate off -> fused tight sweep == separate tight rows.
+    static_assert(!fixed.hip_fused_router());
+    static_assert(ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, false).hip_fused_router());
+    static_assert(ResidentDensePolicy::resolve(strix::profile::all_on::Tier::exact, true, false, false).hip_fused_router());
+    static_assert(ResidentDensePolicy{}.hip_fused_router());
+    for (const bool candidate : {false, true}) {
+        const auto policy = ResidentDensePolicy::resolve(strix::profile::all_on::Tier::fast, true, true, candidate);
+        // Router arithmetic chosen with fusion requested vs not: fused runs the tight sweep only when admitted.
+        const bool fused_tight = policy.hip_fused_router() || !policy.hip_fixed_wmma();
+        const bool unfused_tight = !policy.hip_fixed_wmma();
+        if (fused_tight != unfused_tight || policy.hip_fused_router() == candidate) {
+            std::cerr << "fused router arithmetic differs from the separate router, candidate=" << candidate << '\n';
+            return false;
+        }
+    }
     static_assert(!ResidentDensePolicy::hip_controller_tiled(true) && ResidentDensePolicy::hip_controller_tiled(false));
     static_assert(ResidentDensePolicy::hip_controller_fused_rows(true, 16U) == strix::exec::kCohortTableMaxRows);
     static_assert(ResidentDensePolicy::hip_controller_fused_rows(false, 16U) == 16U);

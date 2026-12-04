@@ -113,7 +113,8 @@
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
             MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),
-            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_);
+            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_,
+            dense_policy_.hip_fused_router());
         if (fused_route) {
             check(*fused_route);
         } else {

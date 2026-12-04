@@ -57,9 +57,12 @@ bool verify_fused_router(hipStream_t stream) {
     auto& fused = result[1];
     const auto run_fused = [&](unsigned rows, bool enabled) {
         return moe_core::try_enqueue_bf16_route_topk<MiniRoutePolicy, inkling2::detail::MiniMoeMath, Traits>(
-            rows, width, input, router, fused.logits, bias, fused.ids, fused.weights, &fused.status, stream, enabled);
+            rows, width, input, router, fused.logits, bias, fused.ids, fused.weights, &fused.status, stream, true, enabled);
     };
-    bool ok = !run_fused(1U, false) && !run_fused(2U, true);
+    // The fixed WMMA dense candidate declines fusion (the separate router runs its rows).
+    bool ok = !run_fused(1U, false) && !run_fused(2U, true) &&
+        !moe_core::try_enqueue_bf16_route_topk<MiniRoutePolicy, inkling2::detail::MiniMoeMath, Traits>(
+            1U, width, input, router, fused.logits, bias, fused.ids, fused.weights, &fused.status, stream, false, true);
     for (unsigned trial = 0U; trial < 64U; ++trial) {
         for (unsigned i = 0U; i < width; ++i)
             input[i] = static_cast<float>(static_cast<int>((i * 13U + trial) % 37U) - 18) / 32.0F;

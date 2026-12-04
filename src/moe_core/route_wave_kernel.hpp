@@ -256,15 +256,17 @@ inline bool hip_bf16_route_topk_enabled() {
     return enabled;
 }
 
+// tight_router: the separate router would run the tight BF16 rows
+// (ResidentDensePolicy::hip_fused_router()); false declines so fused == unfused bits.
 // The status word is zero on entry and has the usual checked-router value
 // on exit. Each in-flight call owns its logits and status until completion.
 template <class Policy, class Math, class Traits>
 std::optional<hipError_t> try_enqueue_bf16_route_topk(
     unsigned rows, unsigned width, const float* input, const std::uint16_t* router, float* logits,
     const float* bias, std::uint32_t* ids, float* weights, unsigned* status, hipStream_t stream,
-    bool enabled = hip_bf16_route_topk_enabled()) {
+    bool tight_router, bool enabled = hip_bf16_route_topk_enabled()) {
     static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
-    if (!enabled || rows != 1U || width == 0U || width % 16U != 0U || !input || !router ||
+    if (!enabled || !tight_router || rows != 1U || width == 0U || width % 16U != 0U || !input || !router ||
         reinterpret_cast<std::uintptr_t>(input) % 16U != 0U || reinterpret_cast<std::uintptr_t>(router) % 16U != 0U ||
         !logits || !bias || !ids || !weights || !status)
         return std::nullopt;
@@ -285,11 +287,11 @@ template <class Policy, class Math, class Traits>
 std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
     grouped_microscaled::Schedule schedule, unsigned rows, unsigned width, const float* input,
     const std::uint16_t* router, float* logits, const float* bias, std::uint32_t* ids, float* weights,
-    unsigned* status, unsigned* arrivals, hipStream_t stream) {
+    unsigned* status, unsigned* arrivals, hipStream_t stream, bool tight_router) {
     static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
     static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_ROUTE_TOPK", false, EnvFlagMatch::exact);
     const bool fused = schedule == grouped_microscaled::Schedule::short_wmma || enabled;
-    if (!fused || !grouped_microscaled::is_sparse_decode(schedule) ||
+    if (!fused || !tight_router || !grouped_microscaled::is_sparse_decode(schedule) ||
         rows == 0U || rows > grouped_microscaled::kSparseDecodeRows || width == 0U || width % 16U != 0U ||
         !input || !router || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U ||
         reinterpret_cast<std::uintptr_t>(router) % 16U != 0U || !logits || !bias || !ids || !weights ||

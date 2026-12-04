@@ -220,7 +220,7 @@ struct Fixture {
                 const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits>(
                     gm::register_wmma::short_wmma_enabled() ? gm::Schedule::short_wmma : gm::Schedule::sparse_decode,
                     n, Shape::hidden, input.data(), router.data(), logits.data(),
-                    bias.data(), ids.data(), route_weights.data(), status.data(), failure.data(), nullptr);
+                    bias.data(), ids.data(), route_weights.data(), status.data(), failure.data(), nullptr, true);
                 if (!fused) return;
                 check(*fused, "fused router launch");
                 const auto actual_weights = route_weights.download(assignments);

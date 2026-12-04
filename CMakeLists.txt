@@ -347,6 +347,7 @@ add_library(strix_core STATIC
     src/execution_tensor_access.cpp
     src/execution_resources.cpp
     src/gguf_reader.cpp
+    src/gguf_fused_rows.cpp
     src/model_family_registry.cpp
     src/kernel_registry.cpp
     src/mapped_model_file.cpp
@@ -481,6 +482,9 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_gate_capture_test.py")
         set_tests_properties(strix-qwen4-gate-capture-tests PROPERTIES
             LABELS "cpu;qwen;tools;gate" TIMEOUT 300 SKIP_RETURN_CODE 77)
+        add_test(NAME strix-qwen4-join-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_join_test.py")
+        set_tests_properties(strix-qwen4-join-tests PROPERTIES LABELS "cpu;qwen;tools" TIMEOUT 60)
     endif()
 endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"
@@ -3277,6 +3281,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-weight-pack-tests)
     add_test(NAME strix-weight-pack-tests COMMAND strix-weight-pack-tests)
     set_tests_properties(strix-weight-pack-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-gguf-fused-rows-tests tests/gguf_fused_rows_tests.cpp)
+    target_include_directories(strix-gguf-fused-rows-tests PRIVATE include)
+    target_link_libraries(strix-gguf-fused-rows-tests PRIVATE strix_core)
+    target_compile_features(strix-gguf-fused-rows-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-gguf-fused-rows-tests)
+    add_test(NAME strix-gguf-fused-rows-tests COMMAND strix-gguf-fused-rows-tests)
+    set_tests_properties(strix-gguf-fused-rows-tests PROPERTIES LABELS "cpu")
     add_executable(strix-qwen-mtp-v2-shape-tests tests/qwen_mtp_v2_shape_tests.cpp)
     target_include_directories(strix-qwen-mtp-v2-shape-tests PRIVATE include)
     target_compile_features(strix-qwen-mtp-v2-shape-tests PRIVATE cxx_std_20)

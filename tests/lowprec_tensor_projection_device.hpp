@@ -182,10 +182,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     float tolerance = 1e-5F;
 #if defined(__HIPCC__)
                     if (format == lp::TensorWeight::w6_group32 && lp::hip_backend::w6_register_b::enabled())
-                        tolerance += 1e-4F * std::fabs(expected);
+                        tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid
 #endif
                     if (!(std::fabs(value - expected) < tolerance))
-                        throw std::runtime_error("incorrect tensor projection FP32 dot");
+                        throw std::runtime_error("incorrect tensor projection FP32 dot: got " + std::to_string(value) +
+                                                 " want " + std::to_string(expected) + " rows " + std::to_string(rows) +
+                                                 " k " + std::to_string(k));
                     raw_output[cell] = value;
                 }
             }

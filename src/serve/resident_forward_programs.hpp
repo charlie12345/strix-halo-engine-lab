@@ -6,6 +6,7 @@
 #include "strix/device/profiles.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/exec/width_graphs.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/serve/step_stage_clock.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_readback.hpp"
@@ -571,6 +572,7 @@ public:
             if (const auto* advance = std::exchange(step_advance_, nullptr); advance && (*advance)()) return;
         }
         step_stage(StepStage::head, stream_);  // head and status reply (budget clock only)
+        step_family(StepFamily::head, stream_);
         if (window_program_ && window_program_->resident_finish) {
             head();
             (*window_program_->resident_finish)();

@@ -474,6 +474,7 @@
                     },
                     [&] {
                         check(prepare_with(prepare));
+                        serve::step_family(serve::StepFamily::attn_core, stream_);
                         launch_visits(visits);
                         return cudaSuccess;
                     },
@@ -483,8 +484,10 @@
 #endif
             {
                 check(prepare_with(prepare));
+                serve::step_family(serve::StepFamily::attn_core, stream_);
                 launch_visits(visits);
             }
+            serve::step_family(serve::StepFamily::attn_out, stream_);
             if (single && !kv_write.prologue_prepared) {
                 // A taped (staged verify) chunk keeps its raw K/V rows, the inputs of the two KV convolutions
                 // (verify rows lever: the shared session tape is bound only then).

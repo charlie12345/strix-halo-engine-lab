@@ -8,6 +8,7 @@
 #include "inkling2_mini_messages.hpp"
 #include "inkling2_mini_state.hpp"
 #include "strix/lowprec/contract.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/serve/step_stage_clock.hpp"
 
 #include <algorithm>
@@ -313,6 +314,7 @@ private:
                 block_images_.fill(Pool::none);
                 hidden_image_ = pool_.hold(0U);
             }
+            family(serve::StepFamily::other);
             if (first == 0U) {
                 backend_.copy(embeddings, hidden_);
             } else {
@@ -323,6 +325,7 @@ private:
             }
             MiniLayers::run(*this, first, last);
             if (last != kLogicalVisits) return;
+            family(serve::StepFamily::head);  // final read, norm and the caller's LM head up to the next stamp
             bool output_ready = false;
             if constexpr (requires { backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output); })
                 output_ready = backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output);
@@ -370,7 +373,19 @@ private:
 
         // Binding of the shared step-budget clock (STRIX_SERVE_STEP_BUDGET; a null load when off).
         void stage(serve::StepStage at) {
-            if constexpr (requires { backend_.stream(); }) serve::step_stage(at, backend_.stream());
+            if constexpr (requires { backend_.stream(); }) {
+                serve::step_stage(at, backend_.stream());
+                using F = serve::StepFamily;
+                const F family = at == serve::StepStage::controller ? F::controller
+                               : at == serve::StepStage::attention ? F::attn_prologue
+                               : at == serve::StepStage::convolution ? F::conv_residual
+                               : at == serve::StepStage::moe ? F::moe_route : F::other;
+                serve::step_family(family, backend_.stream());
+            }
+        }
+        // Binding of the family timer (STRIX_STEP_FAMILY_TIMER; a static load when off).
+        void family(serve::StepFamily at) {
+            if constexpr (requires { backend_.stream(); }) serve::step_family(at, backend_.stream());
         }
 
         void run_layer(LayerVisit visit) {
@@ -413,6 +428,7 @@ private:
                     input_ready = backend_.try_layer_input_set(visit, raw, normalized);
             }
             if (!input_ready) {
+                family(serve::StepFamily::dense_proj);
                 const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
                 // The q / k / v controllers are independent: the backend may launch them as one controller site.
                 constexpr bool site_batch = requires { backend_.begin_controller_batch(); };
@@ -488,6 +504,7 @@ private:
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
             } else if (!mlp_read && !try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
                 residual_read(residual_, mlp_site, 1U);
+                family(serve::StepFamily::dense_proj);
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
             }
             stage(serve::StepStage::moe);

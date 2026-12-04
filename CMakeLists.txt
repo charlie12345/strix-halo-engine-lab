@@ -1400,6 +1400,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-step-lanes-tests)
     add_test(NAME strix-step-lanes-tests COMMAND strix-step-lanes-tests)
     set_tests_properties(strix-step-lanes-tests PROPERTIES LABELS "cpu;serve")
+    # Per-kernel-family device timer (STRIX_STEP_FAMILY_TIMER): stamp arithmetic, window deltas, receipt line.
+    add_executable(strix-step-family-timer-tests tests/step_family_timer_tests.cpp)
+    target_include_directories(strix-step-family-timer-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+    target_compile_features(strix-step-family-timer-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-step-family-timer-tests)
+    add_test(NAME strix-step-family-timer-tests COMMAND strix-step-family-timer-tests)
+    set_tests_properties(strix-step-family-timer-tests PROPERTIES LABELS "cpu;serve")
 
     add_executable(strix-cohort-graph-policy-tests tests/cohort_graph_policy_tests.cpp)
     target_include_directories(strix-cohort-graph-policy-tests PRIVATE ${CMAKE_SOURCE_DIR}/include)

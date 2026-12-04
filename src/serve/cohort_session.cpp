@@ -1,6 +1,7 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
 #include "strix/serve/step_budget.hpp"
+#include "strix/serve/step_family_timer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
@@ -474,6 +475,7 @@ void CohortSession::turn(SessionRuntime& owner) {
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
         const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
+        step_family_round_begin();  // STRIX_STEP_FAMILY_TIMER (a static load when off)
         if (budget) {
             const StepBudget::Scope budget_scope(budget);
             cohort_.step(waiting, timing);
@@ -481,6 +483,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         } else {
             cohort_.step(waiting, timing);
         }
+        step_family_round_end();
         if (timing) timing->step_end = CohortHostStep::now();
         if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {

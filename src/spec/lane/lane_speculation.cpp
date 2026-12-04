@@ -6,6 +6,7 @@
 #include "strix/exec/route_counters.hpp"
 #include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/cost/cost_table_cache.hpp"
+#include "strix/spec/device_accept.hpp"
 #include "strix/spec/selector/block_setup.hpp"
 #include "strix/spec/verify/greedy_prefix.hpp"
 
@@ -23,6 +24,17 @@
 #include <stdexcept>
 
 namespace strix::serve {
+namespace {
+
+// STRIX_SPEC_DEVICE_ACCEPT: the greedy prefix runs through the device-accept body (spec/device_accept.hpp),
+// the same contract the device kernel evaluates; off keeps the host prefix. Both give the same count.
+std::uint32_t accept_greedy(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t> target,
+                            std::span<const std::uint32_t> stops) {
+    if (spec::device_accept_enabled()) return spec::device_accept_count(drafts, target, stops);
+    return static_cast<std::uint32_t>(spec::greedy_matching_prefix(drafts, target, stops));
+}
+
+}  // namespace
 
 struct LaneDepthCosts {
     struct Draft {
@@ -219,7 +231,7 @@ spec::StepRecord LaneSpeculator::Linear::finish(std::span<const std::uint32_t> g
                                               std::vector<std::uint32_t>& emitted) {
     if (rows_.empty() || greedy.size() != rows_.size())
         throw std::logic_error("linear lane: wrong verify row count");
-    const auto accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(block_.drafts, greedy, stops));
+    const auto accepted = accept_greedy(block_.drafts, greedy, stops);
     const auto kept = greedy.first(accepted + 1);
     selector_.drafter(arm_).observe(block_, accepted, verify_ms, kept, context_);
     selector_.end_pass(arm_, kept, selector_.now_ms() - started_ms_, {}, !block_.drafts.empty());
@@ -310,7 +322,7 @@ spec::StepRecord NativeLaneDecoder::step(CohortBackend& backend, NativeLaneDraft
     const auto start = Clock::now();
     target.verify(rows_, top_);
     const auto offered = std::span(rows_).subspan(1U);
-    const auto accepted = static_cast<std::uint32_t>(spec::greedy_matching_prefix(offered, top_, request.stops));
+    const auto accepted = accept_greedy(offered, top_, request.stops);
     target.commit(accepted + 1U);
     kept_ = accepted + 1U;
     record.verify_ms = elapsed(start);

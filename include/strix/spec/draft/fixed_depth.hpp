@@ -53,4 +53,17 @@ struct FixedDepthCaps {
     return value;
 }
 
+// Priced fixed depth (STRIX_SPEC_FIXED_DEPTH_PRICED = 1, default 0 = forced). Off: an admitted fixed-K shape is
+// taken whatever its price. On: the untrimmed fixed-K shape is one more candidate of the incumbent priced chooser
+// (same price, same expected-gain rule), so K runs only in the rounds where its priced yield beats the incumbent
+// depths. Depth only changes how many rows a round verifies, never the emitted ids. Read once, printed once.
+[[nodiscard]] inline bool fixed_depth_priced() {
+    static const bool value = [] {
+        const bool on = envcfg::flag("STRIX_SPEC_FIXED_DEPTH_PRICED", false, EnvFlagMatch::exact);
+        if (fixed_depth() != 0U) std::fprintf(stderr, "strix-spec-fixed-depth-priced/v1 priced=%u\n", on ? 1U : 0U);
+        return on;
+    }();
+    return value;
+}
+
 }  // namespace strix::spec::draft

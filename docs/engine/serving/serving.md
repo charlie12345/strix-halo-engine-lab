@@ -212,6 +212,19 @@ the same live width; while the draft keeps winning, two plain rounds every
 256 won rounds re-measure plain (the second is the price).
 `STRIX_SERVE_WIDE_PLAIN_REFRESH` sets that period (minimum 2, which the ids
 gate uses to alternate the two routes); the startup line prints it.
+The wide price compares the wide K round with plain only. With
+`STRIX_SERVE_WIDE_ARBITER=1` (default 0) an eligible round also competes with
+the narrow priced depth the same width runs without wide verify: per context
+class and live width, committed ids per decode ms of clean rounds (no capture,
+prompt rows or riders) of each route; wide is tried first, then narrow, then
+the higher yield serves and the other route is re-measured by two rounds every
+`STRIX_SERVE_WIDE_ARBITER_PROBE` rounds (default 64). The first round after a
+route switch is not a sample. `strix-wide-arbiter/v1` prints the setting and
+the wide trace reports `narrow:arbiter`. Ids do not depend on the route.
+`STRIX_SPEC_FIXED_DEPTH_PRICED=1` (default 0) turns `STRIX_SPEC_FIXED_DEPTH`
+from a forced depth into one more priced candidate: the untrimmed K shape runs
+only in rounds where its priced yield beats the incumbent depths
+(`strix-spec-fixed-depth-priced/v1`).
 The device and context receipts record the table used for a run.
 
 The successor draft uses committed taps and can run while the reply copies

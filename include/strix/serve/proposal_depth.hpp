@@ -268,6 +268,54 @@ struct WideLivePrice {
     }
 };
 
+// Wide-verify route arbiter (STRIX_SERVE_WIDE_ARBITER = 1, default 0). The wide round and the incumbent narrow
+// priced round of the same key (context class, live width) compete on realized yield: committed ids per decode ms
+// of clean served rounds. The wide price alone compares K against plain only, so a width whose narrow priced depth
+// beats both used to lose to "wide wins against plain" (rf_refaudit SPEC item 1). Order: wide until it has
+// min_samples, then narrow until it has min_samples, then the higher yield serves and the other route is re-measured
+// by probe_rounds rounds every probe_period served rounds. The first round after a route switch pays the previous
+// route's tail (successor draft) and is not a sample. Emitted ids never depend on the route: wide admission requires
+// the fixed (width-independent) arithmetic both routes run; only the rows per round change.
+struct WideRouteArbiter {
+    static constexpr unsigned min_samples = 2U, default_probe_period = 64U, probe_rounds = 2U;
+    std::array<double, 2> yield{};       // [narrow, wide] committed ids per ms
+    std::array<unsigned, 2> samples{};
+    unsigned served = 0U, probing = 0U;
+    bool have_last = false, last_wide = false;
+
+    // The route of this round; called once per eligible round.
+    [[nodiscard]] bool take_wide(unsigned period = default_probe_period) noexcept {
+        if (samples[1] < min_samples) return true;
+        if (samples[0] < min_samples) return false;
+        const bool best = yield[1] >= yield[0];
+        if (probing != 0U) {
+            --probing;
+            return !best;
+        }
+        if (++served >= std::max(period, 2U * probe_rounds)) {
+            served = 0U;
+            probing = probe_rounds - 1U;
+            return !best;
+        }
+        return best;
+    }
+    // Every eligible served round, in order. `clean` = a decode turn without capture, prompt rows or riders.
+    void observe(bool wide, double ids, double ms, bool clean) noexcept {
+        const bool switched = have_last && last_wide != wide;
+        have_last = true;
+        last_wide = wide;
+        if (switched || !clean || !(ids > 0.0) || !(ms > 0.0) || !std::isfinite(ms)) return;
+        const auto route = static_cast<std::size_t>(wide);
+        const double y = ids / ms;
+        auto& mean = yield[route];
+        auto& n = samples[route];
+        // Running mean for the first samples, then an EWMA (alpha 1/4), as WideLivePrice.
+        mean = n == 0U ? y : mean + (y - mean) / static_cast<double>(std::min(n + 1U, 4U));
+        if (n < std::numeric_limits<unsigned>::max()) ++n;
+    }
+    [[nodiscard]] bool settled() const noexcept { return samples[0] >= min_samples && samples[1] >= min_samples; }
+};
+
 // Price deterministic work with the configured coefficients. The marginal
 // cost of a speculative verify row can differ from that of a plain anchor.
 // Planned and previously executed physical rows bound the target work.
@@ -276,14 +324,16 @@ struct WideLivePrice {
     const spec::RoundWorkHistory& history, const CycleCost& prior,
     std::uint32_t width, std::uint32_t plain_passes,
     std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0,
-    const MeasuredRoundWorkBand* measured = nullptr, std::uint32_t fixed_depth = spec::draft::fixed_depth()) {
+    const MeasuredRoundWorkBand* measured = nullptr, std::uint32_t fixed_depth = spec::draft::fixed_depth(),
+    bool fixed_priced = spec::draft::fixed_depth_priced()) {
     const auto anchors = static_cast<double>(width);
     const double plain = measured ? measured->plain_ms : plain_round_work_ms(prior, width, plain_passes);
     spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
     if (!(plain > 0.0)) return best;
-    // Fixed-K rounds take the deepest offered shape within K, whatever its price.
+    // Fixed-K rounds take the deepest offered shape within K, whatever its price. Priced (fixed_priced): the
+    // fixed shape is offered by the caller's ladder and competes on the same price as every other depth.
     std::uint32_t fixed = 0U;
-    if (fixed_depth != 0U)
+    if (fixed_depth != 0U && !fixed_priced)
         for (const auto& candidate : candidates)
             if (candidate.verify_passes != 0U && candidate.shape.depth <= fixed_depth)
                 fixed = std::max(fixed, candidate.shape.depth);

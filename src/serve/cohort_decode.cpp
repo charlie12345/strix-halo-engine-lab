@@ -92,6 +92,18 @@ unsigned wide_plain_refresh_rounds() {
     return rounds;
 }
 
+// Wide vs narrow route arbiter (default off). Read once; the receipt prints with strix-wide-verify/v1.
+bool wide_route_arbiter() {
+    static const bool on = envcfg::flag("STRIX_SERVE_WIDE_ARBITER", false, EnvFlagMatch::exact);
+    return on;
+}
+
+unsigned wide_route_probe_period() {
+    static const auto rounds = envcfg::number<unsigned>("STRIX_SERVE_WIDE_ARBITER_PROBE",
+        WideRouteArbiter::default_probe_period, 2U * WideRouteArbiter::probe_rounds, 1U << 20U);
+    return rounds;
+}
+
 std::size_t wide_context_class(std::uint64_t position) {
     return static_cast<std::size_t>(std::ranges::upper_bound(wide_context_ends, position) - wide_context_ends.begin());
 }
@@ -663,6 +675,8 @@ struct CohortDecoder::StepScratch {
     StartupWorkTable startup_work_prices;
     std::array<StartupWorkTable, wide_context_ends.size()> wide_work_prices;
     std::map<std::pair<std::size_t, std::uint32_t>, WideLivePrice> wide_live;
+    // STRIX_SERVE_WIDE_ARBITER: wide vs narrow route by realized yield, same key as wide_live.
+    std::map<std::pair<std::size_t, std::uint32_t>, WideRouteArbiter> wide_route;
     std::size_t startup_work_context = 0U;
     struct PreparedDecode {
         CohortGroup group;
@@ -1161,6 +1175,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         std::fprintf(stderr, "strix-wide-verify/v1 bucket_max=%u pricing=%s plain_refresh=%u\n",
                      step_scratch_->wide_verify.rows,
                      wide_pricing ? "startup" : "plain", wide_plain_refresh_rounds());
+    if (wide_verify)
+        std::fprintf(stderr, "strix-wide-arbiter/v1 enabled=%u probe_period=%u probe_rounds=%u min_samples=%u "
+                     "key=context_class,width statistic=committed_ids_per_decode_ms\n", wide_route_arbiter() ? 1U : 0U,
+                     wide_route_probe_period(), WideRouteArbiter::probe_rounds, WideRouteArbiter::min_samples);
     if (bound_mixed_arithmetic && !wide_verify) {
         step_scratch_->startup_pricing = !config_.deterministic_mixed_rounds && n > 1U &&
             config_.round_calibration_vocabulary != 0U &&
@@ -3883,8 +3901,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto wide_bucket = round.wide_verify.lane_bucket(width);
     const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const bool wide_scores = !has_sampler || wide_score_storage;
-    const bool wide_round = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
+    const bool wide_eligible = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
         std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
+    // STRIX_SERVE_WIDE_ARBITER: an eligible round takes the wide route only while its realized yield is at least the
+    // narrow route's at this key; startup trials keep the incumbent (wide whenever eligible).
+    WideRouteArbiter* wide_route = nullptr;
+    if (wide_eligible && !startup_trial && wide_route_arbiter()) {
+        std::uint64_t context_sum = 0U;
+        for (const Lane* lane : run) context_sum += lane->position;
+        wide_route = &round.wide_route[{wide_context_class(context_sum / n), width}];
+    }
+    const bool wide_round = wide_eligible && (wide_route == nullptr || wide_route->take_wide(wide_route_probe_period()));
     const bool startup_policy = (round.startup_pricing || (wide_round && !startup_trial)) && width > 1U;
     std::size_t startup_context_band = 0U;
     spec::MeasuredRoundDepth* startup_cost = nullptr;
@@ -5251,7 +5278,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             wide_bucket == 0U ? "plain:bucket-unavailable" :
             (prompt_rows != 0U && co_forward) || !riders.empty() ? "plain:prompt" :
             !wide_scores ? "plain:score-capacity" :
-            !wide_round ? "plain:selection" :
+            wide_eligible && !wide_round ? "narrow:arbiter" : !wide_round ? "plain:selection" :
             draft_cap == 0U ? (lane_cost_reason ? lane_cost_reason : "plain:no-grant") :
             !resident_drafts ? "plain:resident-admission" : "plain:no-wide-submit";
         trace_wide_turn(n + spec_lanes, total_rows + spec_physical, reason);
@@ -5270,6 +5297,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool wide_drafted = draft_cap != 0U;
         round.wide_live[{wide_context, width}].observe_round(wide_drafted, decode_ms, clean &&
             (!wide_drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
+    }
+    if (wide_route != nullptr) {
+        std::size_t committed = 0U;
+        for (std::size_t k = 0; k < n; ++k) committed += round.decode[k].chosen.size();
+        wide_route->observe(wide_round, static_cast<double>(committed), decode_ms,
+            !captured && !captured_draft && riders.empty() && prompt_rows == 0U && !window_step);
     }
     if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
         startup_trial->wide_ready = true;

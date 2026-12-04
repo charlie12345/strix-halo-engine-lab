@@ -2,6 +2,7 @@
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -57,6 +58,87 @@ void test_round_work_fixed() {
     const strix::serve::MeasuredRoundWorkBand band7{.plain_ms = 29.0, .drafts = quotes7};
     const auto quoted = strix::serve::choose_round_work(history, prior, 1U, 1U, candidates, false, 0.0, &band7, 7U);
     expect(quoted.shape.depth == 7U && quoted.ms > 62.0 && quoted.ms < 64.0, "fixed K takes its quoted band price");
+}
+
+void test_round_work_fixed_priced() {
+    // STRIX_SPEC_FIXED_DEPTH_PRICED: the fixed shape competes on the incumbent price instead of being forced.
+    using C = strix::spec::MeasuredRoundDepth::Candidate;
+    using Q = strix::serve::RoundWorkQuote;
+    const strix::spec::RoundWorkHistory history;
+    const strix::serve::CycleCost prior;
+    const std::array quotes{Q{.depth = 4U, .verify_rows = 5U, .verify_passes = 1U, .ms = 56.0},
+                            Q{.depth = 7U, .verify_rows = 8U, .verify_passes = 1U, .ms = 63.0}};
+    const strix::serve::MeasuredRoundWorkBand band{.plain_ms = 50.0, .drafts = quotes};
+    // High-acceptance lane: 50*5.5/63 = 4.37 > 50*4.0/56 = 3.57, K=7 wins on price.
+    const std::array high{C{{4U, 1U, 4U}, 4.0, 1U, 5U}, C{{7U, 1U, 7U}, 5.5, 1U, 8U}};
+    const auto won = strix::serve::choose_round_work(history, prior, 1U, 1U, high, false, 0.0, &band, 7U, true);
+    expect(won.shape.depth == 7U, "priced K=7 wins where its yield pays");
+    // Low-acceptance lane: 50*3.1/63 = 2.46 < 50*2.9/56 = 2.59, the incumbent depth 4 stays.
+    const std::array low{C{{4U, 1U, 4U}, 2.9, 1U, 5U}, C{{7U, 1U, 7U}, 3.1, 1U, 8U}};
+    const auto kept = strix::serve::choose_round_work(history, prior, 1U, 1U, low, false, 0.0, &band, 7U, true);
+    expect(kept.shape.depth == 4U, "priced K=7 loses to the incumbent depth where it does not pay");
+    const auto forced = strix::serve::choose_round_work(history, prior, 1U, 1U, low, false, 0.0, &band, 7U, false);
+    expect(forced.shape.depth == 7U, "forced K=7 (the measured -3.3 % cell) takes K whatever its price");
+    // Below plain: neither shape pays (50*1.05 < 56), the priced fixed K keeps the plain round.
+    const std::array none{C{{4U, 1U, 4U}, 1.05, 1U, 5U}, C{{7U, 1U, 7U}, 1.1, 1U, 8U}};
+    expect(strix::serve::choose_round_work(history, prior, 1U, 1U, none, false, 0.0, &band, 7U, true).shape.depth == 0U,
+           "priced K=7 keeps plain when no depth pays");
+    // Equal inputs give the same choice whatever the call order (no hidden state): ids never depend on it.
+    expect(strix::serve::choose_round_work(history, prior, 1U, 1U, high, false, 0.0, &band, 7U, true).shape == won.shape,
+           "priced choice is a pure function of its inputs");
+    if (!std::getenv("STRIX_SPEC_FIXED_DEPTH_PRICED"))
+        expect(!strix::spec::draft::fixed_depth_priced(), "priced fixed depth defaults off");
+}
+
+void test_wide_route_arbiter() {
+    // STRIX_SERVE_WIDE_ARBITER: wide vs narrow by realized committed ids per ms (rf_refaudit item 1).
+    using strix::serve::WideRouteArbiter;
+    constexpr unsigned period = 8U;
+    // Serve one key: wide yields `wide_y`, narrow `narrow_y` ids/ms; returns the routes taken.
+    const auto serve = [&](WideRouteArbiter& a, double wide_y, double narrow_y, unsigned rounds) {
+        std::string routes;
+        for (unsigned r = 0; r < rounds; ++r) {
+            const bool wide = a.take_wide(period);
+            routes += wide ? 'W' : 'N';
+            a.observe(wide, wide ? wide_y * 100.0 : narrow_y * 100.0, 100.0, true);
+        }
+        return routes;
+    };
+    // Exploration: wide until 2 samples, narrow until 2 samples (its first round is the switch tail, not a sample).
+    WideRouteArbiter loses;
+    const auto first = serve(loses, 1.0, 1.1, 5U);
+    expect(first == "WWNNN", "explore wide twice, then narrow past its switch round");
+    expect(loses.settled() && loses.samples[0] == 2U && loses.samples[1] == 2U, "switch round is not a sample");
+    // Narrow wins (C8 -4.2 %, C64 -12.1 % cells): the wide route only runs as a 2-round probe per period.
+    // One cycle = period - 1 served rounds + probe_rounds probe rounds.
+    constexpr unsigned cycle = period - 1U + WideRouteArbiter::probe_rounds;
+    const auto steady = serve(loses, 1.0, 1.1, 4U * cycle);
+    expect(static_cast<std::size_t>(std::count(steady.begin(), steady.end(), 'W')) == 4U * WideRouteArbiter::probe_rounds,
+           "losing wide route runs probe_rounds per cycle only");
+    expect(steady.find("WW") != std::string::npos && steady.find("WWW") == std::string::npos, "probes are 2 rounds");
+    // Wide wins: it serves, narrow is the probe.
+    WideRouteArbiter wins;
+    const auto won = serve(wins, 1.2, 1.0, 5U + cycle);
+    expect(won.substr(0, 5U) == "WWNNN", "same exploration order");
+    expect(static_cast<std::size_t>(std::count(won.begin() + 5, won.end(), 'N')) == WideRouteArbiter::probe_rounds,
+           "winning wide route keeps serving, narrow probed");
+    // A change of yield flips the route within the EWMA horizon.
+    const auto flipped = serve(wins, 0.5, 1.0, 3U * period);
+    expect(static_cast<std::size_t>(std::count(flipped.begin(), flipped.end(), 'N')) >= 2U * period && flipped.back() == 'N',
+           "yield drop moves the key to narrow");
+    // Unclean rounds (captures, prompt rows, riders) never price a route.
+    WideRouteArbiter unclean;
+    for (unsigned r = 0; r < 6U; ++r) unclean.observe(unclean.take_wide(period), 50.0, 10.0, false);
+    expect(unclean.samples[0] == 0U && unclean.samples[1] == 0U, "unclean rounds are not samples");
+    // Zero committed ids / zero ms are ignored.
+    WideRouteArbiter zero;
+    zero.observe(true, 0.0, 10.0, true);
+    zero.observe(true, 10.0, 0.0, true);
+    expect(zero.samples[1] == 0U, "degenerate rounds are not samples");
+    // Equal yields keep the wide (incumbent wide behaviour on ties).
+    WideRouteArbiter tie;
+    const auto tied = serve(tie, 1.0, 1.0, 5U + period - 1U);
+    expect(tied.substr(5U) == std::string(period - 1U, 'W'), "tie keeps wide");
 }
 
 void test_planner_fixed() {
@@ -124,6 +206,8 @@ void test_candidate_ladder() {
 int main() {
     test_fixed_depth_k();
     test_round_work_fixed();
+    test_round_work_fixed_priced();
+    test_wide_route_arbiter();
     test_planner_fixed();
     test_lane_admission();
     test_candidate_ladder();

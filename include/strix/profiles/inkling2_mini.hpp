@@ -16,6 +16,7 @@
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
 #include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/serve/sp4_batch_profile.hpp"
 #include "strix/lowprec/hip_grouped_fp16.hpp"
@@ -411,7 +412,7 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -505,6 +506,7 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
     weight::kAttentionHeadSP2Lever,
     weight::kLowBitFoldedScaleLever,
     weight::kLowBitRowsSelectLever,
+    weight::kCudaW6PostScaleLever,
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
      .value = {"", "sp4t", "", "sp4t-attn"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t", .off = "0",

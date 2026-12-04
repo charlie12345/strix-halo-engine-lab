@@ -1,5 +1,5 @@
 // CUDA W6 (q6p32) row-weight fixture: default (EXACT bf16(scale * code)) and post-scale policies against FP64.
-// Usage: strix-cuda-w6-post-scale-test [--bench]. Exit 77 when no sm_80+ BF16 device is present.
+// Usage: strix-cuda-w6-post-scale-test [--bench]. Exit 77 unless device 0 is sm_120 (pin the PRO by UUID).
 #include "cuda/core/lowprec/row_weight.cuh"
 
 #include <cmath>
@@ -55,7 +55,8 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
     lp::DeviceCaps caps{};
     check(gpu::gemm_q_device(caps), "caps");
-    if (!caps.supports(lp::MatrixClass::bf16)) return 77;
+    // RTX PRO (sm_120) only: never another device of the host.
+    if (!caps.supports(lp::MatrixClass::bf16) || caps.device != lp::Device::sm_120) return 77;
     cudaDeviceProp prop{};
     check(cudaGetDeviceProperties(&prop, 0), "props");
     const unsigned units = static_cast<unsigned>(prop.multiProcessorCount);

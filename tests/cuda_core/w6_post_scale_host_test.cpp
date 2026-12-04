@@ -128,26 +128,33 @@ int main() {
             exact = exact && w == bf16_round(static_cast<float>(static_cast<double>(d) * c));
         }
     require(exact, "pre policy weight equals bf16(scale * code)");
-    // Post-scale magic-number unpack (Group6Pair::codes): BF16 0x43uu - 160 == tile_code for every lane t, half, word.
+    // Post-scale perm8 unpack (w6_post_scale_dot): lane t, MMA step j, B word w reads elements 8t + 4j + 2w + {0,1}
+    // from qs word t and qh word t / 2, then BF16 0x43uu - 160. Must equal the packed source codes.
     bool magic = true;
-    for (unsigned trial = 0; trial < 20000; ++trial) {
-        const std::uint32_t low = static_cast<std::uint32_t>(rng()), high = static_cast<std::uint32_t>(rng());
-        for (unsigned t = 0; t < 4; ++t)
-            for (unsigned j = 0; j < 2; ++j) {
-                const unsigned lo_shift = 16U * (t % 2U) + 4U * (t / 2U), hi_shift = 16U * (t % 2U) + 2U * (t / 2U);
-                const auto u = ((low >> lo_shift) & 0x0F0FU) | (((high >> (hi_shift + 4U * j)) & 0x0303U) << 4U);
-                for (unsigned e = 0; e < 2; ++e) {
-                    const auto bits = static_cast<std::uint32_t>(0x4300U | ((u >> (8U * e)) & 0xFFU)) << 16U;
-                    float biased;
-                    std::memcpy(&biased, &bits, 4);
-                    const float value = bf16_round(biased - 160.0F);
-                    // low word j holds elements 2t + 8j (+1); tile_code reads the word that the kernel loaded for j
-                    const int code = strix::q6p::tile_code(low, high >> (4U * j), 2U * t + e) ;
-                    magic = magic && value == static_cast<float>(code);
-                }
+    for (unsigned trial = 0; trial < 200; ++trial) {
+        const unsigned k = 512U;
+        const Row row = make_row(rng, k);
+        for (unsigned g = 0; g < k / 32U; ++g) {
+            const auto off = strix::q6p::block_offsets(k, g);
+            for (unsigned t = 0; t < 4; ++t) {
+                const auto qs = word(&row.bytes[off.qs + 4U * t]), qh = word(&row.bytes[off.qh + 4U * (t / 2U)]);
+                for (unsigned j = 0; j < 2; ++j)
+                    for (unsigned w = 0; w < 2; ++w) {
+                        const unsigned f = 2U * (t % 2U) + j;
+                        const auto u = ((qs >> (16U * w + 4U * j)) & 0x0F0FU) | (((qh >> (16U * w + 2U * f)) & 0x0303U) << 4U);
+                        for (unsigned e = 0; e < 2; ++e) {
+                            const auto bits = static_cast<std::uint32_t>(0x4300U | ((u >> (8U * e)) & 0xFFU)) << 16U;
+                            float biased;
+                            std::memcpy(&biased, &bits, 4);
+                            const float value = bf16_round(biased - 160.0F);
+                            const unsigned element = g * 32U + 8U * t + 4U * j + 2U * w + e;
+                            magic = magic && value == static_cast<float>(row.codes[element]);
+                        }
+                    }
             }
+        }
     }
-    require(magic, "post magic-number unpack equals tile_code");
+    require(magic, "post perm8 magic-number unpack equals the packed codes");
     std::printf("cells=%u pre max=%.3e mean=%.3e | post max=%.3e mean=%.3e | post worse in %u cells\n", cells, pre_max,
                 pre_sum / cells, post_max, post_sum / cells, post_worse);
     return failures == 0 ? 0 : 1;

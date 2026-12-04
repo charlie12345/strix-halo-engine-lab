@@ -18,6 +18,7 @@
 #include "strix/profiles/hy4.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "core/resident_row_plan.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "glm/load/glm_rank_defaults.hpp"
 #include "moe_core/grouped_row_iu4.hpp"
@@ -982,6 +983,46 @@ void lowbit_candidate(const p::Lever& candidate, strix::core::LowBitArithmetic c
         refused = true;
     }
     require(refused, "an explicit low-bit arithmetic candidate is refused in EXACT");
+}
+
+// CUDA W6 post-scale: registered with identities, pending without a receipt, selected by one receipt in FAST/TURBO,
+// never in EXACT; an explicit value under EXACT is refused.
+void cuda_w6_post_scale_lever() {
+    using strix::weight::cuda_w6_post_scale;
+    const auto& candidate = strix::weight::kCudaW6PostScaleLever;
+    const auto& engine = strix::inkling2::kMiniProfile;
+    const auto lever = std::ranges::find(engine.table, candidate.name, &p::Lever::name);
+    require(lever != engine.table.end() && p::identity_defect(*lever).empty(), "W6 post-scale is registered with identities");
+    if (lever == engine.table.end()) return;
+    const p::Regime regime{p::Phase::decode, 4096U, 1, "sm_120", kExec};
+    require(cuda_w6_post_scale(resolve(engine, p::Name::standard, regime)) == "off", "EXACT keeps W6 pre-scale");
+    const auto arms = p::ladder_arms(engine.table, engine.ladder,
+        regime, [](const p::Lever& row, unsigned column) { return p::column_admission(row, column, false, false); });
+    for (const auto tier : {p::Name::fast, p::Name::turbo}) {
+        const auto pending = resolve(engine, tier, regime);
+        const auto* entry = pending.find(candidate.name);
+        require(entry && entry->status == p::Status::pending && cuda_w6_post_scale(pending) == "off",
+                "W6 post-scale stays pending without a receipt");
+        const auto reference = arms.over(tier, candidate.name, candidate.target);
+        require(!reference.empty(), "W6 post-scale has a complete reference key");
+        const p::LadderRow receipt{candidate.name, candidate.target, tier, regime.phase, regime.device,
+                                   regime.context, regime.context, 1, 1, 1.15, 0.01, "fixture/w6", false, {}, {}, reference};
+        auto measured = engine;
+        measured.ladder = std::span(&receipt, 1);
+        require(p::ladder_defect(measured).empty() && cuda_w6_post_scale(resolve(measured, tier, regime)) == "all",
+                "one matching receipt selects W6 post-scale");
+        require(cuda_w6_post_scale(resolve(measured, p::Name::standard, regime)) == "off", "receipt never changes EXACT");
+    }
+    p::Inputs explicit_exact;
+    explicit_exact.env = [](const char*) -> const char* { return nullptr; };
+    explicit_exact.cli.emplace_back(candidate.name, candidate.target);
+    bool refused = false;
+    try {
+        static_cast<void>(cuda_w6_post_scale(p::resolve(engine, explicit_exact)));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "an explicit W6 post-scale is refused in EXACT");
 }
 
 void incumbents(const char* golden, bool write) {
@@ -2469,6 +2510,7 @@ int main(int argc, char** argv) try {
                      {p::Phase::prefill, 8192U, 1, "gfx1151", kExec});
     lowbit_candidate(strix::weight::kLowBitRowsSelectLever, strix::core::LowBitArithmetic::f16_rows_select,
                      {p::Phase::decode, 16384U, 1, "gfx1151", kExec});
+    cuda_w6_post_scale_lever();
     verdicts();
     dormant_measured_operand();
     band_chain();

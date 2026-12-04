@@ -100,8 +100,9 @@ en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY
 completa en vez de ponerle precio a cada ronda. CUDA solo admite la verificación ancha con el paso residente de
 decode y una cabeza tensor fija, así que el interruptor también pone por defecto `STRIX_RESIDENT_DECODE_STEP=1`, con
 la cabeza W8A8 propia del paso apagada y la cabeza tensor A16 fija del modelo encendida (los valores explícitos
-mandan). Sigue la tabla de régimen MoE de CUDA FAST según los carriles configurados: donde gana la imagen empaquetada
-(hoy de 2 a 16 carriles) queda apagado con motivo `moe-regime-packed`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
+mandan). Enlaza la imagen MoE agrupada con cualquier número de carriles configurados (su verificación ancha es una
+pasada agrupada); solo un `STRIX_CUDA_FAST_GROUPED_MOE=0` explícito lo deja apagado, con motivo `moe-regime-packed`. La
+primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... missing=none engaged=1`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
 imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
 

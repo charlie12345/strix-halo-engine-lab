@@ -21,9 +21,9 @@ namespace strix::serve {
 // draft) and a fixed tensor head (resident_decoder.hpp bind_wide_verify), so the round also makes these the defaults:
 // STRIX_RESIDENT_DECODE_STEP=1 with its W8A8 head off and the model's fixed A16 tensor head (ResidentDecodeStepPlan::
 // resolve, `implied`). The serving owner binds the round BEFORE it resolves the step plan.
-// The round follows the CUDA FAST MoE regime table (ResidentArithmeticPolicy::cuda_fixed_grouped_wins at the configured
-// lanes, speculation on): where the packed image wins (C8 measured -9.3 % grouped) it stays off, reason
-// "moe-regime-packed"; an explicit STRIX_CUDA_FAST_GROUPED_MOE=1 restores it at any lanes.
+// The round binds the grouped MoE image at every configured width (ResidentArithmeticPolicy::fixed_round_grouped_regime):
+// its wide verify is one grouped pass, so the priced-round crossover (packed at 2-16 lanes) does not apply to it; only an
+// explicit STRIX_CUDA_FAST_GROUPED_MOE=0 keeps it off, reason "moe-regime-packed".
 // Active only for FAST/TURBO on CUDA. EXACT is never touched (the wide plan is FAST/TURBO by construction).
 // HIP declines with a receipt: the priced wide round lost there at C8/C32. The serving owner binds it once at load
 // with the backend fact, before any implied switch is read; an unbound process (the command line) is inactive.

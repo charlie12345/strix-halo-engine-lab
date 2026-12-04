@@ -63,21 +63,24 @@ void regime() {
     using Policy = strix::serve::ResidentArithmeticPolicy;
     (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
-    // Speculation regime (RTX PRO measured): grouped at one lane and from 32 lanes, packed at 2-16.
-    require(Policy::fixed_round_grouped_regime(1U), "regime grouped at one lane");
-    require(!Policy::fixed_round_grouped_regime(8U) && !Policy::fixed_round_grouped_regime(16U),
-            "regime packed at 8 and 16 lanes");
-    require(Policy::fixed_round_grouped_regime(32U) && Policy::fixed_round_grouped_regime(64U),
-            "regime grouped from 32 lanes");
+    // The round binds the grouped image at every configured width (rf_widespec6): its wide verify is the grouped pass.
+    require(Policy::fixed_round_grouped_regime(1U) && Policy::fixed_round_grouped_regime(8U) &&
+            Policy::fixed_round_grouped_regime(16U) && Policy::fixed_round_grouped_regime(64U),
+            "round grouped at 1, 8, 16 and 64 lanes");
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", "1");
     require(Policy::fixed_round_grouped_regime(8U), "explicit grouped 1 keeps the round at 8 lanes");
     set_env("STRIX_CUDA_FAST_GROUPED_MOE", "0");
-    require(!Policy::fixed_round_grouped_regime(64U), "explicit grouped 0 declines the round");
-    set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
+    require(!Policy::fixed_round_grouped_regime(64U) && !Policy::fixed_round_grouped_regime(8U),
+            "explicit grouped 0 keeps the round off");
     std::ostringstream out;
     (void)FixedSpecRound::bind(true, Name::fast, false, &out, Policy::fixed_round_grouped_regime(8U));
     require(contains(out.str(), "strix-fixed-round/v2 state=off reason=moe-regime-packed") && !FixedSpecRound::active(),
-            "C8 receipt: the round stays off");
+            "explicit grouped 0: the round stays off");
+    set_env("STRIX_CUDA_FAST_GROUPED_MOE", nullptr);
+    std::ostringstream on;
+    (void)FixedSpecRound::bind(true, Name::fast, false, &on, Policy::fixed_round_grouped_regime(8U));
+    require(contains(on.str(), "strix-fixed-round/v2 state=on reason=none") && FixedSpecRound::active(),
+            "C8 receipt: the round is on");
     (void)FixedSpecRound::bind(false, Name::fast, false, nullptr);
 }
 

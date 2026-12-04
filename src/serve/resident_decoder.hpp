@@ -68,6 +68,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdio>
+#include <bit>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -3182,7 +3183,16 @@ private:
                     policy.cuda_controller = ResidentCudaControllerBand::verify_to512;
                     backend_.bind_dense_policy(policy);
                 }
-                return speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+                auto submitted = speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+                // One engaged receipt per bucket: the padded chained round ran (missing=none).
+                const auto bucket_bit = std::uint64_t{1} << (static_cast<unsigned>(std::bit_width(width)) & 63U);
+                if (submitted.launched && (wide_round_engaged_ & bucket_bit) == 0U) {
+                    wide_round_engaged_ |= bucket_bit;
+                    std::fprintf(stderr, "strix-wide-verify-round/v1 model=%s bucket=%u lanes=%u missing=none engaged=1 "
+                                 "native_reply=%d chained_storage=%d tape_staging=%d\n", Model::model_id, width,
+                                 active_lanes, native_reply ? 1 : 0, chained_reply ? 1 : 0, repair_tapes ? 1 : 0);
+                }
+                return submitted;
             }
             return speculative_round_graph_->submit(submission.rows, key, true, rows, round,
                 SpeculativeRoundGraph::ChainedReply{active_lanes, binding});
@@ -3386,6 +3396,7 @@ private:
     // and the last one printed (one receipt line per change).
     const char* wide_round_missing_ = nullptr;
     const char* wide_round_reported_ = nullptr;
+    std::uint64_t wide_round_engaged_ = 0U;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;
 #if defined(__HIPCC__)

@@ -19,7 +19,8 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device), opt.cuda_fixed_grouped_moe);
     // Binding: the FAST profile default is HIP-only (shared resolver); an explicit setting keeps its CUDA route.
     bool wide = opt.wide_grouped_moe;
-    if (wide && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
+    // The resident step plan requests one fixed grouped image through the resolver, not through the raw setting.
+    if (wide && !opt.cuda_fixed_grouped_moe && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
         const auto decision = serve::resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda"});
         serve::report_hip_moe_default(decision, serve::kHipWideGroupedSwitch, "fast-default",
                                       profile::DeclineOrigin::backend, std::cerr);

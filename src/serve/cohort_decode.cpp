@@ -962,6 +962,11 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     }
     calibrate_schedules_ = config_.qualified_schedules && !config_.deterministic_mixed_rounds &&
         cohort_schedule_calibration_enabled(config_.exact_schedule);
+    // 0 disengages the table: an engaged empty table keeps every width above one at one target row per lane.
+    if (!config_.exact_schedule && !envcfg::flag("STRIX_SERVE_FIXED_COHORT_PLAN", true, EnvFlagMatch::exact)) {
+        config_.qualified_schedules.reset();
+        calibrate_schedules_ = false;
+    }
     if (config_.qualified_schedules) {
         use_qualified_schedules_ = envcfg::flag("STRIX_SERVE_QUALIFIED_SCHEDULE", true, EnvFlagMatch::exact);
         auto& schedules = *config_.qualified_schedules;

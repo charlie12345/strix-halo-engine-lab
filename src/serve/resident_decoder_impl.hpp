@@ -1329,6 +1329,85 @@ exec::CohortProgramPreparation ResidentDecoder<Binding>::prewarm_cohort_programs
 }
 
 template <class Binding>
+std::optional<typename ResidentDecoder<Binding>::MixedProgramPreparation>
+ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::function<bool(std::uint64_t)>& budget) {
+#if defined(__HIPCC__)
+    (void)lanes;
+    (void)budget;
+    return std::nullopt;
+#else
+    if (!serve::wide_mixed_graphs_enabled()) return std::nullopt;
+    MixedProgramPreparation warmed;
+    const auto start = std::chrono::steady_clock::now();
+    const auto finish = [&](const char* reason) {
+        warmed.reason = reason;
+        warmed.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return std::optional<MixedProgramPreparation>{warmed};
+    };
+    // Anchor + 7 drafts per lane, bounded by the slot window.
+    const auto lane_rows = std::min<std::uint32_t>(8U, max_slot_window());
+    const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(lanes, slots_.size()));
+    if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() || !cohort_policy_.enabled ||
+        !slot_windows_ || count < 2U || 2U * lane_rows <= kMaxVerifyRows || max_mixed_rows() <= kMaxVerifyRows)
+        return finish("no-wide-route");
+    if (!budget(0U)) return finish("capacity");
+    if (staged_window_ || async_decode_.pending()) return finish("slots-busy");
+    for (std::uint32_t slot = 0U; slot < count; ++slot) {
+        const auto& state = slots_.at(slot)->state();
+        if (state.committed() != 0U || state.staged() || state.poisoned()) return finish("slots-busy");
+    }
+    // Only the startup owner calls this on unused slots: no scheduler or prefix store sees the synthetic rows.
+    auto& graphs = backend_.programs().mixed_graphs(mixed_verify_rows_);
+    synchronize();
+    const auto baseline = device::native::memory_info().free;
+    const auto bytes_used = [&] { return baseline - std::min(baseline, device::native::memory_info().free); };
+    std::vector<::strix::session::SlotRows> round;
+    std::vector<std::uint32_t> tokens, top, keep;
+    const char* reason = "none";
+    for (std::uint32_t n = 2U; n <= count; ++n) {
+        const auto rows = n * lane_rows;
+        if (rows > max_mixed_rows()) break;  // one physical pass per round: its width class is the one captured
+        round.clear();
+        for (std::uint32_t slot = 0U; slot < n; ++slot) round.push_back({slot, lane_rows});
+        tokens.assign(rows, 0U);
+        top.assign(rows, 0U);
+        keep.assign(n, 0U);
+        const auto before = graphs.instantiations();
+        std::uint32_t width = 0U;
+        try {
+            stage_mixed_slots(round, tokens, top, false, {}, {}, {}, {}, {});
+            width = mixed_slot_work_.max_pass_rows;
+            commit_slot_rows(round, tokens, keep);
+        } catch (const DeviceAllocationError&) {
+            reason = "device-allocation";
+        } catch (const std::bad_alloc&) {
+            reason = "allocation";
+        }
+        discard_mixed_preview();
+        synchronize();
+        groups_.clear();
+        staged_groups_.clear();
+        pending_scores_ = {};
+        last_logit_rows_ = 0U;
+        for (std::uint32_t slot = 0U; slot < n; ++slot) reset_slot(slot);
+        synchronize();
+        const auto added = graphs.instantiations() - before;
+        if (added != 0U && !budget(bytes_used())) {
+            graphs.erase(width);
+            reason = "capacity";
+        }
+        if (std::string_view(reason) != "none") break;
+        if (added != 0U && width > kMaxVerifyRows) {
+            warmed.buckets.push_back(width);
+            warmed.captures += added;
+        }
+    }
+    mixed_slot_work_ = {};
+    return finish(reason);
+#endif
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
                   bool reads_scores, std::span<const std::uint8_t> score_readers) {
     // Outstanding readers prevent an unconsumed output from being advanced on the shared stream.
@@ -2785,8 +2864,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             if (auto& seen = wide_seen[std::min<std::size_t>(width, exec::kCohortTableMaxRows)]; !seen) {
                 seen = true;
                 std::fprintf(stderr, "strix-wide-mixed-graph/v1 rows=%u width=%u capacity=%u lanes=%zu graphed=%d "
-                             "captures=%u
-", rows, static_cast<unsigned>(width), mixed_verify_rows_, lanes.size(),
+                             "captures=%u\n", rows, static_cast<unsigned>(width), mixed_verify_rows_, lanes.size(),
                              graphed ? 1 : 0, graphs->instantiations() - captures_before);
             }
         }

@@ -1054,6 +1054,18 @@ public:
     unsigned prewarm_window_programs(bool allow_allocation_fallback = false, bool extra_slots = false);
     [[nodiscard]] exec::CohortProgramPreparation prewarm_cohort_programs(
         unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
+    // Startup prewarm of the wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS=1, CUDA): synthetic rounds on
+    // 2..lanes empty slots, 8 rows each (anchor + 7 drafts) at position 0, one capture per padded width class above
+    // the verify rows; the slots are reset afterwards. Only the short-context band of the graph key is warmed.
+    // nullopt: the flag is off (no receipt fields, incumbent startup).
+    struct MixedProgramPreparation {
+        std::vector<std::uint32_t> buckets;
+        unsigned captures = 0U;
+        double ms = 0.0;
+        const char* reason = "none";
+    };
+    [[nodiscard]] std::optional<MixedProgramPreparation> prewarm_mixed_programs(
+        unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
     [[nodiscard]] bool multi_slot_window_programs() const noexcept {
         return Backend::kBackendHip && slot_windows_ && slots_.size() > 1U &&
                slot_tape_elements() != 0U;

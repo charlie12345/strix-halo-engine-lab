@@ -396,7 +396,30 @@ public:
             }
             std::cerr << " captures=" << warmed.count << " scalar_captures=" << warmed.scalar_captures
                       << " advance_replays=" << warmed.advance_replays << " ms=" << warmed.ms << " bytes=" << warmed.bytes
-                      << " mib=" << static_cast<double>(warmed.bytes) / (1024.0 * 1024.0) << '\n';
+                      << " mib=" << static_cast<double>(warmed.bytes) / (1024.0 * 1024.0);
+            // Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS=1): the decoder returns nothing when off.
+            if constexpr (requires(Decoder& decoder, const std::function<bool(std::uint64_t)>& charge) {
+                { decoder.prewarm_mixed_programs(1U, charge)->buckets };
+            }) {
+                const auto cohort_bytes = warmed.bytes;
+                const auto mixed_fits = [&](std::uint64_t bytes) {
+                    return bytes <= UINT64_MAX - cohort_bytes && fits(cohort_bytes + bytes);
+                };
+                const auto mixed = [&] {
+                    const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
+                    return decoder_->prewarm_mixed_programs(lanes_, mixed_fits);
+                }();
+                if (mixed) {
+                    memory = read_memory();
+                    std::cerr << " mixed_buckets=";
+                    if (mixed->buckets.empty()) std::cerr << '-';
+                    for (std::size_t i = 0U; i < mixed->buckets.size(); ++i)
+                        std::cerr << (i != 0U ? "," : "") << mixed->buckets[i];
+                    std::cerr << " mixed_captures=" << mixed->captures << " mixed_ms=" << mixed->ms
+                              << " mixed_reason=" << mixed->reason;
+                }
+            }
+            std::cerr << '\n';
         }
     }
 

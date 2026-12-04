@@ -754,8 +754,7 @@ public:
     void bind_mixed_verify_profile(profile::Name tier) {
         cheap_mixed_verify_ = cheap_mixed_verify(tier);
         fused_history_repair_ = fused_history_repair(tier);
-        std::fprintf(stderr, "strix-history-repair/v1 model=%s fused=%u cheap_mixed_verify=%u
-", Model::short_name,
+        std::fprintf(stderr, "strix-history-repair/v1 model=%s fused=%u cheap_mixed_verify=%u\n", Model::short_name,
                      unsigned{fused_history_repair_}, unsigned{cheap_mixed_verify_});
     }
     void stage_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<const std::uint32_t> tokens,

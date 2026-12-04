@@ -19,6 +19,9 @@
 #include <span>
 #include <stdexcept>
 #include <type_traits>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <vector>
 
 namespace {
@@ -218,12 +221,26 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
             };
             plain();
             packed();
+            // W6 output digest (A/B of schedules).
+            std::vector<std::uint32_t> out(std::size_t{rows} * n);
+            hip_check(hipStreamSynchronize(stream), "finish W6 projection");
+            hip_check(hipMemcpy(out.data(), y.data(), out.size() * sizeof(float), hipMemcpyDeviceToHost), "read W6 output");
+            std::uint64_t digest = 1469598103934665603ULL;
+            if (const char* dump = std::getenv("STRIX_W6_DUMP")) {
+                // Raw FP32 outputs for an offline A/B of operand classes (e.g. STRIX_W6_REGISTER_B vs incumbent).
+                const auto path = std::string(dump) + "/" + name + "_r" + std::to_string(rows) + ".f32";
+                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                    (void)std::fwrite(out.data(), sizeof(float), out.size(), file);
+                    (void)std::fclose(file);
+                }
+            }
+            for (const auto bits : out) digest = (digest ^ bits) * 1099511628211ULL;
             const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
             const auto layout = image->matrix().storage.name;
             std::cout << "W6_PROJECTION " << name << " rows=" << rows << " layout=" << layout
                       << " splits=" << image->splits(rows)
                       << " bf16_ms=" << a << ',' << a2 << " w6_ms=" << b << ',' << b2
-                      << " ratio=" << (b + b2) / (a + a2) << '\n';
+                      << " ratio=" << (b + b2) / (a + a2) << " digest=" << std::hex << digest << std::dec << '\n';
         }
     }
 }

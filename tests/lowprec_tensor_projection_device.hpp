@@ -178,7 +178,13 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     const float expected = activation8 ? base * static_cast<float>(k / 4U) * weight * (3.0F + quarter)
                                          : varied      ? base * varied_dot * weight
                                                        : base * static_cast<float>(k / 4U) * weight_sum;
-                    if (!(std::fabs(value - expected) < 1e-5F))
+                    // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
+                    float tolerance = 1e-5F;
+#if defined(__HIPCC__)
+                    if (format == lp::TensorWeight::w6_group32 && lp::hip_backend::w6_register_b::enabled())
+                        tolerance += 1e-4F * std::fabs(expected);
+#endif
+                    if (!(std::fabs(value - expected) < tolerance))
                         throw std::runtime_error("incorrect tensor projection FP32 dot");
                     raw_output[cell] = value;
                 }

@@ -14,10 +14,12 @@
 
 #if defined(__HIPCC__)
 #include "core/lowprec_hip/row_weight_a8.hpp"
+#include "core/lowprec_hip/q6p32_register_b.hpp"
 #else
 #include "cuda/core/lowprec/row_weight.cuh"
 #endif
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <memory>
@@ -184,6 +186,9 @@ public:
         if (group6) {
             image->tiled_w6_ = tiled_bytes != 0U;
             image->stage_group6(source, packed_w6, stream);
+            // TURBO register-B W6 decode kernel on a copy of the tiled codes (q6p32_register_b.hpp).
+            if (image->tiled_w6_ && hip_backend::w6_register_b::enabled())
+                image->register_b_ = hip_backend::w6_register_b::Image::from_tiled(image->bytes_.data(), outputs, inputs, stream);
         } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
         } else {
@@ -328,6 +333,12 @@ public:
         if (!plan) throw std::invalid_argument("invalid tensor projection workspace");
         shape.activations = std::max(shape.activations, std::size_t{a16_rows} * inputs_);
         shape.partials = std::max(shape.partials, plan.scratch_bytes / sizeof(float));
+#if defined(__HIPCC__)
+        if (register_b_) {
+            shape.activations = std::max(shape.activations, std::size_t{std::min(max_rows, w6::kMaxRows)} * inputs_);
+            shape.partials = std::max(shape.partials, register_b_->partial_floats(std::min(max_rows, 16U)));
+        }
+#endif
     }
 
 #if defined(__HIPCC__)
@@ -443,6 +454,21 @@ public:
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
         (void)logical_rows;
+        // TURBO register-B W6: one BF16 activation copy, then each projection kernel (shared input).
+        if (std::all_of(images.begin(), images.end(), [&](const Image* image) {
+                return image && image->register_b_ && image->inputs_ == first_image.inputs_ &&
+                    image->register_b_->partial_floats(rows) <= work.partials.span().size();
+            }) && rows <= w6::kMaxRows && rows <= work.activations.span().size() / first_image.inputs_) {
+            if (const auto status = prepare_activations(TensorActivation::bf16, input, rows, first_image.inputs_, work,
+                                                        stream); status != success) return status;
+            for (std::size_t i = 0U; i < images.size(); ++i) {
+                auto* y = projections[i].output + std::size_t{first} * projections[i].outputs;
+                if (const auto status = images[i]->register_b_->project(work.activations.data(), rows, y,
+                        projections[i].outputs, epilogue, 0.0F, work.partials.data(), stream); status != success)
+                    return status;
+            }
+            return success;
+        }
         constexpr bool mixed = false;
         if (wide && (!first_image.tiled_w6_ || rows > w6::kMaxRows)) return std::nullopt;
 #else
@@ -535,6 +561,10 @@ public:
     [[nodiscard]] gpu::Status project(const float* input, unsigned rows, float* output, unsigned output_pitch,
         TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap = 0.0F) const {
         if (!input || !output || rows == 0U || output_pitch < outputs_) return core::row_transforms::invalid;
+#if defined(__HIPCC__)
+        if (const auto register_b = project_register_b(input, rows, output, output_pitch, epilogue, work, stream, softcap))
+            return *register_b;
+#endif
         const auto format = activation(rows);
         const auto limit = chunk_rows(format, work);
         if (limit == 0U) return core::row_transforms::invalid;
@@ -703,6 +733,18 @@ private:
     }
 
     bool tiled_w6_{};
+    std::unique_ptr<hip_backend::w6_register_b::Image> register_b_;
+
+    [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
+        unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
+        if (!register_b_ || rows > w6::kMaxRows || rows > work.activations.span().size() / inputs_ ||
+            register_b_->partial_floats(rows) > work.partials.span().size())
+            return std::nullopt;
+        if (const auto status = prepare_activations(TensorActivation::bf16, input, rows, inputs_, work, stream);
+            status != success) return status;
+        return register_b_->project(work.activations.data(), rows, output, output_pitch, epilogue, softcap,
+                              work.partials.data(), stream);
+    }
 
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {
         const auto pitch = core::onfly::q8_row_bytes(inputs_);

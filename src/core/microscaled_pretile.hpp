@@ -78,23 +78,6 @@ STRIX_PRETILE_HD void copy_vector(To* to, const From* from) {
 #endif
 }
 
-// One K32 half of a lane's K64 tile (half 0: inputs k..k+31, the lo vector; 1: k+32..k+63, the hi vector) with all
-// four scales, for a reader that decodes only fragments 2 half and 2 half + 1 (register_wmma pretile_m128: each M64
-// half decodes its own two K16 fragments). The vector is placed in both halves of the window, so take_fragment(i)
-// returns load_tile64's codes and scale for every i / 2 == half, the same bytes; the other two fragments are not
-// load_tile64's and must not be read. One 16-byte load instead of two.
-template<class Byte>
-STRIX_PRETILE_HD Nvfp4::Tile64 load_half(const Lane<Byte>& src, unsigned half) {
-    Nvfp4::Tile64 tile;
-    static_assert(offsetof(Nvfp4::Tile64::Codes64, third) == kVectorBytes);
-    auto* codes = reinterpret_cast<std::uint8_t*>(&tile.codes);
-    const Byte* vector = half != 0U ? src.hi : src.lo;
-    __builtin_memcpy(codes, __builtin_assume_aligned(vector, kVectorBytes), kVectorBytes);
-    __builtin_memcpy(codes + kVectorBytes, codes, kVectorBytes);
-    __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
-    return tile;
-}
-
 template<bool Paired>
 struct Operand : Nvfp4 {
     const std::uint8_t* image;
@@ -109,10 +92,6 @@ struct Operand : Nvfp4 {
         __builtin_memcpy(codes + kVectorBytes, __builtin_assume_aligned(src.hi, kVectorBytes), kVectorBytes);
         __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
         return tile;
-    }
-    STRIX_PRETILE_HD Tile64 load_tile64_half(unsigned column, unsigned k, unsigned half) const {
-        return load_half(address(image, static_cast<unsigned>(matrix.columns),
-                                 panel_column<Paired>(column, static_cast<unsigned>(matrix.rows)), k), half);
     }
 };
 
@@ -157,9 +136,18 @@ struct WideOperand : Nvfp4 {
         __builtin_memcpy(&tile.scales, __builtin_assume_aligned(src.scales, kScaleBytes), kScaleBytes);
         return tile;
     }
-    STRIX_PRETILE_HD Tile64 load_tile64_half(unsigned physical_column, unsigned k, unsigned half) const {
-        return load_half(wide_address(image, static_cast<unsigned>(matrix.columns),
-                                      static_cast<unsigned>(matrix.rows), physical_column, k), half);
+    // One K16 tile (8 code bytes and its scale byte) of a physical column, k a multiple of 16: the reader that
+    // decodes a single fragment per K32 step (register_wmma pretile_m128) loads only those bytes.
+    STRIX_PRETILE_HD Tile16 load_tile16(unsigned physical_column, unsigned k) const {
+        const auto src = wide_address(image, static_cast<unsigned>(matrix.columns),
+                                      static_cast<unsigned>(matrix.rows), physical_column, k);
+        const auto fragment = static_cast<unsigned>(k % kInputs / kTileColumns);
+        Tile16 tile;
+        static_assert(sizeof(tile.codes) == kVectorBytes / 2U);
+        __builtin_memcpy(tile.codes, __builtin_assume_aligned(src.lo + fragment * sizeof(tile.codes), sizeof(tile.codes)),
+                         sizeof(tile.codes));
+        tile.scale_code = src.scales[fragment];
+        return tile;
     }
 };
 

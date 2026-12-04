@@ -31,7 +31,8 @@ struct Caps {
 template<packed::MatrixFormat Format>
 struct Config {
     static constexpr unsigned layers = 1U, experts = 128U, top_k = 8U;
-    static constexpr unsigned hidden = 128U, intermediate = 64U, max_rows = 513U;
+    // hidden 256: the down program's outputs take pretile_m128's N256 panel (outputs % 256 == 0), gate/up N128.
+    static constexpr unsigned hidden = 256U, intermediate = 64U, max_rows = 513U;
     using Activation = grouped::SoftcappedSwigluBf16<Caps>;
     using Combine = grouped::Bf16Combine;
     static constexpr packed::MatrixFormat format(unsigned) { return Format; }
@@ -430,8 +431,8 @@ void test(const Fixture& fixture, std::mt19937& rng, bool prefill_splits) {
             {strix::lowprec::MatrixClass::bf16, 1U, 64U, false, true}, n > 64U, false);
         require(schedule == gm::pretile_schedule(n, n > 64U), "pretile schedule admission", n, 0U);
         compare(reference, fixture.run<Format>(rows, schedule, {}, candidate), rows);
-        // The 8-wave shared-decode CTA (128-row descriptors) keeps every row's bits: forced here below its
-        // admission width so full, short and empty upper M64 halves all run.
+        // The 8-wave shared-decode CTA (128-row descriptors; gate/up N128 4 x 2 waves, down N256 2 x 4) keeps every
+        // row's bits: forced here below its admission width so full, partial and empty wave row fragments all run.
         if (n > 64U) compare(reference, fixture.run<Format>(rows, gm::Schedule::pretile_m128, {}, candidate), rows);
     };
 

@@ -139,14 +139,12 @@ bool nvfp4_pretile() {
                     const auto b = stage.take_fragment(j);
                     if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
                 }
-                // pretile_m128's split load: half h's K32 vector gives fragments 2h and 2h + 1 exactly.
-                for (unsigned half = 0U; half < 2U; ++half) {
-                    auto split = candidate.load_tile64_half(column, k, half);
+                // pretile_m128 loads one K16 tile per thread: the same codes and scale as load_tile64's fragment j.
+                if constexpr (Wide) {
                     for (unsigned j = 0U; j < 4U; ++j) {
-                        const auto b = split.take_fragment(j);
-                        if (j / 2U != half) continue;
-                        const unsigned logical = Wide ? pretile::wide_logical_column(column, outputs, Paired) : column;
-                        const auto a = original.load_tile16(logical, k + j * 16U);
+                        const auto a = original.load_tile16(pretile::wide_logical_column(column, outputs, Paired),
+                                                            k + j * 16U);
+                        const auto b = candidate.load_tile16(column, k + j * 16U);
                         if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
                     }
                 }
@@ -766,6 +764,51 @@ bool wide_wmma_admission() {
     return dispatch::wide_wmma_refusal<Valid, WmmaBackend>(1U, nvfp4, workspace) != nullptr;
 }
 
+// pretile_m128 (WideM128Layout): per K32 step every A vector of the 128-row stage is loaded once and every
+// (column, K16) weight tile of the panel decoded once; every output (row, column) of the CTA has exactly one owner
+// (wave, M16 fragment, N16 fragment, lane, accumulator slot); the LDS matches the reference sizes.
+template<unsigned PanelColumns>
+bool m128_layout() {
+    using Layout = moe::grouped_microscaled::WideM128Layout<PanelColumns>;
+    static_assert(Layout::kLdsBytes == (PanelColumns == 128U ? 20480U : 30720U));
+    static_assert(Layout::kRowWaves * Layout::kColumnWaves == Layout::kWaves);
+    static_assert(Layout::kRowTiles * Layout::kColumnTiles == 8U * (PanelColumns / 128U));
+    std::vector<unsigned> loads(Layout::kRows * Layout::kStageVectors), decodes(PanelColumns * 2U);
+    for (unsigned thread = 0U; thread < Layout::kThreads; ++thread) {
+        for (unsigned load = 0U; load < Layout::kLoads; ++load) {
+            const unsigned row = Layout::load_row(thread, load), vector = Layout::load_vector(thread, load);
+            if (row >= Layout::kRows || vector >= Layout::kStageVectors) return false;
+            ++loads[row * Layout::kStageVectors + vector];
+        }
+        for (unsigned decode = 0U; decode < Layout::kDecodes; ++decode) {
+            const unsigned column = Layout::decode_column(thread, decode), k16 = Layout::decode_k16(thread, decode);
+            if (column >= PanelColumns || k16 >= 2U) return false;
+            ++decodes[column * 2U + k16];
+        }
+    }
+    if (!std::ranges::all_of(loads, [](unsigned n) { return n == 1U; }) ||
+        !std::ranges::all_of(decodes, [](unsigned n) { return n == 1U; })) return false;
+    for (unsigned rows = 0U; rows <= Layout::kRows; ++rows) {
+        std::vector<unsigned> owners(Layout::kRows * PanelColumns);
+        for (unsigned wave = 0U; wave < Layout::kWaves; ++wave) {
+            const unsigned live = Layout::live_row_tiles(rows, wave);
+            for (unsigned m = 0U; m < live; ++m)
+                for (unsigned n = 0U; n < Layout::kColumnTiles; ++n)
+                    for (unsigned lane = 0U; lane < 32U; ++lane)
+                        for (unsigned i = 0U; i < 8U; ++i) {
+                            const unsigned row = Layout::wave_row(wave) + 16U * m + 2U * i + lane / 16U;
+                            const unsigned column = Layout::wave_column(wave) + 16U * n + lane % 16U;
+                            if (row >= Layout::kRows || column >= PanelColumns) return false;
+                            if (row < rows) ++owners[row * PanelColumns + column];
+                        }
+        }
+        for (unsigned row = 0U; row < Layout::kRows; ++row)
+            for (unsigned column = 0U; column < PanelColumns; ++column)
+                if (owners[row * PanelColumns + column] != (row < rows ? 1U : 0U)) return false;
+    }
+    return true;
+}
+
 int main() {
     using moe::grouped_microscaled::DecodeHistogram;
     static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));
@@ -786,6 +829,11 @@ int main() {
         return 1;
     }
     std::cout << "WMMA expert row panel coverage: PASS\n";
+    if (!m128_layout<128U>() || !m128_layout<256U>()) {
+        std::cerr << "pretile_m128 N128/N256 layout coverage failed\n";
+        return 1;
+    }
+    std::cout << "pretile_m128 N128 4x2 / N256 2x4 layout: loads, decodes and outputs owned once, LDS 20480/30720\n";
     const bool weight_codes = small_mxfp8_weight_codes();
     const bool scale_range = small_scale_range(), activation_range = small_activation_range();
     if (!weight_codes || !scale_range || !activation_range || !expert_activation_epilogues()) return 1;

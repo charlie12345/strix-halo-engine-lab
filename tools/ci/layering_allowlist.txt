@@ -144,11 +144,11 @@ model-kernel src/hip_gdn_launcher.hip 25
 model-kernel src/hip_gdn_prefill_scan.inc 2
 model-kernel src/hip_gdn_qpf2k_prefill.inc 8
 model-kernel src/hip_hc_fast_wmma.inc 6
-model-kernel src/hip_hyper_mix_launcher.hip 36
+model-kernel src/hip_hyper_mix_launcher.hip 38
 model-kernel src/hip_indexed_attention_launcher.hip 68
 model-kernel src/hip_minimax_moe.hip 6
 model-kernel src/hip_minimax_msa.hip 7
-model-kernel src/hip_moe_experts_launcher.hip 27
+model-kernel src/hip_moe_experts_launcher.hip 29
 model-kernel src/hip_ple_launcher.hip 11
 model-kernel src/hip_qpf2k_hc.inc 8
 model-kernel src/hip_qpf2k_hc_inverse_reuse.inc 1

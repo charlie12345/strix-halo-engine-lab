@@ -1605,6 +1605,7 @@ public:
                 "HIP", "the fixed BF16 row schedule requires gfx1151"}, std::cerr);
             dense_policy_.candidate = false;
         }
+        if (!core::fma_rows::bf16_rows_gfx1151()) dense_policy_.wide_fixed_wmma = false;
         // The BF16 head and its screen keep the tight-row reduction at every row count (width-independent up to the
         // cohort table); the fixed WMMA identity covers the dense projections only.
 #endif

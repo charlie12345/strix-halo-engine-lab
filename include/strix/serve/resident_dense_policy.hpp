@@ -53,6 +53,13 @@ struct ResidentDensePolicy {
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
 
+    // Wide verify dense (strixgap-wide): HIP dense projections of verify passes wider than the tight-row height take
+    // the fixed WMMA placement (weights read once per 64 rows instead of once per 16). FAST/TURBO only; it does not
+    // touch candidate, so attention partition and every other width-dependent route keep their binding.
+    static constexpr auto wide_verify_control = "STRIX_HIP_WIDE_VERIFY_FIXED_WMMA";
+    static constexpr auto wide_verify_identity = "strix-hip-wide-verify-dense/v1";
+    static constexpr unsigned tight_verify_rows = 16U;  // core::gemv_rows::max_rows (static_assert in resident_dense_rows)
+
     bool candidate = false;
     ResidentCudaDenseBand cuda_band = ResidentCudaDenseBand::off;
     bool hip = false;
@@ -61,6 +68,7 @@ struct ResidentDensePolicy {
     ResidentCudaRouterBand cuda_router = ResidentCudaRouterBand::off;
     ResidentCudaControllerBand cuda_controller = ResidentCudaControllerBand::off;
     ResidentArithmeticPolicy arithmetic{};
+    bool wide_fixed_wmma = false;  // see wide_verify_control; set by with_wide_verify only
 
     void bind_arithmetic(ResidentArithmeticPolicy policy, std::ostream& out) {
         arithmetic = policy;
@@ -125,7 +133,8 @@ struct ResidentDensePolicy {
         else if (value == "1024") band = ResidentCudaDenseBand::wide;
         const auto candidate = envcfg::flag(candidate_control, false, EnvFlagMatch::exact);
         if (hip || tier == profile::all_on::Tier::exact)
-            return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band, receipts, device);
+            return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band, receipts, device)
+                .with_wide_verify(tier, envcfg::flag(wide_verify_control, false, EnvFlagMatch::exact));
         const auto router = static_cast<ResidentCudaRouterBand>(
             envcfg::choice(cuda_router_control, {"inherit", "0", "1", "32", "64"}, 0));
         return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band,
@@ -143,6 +152,24 @@ struct ResidentDensePolicy {
     }
 
     [[nodiscard]] constexpr bool hip_fixed_wmma() const noexcept { return hip && candidate; }
+
+    // Binds the wide verify bit: HIP and FAST/TURBO only (refused in EXACT, ids there stay bit-exact).
+    [[nodiscard]] constexpr ResidentDensePolicy with_wide_verify(profile::all_on::Tier tier, bool requested) const noexcept {
+        auto policy = *this;
+        policy.wide_fixed_wmma = requested && hip &&
+            (tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo);
+        return policy;
+    }
+    // The policy one pass's dense projections see: the wide bit survives only in verify passes.
+    [[nodiscard]] constexpr ResidentDensePolicy for_dense_pass(bool verify) const noexcept {
+        auto policy = *this;
+        policy.wide_fixed_wmma = wide_fixed_wmma && verify;
+        return policy;
+    }
+    // Dense projections only: the fixed WMMA placement for this call height.
+    [[nodiscard]] constexpr bool hip_dense_fixed_wmma(unsigned rows) const noexcept {
+        return hip_fixed_wmma() || (hip && wide_fixed_wmma && rows > tight_verify_rows);
+    }
 
     // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
     // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too

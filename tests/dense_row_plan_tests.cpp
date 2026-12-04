@@ -1176,6 +1176,40 @@ static bool check_fixed_wmma_bindings() {
         std::string_view{strix::serve::kFixedWeightImageControl} == "STRIX_SERVE_SP4_HEAD_FIXED_IMAGE";
 }
 
+// Wide verify dense bit (STRIX_HIP_WIDE_VERIFY_FIXED_WMMA): OFF leaves every dense placement as today; ON moves only
+// verify passes wider than the tight rows to the fixed WMMA placement and never flips the candidate (attention
+// partition and other width-dependent routes); EXACT and CUDA refuse it.
+bool check_hip_wide_verify_dense() {
+    using strix::serve::ResidentDensePolicy;
+    using Tier = strix::profile::all_on::Tier;
+    if (std::getenv(ResidentDensePolicy::wide_verify_control) == nullptr &&
+        ResidentDensePolicy::from_env(Tier::fast, true).wide_fixed_wmma) {
+        std::cerr << "STRIX_HIP_WIDE_VERIFY_FIXED_WMMA default must be OFF\n";
+        return false;
+    }
+    for (const bool candidate : {false, true}) {
+        const auto base = ResidentDensePolicy::resolve(Tier::fast, true, false, candidate);
+        const auto off = base.with_wide_verify(Tier::fast, false);
+        for (const auto tier : {Tier::fast, Tier::turbo}) {
+            const auto on = base.with_wide_verify(tier, true);
+            if (!on.wide_fixed_wmma || on.candidate != base.candidate || on.hip_fixed_wmma() != base.hip_fixed_wmma() ||
+                on.candidate_name() != base.candidate_name()) return false;
+            for (const bool verify : {false, true})
+                for (unsigned rows = 1U; rows <= strix::exec::kCohortTableMaxRows; ++rows) {
+                    const auto pass = on.for_dense_pass(verify);
+                    const bool want = candidate || (verify && rows > strix::core::gemv_rows::max_rows);
+                    if (pass.hip_dense_fixed_wmma(rows) != want ||
+                        off.for_dense_pass(verify).hip_dense_fixed_wmma(rows) != base.hip_fixed_wmma() ||
+                        pass.prefers_candidate(rows) != base.prefers_candidate(rows) ||
+                        pass.graph_width(rows, 64U) != base.graph_width(rows, 64U)) return false;
+                }
+        }
+        if (base.with_wide_verify(Tier::exact, true).wide_fixed_wmma) return false;
+    }
+    const auto cuda = ResidentDensePolicy::resolve(Tier::fast, false, true, false).with_wide_verify(Tier::fast, true);
+    return !cuda.wide_fixed_wmma && !cuda.hip_dense_fixed_wmma(40U);
+}
+
 int main() {
     if (!check_fixed_wmma_bindings()) {
         std::cerr << "Fixed WMMA bindings failed\n";
@@ -1186,7 +1220,7 @@ int main() {
         !check_image_route_order() || !check_dense_declared() || !check_low_rank_bound() ||
         !check_staged_scan() || !check_hip_compact_bf16() || !check_compact_call_split() ||
         !check_resident_warp_k() || !check_resident_dense_rows() || !check_mixed_lowbit_shape() ||
-        !check_resident_arithmetic()) {
+        !check_resident_arithmetic() || !check_hip_wide_verify_dense()) {
         std::cerr << "Dense row or projection chunk policy failed\n";
         return 1;
     }

@@ -790,7 +790,8 @@ public:
                mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_);
-        check(serve::enqueue_resident_hip_dense(dense_policy_, input, width, rows, projections, kVocabulary, stream,
+        const auto policy = dense_policy_.for_dense_pass(chunk_kind_ == serve::ResidentAppendKind::verify);
+        check(serve::enqueue_resident_hip_dense(policy, input, width, rows, projections, kVocabulary, stream,
                                                route_.packed_moe, wide_decode, force_wide_verify_,
                                                programs_.packs_resident_verify_dense()));
 #else

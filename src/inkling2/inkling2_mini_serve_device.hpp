@@ -272,6 +272,17 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_mixed_verify_profile(opt.tier, static_cast<unsigned>(slot_cap));
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
+#if defined(__HIPCC__)
+            {
+                using Dense = serve::ResidentDensePolicy;
+                const bool requested = envcfg::flag(Dense::wide_verify_control, false, EnvFlagMatch::exact);
+                std::cerr << Dense::wide_verify_identity << " state "
+                          << (dense_policy.wide_fixed_wmma ? "on" : !requested ? "off"
+                              : opt.tier == profile::Name::standard ? "refused-exact" : "unavailable")
+                          << " verify_rows_over " << Dense::tight_verify_rows << " placement fixed_wmma control "
+                          << Dense::wide_verify_control << '\n';
+            }
+#endif
             // The route and the startup receipt follow the decoder's decision, not the request.
             const bool fixed_decode_image = decode_only_weights && hip_sp4_head_only && !live_experts &&
                 decoder->bind_fixed_decode_weight_image();

@@ -1750,7 +1750,9 @@ void test_resident_wide_round() {
         std::optional<unsigned> short_slot;
         bool frontier_miss = false;
         unsigned active_drafted_rounds = 0U, sampled_wide_rounds = 0U, reused_proposals = 0U;
-        unsigned full_context_refreshes = 0U, incremental_context_refreshes = 0U;
+        unsigned full_context_refreshes = 0U, incremental_context_refreshes = 0U, max_lease_full_refreshes = 0U;
+        std::array<std::uint64_t, width> lease_generation{};
+        std::array<unsigned, width> lease_full_refreshes{};
         std::array<spec::RoundFrontier, width> successors{};
         std::array<spec::ResidentTapFrontier, width> contexts{};
         std::uint32_t max_scored_verify_rows() const override { return max_rows(); }
@@ -1770,11 +1772,18 @@ void test_resident_wide_round() {
                     context.bind(lane.generation, position, true);
                     const spec::RoundFrontier grant{lane.generation, position, lane.pending, lane.room, true};
                     const auto take = spec::take_wide_round_draft(grant, successors[lane.lane], lane.lane, foreground);
+                    if (lease_generation[lane.lane] != lane.generation) {
+                        lease_generation[lane.lane] = lane.generation;
+                        lease_full_refreshes[lane.lane] = 0U;
+                    }
                     if (take.use_prepared) ++reused_proposals;
                     else {
                         ++foreground;
-                        if (context.position() == 0U) ++full_context_refreshes;
-                        else if (context.position() != position) ++incremental_context_refreshes;
+                        if (context.position() == 0U) {
+                            ++full_context_refreshes;
+                            max_lease_full_refreshes = std::max(max_lease_full_refreshes,
+                                                                ++lease_full_refreshes[lane.lane]);
+                        } else if (context.position() != position) ++incremental_context_refreshes;
                         context.publish(position);
                     }
                 }
@@ -1943,8 +1952,10 @@ void test_resident_wide_round() {
     cached.measured_decoder = &cached_decoder;
     cached.wide_calls.clear();
     cached_decoder.set_fake_clock(13.0);
+    // Wide rounds run between prompt turns, so a lane decodes while later prompts still prefill (eight members per
+    // pass): the generation is long enough that all 64 lanes are live together and an M512 round prices from the quote.
     for (unsigned index = 0U; index < width; ++index) {
-        auto job = request(720U + index, {3U, index % kVocab, 1U}, 128U);
+        auto job = request(720U + index, {3U, index % kVocab, 1U}, 1024U);
         job.prompt.resize(1024U, 1U);
         cached_decoder.submit(std::move(job));
     }
@@ -1994,11 +2005,14 @@ void test_resident_wide_round() {
     check(churn.sampled_wide_rounds > 0U, "C8 runs a sampled anchor alongside drafted greedy lanes");
     const auto churn_counters = " (reused " + std::to_string(churn.reused_proposals) + ", incremental " +
         std::to_string(churn.incremental_context_refreshes) + ", full " + std::to_string(churn.full_context_refreshes) +
-        ", drafted rounds " + std::to_string(churn.active_drafted_rounds) + ")";
+        ", max full per lease " + std::to_string(churn.max_lease_full_refreshes) + ", drafted rounds " +
+        std::to_string(churn.active_drafted_rounds) + ")";
+    // A lane keeps its projected context for the whole lease: after the lease's one full projection, every later
+    // round reuses the retained proposal or refreshes incrementally (only when plain turns ran in between; the round
+    // policy may keep the lane in wide rounds through prompt turns, so the incremental count may be zero).
     check(churn.reused_proposals > 0U, "C8 churn reuses retained proposals" + churn_counters);
-    check(churn.incremental_context_refreshes > 0U,
-          "C8 churn retains projected contexts through plain turns" + churn_counters);
-    check(churn.full_context_refreshes <= width, "C8 churn refreshes at most one full context per lease" + churn_counters);
+    check(churn.max_lease_full_refreshes <= 1U && churn.full_context_refreshes <= width,
+          "C8 churn refreshes at most one full context per lease" + churn_counters);
     for (unsigned index = 0U; index < width; ++index) {
         const auto job = churn_request(index);
         check(results.contains(job.id) && results.at(job.id).error.empty() && results.at(job.id).ids == solo(job),
@@ -3001,12 +3015,15 @@ void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool f
     std::size_t drafted = 0U;
     for (const auto& rows : engine.group_rows)
         drafted += std::ranges::any_of(rows, [](std::uint32_t r) { return r > 1U; }) ? 1U : 0U;
+    std::size_t max_members = 0U;
+    for (const auto& rows : engine.group_rows) max_members = std::max(max_members, rows.size());
     if (fixed_plan && policy == LaneCostPolicy::legacy)
         check(drafted == 0U, label + ": the opt-in fixed plan keeps one row per lane");
     else
         check(drafted != 0U && drafted * 2U < engine.group_rows.size(), label +
               ": the floor drafts, then its live guard suspends a losing width (" +
-              std::to_string(drafted) + "/" + std::to_string(engine.group_rows.size()) + ")");
+              std::to_string(drafted) + "/" + std::to_string(engine.group_rows.size()) + ", max members " +
+              std::to_string(max_members) + ")");
 }
 
 // Queued arrivals (more requests than lanes) and ragged lengths still draft under the floor at a
@@ -3106,7 +3123,7 @@ void test_speculation_floor_startup_unquoted(unsigned capacity, bool ragged) {
 
 }  // namespace
 
-// A cold first start must finish the scalar startup table: 4.69-4.78 s measured on cluster1 (tk_runner35 12-03)
+// A cold first start must finish the scalar startup table: 4.69-4.78 s measured on a gfx1151 node (2026-12-03)
 // fell back under the old 5 s default. Keep at least 4x headroom.
 static_assert(strix::serve::kChainCalibrationBudgetMs >= 4U * 4780U);
 

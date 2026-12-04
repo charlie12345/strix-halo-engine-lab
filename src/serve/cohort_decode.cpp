@@ -1540,7 +1540,7 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
     }
     timeline(lane.result.cancelled ? "cancel" : "finish", lane, lane.result.ids.size(), lane.result.done_ms);
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
-    if (resident_escape_ && config_.lane_speculation.log) {
+    if (resident_escape_) {
         const auto& esc = lane.resident_escape;
         std::fprintf(stderr, "strix-resident-escape/v1 request=%llu escapes=%u refusals=%u resident_tok_ms=%.4f "
                      "chain_tok_ms=%.4f

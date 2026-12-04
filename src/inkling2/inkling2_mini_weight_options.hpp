@@ -1006,6 +1006,12 @@ inline profile::Resolution mini_bind_hip_startup_device(MiniWeightOptions& weigh
     return tier;
 }
 
+// STRIX_INK_MOE_BLOCK_SCALED_DECODE=1 set explicitly (the block-scaled MoE decode image).
+inline bool mini_block_scaled_decode_requested() {
+    const char* v = envcfg::text("STRIX_INK_MOE_BLOCK_SCALED_DECODE");
+    return v && v[0] == '1' && v[1] == '\0';
+}
+
 // CUDA FAST under STRIX_CUDA_FAST_GROUPED_MOE=1, or unset in a regime where the fixed image wins
 // (serve::ResidentArithmeticPolicy::cuda_fixed_grouped_wins over `regime`, bind_fixed_grouped_entry): the resolution's
 // grouped entry becomes `all` before strix-serve or the command line reads it, so both bind one image and the receipts
@@ -1017,7 +1023,9 @@ inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, b
     using Policy = serve::ResidentArithmeticPolicy;
     if (!cuda || !profile::includes_fast(tier.profile)) return false;
     const bool route_ok = !grouped_decode_flag && !mini_route_prune(tier) &&
-                          mini_integer_selection(tier).decode_moe == MiniIntegerMode::off;
+                          mini_integer_selection(tier).decode_moe == MiniIntegerMode::off &&
+                          // An explicit block-scaled MoE decode keeps its own image (review P2): decline the grouped bind.
+                          !mini_block_scaled_decode_requested();
     const auto mode = Policy::cuda_fixed_grouped_mode();
     for (auto& entry : tier.entries) {
         if (!entry.lever || entry.lever->name != kMiniWideGroupedMoe) continue;

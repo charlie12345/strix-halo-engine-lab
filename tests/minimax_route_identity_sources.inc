@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xf3583d7092f0ecebULL},
+{"CMakeLists.txt", 0x3cedbdf77713c6f3ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -152,7 +152,7 @@
 {"src/cuda/models/minimax/mm_rtx_layercut.inc", 0x31025a00b914c5e2ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.cpp", 0x59b595ac985cf661ULL},
 {"src/cuda/models/minimax/mm_rtx_pack.hpp", 0x59615297c683dc0cULL},
-{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0x310bfe9e591fdcbcULL},
+{"src/cuda/models/minimax/mm_rtx_prefill_main.cu", 0xd7c5d79f40c3be6aULL},
 {"src/cuda/models/minimax/mm_rtx_prep.hpp", 0xa845922f9eb5533eULL},
 {"src/cuda/models/minimax/mm_rtx_select.hpp", 0xcbdec2e0e071371bULL},
 {"src/cuda/models/minimax/mm_rtx_weights.cpp", 0x6b3d0433e41315e9ULL},
@@ -284,7 +284,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x532627331a84a719ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0xa747ec8fb3789ec4ULL},
+{"src/moe_core/grouped_dispatch.hpp", 0xcfc8910f77cc9e5fULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
@@ -304,7 +304,7 @@
 {"src/moe_core/grouped_sp3_repack.hpp", 0x5f4939d561f54604ULL},
 {"src/moe_core/grouped_strixpack.hpp", 0xcc8d016cf30ce3ebULL},
 {"src/moe_core/grouped_tall_plan.hpp", 0xa5ab3d7de24eaf8cULL},
-{"src/moe_core/grouped_w4a4.hpp", 0x027c70661c789729ULL},
+{"src/moe_core/grouped_w4a4.hpp", 0x88ec18c041ef14d5ULL},
 {"src/moe_core/hip_ds41_prefill_grouped.inc", 0xd87c74df11d1aa81ULL},
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x652170fe461261a7ULL},

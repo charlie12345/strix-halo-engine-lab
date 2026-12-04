@@ -2326,7 +2326,9 @@ private:
         return prefill_group_refusal({
             .emits_first_route = served_cli_route_ && prefill_emits_first(),
             .decode_rows = decode_rows_,
-            .lowbit_timing = has_incumbent_weight_timing(),
+            // A decode-only image never serves a prompt pass, so its decode selector cannot change a prompt chunk
+            // (compact_prompt_weights below still refuses an image that does).
+            .lowbit_timing = has_incumbent_weight_timing() && !calibrated_decode_,
             .compact_prompt_weights = backend_.lowbit_applies(ResidentAppendKind::prefill, Model::group_solo_rows + 1U),
             .integer_class = backend_.integer_prefill(),
             .narrow_expert_image = !sliced_prefill_group_ && weight_plan_.repacked_prompt_experts(),

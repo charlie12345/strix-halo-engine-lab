@@ -240,6 +240,15 @@ void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
         std::chrono::milliseconds(loaded_hold)});
     allocate_slots(slots);
     report_slot_memory("startup");
+    // rf_lazy5: back the idle floor (startup_lane_kept) on the backfill worker right after load, off every request's
+    // path. A cached calibration grows no lane, so without this the first burst allocated and faulted in its lanes
+    // inside admission. Owner-side growth waits for this batch (one allocator at a time); ids unchanged.
+    if (lazy_backfill_) {
+        std::vector<std::uint32_t> warm;
+        for (std::uint32_t slot = 1U; slot < slots_.size(); ++slot)
+            if (startup_lane_kept(slot, idle_lanes_.policy().keep_warm) && !slots_.get_if(slot)) warm.push_back(slot);
+        if (!warm.empty()) start_lane_backfill(std::move(warm), 0U, "startup");
+    }
 }
 
 template <class Binding>

@@ -1075,6 +1075,8 @@ void test_steady_probe_regret() {
         policy.steady_probe_tokens = 128U;
         policy.steady_probe_regret = true;
         policy.steady_plain_floor = floor;
+        policy.steady_plain_floor_allowance_tokens = 0.0;
+        policy.steady_plain_floor_recheck_tokens = 0U;
         sp::ArmSelector selector(policy);
         selector.add(plain, "plain");
         selector.add(challenger, "challenger");
@@ -1116,6 +1118,8 @@ void test_steady_plain_floor() {
         policy.steady_probe_tokens = 128U;
         policy.steady_probe_regret = true;
         policy.steady_plain_floor = floor;
+        policy.steady_plain_floor_allowance_tokens = 0.0;  // the strict close: no allowance, no recheck
+        policy.steady_plain_floor_recheck_tokens = 0U;
         sp::ArmSelector selector(policy);
         selector.add(model, "model");
         selector.set_base(selector.add(plain, "plain"));
@@ -1157,6 +1161,60 @@ void test_steady_plain_floor() {
     run(false, false, false);
 }
 
+// One low-acceptance opening spends the allowance instead of closing the
+// floor; a deficit past it closes the floor until the recheck, which reopens
+// it with bounded credit, and the closed floor holds only until then.
+void test_steady_plain_floor_allowance() {
+    const World world{};
+    Chain chain(world, 1.0, 1.0, 0U, 0.0, 0.0);
+    sp::BlockConfig config;
+    config.max_block = 2U;
+    config.chain_max_k = 1U;
+    config.copy = false;
+    config.fixed_costs = true;
+    config.arbiter.windows = {1U, 2U};
+    config.arbiter.fixed_verify_ms = {25.0, 35.0};
+    config.arbiter.model_position_prior = {0.95};
+    config.fixed_chain_ms = {5.0};
+    sp::BlockDrafter model(config, &chain), plain(config);
+    sp::ArmSelectorConfig policy;
+    policy.steady_probe_tokens = 128U;
+    policy.steady_probe_regret = true;
+    policy.steady_plain_floor = true;
+    policy.steady_plain_floor_allowance_tokens = 1.0;  // 25 ms
+    policy.steady_plain_floor_recheck_tokens = 32U;
+    sp::ArmSelector selector(policy);
+    selector.add(model, "model");
+    selector.set_base(selector.add(plain, "plain"));
+    sp::StepParams params;
+    params.remaining = params.max_rows = 2U;
+    const std::array<std::uint32_t, 2> ids{7U, 8U};
+    // Each losing pass: 40 ms paid for one token worth 25 ms plain = -15 ms.
+    auto turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U, "buy the profitable prior");
+    selector.end_pass(turn->arm, std::span(ids).first(1U), 0.1, {}, true, 40.0);
+    ++params.context;
+    AS_CHECK(!selector.plain_floor_reached() && selector.plain_savings_ms() == -15.0,
+             "one losing opening spends the allowance");
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(turn && turn->arm == 0U, "a pass the remaining allowance covers still runs");
+    selector.end_pass(turn->arm, std::span(ids).first(1U), 0.1, {}, true, 40.0);
+    ++params.context;
+    AS_CHECK(selector.plain_floor_reached(), "a deficit past the allowance closes the floor");
+    const auto closed = params.context;
+    AS_CHECK(selector.plain_floor_holds(closed + 31U) && !selector.plain_floor_holds(closed + 32U),
+             "the closed floor holds until its recheck");
+    for (; params.context < closed + 32U; ++params.context) {
+        turn = selector.begin_steady_pass(params);
+        AS_CHECK(turn && turn->arm == 1U && turn->plan.block.decision.k == 0U, "plain until the recheck");
+        selector.end_pass(turn->arm, std::span(ids).first(1U), 25.0, {}, false, 25.0);
+    }
+    turn = selector.begin_steady_pass(params);
+    AS_CHECK(!selector.plain_floor_reached() && selector.plain_savings_ms() == -25.0 + 25.0 * 32.0 / 16.0,
+             "the recheck reopens with the allowance plus a bounded share of the wait");
+    AS_CHECK(turn && turn->arm == 0U, "the reopened floor offers the model again");
+}
+
 void test_steady_position_evidence() {
     sp::ArbiterConfig config;
     config.separate_model_positions = true;
@@ -1176,6 +1234,7 @@ int main() {
     test_steady_arm_reprobe();
     test_steady_probe_regret();
     test_steady_plain_floor();
+    test_steady_plain_floor_allowance();
     test_steady_position_evidence();
     test_plain_skip_schedule();
     test_config_refused();

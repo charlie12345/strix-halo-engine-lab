@@ -240,17 +240,18 @@ struct ServedLanePolicy {
         envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
     const bool automatic_round = automatic || (proposer && !block_route && sidecar);
     const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named || wide_round);
-    // Admission first also binds the measured round proposer for a named
-    // drafter whose served round was requested explicitly.
+    // Admission first is a hold on a round proposer bound for another
+    // reason. It does not change the pricing policy or open the proposer:
+    // doing so bought losing drafts at C8 on the named route.
     const bool admission_first = proposer && (automatic_round || explicit_round) &&
         envcfg::flag("STRIX_SERVE_SCHEDULED_SPECULATION", false, EnvFlagMatch::exact);
     auto cost_policy = LaneCostPolicy::legacy;
-    if (automatic_round || admission_first || wide_round) {
+    if (automatic_round || wide_round) {
         const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
         if (requested == 0U) cost_policy = LaneCostPolicy::off;
         else cost_policy = exact_schedule ? LaneCostPolicy::exact : LaneCostPolicy::measured;
     }
-    const bool round_proposer = mixed && proposer && (automatic_round || admission_first || wide_round) &&
+    const bool round_proposer = mixed && proposer && (automatic_round || wide_round) &&
         cost_policy == LaneCostPolicy::measured;
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
     const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));

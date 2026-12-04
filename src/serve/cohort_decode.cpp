@@ -3645,8 +3645,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // commit boundary, including after a temporary change in occupancy.
         const bool scalar_floor = resident_scope && greedy && lane_speculation.arm_selector.steady_plain_floor &&
             ((!try_resident && !lane_speculation.startup_depth_costs) ||
-             (l.speculator && l.speculator->plain_floor_reached()) ||
-             (l.alternate_speculator && l.alternate_speculator->plain_floor_reached()));
+             (l.speculator && l.speculator->plain_floor_holds(l.position)) ||
+             (l.alternate_speculator && l.alternate_speculator->plain_floor_holds(l.position)));
         scalar_plain_round |= scalar_floor && !use_native;
         if (use_native || (speculate && !batch_policy && !scalar_floor && !l.request.selection &&
                            (greedy || try_resident || coupled_window))) {

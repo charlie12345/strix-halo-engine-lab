@@ -132,6 +132,15 @@ struct ArmSelectorConfig {
     std::uint32_t steady_probe_tokens = 0;
     bool steady_probe_regret = false;  // frozen singleton prices debit expected time lost to the incumbent
     bool steady_plain_floor = false;  // settle paid work against the same number of plain tokens
+    // Floor allowance in plain tokens: the balance may fall this far below
+    // zero before the floor closes (0 = the first deficit closes it). A
+    // one-way close at the first deficit kept a whole request plain after
+    // one low-acceptance opening.
+    double steady_plain_floor_allowance_tokens = 16.0;
+    // A closed floor reopens after this many plain tokens (0 = never) with
+    // the allowance plus recheck_share plain tokens of credit per token waited.
+    std::uint32_t steady_plain_floor_recheck_tokens = 64U;
+    static constexpr double steady_plain_floor_recheck_share = 1.0 / 16.0;
 };
 
 [[nodiscard]] bool continuous_draft_probes_enabled();
@@ -235,6 +244,11 @@ public:
     // The steady selector charges frozen expected regret. Other selectors book realized probe losses.
     [[nodiscard]] double probe_ledger_ms() const { return ledger_; }
     [[nodiscard]] bool plain_floor_reached() const { return steady_plain_floor_reached_; }
+    // A closed floor holds at this committed context until its recheck.
+    [[nodiscard]] bool plain_floor_holds(std::uint64_t context) const {
+        return steady_plain_floor_reached_ && (cfg_.steady_plain_floor_recheck_tokens == 0U ||
+            context < steady_plain_floor_context_ + cfg_.steady_plain_floor_recheck_tokens);
+    }
     [[nodiscard]] double plain_savings_ms() const { return steady_plain_savings_ms_; }
     [[nodiscard]] const ArmSelectorConfig& config() const { return cfg_; }
 
@@ -286,6 +300,11 @@ private:
     double steady_probe_credit_ms_ = 0.0, steady_incumbent_ms_per_token_ = 0.0;
     double steady_plain_savings_ms_ = 0.0;
     bool steady_plain_floor_reached_ = false;
+    std::uint64_t steady_plain_floor_context_ = 0;
+    void close_plain_floor(std::uint64_t context) {
+        steady_plain_floor_reached_ = true;
+        steady_plain_floor_context_ = context;
+    }
 };
 
 // "strix-speculation-selector/v1 arms N | NAME passes P tokens T probes Q ms M ...[ | active NAME]": the selector's

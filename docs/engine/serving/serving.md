@@ -133,6 +133,9 @@ fixed sample count, so every published table has the same counts. An incomplete
 table (a budget exhausted before a stage starts) uses ordinary greedy scalar
 decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` enables this floor (off by default); 0 keeps the previous arm selection
 and lets an incomplete calibration use the incumbent costs.
+The floor balance may fall 16 plain tokens below zero before it closes, and a
+closed floor reopens after 64 plain tokens with that allowance plus one plain
+token of credit per 16 tokens waited.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.
 

@@ -598,7 +598,7 @@ void hip_live_cohort_tiles() {
 
     constexpr auto wmma = strix::attn::HipDecodeWmma::resolve(Name::fast, "gfx1151", true);
     static_assert(wmma.enabled && !wmma.for_decode(false, true).enabled);
-    // The launcher packs by the window rows it is given (fx_attnpack). A
+    // The launcher packs by the window rows it is given. A
     // window of verified rows packs them together; independent queries each
     // pack as one row, which keeps the one-panel BQ16 tile.
     static_assert(wmma.for_window(5U, 64U).max_window_rows == 5U && wmma.for_window(8U, 64U).max_window_rows == 8U);
@@ -619,7 +619,7 @@ void hip_live_cohort_tiles() {
           "the eager descriptor exposes independent rows beyond the 32-bit mask");
 }
 
-// rf_chaincap: the served CUDA chain verify (M3FD: 8 slots, cohort programs captured, linear BF16 KV, window programs
+// The served CUDA chain verify (M3FD: 8 slots, cohort programs captured, linear BF16 KV, window programs
 // requested) declined on the cohort-preference term. Switch OFF keeps the incumbent predicate term for term.
 void resident_window_admission_tests() {
     using strix::serve::ResidentWindowAdmission;

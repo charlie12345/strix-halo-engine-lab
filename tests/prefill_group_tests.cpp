@@ -95,7 +95,7 @@ void resident_refusals() {
     generic = "0";
     check(!group_taps_refused(true, "1", env), "generic off also wins over the bound alias");
     {
-        // integ37: the explicit tap switch and the bound draft-tap default of a resident.
+        // The explicit tap switch and the bound draft-tap default of a resident.
         std::map<std::string, const char*> vars;
         const auto read = [&](const char* key) { const auto it = vars.find(key); return it == vars.end() ? nullptr : it->second; };
         vars["STRIX_INKLING_GROUP_TAPS_REFUSE"] = "1";
@@ -162,7 +162,7 @@ void qwen_cuda_group_rules() {
           "a global refusal also applies to fixed padded groups");
 }
 
-// One-pass burst (fx_burst): the C64 shape, 64 waiting ~50-row prompts on a resident executor that certifies 64
+// One-pass burst: the C64 shape, 64 waiting ~50-row prompts on a resident executor that certifies 64
 // members x 8,192 rows in one physical pass, as the Inkling policy sizes it (short below chunk + 1, 8 sub-passes).
 void one_pass_burst() {
     const auto env = [](const char*) { return std::string(); };

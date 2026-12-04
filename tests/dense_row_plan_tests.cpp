@@ -1025,7 +1025,7 @@ static bool check_resident_dense_rows() {
         plan(alias, 64U) == WideBf16Verify::refused;
 }
 
-// rf_dense2: the fixed WMMA identity's placements, the controller kept fused-tight on packed decode, the fallback
+// The fixed WMMA identity's placements, the controller kept fused-tight on packed decode, the fallback
 // receipt and the SP4 head-only fixed-image gate.
 static bool check_fixed_wmma_bindings() {
     using strix::core::fma_rows::Bf16FixedPlacement;

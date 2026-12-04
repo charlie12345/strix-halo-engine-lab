@@ -19,11 +19,11 @@
 // refusals keep plain: no drafter, no verify room, prompt admission holds,
 // co-forward without windows, startup trials, explicit fixed plans.
 //
-// Binding (rf_spec2): an engine opts in with CohortConfig::speculation_floor
+// Binding: an engine opts in with CohortConfig::speculation_floor
 // (Inkling binds it in FAST/TURBO, the other engines keep their price).
 // STRIX_SERVE_SPEC_FLOOR=1 forces it on for any engine, 0 forces it off.
 //
-// The floor is not blind (rf_spec2):
+// The floor is not blind:
 //   - a probe never floors: the plain arm of a depth policy is measured first,
 //     so a cheaper deeper depth can still win against it;
 //   - a round without a quote (queue, prefill turn, unsampled width, long
@@ -35,7 +35,7 @@
 //     floored rounds, so the exit follows the traffic;
 //   - a probe is requested only in a round that can be sampled (no prompt
 //     rows, riders or windows), otherwise the round floors: traffic with a
-//     prefill in every round never stays plain (rf_spec3);
+//     prefill in every round never stays plain;
 //   - a plain round right after a drafted round pays its successor draft: it
 //     is not a plain sample (the probe stays due, the next plain round counts);
 //   - a key seen for the first time inherits the rates of the nearest key

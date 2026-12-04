@@ -664,14 +664,14 @@ inline constexpr profile::LadderRow kMiniSp4GateDecodeBand{
 };
 // FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03 22:51).
 inline constexpr std::string_view kMiniSp4HeadGate =
-    "Gate v2 decode 2026-12-03 (tk_runner37 SPH, 36 held-out windows w8+w2, pack 008a79f5 calibrated, head rescore k 256, "
+    "Gate v2 decode 2026-12-03 (36 held-out windows w8+w2, pack 008a79f5 calibrated, head rescore k 256, "
     "policy weights.head.sp4t@1): FAST PASS strict and null-floor, replay KL 0.00135, top-1 0.9913, dNLL +0.00069; "
     "free-running KL 0.00146, top-1 0.9902, dNLL +0.00048; route flips cand/null 0.03; 4/4 classes PASS; 0/72 windows FAIL.";
 inline constexpr std::string_view kMiniSp4HeadDecodeReceipt =
     "PROVISIONAL timing (decision row): the head arm of the measured sp4t-attention-head band (kMiniSp4AttnDecodeReceipt, "
-    "lowest arm 1.04x). Head-only served timing (tk_runner37 SPH, S4 set, AB+BA, weight_routing instance): C1 49.1 tok/s "
-    "vs sp4t-attn live-width 50.7 (-3.2 %), C8/C32/C64 -0.8/-3.3/-3.8 %. Head-only vs BF16 head not yet measured: ticket "
-    "integ37def3 (tk_runner40 FAST zero-flag vs STRIX_INK_LOWBIT_HEAD=0); without a gain the row goes.";
+    "lowest arm 1.04x). Head-only served timing (S4 set, AB+BA, weight_routing instance): C1 49.1 tok/s "
+    "vs sp4t-attn live-width 50.7 (-3.2 %), C8/C32/C64 -0.8/-3.3/-3.8 %. Head-only vs BF16 head not yet measured: a FAST "
+    "zero-flag vs STRIX_INK_LOWBIT_HEAD=0 A/B; without a gain the row goes.";
 // FAST decode band of the CUDA decode attention split (kMiniDecodeSplit) on sm_120 (RTX PRO 6000): the sealed promotion
 // inkling2-mini-cuda-decode-split-fast (data/profile/promotion-receipts.json, tools/strix-gate/promote.py). Serial CLI,
 // one lane, FAST, speculation off; regime context = the instance's resident positions (prompt + generated), the value

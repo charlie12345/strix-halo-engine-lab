@@ -1658,7 +1658,7 @@ void test_wide_verify_prices() {
           "wide depth cannot spend a quote for a different number of forwards");
 }
 
-// rf_wide4: a K round is priced steady plus the foreground surcharge actually
+// A K round is priced steady plus the foreground surcharge actually
 // incurred (foreground lanes / width / amortising rounds), and a declined K
 // is retried with backoff instead of latching plain.
 void test_wide_split_price() {
@@ -1683,7 +1683,7 @@ void test_wide_split_price() {
     check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &steady).shape == draft,
           "steady K wins at its steady price");
     check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &all_foreground).shape.depth == 0U,
-          "charging the whole foreground entry on one round declines K (the fx_widever3 bias)");
+          "charging the whole foreground entry on one round declines K (the whole-entry bias)");
     check(choose_round_work({}, {}, 64U, 1U, candidates, false, 0.0, &amortised).shape == draft,
           "the foreground entry spread over the repaying rounds keeps K");
     WideLivePrice live;
@@ -2678,7 +2678,7 @@ void test_joint_failure() {
         check(result.error.empty() && result.ids == solo(result.id == a.id ? a : b), "slots are reusable after joint failure");
 }
 
-// rf_spec: the served speculation floor and its helpers (speculation_grant.hpp).
+// The served speculation floor and its helpers (speculation_grant.hpp).
 void test_speculation_floor_resolver() {
     for (const unsigned width : {2U, 4U, 8U, 16U, 32U, 64U}) {
         check(speculation_floor({.width = width, .cap = 7U}) == kSpeculationFloorDepth,
@@ -2722,7 +2722,7 @@ void test_speculation_floor_resolver() {
           "floor: a drafted choice or a refused floor is left alone");
 }
 
-// rf_spec2 P1-1: with the probe kept, the plain arm is measured and a cheaper deeper depth is chosen. Costs per round:
+// With the probe kept, the plain arm is measured and a cheaper deeper depth is chosen. Costs per round:
 // plain 10 ms (1 token/lane), d1 12 ms (+0.5 accepted), d2 12.5 ms (+1.2), d4 30 ms (+1.5): d2 has the best tok/ms.
 void test_speculation_floor_keeps_probe() {
     spec::RoundDepth policy(4U, 4U);
@@ -2757,7 +2757,7 @@ void test_speculation_floor_keeps_probe() {
           "floor keeps probe: a losing policy is floored at d1 with bounded plain probes");
 }
 
-// rf_spec2 P1-3: the floor's live exit (SpeculationFloorGuard).
+// The floor's live exit (SpeculationFloorGuard).
 void test_speculation_floor_guard() {
     using Decision = SpeculationFloorGuard::Decision;
     // Startup: the plain price of the width is measured first.
@@ -2815,7 +2815,7 @@ void test_speculation_floor_guard() {
           "guard: reasons for the round histogram");
 }
 
-// rf_spec3: a probe only where it can be sampled; a plain round after a drafted one is not a sample; one slow round
+// A probe only where it can be sampled; a plain round after a drafted one is not a sample; one slow round
 // near parity does not suspend; a new (width, band) key inherits the nearest priced key.
 void test_speculation_floor_guard_traffic() {
     using Decision = SpeculationFloorGuard::Decision;
@@ -2900,7 +2900,7 @@ void test_speculation_floor_guard_traffic() {
           "guard map: the same band wins over a nearer width");
 }
 
-// rf_spec3 review: ms per committed token depends on the width (plain 26.9 + 0.51 ms per row and round: C64 ~0.93,
+// Ms per committed token depends on the width (plain 26.9 + 0.51 ms per row and round: C64 ~0.93,
 // C8 ~3.9, C2 ~14 ms/token), so a verdict judged against a neighbour's rates is wrong. Realistic rates per width.
 void test_speculation_floor_guard_widths() {
     using Decision = SpeculationFloorGuard::Decision;
@@ -2943,7 +2943,7 @@ void test_speculation_floor_guard_widths() {
           "widths: C2 -> C64 losing floor suspends on own samples, within ~30 rounds");
 }
 
-// rf_spec2 (e): the served commit counters split full, taped and replayed prefixes.
+// The served commit counters split full, taped and replayed prefixes.
 void test_staged_commit_counters() {
     strix::session::StagedCommitCounters counters;
     counters.count(3U, 3U, false);
@@ -3001,7 +3001,7 @@ void test_speculation_floor_rounds(unsigned width, LaneCostPolicy policy, bool f
               std::to_string(drafted) + "/" + std::to_string(engine.group_rows.size()) + ")");
 }
 
-// rf_spec2 P1-2: queued arrivals (more requests than lanes) and ragged lengths still draft under the floor at a
+// Queued arrivals (more requests than lanes) and ragged lengths still draft under the floor at a
 // cheap draft, and the ids equal plain decode. The engine binds the floor through CohortConfig (no switch set).
 void test_speculation_floor_queue_ragged(unsigned width, bool queued, bool ragged) {
     const ScopedEnv limit("STRIX_SERVE_LANE_SPEC_MAX_LIVE", std::to_string(width).c_str());
@@ -3041,9 +3041,9 @@ void test_speculation_floor_queue_ragged(unsigned width, bool queued, bool ragge
           std::to_string(engine.group_rows.size()) + ")");
 }
 
-// rf_spec3: startup-priced cohort (vocabulary set) whose startup price says plain at the admitted width; queued
+// A startup-priced cohort (vocabulary set) whose startup price says plain at the admitted width; queued
 // arrivals (prefill rounds) and ragged lengths give rounds without a quote. Without the floor they all stay plain;
-// with the floor those no-quote rounds draft (the branch rf_spec2 changed), and the ids equal plain decode.
+// with the floor those no-quote rounds draft, and the ids equal plain decode.
 void test_speculation_floor_startup_unquoted(unsigned capacity, bool ragged) {
     const ScopedEnv deterministic("STRIX_SERVE_DETERMINISTIC_MIXED_ROUNDS", nullptr);
     const ScopedEnv prompt("STRIX_SERVE_ROUND_CALIBRATION_CONTEXT", "32");

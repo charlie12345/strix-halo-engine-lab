@@ -138,9 +138,6 @@ public:
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
 };
 
-// A process may hold both weight images when the engine binds a request policy.
-inline bool request_weight_routing_enabled() { return envcfg::flag("STRIX_SERVE_REQUEST_WEIGHTS", true); }
-
 // A lone verification window runs within one physical pass even when the
 // logical cohort spans several passes.
 [[nodiscard]] inline bool windows_in_split_round(std::uint32_t rows, std::uint32_t round_rows,

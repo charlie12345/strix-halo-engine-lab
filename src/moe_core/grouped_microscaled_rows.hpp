@@ -104,7 +104,7 @@ inline bool wide_pretile_planned() {
 }
 
 // The <= 8-row WMMA program on the pretile image. An explicit STRIX_HIP_MOE_SHORT_WMMA wins ("1" on, anything else
-// off); unset, it follows the wide program, i.e. the same memory-admitted load-time pretile decision (tk_runner37
+// off); unset, it follows the wide program, i.e. the same memory-admitted load-time pretile decision (the
 // ladder S3 measured SHORT_WMMA=1 + PRETILE_WIDE=1: C1 +3.7 %, C8/C32/C64 +20 %, ids == W2).
 inline bool short_wmma_enabled() {
     static const int forced = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_SHORT_WMMA"));

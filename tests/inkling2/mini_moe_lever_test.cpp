@@ -169,7 +169,7 @@ void test_hip_grouped_fp16() {
     }
 }
 
-// STRIX_CUDA_FAST_GROUPED_MOE (rf_gmoe): the one CUDA grouped rule of strix-serve and the command line. FAST with the
+// STRIX_CUDA_FAST_GROUPED_MOE: the one CUDA grouped rule of strix-serve and the command line. FAST with the
 // switch binds a single width-independent image; the bound program never changes with the live row count.
 void test_cuda_fixed_grouped_switch() {
     namespace lp = strix::lowprec;
@@ -232,7 +232,7 @@ void test_cuda_fixed_grouped_switch() {
             "1 outside the rewrite keeps its incumbent form");
 }
 
-// rf_gmoe2: STRIX_CUDA_FAST_GROUPED_MOE=1 rewrites the resolution once (mini_bind_cuda_fixed_grouped, strix-serve and
+// STRIX_CUDA_FAST_GROUPED_MOE=1 rewrites the resolution once (mini_bind_cuda_fixed_grouped, strix-serve and
 // the command line): the entry holds `all`, so receipts and the fingerprint name the image, and the command line keeps it.
 struct FixedGroupedRun {
     bool bound = false;
@@ -303,7 +303,7 @@ void test_cuda_fixed_grouped_resolution() {
     strix::env_arms::set_env(Policy::width_trials_control, trials_saved);
 }
 
-// rf_gmoe2 row-width fixture (host half; the device bit half is grouped_tall_cuda plus the ticket's lone-vs-batched
+// The row-width fixture (host half; the device bit half is grouped_tall_cuda plus the ticket's lone-vs-batched
 // cells): at 1/8/16/17/32/33/64 live rows, NVFP4 and MXFP8, padded to the graph width, the fixed image binds the same
 // MoE program for decode and verify, a prompt chunk (one row included) never takes packed R1 once grouped prefill is
 // kept, and the dense tensor band declines (no 32/33 switch).

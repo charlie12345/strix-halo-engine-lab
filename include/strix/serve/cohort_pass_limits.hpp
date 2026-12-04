@@ -30,7 +30,7 @@ struct WideVerifyPlan {
     static constexpr unsigned max_lanes = max_rows / lane_rows;
     static constexpr auto control = "STRIX_SERVE_WIDE_VERIFY";
     // Zero-flag default per tier {FAST, TURBO}: data, flipped only by the
-    // AB+BA C1/C8/C32/C64 receipt of its own route (rf_wide5-TICKET). With
+    // AB+BA C1/C8/C32/C64 receipt of its own route. With
     // the switch unset the admission below still decides; an admitted plan
     // prints strix-wide-verify/v1 and the reservation receipt at startup.
     static constexpr bool default_on_fast = false, default_on_turbo = false;

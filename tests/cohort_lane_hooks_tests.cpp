@@ -376,7 +376,7 @@ void test_chain_startup_calibration() {
     backend.verify_prices = verify;
     backend.capture_cold_verify = true;
     backend.prefill_wall = 2500.0;
-    // fx_hchat: a recapture and one outlier on the warm two-row samples (used by the independent startup below,
+    // A recapture and one outlier on the warm two-row samples (used by the independent startup below,
     // after the cold-capture visits of the first calibration are spent); the median keeps the published price.
     unsigned row_two_visits = 0U;
     const auto warm_row_two = [&](double outlier) {

@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <limits>
 #include <type_traits>
+#include <utility>
 
 namespace strix::cuda_core {
 
@@ -319,10 +320,22 @@ struct DecodeLanePartials {
     unsigned pitch_rows = 0U;
     unsigned tile_row = 0U;
     unsigned active_splits = 1U;
+    unsigned shard = 0U;  // read only by the compact row split (flash_body WorkShard)
 };
 
 bool packed_decode_lanes() {
     static const bool enabled = envcfg::flag("STRIX_CUDA_PACKED_DECODE_ATTENTION", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Launch geometry of the row split only (attn::RowSplitWork): the arithmetic and
+// the attention identity are those of the row grid. Default off until timed.
+bool row_split_compact_grid() {
+    static const bool enabled = [] {
+        const bool on = envcfg::flag("STRIX_CUDA_ROW_SPLIT_COMPACT", false, EnvFlagMatch::exact);
+        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n", on ? "compact" : "rows");
+        return on;
+    }();
     return enabled;
 }
 
@@ -337,7 +350,7 @@ template <class LY, bool Prepared, bool Bf16Gate = false, bool Bidirectional = f
           bool LongestFirst = false, bool RowWindow = false, bool SplitKeys = false, bool DecodeLanes = false,
           bool SplitDecodeLanes = false, unsigned DecodeLaneThreads = paged_decode_lane_threads,
           unsigned DecodeQueryGroup = 0U, bool StridedDecodeKeys = false, unsigned DecodeQueryPanels = 2U, bool DirectDecodeBf16 = false,
-          bool RowSplitDecode = false>
+          bool RowSplitDecode = false, bool WorkShard = false>
 __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, GroupedView qv, const float* gate, GroupedView gv,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* kc,
                                            const std::conditional_t<HeadRows, __half, __nv_bfloat16>* vc, std::uint32_t pos0,
@@ -428,7 +441,9 @@ __device__ __forceinline__ void flash_body(AttentionDims d, const float* q, Grou
     std::uint32_t key_step = KT;
     if constexpr (StridedDecodeKeys) {
         const auto key_blocks = attn::DecodeKeyBlocks::cover(first_key, nkeys, KT);
-        shard = blockIdx.z;
+        // The compact row split takes the shard from its work item.
+        if constexpr (WorkShard) shard = lane_partials.shard;
+        else shard = blockIdx.z;
         const auto offset = RowSplitDecode ? attn::DecodeRowSplit::at(pos0, prepared.window).block_offset(shard) : shard;
         tile_start = key_blocks.begin + offset * KT;
         ntiles = key_blocks.for_split(offset, lane_partials.active_splits);
@@ -2145,6 +2160,119 @@ flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedB
     }
 }
 
+// The same row split on a compact grid (kv head, Y): attn::RowSplitWork lists
+// the CTAs of flash_row_split_decode_tiles that do work (tile heads x shards,
+// and the clears of non-writing rows), and CTA y runs items y, y + Y, ... with
+// the body, rows, shard and record slot of that row-grid CTA. Same bits for any
+// Y; the empty CTAs of the row grid (followers, shards past a row's splits) are
+// not launched.
+constexpr unsigned row_split_work_threads = 128U;
+
+template <class Lanes>
+__global__ void __launch_bounds__(row_split_work_threads, 1)
+flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf16LaneImages images,
+                            Lanes lanes, unsigned first, unsigned width, unsigned bound, bool pack, float* records) {
+    if constexpr (requires { lanes.failure; })
+        if (*lanes.failure != 0U) return;
+    using Row = attn::DecodeRowSplit;
+    using Work = attn::RowSplitWork;
+    using LY = PlannedDecodeLayout<Row::key_block>;
+    constexpr unsigned warps = row_split_work_threads / 32U;
+    constexpr unsigned all = 0xffffffffU;
+    __shared__ unsigned words[Work::max_rows];
+    __shared__ unsigned prefix[Work::max_rows];
+    __shared__ unsigned run_carry[warps];
+    __shared__ unsigned item_carry[warps];
+    const unsigned lane = threadIdx.x & 31U, warp = threadIdx.x >> 5U;
+    const unsigned per = Work::chunk_rows(width, row_split_work_threads);
+    const unsigned lo = min(threadIdx.x * per, width), hi = min(lo + per, width);
+    // 1. One word per row of the slice (the inputs of the row-grid CTA).
+    for (unsigned y = lo; y < hi; ++y) {
+        const unsigned row = first + y;
+        const bool writes = lanes.writes(row);
+        unsigned splits = 0U;
+        bool joins = false;
+        if (writes) {
+            const auto plan = Row::at(lanes.position(row), shape.window);
+            splits = plan.splits;
+            joins = y != 0U && lanes.continues(row) &&
+                plan.shares_key_scan(Row::at(lanes.position(row - 1U), shape.window));
+        }
+        words[y] = Work::word(writes, joins, splits, bound);
+    }
+    __syncthreads();
+    // 2. Run start before this chunk: max over earlier chunks of (last break + 1).
+    unsigned mark = 0U;
+    for (unsigned y = lo; y < hi; ++y)
+        if (!Work::continues(words[y])) mark = y + 1U;
+    unsigned inclusive = mark;
+    for (unsigned offset = 1U; offset < 32U; offset <<= 1U) {
+        const unsigned other = __shfl_up_sync(all, inclusive, offset);
+        if (lane >= offset) inclusive = max(inclusive, other);
+    }
+    if (lane == 31U) run_carry[warp] = inclusive;
+    unsigned exclusive = __shfl_up_sync(all, inclusive, 1U);
+    if (lane == 0U) exclusive = 0U;
+    __syncthreads();
+    for (unsigned w = 0U; w < warp; ++w) exclusive = max(exclusive, run_carry[w]);
+    // 3. Items per row and their inclusive prefix.
+    unsigned start = exclusive == 0U ? 0U : exclusive - 1U, sum = 0U;
+    for (unsigned y = lo; y < hi; ++y) {
+        if (!Work::continues(words[y])) start = y;
+        sum += Work::items(words[y], y - start, pack);
+        prefix[y] = sum;
+    }
+    unsigned total = sum;
+    for (unsigned offset = 1U; offset < 32U; offset <<= 1U) {
+        const unsigned other = __shfl_up_sync(all, total, offset);
+        if (lane >= offset) total += other;
+    }
+    if (lane == 31U) item_carry[warp] = total;
+    __syncthreads();
+    unsigned before = total - sum;
+    for (unsigned w = 0U; w < warp; ++w) before += item_carry[w];
+    for (unsigned y = lo; y < hi; ++y) prefix[y] += before;
+    __syncthreads();
+    const unsigned items = width == 0U ? 0U : prefix[width - 1U];
+    // 4. The row-grid bodies.
+    extern __shared__ __align__(16) unsigned char storage[];
+    for (unsigned k = blockIdx.y; k < items; k += gridDim.y) {
+        const unsigned y = Work::find(prefix, width, k);
+        const unsigned shard = k - (y == 0U ? 0U : prefix[y - 1U]);
+        const unsigned row = first + y;
+        __syncthreads();  // the previous item is done with `storage`
+        if (!Work::writes(words[y])) {
+            clear_decode_lane(d, images.out, lanes.image_row(row), packed_decode_query_group);
+            continue;
+        }
+        const unsigned rows = Work::tile_rows(words, y, width, pack);
+        const auto plan = Row::at(lanes.position(row), shape.window);
+        DecodeLanePartials partials{{}, records, width, y, plan.splits};
+        partials.shard = shard;
+        auto item = shape;
+        const auto submit = [&](const auto& keys, const auto& dims, const auto& prepared, const float* q,
+                                const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache, unsigned position,
+                                float* out) {
+            using Keys = std::remove_cvref_t<decltype(keys)>;
+            flash_body<LY, true, false, false, Keys, false, false, false, false, false, false, false, false,
+                       true, true, 128U, packed_decode_query_group, true, 2U, false, true, true>(
+                dims, q, {rows, d.heads, d.head_dim}, nullptr, {}, k_cache, v_cache, position,
+                rows, out, 1U, d.kv_heads, 8U, prepared, keys, {}, storage, partials);
+        };
+        if constexpr (requires { lanes.pages(row); }) {
+            const auto image_row = std::size_t{lanes.image_row(row)};
+            if (images.relative_bias) item.relative_bias = images.relative_bias + image_row * d.heads * item.relative_extent;
+            if (images.sinks) item.sinks = images.sinks + image_row * d.heads;
+            const auto offset = image_row * d.heads * d.head_dim;
+            const FlashPagedRows<Lanes::format, true> keys{lanes.pages(row), d.max_positions, item.wrapped};
+            submit(keys, d, item, images.q + offset, nullptr, nullptr, lanes.position(row), images.out + offset);
+        } else {
+            const auto b = lanes_detail::bind_lane(d, item, images, lanes.read(row), lanes.image_row(row));
+            submit(ContiguousFlashKeys{}, b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, b.out);
+        }
+    }
+}
+
 template <class Lanes>
 __global__ void merge_row_split_decode_tiles(AttentionDims d, unsigned window, PreparedBf16LaneImages images,
                                              Lanes lanes, unsigned first, unsigned width, const float* workspace) {
@@ -2504,6 +2632,37 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
+    if (row_split_compact_grid()) {
+        if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
+            return status;
+        // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.
+        static const auto resident = [] {
+            int device = 0, sms = 0, per_sm = 0;
+            if (cudaGetDevice(&device) != cudaSuccess ||
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, flash_row_split_decode_work<Lanes>,
+                    static_cast<int>(row_split_work_threads), bytes) != cudaSuccess) {
+                static_cast<void>(cudaGetLastError());
+                return std::pair<unsigned, unsigned>{1U, 1U};
+            }
+            return std::pair<unsigned, unsigned>{static_cast<unsigned>(std::max(sms, 1)),
+                                                 static_cast<unsigned>(std::max(per_sm, 1))};
+        }();
+        const unsigned compact_slice = std::min(slice, attn::RowSplitWork::max_rows);
+        for (unsigned first = 0U; first < count;) {
+            const unsigned width = std::min(compact_slice, count - first);
+            const unsigned ctas = attn::RowSplitWork::grid(width, split_bound, resident.second, resident.first,
+                                                           d.kv_heads);
+            flash_row_split_decode_work<Lanes><<<dim3(d.kv_heads, ctas), row_split_work_threads, bytes, stream>>>(
+                d, shape, images, lanes, first, width, split_bound, pack, workspace.data());
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+            merge_row_split_decode_tiles<Lanes><<<dim3(d.heads, width), d.head_dim, 0, stream>>>(
+                d, shape.window, images, lanes, first, width, workspace.data());
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+            first += width;
+        }
+        return cudaSuccess;
+    }
     if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_tiles<Lanes>); status != cudaSuccess)
         return status;
     for (unsigned first = 0U; first < count;) {

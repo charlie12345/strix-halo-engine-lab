@@ -228,6 +228,83 @@ STRIX_DECODE_PLAN_HD constexpr unsigned row_split_tile_rows(unsigned first, unsi
     return rows;
 }
 
+// Compact launch of the row split. The row grid (kv head, row, shard < bound)
+// has one CTA per row and shard; only tile heads with shard < splits work, and a
+// non-writing row clears its output at shard 0. These work items are enumerated
+// here in row order, then shard order, and the CTAs of a fixed grid take items
+// y, y + Y, ... Every item runs the same body with the same row, rows, shard and
+// record slot as its row-grid CTA, so the output does not depend on Y or on how
+// many rows are live. Only rows of the launch slice are read.
+//
+// One word per row: shards (min(splits, bound)) | writes | continues.
+// `continues` is the pairwise join `lanes.continues(row)` and equal key scans of
+// row and row - 1; it is false at the slice start. Within a joined run every row
+// has the scan of the run start, so a tile head is a run offset multiple of 8.
+struct RowSplitWork {
+    static constexpr unsigned max_rows = 1024U;
+    static constexpr unsigned writes_bit = 1U << 8U;
+    static constexpr unsigned continues_bit = 1U << 9U;
+
+    STRIX_DECODE_PLAN_HD static constexpr unsigned word(bool writes, bool continues, unsigned splits,
+                                                        unsigned bound) {
+        const unsigned shards = splits < bound ? splits : bound;
+        return (shards & 0xffU) | (writes ? writes_bit : 0U) | (writes && continues ? continues_bit : 0U);
+    }
+    STRIX_DECODE_PLAN_HD static constexpr bool writes(unsigned word) { return (word & writes_bit) != 0U; }
+    STRIX_DECODE_PLAN_HD static constexpr bool continues(unsigned word) { return (word & continues_bit) != 0U; }
+    STRIX_DECODE_PLAN_HD static constexpr unsigned shards(unsigned word) { return word & 0xffU; }
+    // Items of one row at `offset` rows after its run start (a clear is one item).
+    STRIX_DECODE_PLAN_HD static constexpr unsigned items(unsigned word, unsigned offset, bool pack) {
+        if (!writes(word)) return 1U;
+        if (pack && offset % DecodeRowSplit::packed_rows != 0U) return 0U;
+        return shards(word);
+    }
+    // Rows of the tile headed by y (row_split_tile_rows on the words).
+    template <class Words>
+    STRIX_DECODE_PLAN_HD static constexpr unsigned tile_rows(const Words& words, unsigned y, unsigned width,
+                                                             bool pack) {
+        if (!pack) return 1U;
+        unsigned rows = 1U;
+        while (rows < DecodeRowSplit::packed_rows && rows < width - y && continues(words[y + rows])) ++rows;
+        return rows;
+    }
+    // Row of item k from the inclusive item prefix (prefix[width - 1] > k).
+    template <class Prefix>
+    STRIX_DECODE_PLAN_HD static constexpr unsigned find(const Prefix& prefix, unsigned width, unsigned k) {
+        unsigned lo = 0U, hi = width - 1U;
+        while (lo < hi) {
+            const unsigned mid = lo + (hi - lo) / 2U;
+            if (prefix[mid] > k) hi = mid; else lo = mid + 1U;
+        }
+        return lo;
+    }
+    // Rows of one thread's chunk in the device scan.
+    STRIX_DECODE_PLAN_HD static constexpr unsigned chunk_rows(unsigned width, unsigned threads) {
+        return (width + threads - 1U) / threads;
+    }
+    // CTAs per KV head: enough for `resident` CTAs per SM, never more than the
+    // items of the row grid. A device constant, not arithmetic.
+    static constexpr unsigned grid(unsigned rows, unsigned bound, unsigned resident, unsigned multiprocessors,
+                                   unsigned kv_heads) {
+        const auto most = std::uint64_t{rows} * (bound == 0U ? 1U : bound);
+        const unsigned heads = kv_heads == 0U ? 1U : kv_heads;
+        const auto fill = (std::uint64_t{multiprocessors} * (resident == 0U ? 1U : resident) + heads - 1U) / heads;
+        const auto y = most < fill ? most : fill;
+        return y == 0U ? 1U : static_cast<unsigned>(y);
+    }
+    // Sequential reference of the device enumeration (host tests): emit(k, row, shard).
+    template <class Words, class Emit>
+    static constexpr unsigned describe(const Words& words, unsigned width, bool pack, Emit emit) {
+        unsigned start = 0U, k = 0U;
+        for (unsigned y = 0U; y < width; ++y) {
+            if (!continues(words[y])) start = y;
+            const unsigned n = items(words[y], y - start, pack);
+            for (unsigned j = 0U; j < n; ++j) emit(k++, y, j);
+        }
+        return k;
+    }
+};
+
 // The writer traverses the lane columns once. Continues(row) joins two
 // writing rows in the same request. The emitted tiles retain lane offsets
 // so the consumers can address output rows across padding holes.

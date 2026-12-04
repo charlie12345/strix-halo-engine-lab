@@ -323,6 +323,7 @@
         unsigned* operand_failure = nullptr;  // CUDA validates with the append.
         auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
         bool direct_bf16 = false;
+        bool gate_fused = false;  // the attention producer stored the gated rows (STRIX_CUDA_ATTN_FUSED_GATE)
         const auto paged_split = step_attention_split_.paged_launch(row_split, cuda_decode_lanes_);
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
@@ -399,10 +400,26 @@
                 const cuda_core::PreparedBf16StepLanes step_lanes{replay->lanes, replay->plane(kResidentLaneKeys, kv.keys),
                     replay->plane(kResidentLaneValues, kv.values), kv.slots, kv.wrapped ? 1U : 0U,
                     step_attention_split_.launch()};
-                const auto planning = step_attention_split_.planning(
+                auto planning = step_attention_split_.planning(
                     replay->attention_requests, replay->attention_full_window, attended_bf16, row_split);
+                // STRIX_CUDA_ATTN_FUSED_GATE (default 0): the planned split merge also stores the output gate, element
+                // for element the separate gate kernel (EXACT); the output stage then skips that launch.
+                static const bool fused_gate = strix::envcfg::flag("STRIX_CUDA_ATTN_FUSED_GATE", false);
+                if (fused_gate) {
+                    planning.gate_logits = prep.gate_logits;
+                    planning.gated_output = gated;
+                }
                 check(enqueue_mini_cuda_attention_step_lanes(
-                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16, kv_write.written));
+                    visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16, kv_write.written,
+                    fused_gate ? &gate_fused : nullptr));
+                if (fused_gate) {
+                    static bool reported = false;
+                    if (!reported) {
+                        reported = true;
+                        std::fprintf(stderr, "inkling2 attention output gate: STRIX_CUDA_ATTN_FUSED_GATE=1 fused=%d (planned split merge)\n",
+                                     gate_fused ? 1 : 0);
+                    }
+                }
                 return;
             }
             if (const auto paged = bind_paged_lanes(lanes); !paged.host.empty()) {
@@ -614,7 +631,7 @@
             // (the attended rows or their BF16 image, a contiguous BF16 output matrix, no integer / tensor / null-order
             // route).
             bool tailed = false;
-            if (window_tail_ && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
+            if (window_tail_ && !gate_fused && single && !integer_dense && !tensor_layer && !adapter.null_applications &&
                 native.arithmetic == cuda_core::DenseArith::mma3 && weights.output_row_bytes == 0U) {
                 const auto* matrix =
                     attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::output));
@@ -664,6 +681,10 @@
                 }
             }
             if (tailed) {
+            } else if (gate_fused) {
+                check(attn_core::enqueue_prepared_gqa_output_gated<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), gated, output.data(),
+                    weights.output_row_bytes));
             } else if (direct_bf16) {
                 check(attn_core::enqueue_prepared_gqa_output<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended_bf16, prep.gate_logits,

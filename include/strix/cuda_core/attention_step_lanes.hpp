@@ -50,6 +50,11 @@ struct PreparedBf16DecodePlanning {
     // tells the consumer which type was written.
     std::uint16_t* direct_bf16_output = nullptr;
     bool row_split = false;  // fixed per-position arithmetic, using step.split.workspace
+    // Optional output gate fused into the planned split merge (STRIX_CUDA_ATTN_FUSED_GATE): [row][head][D] FP32 gate
+    // logits and gated destination. The merge also stores gate(attended, logits) with the bits of the separate gate
+    // kernel; honoured only when that merge stores every row (the used_gate receipt tells the consumer).
+    const float* gate_logits = nullptr;
+    float* gated_output = nullptr;
 };
 
 [[nodiscard]] bool can_launch_prepared_bf16_step_lanes(const AttentionDims& d, const PreparedBf16Flash& shape,
@@ -66,7 +71,8 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
                                                       FlashPipe pipe = FlashPipe::pad2, unsigned* failure = nullptr,
                                                       PreparedDecodeLanes layout = PreparedDecodeLanes::legacy,
                                                       PreparedBf16DecodePlanning planning = {},
-                                                      bool* used_bf16_output = nullptr, bool kv_written = false);
+                                                      bool* used_bf16_output = nullptr, bool kv_written = false,
+                                                      bool* used_gate = nullptr);
 
 // Paged variant over the same step columns. The owner maps the live pages
 // and publishes their tables on this stream before launching the program.

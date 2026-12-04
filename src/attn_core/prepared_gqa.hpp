@@ -756,6 +756,35 @@ typename Backend::Status enqueue_prepared_gqa_output(
     return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
 }
 
+// The output stage when the attention producer already stored the gated rows (fused output gate, e.g. the CUDA
+// planned split merge under STRIX_CUDA_ATTN_FUSED_GATE): the linear + round of enqueue_prepared_gqa_output over the
+// same gated bits. Only for a backend whose output entry runs the gate + linear sequence (no gated linear, no gate
+// image): any other backend gets invalid, so a producer must not fuse the gate for it.
+template <class Shape, class Backend, class Matrix>
+typename Backend::Status enqueue_prepared_gqa_output_gated(
+    const Backend& backend, unsigned rows, const Matrix& output_weight, const float* gated, float* output,
+    std::size_t output_row_bytes = 0U) {
+    if (rows == 0 || rows > Shape::kMaxContext || !prepared_gqa_aligned(gated) ||
+        !detail::projection_aligned(output_weight) || !prepared_gqa_aligned(output) || gated == output)
+        return Backend::invalid;
+    auto linear = detail::bind_projection(output_weight, Shape::kHiddenWidth, output);
+    if constexpr (requires { linear.row_bytes; }) linear.row_bytes = output_row_bytes;
+    else if (output_row_bytes != 0U) return Backend::invalid;
+    if constexpr (detail::PreparedGqaGatedLinear<Backend, decltype(linear)> ||
+                  detail::PreparedGqaGateImage<Backend, decltype(linear)>)
+        return Backend::invalid;
+    bool rounded = false;
+    if constexpr (detail::PreparedGqaFoldsRounds<Backend> && requires { linear.round_bf16; linear.round_separate; }) {
+        rounded = detail::folds_rounds(backend) && backend.store_round(rows);
+        linear.round_bf16 = rounded;
+        linear.round_separate = rounded;
+    }
+    const std::array projection{linear};
+    if (auto status = backend.linear(gated, Shape::kQueryWidth, rows, projection); status != Backend::success) return status;
+    if (rounded) return Backend::success;
+    return backend.round(output, std::size_t{rows} * Shape::kHiddenWidth);
+}
+
 // The same output stage for one decode row with a per-channel consumer of the rounded output (Tail: the
 // moe_core::r1_tail stage / finish contract, e.g. the post convolution and the residual add): where the stage above
 // would run gate + linear + round (no gated linear, no gate image, no folded store round) and the backend has a

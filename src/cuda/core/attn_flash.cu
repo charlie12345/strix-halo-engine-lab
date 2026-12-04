@@ -2094,11 +2094,17 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
 
 __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                         state::LaneView lanes, const float* workspace, unsigned partial_rows,
-                                        bool one_full_window) {
+                                        bool one_full_window, const float* gate_logits, float* gated) {
+    using ::strix::core::row_transforms::Bf16SigmoidProduct;
     (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
-    if (!state::lane_writes(lanes, row)) return; // already cleared by the cache store
     const auto query = std::size_t{row} * d.heads + head;
+    const auto element = query * d.head_dim + component;
+    if (!state::lane_writes(lanes, row)) {  // already cleared by the cache store
+        // The fused output gate covers every row as the separate gate does: here it reads the cleared value.
+        if (gate_logits) gated[element] = Bf16SigmoidProduct::value(images.out, gate_logits, element);
+        return;
+    }
     const unsigned stride = d.head_dim + 2U;
     const unsigned partial_row = one_full_window ? row : static_cast<unsigned>(workspace[lanes.lanes + row]);
     const auto* record = workspace + 2U * lanes.lanes + (std::size_t{partial_row} * d.heads + head) * stride;
@@ -2106,8 +2112,10 @@ __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages
                                                     static_cast<unsigned>(workspace[row])};
     constexpr float log2e = 1.4426950408889634f;
     const float sink = images.sinks ? images.sinks[query] * log2e : attn_core::mask::excluded_score;
-    images.out[query * d.head_dim + component] =
-        attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+    images.out[element] = attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+    // STRIX_CUDA_ATTN_FUSED_GATE: the output gate of the stored row, element for element the separate gate kernel
+    // (core::row_transforms::Bf16SigmoidProduct over the attended rows), so the gated rows keep their bits.
+    if (gate_logits) gated[element] = Bf16SigmoidProduct::value(images.out, gate_logits, element);
 }
 
 // The shared tile planner is host/device, so its continuation must be too.
@@ -2407,7 +2415,7 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
     if (status != cudaSuccess || plan.splits == 1U) return status;
     return launch_pdl(merge_planned_step_tiles, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
                       d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
-                      planning.one_full_window);
+                      planning.one_full_window, planning.gate_logits, planning.gated_output);
 }
 
 template <int KeyBlock>

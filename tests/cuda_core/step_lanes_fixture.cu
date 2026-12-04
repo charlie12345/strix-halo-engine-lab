@@ -422,6 +422,13 @@ struct GraphChecks {
     }
 };
 
+// The separate output gate of the production output stage (prepared_gqa gate()): the bitwise reference of the
+// gate the planned split merge stores under STRIX_CUDA_ATTN_FUSED_GATE.
+__global__ void separate_output_gate(const float* attended, const float* logits, float* gated, std::size_t elements) {
+    const auto i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+    if (i < elements) rt::Bf16SigmoidProduct{attended, logits, gated}(i);
+}
+
 bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const std::vector<Request>& steps,
                 std::uint32_t seed, unsigned splits = 1U,
                 cc::PreparedDecodeLanes layout = cc::PreparedDecodeLanes::legacy, bool sliding = false,
@@ -504,6 +511,18 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
                                             lane_sinks.data(), lane_out.data()};
     const std::vector<float> pristine_out(q_rows, NAN);
     bool direct_bf16 = false;
+    // Fused output gate (planned split merge): gate logits spanning the sigmoid range, a NaN-filled destination.
+    const bool expect_gate = planned_pack && selected.matrix_rows != 0U && selected.splits > 1U;
+    std::vector<float> gate_host(q_rows);
+    for (std::size_t i = 0; i < q_rows; ++i)
+        gate_host[i] = static_cast<float>(static_cast<int>((i * 2654435761U + seed) % 4001U) - 2000) * 0.006F;
+    const Device<float> gate_logits(gate_host);
+    Device<float> fused_gated(q_rows + 2U), separate_gated(q_rows);
+    if (planned_pack) {
+        planning.gate_logits = gate_logits.data();
+        planning.gated_output = fused_gated.data();
+    }
+    bool used_gate = false;
     for (std::size_t step = 0; step < steps.size(); ++step) {
         checks.step = step;
         const auto& request = steps[step];
@@ -538,7 +557,8 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
                                                                 {view, {2U, 0U}}, lane_conv.data()};
             check(conv::launch_lanes<false>(plan, args, stream), "lanes conv");
             check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, images, attention, stream, pipe,
-                                                                lane_fail.data(), layout, planning, &direct_bf16), "step-lanes append");
+                                                                lane_fail.data(), layout, planning, &direct_bf16, false,
+                                                                planned_pack ? &used_gate : nullptr), "step-lanes append");
         });
         check(cudaStreamSynchronize(stream), "sync");
         if (!launched) {
@@ -546,6 +566,23 @@ bool graph_case(const char* name, cc::FlashPipe pipe, std::uint32_t width, const
             return false;
         }
         auto ro = ref_out.download(), lo = lane_out.download();
+        if (planned_pack) {
+            if (used_gate != expect_gate)
+                checks.fail("fused gate got=%u expected=%u", unsigned{used_gate}, unsigned{expect_gate});
+            if (used_gate) {
+                separate_output_gate<<<static_cast<unsigned>((q_rows + 255U) / 256U), 256U, 0, stream>>>(
+                    lane_out.data(), gate_logits.data(), separate_gated.data(), q_rows);
+                check(cudaGetLastError(), "separate gate");
+                check(cudaStreamSynchronize(stream), "sync gate");
+                const auto fused = fused_gated.download(), separate = separate_gated.download();
+                std::size_t mismatches = 0U;
+                for (std::size_t i = 0; i < q_rows; ++i)
+                    if (std::memcmp(&fused[i], &separate[i], sizeof(float)) != 0 && mismatches++ == 0U)
+                        checks.fail("fused gate bitwise element=%zu got=%a expected=%a", i, fused[i], separate[i]);
+                std::printf("step-lanes fused-gate-%s step=%zu %s elements=%zu mismatches=%zu\n", name, step,
+                            mismatches == 0U ? "PASS" : "FAIL", q_rows, mismatches);
+            }
+        }
         if (direct_bf16 != expect_bf16)
             checks.fail("BF16 output got=%u expected=%u", unsigned{direct_bf16}, unsigned{expect_bf16});
         if (direct_bf16) {

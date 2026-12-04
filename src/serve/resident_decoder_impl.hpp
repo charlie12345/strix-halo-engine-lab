@@ -131,9 +131,13 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
         measure_startup("head_prepare", [&] { prepare_banded_head(); });
 #endif
     cohort_context_ = max_positions;
-    slots_.resize(1U);
-    if (slot_capacity != 0U && !layout_.paged() && layout_.kv_form() == kv::Form::bf16) ensure_slot(0U);
-    else allocate_slots(1U);
+    // Lazy ON admits slot 0 through the lane fit check; OFF allocates it exactly as the eager incumbent.
+    if (device::served_kv_lazy() && slot_capacity != 0U && !layout_.paged() && layout_.kv_form() == kv::Form::bf16) {
+        slots_.resize(1U);
+        ensure_slot(0U);
+    } else {
+        allocate_slots(1U);
+    }
     // A staged verify window records the input rows of every convolution stream, so a partial commit rebuilds
     // the histories by copies instead of replaying the kept rows (session::RowAppendState convolution tape).
     if (tape_rows_ != 0U) slots_.front()->bind_convolution_tape(convolution_tape_.span(), tape_rows_);
@@ -212,7 +216,7 @@ template <class Binding>
 void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
     // Default OFF until the memory/ids/speed ticket passes: the eager incumbent is unchanged.
     lazy_served_slots_ = Backend::kBackendHip && !layout_.paged() && layout_.kv_form() == kv::Form::bf16 &&
-        envcfg::flag("STRIX_SERVE_KV_LAZY", false);
+        device::served_kv_lazy();
     release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", false);
     allocate_slots(slots);
     report_slot_memory("startup");
@@ -444,30 +448,51 @@ void ResidentDecoder<Binding>::prewarm_grown_slot_windows([[maybe_unused]] std::
     const auto free_before = device::native::memory_info().device_free;
     const std::array<unsigned, Model::wide_verify_rows> ids{};
     std::array<unsigned, Model::wide_verify_rows> picks{};
+    // Optional work: any runtime failure (allocation, capture, graph instantiation, directory copy) declines the
+    // prewarm only. Capture is always turned off again and the slot being warmed is reset; logic errors propagate
+    // (after the same restore).
+    std::optional<std::uint32_t> active;
+    const auto restore = [&]() noexcept {
+        try {
+            backend_.programs().allow_window_capture(false);
+        } catch (...) {}
+        try {
+            if (staged_window_) {
+                active = *staged_window_;
+                staged_window_.reset();
+            }
+            if (active) reset_slot(*active);
+            synchronize();
+        } catch (...) {}
+    };
     backend_.programs().allow_window_capture(true);
     try {
         for (const auto& [slot, rows] : keys) {
             auto* owner = slots_.get_if(slot);
             if (!owner || !owner->convolution_tape_data()) continue;
+            active = slot;
             if (!owner->active_state()) reset_slot(slot);
-            if (rows > taped_window_program_limit(owner->state())) continue;
+            if (rows > taped_window_program_limit(owner->state())) {
+                active.reset();
+                continue;
+            }
             const auto input = std::span(ids).first(rows);
             stage_slot_window(slot, input, std::span(picks).first(rows));
             commit_slot_window(slot, input, 0U);
             reset_slot(slot);
+            active.reset();
         }
         synchronize();
-    } catch (const DeviceAllocationError& error) {
-        backend_.programs().allow_window_capture(false);
-        if (staged_window_) {
-            const auto slot = *staged_window_;
-            staged_window_.reset();
-            reset_slot(slot);
-        }
-        synchronize();
-        profile::record_decline({"serve-verify-window-prewarm", "on", "grow-failed", profile::DeclineOrigin::memory,
+    } catch (const std::runtime_error& error) {
+        restore();
+        const bool memory = dynamic_cast<const DeviceAllocationError*>(&error) != nullptr;
+        profile::record_decline({"serve-verify-window-prewarm", "on", "grow-failed",
+            memory ? profile::DeclineOrigin::memory : profile::DeclineOrigin::backend,
             "slot=" + std::to_string(keys.front().first), error.what()}, std::cerr);
         return;
+    } catch (...) {
+        restore();
+        throw;
     }
     backend_.programs().allow_window_capture(false);
     const auto free_after = device::native::memory_info().device_free;

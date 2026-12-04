@@ -24,9 +24,10 @@ enum class ResidentKvPressure { compact, fewer_slots };
 
 inline constexpr char kServeKvAllowInt8[] = "STRIX_SERVE_KV_ALLOW_INT8";
 
-[[nodiscard]] inline ResidentKvPressure served_kv_pressure() {
-    return envcfg::flag(kServeKvAllowInt8, false, EnvFlagMatch::exact) ? ResidentKvPressure::compact
-                                                                     : ResidentKvPressure::fewer_slots;
+// Lazy OFF keeps the incumbent INT8 capacity fallback; lazy ON prefers fewer native slots unless INT8 is allowed.
+[[nodiscard]] inline ResidentKvPressure served_kv_pressure(bool lazy = device::served_kv_lazy()) {
+    return !lazy || envcfg::flag(kServeKvAllowInt8, false, EnvFlagMatch::exact) ? ResidentKvPressure::compact
+                                                                                : ResidentKvPressure::fewer_slots;
 }
 
 inline void record_resident_kv_pressure(std::string effective, std::string reason) {

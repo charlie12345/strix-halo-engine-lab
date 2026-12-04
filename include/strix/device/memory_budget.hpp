@@ -4,7 +4,16 @@
 #include <cstddef>
 #include <optional>
 
+#include "strix/env_flags.hpp"
+
 namespace strix::device {
+
+// One switch for lazy resident KV and every budget change that serves it (host-clamped free memory, pretile
+// headroom, INT8 capacity policy, slot-0 admission, round-draft headroom). Default OFF: the eager incumbent
+// reads exactly the budgets it read before.
+inline constexpr char kServeKvLazy[] = "STRIX_SERVE_KV_LAZY";
+
+[[nodiscard]] inline bool served_kv_lazy() { return envcfg::flag(kServeKvLazy, false); }
 
 struct MemoryBudgetSnapshot {
     std::size_t free = 0U;  // available for planning, before the serving headroom

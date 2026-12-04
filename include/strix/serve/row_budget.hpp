@@ -217,7 +217,8 @@ std::uint32_t admit_resident_kv_slots(Decoder& decoder, Memory& memory, ReadMemo
         decoder.release_screen();
         if (decoder.screen_device_bytes() == 0U) {
             memory = read_memory();
-            return budget.plan(memory.free, memory.total, footprint, 0U).slots;
+            // Lazy budget replans on the released plane; OFF keeps the incumbent's first plan.
+            if (device::served_kv_lazy()) return budget.plan(memory.free, memory.total, footprint, 0U).slots;
         }
     }
     return result.slots;

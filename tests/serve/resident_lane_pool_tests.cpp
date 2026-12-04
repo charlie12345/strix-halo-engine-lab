@@ -89,12 +89,26 @@ void pressure_budget() {
     const auto reserved = hip_pretile_kv_reserve(slot, 64U, 0U);
     const HipGroupedMoeDecision grouped{.grouped = true, .identity = "grouped-bf16", .decline = {}};
     constexpr auto pretile = 13759414272ULL;
-    require(resolve_hip_pretile({.pretile_bytes = pretile, .free_bytes = discrete.free, .reserve_bytes = reserved},
+    require(resolve_hip_pretile({.pretile_bytes = pretile, .free_bytes = discrete.free, .reserve_bytes = reserved,
+        .lazy_budget = true},
         grouped).pretile, "pretile fits device budget");
-    require(!resolve_hip_pretile({.pretile_bytes = pretile, .free_bytes = uma.free, .reserve_bytes = reserved},
+    require(!resolve_hip_pretile({.pretile_bytes = pretile, .free_bytes = uma.free, .reserve_bytes = reserved,
+        .lazy_budget = true},
         grouped).pretile, "pretile leaves room for native slot promise");
-    require(!resolve_hip_pretile({.explicit_pretile = 1, .pretile_bytes = pretile, .free_bytes = 13U * gib},
+    require(!resolve_hip_pretile({.explicit_pretile = 1, .pretile_bytes = pretile, .free_bytes = 13U * gib, .lazy_budget = true},
         grouped).pretile, "explicit pretile still needs physical headroom");
+}
+
+// One switch: lazy OFF keeps the incumbent INT8 capacity fallback; lazy ON prefers fewer native slots.
+void lazy_switch_gates_pressure() {
+    using namespace strix::serve;
+    require(served_kv_pressure(false) == ResidentKvPressure::compact, "lazy OFF keeps the INT8 capacity fallback");
+    if (std::getenv(kServeKvAllowInt8) == nullptr)
+        require(served_kv_pressure(true) == ResidentKvPressure::fewer_slots, "lazy ON prefers fewer native slots");
+    if (std::getenv(strix::device::kServeKvLazy) == nullptr) {
+        require(!strix::device::served_kv_lazy(), "lazy KV is OFF by default");
+        require(served_kv_pressure() == ResidentKvPressure::compact, "default pressure is the incumbent");
+    }
 }
 
 void precision_fallback() {
@@ -156,5 +170,6 @@ int main() {
     test_lazy_planners();
     pressure_budget();
     precision_fallback();
+    lazy_switch_gates_pressure();
     std::puts("resident_lane_pool_tests PASS");
 }

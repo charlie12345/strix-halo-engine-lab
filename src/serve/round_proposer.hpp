@@ -206,7 +206,8 @@ private:
     template <class Work>
     bool admit_draft_context(unsigned lane, bool backed, std::uint64_t bytes, Work allocate) {
         try {
-            if (!backed) {
+            // The headroom check is the lazy budget; OFF admits as the eager incumbent (the allocation decides).
+            if (!backed && device::served_kv_lazy()) {
                 const auto memory = device::native::memory_info();
                 if (bytes > memory.free - resident_memory_headroom(memory.free))
                     throw std::runtime_error("insufficient free memory for round draft context");

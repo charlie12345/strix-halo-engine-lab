@@ -314,6 +314,54 @@ void test_geometry() {
           "geometry reported");
 }
 
+// Lazy lanes: the startup calibration backed lanes and bound their drafter contexts; settling returns both.
+struct LazyEvictDecoder : GreedyDecoder {
+    std::vector<bool> backed;
+    unsigned discards = 0U, evicts = 0U;
+    bool staged = false;
+    void discard_decode_advance() { ++discards; }
+    [[nodiscard]] bool startup_slot_evictable(unsigned slot) const {
+        return !staged && slot != 0U && slot < backed.size() && backed[slot];
+    }
+    unsigned evict_startup_slots() {
+        ++evicts;
+        if (staged) return 0U;
+        unsigned evicted = 0U;
+        for (std::size_t slot = 1U; slot < backed.size(); ++slot)
+            if (backed[slot]) {
+                backed[slot] = false;
+                ++evicted;
+            }
+        return evicted;
+    }
+};
+
+struct ReleaseRecordingBinding : strix::serve::FixedKvLaneBinding {
+    std::vector<std::uint32_t> released;
+    strix::spec::ChainDrafter* chain_drafter(std::uint32_t, std::uint32_t, std::uint64_t) override { return nullptr; }
+    [[nodiscard]] bool ready(std::uint32_t) const override { return false; }
+    void release_round_draft_lane(std::uint32_t lane) override { released.push_back(lane); }
+};
+
+void test_settle_releases_startup_drafter_lanes() {
+    auto decoder = std::make_unique<LazyEvictDecoder>();
+    auto* raw = decoder.get();
+    raw->backed = {true, true, false, true};
+    FixedKvCohort<LazyEvictDecoder> cohort(std::move(decoder), 64U, 4U, 4U);
+    auto binding = std::make_unique<ReleaseRecordingBinding>();
+    auto* lanes = binding.get();
+    cohort.bind_lanes(std::move(binding));
+    check(cohort.settle_startup_lanes() == 2U && raw->evicts == 1U, "startup lanes evicted once");
+    check(lanes->released == std::vector<std::uint32_t>{1U, 3U}, "drafter contexts of the evicted lanes released");
+    check(raw->discards != 0U, "the lookahead is discarded before the drafter lanes are released");
+    lanes->released.clear();
+    check(cohort.settle_startup_lanes() == 0U && lanes->released.empty(), "nothing grown: nothing released");
+    raw->backed = {true, true, true, true};
+    raw->staged = true;
+    check(cohort.settle_startup_lanes() == 0U && lanes->released.empty(),
+          "a staged window keeps lanes and drafter contexts together");
+}
+
 struct SharedScratchDecoder : GreedyDecoder {
     std::array<std::uint32_t, 3> state{};
     std::array<std::uint32_t, 2> scratch{};
@@ -2075,6 +2123,7 @@ void test_generation_and_split_capacity() {
 }
 
 int main() {
+    test_settle_releases_startup_drafter_lanes();
     test_prefill_arena_fence_error();
     test_shared_prefill_arena();
     test_group_prefill_arena();

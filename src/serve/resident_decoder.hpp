@@ -398,6 +398,11 @@ public:
     // whole admission wave at once (grow_served_slots: one directory publish, stops at the first lane that does not
     // fit) and returns the startup calibration's lanes (evict_startup_slots). No-ops on eager slots.
     void prepare_served_slot(unsigned slot) { ensure_slot(slot); }
+    // Lazy slots the startup calibration backed (slot 0 excluded): the lanes evict_startup_slots will return.
+    [[nodiscard]] bool startup_slot_evictable(unsigned slot) const noexcept {
+        return lazy_served_slots_ && !staged_window_ && slot != 0U && slot < slots_.size() &&
+            slots_.get_if(slot) != nullptr;
+    }
     unsigned grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued);
     unsigned evict_startup_slots();
 

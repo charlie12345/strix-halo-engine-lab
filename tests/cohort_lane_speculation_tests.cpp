@@ -146,12 +146,18 @@ public:
     bool lazy_resident_lanes() const override { return lazy_residency; }
     std::uint32_t grow_lanes(std::span<const std::uint32_t> free, std::uint32_t queued) override {
         grow_waves.push_back(static_cast<std::uint32_t>(std::min<std::size_t>(queued, free.size())));
+        if (grow_throws) throw std::runtime_error("test wave capture failed");
         return 0U;
     }
     void prepare_lane(std::uint32_t lane) override {
-        if (lane >= backed_limit) throw ResidentKvCapacityError("test lane " + std::to_string(lane) + " does not fit");
+        if (lane >= backed_limit) {
+            if (prepare_runtime) throw std::runtime_error("test lane " + std::to_string(lane) + " capture failed");
+            throw ResidentKvCapacityError("test lane " + std::to_string(lane) + " does not fit");
+        }
         prepared.push_back(lane);
     }
+    bool grow_throws = false;       // the growth wave fails with a non-capacity runtime error
+    bool prepare_runtime = false;   // refused lanes fail with a non-capacity runtime error
     std::uint32_t settle_startup_lanes() override {
         ++settles;
         return lanes_ - 1U;
@@ -2435,6 +2441,41 @@ void test_lazy_lane_prepare_failure() {
     const auto refused = idle.take_finished();
     check(refused.size() == 1U && refused.front().error.find("does not fit") != std::string::npos &&
               idle.idle(), "an idle server fails the refused request alone");
+
+    // Any runtime error of the growth wave or of one lane's preparation (capture, graph, directory copy) is that
+    // admission's alone: live lanes keep running, the refused requests requeue, nothing escapes step().
+    SpecBackend failing(4U, false, false);
+    failing.lazy_residency = true;
+    failing.backed_limit = 2U;
+    failing.grow_throws = true;
+    failing.prepare_runtime = true;
+    CohortDecoder live(failing, config);
+    for (std::uint64_t id = 1U; id <= 4U; ++id)
+        live.submit(request(id, {3U, static_cast<std::uint32_t>(id), 1U}, 12U));
+    bool escaped = false;
+    try {
+        live.run();
+    } catch (const std::exception&) {
+        escaped = true;
+    }
+    check(!escaped, "growth/preparation runtime errors never escape the step with live lanes");
+    const auto survived = live.take_finished();
+    check(survived.size() == 4U && live.lazy_lane_declines() != 0U, "runtime-refused lanes requeue their request");
+    for (const auto& result : survived)
+        check(result.error.empty() && result.lane < 2U &&
+                  result.ids == solo(request(result.id, {3U, static_cast<std::uint32_t>(result.id), 1U}, 12U)),
+              "requeued requests keep their solo IDs after a runtime refusal");
+
+    SpecBackend failing_idle(4U, false, false);
+    failing_idle.lazy_residency = true;
+    failing_idle.backed_limit = 0U;
+    failing_idle.prepare_runtime = true;
+    CohortDecoder alone(failing_idle, config);
+    alone.submit(request(1U, {3U, 1U, 1U}, 12U));
+    alone.run();
+    const auto failed = alone.take_finished();
+    check(failed.size() == 1U && failed.front().error.find("capture failed") != std::string::npos && alone.idle(),
+          "an idle server fails the runtime-refused request alone");
 }
 
 void test_round_proposer_deterministic(unsigned width) {

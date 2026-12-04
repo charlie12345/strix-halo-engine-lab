@@ -174,6 +174,8 @@ inline MiniServeCohort make_mini_device_cohort(
     // The admitted prompt chunk (serve::load_with_chunk_ladder) and the free device bytes the slot plan read.
     unsigned chunk_rows = opt.prefill_rows;
     unsigned chunk_slot_floor = 0;
+    // One switch (STRIX_SERVE_KV_LAZY) for lazy lanes and every budget change that serves them; OFF = eager incumbent.
+    const bool lazy_budget = device::served_kv_lazy();
     device::MemoryBudgetSnapshot admission_memory;
     std::uint64_t admitted_pretile_bytes = 0U;
     serve::ResidentSlotFootprint admitted_footprint{};
@@ -275,6 +277,21 @@ inline MiniServeCohort make_mini_device_cohort(
                 [&](unsigned image) { return expert_weights.expert_format(image % kPhysicalLayers,
                                                                           image >= kPhysicalLayers); },
                 kMiniWideGroupedMoe, std::cerr);
+            if (!lazy_budget) {
+                // Eager incumbent (lazy OFF): the pretile image is admitted after the KV/slot promise of the slot
+                // cap, before windows and taps (shared resolver, def3g order).
+                if (bound_grouped_moe.min_rows != 0U) {
+                    const auto slot = wide ? decoder->slot_footprint(wants_windows && packed_decode)
+                        : serve::ResidentSlotFootprint{decoder->slot_bytes(), mode.paged ? 0U : decoder->slot_bytes()};
+                    decoder->set_wide_grouped_decode(bound_grouped_moe,
+                        serve::hip_pretile_kv_reserve(slot.bytes, slot.first_resident, slot_cap, opt.kv_bytes));
+                    std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                        envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                        serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+                } else {
+                    decoder->set_wide_grouped_decode(bound_grouped_moe);
+                }
+            }
             if (!mini_decode_only_pack_route_ok(calibrated, decode_only_pack, decoder->prefill_emits_first())) {
                 if (sp4_attention_head)
                     throw std::runtime_error("SP4 residency requires the admitted emits-first route");
@@ -322,7 +339,10 @@ inline MiniServeCohort make_mini_device_cohort(
             );
             const bool model_round = !integer.active() && windows && draft_taps &&
                 lane_policy.admits_model_round(spec_limit, decoder->max_mixed_rows(), decoder->max_mixed_round_rows());
-            const auto draft_slots = lane_policy.limit(packed_decode, slot_cap, decoder->max_mixed_round_rows());
+            // The drafter-context cap belongs to the lazy budget; OFF keeps every lane's context (incumbent).
+            const auto draft_slots = lazy_budget
+                ? lane_policy.limit(packed_decode, slot_cap, decoder->max_mixed_round_rows())
+                : std::numeric_limits<unsigned>::max();
             const bool mixed_dspark = model_round && !lane_policy.model_only && drafter.enabled() &&
                                       envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
             const bool mixed_dflash = model_round && drafters.block.enabled();
@@ -340,7 +360,11 @@ inline MiniServeCohort make_mini_device_cohort(
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&
                 decoder->bind_cohort_window_program();
             auto memory = mini_gpu::memory_info();
-            const auto footprint = [&] { return decoder->slot_footprint(wide && windows && packed_decode); };
+            const auto footprint = [&] {
+                if (lazy_budget || wide) return decoder->slot_footprint(wide && windows && packed_decode);
+                const auto bytes = decoder->slot_bytes();
+                return serve::ResidentSlotFootprint{bytes, mode.paged ? 0U : bytes};
+            };
             round_tap_rows = serve::admit_resident_tap_rows(round_tap_rows, MiniDSparkCheckpoint::context_window,
                 !(wide_dflash && mixed_dflash), [&] {
                     return slot_budget.plan(memory.free, memory.total, footprint(), decoder->screen_device_bytes());
@@ -348,13 +372,17 @@ inline MiniServeCohort make_mini_device_cohort(
                     decoder->set_cohort_draft_taps(tap_rows,
                         tap_rows == 0U ? 0U : binding->round_bytes_per_slot(tap_rows), draft_slots);
                 });
-            decoder->set_wide_grouped_decode(bound_grouped_moe,
-                serve::hip_pretile_kv_reserve(footprint(), slot_cap, opt.kv_bytes));
+            if (lazy_budget) {
+                // Lazy: the image is admitted after windows and taps, against the host-clamped budget.
+                decoder->set_wide_grouped_decode(bound_grouped_moe,
+                    serve::hip_pretile_kv_reserve(footprint(), slot_cap, opt.kv_bytes));
+                if (bound_grouped_moe.min_rows != 0U)
+                    std::cerr << serve::require_hip_moe_arm(decoder->hip_moe_receipt(),
+                        envcfg::text(serve::kHipWideGroupedSwitch.data()),
+                        serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
+                memory = mini_gpu::memory_info();
+            }
             const auto moe_receipt = decoder->hip_moe_receipt();
-            if (bound_grouped_moe.min_rows != 0U)
-                std::cerr << serve::require_hip_moe_arm(moe_receipt, envcfg::text(serve::kHipWideGroupedSwitch.data()),
-                    serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()))) << '\n';
-            memory = mini_gpu::memory_info();
             const auto admit_slots = [&] {
                 admitted_footprint = footprint();
                 return serve::admit_resident_kv_slots(*decoder, memory, mini_gpu::memory_info, slot_budget,

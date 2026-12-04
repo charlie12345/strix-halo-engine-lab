@@ -631,6 +631,7 @@ public:
         // Binding: the shared FAST default resolver decides the pretile image once, from memory, at load. The image is
         // sized for the wide program it is planned for or for the TURBO FP16 trait.
         bool pretile_budgeted = true;  // false only when this decoder's memory verdict refused the image
+        const bool lazy_budget = device::served_kv_lazy();
         if (caps.min_rows != 0U && !caps.register_wmma) {
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
@@ -639,7 +640,9 @@ public:
                 caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
-            in.free_bytes = serve::resident_device_free(memory.free, memory.total, device_budget);
+            in.lazy_budget = lazy_budget;
+            in.free_bytes = lazy_budget ? serve::resident_device_free(memory.free, memory.total, device_budget)
+                                        : memory.free;
             const auto binding = serve::bind_hip_pretile_budget(in);
             // Kept from def3g: the kernels read the bound image, which no longer fits this candidate: refuse it as
             // a device allocation failure so the chunk ladder tries fewer rows (never a stale memory verdict).
@@ -647,15 +650,19 @@ public:
                 throw DeviceAllocationError("hip sparse pretile: bound image no longer admitted by memory", 2);
             const auto& decision = binding.decision;
             pretile_budgeted = decision.pretile;
-            serve::report_hip_moe_default(decision, serve::kHipPretileSwitch,
-                                          in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
-                                          profile::DeclineOrigin::memory, std::cerr,
-                                          std::string("pretile_wide=") +
-                                              (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
-                                              " short_wmma=" +
-                                              (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
+            // OFF prints the receipt only when this candidate agrees with the process identity (def3g).
+            if (lazy_budget || binding.rebound.agrees)
+                serve::report_hip_moe_default(decision, serve::kHipPretileSwitch,
+                                              in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
+                                              profile::DeclineOrigin::memory, std::cerr,
+                                              std::string("pretile_wide=") +
+                                                  (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
+                                                  " short_wmma=" +
+                                                  (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
         }
-        if (pretile_budgeted && !sparse_pretile_ && mini_grouped::needs_sparse_pretile(caps, stable_weights()))
+        // Lazy: a refused image is never allocated. OFF: the eager incumbent's process-identity rule alone.
+        if ((pretile_budgeted || !lazy_budget) && !sparse_pretile_ &&
+            mini_grouped::needs_sparse_pretile(caps, stable_weights()))
             sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
         caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
                                                       banks, std::cerr);

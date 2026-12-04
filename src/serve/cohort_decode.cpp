@@ -1235,13 +1235,14 @@ void CohortDecoder::calibrate_startup() {
     calibrate_startup_depth();
     if (step_scratch_->pending_round_work) {
         measure_startup("round_work_calibration", [&] { calibrate_startup_rounds(true); });
-        settle_lazy_startup();
     }
     if (step_scratch_->pending_wide_work)
         measure_startup("wide_verify_calibration", [&] {
             for (std::size_t length = 0; length < wide_context_seeds.size(); ++length)
                 calibrate_startup_rounds(true, length);
         });
+    // Both pricings are done: return the lanes they grew (a lazy backend only).
+    if (step_scratch_->pending_round_work || step_scratch_->pending_wide_work) settle_lazy_startup();
     config_.lane_speculation.startup_depth_calibration.reset();
     config_.wide_verify_calibration.reset();
 }
@@ -1389,6 +1390,27 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
         return;
     }
     using Clock = std::chrono::steady_clock;
+    // Lazy lanes: back the widest ladder width before the clock starts, so lane growth (allocation, directory
+    // publish, window captures) is never charged to the calibration deadline and every width eager prices is
+    // priced here too. Best effort: lanes that do not fit grow later inside the trial, as before.
+    if (backend_.lazy_resident_lanes()) {
+        const auto grow_start = Clock::now();
+        const auto width = std::min<std::uint32_t>(max_width, static_cast<std::uint32_t>(lanes_.size()));
+        std::vector<std::uint32_t> ladder_lanes(width);
+        std::iota(ladder_lanes.begin(), ladder_lanes.end(), 0U);
+        std::uint32_t grown = 0U;
+        try {
+            for (std::uint32_t round = 0U; round < width; ++round) {
+                const auto wave = backend_.grow_lanes(ladder_lanes, width);
+                if (wave == 0U) break;
+                grown += wave;
+            }
+        } catch (const std::runtime_error& ex) {
+            std::fprintf(stderr, "strix-lazy-lanes/v1 event=calibration-grow-failed error=%s\n", ex.what());
+        }
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=calibration-grow width=%u grown=%u ms=%.1f\n", width, grown,
+                     std::chrono::duration<double, std::milli>(Clock::now() - grow_start).count());
+    }
     auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::milliseconds(
         envcfg::number<unsigned>("STRIX_SERVE_ROUND_WORK_CALIBRATION_MS", 12000U, 1U, 30000U)));
     auto deadline = work_pricing && !warm_ladder ? Clock::now() + remaining : Clock::time_point::max();
@@ -1974,7 +1996,15 @@ void CohortDecoder::admit() {
         std::vector<std::uint32_t> free_lanes;
         for (std::size_t i = 0U; i < lanes_.size(); ++i)
             if (!lanes_[i]) free_lanes.push_back(static_cast<std::uint32_t>(i));
-        (void)backend_.grow_lanes(free_lanes, static_cast<std::uint32_t>(waiting_.size()));
+        // Best effort: a wave that fails (any runtime error: capacity, allocation, capture, directory copy) only
+        // leaves lanes unbacked; prepare_lane below decides each request alone. Logic errors stay fatal.
+        try {
+            (void)backend_.grow_lanes(free_lanes, static_cast<std::uint32_t>(waiting_.size()));
+        } catch (const std::runtime_error& ex) {
+            ++lazy_lane_declines_;
+            std::fprintf(stderr, "strix-lazy-lanes/v1 event=grow-failed live=%zu error=%s\n",
+                         static_cast<std::size_t>(live()), ex.what());
+        }
     }
     while (!waiting_.empty()) {
         auto free = std::find_if(lanes_.begin(), lanes_.end(), [](const auto& l) { return !l; });
@@ -2027,10 +2057,11 @@ void CohortDecoder::admit() {
             std::string declined;
             try {
                 backend_.prepare_lane(index);
-            } catch (const ResidentKvCapacityError& ex) {
+            } catch (const std::runtime_error& ex) {
+                // Capacity, allocation and any other runtime failure of this lane's preparation (capture, graph,
+                // directory copy) decline this request only; logic errors stay fatal.
                 declined = ex.what();
-            } catch (const DeviceAllocationError& ex) {
-                declined = ex.what();
+                if (declined.empty()) declined = "lane preparation failed";
             }
             if (!declined.empty()) {
                 ++lazy_lane_declines_;

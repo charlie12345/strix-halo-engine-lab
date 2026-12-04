@@ -405,7 +405,22 @@ public:
             decoder_->prepare_served_slot(lane);
     }
     std::uint32_t settle_startup_lanes() override {
-        if constexpr (requires(Decoder& d) { d.evict_startup_slots(); }) return decoder_->evict_startup_slots();
+        if constexpr (requires(Decoder& d) { d.evict_startup_slots(); }) {
+            // The calibration bound drafter contexts at first grant on the lanes it grew: return them with the
+            // decoder slots, so a cold start keeps what a warm start keeps (slot 0 and its context only).
+            if constexpr (requires(const Decoder& d, unsigned n) { d.startup_slot_evictable(n); }) {
+                if (lanes_binding_) {
+                    bool discarded = false;
+                    for (std::uint32_t lane = 1U; lane < lanes_; ++lane) {
+                        if (!decoder_->startup_slot_evictable(lane)) continue;
+                        if (!discarded) discard_decode_advance();
+                        discarded = true;
+                        lanes_binding_->release_round_draft_lane(lane);
+                    }
+                }
+            }
+            return decoder_->evict_startup_slots();
+        }
         return 0U;
     }
 

@@ -45,6 +45,7 @@ struct HipGroupedMoeInputs {
     // default binds the width-independent image; grouped_device is then the SM120 target and packed_route means
     // no MoE route override (route prune, grouped decode flag, integer MoE decode).
     bool cuda_fixed = false;
+    bool lazy_budget = false;         // STRIX_SERVE_KV_LAZY: serving headroom, explicit on is budgeted too
 };
 
 struct HipGroupedMoeDecision {
@@ -82,8 +83,17 @@ struct HipGroupedMoeDecision {
     const auto reserve = in.explicit_pretile == 1 ? 0U : in.reserve_bytes;
     if (in.explicit_pretile == 0) {
         grouped.decline = "pretile forced off";
+    } else if (!in.lazy_budget && in.explicit_pretile == 1) {
+        grouped.pretile = true;  // eager incumbent: explicit on is not budgeted
     } else if (in.pretile_bytes == 0U) {
         grouped.decline = "pretile image not eligible (no NVFP4 expert bank)";
+    } else if (!in.lazy_budget) {
+        // Eager incumbent (def3g): the whole free figure, no serving headroom.
+        if (in.free_bytes < in.pretile_bytes || in.free_bytes - in.pretile_bytes < in.reserve_bytes)
+            grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, free " +
+                std::to_string(in.free_bytes) + " B, KV/slot reserve " + std::to_string(in.reserve_bytes) + " B";
+        else
+            grouped.pretile = true;
     } else if (usable < in.pretile_bytes || usable - in.pretile_bytes < reserve) {
         grouped.decline = "pretile needs " + std::to_string(in.pretile_bytes) + " B, usable " +
             std::to_string(usable) + " B after headroom, slot reserve " + std::to_string(reserve) + " B";
@@ -144,7 +154,7 @@ struct HipPretileBinding {
             decision.decline = "an earlier load candidate declined pretile";
         }
     }
-    if (in.explicit_pretile != 0 && !decision.decline.empty())
+    if (in.lazy_budget && in.explicit_pretile != 0 && !decision.decline.empty())
         profile::record_decline({std::string{kHipPretileSwitch}, in.explicit_pretile == 1 ? "1" : "auto",
             "off", profile::DeclineOrigin::memory, "resident MoE memory budget", decision.decline}, std::cerr);
     return out;

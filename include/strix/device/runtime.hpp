@@ -108,9 +108,11 @@ inline MemoryInfo memory_info() {
     std::size_t free = 0U, total = 0U;
     check(STRIX_DEVICE_RT(MemGetInfo)(&free, &total), "read free device memory");
 #if defined(__HIPCC__) && defined(__linux__)
+    // Host-clamped free memory belongs to the lazy KV budget; OFF reads the native figure as before.
     int integrated = 0;
-    check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, current_device()),
-          "query integrated device");
+    if (served_kv_lazy())
+        check(hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, current_device()),
+              "query integrated device");
     if (integrated != 0) {
         const auto host = host_memory::read_meminfo();
         if (host.ok)

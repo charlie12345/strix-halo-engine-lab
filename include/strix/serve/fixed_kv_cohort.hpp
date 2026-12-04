@@ -410,6 +410,11 @@ public:
         if constexpr (requires(const Decoder& d) { d.served_slot_backed(lane); }) return decoder_->served_slot_backed(lane);
         else return false;
     }
+    void backfill_lanes(std::uint32_t live) override {
+        if constexpr (requires(Decoder& d, std::uint32_t n) { d.backfill_served_slots(n); }) {
+            if (!staged_) decoder_->backfill_served_slots(live);
+        }
+    }
     // Idle release (lazy decoders): the decoder lists lanes idle for its hold; a lane live here or still waiting for
     // a deferred release is never returned. The lane's drafter context goes with its decoder slot, in one batch.
     std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point now) override {

@@ -417,6 +417,9 @@ public:
     }
     unsigned grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued);
     unsigned evict_startup_slots();
+    // Background backfill (lazy only, STRIX_SERVE_KV_LAZY_BACKFILL, default on with lazy; lazy_backfill_wave): between
+    // forwards, install a finished batch and start the next wave while `live` lanes keep >= 3/4 of the backed lanes busy.
+    void backfill_served_slots(std::uint32_t live);
 
     [[nodiscard]] unsigned paged_kv_block_rows() const {
         return layout_.paged() ? layout_.page_groups().front().block_rows : 0U;
@@ -3416,6 +3419,18 @@ private:
     std::uint64_t full_cohort_replays_ = 0;
     std::uint64_t padded_cohort_replays_ = 0;
 #endif
+    // Background lane backfill (lazy only). Declared last: destroyed first, so the worker is joined while every member
+    // it reads (layout_) is alive; prepared lanes it did not hand over are freed on the destroying (owner) thread.
+    struct BackfilledLane {
+        std::uint32_t slot = 0U;
+        std::unique_ptr<Slot> owner;
+        std::unique_ptr<device::native::Buffer<std::uint16_t>> taps;
+        std::unique_ptr<device::native::Buffer<float>> tape;
+    };
+    bool lazy_backfill_ = false;
+    bool backfill_error_reported_ = false;
+    unsigned adopt_backfilled_slots(bool wait);
+    LaneBackfill<BackfilledLane> backfill_;
 };
 
 }  // namespace strix::serve

@@ -2374,6 +2374,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (timing) timing->step_start = CohortHostStep::now();
     using Clock = std::chrono::steady_clock;
     (void)release_idle_lanes();  // between forwards: no lane of this step has been admitted or run yet
+    // Lazy lanes: install a finished background backfill and start the next wave under load (allocation off the
+    // owner thread, so a wider burst does not allocate its lanes inside itself). Never during startup pricing.
+    if (!step_scratch_->startup_trial && backend_.lazy_resident_lanes())
+        backend_.backfill_lanes(static_cast<std::uint32_t>(live()));
     const bool receipt_on = cycle_receipt_enabled();
     const bool spec_receipt_on = spec::round_receipt_enabled();
     auto* const startup_trial = step_scratch_->startup_trial;

@@ -12,4 +12,4 @@ strix_servespec_host_test(NAME strix-row-budget-tests
 
 strix_servespec_host_test(NAME strix-resident-lane-pool-tests
     SOURCES tests/serve/resident_lane_pool_tests.cpp
-    LIBS strix_serve)
+    LIBS strix_serve Threads::Threads)

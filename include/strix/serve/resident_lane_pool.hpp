@@ -1,12 +1,17 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -62,6 +67,92 @@ private:
     if (demand == 0U || unbacked_free == 0U) return 0U;
     return std::min(unbacked_free, std::max(demand, backed));
 }
+
+// Background backfill of lazy lanes (STRIX_SERVE_KV_LAZY_BACKFILL, default on with lazy lanes). Without it a burst
+// wider than the backed lanes allocates its new lanes synchronously inside that burst (grow_served_slots: every new
+// lane's KV is allocated and populated before its request is admitted, the decode of every live lane waits). While
+// the cohort runs at >= 3/4 of its backed lanes, the next geometric wave (as many again as are backed, never beyond
+// the free unbacked lanes) is allocated off the owner thread, so the wider burst finds its lanes backed. Residency
+// only: the lanes a request may use and every id are unchanged; unused backfilled lanes return through the idle hold,
+// so the idle saving is unchanged. `backed` counts slot 0.
+[[nodiscard]] inline std::uint32_t lazy_backfill_wave(std::uint32_t live, std::uint32_t backed,
+                                                      std::uint32_t unbacked_free) {
+    if (live == 0U || backed == 0U || unbacked_free == 0U) return 0U;
+    if (std::uint64_t{live} * 4U < std::uint64_t{backed} * 3U) return 0U;
+    return std::min(unbacked_free, backed);
+}
+
+// One in-flight batch of lane preparations on a worker thread. The factory runs off the owner thread and may only
+// allocate (no stream work, no shared mutable state: it reads values captured by the owner); it returns nullopt to
+// stop the batch (the next lane does not fit). take() hands the finished items to the owner thread, which installs
+// them between forwards. A runtime failure stops the batch and is kept in error(); any other exception is rethrown
+// by take() on the owner thread. Destruction joins the worker; items not taken are freed on the destroying thread.
+template <class Prepared>
+class LaneBackfill {
+public:
+    using Factory = std::function<std::optional<Prepared>(std::uint32_t lane)>;
+
+    LaneBackfill() = default;
+    LaneBackfill(const LaneBackfill&) = delete;
+    LaneBackfill& operator=(const LaneBackfill&) = delete;
+    ~LaneBackfill() {
+        if (worker_.joinable()) worker_.join();
+    }
+
+    [[nodiscard]] bool in_flight() const noexcept { return worker_.joinable(); }
+    [[nodiscard]] bool finished() const noexcept { return in_flight() && done_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool covers(std::uint32_t lane) const {
+        return in_flight() && std::ranges::find(lanes_, lane) != lanes_.end();
+    }
+    [[nodiscard]] const std::string& error() const noexcept { return error_; }
+
+    void start(std::vector<std::uint32_t> lanes, Factory factory) {
+        if (worker_.joinable()) throw std::logic_error("lane backfill: a batch is already in flight");
+        if (lanes.empty() || !factory) return;
+        lanes_ = std::move(lanes);
+        ready_.clear();
+        error_.clear();
+        failure_ = nullptr;
+        done_.store(false, std::memory_order_release);
+        worker_ = std::thread([this, factory = std::move(factory)] {
+            for (const auto lane : lanes_) {
+                try {
+                    auto item = factory(lane);
+                    if (!item) break;
+                    ready_.push_back(std::move(*item));
+                } catch (const std::runtime_error& ex) {
+                    error_ = ex.what();
+                    if (error_.empty()) error_ = "lane backfill failed";
+                    break;
+                } catch (...) {
+                    failure_ = std::current_exception();
+                    break;
+                }
+            }
+            done_.store(true, std::memory_order_release);
+        });
+    }
+
+    // The finished batch in lane order (the worker is joined). Without `wait`, an unfinished batch returns nothing.
+    [[nodiscard]] std::vector<Prepared> take(bool wait) {
+        if (!worker_.joinable() || (!wait && !done_.load(std::memory_order_acquire))) return {};
+        worker_.join();
+        lanes_.clear();
+        if (failure_) {
+            ready_.clear();
+            std::rethrow_exception(std::exchange(failure_, nullptr));
+        }
+        return std::exchange(ready_, {});
+    }
+
+private:
+    std::vector<std::uint32_t> lanes_;  // written by the owner before the worker starts, read-only meanwhile
+    std::vector<Prepared> ready_;       // written by the worker only, read by the owner after the join
+    std::string error_;
+    std::exception_ptr failure_;
+    std::atomic<bool> done_{true};
+    std::thread worker_;
+};
 
 // Idle-lane hysteresis for lazy resident lanes (STRIX_SERVE_KV_RELEASE_IDLE). A released lane stays backed for `hold`;
 // only then may it be returned, oldest idle first, and never below `keep_warm` backed lanes (slot 0 included). Lane 0

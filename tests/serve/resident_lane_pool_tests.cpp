@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -244,9 +245,82 @@ void idle_lane_hysteresis() {
     require(!hold.idle(9U), "lanes outside capacity are ignored");
 }
 
+void lazy_backfill() {
+    using strix::serve::lazy_backfill_wave;
+    using strix::serve::LaneBackfill;
+    // The wave starts at 3/4 occupancy of the backed lanes and doubles them, capped by the free unbacked lanes.
+    require(lazy_backfill_wave(8U, 8U, 56U) == 8U && lazy_backfill_wave(6U, 8U, 56U) == 8U,
+            "C8 on 8 backed lanes: back 8 more");
+    require(lazy_backfill_wave(5U, 8U, 56U) == 0U, "below 3/4 occupancy: no backfill");
+    require(lazy_backfill_wave(32U, 32U, 32U) == 32U, "C32 on 32 backed lanes backs the C64 lanes");
+    require(lazy_backfill_wave(64U, 64U, 0U) == 0U && lazy_backfill_wave(0U, 1U, 63U) == 0U &&
+            lazy_backfill_wave(1U, 0U, 63U) == 0U, "nothing free, nothing live or nothing backed: none");
+    require(lazy_backfill_wave(1U, 1U, 63U) == 1U && lazy_backfill_wave(1U, 2U, 62U) == 0U,
+            "one live lane backs one spare, then stops");
+    // The ladder C1 -> C8 -> C32 -> C64: with backfill the C64 burst needs no synchronous growth.
+    {
+        std::uint32_t backed = 1U;
+        const auto burst = [&](std::uint32_t width) {
+            const auto grown = width > backed ? width - backed : 0U;  // the admission wave (synchronous)
+            backed += grown;
+            backed += lazy_backfill_wave(width, backed, 64U - backed);  // the steady cell (background)
+            return grown;
+        };
+        require(burst(1U) == 0U && backed == 2U, "C1 backs one spare lane");
+        require(burst(8U) == 6U && backed == 16U, "C8 grows 6 in its burst, backfills to 16");
+        require(burst(32U) == 16U && backed == 64U, "C32 grows 16 in its burst, backfills to 64");
+        require(burst(64U) == 0U, "C64 burst allocates nothing");
+    }
+    // The worker: lane order, stop on nullopt, runtime errors kept, other errors rethrown on the owner thread.
+    struct Item {
+        std::uint32_t lane = 0U;
+        std::unique_ptr<int> payload;
+    };
+    LaneBackfill<Item> fill;
+    require(!fill.in_flight() && fill.take(false).empty() && fill.take(true).empty(), "idle backfill is empty");
+    fill.start({3U, 4U, 5U}, [](std::uint32_t lane) -> std::optional<Item> {
+        if (lane == 5U) return std::nullopt;
+        return Item{lane, std::make_unique<int>(static_cast<int>(lane))};
+    });
+    require(fill.in_flight() && fill.covers(4U) && !fill.covers(6U), "the batch covers its lanes");
+    bool threw = false;
+    try {
+        fill.start({7U}, [](std::uint32_t) -> std::optional<Item> { return std::nullopt; });
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    require(threw, "one batch at a time");
+    auto items = fill.take(true);
+    require(items.size() == 2U && items[0].lane == 3U && items[1].lane == 4U && *items[1].payload == 4,
+            "lane order, stops at the first lane that does not fit");
+    require(!fill.in_flight() && !fill.covers(3U) && fill.error().empty(), "joined after take");
+    fill.start({1U, 2U}, [](std::uint32_t lane) -> std::optional<Item> {
+        if (lane == 2U) throw std::runtime_error("allocate device buffer: out of memory");
+        return Item{lane, nullptr};
+    });
+    items = fill.take(true);
+    require(items.size() == 1U && fill.error() == "allocate device buffer: out of memory",
+            "a runtime failure stops the batch and is reported");
+    fill.start({1U}, [](std::uint32_t) -> std::optional<Item> { throw std::logic_error("bad plan"); });
+    threw = false;
+    try {
+        (void)fill.take(true);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    require(threw && !fill.in_flight(), "a logic error is rethrown on the owner thread");
+    {
+        LaneBackfill<Item> abandoned;
+        abandoned.start({1U, 2U}, [](std::uint32_t lane) -> std::optional<Item> {
+            return Item{lane, std::make_unique<int>(1)};
+        });
+    }  // destruction joins the worker and frees the items not taken
+}
+
 int main() {
     pool_lifecycle();
     test_lazy_planners();
+    lazy_backfill();
     pressure_budget();
     precision_fallback();
     lazy_switch_gates_pressure();

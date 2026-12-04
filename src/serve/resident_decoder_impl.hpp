@@ -220,6 +220,11 @@ void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
     // Idle release is the lazy default (memory only, ids unchanged): a lane idle for the hold is returned, keeping
     // keep_warm backed lanes. STRIX_SERVE_KV_RELEASE_IDLE=0 keeps the high-water mark for the process life.
     release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", true);
+    // Backfill is the lazy default (allocation timing only, ids unchanged): see lazy_backfill_wave.
+    lazy_backfill_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_LAZY_BACKFILL", true, EnvFlagMatch::exact);
+    if (lazy_served_slots_)
+        std::cerr << "strix-lazy-lanes/v1 event=config backfill=" << (lazy_backfill_ ? "on" : "off")
+                  << " origin=" << (envcfg::text("STRIX_SERVE_KV_LAZY_BACKFILL") ? "env" : "default") << '\n';
     idle_lanes_.configure(slots, {std::chrono::milliseconds(
         envcfg::number<unsigned>("STRIX_SERVE_KV_IDLE_RELEASE_MS", 30000U, 0U, 3600000U)),
         envcfg::number<std::uint32_t>("STRIX_SERVE_KV_IDLE_KEEP", 8U, 1U, 4096U)});
@@ -316,6 +321,9 @@ template <class Binding>
 void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
     if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
     idle_lanes_.claimed(slot);  // admitted again: no longer an idle-release candidate
+    // A finished backfill batch is installed first; an unfinished one is waited for before this lane is allocated here
+    // (its lanes are already under way, and one allocator at a time keeps the free-memory figure exact).
+    if (backfill_.in_flight()) (void)adopt_backfilled_slots(!slots_.get_if(slot));
     bool allocated = false;
     if (!slots_.get_if(slot)) {
         if (!lazy_slot_fits(slot, "prepare"))
@@ -341,12 +349,20 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
     if (!lazy_served_slots_ || queued == 0U || free_lanes.empty()) return 0U;
     std::uint32_t backed_free = 0U;
     std::vector<std::uint32_t> unbacked;
-    for (const auto lane : free_lanes) {
-        if (lane >= slots_.size()) continue;
-        if (slots_.get_if(lane)) ++backed_free;
-        else unbacked.push_back(lane);
-    }
+    const auto count = [&] {
+        backed_free = 0U;
+        unbacked.clear();
+        for (const auto lane : free_lanes) {
+            if (lane >= slots_.size()) continue;
+            if (slots_.get_if(lane)) ++backed_free;
+            else unbacked.push_back(lane);
+        }
+    };
+    count();
     const auto wanted = std::min<std::uint32_t>(queued, static_cast<std::uint32_t>(free_lanes.size()));
+    // Install a finished backfill batch; wait for an unfinished one only when this wave must grow (its lanes are
+    // already under way; one allocator at a time keeps the free-memory figure exact).
+    if (backfill_.in_flight() && adopt_backfilled_slots(wanted > backed_free) != 0U) count();
     const auto demand = wanted > backed_free ? wanted - backed_free : 0U;
     const auto wave = lazy_growth_wave(demand, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
     std::vector<std::uint32_t> grown;
@@ -377,6 +393,87 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
     if (release_idle_slots_)
         for (const auto slot : grown) idle_lanes_.released(slot, std::chrono::steady_clock::now());
     return static_cast<unsigned>(grown.size());
+}
+
+template <class Binding>
+unsigned ResidentDecoder<Binding>::adopt_backfilled_slots(bool wait) {
+    // Owner thread, between forwards. A lane backed meanwhile (an admission that did not wait) drops its copy here.
+    auto ready = backfill_.take(wait);
+    if (backfill_.in_flight()) return 0U;  // not finished (and not waited for): the worker still owns its state
+    if (!backfill_.error().empty() && !std::exchange(backfill_error_reported_, true))
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=backfill-failed error=%s\n", backfill_.error().c_str());
+    std::vector<std::uint32_t> adopted;
+    for (auto& lane : ready) {
+        if (!lane.owner || lane.slot == 0U || lane.slot >= slots_.size() || slots_.get_if(lane.slot)) continue;
+        if (lane.tape) lane.owner->bind_convolution_tape(lane.tape->span(), max_verify_rows());
+        (void)slots_.ensure(lane.slot, [&] { return std::move(lane.owner); });
+        if (lane.taps) slot_draft_taps_.at(lane.slot - 1U) = std::move(lane.taps);
+        if (lane.tape) slot_tapes_.at(lane.slot - 1U) = std::move(lane.tape);
+        ++resident_slots_;
+        adopted.push_back(lane.slot);
+    }
+    ready.clear();  // dropped duplicates are freed here, on the owner thread
+    if (adopted.empty()) return 0U;
+    slot_directory_dirty_ = !slot_directory_.span().empty();
+    if (slot_directory_dirty_) publish_slot_directory();  // one publish for the whole batch
+    std::cerr << "strix-lazy-lanes/v1 event=backfill-adopted lanes=" << adopted.size() << " backed=" << resident_slots_
+              << '\n';
+    report_slot_memory("backfill", static_cast<unsigned>(adopted.size()));
+    prewarm_grown_slot_windows(adopted);
+    // Not admitted yet: held like released lanes (prepare_served_slot claims them; unused ones return after the hold).
+    if (release_idle_slots_)
+        for (const auto slot : adopted) idle_lanes_.released(slot, std::chrono::steady_clock::now());
+    return static_cast<unsigned>(adopted.size());
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::backfill_served_slots(std::uint32_t live) {
+    if (!lazy_backfill_ || staged_window_) return;
+    if (backfill_.in_flight()) {
+        if (backfill_.finished()) (void)adopt_backfilled_slots(false);
+        if (backfill_.in_flight()) return;
+    }
+    std::vector<std::uint32_t> unbacked;
+    for (std::uint32_t slot = 1U; slot < slots_.size(); ++slot)
+        if (!slots_.get_if(slot)) unbacked.push_back(slot);
+    const auto wave = lazy_backfill_wave(live, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
+    if (wave == 0U) return;
+    unbacked.resize(wave);
+    // Everything the worker reads is captured here by value (layout_ is fixed after configuration and outlives the
+    // worker: backfill_ is the decoder's last member). The worker allocates only; the owner installs between forwards.
+    std::vector<std::uint64_t> needed;
+    needed.reserve(wave);
+    for (const auto slot : unbacked) needed.push_back(slot_footprint(slot_windows_).bytes_for_slot(slot));
+    const auto budget = resident_device_budget_;
+    const bool pinned = resident_prefill_pinned();
+    const auto draft_slots = cohort_draft_slots_;
+    const auto tap_elements = TapPlan::elements(cohort_tap_rows_);
+    const auto tape_elements = slot_tape_elements();
+    const int device = device::native::current_device();
+    const auto* plan = &layout_;
+    auto pool = std::make_shared<std::uint64_t>(device::native::memory_info().free);
+    auto lanes = unbacked;
+    backfill_.start(std::move(unbacked), [=](std::uint32_t slot) -> std::optional<BackfilledLane> {
+        device::native::select(device);
+        const auto index = static_cast<std::size_t>(std::ranges::find(lanes, slot) - lanes.begin());
+        if (index >= needed.size()) return std::nullopt;
+        // lazy_slot_fits' rule against the figure read before the batch, charged per granted lane.
+        auto memory = device::native::memory_info();
+        memory.free = static_cast<std::size_t>(std::min<std::uint64_t>(memory.free, *pool));
+        const auto free = resident_device_free(memory.free, memory.total, budget);
+        if (!resident_lane_fits(free, memory.free, needed[index], memory.host_available.has_value()))
+            return std::nullopt;
+        BackfilledLane lane;
+        lane.slot = slot;
+        lane.owner = std::make_unique<Slot>(*plan, typename Slot::PageUpload{}, typename Slot::PageCopy{}, pinned);
+        if (slot < draft_slots) lane.taps = std::make_unique<device::native::Buffer<std::uint16_t>>(tap_elements);
+        if (tape_elements != 0U)
+            lane.tape = std::make_unique<device::native::Buffer<float>>(session::cache_buffer_elements<float>(tape_elements));
+        *pool -= std::min(*pool, needed[index]);
+        return lane;
+    });
+    std::cerr << "strix-lazy-lanes/v1 event=backfill-start lanes=" << wave << " live=" << live
+              << " backed=" << resident_slots_ << '\n';
 }
 
 template <class Binding>

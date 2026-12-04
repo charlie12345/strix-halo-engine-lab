@@ -451,6 +451,9 @@ public:
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
     virtual std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) { return 0U; }
+    // Background backfill (lazy lanes): between forwards, install the lanes a finished backfill allocated and start
+    // the next wave while `live` lanes keep most backed lanes busy (serve::lazy_backfill_wave). Residency only.
+    virtual void backfill_lanes(std::uint32_t /*live*/) {}
     // Lazy lanes: one strix-lazy-memory/v1 receipt line (phase = ready, startup-calibrated, first-wave, idle-release).
     virtual void report_lane_memory(const char*) {}
     [[nodiscard]] virtual std::optional<std::chrono::steady_clock::time_point> next_idle_release() const {

@@ -76,20 +76,16 @@ void validate_rotary(const ModelContract& model, bool require_device_payload) {
     if (model.qwen_rotary_table) validate_qwen_rotary_reader(*model.qwen_rotary_table,nullptr);
 }
 void validate_fast_moe(const ModelContract& model) {
-    require(model.hidden_size==2560U && model.moe_intermediate_size==640U && model.shared_expert_intermediate_size==640U &&
-        model.num_experts==512U && model.num_experts_per_token==10U,"MTP fast draft MoE requires the canonical sidecar geometry");
+    require(hip_mtp_draft_forms_for(hip_mtp_draft_shape(model)).moe,"MTP fast draft MoE requires a fast MoE geometry with an equal shared expert");
 }
 void validate_fast_hyper_mix(const ModelContract& model) {
-    require(model.hc_count==4U && model.hc_lowrank==320U,"MTP fast draft HC mix requires the canonical sidecar geometry");
+    require(hip_mtp_draft_forms_for(hip_mtp_draft_shape(model)).hyper,"MTP fast draft HC mix requires the canonical sidecar geometry");
 }
-bool fast_draft_admitted(const ModelContract& model) {
-    return model.hidden_size==2560U && model.moe_intermediate_size==640U && model.shared_expert_intermediate_size==640U &&
-        model.num_experts==512U && model.num_experts_per_token==10U && model.hc_count==4U && model.hc_lowrank==320U;
-}
+HipMtpDraftForms draft_forms(const ModelContract& model) {return hip_mtp_draft_forms_for(hip_mtp_draft_shape(model));}
 }
 const HipMtpHeadSpec& hip_mtp_sidecar_head_spec() noexcept {
     static const HipMtpHeadSpec spec{native_steps,"qwen-mtp-minp",bind_tensors,validate_rotary,
-        validate_fast_moe,validate_fast_hyper_mix,fast_draft_admitted};
+        validate_fast_moe,validate_fast_hyper_mix,draft_forms};
     return spec;
 }
 struct HipMtpAssets::Impl {

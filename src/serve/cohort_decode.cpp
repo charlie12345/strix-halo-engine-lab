@@ -4572,9 +4572,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         for (std::size_t k = 0; k < n; ++k) run[k]->wide_warm = false;
     if (wide_round && !startup_trial) {
         const bool clean = !captured && !captured_draft && riders.empty() && prompt_rows == 0U;
-        const bool drafted = draft_cap != 0U;
-        round.wide_live[{wide_context, width}].observe_round(drafted, decode_ms, clean &&
-            (!drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
+        const bool wide_drafted = draft_cap != 0U;
+        round.wide_live[{wide_context, width}].observe_round(wide_drafted, decode_ms, clean &&
+            (!wide_drafted || (padded_replay && work.replays != 0U && !work.round_foreground && !work.round_frontier_miss)));
     }
     if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
         startup_trial->wide_ready = true;

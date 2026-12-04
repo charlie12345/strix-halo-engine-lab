@@ -118,6 +118,8 @@ struct HipBackend {
 #if !defined(__HIPCC__)
 struct CudaBackend {
     static constexpr unsigned rows_per_tile = cuda::core::mma::microscaled::kRowsPerTile;
+    // BF16 tile forms 16 (decode body) / 64 / 128 (tall) store the same bits: bf16_panel_descriptor_rows may re-cut.
+    static constexpr bool bf16_panel = true;
     static constexpr auto fits = cuda::core::mma::microscaled::fits;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = cuda::core::mma::microscaled::fits_tile<Format>;
@@ -846,19 +848,53 @@ struct BlockScaledDecodeBinding {
     unsigned nvfp4_layers = 0U, mxfp8_layers = 0U;
 };
 
-// Pick a row panel from the mean routed rows per expert. The device CSR
+// Pick a row panel (16 / 64 / 128) from the mean routed rows per expert times `headroom`. The device CSR
 // splits each expert's actual count into panels of this height, so dispatch
 // needs one row slice per descriptor regardless of how hot an expert is.
 // A narrow reservation can lift the panel height without reallocating.
-constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
-                                                unsigned capacity, unsigned incumbent) {
-    if (rows == 0U || top_k == 0U || experts == 0U) return incumbent;
+constexpr unsigned panel_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                         unsigned capacity, unsigned incumbent, unsigned headroom = 1U) {
+    if (rows == 0U || top_k == 0U || experts == 0U || headroom == 0U) return incumbent;
     const auto mean = 1U + (std::uint64_t{rows} * top_k - 1U) / experts;
-    unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(std::min<std::uint64_t>(rows, mean)));
+    const auto want = std::min<std::uint64_t>(rows, mean * headroom);
+    unsigned panel = grouped_w4a4::decode_tile_rows(static_cast<unsigned>(want));
     while (panel < std::min(incumbent, grouped_w4a4::kTileRows) &&
            device_grouped::tile_bound(rows, top_k, experts, panel) > capacity)
         panel = grouped_w4a4::decode_tile_rows(panel + 1U);
     return std::min(panel, incumbent);
+}
+
+// Block-scaled (W4A4 / MXFP8) decode: the panel of the mean itself.
+constexpr unsigned block_scaled_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                                unsigned capacity, unsigned incumbent) {
+    return panel_descriptor_rows(rows, top_k, experts, capacity, incumbent);
+}
+
+// BF16 tile panel (backend trait `bf16_panel`, CUDA): the same rule with 4x the mean, so an expert's run fits one panel
+// almost always (no duplicated weight bytes) while 1..64 routed rows of top-8 over 128 experts take the 16-row decode body
+// instead of a 64-row tall CTA holding ~4 live rows. The incumbent cut is min(rows, Backend::rows_per_tile). Bits: an
+// output element is one thread's MMA chain over K in ascending order; tile, slice and form do not enter
+// (grouped_w4a4::kMaxTileRows note), so the FAST identity is unchanged and does not depend on the live width.
+inline constexpr unsigned kBf16PanelHeadroom = 4U;
+constexpr unsigned bf16_panel_descriptor_rows(unsigned rows, unsigned top_k, unsigned experts,
+                                              unsigned capacity, unsigned incumbent) {
+    return panel_descriptor_rows(rows, top_k, experts, capacity, incumbent, kBf16PanelHeadroom);
+}
+
+// Process switch STRIX_CUDA_MOE_BF16_PANEL (default off; exactly "1" binds). Read once; one startup receipt when bound.
+inline constexpr const char* kBf16PanelControl = "STRIX_CUDA_MOE_BF16_PANEL";
+constexpr bool bf16_panel_requested(const char* text) noexcept {
+    return text != nullptr && text[0] == '1' && text[1] == '\0';
+}
+inline bool bf16_panel_requested() {
+    static const bool on = [] {
+        const bool bound = bf16_panel_requested(envcfg::text(kBf16PanelControl));
+        if (bound)
+            std::fprintf(stderr, "strix-moe-bf16-panel/v1 switch=1 rule=panel(min(rows,%u*ceil(rows*top_k/experts)))"
+                         " panels=16/64/128 scope=cuda-fast-decode-verify identity=unchanged\n", kBf16PanelHeadroom);
+        return bound;
+    }();
+    return on;
 }
 
 // Bind the resident banks once. The binder provides the stored format and
@@ -1337,7 +1373,8 @@ inline typename Backend::Status enqueue_resident(
     grouped_iu4a4::Selection iu4 = {},
     grouped_microscaled::Form form = grouped_microscaled::Form::bf16_tile, bool native_mxfp8 = false,
     ProjectionOverride projection_override = nullptr, bool block_scaled_decode = false,
-    std::span<const ExpertWeights> small_host_matrices = {}, bool narrow_decode_tiles = false) {
+    std::span<const ExpertWeights> small_host_matrices = {}, bool narrow_decode_tiles = false,
+    bool bf16_panel = false) {
     using Planner = typename Backend::template Planner<Config::experts, Config::top_k>;
     const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return detail::block_scaled_status<Backend>(block_scaled_decode, layer, rows, activations, stage, status);
@@ -1384,6 +1421,18 @@ inline typename Backend::Status enqueue_resident(
                                                            out.tile_capacity, descriptor_rows);
         out.tile_capacity = std::min(out.tile_capacity,
             device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+    }
+    // BF16 tile panel (engine-bound, default off): only the plain BF16 tile of the automatic schedule on a backend with the
+    // trait; any other operand, image or schedule keeps the incumbent cut.
+    if constexpr (requires { Backend::bf16_panel; }) {
+        if (bf16_panel && Backend::bf16_panel && !block_scaled_decode && pretile_rows == 0U && !fp16 && !iu4.images &&
+            !native_mxfp8 && activations == grouped_w4a4::Activations::bf16 &&
+            form == grouped_microscaled::Form::bf16_tile && schedule == grouped_microscaled::Schedule::automatic) {
+            descriptor_rows = bf16_panel_descriptor_rows(rows, Config::top_k, Config::experts, out.tile_capacity,
+                                                         descriptor_rows);
+            out.tile_capacity = std::min(out.tile_capacity,
+                device_grouped::tile_bound(rows, Config::top_k, Config::experts, descriptor_rows));
+        }
     }
     device_grouped::Args args{};
     if (!prepare_resident<Config, Backend>(layer, rows, route, device_matrices, csr, out, workspace, args, descriptor_rows)) {

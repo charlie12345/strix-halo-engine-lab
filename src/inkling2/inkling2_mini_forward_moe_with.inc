@@ -138,17 +138,23 @@
                                                     : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer),
                                                 schedule, fused_route.has_value()));
 #else
+        // BF16 tile panel (STRIX_CUDA_MOE_BF16_PANEL=1, default off; moe_core grouped_dispatch bf16_panel_descriptor_rows):
+        // FAST decode / verify chunks on BF16 operands re-cut the plan by the mean rows per expert; same bits. The re-cut
+        // needs the whole descriptor reservation (as the block-scaled and HIP pretile cuts take it).
+        const bool bf16_panel = !block_scaled_decode && chunk_kind_ != MiniAppendKind::prefill &&
+            dense_policy_.arithmetic.cuda_fast() && moe_core::grouped_dispatch::bf16_panel_requested();
+        if (bf16_panel) planned.tile_capacity = tiles_;
         if (weights_.narrow_experts())
             check(enqueue_mini_cuda_resident_moe_decoded<MiniMoeNarrowConfig>(
                 moe_decode_, layer, rows, input, logits, bias, output, buffers, matrices, csr, planned, workspace, stream_,
                 gate_route_tap_, activations, moe_schedule_, false, integer_moe<MiniMoeNarrowConfig>(layer),
-                block_scaled_decode, narrow_decode_expert_tiles_));
+                block_scaled_decode, narrow_decode_expert_tiles_, bf16_panel));
         else
             check(enqueue_mini_cuda_resident_moe_decoded(moe_decode_, layer, rows, input, logits, bias, output, buffers,
                                                          matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                          activations, moe_schedule_,
                                                          chunk_w4a4_ && !dense_policy_.arithmetic.cuda_fast(),
                                                          integer_moe<MiniMoeConfig>(layer),
-                                                         block_scaled_decode, narrow_decode_expert_tiles_));
+                                                         block_scaled_decode, narrow_decode_expert_tiles_, bf16_panel));
 #endif
     }

@@ -1315,7 +1315,7 @@ __global__ void exact_grouped_scan_kernel(const std::uint32_t* counts, std::uint
     offsets[experts] = sum;
 }
 __global__ void exact_grouped_fill_kernel(const std::uint32_t* const* routes, std::uint32_t rows, std::uint32_t top_k,
-    std::uint32_t experts, std::uint32_t* cursor, std::uint32_t* pairs, const std::uint32_t* status) {
+    std::uint32_t* cursor, std::uint32_t* pairs, const std::uint32_t* status) {
     if (*status != 0U) return;
     const auto p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= rows * top_k) return;
@@ -1422,7 +1422,7 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     const dim3 pair_grid((P + kThreads - 1U) / kThreads);
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_count_kernel, pair_grid, dim3(kThreads), 0, stream, routes, route_weights, count, K, E, counts, status);
     STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_scan_kernel, dim3(1), dim3(32), 0, stream, counts, E, offsets, cursor);
-    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_fill_kernel, pair_grid, dim3(kThreads), 0, stream, routes, count, K, E, cursor, pairs, status);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_grouped_fill_kernel, pair_grid, dim3(kThreads), 0, stream, routes, count, K, cursor, pairs, status);
     check_hip(hipGetLastError(), "exact grouped CSR");
     const auto project = [&]<typename In, bool Rows>(WeightKind kind, const In* const* rows, const In* base, std::uint64_t stride,
         const void* w, std::uint32_t width, std::uint32_t outs, float* out, std::uint64_t out_stride, std::uint32_t out_offset) {

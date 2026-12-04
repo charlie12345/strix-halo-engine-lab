@@ -15,6 +15,7 @@
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/resident_lane_pool.hpp"
 #include "strix/session/staged_commit_counters.hpp"
 #include "strix/serve/speculation_grant.hpp"
 #include "strix/serve/speculative_replay.hpp"
@@ -2079,6 +2080,7 @@ void CohortDecoder::admit() {
             return;
         }
         const bool resumed = waiting_[pick].suspended != nullptr;
+        bool ranked = false;
         if (!resumed && (waiting_[pick].request.reuse || config_.lane_home)) {
             const auto& request = waiting_[pick].request;
             std::pair<std::uint64_t, unsigned> best{};
@@ -2093,14 +2095,29 @@ void CohortDecoder::admit() {
                 if (rank > best) {
                     best = rank;
                     free = slot;
+                    ranked = true;
                 }
             }
+        }
+        // Deferred lazy growth: with no prefix/home preference, a free lane that already holds its memory first.
+        if (lazy_lanes && !ranked && !step_scratch_->startup_trial && backend_.prefer_backed_lanes()) {
+            const auto lane = first_backed_free_lane(
+                static_cast<std::uint32_t>(lanes_.size()), [&](std::uint32_t i) { return !lanes_[i]; },
+                [&](std::uint32_t i) { return backend_.lane_backed(i); });
+            if (lane) free = lanes_.begin() + static_cast<std::ptrdiff_t>(*lane);
         }
         // Lazy resident lanes: back the chosen lane before its request leaves the queue (the reference admits a
         // request only after its blocks are allocated). A lane that does not fit never reaches a forward, so a
         // failure is this request's alone: it waits for a finishing lane, or fails if nothing runs to free memory.
         if (lazy_lanes) {
             auto index = static_cast<std::uint32_t>(free - lanes_.begin());
+            // The backfill worker is still preparing this lane: wait queued while anything runs (the live lanes keep
+            // decoding; the next steps install the lanes as they finish). With nothing live, or in a startup pricing
+            // trial, prepare below waits for the batch as before.
+            if (live() != 0U && !step_scratch_->startup_trial && backend_.lane_pending(index)) {
+                ++lazy_lane_pending_;
+                return;
+            }
             std::string declined;
             const auto prepare = [&] {
                 declined.clear();

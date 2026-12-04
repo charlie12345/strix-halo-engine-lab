@@ -393,12 +393,14 @@ public:
     // idle; due_idle_slots lists the backed lanes idle for the hold (never slot 0, never a live lane, keep_warm kept)
     // and evict_idle_slots returns them in one batch (one sync, one directory publish, the evicted lanes' window
     // programs only). next_idle_release: when the next held lane becomes due (none: nothing to wait for).
-    [[nodiscard]] std::vector<std::uint32_t> due_idle_slots(std::chrono::steady_clock::time_point now) const;
+    // `loaded` (some lane live): the loaded hold applies (STRIX_SERVE_KV_LAZY_DEFER; equal to the hold when off).
+    [[nodiscard]] std::vector<std::uint32_t> due_idle_slots(std::chrono::steady_clock::time_point now,
+                                                            bool loaded = false) const;
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> next_idle_release() const {
         if (!release_idle_slots_) return std::nullopt;
         return idle_lanes_.next_due(resident_slots_);
     }
-    unsigned evict_idle_slots(std::span<const std::uint32_t> slots);
+    unsigned evict_idle_slots(std::span<const std::uint32_t> slots, bool loaded = false);
     // strix-lazy-memory/v1: backed lanes and device memory at a named phase (GTT is read from the same snapshot).
     void report_lazy_memory(std::string_view phase) const;
     void report_slot_memory(std::string_view event, unsigned slot = 0U) const;
@@ -407,6 +409,11 @@ public:
     // whole admission wave at once (grow_served_slots: one directory publish, stops at the first lane that does not
     // fit) and returns the startup calibration's lanes (evict_startup_slots). No-ops on eager slots.
     void prepare_served_slot(unsigned slot) { ensure_slot(slot); }
+    // Deferred growth (STRIX_SERVE_KV_LAZY_DEFER, default off): admission prefers backed lanes (lazy_defer), and a
+    // lane still being prepared by the worker is reported pending (the cohort requeues while anything runs).
+    [[nodiscard]] bool lazy_defer() const noexcept { return lazy_defer_; }
+    [[nodiscard]] bool lane_pending(unsigned slot);
+    [[nodiscard]] const LazyLaneCost& lazy_cost() const noexcept { return lazy_cost_; }
     [[nodiscard]] bool served_slot_backed(unsigned slot) const noexcept {
         return lazy_served_slots_ && slots_.get_if(slot) != nullptr;
     }
@@ -3428,6 +3435,13 @@ private:
         std::unique_ptr<device::native::Buffer<float>> tape;
     };
     bool lazy_backfill_ = false;
+    bool lazy_defer_ = false;           // STRIX_SERVE_KV_LAZY_DEFER
+    std::uint32_t served_live_ = 0U;    // live width before this step's admission (backfill_served_slots)
+    LazyLaneCost lazy_cost_;            // strix-lazy-cost/v1
+    static double elapsed_ms(std::chrono::steady_clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    }
+    void start_lane_backfill(std::vector<std::uint32_t> lanes, std::uint32_t live, std::string_view origin);
     bool backfill_error_reported_ = false;
     BackfillHysteresis backfill_hysteresis_;  // no re-backfill of a wave the idle hold just returned
     unsigned adopt_backfilled_slots(bool wait);

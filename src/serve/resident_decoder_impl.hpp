@@ -222,12 +222,22 @@ void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
     release_idle_slots_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_RELEASE_IDLE", true);
     // Backfill is the lazy default (allocation timing only, ids unchanged): see lazy_backfill_wave.
     lazy_backfill_ = lazy_served_slots_ && envcfg::flag("STRIX_SERVE_KV_LAZY_BACKFILL", true, EnvFlagMatch::exact);
+    // Deferred growth (default OFF until its ticket passes; residency and admission timing only, ids unchanged):
+    // bursts back their lanes on the worker while backed lanes run, admission prefers backed lanes, and the idle
+    // hold under load is loaded_hold (first_backed_free_lane, defer_lazy_growth, IdleLanePolicy::loaded_hold).
+    lazy_defer_ = lazy_backfill_ && envcfg::flag("STRIX_SERVE_KV_LAZY_DEFER", false, EnvFlagMatch::exact);
+    const auto loaded_hold = lazy_defer_
+        ? envcfg::number<unsigned>("STRIX_SERVE_KV_RELEASE_LOADED_MS", 300000U, 0U, 86400000U) : 0U;
     if (lazy_served_slots_)
         std::cerr << "strix-lazy-lanes/v1 event=config backfill=" << (lazy_backfill_ ? "on" : "off")
-                  << " origin=" << (envcfg::text("STRIX_SERVE_KV_LAZY_BACKFILL") ? "env" : "default") << '\n';
+                  << " origin=" << (envcfg::text("STRIX_SERVE_KV_LAZY_BACKFILL") ? "env" : "default")
+                  << " defer=" << (lazy_defer_ ? "on" : "off")
+                  << " defer_origin=" << (envcfg::text("STRIX_SERVE_KV_LAZY_DEFER") ? "env" : "default")
+                  << " loaded_hold_ms=" << loaded_hold << '\n';
     idle_lanes_.configure(slots, {std::chrono::milliseconds(
         envcfg::number<unsigned>("STRIX_SERVE_KV_IDLE_RELEASE_MS", 30000U, 0U, 3600000U)),
-        envcfg::number<std::uint32_t>("STRIX_SERVE_KV_IDLE_KEEP", 8U, 1U, 4096U)});
+        envcfg::number<std::uint32_t>("STRIX_SERVE_KV_IDLE_KEEP", 8U, 1U, 4096U),
+        std::chrono::milliseconds(loaded_hold)});
     allocate_slots(slots);
     report_slot_memory("startup");
 }
@@ -322,10 +332,16 @@ void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
     if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
     // A finished backfill batch is installed first; an unfinished one is waited for before this lane is allocated here
     // (its lanes are already under way, and one allocator at a time keeps the free-memory figure exact).
-    if (backfill_.in_flight()) (void)adopt_backfilled_slots(!slots_.get_if(slot));
+    if (backfill_.in_flight()) {
+        const bool wait = !slots_.get_if(slot);
+        const auto start = std::chrono::steady_clock::now();
+        (void)adopt_backfilled_slots(wait);
+        if (wait) lazy_cost_.backfill_wait_ms += elapsed_ms(start);
+    }
     // Claimed after the adoption: adopted lanes are held as idle, and this one is admitted (never an idle candidate).
     idle_lanes_.claimed(slot);
     bool allocated = false;
+    const auto grow_start = std::chrono::steady_clock::now();
     if (!slots_.get_if(slot)) {
         if (!lazy_slot_fits(slot, "prepare"))
             throw ResidentKvCapacityError("insufficient free memory for resident lane " + std::to_string(slot));
@@ -342,7 +358,20 @@ void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
         report_slot_memory("grow", slot);
         const std::array<std::uint32_t, 1> one{slot};
         prewarm_grown_slot_windows(one);
+        ++lazy_cost_.owner_grow_lanes;
+        lazy_cost_.owner_grow_ms += elapsed_ms(grow_start);
     }
+}
+
+template <class Binding>
+bool ResidentDecoder<Binding>::lane_pending(unsigned slot) {
+    // Deferred growth only: the lane is not backed yet and a backfill batch is still preparing lanes. While anything
+    // runs the cohort requeues the request instead of waiting for the batch on the owner thread.
+    if (!lazy_defer_ || slot >= slots_.size() || slots_.get_if(slot)) return false;
+    if (backfill_.in_flight()) (void)adopt_backfilled_slots(false);
+    const bool pending = backfill_.in_flight() && !slots_.get_if(slot);
+    if (pending) ++lazy_cost_.pending_lanes;
+    return pending;
 }
 
 template <class Binding>
@@ -363,9 +392,21 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
     const auto wanted = std::min<std::uint32_t>(queued, static_cast<std::uint32_t>(free_lanes.size()));
     // Install a finished backfill batch; wait for an unfinished one only when this wave must grow (its lanes are
     // already under way; one allocator at a time keeps the free-memory figure exact).
-    if (backfill_.in_flight() && adopt_backfilled_slots(wanted > backed_free) != 0U) count();
+    // Deferred growth never waits here: finished lanes are installed, the batch keeps running.
+    if (backfill_.in_flight() && adopt_backfilled_slots(wanted > backed_free && !lazy_defer_) != 0U) count();
     const auto demand = wanted > backed_free ? wanted - backed_free : 0U;
     const auto wave = lazy_growth_wave(demand, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
+    if (lazy_defer_ && defer_lazy_growth(demand, served_live_, backed_free)) {
+        // The same wave, prepared on the worker; the requests beyond the backed lanes wait queued (lane_pending).
+        if (!backfill_.in_flight() && wave != 0U) {
+            unbacked.resize(wave);
+            backfill_hysteresis_.started(served_live_);
+            start_lane_backfill(std::move(unbacked), served_live_, "burst");
+            ++lazy_cost_.deferred_waves;
+        }
+        return 0U;
+    }
+    const auto grow_start = std::chrono::steady_clock::now();
     std::vector<std::uint32_t> grown;
     grown.reserve(wave);
     // The free figure may lag the allocations of this wave (and their drafter contexts are bound later): charge every
@@ -390,6 +431,8 @@ unsigned ResidentDecoder<Binding>::grow_served_slots(std::span<const std::uint32
               << " grown=" << grown.size() << " backed=" << resident_slots_ << '\n';
     for (const auto slot : grown) report_slot_memory("grow", slot);
     prewarm_grown_slot_windows(grown);
+    lazy_cost_.owner_grow_lanes += grown.size();
+    lazy_cost_.owner_grow_ms += elapsed_ms(grow_start);
     // Geometric surplus may never be admitted: hold it like a released lane (prepare_served_slot claims it).
     if (release_idle_slots_)
         for (const auto slot : grown) idle_lanes_.released(slot, std::chrono::steady_clock::now());
@@ -400,8 +443,16 @@ template <class Binding>
 unsigned ResidentDecoder<Binding>::adopt_backfilled_slots(bool wait) {
     // Owner thread, between forwards. A lane backed meanwhile (an admission that did not wait) drops its copy here.
     auto ready = backfill_.take(wait);
-    if (backfill_.in_flight()) return 0U;  // not finished (and not waited for): the worker still owns its state
-    if (!backfill_.error().empty() && !std::exchange(backfill_error_reported_, true))
+    bool partial = false;
+    if (backfill_.in_flight()) {
+        // Not finished (and not waited for). Deferred growth installs the lanes finished so far; otherwise the worker
+        // still owns its state until the whole batch is done.
+        if (!lazy_defer_) return 0U;
+        ready = backfill_.take_ready();
+        if (ready.empty()) return 0U;
+        partial = true;
+    }
+    if (!partial && !backfill_.error().empty() && !std::exchange(backfill_error_reported_, true))
         std::fprintf(stderr, "strix-lazy-lanes/v1 event=backfill-failed error=%s\n", backfill_.error().c_str());
     std::vector<std::uint32_t> adopted;
     for (auto& lane : ready) {
@@ -418,7 +469,10 @@ unsigned ResidentDecoder<Binding>::adopt_backfilled_slots(bool wait) {
     slot_directory_dirty_ = !slot_directory_.span().empty();
     if (slot_directory_dirty_) publish_slot_directory();  // one publish for the whole batch
     std::cerr << "strix-lazy-lanes/v1 event=backfill-adopted lanes=" << adopted.size() << " backed=" << resident_slots_
-              << '\n';
+              << (partial ? " partial=1" : "") << '\n';
+    lazy_cost_.backfill_lanes += adopted.size();
+    if (partial) ++lazy_cost_.partial_adopts;
+    std::cerr << lazy_cost_line(lazy_cost_, "backfill-adopted");
     report_slot_memory("backfill", static_cast<unsigned>(adopted.size()));
     prewarm_grown_slot_windows(adopted);
     // Not admitted yet: held like released lanes (prepare_served_slot claims them; unused ones return after the hold).
@@ -429,10 +483,12 @@ unsigned ResidentDecoder<Binding>::adopt_backfilled_slots(bool wait) {
 
 template <class Binding>
 void ResidentDecoder<Binding>::backfill_served_slots(std::uint32_t live) {
+    served_live_ = live;  // the live width before this step's admission (defer_lazy_growth)
     if (!lazy_backfill_ || staged_window_) return;
     if (backfill_.in_flight()) {
         backfill_hysteresis_.observe(live);
-        if (backfill_.finished()) (void)adopt_backfilled_slots(false);
+        // Deferred growth installs finished lanes every step (partial); otherwise only a finished batch.
+        if (lazy_defer_ || backfill_.finished()) (void)adopt_backfilled_slots(false);
         if (backfill_.in_flight()) return;
     }
     if (!backfill_hysteresis_.allows(live)) return;
@@ -443,6 +499,13 @@ void ResidentDecoder<Binding>::backfill_served_slots(std::uint32_t live) {
     if (wave == 0U) return;
     backfill_hysteresis_.started(live);
     unbacked.resize(wave);
+    start_lane_backfill(std::move(unbacked), live, {});
+}
+
+template <class Binding>
+void ResidentDecoder<Binding>::start_lane_backfill(std::vector<std::uint32_t> unbacked, std::uint32_t live,
+                                                   std::string_view origin) {
+    const auto wave = static_cast<std::uint32_t>(unbacked.size());
     // Everything the worker reads is captured here by value (layout_ is fixed after configuration and outlives the
     // worker: backfill_ is the decoder's last member). The worker allocates only; the owner installs between forwards.
     std::vector<std::uint64_t> needed;
@@ -477,7 +540,9 @@ void ResidentDecoder<Binding>::backfill_served_slots(std::uint32_t live) {
         return lane;
     });
     std::cerr << "strix-lazy-lanes/v1 event=backfill-start lanes=" << wave << " live=" << live
-              << " backed=" << resident_slots_ << '\n';
+              << " backed=" << resident_slots_;
+    if (!origin.empty()) std::cerr << " origin=" << origin;
+    std::cerr << '\n';
 }
 
 template <class Binding>
@@ -506,9 +571,10 @@ void ResidentDecoder<Binding>::release_slot(unsigned slot) {
 }
 
 template <class Binding>
-std::vector<std::uint32_t> ResidentDecoder<Binding>::due_idle_slots(std::chrono::steady_clock::time_point now) const {
+std::vector<std::uint32_t> ResidentDecoder<Binding>::due_idle_slots(std::chrono::steady_clock::time_point now,
+                                                                   bool loaded) const {
     if (!release_idle_slots_ || staged_window_) return {};
-    auto due = idle_lanes_.due(now, resident_slots_);
+    auto due = idle_lanes_.due(now, resident_slots_, loaded);
     std::erase_if(due, [&](std::uint32_t slot) { return slot >= slots_.size() || !slots_.get_if(slot); });
     return due;
 }
@@ -555,13 +621,18 @@ void ResidentDecoder<Binding>::report_lazy_memory(std::string_view phase) const 
 }
 
 template <class Binding>
-unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_t> slots) {
+unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_t> slots, bool loaded) {
     if (!release_idle_slots_ || staged_window_ || slots.empty()) return 0U;
     std::vector<std::uint32_t> backed;
     for (const auto slot : slots)
         if (slot != 0U && slot < slots_.size() && slots_.get_if(slot) && idle_lanes_.idle(slot)) backed.push_back(slot);
     if (backed.empty()) return 0U;
+    const auto start = std::chrono::steady_clock::now();
     evict_slot_batch(backed);
+    lazy_cost_.evict_ms += elapsed_ms(start);
+    ++(loaded ? lazy_cost_.evict_batches_loaded : lazy_cost_.evict_batches_quiet);
+    lazy_cost_.evict_lanes += backed.size();
+    std::cerr << lazy_cost_line(lazy_cost_, loaded ? "idle-release-loaded" : "idle-release");
     report_slot_memory("idle-release", static_cast<unsigned>(backed.size()));
     if (lazy_backfill_) {
         backfill_hysteresis_.idle_released(resident_slots_);

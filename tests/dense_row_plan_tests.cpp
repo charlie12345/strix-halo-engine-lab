@@ -1049,6 +1049,14 @@ static bool check_resident_dense_rows() {
     static_assert(!exact_hip.prefers_candidate(32U) && !exact_hip.prefers_candidate(64U));
     static_assert(fast_hip.prefers_candidate(1U) && fast_hip.prefers_candidate(31U) &&
                   fast_hip.prefers_candidate(32U) && fast_hip.prefers_candidate(33U));
+    // Prompt rows: the fixed identity binds every call height (a prompt row's bits never follow the chunk the
+    // scheduler cut: tails <= 64, pieces of 1024, rows riding in a mixed pass), with no operand-image route beside it.
+    static_assert(!fast_hip.hip_fixed_rows(0U) && fast_hip.hip_fixed_rows(1U) && fast_hip.hip_fixed_rows(16U) &&
+                  fast_hip.hip_fixed_rows(17U) && fast_hip.hip_fixed_rows(64U) && fast_hip.hip_fixed_rows(65U) &&
+                  fast_hip.hip_fixed_rows(1024U) && fast_hip.hip_fixed_rows(8192U));
+    static_assert(!exact_hip.hip_fixed_rows(65U) && !off.hip_fixed_rows(65U) && !fast_cuda.hip_fixed_rows(65U));
+    static_assert(!fast_hip.hip_prompt_image_routes() && exact_hip.hip_prompt_image_routes() &&
+                  off.hip_prompt_image_routes() && fast_cuda.hip_prompt_image_routes());
     static_assert(!exact.cuda_candidate() && !fast_hip.cuda_candidate());
     static_assert(!fast_cuda.prefers_cuda_router(31U) && fast_cuda.prefers_cuda_router(32U));
     static_assert(fast_cuda.prefers_cuda_router(64U) && !fast_cuda.prefers_cuda_router(65U));
@@ -1082,7 +1090,7 @@ static bool check_resident_dense_rows() {
     std::ostringstream receipt;
     bound.bind_arithmetic(strix::serve::ResidentArithmeticPolicy::served(strix::profile::Name::fast, true), receipt);
     if (!bound.hip_fixed_wmma() || !receipt.str().empty() || bound.candidate_name() !=
-        std::string_view{"resident-hip-dense-gemm-candidate@3"}) return false;
+        std::string_view{"resident-hip-dense-gemm-candidate@4"}) return false;
     using strix::core::fma_rows::bf16_fixed_wmma_group_admitted;
     for (unsigned rows = 1U; rows <= 64U; ++rows) {
         if (bound.graph_width(rows, 64U) != 64U || !bound.prefers_candidate(rows) ||
@@ -1156,7 +1164,7 @@ static bool check_fixed_wmma_bindings() {
     std::ostringstream receipt;
     strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 7U, 2U, receipt);
     strix::core::fma_rows::note_bf16_fixed_fallback(fixed.candidate_name(), 64U, 9U, 1U, receipt);
-    if (receipt.str() != "strix-hip-dense-fixed-fallback/v1 identity=resident-hip-dense-gemm-candidate@3 width=64 "
+    if (receipt.str() != "strix-hip-dense-fixed-fallback/v1 identity=resident-hip-dense-gemm-candidate@4 width=64 "
                          "rows=7 projections=2 route=incumbent\n" || fallbacks.count.load() != before + 2U) {
         std::cerr << "fixed fallback receipt: " << receipt.str();
         return false;

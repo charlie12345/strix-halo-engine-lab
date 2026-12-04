@@ -37,9 +37,9 @@ struct ResidentHipDenseRows {
 
     [[nodiscard]] bool preserves_decode_rows(unsigned) const noexcept { return verify; }
 
-    [[nodiscard]] bool uses_fixed_short_tile(unsigned rows) const noexcept {
-        return policy.hip_fixed_wmma() && rows <= core::f16_tile_gemm::Bf16FewRowsShape::rows;
-    }
+    // Every call height under the fixed identity (ResidentDensePolicy::hip_fixed_rows): a height cutoff here made a
+    // prompt row's bits follow the chunk the scheduler cut.
+    [[nodiscard]] bool binds_fixed_identity(unsigned rows) const noexcept { return policy.hip_fixed_rows(rows); }
 
     [[nodiscard]] bool admits(const float* input, unsigned width, unsigned rows,
                               std::span<const core::Bf16RowProjection> projections) const {

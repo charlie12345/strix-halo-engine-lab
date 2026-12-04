@@ -48,7 +48,7 @@ struct ResidentDensePolicy {
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
-    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@3";
+    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@4";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
@@ -170,6 +170,13 @@ struct ResidentDensePolicy {
     [[nodiscard]] constexpr bool hip_dense_fixed_wmma(unsigned rows) const noexcept {
         return hip_fixed_wmma() || (hip && wide_fixed_wmma && rows > tight_verify_rows);
     }
+
+    // A prompt row is projected in a call whose height follows the schedule (prompt pieces, tails, rows riding in a
+    // mixed pass), so under the fixed identity every call height binds it: no height cutoff and no operand-image route
+    // with other bits. Otherwise the same prompt row stores fixed bits in a short call and incumbent bits in a tall one,
+    // and its KV (and every later token of that request) follows how the scheduler cut the prompt.
+    [[nodiscard]] constexpr bool hip_fixed_rows(unsigned rows) const noexcept { return hip_fixed_wmma() && rows != 0U; }
+    [[nodiscard]] constexpr bool hip_prompt_image_routes() const noexcept { return !hip_fixed_wmma(); }
 
     // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
     // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too

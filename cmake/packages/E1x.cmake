@@ -8,15 +8,16 @@ if(BUILD_TESTING AND TARGET strix_model_decl)
     add_test(NAME inkling2_program_host COMMAND strix-inkling2-program-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/data/graph/templates"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/model_decl/inkling2-mini.toml")
-    # The trace pins the incumbent per-step KV append; the fused short-convolution KV write has its own CUDA tests.
+    # The trace pins the incumbent per-step KV append and the per-stage GQA prologue (CUDA default ON); the fused
+    # short-convolution KV write and the fused prologue have their own tests (prepared_gqa_glue, CUDA fixtures).
     set_tests_properties(inkling2_program_host PROPERTIES LABELS "cpu;plan;inkling2" TIMEOUT 30
-        ENVIRONMENT "STRIX_SERVE_SHORT_CONV_KV_WRITE=0")
+        ENVIRONMENT "STRIX_SERVE_SHORT_CONV_KV_WRITE=0;STRIX_SERVE_PREPARED_GQA_PROLOGUE=0")
     # Narrow-policy ON arm: the R1 grouped projections bind the 16-row tall form (catalog == launcher resolution).
     add_test(NAME inkling2_program_host_narrow COMMAND strix-inkling2-program-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/data/graph/templates"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/model_decl/inkling2-mini.toml")
     set_tests_properties(inkling2_program_host_narrow PROPERTIES LABELS "cpu;plan;inkling2" TIMEOUT 30
-        ENVIRONMENT "STRIX_SERVE_SHORT_CONV_KV_WRITE=0;STRIX_MOE_CUDA_NARROW=1")
+        ENVIRONMENT "STRIX_SERVE_SHORT_CONV_KV_WRITE=0;STRIX_SERVE_PREPARED_GQA_PROLOGUE=0;STRIX_MOE_CUDA_NARROW=1")
 endif()
 
 if(TARGET strix_exec_cuda AND TARGET strix_cuda_core_kernels)

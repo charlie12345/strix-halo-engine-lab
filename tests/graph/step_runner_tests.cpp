@@ -304,8 +304,9 @@ void wide_round_replay() {
     check(captures == 5U && replays == 10U, "wide capture and replay counters");
     check(submit({512U, 64U}, true, true) == Result::capture,
           "an already-installed entry must report a backend recapture");
-    check(submit({32U, 4U}, false) == Result::capture_failed &&
-          submit({32U, 4U}) == Result::unavailable, "failed width is tried once per launch epoch");
+    check(submit({32U, 4U}, false) == Result::capture_failed && submit({32U, 4U}, false) == Result::capture_failed &&
+          submit({32U, 4U}) == Result::unavailable,
+          "a failed width is retried once per launch epoch, then stays eager");
     cache.reset(1U);
     check(submit({32U, 4U}) == Result::capture, "new launch epoch discards the stale binding");
 }

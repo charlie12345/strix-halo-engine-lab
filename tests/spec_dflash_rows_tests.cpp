@@ -800,8 +800,9 @@ void test_replay_reads_current_lane_metadata() {
     cache.reset(1U);
     expect(cache.submit(key, [](auto&) { return false; }) == SpeculativeReplayResult::capture_failed,
            "capture failure lets the caller fall back eagerly");
-    expect(replay(key) == SpeculativeReplayResult::unavailable && recorded == 2U,
-           "a failed key does not attempt another capture");
+    expect(cache.submit(key, [](auto&) { return false; }) == SpeculativeReplayResult::capture_failed &&
+               replay(key) == SpeculativeReplayResult::unavailable && recorded == 2U,
+           "a key that failed twice (one retry) does not attempt another capture");
     cache.reset(2U);
     expect(replay(key) == SpeculativeReplayResult::capture && recorded == 3U,
            "launch-format epoch change retires the captured executable");

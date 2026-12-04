@@ -4,7 +4,6 @@
 // with strix/model/bind.hpp.
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <string_view>
 

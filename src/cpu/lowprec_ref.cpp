@@ -33,13 +33,17 @@ std::size_t checked_mul(std::size_t a, std::size_t b) {
     return a * b;
 }
 
+// Integer divisors come from descriptor fields (scale group size, block width). A zero one is a descriptor defect: name
+// it instead of trapping (SIGFPE) inside the oracle.
 std::size_t ceil_div(std::size_t value, std::size_t divisor) {
+    require(divisor != 0U, "low-precision descriptor has a zero group or block width");
     return value / divisor + static_cast<std::size_t>(value % divisor != 0U);
 }
 
 std::size_t code_row_bytes(Format format, std::size_t columns) {
     const auto info = format_info(format);
     if (info.packing == Packing::low_nibble_first) return ceil_div(columns, 2U);
+    require(info.block_elements != 0U, "low-precision format has no block width");
     require(columns % info.block_elements == 0U, "low-precision format requires complete blocks");
     return checked_mul(columns / info.block_elements, info.block_bytes);
 }
@@ -365,6 +369,7 @@ struct MatrixReader {
 std::size_t scale_run_end(Scale scale, std::size_t first, std::size_t width) {
     if (scale.granularity == ScaleGranularity::channel) return first + 1U;
     if (scale.granularity != ScaleGranularity::group) return width;
+    require(scale.group_size != 0U, "low-precision descriptor has a zero group or block width");
     return first + std::min(scale.group_size - first % scale.group_size, width - first);
 }
 

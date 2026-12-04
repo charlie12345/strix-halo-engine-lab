@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -284,6 +285,31 @@ inline constexpr ImageRoutePolicy kImageRoutePolicy{kPackedImageMinRows, f16_til
                                                     f16_tile_gemm::kBN, 16U * f16_tile_gemm::kBN, kPackedImageMaxRows,
                                                     kImageShapeRows, kImageGroupRows};
 
+// The K32 image tile at every height (dense_row_plan plan_image_tile_routes), STRIX_HIP_BF16_IMAGE_ALL_ROWS=1, default
+// off. A call the measured plan keeps on its FP32 rows reads its BF16 operand image on the K32 image tile instead (the
+// same CTA and grid, no in-tile FP32 -> BF16 staging: 94 vs 313 instructions per K32 stage of 16 WMMA, gfx1151 ISA),
+// from the height where the incumbent runs the 128-row tile. A producer-stored image needs no more; an image pass needs
+// kImageTilePassColumns image columns (break-even 16 tiles from the measured 0.150 / ~0.120 ms per tile and the
+// 0.48 ms pass at 8,192 rows; lower heights run the FP32 tile at a lower rate, 14-22 TF/s, so they save at least that
+// share). Placement only: every output keeps its bits (the ids never see the switch).
+inline constexpr unsigned kImageTileMinRows = f16_tile_gemm::Bf16FewRowsShape::rows + 1U;
+inline constexpr std::size_t kImageTilePassColumns = kImageRoutePolicy.min_packed_columns;
+// Test-only: >= 0 forces the switch on the calling thread (fixtures compare both routes in one process).
+inline int& image_tile_all_rows_override() noexcept {
+    static thread_local int forced = -1;
+    return forced;
+}
+inline bool image_tile_all_rows_enabled() {
+    if (const int forced = image_tile_all_rows_override(); forced >= 0) return forced != 0;
+    static const bool enabled = [] {
+        const bool on = env_flag_default_off("STRIX_HIP_BF16_IMAGE_ALL_ROWS");
+        std::fprintf(stderr, "strix-hip-bf16-image-all-rows/v1 enabled=%d min_rows=%u pass_columns=%zu class=exact\n",
+                     on ? 1 : 0, kImageTileMinRows, kImageTilePassColumns);
+        return on;
+    }();
+    return enabled;
+}
+
 // The image routes' profitability data (kImageRoutePolicy) is measured on one device class only: gfx1151 with wave32
 // and kMeasuredComputeUnits (40) CUs (Strix Halo). arch is gcnArchName without its feature suffix; compute_units comes
 // from the shared compute_units_from (HIP's multiProcessorCount counts WGPs, 2 CUs each, on RDNA). Any other HIP device
@@ -503,7 +529,7 @@ namespace detail {
 // caller checks them).
 inline bool plan_bf16_image_call(unsigned input_width, unsigned rows, std::span<const Bf16RowProjection> projections,
                                  unsigned max_outputs, std::span<const std::uint16_t> image,
-                                 std::span<ImageRoute> routes) {
+                                 std::span<ImageRoute> routes, ImageSource source = ImageSource::pass) {
     if (!image.data() || projections.size() > kImageRouteMaxProjections || input_width == 0U ||
         input_width % 8U != 0U || image.size() / input_width < rows ||
         reinterpret_cast<std::uintptr_t>(image.data()) % 16U != 0U)
@@ -515,11 +541,17 @@ inline bool plan_bf16_image_call(unsigned input_width, unsigned rows, std::span<
             return path(group) != Bf16RowsPath::refused;
         }))
         return false;
-    return plan_image_routes<kGroupMax>(kImageRoutePolicy, input_width, rows, projections, max_outputs, routes,
-        [&](std::span<const Bf16RowProjection> group) { return path(group) == Bf16RowsPath::wmma; },
-        [&](const Bf16RowProjection& projection) {
-            return admits_bf16_image_projections(input_width, rows, {&projection, 1U}, max_outputs);
-        });
+    const auto wmma_group = [&](std::span<const Bf16RowProjection> group) { return path(group) == Bf16RowsPath::wmma; };
+    const auto image_tile = [&](const Bf16RowProjection& projection) {
+        return admits_bf16_image_projections(input_width, rows, {&projection, 1U}, max_outputs);
+    };
+    if (plan_image_routes<kGroupMax>(kImageRoutePolicy, input_width, rows, projections, max_outputs, routes,
+                                     wmma_group, image_tile))
+        return true;
+    // The measured plan keeps the FP32 rows: the switch takes the K32 image tile at this height instead.
+    return image_tile_all_rows_enabled() &&
+           plan_image_tile_routes<kGroupMax>(source, kImageTileMinRows, kImageTilePassColumns, input_width, rows,
+                                             projections, routes, wmma_group, image_tile);
 }
 
 // The image (rows x input_width u16) is written before the first projection launch and read by the last one: its bytes
@@ -673,7 +705,8 @@ inline Bf16ImageCallPlan plan_bf16_rows_from_image(unsigned input_width, unsigne
     const int device = image_routes_current_device();
     if (device < 0 || !image_routes_device_qualified() ||
         !image_routes_order_free(nullptr, input_width, rows, projections) ||
-        !detail::plan_bf16_image_call(input_width, rows, projections, max_outputs, image, routes) ||
+        !detail::plan_bf16_image_call(input_width, rows, projections, max_outputs, image, routes,
+                                      ImageSource::producer) ||
         std::any_of(routes, routes + projections.size(),
                     [](ImageRoute route) { return route == ImageRoute::fp32_rows; }) ||
         !detail::bf16_image_disjoint(nullptr, input_width, rows, projections, image.data()))

@@ -139,6 +139,17 @@ bool nvfp4_pretile() {
                     const auto b = stage.take_fragment(j);
                     if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
                 }
+                // pretile_m128's split load: half h's K32 vector gives fragments 2h and 2h + 1 exactly.
+                for (unsigned half = 0U; half < 2U; ++half) {
+                    auto split = candidate.load_tile64_half(column, k, half);
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const auto b = split.take_fragment(j);
+                        if (j / 2U != half) continue;
+                        const unsigned logical = Wide ? pretile::wide_logical_column(column, outputs, Paired) : column;
+                        const auto a = original.load_tile16(logical, k + j * 16U);
+                        if (a.scale_code != b.scale_code || !std::ranges::equal(a.codes, b.codes)) return false;
+                    }
+                }
             }
         }
     }

@@ -181,7 +181,15 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
     const unsigned weight_column = Interleaved && !Pretiled
         ? core::microscaled_pretile::wide_logical_column(physical_column, shape.N, paired || interleaved_gate_up)
         : physical_column;
-    auto ready = weights.load_tile64(weight_column, 0U);
+    // A split half decodes only K16 fragments 2 split_half and 2 split_half + 1 of each K64 run: it loads only that
+    // K32 vector (the same bytes; the other half loads the other vector), not the whole run twice per CTA.
+    const auto load_run = [&](unsigned k) {
+        if constexpr (split && requires { weights.load_tile64_half(weight_column, k, split_half); })
+            return weights.load_tile64_half(weight_column, k, split_half);
+        else
+            return weights.load_tile64(weight_column, k);
+    };
+    auto ready = load_run(0U);
     ops::Acc acc0[RowTiles]{}, acc1[RowTiles]{};
     if constexpr (split) {
         // Single-buffered A and decoded-B stages (128 x 9 x 16 + 4 x 4 x 32 x 32 = 34,816 B): the first barrier
@@ -190,7 +198,7 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
             auto current = ready;
             if (stage_k + kRegisterDecodeStageK < shape.K)
-                ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+                ready = load_run(stage_k + kRegisterDecodeStageK);
 #pragma unroll
             for (unsigned m = 0; m < RowTiles; ++m) {
                 if (m >= live_tiles) continue;

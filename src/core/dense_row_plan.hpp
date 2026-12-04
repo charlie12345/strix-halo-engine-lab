@@ -309,6 +309,40 @@ bool plan_image_routes(const ImageRoutePolicy& policy, unsigned input_width, uns
     return false;
 }
 
+// Where a call's operand image comes from: an image pass of the call itself (the routed entry: rows x K x 6 bytes
+// more traffic) or its producer, which stores the image itself (no pass to pay for).
+enum class ImageSource : unsigned char { pass, producer };
+
+// The K32 image tile at every height (placement only: the image tile stores the bits the FP32 tile stores for the rows
+// whose BF16 operand image it reads). For a call the measured plan (plan_image_routes) keeps on its FP32 rows: inside
+// each group group_admits accepts, every projection image_admits accepts takes ImageRoute::image, never the packed
+// schedule (its calibration is per height); the rest keep fp32_rows. Taken only from min_rows rows (the height from
+// which the incumbent runs the full 128-row tile, so the image tile has the incumbent's grid) and, for an image pass,
+// only with at least pass_columns image-routed columns (the pass costs rows x K x 6 bytes; the tile saves a share of
+// every whole tile's FP32-route time, both scaling with rows x K). Returns false, every route fp32_rows, otherwise.
+template <std::size_t GroupMax, class GroupAdmits, class ImageAdmits>
+bool plan_image_tile_routes(ImageSource source, unsigned min_rows, std::size_t pass_columns, unsigned input_width,
+                            unsigned rows, std::span<const Bf16RowProjection> projections, std::span<ImageRoute> routes,
+                            const GroupAdmits& group_admits, const ImageAdmits& image_admits) {
+    static_assert(GroupMax > 0);
+    if (routes.size() < projections.size()) return false;
+    std::fill_n(routes.begin(), projections.size(), ImageRoute::fp32_rows);
+    if (rows == 0U || rows < min_rows || input_width == 0U || projections.empty()) return false;
+    std::size_t columns = 0;
+    for (std::size_t first = 0; first < projections.size(); first += GroupMax) {
+        const auto group = projections.subspan(first, std::min(projections.size() - first, GroupMax));
+        if (!group_admits(group)) continue;
+        for (std::size_t p = first; p < first + group.size(); ++p) {
+            if (!image_admits(projections[p])) continue;
+            routes[p] = ImageRoute::image;
+            columns += projections[p].outputs;
+        }
+    }
+    if (columns != 0U && (source == ImageSource::producer || columns >= pass_columns)) return true;
+    std::fill_n(routes.begin(), projections.size(), ImageRoute::fp32_rows);
+    return false;
+}
+
 // A routed call launches its projections by route (every packed run, then image, then FP32 rows), not in the
 // incumbent's group order. That keeps the incumbent's bytes only while no projection writes a byte another projection
 // writes or reads: every output [rows][outputs] FP32 shares no byte with the FP32 input rows [rows][input_width], with

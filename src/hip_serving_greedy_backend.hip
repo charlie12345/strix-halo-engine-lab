@@ -525,7 +525,7 @@ void HipServingGreedyBackend::capture_greedy_prefix(std::span<const std::uint32_
     }
 }
 HipServingGreedyBackend::CohortKey HipServingGreedyBackend::cohort_key() const noexcept {
-    return {impl_->serial.execution_identity,impl_->resources.model_weights,&impl_->session,impl_->guard->device_index()};
+    return {impl_->serial.execution_identity,impl_->resources.model_weights,&impl_->session,impl_->guard->device_index(),&impl_->model};
 }
 HipServingCohortMember HipServingGreedyBackend::admit_cohort_target(const SerialGreedyTargetInput& target) {
     serving_require(!impl_->prefill,"serving native prefill cannot enter a tensor cohort");

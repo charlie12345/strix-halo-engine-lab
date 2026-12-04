@@ -7,8 +7,12 @@
 // 3. The switch parses once (0/1, else refusal); off keeps every predicate false.
 // 4. resolve_prompt_route on the capability route keeps the decode arithmetic (exact_v5), leaves the A8 items and the
 //    routed-expert union off and applies only the admitted EXACT organization; the qualified route is unchanged.
+// 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 #include "../apps/qwen_prompt_organization.hpp"
+#include "strix/known_window_geometry.hpp"
+#include "strix/shared_serving_geometry.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <string>
@@ -205,6 +209,40 @@ int main() try {
         expect(qualified.known_prefix_expert_union && qualified.q51_slot_parallel_down && qualified.batched_moe_activation &&
             qualified.numerical_profile == dense_a8_profile, "qualified route unchanged (union, A8 items, dense A8)");
         expect(q.arithmetic_fallback != "capability-exact-prompt", "qualified route has no capability fallback");
+    }
+
+    // 5. Served shared-expert cohort staging from the contract: Flash Next keeps the former literals (15360 bytes per
+    //    row, workspace at capacity x 5120, output at capacity x 10240, serial id h2560.m640); Qwen4 (2048, 512) gets its
+    //    own layout; a geometry outside Q8 blocks refuses.
+    {
+        const auto geometry_of = [](const ModelContract& m) {
+            return SharedServingGeometry{static_cast<std::uint32_t>(m.hidden_size),
+                static_cast<std::uint32_t>(m.shared_expert_intermediate_size)};
+        };
+        const auto fng = geometry_of(fn);
+        expect(fng == SharedServingGeometry{} && fng.admitted(), "Flash Next serving geometry is the default");
+        expect(fng.input_stride() == 5120U && fng.workspace_stride() == 5120U && fng.output_stride() == 5120U,
+            "Flash Next serving strides");
+        expect(fng.staging_bytes(2U) == 15360U * 2U && fng.staging_bytes(4U) == 15360U * 4U, "Flash Next staging bytes");
+        expect(fng.workspace_offset(4U) == 4U * 5120U && fng.output_offset(4U) == 4U * 10240U, "Flash Next staging offsets");
+        expect((fng.hidden + 255U) / 256U == 10U && (std::max(fng.output_bytes(), fng.workspace_bytes()) + 255U) / 256U == 20U,
+            "Flash Next gather/scatter grids");
+        KnownWindowGeometry fk; fk.hidden = fng.hidden; fk.shared_intermediate = fng.intermediate;
+        expect(fk.shared_base() == "hip.shared_expert.bf16.h2560.m640.r1.c1", "Flash Next serial shared id");
+
+        const auto qg = geometry_of(q4);
+        expect(qg.hidden == 2048U && qg.intermediate == 512U && qg.admitted(), "Qwen4 serving geometry from its contract");
+        expect(qg.input_stride() == 4096U && qg.workspace_stride() == 4096U && qg.output_stride() == 4096U &&
+            qg.staging_bytes(4U) == 12288U * 4U && qg.output_offset(2U) == 2U * 8192U, "Qwen4 staging layout");
+        KnownWindowGeometry qk; qk.hidden = qg.hidden; qk.shared_intermediate = qg.intermediate;
+        expect(qk.shared_base() == "hip.shared_expert.bf16.h2048.m512.r1.c1", "Qwen4 serial shared id");
+        expect(SharedServingGeometry{2560U, 600U}.workspace_stride() == 4864U, "workspace stride is 256-aligned");
+
+        bool refused_shape = false, refused_rows = false;
+        try { (void)SharedServingGeometry{2050U, 640U}.staging_bytes(2U); } catch (const std::invalid_argument&) { refused_shape = true; }
+        try { (void)qg.staging_bytes(3U); } catch (const std::invalid_argument&) { refused_rows = true; }
+        expect(refused_shape && !SharedServingGeometry{2050U, 640U}.admitted(), "non-Q8 geometry refuses");
+        expect(refused_rows, "cohort rows other than 2/4 refuse");
     }
 
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

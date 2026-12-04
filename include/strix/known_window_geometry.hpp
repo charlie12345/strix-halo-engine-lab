@@ -4,7 +4,8 @@
 // The window planner admits a rows variant when the serial kernel id and the manifest operands match this geometry;
 // the prompt capability (strix/qwen_lever_capability.hpp) reads the same values, so the two cannot drift.
 // The defaults are the Qwen3.8 Flash Next contract: every id prefix, operand shape and byte count below equals the
-// literal the planner used before this header (tests/known_window_geometry_tests.cpp checks them byte for byte).
+// literal the planner used before this header (tests/qwen_prompt_capability_tests.cpp section 1 checks them byte for
+// byte, with the Qwen4 values next to them).
 // The serial kernel ids embed these dimensions, so the window/plan identities (which hash the serial kernel plan) already
 // cover the geometry: storing it in a compiled window adds no identity input.
 

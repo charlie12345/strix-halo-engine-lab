@@ -3163,8 +3163,17 @@ static int run_decode_entry(
             }
             prefix_cache_reservation = strix::HipServingPrefixCache::requested_reservation_bytes(*prefix_cache_policy);
         }
-        const auto cohort_reservation = options.serving_tensor_cohort_rows == 1 ? 0U :
-            strix::HipServingCohort::requested_reservation_bytes(options.serving_tensor_cohort_rows);
+        // The cohort staging follows the model contract's shared geometry. A geometry the cohort does not admit keeps the
+        // per-request R1 path (receipt below) instead of refusing inside a step.
+        const strix::SharedServingGeometry cohort_geometry{static_cast<std::uint32_t>(model.hidden_size),
+            static_cast<std::uint32_t>(model.shared_expert_intermediate_size)};
+        const bool cohort_admitted = options.serving_tensor_cohort_rows != 1 && cohort_geometry.admitted() &&
+            model.hidden_size == cohort_geometry.hidden && model.shared_expert_intermediate_size == cohort_geometry.intermediate;
+        if (options.serving_tensor_cohort_rows != 1 && !cohort_admitted)
+            std::cerr << "serving tensor cohort: off (shared geometry h" << model.hidden_size << " m"
+                      << model.shared_expert_intermediate_size << " not admitted; per-request R1 rows)" << '\n';
+        const auto cohort_reservation = !cohort_admitted ? 0U :
+            strix::HipServingCohort::requested_reservation_bytes(options.serving_tensor_cohort_rows, cohort_geometry);
         const auto shared_bytes = checked_add(checked_add(checked_add(checked_add(shared_model_inventory.reservation_upper_bound_bytes,
             options.serving_headroom), prefix_cache_reservation), cohort_reservation),
             serving_prefill?serving_prefill->metadata_payload_bytes:0U);
@@ -3179,17 +3188,21 @@ static int run_decode_entry(
                 mapped.content_identity(), static_cast<std::uint32_t>(model.vocab_size));
         }
         std::shared_ptr<strix::HipServingCohort> cohort;
-        if (options.serving_tensor_cohort_rows != 1) {
+        if (cohort_admitted) {
             original_work_device->require_original();
             cohort = std::make_shared<strix::HipServingCohort>(model_owner, options.serving_tensor_cohort_rows,
                 [](strix::SerialGreedyStepBackend& target) -> strix::HipServingGreedyBackend* {
                     if (auto* observed = dynamic_cast<ObservedServingBackend*>(&target)) return observed->native_backend();
                     return dynamic_cast<strix::HipServingGreedyBackend*>(&target);
-                });
+                }, cohort_geometry);
+            std::cerr << "serving tensor cohort: rows=" << options.serving_tensor_cohort_rows << " shared h"
+                      << cohort_geometry.hidden << " m" << cohort_geometry.intermediate << " staging_bytes="
+                      << cohort_reservation << '\n';
         }
+        const std::uint32_t effective_cohort_rows = cohort ? options.serving_tensor_cohort_rows : 1U;
         strix::GreedyServingPolicy policy;
         policy.concurrency = options.serving_concurrency;
-        policy.tensor_cohort_rows = options.serving_tensor_cohort_rows;
+        policy.tensor_cohort_rows = effective_cohort_rows;
         if(serving_prefill) policy.prefill_chunk_rows=serving_prefill->rows;
         policy.max_retained_requests = prefixes.size();
         policy.reservation_budget_bytes = options.serving_memory_budget;

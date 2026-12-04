@@ -19,6 +19,7 @@
 #include "hip_dense_f16_tiled.hpp"
 #include "strix/hip_shared_serving_cohort.hpp"
 #include "strix/known_window_cohort.hpp"
+#include "strix/known_window_geometry.hpp"
 #include "strix/q8_projection_organization.hpp"
 #include "strix/shared_expert_rows_diagnostic_contract.hpp"
 #if defined(STRIX_BUILD_SHARED_EXPERT_ROWS_DIAGNOSTIC)
@@ -2595,11 +2596,17 @@ struct ServingSharedPointers {
 struct ServingSharedPrepared { KnownSharedR2Views views; ServingSharedPointers pointers; };
 ServingSharedPrepared prepare_serving_shared(std::span<const ExecutionDispatchContext> rows,
     const HipSharedExpertLauncherConfig& config,HipSharedServingStaging staging) {
-    if ((rows.size()!=2U && rows.size()!=4U) || rows.size()>staging.capacity_rows ||
-        config.hidden_size!=2560U || config.intermediate_size!=640U || config.activation!=HipActivationStorage::bf16 ||
+    // Dimensions are the retained model's contract (staging.geometry); Flash Next (2560, 640) keeps the former literals.
+    const auto& g=staging.geometry;
+    if ((rows.size()!=2U && rows.size()!=4U) || rows.size()>staging.capacity_rows || !g.admitted() ||
+        config.hidden_size!=g.hidden || config.intermediate_size!=g.intermediate || config.activation!=HipActivationStorage::bf16 ||
         !staging.address || staging.address%256U || !staging.allocation_generation ||
-        staging.bytes!=hip_shared_serving_staging_bytes(staging.capacity_rows) || staging.bytes>UINTPTR_MAX-staging.address)
-        throw std::invalid_argument("shared serving cohort has invalid canonical rows or staging");
+        staging.bytes!=hip_shared_serving_staging_bytes(staging.capacity_rows,g) || staging.bytes>UINTPTR_MAX-staging.address)
+        throw std::invalid_argument("shared serving cohort has invalid rows, geometry or staging");
+    require_known_shared_a8(rows.size(),config);
+    KnownWindowGeometry serial_geometry;
+    serial_geometry.hidden=g.hidden; serial_geometry.shared_intermediate=g.intermediate;
+    const std::string serial_base=serial_geometry.shared_base();
     ServingSharedPrepared result;
     const auto range=[](KnownSharedSpan v) {
         if(!v.address || !v.bytes || v.bytes>UINTPTR_MAX-v.address)
@@ -2617,7 +2624,7 @@ ServingSharedPrepared prepare_serving_shared(std::span<const ExecutionDispatchCo
             !context.resources->model_weights->model_content_identity.valid() ||
             context.resources->model_weights->model_content_identity!=first.resources->model_weights->model_content_identity)
             throw std::invalid_argument("shared serving cohort original C1 step or model differs");
-        constexpr std::string_view base="hip.shared_expert.bf16.h2560.m640.r1.c1";
+        const std::string_view base=serial_base; // e.g. hip.shared_expert.bf16.h2560.m640.r1.c1 for Flash Next
         const auto actual=*context.kernel_id;
         const bool exact=config.prefetch_q8 ? actual.size()==base.size()+shared_expert_prefetch::kernel_suffix.size() &&
             actual.starts_with(base) && actual.ends_with(shared_expert_prefetch::kernel_suffix) : actual==base;
@@ -2631,8 +2638,8 @@ ServingSharedPrepared prepare_serving_shared(std::span<const ExecutionDispatchCo
                 t.manifest->absolute_offset%16U)
                 throw std::invalid_argument("shared serving cohort requires aligned Q8 matrices and F32 scalar");
             const auto& dims=t.manifest->dimensions;
-            const auto width=i==2U?640U:2560U;
-            const auto outputs=i==3U?1U:(i==2U?2560U:640U);
+            const auto width=i==2U?g.intermediate:g.hidden;
+            const auto outputs=i==3U?1U:(i==2U?g.hidden:g.intermediate);
             if(t.manifest->layer!=context.layer || dims.empty() || dims[0]!=width ||
                 (i==3U ? !(dims.size()==1U || (dims.size()==2U && dims[1]==1U)) : !(dims.size()==2U && dims[1]==outputs)) ||
                 t.manifest->byte_size<required_weight_bytes(weight_kind(t.manifest->ggml_type),width,outputs))
@@ -2665,26 +2672,29 @@ ServingSharedPrepared prepare_serving_shared(std::span<const ExecutionDispatchCo
             throw std::invalid_argument("shared serving cohort writable owners alias");
     }
     auto& view=result.views;
-    view.shape={2560U,640U,static_cast<std::uint32_t>(rows.size()),5120U,5120U,5120U};
-    view.input={staging.address,rows.size()*5120U};
-    view.workspace={staging.address+staging.capacity_rows*5120ULL,rows.size()*5120U};
-    view.output={staging.address+staging.capacity_rows*10240ULL,rows.size()*5120U};
+    // Flash Next: strides 5120/5120/5120, workspace at capacity*5120, output at capacity*10240 (the former literals).
+    view.shape={g.hidden,g.intermediate,static_cast<std::uint32_t>(rows.size()),g.input_stride(),g.output_stride(),g.workspace_stride()};
+    view.input={staging.address,rows.size()*g.input_stride()};
+    view.workspace={staging.address+g.workspace_offset(staging.capacity_rows),rows.size()*g.workspace_stride()};
+    view.output={staging.address+g.output_offset(staging.capacity_rows),rows.size()*g.output_stride()};
     view.weights={{weights[0].address,weights[0].bytes},{weights[1].address,weights[1].bytes},
         {weights[2].address,weights[2].bytes},{weights[3].address,weights[3].bytes}};
     return result;
 }
-__global__ void serving_shared_gather(ServingSharedPointers pointers,std::uint16_t* packed) {
+// Pure copies: hidden BF16 features per row in, output (2 x hidden bytes) and gate|up workspace (8 x intermediate bytes)
+// per row out, packed rows at the staging strides.
+__global__ void serving_shared_gather(ServingSharedPointers pointers,std::uint16_t* packed,std::uint32_t hidden,
+    std::uint32_t input_stride_elements) {
     const auto feature=static_cast<std::uint32_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     const auto row=static_cast<std::uint32_t>(blockIdx.y);
-    if(feature<2560U) packed[row*2560U+feature]=reinterpret_cast<const std::uint16_t*>(pointers.input[row])[feature];
+    if(feature<hidden) packed[row*input_stride_elements+feature]=reinterpret_cast<const std::uint16_t*>(pointers.input[row])[feature];
 }
-__global__ void serving_shared_scatter(ServingSharedPointers pointers,const unsigned char* output,const unsigned char* work) {
+__global__ void serving_shared_scatter(ServingSharedPointers pointers,const unsigned char* output,const unsigned char* work,
+    std::uint32_t output_bytes,std::uint32_t output_stride,std::uint32_t work_bytes,std::uint32_t work_stride) {
     const auto byte=static_cast<std::uint32_t>(blockIdx.x)*blockDim.x+threadIdx.x;
     const auto row=static_cast<std::uint32_t>(blockIdx.y);
-    if(byte<5120U) {
-        reinterpret_cast<unsigned char*>(pointers.output[row])[byte]=output[row*5120U+byte];
-        reinterpret_cast<unsigned char*>(pointers.workspace[row])[byte]=work[row*5120U+byte];
-    }
+    if(byte<output_bytes) reinterpret_cast<unsigned char*>(pointers.output[row])[byte]=output[row*output_stride+byte];
+    if(byte<work_bytes) reinterpret_cast<unsigned char*>(pointers.workspace[row])[byte]=work[row*work_stride+byte];
 }
 } // namespace
 void shared_expert_serving_cohort_preflight(std::span<const ExecutionDispatchContext> rows,
@@ -2698,14 +2708,19 @@ void shared_expert_serving_cohort_launch(std::span<const ExecutionDispatchContex
     const auto* scope=current_hip_launch_context();
     if(scope->deferred_moe_status.arena_base) throw std::invalid_argument("shared serving cohort cannot publish a request D1 record");
     check_hip(hipPeekAtLastError(),"shared serving cohort stale error");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, serving_shared_gather,dim3(10U,static_cast<unsigned>(rows.size())),dim3(256),0,stream,
-        prepared.pointers,reinterpret_cast<std::uint16_t*>(prepared.views.input.address));
+    const auto& g=staging.geometry; // admitted by prepare_serving_shared: every count below fits 32 bits
+    const auto out_bytes=static_cast<std::uint32_t>(g.output_bytes()),work_bytes=static_cast<std::uint32_t>(g.workspace_bytes());
+    const auto copy_blocks=(std::max(out_bytes,work_bytes)+255U)/256U; // Flash Next: gather 10, scatter 20 (former grids)
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, serving_shared_gather,dim3((g.hidden+255U)/256U,static_cast<unsigned>(rows.size())),dim3(256),0,stream,
+        prepared.pointers,reinterpret_cast<std::uint16_t*>(prepared.views.input.address),g.hidden,
+        static_cast<std::uint32_t>(g.input_stride()/2U));
     check_hip(hipGetLastError(),"shared serving input gather");
     if(rows.size()==2U) known_shared_rows_enqueue<2U>(prepared.views,stream,config);
     else known_shared_rows_enqueue<4U>(prepared.views,stream,config);
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, serving_shared_scatter,dim3(20U,static_cast<unsigned>(rows.size())),dim3(256),0,stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, serving_shared_scatter,dim3(copy_blocks,static_cast<unsigned>(rows.size())),dim3(256),0,stream,
         prepared.pointers,reinterpret_cast<const unsigned char*>(prepared.views.output.address),
-        reinterpret_cast<const unsigned char*>(prepared.views.workspace.address));
+        reinterpret_cast<const unsigned char*>(prepared.views.workspace.address),out_bytes,
+        static_cast<std::uint32_t>(g.output_stride()),work_bytes,static_cast<std::uint32_t>(g.workspace_stride()));
     check_hip(hipGetLastError(),"shared serving output/workspace scatter");
 }
 } // namespace strix

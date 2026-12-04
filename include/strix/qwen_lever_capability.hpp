@@ -436,6 +436,11 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         detail::require(envelope, "contract outside the row-kernel envelope");
         detail::require(decode.hyper_parallel && decode.hyper_typed && decode.hyper_q8_output,
             "decode typed Q8 hyper-connection chain not admitted");
+        // The batched HC rows kernels (hip_hyper_mix_launcher.hip rows_*) read an F32 injection only; a Q8_0 injection
+        // (hc-q8-inject, Qwen4 packs) keeps the single-row HC path inside the window.
+        for (const auto& t : manifest.tensors)
+            detail::require(!((!t.layer || *t.layer < model.hidden_layers) && detail::hc_tensor(t.name, "inject") &&
+                t.ggml_type != 0U), t.name + ": HC rows need an F32 injection");
     }, p.first_missing, "hyper-rows");
     p.head_rows = detail::admits([&] {
         detail::require(decode.lm_head_q8, "decode virtual Q8 head not admitted");

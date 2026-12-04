@@ -9,6 +9,7 @@
 //   4. One of two requests finishes: the survivor starts speculating; ids equal solo.
 //   5. Cancellation while speculating: the request ends cancelled at a step boundary, no window left open, the lane
 //      released.
+#include "strix/device_allocation_error.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -17,6 +18,7 @@
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/serve/speculation_grant.hpp"
 #include "strix/session/staged_commit_counters.hpp"
 #include "strix/spec/arm_selector.hpp"
@@ -44,6 +46,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace strix::serve;
@@ -177,7 +180,9 @@ public:
     bool lazy_residency = false;
     std::uint32_t backed_limit = UINT32_MAX;  // lanes at or above it never fit (lazy preparation refuses them)
     unsigned settles = 0U;
-    unsigned fail_verifies = 0U;        // the next N verifies throw a runtime error
+    unsigned fail_verifies = 0U;        // the next N verifies throw a device allocation refusal (out of memory)
+    bool fail_verify_runtime = false;   // the next verify throws a generic runtime error (not a memory refusal)
+    bool fail_verify_logic = false;     // the next verify throws a contract error (std::logic_error)
     unsigned background_settles = 0U;   // settle_background_lanes calls
     std::uint32_t settle_background_lanes() override {
         ++background_settles;
@@ -301,8 +306,10 @@ public:
         }
         if (fail_verifies != 0U) {
             --fail_verifies;
-            throw std::runtime_error("injected verify failure");
+            throw strix::DeviceAllocationError("injected verify failure: out of memory", 2);
         }
+        if (std::exchange(fail_verify_runtime, false)) throw std::runtime_error("injected verify runtime failure");
+        if (std::exchange(fail_verify_logic, false)) throw std::logic_error("injected verify contract failure");
         if (fail_next_verify) {
             fail_next_verify = false;
             throw std::runtime_error("injected verify failure");
@@ -2953,7 +2960,7 @@ void test_failure_requeue() {
         engine.lazy_residency = true;
         CohortDecoder decoder(engine, batch_config(4U));
         check(decoder.failure_requeue_limit() == 2U, "lazy lanes requeue failed passes by default (limit 2)");
-        engine.fail_next_verify = true;
+        engine.fail_verifies = 1U;
         decoder.submit(a);
         decoder.submit(b);
         decoder.run();
@@ -2995,7 +3002,7 @@ void test_failure_requeue() {
         auto config = batch_config(4U);
         config.failure_requeue_limit = 2U;
         CohortDecoder on(opted, config);
-        opted.fail_next_verify = true;
+        opted.fail_verifies = 1U;
         on.submit(a);
         on.submit(b);
         on.run();
@@ -3006,6 +3013,49 @@ void test_failure_requeue() {
             check(result.error.empty() && result.ids == solo(result.id == 1U ? a : b),
                   "an eager requeued request completes with its solo IDs");
     }
+    {
+        // Only a memory refusal is retried: a generic runtime failure answers the client at once (no requeue, nothing
+        // left queued), with the lazy default limit.
+        SpecBackend engine(2, true, false);
+        engine.physical_rows = engine.mixed_rows = 12;
+        engine.lazy_residency = true;
+        CohortDecoder decoder(engine, batch_config(4U));
+        engine.fail_verify_runtime = true;
+        decoder.submit(a);
+        decoder.submit(b);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U && decoder.failure_requeues() == 0U, "a non-memory runtime failure is not requeued");
+        for (const auto& result : results)
+            check(result.error.find("injected verify runtime failure") != std::string::npos && result.ids.empty(),
+                  "a non-memory runtime failure answers the client with its error");
+        check(decoder.idle(), "a non-retryable failure leaves nothing queued");
+    }
+    {
+        // A contract error stays fatal: its lanes end with the error (never requeued into a dying decoder's queue).
+        SpecBackend engine(2, true, false);
+        engine.physical_rows = engine.mixed_rows = 12;
+        engine.lazy_residency = true;
+        CohortDecoder decoder(engine, batch_config(4U));
+        engine.fail_verify_logic = true;
+        decoder.submit(a);
+        decoder.submit(b);
+        bool thrown = false;
+        try {
+            decoder.run();
+        } catch (const std::logic_error&) {
+            thrown = true;
+        }
+        check(thrown && decoder.failure_requeues() == 0U, "a contract error is rethrown and never requeued");
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U, "both lanes of the failed pass end (none waits in the queue)");
+        for (const auto& result : results)
+            check(result.error.find("injected verify contract failure") != std::string::npos,
+                  "a contract error reaches the client");
+    }
+    check(retryable_failure(strix::DeviceAllocationError("x", 2)) && retryable_failure(ResidentKvCapacityError("x")) &&
+              !retryable_failure(std::runtime_error("x")) && !retryable_failure(std::logic_error("x")),
+          "retryable_failure: memory refusals only");
 }
 
 void test_joint_failure() {

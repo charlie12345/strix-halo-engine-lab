@@ -780,14 +780,21 @@ struct RollingPrefillCost {
     }
 };
 
+// The failure requeue's class (CohortConfig::failure_requeue_limit): true only for a memory refusal, i.e. a device
+// allocation the runtime refused (DeviceAllocationError) or a resident lane the memory budget refused
+// (ResidentKvCapacityError). A contract error (std::logic_error) and every other runtime failure are not retried: the
+// request ends with the error and the client receives it.
+[[nodiscard]] bool retryable_failure(const std::exception& ex) noexcept;
+
 struct CohortConfig {
     static MtpContextDraftConfig default_draft() {
         MtpContextDraftConfig c;
         c.copy_edit = true;
         return c;
     }
-    // Failure requeue: a lane whose backend pass fails (std::runtime_error, never a contract error) before it emitted
-    // any id goes back to the queue (its original order and submit time) instead of finishing with an error, at most
+    // Failure requeue: a lane whose backend pass fails with a memory refusal (retryable_failure: a device allocation
+    // the runtime refused, or a resident lane the memory budget refused; never a contract error or another runtime
+    // failure, which answer the client) before it emitted any id goes back to the queue (its original order and submit time) instead of finishing with an error, at most
     // this many times per request; it is recomputed from its first row like any admission (no delivered id is
     // replayed). nullopt = STRIX_SERVE_FAILURE_REQUEUE, else 2 on lazy resident lanes (a background allocator runs
     // beside the forwards) and 0 otherwise (the previous behaviour). Receipt strix-serve-requeue/v1 at construction.
@@ -1259,7 +1266,8 @@ private:
     [[nodiscard]] double timeline_now_ms();
     void finish(Lane& lane, std::string error = {});
     // Fails every lane of a failed backend pass, even when a release throws; rethrows the first such error once.
-    void fail_lanes(std::span<Lane* const> lanes, const std::string& error);
+    // A lane that emitted nothing is requeued instead (requeue_failed_lane) only when `retryable` (retryable_failure).
+    void fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable);
     // fail_lanes' retry branch: true when the lane went back to the queue (CohortConfig::failure_requeue_limit).
     [[nodiscard]] bool requeue_failed_lane(Lane& lane, const std::string& error);
     // CohortBackend::settle_background_lanes outside a startup trial; a runtime failure is logged and counts as none.

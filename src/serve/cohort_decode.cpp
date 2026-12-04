@@ -16,6 +16,7 @@
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/resident_lane_pool.hpp"
+#include "strix/serve/row_budget.hpp"
 #include "strix/session/staged_commit_counters.hpp"
 #include "strix/serve/speculation_grant.hpp"
 #include "strix/serve/speculative_replay.hpp"
@@ -2333,12 +2334,18 @@ void CohortDecoder::admit() {
     }
 }
 
-void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, const std::string& error) {
+bool retryable_failure(const std::exception& ex) noexcept {
+    return dynamic_cast<const DeviceAllocationError*>(&ex) != nullptr ||
+           dynamic_cast<const ResidentKvCapacityError*>(&ex) != nullptr;
+}
+
+void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, const std::string& error, bool retryable) {
     std::exception_ptr release_error;
     for (Lane* lane : lanes) {
         try {
-            // A request that emitted nothing yet is retried from its first row (bounded); any other ends here.
-            if (requeue_failed_lane(*lane, error)) continue;
+            // A request that emitted nothing yet is retried from its first row (bounded) when its failure is a memory
+            // refusal; any other ends here and the client gets the error.
+            if (retryable && requeue_failed_lane(*lane, error)) continue;
             finish(*lane, error);  // frees the lane and returns its budget before the backend release
         } catch (...) {
             if (!release_error) release_error = std::current_exception();
@@ -3136,7 +3143,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         auto& failed = round.run;
         failed.clear();
         for (const auto i : indices) failed.push_back(lanes_[static_cast<std::size_t>(i)].get());
-        fail_lanes(failed, std::string("prefill: ") + ex.what());
+        fail_lanes(failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
     };
     if (group.size() > 1) {
         prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : burst_pass ? "burst-one-pass"
@@ -3365,7 +3372,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 auto& failed = round.run;
                 failed.clear();
                 for (const auto i : plan.decode_lanes) failed.push_back(lanes_[i].get());
-                const auto cleanup = [&] { fail_lanes(failed, std::string("decode weights: ") + ex.what()); };
+                const auto cleanup = [&] {
+                    fail_lanes(failed, std::string("decode weights: ") + ex.what(), retryable_failure(ex));
+                };
                 if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                     cleanup_keeping_contract_error(cleanup);
                     throw;
@@ -3849,7 +3858,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             wnd.grants.clear();
             const auto fail = [&] {
                 cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
             };
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                 cleanup_keeping_contract_error(fail);
@@ -4006,7 +4015,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         } catch (const std::exception& ex) {
             const auto fail = [&] {
                 std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
-                fail_lanes(rider_run, std::string("prefill: ") + ex.what());
+                fail_lanes(rider_run, std::string("prefill: ") + ex.what(), retryable_failure(ex));
                 for (auto& [l, error] : done) finish(*l, std::move(error));
                 done.clear();
             };
@@ -4713,7 +4722,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const double measured_draft_begin = draft_capture ? now_ms() : 0.0;
     if (batch_speculate) {
         const auto fail_drafts = [&](const std::exception& ex) {
-            fail_lanes(std::span<Lane* const>(run.data(), n), std::string("draft: ") + ex.what());
+            fail_lanes(std::span<Lane* const>(run.data(), n), std::string("draft: ") + ex.what(),
+                       retryable_failure(ex));
         };
         try {
             prepare_drafts();
@@ -4961,7 +4971,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         run.insert(run.end(), rider_run.begin(), rider_run.end());
         for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
         wnd.grants.clear();
-        fail_lanes(run, std::string(what) + ": " + ex.what());
+        fail_lanes(run, std::string(what) + ": " + ex.what(), retryable_failure(ex));
         // Lanes that already finished in this step's speculator pass are not in `run`: finish them as well.
         for (auto& [l, error] : done) finish(*l, std::move(error));
         done.clear();
@@ -5058,7 +5068,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             tokens.resize(window_base);
             top.assign(tokens.size(), 0U);
             device_prefixes = false;
-            fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+            fail_lanes(wnd.failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
             ++window_retried_;
             forward();
         }

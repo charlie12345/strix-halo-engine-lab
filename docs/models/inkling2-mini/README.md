@@ -199,6 +199,10 @@ can keep the pack for the requests that match its band. `STRIX_INK_LOWBIT_HEAD=0
 The TURBO IU4 prefill band applies on gfx1151 and uses the BF16 tile outside the band.
 `STRIX_INK_MOE_W4A4=0` disables it. The checkpoint's NVFP4/MXFP8 expert storage is available
 in every tier. Native NVFP4 expert compute and calibrated TURBO decode remain explicit.
+On CUDA, decode and verify expert projections of 1 to 16 rows use the narrow r16 tile with chunked scales in
+every tier; it gives the same bits as the decode body. `STRIX_MOE_CUDA_NARROW=0` restores the decode body.
+On CUDA TURBO, block-scaled NVFP4/MXFP8 expert decode is the default; `STRIX_INK_MOE_BLOCK_SCALED_DECODE=0`
+disables it.
 The HIP controller fuses eligible decode, verify and cohort calls of 1–16 rows in every tier.
 `STRIX_RESIDUAL_CONTROLLER_FUSED=0` restores the separate launches. Prepared attention round
 folding and the shared multirow expert union are on in every HIP tier where admitted.

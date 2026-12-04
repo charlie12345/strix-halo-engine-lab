@@ -42,16 +42,15 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
-inline unsigned lane_key_splits(unsigned position, unsigned window, unsigned fixed_chunk = 0U) {
-    return small_row_key_splits(position, 1U, window, fixed_chunk);
+inline unsigned lane_key_splits(unsigned position, unsigned window) {
+    return small_row_key_splits(position, 1U, window);
 }
 
 // Grid depth of one launch: the largest lane split count (lanes above their own count exit).
-inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window,
-                                    unsigned fixed_chunk = 0U) {
+inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window) {
     unsigned splits = 1U;
     for (const auto& lane : lanes) {
-        const unsigned s = lane_key_splits(lane.first_position, window, fixed_chunk);
+        const unsigned s = lane_key_splits(lane.first_position, window);
         splits = s > splits ? s : splits;
     }
     return splits;

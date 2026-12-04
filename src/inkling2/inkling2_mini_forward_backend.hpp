@@ -764,6 +764,16 @@ public:
     // on the admitted chunk or the pieces. Set once before any append; the command line keeps its one-row route.
     void keep_prefill_grouped() noexcept { grouped_prefill_ = !kBackendHip; }
     [[nodiscard]] bool prefill_grouped() const noexcept { return grouped_prefill_; }
+    // HIP fixed WMMA identity: prompt rows on the packed R1 form at every prefill chunk height
+    // (mini_resident_chunk_route fixed_prompt_rows); the flags and expert scratch are sized for max_rows_ packed rows
+    // only with packed cohort rows, which the route also requires.
+    [[nodiscard]] bool fixed_prompt_moe_rows() const noexcept {
+#if defined(__HIPCC__)
+        return dense_policy_.hip_fixed_wmma() && cohort_rows_;
+#else
+        return false;
+#endif
+    }
     // The rotated integer prefill class is selected (images built and on): prompt rows then run a lossy class.
     [[nodiscard]] bool prefill_iu4_selected() const noexcept {
 #if defined(__HIPCC__)
@@ -1508,7 +1518,17 @@ private:
         if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;
 #endif
         route_ = mini_integer_chunk_route(kind, rows, packed_decode_, grouped_low_bit, cohort_rows_, grouped_prefill_,
-                                          integer_ && integer_->moe_active(integer_kind_));
+                                          integer_ && integer_->moe_active(integer_kind_), fixed_prompt_moe_rows());
+#if defined(__HIPCC__)
+        if (kind == MiniAppendKind::prefill && fixed_prompt_moe_rows()) {
+            static const bool receipt = [] {
+                std::fprintf(stderr, "strix-fixed-prompt-moe/v1 prompt_rows=r1-rows identity=%s\n",
+                             serve::ResidentDensePolicy::hip_candidate_identity);
+                return true;
+            }();
+            (void)receipt;
+        }
+#endif
         chunk_kind_ = kind;
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;

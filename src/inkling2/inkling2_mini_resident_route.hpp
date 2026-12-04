@@ -210,10 +210,18 @@ constexpr bool mini_w4a4_rows(bool w4a4_bound, MiniAppendKind kind) {
 // admitted chunk or the pieces cut it (RTX q34: a one-row chunk on the packed body after 128 or 2048 rows changed the
 // scores, KV and the next steps; remainders of 16 or more rows on the grouped tile were equal). The command line keeps
 // its one-row route (its EXACT bits at a one-token prompt and at 1 mod chunk remainders are unchanged).
+//
+// `fixed_prompt_rows` (HIP fixed WMMA identity, STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE=1, with packed cohort rows): every
+// prefill row runs the packed one-row R1 form at any chunk height. Otherwise a HIP prompt row takes R1 in a one-row
+// prefill chunk and the grouped prefill tile (whose schedule follows the chunk height) in a taller one, so the prompt
+// piece heights the scheduler cut (timing at C8) chose the row's MoE bits, its KV and the request's ids. Decode and
+// verify rows already keep R1 under the identity (ResidentDensePolicy::hip_grouped_expert_decode). Off: unchanged.
 constexpr MiniResidentRoute mini_resident_chunk_route(MiniAppendKind kind, unsigned rows, bool packed_decode,
                                                       bool w4a4_bound, bool cohort_rows = false,
-                                                      bool grouped_prefill = false) {
+                                                      bool grouped_prefill = false, bool fixed_prompt_rows = false) {
     const bool grouped_row = mini_w4a4_rows(w4a4_bound, kind) || (grouped_prefill && kind == MiniAppendKind::prefill);
+    if (fixed_prompt_rows && kind == MiniAppendKind::prefill && packed_decode && cohort_rows && !grouped_row && rows != 0U)
+        return {rows, true, false};
     return mini_resident_route(kind, rows, packed_decode && !grouped_row, false, cohort_rows);
 }
 

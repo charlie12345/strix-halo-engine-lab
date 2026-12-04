@@ -71,18 +71,23 @@
             const auto& kv = group.state.kv;
             return MiniHipAttentionCache{kv.keys, kv.values, zero_padding_.data(), kv.slots, kv.wrapped};
         };
+        // Fixed identity (attention-partition-fixed/v2): prompt rows keep one pass; generated rows ask for >= 2 splits,
+        // which binds them to the lane kernels with their own-row partition (try_launch_prepared_fixed_rows).
         const auto key_splits = [&](const auto& window) {
             if (fixed_chunk != 0U && chunk_kind_ == MiniAppendKind::prefill) return 1U;
-            return attn_core::dense::small_row_key_splits(
+            const auto splits = attn_core::dense::small_row_key_splits(
                 window.first_position, window.count, mini_prepared_gqa_window(visit), fixed_chunk);
+            return fixed_chunk != 0U && window.count <= attn_core::dense::kKeySplitMaxRows && splits < 2U ? 2U : splits;
         };
         const auto workspace = [&](unsigned splits) {
             return splits > 1U || step ? attention_partials_.span() : std::span<float>{};
         };
         namespace dense = attn_core::dense;
         const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
-        // Fixed identity (attention-partition-fixed/v1): generated rows take one kernel form (prepared flash, absolute
-        // key chunks) at every width: no packed WMMA decode, no shared-KV cohort kernel; prompt rows keep one pass.
+        // Fixed identity: generated rows take one kernel form at every width (packed decode flash, own-row partition):
+        // no packed WMMA decode (its crossover and panels follow the neighbouring rows). The shared-KV and paged cohort
+        // launchers run that same packed kernel, so they stay bound while packed decode is on (the default).
+        const bool fixed_packed = fixed_chunk == 0U || dense::packed_hip_decode_attention_enabled();
         const auto attention_wmma = fixed_chunk != 0U
             ? decltype(hip_attention_wmma_.for_decode(false, false)){}
             : hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill, cohort && cohort->independent_queries);
@@ -95,7 +100,7 @@
             return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
-            return share_decode_kv_ && fixed_chunk == 0U && host_attention_positions() && route_.attention_rows == 1U &&
+            return share_decode_kv_ && fixed_packed && host_attention_positions() && route_.attention_rows == 1U &&
                    group.chunk.rows > 1U && group.chunk.rows <= dense::kMaxCohortDecodeRows;
         };
         // Admit every lane before any preparation writes.
@@ -110,7 +115,7 @@
             if (group.kv_pages) {
                 const auto& kv = group.state.kv;
                 const auto window = mini_prepared_gqa_window(visit);
-                if (!host_attention_positions() || route_.attention_rows != 1U ||
+                if (!fixed_packed || !host_attention_positions() || route_.attention_rows != 1U ||
                     !valid_mini_hip_attention_rows(visit, attention) || attention.count == 0U ||
                     attention.count > dense::kMaxCohortDecodeRows ||
                     kv.wrapped || !dense::valid_prepared_bf16_pages({kv.keys, kv.values, *group.kv_pages},

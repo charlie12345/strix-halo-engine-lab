@@ -290,10 +290,12 @@ inline MiniServeCohort make_mini_device_cohort(
             // Allocates the STRIX_HIP_BF16_FIXED_TRACE buffers before any capture; one receipt line.
             if (dense_policy.hip_fixed_wmma()) {
                 core::fixed_trace::bf16_fixed_trace_receipt(std::cerr);
-                // Generated rows read absolute key chunks sized by the served context only (never rows / lanes / live
-                // width): the attention half of the fixed identity, set before any capture.
-                const auto partition_keys = attn_core::dense::configure_fixed_identity_partition(static_cast<unsigned>(opt.context));
-                std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v1 chunk_keys=" << partition_keys
+                // Generated rows run the lane kernels with their own-row decode partition (never a function of rows,
+                // lanes or live width): the attention half of the fixed identity, set before any capture.
+                const auto partition_keys = attn_core::dense::configure_fixed_identity_partition();
+                std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v2 form=own-row-lanes"
+                          << " chunk_keys=" << partition_keys << " packed="
+                          << (attn_core::dense::packed_hip_decode_attention_enabled() ? "on" : "off")
                           << " context=" << opt.context << '\n';
             }
 #endif

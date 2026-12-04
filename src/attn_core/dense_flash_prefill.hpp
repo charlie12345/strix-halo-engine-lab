@@ -267,17 +267,6 @@ __device__ __forceinline__ void flash_body(typename P::Args a, float* ws, unsign
             kt_begin = plan.chunk_begin(blockIdx.z) & ~15U;
             kt_end = (plan.chunk_end(blockIdx.z) + 15U) & ~15U;
         }
-    } else if constexpr (requires { a.fixed_chunk_keys; }) {
-        // Fixed identity (attention-partition-fixed/v1): split z = absolute chunk first_chunk + z of the configured
-        // size over the call's union; a row's chunks and their ascending merge do not depend on the call's rows.
-        // Only a grid that covers the plan binds it (a caller sized by another rule keeps the block share form).
-        if (a.fixed_chunk_keys != 0U && splits > 1U) {
-            const auto plan = attn_split::fixed_split_interval(window_lo(p0, window), p0 + rows - 1U, a.fixed_chunk_keys);
-            if (splits >= plan.splits) {
-                kt_begin = plan.chunk_begin(blockIdx.z) & ~15U;
-                kt_end = blockIdx.z < plan.splits ? (plan.chunk_end(blockIdx.z) + 15U) & ~15U : kt_begin;
-            }
-        }
     }
     bool write_partial = single_query || splits > 1U;
     const unsigned split_index = DenseFarNear<P> ? (FarOnly ? 0U : 1U) : blockIdx.z;

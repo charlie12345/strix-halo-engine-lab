@@ -212,7 +212,7 @@
 {"src/minimax/moe/mmx_moe.hip", 0x834ee3789031c4dcULL},
 {"src/minimax/moe/mmx_moe.hpp", 0xb9d08456ae07920cULL},
 {"src/minimax/moe/mmx_moe_traits.hpp", 0x8dc548751f4e9c34ULL},
-{"src/minimax/moe/mmx_prefill.hip", 0x3753cc2caaaea8dcULL},
+{"src/minimax/moe/mmx_prefill.hip", 0xad685bffd36aea75ULL},
 {"src/minimax/moe/mmx_prefill.hpp", 0xfb26e5783f1620beULL},
 {"src/minimax/moe/mmx_prefill_core.hpp", 0xc003bbe30f363f44ULL},
 {"src/minimax/moe/mmx_prefill_iu4.inc", 0xdb25d34a9233aff9ULL},

@@ -252,12 +252,11 @@ Qwen guarded wave reductions can use exact DPP/permlanex16 exchanges (build-time
 <a id="gemma4-exl3-shared-hadamard"></a>
 ## Gemma 4 shared EXL3 Hadamard
 
-Configure a HIP device build with `-DSTRIX_GEMMA4_EXL3_SHARED_HADAMARD=ON` to test the
-observer trait in `src/core/hadamard.hpp`. The Gemma 4 adapter flags each non-finite result and
-keeps the existing rounding boundary at the FP16 conversion. The build option defaults to
-`OFF` for all profiles. Device qualification requires the EXL3 checks and byte-identical tokens
-and logits on the same EXL3 pack. Performance is unmeasured. Use separate state and cache
-directories for the qualification builds.
+The Gemma 4 EXL3 device transform always uses `core::hadamard128` of `src/core/hadamard.hpp` with an
+observer that flags each non-finite result; the rounding boundary stays at the FP16 conversion. The private copy and
+its build option `STRIX_GEMMA4_EXL3_SHARED_HADAMARD` are gone: the copy ran the same butterflies in the same order,
+the same scale (`hscale` rounds to `0x1.6a09e6p-4f`) and the same flags, so the arithmetic is unchanged. No speed
+change is claimed. Device check: `strix-gemma4-exl3-check` and token ids equal to the previous build on one EXL3 pack.
 
 <a id="qwen-qsa-shared-eager"></a>
 ## Qwen Flash Next shared eager QSA score and output
@@ -3326,7 +3325,7 @@ alone is refused before anything is evicted. Unnamed requests are unchanged. The
 
 ### Prefix reuse for unnamed requests (draft, opt-in)
 
-**Engine:** `minimax` (`strix-minimax-serve`). **Control:** `STRIX_MM_SERVE_PREFIX`. **Default:** off.
+**Engine:** `minimax` (`strix-minimax-serve`). **Control:** `STRIX_MM_SERVE_PREFIX`. **Default:** on for the cohort route (only `0` turns it off, `serve_runtime.cpp` `cohort_prefix_requested`); off on the one-slot private lead (exactly `1` turns it on). This section describes the private lead.
 
 A request without a `session` id whose prompt shares at least one whole prefill group of leading
 tokens with the tokens still resident in a free slot starts in that slot and prefills only the rest: the lead keeps
@@ -3726,7 +3725,7 @@ Each decode cycle's committed drafter-context rows are staged and appended in on
 
 Upload each prefill MoE call's item tables from a ring of pinned slots with per-slot events, so the host does not wait for the previous upload before planning the next call.
 
-- **Preconditions:** One engine per process driven by a single host thread (the ring is process-wide); qualified in the rank app only, so serve keeps it off.
+- **Preconditions:** The ring is process-wide; one mutex makes reserve -> fill -> copy -> record (and cleanup) one transaction per host thread, as in the dense item staging ring. Qualified in the rank app; serve keeps it off until its served token-id check passes.
 - **Automatic selection:** The rank app supplies 1 when unset and `STRIX_MM_BASELINE` is not 1; explicit values win.
 - **Fallback notice:** None.
 - **Exactness evidence:** Exact: identical table bytes; prefill state, final rows and tokens identical on both ranks at 1K and 8K (in-process A/B/A and fresh-process B A B A).
@@ -5425,7 +5424,7 @@ over to batched plain steps.
 
 ### Server MTP for sampled requests
 
-**Engine:** `glm`. **Control:** `STRIX_GLM_SERVE_SAMPLED_MTP` = `0` | `coupled` | `rejection` (lever row `serve_sampled_mtp` of the pair profile table, resolved and admitted by the shared profile resolution for the command line and the server; receipt line `effective serve-sampled-mtp=`, route identities `glm-sampled-mtp-coupled-v1` / `glm-sampled-mtp-rejection-v1`; the rank command line decodes greedy and reports it inapplicable). **Default:** off (explicit opt-in under every profile; the pair gates of this tree are pending, see below).
+**Engine:** `glm`. **Control:** `STRIX_GLM_SERVE_SAMPLED_MTP` = `0` | `coupled` | `rejection` (lever row `serve_sampled_mtp` of the pair profile table, resolved and admitted by the shared profile resolution for the command line and the server; receipt line `effective serve-sampled-mtp=`, route identities `glm-sampled-mtp-coupled-v1` / `glm-sampled-mtp-rejection-v1`; the rank command line decodes greedy and reports it inapplicable). **Default:** `coupled` (builtin, `resolve_sampled_mtp` in `src/glm/load/glm_rank_defaults.hpp`; coupled keeps plain sampling's tokens); `rejection` is an explicit FAST / TURBO option; `0` turns it off.
 
 With the row set to `coupled`, a sampled request (`temperature > 0`, identity `sampling-v1`) in `strix-glm5-serve` decodes through
 the single-request MTP route instead of plain steps. After each verify, rank 1 sends its vocabulary half of every
@@ -5445,7 +5444,7 @@ off for those requests): exact in distribution, but the tokens of a seed then de
 refuse it at startup).
 
 - **Preconditions:** `strix-glm5-serve` with MTP on and sampling available (both ranks vote for it in the hello); one sampled request decoding (C1).
-- **Automatic selection:** none; batched MTP verify (G2) never takes a sampled request (with one decoding, the server uses batched plain steps).
+- **Automatic selection:** coupled when unset; batched MTP verify (G2) never takes a sampled request (with one decoding, the server uses batched plain steps).
 - **Fallback notice:** every sampled response carries `sampling_receipt`: its acceptance rule (`coupled` / `rejection`), drafted rows accepted and rejected (both zero when it decoded by plain steps) and drafts drawn from the drafter rows. The startup line `serve sampled-mtp=off|coupled|rejection` states the resolved route.
 - **Exactness evidence (this tree, host):** host fake pair: three sampled requests x 40 tokens equal plain sampling of the same seeds, with greedy drafts (T 0.5), with drafts drawn from the drafter rows (T 0.9), with a rejection forced at row 0 of every window (its token equals the draft), and beside a greedy request with G2 on; rejection completes with accepted and rejected rows (not token-compared by design). Shared tests: coupled windows equal plain sampling on both ranks with the accepted count agreed, a same-token rejection accepts no draft, cut windows send no extra rows, the follower refuses a row past the budget, rejection windows equal `decide_rows`, drafts picked across the pair equal the sampler's own draft. Pair gates of this tree (seeded tokens and committed-row logits / state against plain sampling, forced rejection, batch handover, prefix restore, stops; rejection through an acceptance / state oracle and a distribution gate): pending.
 - **Timing:** not measured on this tree; published with its pair gates.

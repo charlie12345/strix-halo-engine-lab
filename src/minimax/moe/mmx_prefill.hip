@@ -649,6 +649,9 @@ struct TableSlot {
 TableSlot g_table_slots[N_SLOTS];
 unsigned g_table_next = 0;
 int g_table_ring_override = -1;
+// reserve -> fill -> copy -> record, and cleanup: one transaction per host thread (as the dense staging ring), so
+// several sessions sharing the engine from their own threads never race on g_table_next or a pending slot.
+std::mutex g_table_mutex;
 bool table_ring_default() {
     static const bool on = [] {
         const char* e = std::getenv("STRIX_MM_PF_TABLE_RING");
@@ -1949,6 +1952,7 @@ void cleanup_prefill_table_ring() noexcept {
             std::abort();  // never free an in-flight source after a failed wait
         }
     };
+    std::lock_guard<std::mutex> staging(g_table_mutex);
     for (TableSlot& slot : g_table_slots) {
         if (slot.pending) checked(hipEventSynchronize(slot.copied));
         if (slot.host != nullptr) checked(hipHostFree(slot.host));
@@ -2139,7 +2143,10 @@ void enqueue_prefill_moe(const PrefillMoeView& v, void* workspace, std::size_t w
         for (unsigned c = 0; c < 8; ++c) items2.insert(items2.end(), v2i.fused[c].begin(), v2i.fused[c].end());
         for (unsigned c = 0; c < 8; ++c) items2.insert(items2.end(), v2i.dn[c].begin(), v2i.dn[c].end());
     }
-    TableSlot* slot = table_ring() ? &next_table_slot(v.rows, i4 && !v.i4_all ? kI4GroupTableBytes : 0U) : nullptr;
+    std::unique_lock<std::mutex> staging(g_table_mutex, std::defer_lock);
+    const bool ring = table_ring();
+    if (ring) staging.lock();
+    TableSlot* slot = ring ? &next_table_slot(v.rows, i4 && !v.i4_all ? kI4GroupTableBytes : 0U) : nullptr;
     if (slot != nullptr && p.off_xt > slot->capacity) throw std::runtime_error("minimax prefill moe: table bound exceeded");
     auto copy = [&](std::size_t offset, const void* source, std::size_t bytes, const char* label) {
         if (slot != nullptr) {
@@ -2172,6 +2179,7 @@ void enqueue_prefill_moe(const PrefillMoeView& v, void* workspace, std::size_t w
         if (hipStreamSynchronize(stream) != hipSuccess) std::abort();
         throw;
     }
+    if (staging.owns_lock()) staging.unlock();
     Tables t{};
     t.groups = reinterpret_cast<const PGroup*>(ws + p.off_groups);
     t.pair_row = reinterpret_cast<const std::uint32_t*>(ws + p.off_pair_row);

@@ -1139,8 +1139,10 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing) {
             } while (!expired() && trial.live() == width && std::ranges::any_of(trial.lanes_, [](const auto& lane) {
                 return lane && (lane->prompt_left() != 0U || lane->first_due);
             }));
-            for (std::uint32_t sweep = 0U; sweep < sweeps && !expired() && trial.live() == width; ++sweep) {
-                for (std::size_t i = 0U; i < arms.size() && !expired() && trial.live() == width; ++i) {
+            // A width is one stage and runs whole: the budget is read only before a width starts, so every
+            // published quote holds the same sweep count (no wall-clock-dependent partial quotes).
+            for (std::uint32_t sweep = 0U; sweep < sweeps && trial.live() == width; ++sweep) {
+                for (std::size_t i = 0U; i < arms.size() && trial.live() == width; ++i) {
                     const auto arm = sweep % 2U == 0U ? i : arms.size() - i - 1U;
                     probe.depth = arms[arm];
                     probe.sample = {};

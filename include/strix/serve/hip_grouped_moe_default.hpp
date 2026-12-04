@@ -178,6 +178,15 @@ struct HipGroupedMoeReceipt {
     return r.line();
 }
 
+// The grouped switch's load line, as every front end prints it (strix-serve HIP/CUDA, HIP command line), plus the
+// strix-decline/v1 record when the FAST default (or an explicit request) does not run.
+inline void report_hip_grouped_decision(const HipGroupedMoeDecision& decision, std::ostream& out) {
+    out << "strix-hip-moe-default identity=" << decision.identity << " decline=" << decision.decline << '\n';
+    if (!decision.decline.empty())
+        profile::record_decline({std::string{kHipWideGroupedSwitch}, "1", decision.identity,
+                                 profile::DeclineOrigin::load, {}, decision.decline}, out);
+}
+
 // The load-time receipt line of a grouped/pretile decision ("strix-hip-moe-default identity=..."); a declined default is
 // also recorded in the strix-decline/v1 form (process log, /v1/capabilities). `lever`: the switch the decision gates;
 // `requested`: what asked for it (the FAST column or the explicit setting text); `detail`: extra key=value fields.

@@ -1365,22 +1365,20 @@ void profile_parity() {
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
+                // FAST: the SP4 head alone (gate v2 FAST PASS); TURBO: SP4 attention + head.
                 const bool turbo = std::string_view(tier) == "turbo";
-                const bool gate = expected && turbo && c.extent.context >= 2286U && c.extent.context <= 8230U;
-                const auto* expected_policy = gate ? &strix::weight::kAttentionGateHeadSP4TPolicy
-                                                   : &strix::weight::kAttentionHeadSP4TPolicy;
-                require(options.qualify_decode_only == expected &&
-                            (options.qualify == expected_policy) == expected &&
+                const std::string column = turbo ? "sp4t-attn" : "sp4t";
+                const auto* arm = turbo ? &strix::weight::kAttentionHeadSP4TPolicy : &mini::kMiniSp4HeadPolicy;
+                require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&
                             (options.qualify == nullptr) == !expected,
-                        "the SP4 attention + head arm loads exactly in the measured decode band");
+                        "the tier's SP4 arm loads exactly in the measured decode band");
                 if (!c.hip) {
                     require(entry.lever && entry.lever->name == mini::kMiniCudaSp4 && entry.value == "0",
                             "CUDA has its own SP4 receipt and cannot take the HIP band");
                     continue;
                 }
-                const auto requested = turbo ? "sp4t-attn-gate" : "sp4t-attn";
                 if (std::string_view(tier) != "exact")
-                    require(entry.value == (gate ? "sp4t-attn-gate" : c.band ? "sp4t-attn" : "0"),
+                    require(entry.value == (c.band ? column : std::string("0")),
                             ("the decode regime's cell is the one the band row decides: " + std::string(tier) + " ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " -> " + entry.value + " |" + entry.ladder).c_str());
@@ -1394,11 +1392,11 @@ void profile_parity() {
                 require(decline.has_value() == strix::profile::entry_declined(entry),
                         "every declined SP4 head cell is a recorded decline");
                 if (std::string_view(tier) != "exact")
-                    require(decline.has_value() == (entry.value != requested),
+                    require(decline.has_value() == (entry.value != column),
                             "the SP4 head column declines exactly outside its decode band");
                 if (decline) {
-                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == requested &&
-                                decline->effective == entry.value && !decline->reason.empty() &&
+                    require(decline->origin == strix::profile::DeclineOrigin::load && decline->requested == column &&
+                                decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
                     const bool resident = c.device == "gfx1151" && c.extent.context >= (turbo ? 2286U : 175U);
@@ -1408,9 +1406,9 @@ void profile_parity() {
                             ("residency is decided over the extent, not by the extent's own regime: ctx " +
                              std::to_string(c.extent.context) + " lanes " + std::to_string(c.extent.lanes) + " dev " +
                              std::string(c.device) + " | " + decline->reason).c_str());
-                    require(strix::profile::decline_line(*decline).starts_with(
-                                std::string("strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=") + requested +
-                                " effective=" + entry.value + " origin=load regime=\"phase=decode"),
+                    require(strix::profile::decline_line(*decline).rfind(
+                                "strix-decline/v1 lever=inkling2-mini-lowbit-head@1 requested=" + column + " effective=0 "
+                                "origin=load regime=\"phase=decode", 0) == 0U,
                             "the decline prints its one strix-decline/v1 line");
                 }
                 strix::profile::Resolution receipt = cli.tier;
@@ -1886,6 +1884,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                                            "weight_storage plain.bf16@1 weight_status pending";
         // The weight plan line is the FAST plan; the other tiers run the same wiring with their own plan.
         if (tier_name != "fast") return;
+        if (out.str().find(expected) == std::string::npos) std::fprintf(stderr, "%s%s", out.str().c_str(), "\n");
         require(out.str().find(expected) != std::string::npos, "inspection weight plan differs from CLI plan");
         // The route line names the committed rows per regime (why the image stays BF16 on this backend).
         require(hip ? out.str().find(" weight_rows prefill=gate-only@gfx1151,decode=none") !=
@@ -2174,6 +2173,57 @@ void test_resident_screen_identity() {
     }
 }
 
+// Zero-flag served FAST on HIP: the options strix-serve hands to the HIP cohort carry no grouped MoE (the startup row
+// cannot match before the device is bound); the load-time binding with the bound device (mini_bind_hip_startup_device,
+// as make_mini_hip_cohort and the HIP command line call it) turns on the grouped MoE FAST default on gfx1151, keeps it
+// off on another device and in EXACT, and an explicit route/MoE override declines it with the strix-decline/v1 line.
+void served_zero_flag_grouped_moe(const char* root) {
+    for (const char* tier : {"fast", "turbo", "exact"}) {
+        sv::ServiceFactories factories;
+        std::optional<mini::MiniServeOptions> served;
+        mini::MiniServeBackends backends;
+        backends.hip = [&](const mini::MiniServeOptions& options) -> mini::MiniServeCohort {
+            served = options;
+            throw std::runtime_error("zero-flag served options captured");
+        };
+        mini::install_mini_service(factories, std::move(backends),
+            [](const std::string&) { return sv::BpeTokenizer::from_parts({"a", "b"}, {1, 1}, {}, "o200k"); },
+            [](const sv::Json&, const sv::Json&, const sv::Json&) { return std::string("a"); });
+        std::vector<std::string> strings{"strix-serve", "--model", "inkling2-mini", "--registry-root", root,
+                                         "--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", tier};
+        std::vector<char*> argv;
+        for (auto& arg : strings) argv.push_back(arg.data());
+        std::ostringstream out, error;
+        (void)sv::run(static_cast<int>(argv.size()), argv.data(), factories, out, error, {});
+        require(served.has_value(), (std::string("zero-flag HIP serve did not reach the cohort factory: ") + error.str()).c_str());
+        require(!served->wide_grouped_moe, "the front-end resolution cannot bind a startup row before the device");
+        const bool lossy = std::string_view(tier) != "exact";
+        auto bound = *served;
+        std::ostringstream log;
+        const auto resolution = mini::mini_bind_hip_startup_device(bound, "gfx1151", log);
+        require(bound.wide_grouped_moe == lossy,
+                (std::string("zero-flag served HIP gfx1151 grouped MoE default at load: ") + tier).c_str());
+        const auto* entry = resolution.find(mini::kMiniWideGroupedMoe);
+        require(entry != nullptr && (entry->value == "1") == lossy, "load resolution names the grouped MoE cell");
+        std::printf("strix-served-zero-flag %s gfx1151 wide_grouped_moe=%d%s", tier, bound.wide_grouped_moe ? 1 : 0, "\n");
+        auto other = *served;
+        (void)mini::mini_bind_hip_startup_device(other, "gfx1150", log);
+        require(!other.wide_grouped_moe, "another HIP device keeps packed R1");
+        if (!lossy) continue;
+        auto overridden = *served;
+        overridden.route_prune = true;
+        std::ostringstream declined;
+        (void)mini::mini_bind_hip_startup_device(overridden, "gfx1151", declined);
+        require(!overridden.wide_grouped_moe && declined.str().find("strix-hip-moe-default identity=packed-r1 decline=fast default declined") !=
+                    std::string::npos,
+                "an explicit override declines the grouped MoE default with a printed line");
+        // The pretile half then runs on the same decision (resolve_hip_grouped_switch with the profile default).
+        const auto decision = strix::serve::resolve_hip_grouped_switch(bound.wide_grouped_moe, nullptr,
+            {.backend = "hip", .grouped_device = true, .packed_route = true});
+        require(decision.grouped && decision.identity == "grouped-bf16", "served default reaches the grouped switch");
+    }
+}
+
 void test_packed_head_role_arbitration() {
     namespace profile = strix::profile;
     using strix::lowprec::TensorWeight;
@@ -2280,6 +2330,8 @@ int main(int argc, char** argv) try {
         wiring(argv[1], "cuda", false, false, expected);
         hip_refuses(argv[1], expected);
     }
+    set_w4a4_env(nullptr);
+    served_zero_flag_grouped_moe(argv[1]);
     set_w4a4_env("0");
     wiring(argv[1], "hip", false);  // the off switch still serves HIP
     set_w4a4_env(nullptr);

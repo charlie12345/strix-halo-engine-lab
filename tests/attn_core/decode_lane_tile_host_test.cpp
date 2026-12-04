@@ -342,6 +342,10 @@ void row_stable_splits() {
 }
 
 void resolver() {
+    // The CUDA kernel default (attn_flash.cu wide_decode_lane_tiles) and the profile lever builtin are one value.
+    static_assert(strix::serve::kDecodeQueryPackingLevers[0].env == std::string_view{strix::attn_core::kDecodeLaneRows8Env});
+    static_assert(strix::serve::kDecodeQueryPackingLevers[0].builtin ==
+                  std::string_view{strix::attn_core::kDecodeLaneRows8Default ? "1" : "0"});
     using strix::cuda_core::PreparedDecodeLanes;
     using strix::profile::Name;
     using strix::serve::cuda_decode_lane_layout;

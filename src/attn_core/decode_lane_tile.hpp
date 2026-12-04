@@ -135,6 +135,10 @@ struct DecodeStepKeySplit {
 };
 
 inline constexpr char kDecodeLaneRows8Env[] = "STRIX_CUDA_DECODE_LANE_ROWS8";
+// Default of the legacy-layout 8-row decode lane tile (EXACT CUDA). It must equal the builtin of the
+// serve profile lever (serve/resident_attention_layout.hpp, host-checked): ON cost EXACT C1 -2.6 % on the RTX PRO
+// (+0.65 ms per speculative round, exactc1 12-03; =0 restores 26.05 ms/round with the same ids).
+inline constexpr bool kDecodeLaneRows8Default = false;
 inline constexpr char kDecodeStepSplitEnv[] = "STRIX_SERVE_CUDA_STEP_ATTN_SPLIT";
 inline constexpr char kPackedPagedSplitEnv[] = "STRIX_SERVE_PACKED_PAGED_ATTN_SPLIT";
 

@@ -432,9 +432,16 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
     if (const auto* bound = device::hip_bound()) arch = bound->visible.arch;
 #endif
     if (options.weights.tier.backend != "hip" || options.weights.tier.startup_device == arch) return;
-    options.weights.tier.startup_device = arch;
-    const auto resolved = resolve_mini_weight_profile(options.weights, options.weights.tier);
+    // The startup ladder rows decide with the device named, as strix-serve (mini_bind_hip_startup_device): the expert
+    // image cell and the grouped MoE FAST default (recorded so the receipt and the binding below read what runs).
+    const bool engaged = mini_wide_grouped_moe(options.tier);
+    bool wide = engaged;
+    const bool overrides = mini_route_prune(options.tier) ||
+                           mini_integer_selection(options.tier).decode_moe != MiniIntegerMode::off;
+    const auto resolved = mini_bind_hip_startup_device(options.weights, arch, wide, overrides, std::cerr);
     if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
+    if (wide && !engaged)
+        if (const auto* grouped = resolved.find(kMiniWideGroupedMoe)) mini_record_decode_entry(options.tier, *grouped);
 }
 
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,

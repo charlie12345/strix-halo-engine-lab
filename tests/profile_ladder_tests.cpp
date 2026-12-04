@@ -2306,7 +2306,8 @@ void residency_split() {
     const auto at = [&](std::uint64_t context, std::uint32_t lanes) {
         const auto execution = p::ladder_execution(
             {"hip", "gfx1151 test product", {context, context, lanes, 128U, 0U, lanes, 0U, 0U}});
-        return resolve(engine, p::Name::fast, {p::Phase::decode, context, lanes, "gfx1151", execution});
+        // sp4t-attn is the TURBO row (FAST takes the SP4 head alone, main 2026-12-03).
+        return resolve(engine, p::Name::turbo, {p::Phase::decode, context, lanes, "gfx1151", execution});
     };
     const auto lever = strix::inkling2::kMiniLowBitHead;
     const auto own = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 2000U, 1U, at);

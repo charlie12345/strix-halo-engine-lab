@@ -234,7 +234,8 @@ inline bool needs_register_scales(lowprec::GroupedDecodeCapability caps) {
 }
 
 inline bool uses_wide_pretile(lowprec::GroupedDecodeCapability caps = {}) {
-    return caps.hip_fp16 || grouped_microscaled::register_wmma::short_wmma_enabled();
+    using namespace grouped_microscaled::register_wmma;
+    return caps.hip_fp16 || wide_pretile_enabled() || short_wmma_enabled();
 }
 
 inline bool needs_sparse_pretile(lowprec::GroupedDecodeCapability caps, bool stable_weights) {
@@ -568,7 +569,9 @@ inline grouped_microscaled::Schedule bind_pretile_schedule(grouped_microscaled::
     using enum weight::microscaled::MatrixFormat;
     const bool target = (schedule == Schedule::sparse_decode && rows <= kPretileDecodeRows) ||
         (prefill && caps.includes_verify && !caps.register_wmma && caps.min_rows != 0U);
-    if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4) {
+    // STRIX_HIP_MOE_SHORT_WMMA=0 keeps the <= 8-row passes on the sparse program even when the wide program runs.
+    const bool short_off = pretile_schedule(rows, prefill) == Schedule::short_wmma && !register_wmma::short_wmma_enabled();
+    if (register_wmma::wide_pretile_enabled() && target && rows != 0U && format == nvfp4 && !short_off) {
         const auto candidate = pretile_schedule(rows, prefill);
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);

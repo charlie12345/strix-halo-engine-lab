@@ -127,8 +127,10 @@ on each start.
 An explicit `STRIX_SERVE_CHAIN_DEPTH_COSTS` table takes precedence.
 `STRIX_SERVE_CHAIN_STARTUP_CALIBRATION=0` selects the incumbent costs.
 `STRIX_SERVE_CHAIN_CALIBRATION_MS` sets the sampling budget in milliseconds
-(default 8000). A device operation already submitted at the deadline completes
-before the slot is released. An incomplete table uses ordinary greedy scalar
+(default 20000, at most 60000). The budget is read only before a stage starts
+(the verify widths, then one stage per draft arm); a started stage runs its
+fixed sample count, so every published table has the same counts. An incomplete
+table (a budget exhausted before a stage starts) uses ordinary greedy scalar
 decode. `STRIX_SERVE_CHAIN_PLAIN_FLOOR=0` restores the previous arm selection
 and lets an incomplete calibration use the incumbent costs.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
@@ -150,8 +152,13 @@ Requests use these prices and verified prefix outcomes throughout serving.
 `STRIX_SERVE_ROUND_WORK_PRICING=0` restores the previous deterministic prices.
 `STRIX_SERVE_ROUND_WORK_COST` supplies explicit coefficients in priority over
 startup measurements. `STRIX_SERVE_ROUND_WORK_CALIBRATION_MS` sets the sampling
-budget in milliseconds (default 12000). The `strix-round-work-calibration/v1`
+budget in milliseconds (default 12000), read only before each width starts; a
+started width runs all its sweeps. The `strix-round-work-calibration/v1`
 and `strix-lane-cost/v1` receipts show the price source and round decisions.
+The prices come only from the frozen cost table (`keep_first`): the first
+process for a key measures once and every later process reads the same quotes.
+Without a cost table (`STRIX_COST_TABLE=0`, a baseline run, or no binary
+identity) the lever declines with `no-frozen-cost-table` and nothing is timed.
 
 ## Grouped prompt prefill
 

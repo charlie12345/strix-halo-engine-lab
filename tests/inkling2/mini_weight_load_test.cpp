@@ -510,7 +510,17 @@ void test_pack_admission() {
     const weight::WeightLoadExtent extent{8320U, 1U};
     const mini::MiniPromptExecution run{"gfx1151 test product", extent.context, 8192U, "hip"};
     const auto decoded = mini::mini_request_lowbit_head(automatic, "gfx1151", run, 8192U, extent.context, true);
-    require(automatic.governed_sp4, "the default FAST arm is governed by its pack identity");
+    require(automatic.governed_head && !automatic.governed_sp4 && automatic.qualify == &mini::kMiniSp4HeadPolicy,
+            "the default FAST arm is the SP4 head alone (gate v2 FAST PASS), governed by its pack identity");
+    {
+        // TURBO takes the SP4 attention + head arm (fails gate v2 FAST), live-width governed as before.
+        mini::MiniWeightOptions turbo;
+        turbo.tier.profile = profile::Name::turbo;
+        turbo.tier.env = automatic.tier.env;
+        (void)mini::mini_request_lowbit_head(turbo, "gfx1151", run, 8192U, extent.context, true);
+        require(turbo.governed_sp4 && !turbo.governed_head && turbo.qualify == &weight::kAttentionHeadSP4TPolicy,
+                "the TURBO column selects sp4t-attn");
+    }
     const auto model = (path.parent_path() / "fixture-model.safetensors").string();
     const auto adjacent = mini::mini_lowbit_pack_source(model, automatic, nullptr);
     require(std::filesystem::path(adjacent.path) == path.parent_path() / mini::kMiniSp4AttnPackFile &&
@@ -539,7 +549,8 @@ void test_pack_admission() {
     explicit_sp4.tier.cli.emplace_back(mini::kMiniLowBitHead, "sp4t-attn");
     mini::apply_mini_lowbit_head(explicit_sp4, mini::resolve_mini_profile(explicit_sp4, true));
     const auto qualification = mini::mini_lowbit_pack_source(model, explicit_sp4, path.string().c_str());
-    require(explicit_sp4.qualify == automatic.qualify && !explicit_sp4.governed_sp4 &&
+    require(explicit_sp4.qualify == &weight::kAttentionHeadSP4TPolicy && !explicit_sp4.governed_sp4 &&
+                !explicit_sp4.governed_head &&
                 qualification.identity == nullptr && qualification.path == named.path,
             "an explicitly selected qualification arm can still open packs with a new identity");
 

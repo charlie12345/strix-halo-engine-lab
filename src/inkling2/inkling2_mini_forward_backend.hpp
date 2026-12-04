@@ -644,8 +644,10 @@ public:
                 serve::report_hip_moe_default(grouped, serve::kHipPretileSwitch,
                                               in.explicit_pretile == 0 ? "0" : "memory-admitted-default",
                                               profile::DeclineOrigin::memory, std::cerr,
-                                              moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()
-                                                  ? "pretile_wide=1" : "pretile_wide=0");
+                                              std::string("pretile_wide=") +
+                                                  (moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled() ? "1" : "0") +
+                                                  " short_wmma=" +
+                                                  (moe_core::grouped_microscaled::register_wmma::short_wmma_enabled() ? "1" : "0"));
             } else {
                 // The process identity was decided by an earlier candidate; this one's memory verdict differs.
                 profile::record_decline({std::string(serve::kHipPretileSwitch), grouped.pretile ? "1" : "0",

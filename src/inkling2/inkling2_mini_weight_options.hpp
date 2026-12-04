@@ -17,6 +17,7 @@
 #include "strix/profile/promotion_scope.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/quality/scl.hpp"
+#include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/serve/resident_window_policy.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/probe_policy.hpp"
@@ -72,7 +73,10 @@ struct MiniWeightOptions {
     const weight::WeightLoadPolicy* qualify{};
     bool qualify_decode_only{};
     bool require_decode_pack{};  // explicit --qualify-decode-weights, never a profile default
-    bool governed_sp4{};  // automatic SP4 arm, whose gate applies to one pack identity
+    bool governed_sp4{};  // automatic SP4 attention + head arm (live-width routed), gated on one pack identity
+    // Automatic SP4 head arm (the FAST column, sp4t): the head copy of the same governed pack beside the model, one
+    // load-time instance image (no live-width routing).
+    bool governed_head{};
     bool lowbit_turbo{};  // resolved from the shared profile lever
 };
 
@@ -270,6 +274,7 @@ inline void apply_mini_lowbit_head(MiniWeightOptions& options, const profile::Re
     options.qualify = policy;
     options.qualify_decode_only = true;
     options.governed_sp4 = !explicit_arm && mini_governed_sp4_pack(policy) != nullptr;
+    options.governed_head = !explicit_arm && policy == &kMiniSp4HeadPolicy;
 }
 
 inline bool mini_may_load_lowbit_row(profile::Name tier, const MiniWeightOptions& options,
@@ -340,12 +345,14 @@ bool parse_mini_weight_option(MiniWeightOptions& options, std::string_view argum
         options.qualify_decode_only = false;
         options.require_decode_pack = false;
         options.governed_sp4 = false;
+        options.governed_head = false;
         options.qualify_q8 = true;
         options.qualify = &weight::kAttentionHeadQ8Policy;
     } else if (native && (argument == "--qualify-weights" || argument == "--qualify-decode-weights")) {
         options.qualify_decode_only = argument == "--qualify-decode-weights";
         options.require_decode_pack = options.qualify_decode_only;
         options.governed_sp4 = false;
+        options.governed_head = false;
         const std::string_view key(value());
         options.qualify = weight::find_weight_load_policy(key, kMiniQualifiablePolicies);
         const bool strixpack = options.qualify && weight::is_strixpack_storage(options.qualify->target);
@@ -977,6 +984,27 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     return tier;
 }
 
+// The grouped MoE FAST default is a startup ladder row (kMiniStartupLadder: HIP gfx1151). The front-end resolution
+// (strix-serve options, the command line) runs before the device is bound, so that row cannot match there and the
+// column stays at its builtin. Once the HIP device is bound, the resolution of the same request with the device named
+// decides at load (one identity per process): the profile default binds `wide` unless an explicit route or MoE override
+// is set, which declines it with the strix-decline/v1 line. An explicit setting was already resolved at the front end.
+// Returns the device-bound resolution (the caller also reads its expert image cell).
+inline profile::Resolution mini_bind_hip_startup_device(MiniWeightOptions& weights, std::string_view arch,
+                                                        bool& wide, bool overrides, std::ostream& log) {
+    if (weights.tier.backend.empty()) weights.tier.backend = "hip";
+    if (!arch.empty()) weights.tier.startup_device = std::string(arch);
+    auto tier = resolve_mini_weight_profile(weights, weights.tier);
+    if (!wide && mini_wide_grouped_moe(tier)) {
+        if (!overrides) wide = true;
+        else
+            serve::report_hip_grouped_decision({.grouped = false, .pretile = false, .identity = "packed-r1",
+                .decline = "fast default declined: an explicit grouped decode, route prune or integer MoE override is set"},
+                log);
+    }
+    return tier;
+}
+
 // Keep serve-only choices out of the serial receipt. The decode gates consume
 // the same expert recipe as their served candidate, with a route tap. A native HIP command line keeps the
 // grouped MoE switch (1 or the FAST default): it binds the same shared resolver as strix-serve.
@@ -1268,7 +1296,7 @@ inline void mini_record_decode_entry(profile::Resolution& receipt, profile::Entr
 
 inline void mini_record_loaded_decode_entry(profile::Resolution& receipt, profile::Entry decoded,
                                             const MiniWeightOptions& options, const weight::WeightLoadPlan& plan) {
-    if (options.governed_sp4 && plan.head_storage != weight::kSP4TWeightStorage) {
+    if ((options.governed_sp4 || options.governed_head) && plan.head_storage != weight::kSP4TWeightStorage) {
         mini_record_decode_entry(receipt, std::move(decoded), plan.reason);
     } else if (options.governed_sp4 && decoded.value == "sp4t-attn-gate" &&
                plan.gate_storage != weight::kSP4TWeightStorage) {
@@ -1346,6 +1374,8 @@ inline weight::CalibratedPackSource mini_lowbit_pack_source(const std::string& m
     if (options.qualify_decode_only)
         if (const auto* binding = mini_governed_sp4_pack(options.qualify))
             return binding->source(model, supplied, options.governed_sp4);
+    // The FAST head arm (sp4t, head alone) reads the head copy of the same governed SP4 pack.
+    if (options.qualify_decode_only && options.governed_head) return kMiniSp4AttnPack.source(model, supplied, true);
     return weight::CalibratedPackBinding{}.source(model, supplied);
 }
 
@@ -1357,6 +1387,7 @@ inline weight::WeightLoadPlan mini_plain_weight_fallback(profile::Name tier, con
     incumbent.qualify_q8 = false;
     incumbent.qualify_decode_only = false;
     incumbent.governed_sp4 = false;
+    incumbent.governed_head = false;
     incumbent.require_decode_pack = false;
     incumbent.lowbit_turbo = false;
     auto plan = resolve_mini_resident_weight_load(tier, incumbent, scope, extent);
@@ -1401,7 +1432,7 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
                 plan.reason = "gate pack declined; FAST SP4 pack";
             }
             MiniLowBitRows rows{decode_only, pack};
-            rows.inherited_pack = options.governed_sp4;
+            rows.inherited_pack = options.governed_sp4 || options.governed_head;
             return load(rows);
         },
         [&](const char* reason, bool retry_fast) {

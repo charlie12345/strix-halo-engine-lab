@@ -327,7 +327,8 @@ bool packed_decode_lanes() {
 }
 
 bool wide_decode_lane_tiles() {
-    static const bool enabled = envcfg::flag(attn_core::kDecodeLaneRows8Env, true, EnvFlagMatch::exact);
+    static const bool enabled = envcfg::flag(attn_core::kDecodeLaneRows8Env, attn_core::kDecodeLaneRows8Default,
+                                             EnvFlagMatch::exact);
     return enabled;
 }
 

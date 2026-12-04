@@ -2135,6 +2135,10 @@ void test_joint_failure() {
 
 }  // namespace
 
+// A cold first start must finish the scalar startup table: 4.69-4.78 s measured on cluster1 (tk_runner35 12-03)
+// fell back under the old 5 s default. Keep at least 4x headroom.
+static_assert(strix::serve::kChainCalibrationBudgetMs >= 4U * 4780U);
+
 int main() {
     check(!cheap_mixed_verify(strix::profile::Name::standard), "EXACT keeps incumbent mixed verification");
     test_one_lane(true, false, 120, 11);

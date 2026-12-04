@@ -109,6 +109,14 @@ struct MiniServeOptions {
     unsigned dense_a4w4 = 0U;
 };
 
+// strix-serve binds the startup rows through the shared helper (mini_bind_hip_startup_device, weight options).
+inline profile::Resolution mini_bind_hip_startup_device(MiniServeOptions& opt, std::string_view arch, std::ostream& log) {
+    const bool overrides = opt.grouped_decode_flag || opt.route_prune ||
+                           opt.integer_projection.decode_moe != MiniIntegerMode::off;
+    return mini_bind_hip_startup_device(opt.weight_options, opt.hip_explicit_tall_chunk ? std::string_view{} : arch,
+                                        opt.wide_grouped_moe, overrides, log);
+}
+
 // The served speculation field of the startup and model lines: off, auto, or declined (requested, not admitted).
 inline const char* mini_served_speculation_name(const MiniServeOptions& opt) noexcept {
     return opt.speculation ? "auto" : opt.speculation_requested ? "declined" : "off";

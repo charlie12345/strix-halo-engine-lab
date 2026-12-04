@@ -1,0 +1,883 @@
+#!/usr/bin/env python3
+"""Official Qwen4 MoE release (HF safetensors, BF16) -> GGUF "qwen4exp" in the layout the shared Qwen engine reads.
+
+  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0] [--mtp-out MTP.gguf] [--receipt OUT.json]
+  convert.py --synthetic-hf OUTDIR        (tiny random model in the release's layout, for the tests)
+
+The engine reads the split layout (attn_qkv / attn_gate / ssm_beta / ssm_alpha / hc_*_down / hc_*_inject, separate
+expert gate and up). Every engine tensor is built from named release tensors, so no fused-row order is guessed. The
+map was checked against an independently published conversion of the same release: every matrix the two share is
+byte-identical after our Q8_0 reference quantizer, every norm equals the release value + 1, the GDN value-head order
+is the tiled order (GGUF v head t = release head (t % k) * r + t // k), as for the dense 27B.
+
+Packs:
+  bf16  matrices BF16, norms / gains / router / conv / ssm_a / dt F32: the reference load and the source of the
+        4-bit and NVFP4 packs (strix-pack).
+  q8_0  matrices Q8_0 (ggml reference rounding), the indexer projections and the PLE key/value BF16, the PLE
+        n-gram table BF16 (the engine's PLE gather reads BF16, IQ4_NL or Q5_1; BF16 keeps it exact).
+  q4_k  the q8_0 pack with the routed experts in the family's Strix product mix (include/strix/qwen_weight_packs.hpp
+        product_rules: gate/up Q4_K, down Q5_1), ggml reference quantizers without an importance matrix
+        (tools/weight/ggml_ref_quant.py).
+The vision tower (model.visual.*) is not converted; it is listed in the receipt.
+Home: model-specific tool (the naming map is model data); the reader, writer and Q8_0 quantizer are the shared
+ones of tools/qwen35/convert.py.
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import sys
+
+import numpy as np
+
+_here = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("qwen35_convert", os.path.join(_here, "..", "qwen35", "convert.py"))
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+sys.path.insert(0, _here)
+import hf_tokenizer  # noqa: E402
+sys.path.insert(0, os.path.join(_here, "..", "weight"))
+import ggml_ref_quant  # noqa: E402
+
+GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
+GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
+TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
+              GGML_IQ4_NL: "IQ4_NL"}
+PACKS = ("bf16", "q8_0", "q4_k")
+# PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
+# product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
+# to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
+PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
+PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
+U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
+ARCH = "qwen4exp"
+LM = "model.language_model."
+
+
+class Refused(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------- config
+def text_config(hf_dir):
+    cfg = json.load(open(os.path.join(hf_dir, "config.json"), encoding="utf-8"))
+    tc = cfg.get("text_config", cfg)
+    need = ["hidden_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim",
+            "linear_num_key_heads", "linear_num_value_heads", "linear_key_head_dim", "linear_value_head_dim",
+            "linear_conv_kernel_dim", "num_experts", "num_experts_per_tok", "moe_intermediate_size",
+            "shared_expert_intermediate_size", "hc_count", "hc_lowrank", "full_attention_interval", "vocab_size",
+            "ple_layer_ids", "ngram_size", "heads_per_ngram", "ple_conv_kernel_size", "indexer_n_heads",
+            "indexer_head_dim", "indexer_budget", "indexer_compress_ratio", "rms_norm_eps", "max_position_embeddings"]
+    miss = [k for k in need if k not in tc]
+    if miss:
+        raise Refused("config.json text_config misses " + ", ".join(miss))
+    if tc.get("output_gate_type", "sigmoid") != "sigmoid" or tc.get("hidden_act", "silu") != "silu":
+        raise Refused("only the sigmoid output gate and SiLU experts are mapped")
+    if tc.get("mtp_use_dedicated_embeddings"):
+        raise Refused("dedicated MTP embeddings are not mapped")
+    return tc
+
+
+def layer_kinds(tc):
+    lt = tc.get("layer_types")
+    n, iv = tc["num_hidden_layers"], tc["full_attention_interval"]
+    kinds = ["attn" if (i + 1) % iv == 0 else "gdn" for i in range(n)]
+    if lt is not None and [("attn" if t == "full_attention" else "gdn") for t in lt] != kinds:
+        raise Refused("layer_types is not the every-%d full attention cadence the engine runs" % iv)
+    return kinds
+
+
+def ple_layer(tc):
+    """The release names the PLE module on the layer before the 1-based id of ple_layer_ids."""
+    ids = tc["ple_layer_ids"]
+    if len(ids) != 1:
+        raise Refused("exactly one PLE layer is mapped")
+    return ids[0] - 1
+
+
+def rope_dims(tc):
+    rp = tc.get("rope_parameters", {})
+    frac = rp.get("partial_rotary_factor", tc.get("partial_rotary_factor", 1.0))
+    return int(tc["head_dim"] * frac), float(rp.get("rope_theta", tc.get("rope_theta", 1e6)))
+
+
+# ----------------------------------------------------------------------------- tensor plan
+class Plan:
+    """Ordered engine tensors: (name, shape, ggml type, producer of row chunks). Producers yield float32 / BF16 raw."""
+
+    def __init__(self, st, pack, ple_type=None):
+        ple_type = PLE_DEFAULT.get(pack, "bf16") if ple_type is None else ple_type
+        if ple_type not in PLE_TYPES:
+            raise Refused("unknown PLE table type " + str(ple_type))
+        if ple_type != "bf16" and pack == "bf16":
+            raise Refused("the bf16 reference file keeps the BF16 PLE table (%s refused)" % ple_type)
+        self.st, self.pack, self.ple_type, self.items, self.used = st, pack, ple_type, [], set()
+
+    def src(self, name):
+        if name not in self.st.index:
+            raise Refused("release tensor missing: " + name)
+        self.used.add(name)
+        return name
+
+    def mat_type(self, keep_bf16=False):
+        return GGML_BF16 if (self.pack == "bf16" or keep_bf16) else GGML_Q8_0
+
+    def expert_type(self, role):
+        if self.pack != "q4_k":
+            return self.mat_type()
+        return GGML_Q5_1 if role == "down" else GGML_Q4_K
+
+    def add(self, name, shape, gtype, producer):
+        self.items.append((name, tuple(int(x) for x in shape), gtype, producer))
+
+    # whole-tensor helpers ---------------------------------------------------
+    def read(self, name):
+        return self.st.read(self.src(name))
+
+    def matrix(self, out, name, rows=None, keep_bf16=False):
+        """2-D weight [out, in] (optionally a row selection) as BF16 or Q8_0."""
+        src = self.src(name)
+        shape = self.st.shape(src)
+        n_rows = shape[0] if rows is None else len(rows)
+        step = 16384
+
+        def prod():
+            if rows is not None:
+                yield self.st.read(src)[rows]
+                return
+            for r0 in range(0, n_rows, step):
+                yield self.st.read(src, r0, min(n_rows, r0 + step))
+        self.add(out, (n_rows,) + tuple(shape[1:]), self.mat_type(keep_bf16), prod)
+
+    def gain(self, out, name, plus_one=False, perm=None):
+        """1-D gain / bias as F32 (+1: the release stores zero-centred RMSNorm gains, the engine multiplies by w)."""
+        src = self.src(name)
+
+        def prod():
+            v = base.as_f32(self.st.read(src)).reshape(-1).astype(np.float32)
+            if perm is not None:
+                v = v[perm]
+            return [v + np.float32(1) if plus_one else v]
+        self.add(out, (int(np.prod(self.st.shape(src))),), GGML_F32, prod)
+
+
+def tiled(tc):
+    k, v, d = tc["linear_num_key_heads"], tc["linear_num_value_heads"], tc["linear_value_head_dim"]
+    if v % k:
+        raise Refused("value heads not a multiple of key heads")
+    perm = base.tiled_perm(v, k)
+    return perm, base.block_rows(perm, d)
+
+
+def add_hc(p, out, s, inject=True):
+    p.gain(out + "_norm.weight", s + ".hc_norm.weight", plus_one=True)
+    p.matrix(out + "_down.weight", s + ".input_mix_weight_down.weight")
+    p.matrix(out + "_up.weight", s + ".input_mix_weight_up.weight")
+    if inject:
+        p.matrix(out + "_inject.weight", s + ".block_inject_weight.weight")
+
+
+def add_moe(p, blk, src, tc):
+    e, ff, h = tc["num_experts"], tc["moe_intermediate_size"], tc["hidden_size"]
+    gu, dn = p.src(src + "mlp.experts.gate_up_proj"), p.src(src + "mlp.experts.down_proj")
+    if p.st.shape(gu) != (e, 2 * ff, h) or p.st.shape(dn) != (e, h, ff):
+        raise Refused("%s: expert shapes %s %s" % (src, p.st.shape(gu), p.st.shape(dn)))
+    router = p.src(src + "mlp.gate.weight")
+    p.add(blk + "ffn_gate_inp.weight", (e, h), GGML_F32, lambda: [p.st.read(router)])
+    # gate_up_proj rows: [gate (ff) | up (ff)] per expert (checked against the published Q8_0 sidecar).
+    p.add(blk + "ffn_gate_exps.weight", (e, ff, h), p.expert_type("gate"),
+          lambda: (p.st.read(gu, i, i + 1)[0, :ff] for i in range(e)))
+    p.add(blk + "ffn_up_exps.weight", (e, ff, h), p.expert_type("up"),
+          lambda: (p.st.read(gu, i, i + 1)[0, ff:] for i in range(e)))
+    p.add(blk + "ffn_down_exps.weight", (e, h, ff), p.expert_type("down"), lambda: (p.st.read(dn, i, i + 1)[0] for i in range(e)))
+    p.matrix(blk + "ffn_gate_shexp.weight", src + "mlp.shared_expert.gate_proj.weight")
+    p.matrix(blk + "ffn_up_shexp.weight", src + "mlp.shared_expert.up_proj.weight")
+    p.matrix(blk + "ffn_down_shexp.weight", src + "mlp.shared_expert.down_proj.weight")
+    p.gain(blk + "ffn_gate_inp_shexp.weight", src + "mlp.shared_expert_gate.weight")
+
+
+def add_attention(p, blk, src, tc):
+    a = src + "self_attn."
+    p.matrix(blk + "attn_q.weight", a + "q_proj.weight")  # per head [q | gate], as the release stores it
+    p.matrix(blk + "attn_k.weight", a + "k_proj.weight")
+    p.matrix(blk + "attn_v.weight", a + "v_proj.weight")
+    p.matrix(blk + "attn_output.weight", a + "o_proj.weight")
+    p.gain(blk + "attn_q_norm.weight", a + "q_norm.weight", plus_one=True)
+    p.gain(blk + "attn_k_norm.weight", a + "k_norm.weight", plus_one=True)
+    qk = p.src(a + "indexer.index_qk_proj.weight")
+    nq = tc["indexer_n_heads"] * tc["indexer_head_dim"]
+    nk = tc.get("indexer_kv_heads", 1) * tc["indexer_head_dim"]
+    if p.st.shape(qk)[0] != nq + nk:
+        raise Refused("%s: indexer rows %d != %d + %d" % (qk, p.st.shape(qk)[0], nq, nk))
+    # index_qk_proj rows: [q (heads x dim) | k (dim)]; the indexer projections stay BF16 in every pack.
+    p.add(blk + "indexer.q_proj.weight", (nq, tc["hidden_size"]), GGML_BF16, lambda: [p.st.read(qk, 0, nq)])
+    p.add(blk + "indexer.k_proj.weight", (nk, tc["hidden_size"]), GGML_BF16, lambda: [p.st.read(qk, nq, nq + nk)])
+    p.gain(blk + "indexer.q_norm.weight", a + "indexer.q_layernorm.weight", plus_one=True)
+    p.gain(blk + "indexer.k_norm.weight", a + "indexer.k_layernorm.weight", plus_one=True)
+
+
+def add_gdn(p, blk, src, tc):
+    g = src + "linear_attn."
+    perm, vrows = tiled(tc)
+    qk_rows = 2 * tc["linear_num_key_heads"] * tc["linear_key_head_dim"]
+    qkv_rows = np.concatenate([np.arange(qk_rows), qk_rows + vrows])
+    p.matrix(blk + "attn_qkv.weight", g + "in_proj_qkv.weight", rows=qkv_rows)
+    p.matrix(blk + "attn_gate.weight", g + "in_proj_z.weight", rows=vrows)
+    p.matrix(blk + "ssm_beta.weight", g + "in_proj_b.weight", rows=perm)
+    p.matrix(blk + "ssm_alpha.weight", g + "in_proj_a.weight", rows=perm)
+    conv = p.src(g + "conv1d.weight")
+    p.add(blk + "ssm_conv1d.weight", (len(qkv_rows), tc["linear_conv_kernel_dim"]), GGML_F32,
+          lambda: [base.as_f32(p.st.read(conv))[:, 0, :][qkv_rows]])
+    alog = p.src(g + "A_log")
+    # ssm_a = -exp(A_log), computed in float64 and rounded once to float32. Deliberate: 7 tensors then differ by 1 ulp
+    # from the third-party Q8_0 file (which rounds through float32); ours is the correctly rounded value, keep it.
+    p.add(blk + "ssm_a", (len(perm),), GGML_F32,
+          lambda: [(-np.exp(base.as_f32(p.st.read(alog)).astype(np.float64))).astype(np.float32)[perm]])
+    p.gain(blk + "ssm_dt.bias", g + "dt_bias", perm=perm)
+    p.gain(blk + "ssm_norm.weight", g + "norm.weight")  # gated-norm gain is stored as used (no +1)
+    out = p.src(g + "out_proj.weight")
+    p.add(blk + "ssm_out.weight", (tc["hidden_size"], len(vrows)), p.mat_type(), lambda: [p.st.read(out)[:, vrows]])
+
+
+def add_ple(p, blk, src, tc):
+    x = src + "ple."
+    p.matrix(blk + "ple_key.weight", x + "key_proj.weight", keep_bf16=True)
+    p.matrix(blk + "ple_value.weight", x + "value_proj.weight", keep_bf16=True)
+    for n in ("norm_key", "norm_query", "norm_conv"):
+        p.gain(blk + "ple_%s.weight" % n, x + n + ".weight", plus_one=True)
+    conv = p.src(x + "conv1d.weight")
+    p.add(blk + "ple_conv1d.weight", (p.st.shape(conv)[0], p.st.shape(conv)[2]), GGML_F32,
+          lambda: [base.as_f32(p.st.read(conv))[:, 0, :]])
+
+
+def ple_table(p, src):
+    pre = src + "ple.ple_embedding.ngram_embedding.shard_"
+    shards = sorted((int(m.group(1)), k) for k in p.st.index
+                    for m in [re.fullmatch(re.escape(pre) + r"(\d+)\.weight", k)] if m)
+    if not shards or [i for i, _ in shards] != list(range(len(shards))):
+        raise Refused("PLE n-gram shards are not 0..N-1")
+    names = [p.src(k) for _, k in shards]
+    rows = sum(p.st.shape(k)[0] for k in names)
+    dim = p.st.shape(names[0])[1]
+    chunk = 1 << 18
+
+    def prod():
+        for k in names:
+            n = p.st.shape(k)[0]
+            for r0 in range(0, n, chunk):
+                yield p.st.read(k, r0, min(n, r0 + chunk))
+    p.add("per_layer_token_embd.weight", (rows, dim), PLE_TYPES[p.ple_type], prod)
+    return rows, dim
+
+
+def ple_meta(p, src):
+    e = src + "ple.ple_embedding."
+    out = {}
+    for n in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
+        path, dt, shape, s, t = p.st.index[p.src(e + n)]
+        if dt != "I64":
+            raise Refused(e + n + " is not I64")
+        with open(path, "rb") as f:
+            f.seek(s)
+            out[n] = np.frombuffer(f.read(t - s), dtype=np.int64).tolist()
+    return out
+
+
+# ----------------------------------------------------------------------------- metadata
+def add_meta(g, tc, tok, blocks, nextn, ple):
+    pfx = ARCH + "."
+    rot, theta = rope_dims(tc)
+    n = tc["num_hidden_layers"]
+    kinds = layer_kinds(tc) + (["attn"] * nextn)
+    g.kv("general.architecture", STR, ARCH)
+    g.kv("general.name", STR, "Qwen4-35B-A3B")
+    g.kv("general.source", STR, "official BF16 release, converted by tools/qwen4/convert.py")
+    u = lambda k, v: g.kv(pfx + k, U32, int(v))  # noqa: E731
+    u("vocab_size", tc["vocab_size"])
+    u("block_count", blocks)
+    u("context_length", tc["max_position_embeddings"])
+    u("embedding_length", tc["hidden_size"])
+    u("attention.head_count", tc["num_attention_heads"])
+    u("attention.head_count_kv", tc["num_key_value_heads"])
+    u("attention.key_length", tc["head_dim"])
+    u("attention.value_length", tc["head_dim"])
+    u("attention.full_attention_interval", tc["full_attention_interval"])
+    u("full_attention_interval", tc["full_attention_interval"])
+    u("rope.dimension_count", rot)
+    g.kv(pfx + "rope.freq_base", F32, theta)
+    g.kv(pfx + "attention.layer_norm_rms_epsilon", F32, float(tc["rms_norm_eps"]))
+    u("expert_count", tc["num_experts"])
+    u("expert_used_count", tc["num_experts_per_tok"])
+    u("expert_feed_forward_length", tc["moe_intermediate_size"])
+    u("expert_shared_feed_forward_length", tc["shared_expert_intermediate_size"])
+    u("nextn_predict_layers", nextn)
+    if nextn:
+        # sidecar header keys of the engine's MTP binding (shared target tensors, attention.indexer.* names)
+        g.kv(pfx + "nextn_shared_target_tensors", BOOL, True)
+        u("attention.indexer.head_count", tc["indexer_n_heads"])
+        u("attention.indexer.key_length", tc["indexer_head_dim"])
+        u("attention.indexer.top_k", tc["indexer_budget"])
+    u("ssm.conv_kernel", tc["linear_conv_kernel_dim"])
+    u("ssm.state_size", tc["linear_key_head_dim"])
+    u("ssm.group_count", tc["linear_num_key_heads"])
+    u("ssm.time_step_rank", tc["linear_num_value_heads"])
+    u("ssm.inner_size", tc["linear_num_value_heads"] * tc["linear_value_head_dim"])
+    g.kv(pfx + "attention.recurrent_layers", ARR, (BOOL, [k == "gdn" for k in kinds[:blocks]]))
+    u("hyper_connection.count", tc["hc_count"])
+    u("hyper_connection.low_rank", tc["hc_lowrank"])
+    u("indexer.head_count", tc["indexer_n_heads"])
+    u("indexer.head_count_kv", tc.get("indexer_kv_heads", 1))
+    u("indexer.head_dim", tc["indexer_head_dim"])
+    u("indexer.top_k", tc["indexer_budget"])
+    u("indexer.compress_ratio", tc["indexer_compress_ratio"])
+    g.kv(pfx + "attention.compress_ratios", ARR,
+         (I32, [tc["indexer_compress_ratio"] if k == "attn" else 0 for k in kinds[:blocks]]))
+    if ple:
+        g.kv(pfx + "ple.layers", ARR, (I32, [ple["layer"]]))
+        u("ple.ngram_size", tc["ngram_size"])
+        u("ple.heads_per_ngram", tc["heads_per_ngram"])
+        u("ple.conv_kernel", tc["ple_conv_kernel_size"])
+        u("ple.eos_token_id", tc["eos_token_id"])
+        u("embedding_length_per_layer_input", ple["dim"])
+        g.kv(pfx + "ple.layer_multipliers", ARR, (U64, ple["layer_multipliers"]))
+        g.kv(pfx + "ple.head_offsets", ARR, (U64, ple["ngram_heads_offsets"]))
+        g.kv(pfx + "ple.head_vocab_sizes", ARR, (U64, ple["ngram_heads_vocab_sizes"]))
+    g.kv("tokenizer.ggml.model", STR, "gpt2")
+    g.kv("tokenizer.ggml.pre", STR, tok["pre"])
+    g.kv("tokenizer.ggml.tokens", ARR, (STR, tok["tokens"]))
+    g.kv("tokenizer.ggml.token_type", ARR, (I32, tok["token_type"]))
+    g.kv("tokenizer.ggml.merges", ARR, (STR, tok["merges"]))
+    if tok["eos"] is not None:
+        g.kv("tokenizer.ggml.eos_token_id", U32, tok["eos"])
+    if tok["pad"] is not None:
+        g.kv("tokenizer.ggml.padding_token_id", U32, tok["pad"])
+    g.kv("tokenizer.ggml.add_bos_token", BOOL, False)
+    if tok.get("chat_template"):
+        g.kv("tokenizer.chat_template", STR, tok["chat_template"])
+
+
+def _kv_u64_array_patch():
+    """The shared writer packs integer arrays as I32/U32/F32; the PLE multipliers need U64 (values > 2^32)."""
+    orig = base._kv
+
+    def kv(key, typ, val):
+        if typ == ARR and val[0] == U64:
+            items = val[1]
+            import struct
+            return base._s(key) + struct.pack("<I", ARR) + struct.pack("<IQ", U64, len(items)) + \
+                struct.pack("<%dQ" % len(items), *items)
+        if typ == ARR and val[0] == BOOL:
+            import struct
+            items = val[1]
+            return base._s(key) + struct.pack("<I", ARR) + struct.pack("<IQ", BOOL, len(items)) + \
+                bytes(1 if x else 0 for x in items)
+        return orig(key, typ, val)
+    return kv
+
+
+JOBS = 1
+_POOL = None
+
+
+def _rows_parallel(fn):
+    """fn over row slices in worker processes; rows are independent blocks, so the bytes are those of fn(x)."""
+    def run(x):
+        global _POOL
+        if JOBS <= 1 or x.shape[0] < 2 * JOBS:
+            return fn(x)
+        if _POOL is None:
+            from concurrent.futures import ProcessPoolExecutor
+            _POOL = ProcessPoolExecutor(JOBS)
+        return b"".join(_POOL.map(fn, np.array_split(x, JOBS)))
+    return run
+
+
+def _shutdown_pool():
+    global _POOL
+    if _POOL is not None:
+        _POOL.shutdown()
+        _POOL = None
+
+
+class Raw(bytes):
+    """A chunk already in the tensor's stored format (copied from a reused pack)."""
+
+
+def gguf_index(path):
+    """name -> (ggml type, torch-order shape, absolute byte offset) of a GGUF file (header only)."""
+    with open(path, "rb") as f:
+        data = f.read(1 << 26)
+    pos = [4]
+
+    def take(fmt):
+        v = base.struct.unpack_from("<" + fmt, data, pos[0])
+        pos[0] += base.struct.calcsize("<" + fmt)
+        return v[0]
+
+    def s():
+        n = take("Q")
+        pos[0] += n
+        return data[pos[0] - n:pos[0]].decode("utf-8")
+    scal = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+    def val(t):
+        if t == 8:
+            return s()
+        if t == 9:
+            et, n = take("I"), take("Q")
+            return [val(et) for _ in range(n)]
+        return take(scal[t])
+    if data[:4] != b"GGUF":
+        raise Refused("not a GGUF file: " + path)
+    _, nt, nkv = take("I"), take("Q"), take("Q")
+    for _ in range(nkv):
+        s()
+        val(take("I"))
+    rows = []
+    for _ in range(nt):
+        name = s()
+        ne = [take("Q") for _ in range(take("I"))]
+        rows.append((name, take("I"), tuple(reversed(ne)), take("Q")))
+    start = (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    return {n: (t, sh, start + o) for n, t, sh, o in rows}
+
+
+def reuse_from(p, path):
+    """Plan items whose name, type and shape equal a tensor of `path` copy its stored bytes instead of re-quantizing
+    (the same deterministic quantizers wrote them). Returns the reused names."""
+    idx, reused = gguf_index(path), []
+    for i, (name, shape, gtype, prod) in enumerate(p.items):
+        hit = idx.get(name)
+        if not hit or hit[0] != gtype or tuple(hit[1]) != tuple(shape):
+            continue
+
+        def copy(off=hit[2], n=nbytes(shape, gtype)):
+            with open(path, "rb") as f:
+                f.seek(off)
+                while n:
+                    b = f.read(min(n, 1 << 26))
+                    if not b:
+                        raise Refused("reused pack is truncated: " + path)
+                    n -= len(b)
+                    yield Raw(b)
+        p.items[i] = (name, shape, gtype, copy)
+        reused.append(name)
+    return reused
+
+
+def repack_ple(src, out, ple_type):
+    """Rewrite a pack with only its PLE n-gram table stored as `ple_type` (BF16 source table in `src`): the header
+    key/values and every other tensor are copied byte for byte, the table is quantized from its BF16 values. For a
+    pack written by convert() this gives the bytes convert() writes with --ple-type (tested); it needs no release."""
+    import struct
+    gt_new = PLE_TYPES[ple_type]
+    with open(src, "rb") as f:
+        head = f.read(1 << 26)
+    pos = [4]
+
+    def take(fmt):
+        v = struct.unpack_from("<" + fmt, head, pos[0])
+        pos[0] += struct.calcsize("<" + fmt)
+        return v[0]
+
+    def skip_s():
+        n = take("Q")
+        pos[0] += n
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+    def skip_val(t):
+        if t == 8:
+            skip_s()
+        elif t == 9:
+            et, n = take("I"), take("Q")
+            for _ in range(n):
+                skip_val(et)
+        else:
+            pos[0] += sizes[t]
+    if head[:4] != b"GGUF" or take("I") != 3:
+        raise Refused("not a GGUF v3 file: " + src)
+    nt, nkv = take("Q"), take("Q")
+    kv0 = pos[0]
+    for _ in range(nkv):
+        skip_s()
+        skip_val(take("I"))
+    kv_raw = head[kv0:pos[0]]
+    infos = []
+    for _ in range(nt):
+        n = take("Q")
+        name = head[pos[0]:pos[0] + n].decode("utf-8")
+        pos[0] += n
+        ne = [take("Q") for _ in range(take("I"))]
+        infos.append([name, ne, take("I"), take("Q")])
+    data0 = (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    table = [i for i in infos if i[0] == "per_layer_token_embd.weight"]
+    if len(table) != 1 or table[0][2] != GGML_BF16:
+        raise Refused("repack needs one BF16 per_layer_token_embd.weight in " + src)
+    plan, off = [], 0
+    for name, ne, gt, rel in infos:
+        shape = tuple(reversed(ne))
+        new_gt = gt_new if name == "per_layer_token_embd.weight" else gt
+        nb_old, nb_new = nbytes(shape, gt), nbytes(shape, new_gt)
+        plan.append((name, ne, gt, new_gt, data0 + rel, nb_old, nb_new, off))
+        off += (nb_new + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    hdr = b"GGUF" + struct.pack("<IQQ", 3, nt, nkv) + kv_raw
+    for name, ne, _, new_gt, _, _, _, o in plan:
+        hdr += base._s(name) + struct.pack("<I", len(ne)) + struct.pack("<%dQ" % len(ne), *ne) + struct.pack("<IQ", new_gt, o)
+    hdr += b"\0" * ((-len(hdr)) % base.ALIGN)
+    q = Writer.quantizers.get(gt_new)
+    with open(src, "rb") as fi, open(out, "wb") as fo:
+        fo.write(hdr)
+        for name, ne, gt, new_gt, at, nb_old, nb_new, _ in plan:
+            fi.seek(at)
+            if new_gt == gt:
+                left = nb_old
+                while left:
+                    b = fi.read(min(left, 1 << 26))
+                    if not b:
+                        raise Refused("source pack is truncated: " + src)
+                    fo.write(b)
+                    left -= len(b)
+            else:
+                width, rows, done, step = ne[0], int(np.prod(ne[1:])), 0, 1 << 18
+                for r0 in range(0, rows, step):
+                    n = min(rows, r0 + step) - r0
+                    raw = np.frombuffer(fi.read(n * width * 2), dtype=np.uint16).reshape(n, width)
+                    b = q(base.as_f32(raw))
+                    fo.write(b)
+                    done += len(b)
+                if done != nb_new:
+                    raise RuntimeError("%s: wrote %d bytes, planned %d" % (name, done, nb_new))
+            fo.write(b"\0" * (-nb_new % base.ALIGN))
+    return {"tool": "tools/qwen4/convert.py --repack-ple", "source": os.path.abspath(src), "path": out,
+            "ple_type": ple_type, "tensors": nt, "bytes": sum(p_[6] for p_ in plan)}
+
+
+class Writer(base.GGUFWriter):
+    quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
+                  GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl}  # compiled loop, threads = --jobs
+
+
+    def kv(self, key, typ, val):
+        self.kvs.append(_kv_u64_array_patch()(key, typ, val))
+
+
+def nbytes(shape, gtype):
+    n = int(np.prod(shape, dtype=np.int64))
+    block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18)}.get(gtype)
+    if block:
+        if shape[-1] % block[0]:
+            raise Refused("%s needs rows %% %d" % (TYPE_NAMES[gtype], block[0]))
+        return n // block[0] * block[1]
+    return n * (2 if gtype == GGML_BF16 else 4)
+
+
+# ----------------------------------------------------------------------------- build
+def plan_main(st, tc, pack, ple_type=None):
+    p = Plan(st, pack, ple_type)
+    kinds = layer_kinds(tc)
+    ple_i = ple_layer(tc)
+    p.matrix("token_embd.weight", LM + "embed_tokens.weight")
+    rows, dim = ple_table(p, LM + "layers.%d." % ple_i)
+    for i, kind in enumerate(kinds):
+        src, blk = LM + "layers.%d." % i, "blk.%d." % i
+        add_hc(p, blk + "hc_attn", src + "attn_hyper_connection")
+        add_hc(p, blk + "hc_ffn", src + "mlp_hyper_connection")
+        if i == ple_i:
+            add_ple(p, blk, src, tc)
+        (add_attention if kind == "attn" else add_gdn)(p, blk, src, tc)
+        add_moe(p, blk, src, tc)
+    add_hc(p, "output_hc", LM + "hyper_connection_mixer", inject=False)
+    p.matrix("output.weight", "lm_head.weight")
+    ple = dict(ple_meta(p, LM + "layers.%d." % ple_i), layer=ple_i, rows=rows, dim=dim)
+    return p, ple
+
+
+def plan_mtp(st, tc, pack):
+    """The MTP block as its own GGUF sidecar: blk.N (N = hidden layers) only, in the closed census the engine's sidecar
+    binding checks (src/qwen35/mtp/mtp_sidecar_binding.cpp specs()). The release has no dedicated MTP embedding/head:
+    the sidecar declares `nextn_shared_target_tensors` and borrows the target's token_embd / output at load."""
+    p = Plan(st, pack)
+    n = tc["num_hidden_layers"]
+    if tc.get("mtp_num_hidden_layers", 1) != 1:
+        raise Refused("exactly one MTP layer is mapped")
+    blk, src = "blk.%d." % n, "mtp.layers.0."
+    add_hc(p, blk + "hc_attn", src + "attn_hyper_connection")
+    add_hc(p, blk + "hc_ffn", src + "mlp_hyper_connection")
+    add_attention(p, blk, src, tc)
+    add_moe(p, blk, src, tc)
+    p.gain(blk + "nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight", plus_one=True)
+    p.gain(blk + "nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight", plus_one=True)
+    fe, fh = p.src("mtp.fc_embedding.weight"), p.src("mtp.fc_hidden.weight")
+    h = tc["hidden_size"]
+    # eh_proj columns: [embedding | hidden] (checked against the published sidecar).
+    p.add(blk + "nextn.eh_proj.weight", (h, 2 * h), p.mat_type(),
+          lambda: [np.concatenate([base.as_f32(p.st.read(fe)), base.as_f32(p.st.read(fh))], axis=1)])
+    p.gain(blk + "nextn.hc_head_norm.weight", "mtp.hyper_connection_mixer.hc_norm.weight", plus_one=True)
+    p.matrix(blk + "nextn.hc_head_down.weight", "mtp.hyper_connection_mixer.input_mix_weight_down.weight")
+    p.matrix(blk + "nextn.hc_head_up.weight", "mtp.hyper_connection_mixer.input_mix_weight_up.weight")
+    return p
+
+
+def write(p, path, tc, tok, blocks, nextn, ple):
+    g = Writer(path)
+    add_meta(g, tc, tok, blocks, nextn, ple)
+    for name, shape, gtype, prod in p.items:
+        g.add(name, shape, gtype, nbytes(shape, gtype), prod)
+    g.write()
+    return [{"name": n, "shape": list(s), "type": TYPE_NAMES[t]}
+            for n, s, t, _ in p.items]
+
+
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None):
+    tc = text_config(hf_dir)
+    st = base.SafeTensors(hf_dir)
+    tok = hf_tokenizer.build(hf_dir)
+    p, ple = plan_main(st, tc, pack, ple_type)
+    pm = plan_mtp(st, tc, pack) if mtp_out else None
+    used = p.used | (pm.used if pm else set())
+    skipped = sorted(k for k in st.index if k not in used)
+    vision = [k for k in skipped if k.startswith("model.visual.")]
+    stray = [k for k in skipped if not k.startswith("model.visual.") and not (k.startswith("mtp.") and not mtp_out)]
+    if stray:
+        raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
+    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": p.ple_type, "source": os.path.abspath(hf_dir),
+           "release_tensors": len(st.index), "skipped_vision": len(vision),
+           "skipped_mtp": 0 if mtp_out else sum(1 for k in skipped if k.startswith("mtp.")),
+           "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
+           "main": {"path": out, "blocks": tc["num_hidden_layers"], "tensors": len(p.items),
+                    "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
+    if pm:
+        rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
+                      "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
+    if reuse:
+        if os.path.abspath(reuse) == os.path.abspath(out):
+            raise Refused("--reuse must name another file than OUT")
+        rec["main"]["reused_from"] = os.path.abspath(reuse)
+        rec["main"]["reused_tensors"] = len(reuse_from(p, reuse))
+    if mtp_only:
+        if not pm:
+            raise Refused("--mtp-only needs --mtp-out")
+        del rec["main"]
+    if not plan_only:
+        if not mtp_only:
+            rec["main"]["layout"] = write(p, out, tc, tok, tc["num_hidden_layers"], 0, ple)
+        if pm:
+            rec["mtp"]["layout"] = write(pm, mtp_out, tc, tok, tc["num_hidden_layers"] + 1, 1, None)
+        for part in ("main", "mtp"):
+            if part in rec:
+                h = hashlib.sha256()
+                with open(rec[part]["path"], "rb") as f:
+                    for b in iter(lambda: f.read(1 << 24), b""):
+                        h.update(b)
+                rec[part]["sha256"] = h.hexdigest()
+    if receipt:
+        with open(receipt, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=1)
+            f.write("\n")
+    return rec
+
+
+# ----------------------------------------------------------------------------- synthetic release (tests)
+def synthetic_hf(out, seed=7):
+    """A tiny random model in the release's layout and naming (4 layers, PLE on layer 1, one attention layer, MTP)."""
+    import base64
+    rng = np.random.default_rng(seed)
+    os.makedirs(out, exist_ok=True)
+    n_base = 256 + 40  # bytes + the 40 two-byte merges below
+    tc = {"hidden_size": 256,  # K % 256 for the Q4_K experts
+           "num_hidden_layers": 4, "num_attention_heads": 2, "num_key_value_heads": 1,
+          "head_dim": 32, "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16,
+          "linear_value_head_dim": 16, "linear_conv_kernel_dim": 4, "num_experts": 4, "num_experts_per_tok": 2,
+          "moe_intermediate_size": 32, "shared_expert_intermediate_size": 32, "hc_count": 4, "hc_lowrank": 32,
+          "full_attention_interval": 4, "vocab_size": n_base + hf_tokenizer.RESERVED_SPECIALS, "ple_layer_ids": [2], "ngram_size": 3,
+          "heads_per_ngram": 2, "ple_conv_kernel_size": 4, "ple_embed_dim": 64, "indexer_n_heads": 2,
+          "indexer_head_dim": 32, "indexer_kv_heads": 1, "indexer_budget": 64, "indexer_compress_ratio": 4,
+          "rms_norm_eps": 1e-6, "max_position_embeddings": 4096, "eos_token_id": n_base, "bos_token_id": n_base,
+          "mtp_num_hidden_layers": 1, "mtp_use_dedicated_embeddings": False, "partial_rotary_factor": 0.25,
+          "rope_parameters": {"rope_theta": 1e7, "partial_rotary_factor": 0.25},
+          "layer_types": ["linear_attention"] * 3 + ["full_attention"], "output_gate_type": "sigmoid",
+          "hidden_act": "silu"}
+    json.dump({"text_config": tc}, open(os.path.join(out, "config.json"), "w"))
+    # byte tokens + 44 merges of printable pairs (each a single merge of lower ranks)
+    toks = [bytes([b]) for b in range(256)]
+    for a in b"etaoinsrhd":
+        for b2 in b"etao":
+            if len(toks) < n_base:
+                toks.append(bytes([a, b2]))
+    with open(os.path.join(out, "tiktoken.model"), "w") as f:
+        for r, t in enumerate(toks):
+            f.write("%s %d\n" % (base64.b64encode(t).decode(), r))
+    assert len(toks) == n_base
+    specials = {str(n_base + i): {"content": c, "special": i != 3} for i, c in
+                enumerate(["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|fim_prefix|>"])}
+    json.dump({"added_tokens_decoder": specials, "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>"},
+              open(os.path.join(out, "tokenizer_config.json"), "w"))
+    h, v = tc["hidden_size"], tc["vocab_size"]
+    hc = tc["hc_count"] * h
+    T = {}
+
+    def w(name, *shape):
+        T[name] = base.to_bf16(rng.standard_normal(shape).astype(np.float32) * 0.1)
+
+    def hcb(pfx, inject=True):
+        w(pfx + ".hc_norm.weight", hc)
+        w(pfx + ".input_mix_weight_down.weight", tc["hc_lowrank"], hc)
+        w(pfx + ".input_mix_weight_up.weight", hc, tc["hc_lowrank"])
+        if inject:
+            w(pfx + ".block_inject_weight.weight", tc["hc_count"], hc)
+
+    def moe(src):
+        e, ff = tc["num_experts"], tc["moe_intermediate_size"]
+        w(src + "mlp.gate.weight", e, h)
+        w(src + "mlp.experts.gate_up_proj", e, 2 * ff, h)
+        w(src + "mlp.experts.down_proj", e, h, ff)
+        for n, s in (("gate_proj", (ff, h)), ("up_proj", (ff, h)), ("down_proj", (h, ff))):
+            w(src + "mlp.shared_expert.%s.weight" % n, *s)
+        w(src + "mlp.shared_expert_gate.weight", 1, h)
+
+    def attn(src):
+        a, hd = src + "self_attn.", tc["head_dim"]
+        w(a + "q_proj.weight", 2 * tc["num_attention_heads"] * hd, h)
+        w(a + "k_proj.weight", tc["num_key_value_heads"] * hd, h)
+        w(a + "v_proj.weight", tc["num_key_value_heads"] * hd, h)
+        w(a + "o_proj.weight", h, tc["num_attention_heads"] * hd)
+        w(a + "q_norm.weight", hd)
+        w(a + "k_norm.weight", hd)
+        w(a + "indexer.index_qk_proj.weight", (tc["indexer_n_heads"] + 1) * tc["indexer_head_dim"], h)
+        w(a + "indexer.q_layernorm.weight", tc["indexer_head_dim"])
+        w(a + "indexer.k_layernorm.weight", tc["indexer_head_dim"])
+
+    w(LM + "embed_tokens.weight", v, h)
+    w("lm_head.weight", v, h)
+    hcb(LM + "hyper_connection_mixer", inject=False)
+    kq = tc["linear_num_key_heads"] * tc["linear_key_head_dim"]
+    vd = tc["linear_num_value_heads"] * tc["linear_value_head_dim"]
+    for i in range(tc["num_hidden_layers"]):
+        src = LM + "layers.%d." % i
+        hcb(src + "attn_hyper_connection")
+        hcb(src + "mlp_hyper_connection")
+        moe(src)
+        if i == 3:
+            attn(src)
+        else:
+            g = src + "linear_attn."
+            w(g + "in_proj_qkv.weight", 2 * kq + vd, h)
+            w(g + "in_proj_z.weight", vd, h)
+            w(g + "in_proj_a.weight", tc["linear_num_value_heads"], h)
+            w(g + "in_proj_b.weight", tc["linear_num_value_heads"], h)
+            w(g + "conv1d.weight", 2 * kq + vd, 1, 4)
+            w(g + "A_log", tc["linear_num_value_heads"])
+            w(g + "dt_bias", tc["linear_num_value_heads"])
+            w(g + "norm.weight", tc["linear_value_head_dim"])
+            w(g + "out_proj.weight", h, vd)
+    x = LM + "layers.1.ple."
+    w(x + "key_proj.weight", hc, h)
+    w(x + "value_proj.weight", h, h)
+    w(x + "conv1d.weight", hc, 1, 4)
+    for n in ("norm_key", "norm_query", "norm_conv"):
+        w(x + n + ".weight", hc)
+    for s in range(12):  # > 10 shards: the numeric order differs from the lexicographic one
+        w(x + "ple_embedding.ngram_embedding.shard_%d.weight" % s, 3 + s % 2, 32)  # width % 32: block PLE types
+    T[x + "ple_embedding.layer_multipliers"] = np.array([3, 5, 7], dtype=np.int64)
+    T[x + "ple_embedding.ngram_heads_offsets"] = np.array([0, 11, 22, 33], dtype=np.int64)
+    T[x + "ple_embedding.ngram_heads_vocab_sizes"] = np.array([11, 11, 11, 11], dtype=np.int64)
+    src = "mtp.layers.0."
+    hcb(src + "attn_hyper_connection")
+    hcb(src + "mlp_hyper_connection")
+    attn(src)
+    moe(src)
+    hcb("mtp.hyper_connection_mixer", inject=False)
+    w("mtp.fc_embedding.weight", h, h)
+    w("mtp.fc_hidden.weight", h, h)
+    w("mtp.pre_fc_norm_embedding.weight", h)
+    w("mtp.pre_fc_norm_hidden.weight", hc)
+    w("model.visual.blocks.0.attn.qkv.weight", 8, 8)
+    names = sorted(T)
+    half = len(names) // 2
+    for idx, part in enumerate((names[:half], names[half:])):
+        _write_st(os.path.join(out, "model-%05d-of-00002.safetensors" % (idx + 1)), {k: T[k] for k in part})
+    return tc
+
+
+def _write_st(path, tensors):
+    import struct
+    hdr, off = {}, 0
+    for k, a in tensors.items():
+        dt = {np.dtype(np.uint16): "BF16", np.dtype(np.float32): "F32", np.dtype(np.int64): "I64"}[a.dtype]
+        hdr[k] = {"dtype": dt, "shape": list(a.shape), "data_offsets": [off, off + a.nbytes]}
+        off += a.nbytes
+    h = json.dumps(hdr).encode()
+    h += b" " * ((8 - len(h) % 8) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(h)))
+        f.write(h)
+        for a in tensors.values():
+            f.write(np.ascontiguousarray(a).tobytes())
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("hf_dir", nargs="?")
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--pack", choices=PACKS, default="bf16")
+    ap.add_argument("--mtp-out")
+    ap.add_argument("--receipt")
+    ap.add_argument("--plan-only", action="store_true", help="check the map and print sizes, write nothing")
+    ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default=None,
+                    help="PLE n-gram table storage override (default: bf16 for the bf16 file, iq4_nl = the family "
+                         "product rule for q8_0 / q4_k)")
+    ap.add_argument("--reuse", metavar="GGUF", help="copy the stored bytes of every tensor whose name, type and shape "
+                    "equal one of this earlier pack (e.g. only the PLE table changes)")
+    ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
+                    "--ple-type (default iq4_nl); no release needed")
+    ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
+    ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
+    ap.add_argument("--synthetic-hf", metavar="OUTDIR")
+    a = ap.parse_args(argv)
+    global JOBS
+    JOBS = max(1, a.jobs)
+    ggml_ref_quant.set_threads(JOBS)
+    try:
+        if a.synthetic_hf:
+            synthetic_hf(a.synthetic_hf)
+            return 0
+        if a.repack_ple:
+            out = a.out or a.hf_dir  # one positional: OUT
+            if not out or os.path.abspath(out) == os.path.abspath(a.repack_ple):
+                ap.error("--repack-ple PACK OUT (another file)")
+            rec = repack_ple(a.repack_ple, out, a.ple_type or "iq4_nl")
+            h = hashlib.sha256()
+            with open(out, "rb") as f:
+                for b in iter(lambda: f.read(1 << 24), b""):
+                    h.update(b)
+            rec["sha256"] = h.hexdigest()
+            if a.receipt:
+                with open(a.receipt, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, indent=1)
+                    f.write("\n")
+            print("qwen4 repack: ple=%s tensors=%d bytes=%d sha256=%s" % (rec["ple_type"], rec["tensors"], rec["bytes"],
+                                                                           rec["sha256"]))
+            return 0
+        if not a.hf_dir or not a.out:
+            ap.error("HF_DIR and OUT are required")
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse)
+        for part in ("main", "mtp"):
+            if part in rec:
+                r = rec[part]
+                print("qwen4 convert %s: pack=%s ple=%s tensors=%d reused=%d bytes=%d%s" % (
+                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r.get("reused_tensors", 0), r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+        print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
+            rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
+            rec["tokenizer"]["merges"]))
+        return 0
+    except Refused as e:
+        print("qwen4 convert refused: %s" % e, file=sys.stderr)
+        return 2
+    finally:
+        _shutdown_pool()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

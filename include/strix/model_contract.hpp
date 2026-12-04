@@ -4,7 +4,10 @@
 #include "strix/kv_storage.hpp"
 #include "strix/recurrent_state_type.hpp"
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace strix {
 
@@ -26,6 +29,11 @@ using AttentionKvStorage = kv::Form;
 // Captured from the official Qwen config pinned in artifacts/. These values
 // describe shapes only; they do not define operator semantics.
 struct ModelContract {
+    // Described identity (models/<name>.toml): the description name, the GGUF general.architecture of the
+    // shipped pack and its pack label. Defaults are the Flash Next contract; qwen4_35b_a3b() rebinds them.
+    std::string_view name = "qwen3.8-flash-next";
+    std::string_view gguf_architecture = "qwen4exp";
+    std::string_view source_pack = "Q4_K_XL";
     std::uint64_t vocab_size = 248320;
     std::uint64_t hidden_size = 2560;
     std::uint64_t max_position_embeddings = 262144;
@@ -89,6 +97,14 @@ struct ModelContract {
     AttentionKvStorage attention_kv_storage = AttentionKvStorage::bf16;
 
     [[nodiscard]] static ModelContract qwen38_flash_next();
+    // Same operator graph, smaller dimensions (models/qwen4-35b-a3b.toml, bound from its generated header).
+    // Admission is opt-in: see admit_described_qwen_contract.
+    [[nodiscard]] static ModelContract qwen4_35b_a3b();
+    // Every described contract of the Qwen adapter, Flash Next first (the default when nothing else matches).
+    [[nodiscard]] static std::vector<ModelContract> described_qwen_contracts();
+    // The described contract named by a description file; nullopt when the name is not described.
+    [[nodiscard]] static std::optional<ModelContract> described_qwen_contract(std::string_view name);
+    [[nodiscard]] bool is_qwen38_flash_next() const noexcept { return name == "qwen3.8-flash-next"; }
 
     [[nodiscard]] constexpr std::uint64_t rotary_dim() const noexcept {
         return static_cast<std::uint64_t>(
@@ -111,6 +127,14 @@ struct ModelContract {
 
     [[nodiscard]] std::string validate() const;
 };
+
+// Opt-in admission of a described contract other than Flash Next: STRIX_QWEN_DESCRIBED_MODELS is a comma list of
+// description names (default empty = only Flash Next is admitted, as before). Returns an empty string when admitted,
+// else the refusal text naming the switch.
+[[nodiscard]] std::string admit_described_qwen_contract(const ModelContract& model, const char* switch_value);
+// One startup receipt line for the resolved contract (name, architecture, the dimensions that differ between
+// described contracts, admission state).
+[[nodiscard]] std::string described_qwen_contract_receipt(const ModelContract& model);
 
 // Shared numerical predicate for captures, MTP and merged QSA rows. A table
 // allocation may be replaced by byte-identical coefficients for eager work;

@@ -473,6 +473,10 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/core/token_sampling_device_body.inl")
         set_tests_properties(strix-token-sampling-launch-schedule PROPERTIES
             LABELS "cpu;sampling;contracts" TIMEOUT 30)
+        add_test(NAME strix-qwen4-convert-tests
+            COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/qwen4_convert_test.py")
+        set_tests_properties(strix-qwen4-convert-tests PROPERTIES
+            LABELS "cpu;qwen;tools" TIMEOUT 120 SKIP_RETURN_CODE 77)
     endif()
 endif()
 if(BUILD_TESTING AND CMAKE_EXPORT_COMPILE_COMMANDS AND CMAKE_GENERATOR MATCHES "Ninja|Makefiles"
@@ -2458,6 +2462,13 @@ if(BUILD_TESTING)
     add_test(NAME strix-model-description-tests COMMAND strix-model-description-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen3.8-flash-next.toml")
     set_tests_properties(strix-model-description-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+
+    add_executable(strix-qwen-described-contract-tests tests/qwen_described_contract_tests.cpp)
+    target_link_libraries(strix-qwen-described-contract-tests PRIVATE strix_qwen_model_description strix_model_registry)
+    strix_target_warnings(strix-qwen-described-contract-tests)
+    add_test(NAME strix-qwen-described-contract-tests COMMAND strix-qwen-described-contract-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(strix-qwen-described-contract-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
 
     add_executable(strix-model-registry-tests tests/model_registry_tests.cpp)
     target_link_libraries(strix-model-registry-tests PRIVATE strix_model_registry)

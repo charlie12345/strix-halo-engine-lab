@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""tools/qwen4/convert.py + hf_tokenizer.py on a synthetic release: every engine tensor is the named release tensor in
+the engine's order (tiled GDN value heads, split HC down/inject, gate|up experts, q|k indexer, [embedding | hidden]
+MTP fusion, +1 norm gains, numeric PLE shard order), the packs agree, the tokenizer merge rule, and the refusals."""
+import base64
+import json
+import os
+import struct
+import sys
+import tempfile
+
+try:
+    import numpy as np
+except ImportError:  # the converter needs numpy; CTest reads 77 as skipped
+    print("SKIP qwen4 convert tests: numpy is not installed")
+    sys.exit(77)
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, os.path.join(ROOT, "tools", "qwen4"))
+import convert as cv  # noqa: E402
+import hf_tokenizer as ht  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "tools", "weight"))
+import ggml_ref_quant as gq_quant  # noqa: E402
+
+base = cv.base
+LM = cv.LM
+
+
+def read_gguf(path):
+    """metadata dict and tensors name -> (ggml type, torch-order shape, raw bytes)."""
+    data = open(path, "rb").read()
+    pos = [0]
+
+    def take(fmt):
+        v = struct.unpack_from("<" + fmt, data, pos[0])
+        pos[0] += struct.calcsize("<" + fmt)
+        return v[0] if len(v) == 1 else v
+
+    def s():
+        n = take("Q")
+        v = data[pos[0]:pos[0] + n].decode("utf-8")
+        pos[0] += n
+        return v
+
+    scal = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+    def val(t):
+        if t == 8:
+            return s()
+        if t == 9:
+            et, n = take("I"), take("Q")
+            return [val(et) for _ in range(n)]
+        return take(scal[t])
+    assert data[:4] == b"GGUF"
+    pos[0] = 4
+    _, nt, nkv = take("I"), take("Q"), take("Q")
+    meta = {}
+    for _ in range(nkv):
+        k = s()
+        meta[k] = val(take("I"))
+    infos = []
+    for _ in range(nt):
+        name = s()
+        nd = take("I")
+        ne = [take("Q") for _ in range(nd)]
+        infos.append((name, take("I"), tuple(reversed(ne)), take("Q")))
+    start = (pos[0] + 31) // 32 * 32
+    tensors = {}
+    for name, ty, shape, off in infos:
+        n = cv.nbytes(shape, ty)
+        tensors[name] = (ty, shape, data[start + off:start + off + n])
+    return meta, tensors
+
+
+def f32_of(t):
+    ty, shape, raw = t
+    if ty == cv.GGML_F32:
+        return np.frombuffer(raw, np.float32).reshape(shape)
+    if ty == cv.GGML_BF16:
+        return base.as_f32(np.frombuffer(raw, np.uint16).reshape(shape))
+    q = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+    d = q[:, :2].copy().view(np.float16).astype(np.float32)
+    return (q[:, 2:].view(np.int8).astype(np.float32) * d).reshape(shape)
+
+
+def check(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+def test_layout(tmp):
+    hf = os.path.join(tmp, "hf")
+    tc = cv.synthetic_hf(hf)
+    st = base.SafeTensors(hf)
+    R = lambda n: base.as_f32(st.read(n))  # noqa: E731
+    out, mtp = os.path.join(tmp, "m.gguf"), os.path.join(tmp, "mtp.gguf")
+    rec = cv.convert(hf, out, "bf16", mtp, os.path.join(tmp, "r.json"))
+    meta, T = read_gguf(out)
+    G = lambda n: f32_of(T[n])  # noqa: E731
+    check(meta["general.architecture"] == "qwen4exp" and meta["qwen4exp.block_count"] == 4, "main header")
+    check(meta["qwen4exp.attention.recurrent_layers"] == [True, True, True, False], "recurrent layers")
+    check(meta["tokenizer.ggml.pre"] == "qwen4", "pre name")
+    check(meta["qwen4exp.ple.layers"] == [1] and meta["qwen4exp.ple.layer_multipliers"] == [3, 5, 7], "ple meta")
+    tt = meta["tokenizer.ggml.token_type"]
+    n_base = 296
+    check(tt[n_base:n_base + 4] == [3, 3, 3, 4] and tt[n_base + 4] == 5, "special types (fim user-defined)")
+    # GDN tiled value heads
+    perm, vrows = cv.tiled(tc)
+    check(list(perm) == [0, 2, 1, 3], "tiled perm 4 v heads / 2 k heads")
+    g = LM + "layers.0.linear_attn."
+    qkv = R(g + "in_proj_qkv.weight")
+    check(np.array_equal(G("blk.0.attn_qkv.weight")[:64], qkv[:64]), "q,k rows unchanged")
+    check(np.array_equal(G("blk.0.attn_qkv.weight")[64:], qkv[64:][vrows]), "v rows tiled")
+    check(np.array_equal(G("blk.0.attn_qkv.weight")[64 + 16:64 + 32], qkv[64 + 32:64 + 48]), "v head 1 = release 2")
+    check(np.array_equal(G("blk.0.attn_gate.weight"), R(g + "in_proj_z.weight")[vrows]), "z tiled")
+    check(np.array_equal(G("blk.0.ssm_beta.weight"), R(g + "in_proj_b.weight")[perm]), "beta tiled")
+    check(np.array_equal(G("blk.0.ssm_alpha.weight"), R(g + "in_proj_a.weight")[perm]), "alpha tiled")
+    check(np.array_equal(G("blk.0.ssm_out.weight"), R(g + "out_proj.weight")[:, vrows]), "out columns tiled")
+    check(np.array_equal(G("blk.0.ssm_conv1d.weight")[64:], R(g + "conv1d.weight")[64:, 0][vrows]), "conv tiled")
+    check(np.array_equal(G("blk.0.ssm_a"), (-np.exp(R(g + "A_log").astype(np.float64))).astype(np.float32)[perm]),
+          "ssm_a = -exp(A_log) tiled")
+    check(np.array_equal(G("blk.0.ssm_dt.bias"), R(g + "dt_bias")[perm]), "dt tiled")
+    check(np.array_equal(G("blk.0.ssm_norm.weight"), R(g + "norm.weight")), "gated norm gain as stored")
+    # HC split + norms
+    hcp = LM + "layers.2.mlp_hyper_connection."
+    check(np.array_equal(G("blk.2.hc_ffn_down.weight"), R(hcp + "input_mix_weight_down.weight")), "hc down")
+    check(np.array_equal(G("blk.2.hc_ffn_inject.weight"), R(hcp + "block_inject_weight.weight")), "hc inject")
+    check(np.array_equal(G("blk.2.hc_ffn_norm.weight"), R(hcp + "hc_norm.weight") + 1), "hc norm +1")
+    check("output_hc_inject.weight" not in T and "output_hc_down.weight" in T, "output mix has no inject")
+    # MoE
+    gu = R(LM + "layers.3.mlp.experts.gate_up_proj")
+    check(np.array_equal(G("blk.3.ffn_gate_exps.weight"), gu[:, :32]), "expert gate = first half")
+    check(np.array_equal(G("blk.3.ffn_up_exps.weight"), gu[:, 32:]), "expert up = second half")
+    check(G("blk.3.ffn_gate_inp_shexp.weight").shape == (tc["hidden_size"],), "shared gate is a vector")
+    # attention + indexer
+    a = LM + "layers.3.self_attn."
+    qk = R(a + "indexer.index_qk_proj.weight")
+    check(np.array_equal(G("blk.3.indexer.q_proj.weight"), qk[:64]) and
+          np.array_equal(G("blk.3.indexer.k_proj.weight"), qk[64:]), "indexer q|k")
+    check(T["blk.3.indexer.q_proj.weight"][0] == cv.GGML_BF16, "indexer stays BF16")
+    check(np.array_equal(G("blk.3.attn_q_norm.weight"), R(a + "q_norm.weight") + 1), "q norm +1")
+    check("blk.0.attn_q.weight" not in T and "blk.3.attn_qkv.weight" not in T, "layer kinds")
+    # PLE: numeric shard order (shard_10 after shard_9, not after shard_1)
+    shards = [R(LM + "layers.1.ple.ple_embedding.ngram_embedding.shard_%d.weight" % i) for i in range(12)]
+    check(np.array_equal(G("per_layer_token_embd.weight"), np.concatenate(shards)), "PLE shards in numeric order")
+    check(np.array_equal(G("blk.1.ple_norm_conv.weight"), R(LM + "layers.1.ple.norm_conv.weight") + 1), "ple +1")
+    check("blk.0.ple_key.weight" not in T and "blk.1.ple_key.weight" in T, "PLE on the layer before ple_layer_ids")
+    # MTP file
+    mm, M = read_gguf(mtp)
+    check(mm["qwen4exp.block_count"] == 5 and mm["qwen4exp.nextn_predict_layers"] == 1, "mtp header")
+    eh = f32_of(M["blk.4.nextn.eh_proj.weight"])
+    hs = tc["hidden_size"]
+    check(np.array_equal(eh[:, :hs], R("mtp.fc_embedding.weight")) and np.array_equal(eh[:, hs:], R("mtp.fc_hidden.weight")),
+          "eh_proj = [embedding | hidden]")
+    check(np.array_equal(f32_of(M["blk.4.nextn.hnorm.weight"]), R("mtp.pre_fc_norm_hidden.weight") + 1), "hnorm +1")
+    check(all(n.startswith("blk.4.") for n in M) and len(M) == 32, "mtp sidecar: the closed 32-tensor census, no copies")
+    check(mm["qwen4exp.nextn_shared_target_tensors"] is True and mm["qwen4exp.attention.indexer.head_count"] == 2 and
+          mm["qwen4exp.attention.indexer.key_length"] == 32 and mm["qwen4exp.attention.indexer.top_k"] == 64,
+          "mtp sidecar header: shared target tensors + the binding's indexer keys")
+    check("qwen4exp.nextn_shared_target_tensors" not in meta, "main file declares no sidecar sharing")
+    only = os.path.join(tmp, "mtp-only.gguf")
+    reco = cv.convert(hf, os.path.join(tmp, "unused.gguf"), "bf16", only, mtp_only=True)
+    check("main" not in reco and not os.path.exists(os.path.join(tmp, "unused.gguf")) and
+          open(only, "rb").read() == open(mtp, "rb").read(), "--mtp-only writes the same sidecar bytes alone")
+    check(rec["skipped_vision"] == 1 and rec["skipped_mtp"] == 0, "receipt skips")
+    # Q8_0 pack: same layout, matrices quantized with the shared reference quantizer, gains identical
+    out8 = os.path.join(tmp, "m8.gguf")
+    cv.convert(hf, out8, "q8_0")
+    _, T8 = read_gguf(out8)
+    check(set(T8) == set(T), "packs hold the same tensors")
+    check(T8["blk.0.attn_qkv.weight"][2] == base.quant_q8_0(G("blk.0.attn_qkv.weight")), "q8_0 = reference quant")
+    check(T8["blk.0.ssm_a"][2] == T["blk.0.ssm_a"][2], "gains unchanged by the pack")
+    check(T["per_layer_token_embd.weight"][0] == cv.GGML_BF16 and T8["per_layer_token_embd.weight"][0] == cv.GGML_IQ4_NL,
+          "PLE table: BF16 in the reference file, IQ4_NL (family product rule) in the Strix packs")
+    err = np.abs(f32_of(T8["blk.3.ffn_down_exps.weight"]) - G("blk.3.ffn_down_exps.weight")).max()
+    check(err < 0.01, "q8_0 dequant close (%g)" % err)
+    # Q4_K product pack: routed gate/up Q4_K, down Q5_1, everything else as the q8_0 pack
+    out4 = os.path.join(tmp, "m4.gguf")
+    cv.convert(hf, out4, "q4_k")
+    _, T4 = read_gguf(out4)
+    check(T4["blk.0.ffn_gate_exps.weight"][0] == cv.GGML_Q4_K and T4["blk.0.ffn_up_exps.weight"][0] == cv.GGML_Q4_K
+          and T4["blk.0.ffn_down_exps.weight"][0] == cv.GGML_Q5_1, "product expert types")
+    check(all(T4[n] == T8[n] for n in T8 if "_exps" not in n), "non-expert tensors equal the q8_0 pack")
+    gq = gq_quant.dequant_q4_k(T4["blk.0.ffn_gate_exps.weight"][2], 4 * 32, tc["hidden_size"]).reshape(4, 32, -1)
+    err4 = np.abs(gq - G("blk.0.ffn_gate_exps.weight")).max()
+    check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
+    # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
+    table = np.concatenate(shards).astype(np.float32)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+        outp = os.path.join(tmp, "m4-%s.gguf" % name)
+        recp = cv.convert(hf, outp, "q4_k", ple_type=name)
+        _, TP = read_gguf(outp)
+        pt = TP["per_layer_token_embd.weight"]
+        check(pt[0] == gt and recp["ple_type"] == name, "ple type %s stored" % name)
+        check(all(TP[n] == T4[n] for n in T4 if n != "per_layer_token_embd.weight"), "only the PLE table changes (%s)" % name)
+        y = deq(pt[2], table.shape[0], table.shape[1])
+        rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
+        check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+        if name == "iq4_nl":
+            check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
+        # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release
+        outb = os.path.join(tmp, "m4-bf16ple.gguf")
+        if not os.path.exists(outb):
+            cv.convert(hf, outb, "q4_k", ple_type="bf16")
+        outk = os.path.join(tmp, "m4-%s-repack.gguf" % name)
+        reck = cv.repack_ple(outb, outk, name)
+        check(reck["bytes"] == recp["main"]["bytes"] and open(outk, "rb").read() == open(outp, "rb").read(),
+              "--repack-ple gives the converter's bytes (%s)" % name)
+        # --reuse: the same file when every other tensor is copied from the default pack
+        outr = os.path.join(tmp, "m4-%s-reuse.gguf" % name)
+        recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
+        check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
+              open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
+        raise AssertionError("lossy PLE accepted for the bf16 reference")
+    except cv.Refused as e:
+        check("keeps the BF16 PLE table" in str(e), "lossy PLE refusal: %s" % e)
+
+
+def test_refusals(tmp):
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf)
+    st_files = sorted(f for f in os.listdir(hf) if f.endswith(".safetensors"))
+    # a stray release tensor (not vision, not mapped) is refused
+    extra = os.path.join(hf, "model-extra.safetensors")
+    cv._write_st(extra, {LM + "layers.0.unknown.weight": np.zeros((2, 2), np.uint16)})
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True)
+        raise AssertionError("stray tensor accepted")
+    except cv.Refused as e:
+        check("no engine tensor" in str(e), "stray refusal message")
+    os.remove(extra)
+    # a release whose layer kinds differ from the config is refused (a GDN tensor is missing on an attention layer)
+    cfg = json.load(open(os.path.join(hf, "config.json")))
+    cfg["text_config"]["full_attention_interval"] = 2
+    cfg["text_config"]["layer_types"] = ["linear_attention", "full_attention"] * 2
+    json.dump(cfg, open(os.path.join(hf, "config.json"), "w"))
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True)
+        raise AssertionError("missing tensor accepted")
+    except cv.Refused as e:
+        check("release tensor missing: " + LM + "layers.1.self_attn." in str(e), "missing refusal: %s" % e)
+    check(len(st_files) == 2, "synthetic shards")
+
+
+def test_tokenizer_merge_rule(tmp):
+    d = os.path.join(tmp, "tok")
+    os.makedirs(d)
+    toks = [bytes([b]) for b in range(256)] + [b"ab", b"xyz", b"xy", b"pqr", b"abab"]
+    with open(os.path.join(d, "tiktoken.model"), "w") as f:
+        for r, t in enumerate(toks):
+            f.write("%s %d\n" % (base64.b64encode(t).decode(), r))
+    json.dump({"text_config": {"vocab_size": len(toks) + ht.RESERVED_SPECIALS}}, open(os.path.join(d, "config.json"), "w"))
+    json.dump({"added_tokens_decoder": {}, "eos_token": None}, open(os.path.join(d, "tokenizer_config.json"), "w"))
+    t = ht.build(d)
+    bu = ht.byte_unicode()
+    m = lambda a, b: "".join(bu[x] for x in a) + " " + "".join(bu[x] for x in b)  # noqa: E731
+    # ab: one merge; xyz: no lower-rank pair -> last step of full-vocabulary encoding (xy ranks above xyz);
+    # xy: one merge; pqr: no merge at all; abab: ab + ab
+    check(t["merges"] == [m(b"a", b"b"), m(b"xy", b"z"), m(b"x", b"y"), m(b"ab", b"ab")], "merge rule %r" % t["merges"])
+    check(t["tokens"][len(toks)] == "[PAD%d]" % len(toks) and t["token_type"][len(toks)] == 5, "reserved slots")
+
+
+def test_ref_quantizers(tmp):
+    rng = np.random.default_rng(3)
+    x = rng.standard_normal((8, 512)).astype(np.float32)
+    x[1] = 0.0  # flat block
+    x[2] = np.abs(x[2]) + 1.0  # all positive: min clamps to 0 in Q4_K
+    r5 = gq_quant.quant_q5_1(x)
+    check(len(r5) == 8 * 16 * 24, "q5_1 size")
+    y5 = gq_quant.dequant_q5_1(r5, 8, 512)
+    step = (x.reshape(-1, 32).max(1) - x.reshape(-1, 32).min(1)) / 31
+    check(np.all(np.abs(y5 - x).reshape(-1, 32).max(1) <= step * 0.52 + 1e-3), "q5_1 within half a step (+ fp16 d, m rounding)")
+    r4 = gq_quant.quant_q4_k(x)
+    check(len(r4) == 8 * 2 * 144, "q4_k size")
+    y4 = gq_quant.dequant_q4_k(r4, 8, 512)
+    check(np.all(y4[1] == 0), "q4_k flat block is zero")
+    rel = np.sqrt(((y4 - x) ** 2).mean()) / np.sqrt((x ** 2).mean())
+    check(rel < 0.12, "q4_k relative rms error %g" % rel)
+    # the searched scale is never worse than the plain min/max scale (weighted error, per sub-block)
+    X = x.reshape(-1, 32)
+    W = np.sqrt((X * X).sum(1) / 32)[:, None] + np.abs(X)
+    sc, mn, L = gq_quant._make_qkx2(X, W)
+    lo = np.minimum(X.min(1), 0)
+    rng_ = np.where(X.max(1) > lo, X.max(1) - lo, 1)
+    L0 = np.clip(np.rint(15 / rng_[:, None] * (X - lo[:, None])), 0, 15)
+    e0 = (W * (rng_[:, None] / 15 * L0 + lo[:, None] - X) ** 2).sum(1)
+    e1 = (W * (sc[:, None] * L - mn[:, None] - X) ** 2).sum(1)
+    check(np.all(e1 <= e0 + 1e-4), "make_qkx2 search does not lose to its start")
+
+
+def _iq4nl_scalar(xb):
+    """Direct sequential float32 port of ggml quantize_row_iq4_nl_impl for one 32-block (no imatrix, ntry 7)."""
+    f = np.float32
+    v = [int(t) for t in gq_quant.IQ4NL_VALUES]
+
+    def idx(a):
+        if a <= v[0]:
+            return 0
+        if a >= v[15]:
+            return 15
+        ml, mu = 0, 15
+        while mu - ml > 1:
+            mav = (ml + mu) // 2
+            if a < v[mav]:
+                mu = mav
+            else:
+                ml = mav
+        return mu - 1 if a - f(v[mu - 1]) < f(v[mu]) - a else mu
+
+    amax, mx = f(0), f(0)
+    for t in xb:
+        if abs(t) > amax:
+            amax, mx = f(abs(t)), f(t)
+    if amax < f(1e-15):
+        d = f(0)
+    else:
+        def fit(inv):
+            sqx, sq2 = f(0), f(0)
+            for t in xb:
+                q = f(v[idx(f(inv * t))])
+                w = f(t * t)
+                sqx, sq2 = f(sqx + f(f(w * q) * t)), f(sq2 + f(f(w * q) * q))
+            return sqx, sq2
+        sqx, sq2 = fit(f(f(1) / f(-mx / f(v[0]))))
+        d = f(sqx / sq2)
+        best = f(d * sqx)
+        for itry in range(-7, 8):
+            sqx, sq2 = fit(f(f(itry + v[0]) / mx))
+            if sq2 > 0 and f(sqx * sqx) > f(best * sq2):
+                d = f(sqx / sq2)
+                best = f(d * sqx)
+    inv = f(1) / d if d else f(0)
+    L = [idx(f(inv * t)) for t in xb]
+    return np.float16(d).tobytes() + bytes(L[j] | (L[16 + j] << 4) for j in range(16))
+
+
+def test_iq4_nl(tmp):
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((6, 128)).astype(np.float32)
+    x[1] = 0.0                       # flat block: scale 0, every index the table entry nearest 0
+    x[2, :32] = 1e-3                 # one repeated value
+    x[3] *= np.float32(40)           # large magnitude
+    raw = gq_quant.quant_iq4_nl(x)
+    check(len(raw) == 6 * 4 * 18, "iq4_nl size")
+    y = gq_quant.dequant_iq4_nl(raw, 6, 128)
+    check(np.all(y[1] == 0), "iq4_nl flat block is zero")
+    rel = np.sqrt(((y - x) ** 2).mean()) / np.sqrt((x ** 2).mean())
+    check(rel < 0.12, "iq4_nl relative rms error %g" % rel)
+    # vectorised = ggml's sequential algorithm; numpy's pairwise sums may only flip an exact tie, so the weighted
+    # error of any differing block must equal the scalar one to float precision
+    B = x.reshape(-1, 32)
+    same = 0
+    for i, xb in enumerate(B):
+        a, s = raw[18 * i:18 * i + 18], _iq4nl_scalar(xb)
+        if a == s:
+            same += 1
+            continue
+        def objective(enc):  # ggml's selection score (sum w q x)^2 / sum w q^2 of the stored indices, float64
+            L = np.frombuffer(enc[2:], np.uint8)
+            q = gq_quant.IQ4NL_VALUES[np.concatenate([L & 0x0F, L >> 4])].astype(np.float64)
+            w = xb.astype(np.float64) ** 2
+            return (w * q * xb).sum() ** 2 / (w * q * q).sum()
+        oa, os_ = objective(a), objective(s)
+        check(abs(oa - os_) <= 1e-5 * os_, "iq4_nl block %d differs from the scalar port beyond a tie (%g vs %g)" % (i, oa, os_))
+    check(same >= len(B) - 1, "iq4_nl byte-equal to the scalar port on %d/%d blocks" % (same, len(B)))
+
+
+def test_golden_compare(tmp):
+    import golden_compare as gc
+    g = {"gen": [5, 6, 7, 8], "steps": [{"margin": 1.0}, {"margin": 0.01}, {"margin": 2.0}, {"margin": 2.0}]}
+    check(gc.compare(g, [5, 6, 7, 8], 0.05)["cls"] == "equal", "equal ids")
+    r = gc.compare(g, [5, 9, 1, 1], 0.05)
+    check(r["cls"] == "near-tie" and r["ok"] and r["first_diff"] == 1, "divergence at a near tie passes")
+    r = gc.compare(g, [5, 6, 9, 8], 0.05)
+    check(r["cls"] == "DIVERGED" and not r["ok"] and r["match"] == 2, "confident divergence fails")
+    check(not gc.compare(g, [5, 6], 0.05)["ok"], "short output fails")
+
+
+def main():
+    for fn in (test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+        with tempfile.TemporaryDirectory() as tmp:
+            fn(tmp)
+        print("PASS", fn.__name__)
+    print("qwen4 convert tests: PASS")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,66 @@
+{
+ "tool": "tools/qwen4/ref_forward.py",
+ "source": "official BF16 release Qwen/Qwen4-35B-A3B rev 849378c8 (path on the authoring host)",
+ "gen": 64,
+ "arith": "BF16 weights, float32 activations, greedy",
+ "torch": "2.10.0+cpu",
+ "prompts": [
+  {
+   "name": "code-0",
+   "file": "code-0.gen.u32",
+   "sha256": "f6c6a10faf6801b40314d14eef256c1de6e4273e42384fb2dc9d02badf4f1165",
+   "min_margin": 0.057094573974609375,
+   "seconds": 45.3
+  },
+  {
+   "name": "code-1",
+   "file": "code-1.gen.u32",
+   "sha256": "89521aef262408a29fb1a9365eb427065d982550295aa7c18a5493765fa634e7",
+   "min_margin": 0.031571388244628906,
+   "seconds": 40.6
+  },
+  {
+   "name": "code-2",
+   "file": "code-2.gen.u32",
+   "sha256": "a914b86b3d40d6d0f45f3a64441970a16ad168f09d4879848765fb11e53af318",
+   "min_margin": 0.0028934478759765625,
+   "seconds": 40.4
+  },
+  {
+   "name": "en-prose",
+   "file": "en-prose.gen.u32",
+   "sha256": "68a0f3d84aae9060c582af3f6d95470cbe923dc4865c175726d4c2f986815fd4",
+   "min_margin": 0.0025663375854492188,
+   "seconds": 48.7
+  },
+  {
+   "name": "ja-prose",
+   "file": "ja-prose.gen.u32",
+   "sha256": "d6c0eddda44fb8d803ce62532071dcd1e00fb3906b08e3800220a4d4033075ea",
+   "min_margin": 0.16848182678222656,
+   "seconds": 51.8
+  },
+  {
+   "name": "json-0",
+   "file": "json-0.gen.u32",
+   "sha256": "3221c00f361373fb75f18a55ee6f64a640b4ac981b9f93de97a3725c5b73b3a4",
+   "min_margin": 0.015819549560546875,
+   "seconds": 60.9
+  },
+  {
+   "name": "json-1",
+   "file": "json-1.gen.u32",
+   "sha256": "23d047497c439c5b46aa274b602064026bc85946612e1e080aa9ee9636d1d259",
+   "min_margin": 0.042354583740234375,
+   "seconds": 49.0
+  },
+  {
+   "name": "think",
+   "file": "think.gen.u32",
+   "sha256": "96d3b251c7544db361d3c3f6159b8be023e6635c0789c062e19049abac27d8dc",
+   "min_margin": 0.059149742126464844,
+   "seconds": 38.3
+  }
+ ],
+ "prompts_from": "q4_ref c062bffae8 tools/qwen4/golden (same files, sha256 in each NAME.json)"
+}

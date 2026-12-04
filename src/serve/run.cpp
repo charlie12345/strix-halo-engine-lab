@@ -205,7 +205,9 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         bool exact = false;
         for (const auto& e : entries) if (e.id == model || e.name == model) exact = true;
         for (const auto& e : entries) {
-            if (!model.empty() && !(exact ? e.id == model || e.name == model : e.family == model)) continue;
+            // A row marked select = "exact" (a second described contract of a family) never answers the family alias.
+            if (!model.empty() && !(exact ? e.id == model || e.name == model : e.family == model && e.select != "exact"))
+                continue;
             if (!description.empty() && fs::path(e.description).lexically_normal() != fs::path(description).lexically_normal()) continue;
             selected.push_back(&e);
         }

@@ -1298,9 +1298,9 @@ static int run_decode_entry(
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
     if (options.print_model_graph || options.print_plan) {
-        auto described_model = strix::ModelContract::qwen38_flash_next();
-        described_model.attention_kv_storage = options.attention_kv_storage;
         const auto weights = strix::gguf::read_file(options.model_path);
+        auto described_model = strix::qwen_description::resolve_described_model(weights);
+        described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
         const auto graph = strix::qwen_description::model_graph_from_contract(described_model);
         const auto source = strix::build_serial_decode_execution_plan(described_model);
@@ -1415,9 +1415,8 @@ static int run_decode_entry(
     std::optional<strix::ExecutionPhaseScope> setup_phase;
     if (host_telemetry.enabled) setup_phase.emplace(strix::ExecutionPhase::admission);
 
-    auto model =
-        strix::ModelContract::
-            qwen38_flash_next();
+    // Described contract from the GGUF header (Flash Next unless another described contract is opted in).
+    auto model = strix::qwen_description::resolve_described_model(strix::gguf::read_file(options.model_path));
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
 

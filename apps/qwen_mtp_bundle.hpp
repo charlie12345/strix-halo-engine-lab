@@ -248,6 +248,9 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
     put("--mtp-sidecar-bytes",std::to_string(profile.sidecar_bytes));
     put("--mtp-spec-min-p",min_p);
     for (const auto& [key,value]:mtp_production_bundle_options) {
+        // A target without the batched verify window verifies row by row: no window options.
+        if (!profile.target.batched_verify && (key.starts_with("--mtp-target-window") || key.starts_with("--mtp-window")))
+            continue;
         if (key=="--mtp-draft-vocab") {
             if (!in.vocabulary_dir.empty()) put(key,"auto:"+in.vocabulary_dir.string());
             continue;

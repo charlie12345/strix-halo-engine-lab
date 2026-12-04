@@ -28,7 +28,7 @@ struct HipMoeExpertsLauncherConfig {
     bool grouped_exact_q51_down = false;
     bool q51_slot_parallel_down = false;
     bool deferred_moe_status = false;
-    // STRIX_QWEN_LEVER_EXT=moe-wave-rows (default off): the serial per-slot routed experts with one wave per output row
+    // STRIX_QWEN_LEVER_EXT=moe-wave-rows (default on with the capability set; 0 = off): the serial per-slot routed experts with one wave per output row
     // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
     // one launch. Kinds outside the wave set keep the incumbent launches.
     bool wave_rows = false;
@@ -141,5 +141,27 @@ public:
 private:
     HipMoeExpertsLauncherConfig config_;
 };
+
+// moe-wave-rows bitwise probe (review P2-2): one random fixture per case on the current device; the wave-row
+// gate+up and down chain are compared byte for byte with the incumbent per-slot block launches
+// (selected_projection_kernel / selected_down_accumulate_kernel from the cleared FP32 accumulation).
+namespace moe_wave_rows_probe {
+struct Case {
+    std::uint32_t gate_up_type = 12;  // ggml type of gate and up (Q4_K 12, Q5_K 13, Q8_0 8)
+    std::uint32_t down_type = 7;      // ggml type of down (Q5_1 7, Q8_0 8, Q5_K 13)
+    std::uint32_t hidden = 0;
+    std::uint32_t intermediate = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k = 0;
+    bool bf16_input = false;
+};
+struct Result {
+    std::uint64_t gate_up_bytes = 0;
+    std::uint64_t gate_up_differing_bytes = 0;
+    std::uint64_t down_bytes = 0;
+    std::uint64_t down_differing_bytes = 0;
+};
+[[nodiscard]] Result run(const Case& c, std::uint64_t seed);
+}  // namespace moe_wave_rows_probe
 
 }  // namespace strix

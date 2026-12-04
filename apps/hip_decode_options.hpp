@@ -377,7 +377,7 @@ struct Options {
     OptimizationProfile optimization_profile = OptimizationProfile::automatic;
     // STRIX_QWEN_LEVER_CAPABILITY read once by parse_options (nullopt = the tier decides; off = tester's off switch).
     std::optional<qwen_lever::Mode> lever_capability;
-    // STRIX_QWEN_LEVER_EXT read once by parse_options (default none); the resolver turns the admitted ones into the
+    // STRIX_QWEN_LEVER_EXT read once by parse_options (default all; 0 = off); the resolver turns the admitted ones into the
     // three switches below (EXACT, bitwise their incumbent paths).
     qwen_lever::Extensions lever_ext;
     bool hc_q8_injection = false;

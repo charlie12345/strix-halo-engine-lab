@@ -6000,6 +6000,11 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-hc-deferred-norm-tests)
         add_test(NAME strix-hip-hc-deferred-norm-tests COMMAND strix-hip-hc-deferred-norm-tests)
 
+        add_executable(strix-hip-moe-wave-rows-probe-tests tests/hip_moe_wave_rows_probe_tests.hip)
+        set_target_properties(strix-hip-moe-wave-rows-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_link_libraries(strix-hip-moe-wave-rows-probe-tests PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-moe-wave-rows-probe-tests)
+        add_test(NAME strix-hip-moe-wave-rows-probe-tests COMMAND strix-hip-moe-wave-rows-probe-tests)
         add_executable(strix-hip-lane-chain-hyper-projection-tests tests/hip_lane_chain_hyper_projection_tests.hip)
         set_target_properties(strix-hip-lane-chain-hyper-projection-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-lane-chain-hyper-projection-tests PRIVATE strix_hip_runtime)

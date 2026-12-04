@@ -41,13 +41,14 @@ enum class Mode : std::uint8_t { off, exact, fast };
     if (v == "fast") return Mode::fast;
     throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast (got '" + std::string(v) + "')");
 }
-// STRIX_QWEN_LEVER_EXT (default off, read once at startup like the switch above): EXACT extensions of the set, each
+// STRIX_QWEN_LEVER_EXT (default all, read once at startup like the switch above): EXACT extensions of the set, each
 // bitwise its incumbent path (device memcmp tests), applied only with the capability set (exact or fast):
 //   hc-q8-inject   typed HC projections also take a Q8_0 injection tensor (Qwen4 packs; the generic path decodes
 //                  the same Q8_0 block), which unlocks hc-typed, hc-q8-output and hc-lane-chain on those packs
 //   hc-lane-proj   HC down/inject projections as one ascending lane chain per output (typed projections only)
 //   moe-wave-rows  routed experts with one wave per output row (the 256 virtual leaves + tree of the block GEMV)
-// Value: 0/off/empty = none, all, or a comma list of the names. Anything else is a startup refusal.
+// Value: unset = all (the default), 0/off/empty = none (tester's off switch), all, or a comma list of the names.
+// Anything else is a startup refusal.
 struct Extensions {
     bool hc_q8_inject = false;
     bool hc_lane_projection = false;
@@ -56,7 +57,7 @@ struct Extensions {
 };
 [[nodiscard]] inline Extensions parse_extensions(const char* value) {
     Extensions e;
-    if (value == nullptr) return e;
+    if (value == nullptr) return Extensions{true, true, true};
     const std::string_view v(value);
     if (v.empty() || v == "0" || v == "off") return e;
     if (v == "all") return Extensions{true, true, true};
@@ -120,7 +121,7 @@ struct Capability {
     // slot-parallel Q5_1 down, batched activation.
     bool a8_gate_up = false;
     bool a8_q51_down = false;
-    // STRIX_QWEN_LEVER_EXT (Extensions): EXACT, admitted only when requested.
+    // STRIX_QWEN_LEVER_EXT (Extensions, default all): EXACT, admitted unless the ext switch is 0.
     bool hyper_lane_projection = false;  // hc-lane-proj: typed, width % 256, rank <= 512
     bool moe_wave_rows = false;          // moe-wave-rows: routed kinds in the wave set
     std::string first_missing;         // first lever the file cannot take, with the admission's reason

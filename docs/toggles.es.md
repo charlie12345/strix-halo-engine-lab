@@ -559,6 +559,7 @@ Sigue el enlace para ver la ganancia, las precondiciones y el interruptor de apa
 | `STRIX_QSA_UNION_MERGE` | qwen | 1 (from 49,152 blocks; range form below) | [qwen-qsa-union-merge](optimizations.md#qwen-qsa-union-merge) |
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
+| `STRIX_QWEN_LEVER_EXT` | qwen | ON (sin definir = all; STRIX_QWEN_LEVER_EXT=0 restaura los kernels anteriores) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
 | `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |

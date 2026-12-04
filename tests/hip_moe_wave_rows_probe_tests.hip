@@ -1,0 +1,46 @@
+// moe-wave-rows bitwise probe (review P2-2): wave-row gate+up and down chain vs the incumbent per-slot block GEMV
+// launches; every case must report differing_bytes 0. Shapes: Flash Next (H 2560, I 640: down width not % 256),
+// Qwen4 (H 2048, I 512: Q4_K/Q5_1 whole-chunk paths), Q5_K and Q8_0 packs, widths not % 256, BF16 and FP32 input.
+#include "strix/hip_moe_experts_launcher.hpp"
+
+#include <hip/hip_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+
+int main() {
+    using strix::moe_wave_rows_probe::Case;
+    const Case cases[] = {
+        {12U, 7U, 2560U, 640U, 16U, 10U, true},
+        {12U, 7U, 2560U, 640U, 16U, 10U, false},
+        {12U, 7U, 2048U, 512U, 16U, 8U, true},
+        {12U, 8U, 2048U, 512U, 16U, 8U, true},
+        {12U, 13U, 2048U, 512U, 16U, 8U, false},
+        {13U, 13U, 2048U, 512U, 16U, 8U, true},
+        {13U, 7U, 2560U, 640U, 16U, 10U, true},
+        {8U, 8U, 2080U, 544U, 12U, 4U, false},
+        {8U, 7U, 1056U, 160U, 12U, 6U, true},
+        {8U, 13U, 1056U, 768U, 12U, 3U, false},
+    };
+    int failures = 0;
+    std::uint64_t seed = 0x5741564552535052ULL;
+    try {
+        for (const auto& c : cases) {
+            const auto r = strix::moe_wave_rows_probe::run(c, seed++);
+            const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U;
+            failures += ok ? 0 : 1;
+            std::printf("moe-wave-rows probe gate_up=%u down=%u H=%u I=%u K=%u input=%s gate_up_bytes=%llu "
+                "differing_bytes=%llu down_bytes=%llu differing_bytes=%llu %s\n",
+                c.gate_up_type, c.down_type, c.hidden, c.intermediate, c.top_k, c.bf16_input ? "bf16" : "fp32",
+                static_cast<unsigned long long>(r.gate_up_bytes), static_cast<unsigned long long>(r.gate_up_differing_bytes),
+                static_cast<unsigned long long>(r.down_bytes), static_cast<unsigned long long>(r.down_differing_bytes),
+                ok ? "PASS" : "FAIL");
+        }
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "moe-wave-rows probe error: %s\n", e.what());
+        return 2;
+    }
+    std::printf("moe-wave-rows probe %s (%d failing cases)\n", failures == 0 ? "PASS" : "FAIL", failures);
+    return failures == 0 ? 0 : 1;
+}

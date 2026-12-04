@@ -56,6 +56,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <type_traits>
 
 namespace strix {
 namespace {
@@ -691,7 +692,7 @@ __device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const 
     }
 }
 
-// moe-wave-rows (STRIX_QWEN_LEVER_EXT, default off): selected_projection_kernel with one wave per output row. Leaf
+// moe-wave-rows (STRIX_QWEN_LEVER_EXT, default all; 0 = off): selected_projection_kernel with one wave per output row. Leaf
 // t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
 // same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight rows per 256-thread
 // block; blockIdx.y = 2 slot + role: role 0 runs the gate tensor into slots[slot][0, width), role 1 the up tensor
@@ -1792,13 +1793,19 @@ PreparedMoeExperts prepare_moe_experts(
         static_cast<std::uint64_t>(
             config.top_k) *
         sizeof(float);
-    const auto temporary_required = config.q4k_a8g32_gate_up ?
+    // A8 and moe-wave-rows may both be configured: a layer without the A8 pack falls through to launch_typed, whose
+    // wave-row slots follow the incumbent block, so the workspace is the max of both layouts (review P2-1).
+    const auto incumbent_required =
+        (2ULL * config.intermediate_size + config.hidden_size) * sizeof(float) + sizeof(std::uint32_t);
+    const auto a8_required = config.q4k_a8g32_gate_up ?
         moe_q4k_a8::build_runtime_workspace(config.hidden_size, config.intermediate_size,
             config.expert_count, config.top_k, config.q51_slot_parallel_down,
-            config.a8_down_q51 || config.a8_down_q80).total_bytes :
-        config.wave_rows ? wave_rows_slots_offset(config.intermediate_size, config.hidden_size) +
-            2ULL * config.top_k * config.intermediate_size * sizeof(float) :
-        (2ULL * config.intermediate_size + config.hidden_size) * sizeof(float) + sizeof(std::uint32_t);
+            config.a8_down_q51 || config.a8_down_q80).total_bytes : 0ULL;
+    const auto wave_rows_required = config.wave_rows ?
+        wave_rows_slots_offset(config.intermediate_size, config.hidden_size) +
+            2ULL * config.top_k * config.intermediate_size * sizeof(float) : 0ULL;
+    const auto temporary_required = std::max({incumbent_required,
+        static_cast<std::uint64_t>(a8_required), static_cast<std::uint64_t>(wave_rows_required)});
 
     if (hidden.bytes <
             hidden_required ||
@@ -3670,4 +3677,136 @@ void enqueue_q4k_a8_serial_tail_for_test(bool fused, const float* rawdots, const
         record, static_cast<hipStream_t>(stream));
 }
 #endif
+
+namespace moe_wave_rows_probe {
+namespace {
+struct DeviceBytes {
+    void* p = nullptr;
+    explicit DeviceBytes(std::size_t n) { check_hip(hipMalloc(&p, n == 0 ? 1 : n), "moe-wave-rows probe allocation"); }
+    ~DeviceBytes() { if (p) static_cast<void>(hipFree(p)); }
+    DeviceBytes(const DeviceBytes&) = delete;
+    DeviceBytes& operator=(const DeviceBytes&) = delete;
+    DeviceBytes(DeviceBytes&& other) noexcept : p(std::exchange(other.p, nullptr)) {}
+    DeviceBytes& operator=(DeviceBytes&&) = delete;
+    [[nodiscard]] std::uintptr_t address() const noexcept { return reinterpret_cast<std::uintptr_t>(p); }
+};
+struct Rng {
+    std::uint64_t s;
+    std::uint32_t next() noexcept { s = s * 6364136223846793005ULL + 1442695040888963407ULL; return static_cast<std::uint32_t>(s >> 33U); }
+    float unit() noexcept { return static_cast<float>(next() & 0xFFFFFFU) / 8388608.0F - 1.0F; }
+};
+std::uint32_t block_bytes(WeightKind k) {
+    switch (k) {
+    case WeightKind::q8_0: return static_cast<std::uint32_t>(sizeof(Q8Block));
+    case WeightKind::q5_1: return static_cast<std::uint32_t>(sizeof(Q51Block));
+    case WeightKind::q4_k: return static_cast<std::uint32_t>(sizeof(Q4KBlock));
+    case WeightKind::q5_k: return static_cast<std::uint32_t>(sizeof(Q5KBlock));
+    default: throw std::invalid_argument("moe-wave-rows probe kind outside the wave set");
+    }
+}
+// Random codes; the FP16 scale fields (d, and m/dmin for Q5_1/K-quants) get finite normal values so no NaN payload
+// can hide a difference.
+std::vector<std::uint8_t> random_weights(WeightKind k, std::uint64_t bytes, Rng& rng) {
+    std::vector<std::uint8_t> w(static_cast<std::size_t>(bytes));
+    for (auto& b : w) b = static_cast<std::uint8_t>(rng.next() & 0xFFU);
+    const auto block = block_bytes(k);
+    const auto halves = k == WeightKind::q8_0 ? 1U : 2U;
+    for (std::uint64_t o = 0; o + block <= bytes; o += block)
+        for (std::uint32_t h = 0; h < halves; ++h) {
+            const auto bits = static_cast<std::uint16_t>(((rng.next() & 1U) << 15U) | (0x2C00U + (rng.next() % 0x0C00U)));
+            std::memcpy(w.data() + o + 2U * h, &bits, 2);
+        }
+    return w;
+}
+DeviceBytes upload(const void* data, std::size_t n) {
+    DeviceBytes d(n);
+    check_hip(hipMemcpy(d.p, data, n, hipMemcpyHostToDevice), "moe-wave-rows probe upload");
+    return d;
+}
+std::vector<std::uint8_t> download(const DeviceBytes& d, std::size_t n) {
+    std::vector<std::uint8_t> h(n);
+    check_hip(hipMemcpy(h.data(), d.p, n, hipMemcpyDeviceToHost), "moe-wave-rows probe download");
+    return h;
+}
+std::uint64_t differing(const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b) {
+    std::uint64_t n = 0;
+    for (std::size_t i = 0; i < a.size(); ++i) n += a[i] != b[i] ? 1U : 0U;
+    return n;
+}
+template <typename Input>
+Result run_typed(const Case& c, Rng& rng) {
+    if (!wave_rows_kinds(c.gate_up_type, c.gate_up_type, c.down_type) || c.top_k == 0 || c.top_k > c.experts)
+        throw std::invalid_argument("moe-wave-rows probe case outside the wave set");
+    const auto gk = weight_kind(c.gate_up_type), dk = weight_kind(c.down_type);
+    const auto gate_bytes = required_weight_bytes(gk, c.hidden, c.intermediate, c.experts);
+    const auto down_bytes = required_weight_bytes(dk, c.intermediate, c.hidden, c.experts);
+    const auto gate = random_weights(gk, gate_bytes, rng), up = random_weights(gk, gate_bytes, rng);
+    const auto down = random_weights(dk, down_bytes, rng);
+    std::vector<Input> input(c.hidden);
+    for (auto& v : input) {
+        const float f = rng.unit();
+        if constexpr (std::is_same_v<Input, float>) v = f;
+        else { std::uint32_t bits; std::memcpy(&bits, &f, 4); v = static_cast<std::uint16_t>(bits >> 16U); }
+    }
+    std::vector<std::uint32_t> routes;
+    while (routes.size() < c.top_k) {
+        const auto e = rng.next() % c.experts;
+        if (std::find(routes.begin(), routes.end(), e) == routes.end()) routes.push_back(e);
+    }
+    std::vector<float> route_weights(c.top_k);
+    for (auto& w : route_weights) w = 0.5F * (rng.unit() + 1.0F);
+    const auto slot_floats = 2ULL * c.top_k * c.intermediate;
+    std::vector<float> intermediates(slot_floats);
+    for (auto& v : intermediates) v = rng.unit();
+    const std::uint32_t zero = 0;
+    auto d_gate = upload(gate.data(), gate.size()), d_up = upload(up.data(), up.size());
+    auto d_down = upload(down.data(), down.size());
+    auto d_input = upload(input.data(), input.size() * sizeof(Input));
+    auto d_routes = upload(routes.data(), routes.size() * 4U);
+    auto d_weights = upload(route_weights.data(), route_weights.size() * 4U);
+    auto d_status = upload(&zero, 4U);
+    auto d_inter = upload(intermediates.data(), intermediates.size() * 4U);
+    const auto slot_bytes = static_cast<std::size_t>(slot_floats * 4ULL), out_bytes = static_cast<std::size_t>(c.hidden) * 4U;
+    DeviceBytes ref_slots(slot_bytes), wave_slots(slot_bytes), ref_out(out_bytes), wave_out(out_bytes);
+    check_hip(hipMemset(ref_slots.p, 0x7F, slot_bytes), "probe poison");
+    check_hip(hipMemset(wave_slots.p, 0xFF, slot_bytes), "probe poison");
+    check_hip(hipMemset(ref_out.p, 0, out_bytes), "probe clear accumulation");
+    check_hip(hipMemset(wave_out.p, 0xFF, out_bytes), "probe poison");
+    RuntimeTensorBinding bg, bu, bd;
+    bg.address = d_gate.address(); bg.bytes = gate_bytes;
+    bu.address = d_up.address(); bu.bytes = gate_bytes;
+    bd.address = d_down.address(); bd.bytes = down_bytes;
+    const auto* in = static_cast<const Input*>(d_input.p);
+    const auto* r = static_cast<const std::uint32_t*>(d_routes.p);
+    const auto* rw = static_cast<const float*>(d_weights.p);
+    const auto* st = static_cast<const std::uint32_t*>(d_status.p);
+    auto* rs = static_cast<float*>(ref_slots.p);
+    for (std::uint32_t slot = 0; slot < c.top_k; ++slot) {
+        launch_projection_by_kind(gk, in, r, slot, bg, c.hidden, c.intermediate, c.experts,
+            rs + 2ULL * slot * c.intermediate, st);
+        launch_projection_by_kind(gk, in, r, slot, bu, c.hidden, c.intermediate, c.experts,
+            rs + 2ULL * slot * c.intermediate + c.intermediate, st);
+    }
+    launch_wave_rows_gate_up(gk, in, r, c.top_k, bg, bu, c.hidden, c.intermediate, c.experts,
+        static_cast<float*>(wave_slots.p), st);
+    const auto* inter = static_cast<const float*>(d_inter.p);
+    for (std::uint32_t slot = 0; slot < c.top_k; ++slot)
+        launch_down_by_kind<float>(dk, inter + 2ULL * slot * c.intermediate, r, rw, slot, bd, c.intermediate,
+            c.hidden, c.experts, static_cast<float*>(ref_out.p), st);
+    launch_wave_rows_down(dk, inter, r, rw, c.top_k, bd, c.intermediate, c.hidden, c.experts,
+        static_cast<float*>(wave_out.p), st);
+    check_hip(hipDeviceSynchronize(), "moe-wave-rows probe drain");
+    Result result;
+    result.gate_up_bytes = slot_bytes;
+    result.gate_up_differing_bytes = differing(download(ref_slots, slot_bytes), download(wave_slots, slot_bytes));
+    result.down_bytes = out_bytes;
+    result.down_differing_bytes = differing(download(ref_out, out_bytes), download(wave_out, out_bytes));
+    return result;
+}
+}  // namespace
+Result run(const Case& c, std::uint64_t seed) {
+    Rng rng{seed};
+    return c.bf16_input ? run_typed<std::uint16_t>(c, rng) : run_typed<float>(c, rng);
+}
+}  // namespace moe_wave_rows_probe
 } // namespace strix

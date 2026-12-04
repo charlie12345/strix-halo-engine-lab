@@ -196,7 +196,9 @@ int main() try {
     {
         const auto e = qwen_lever::parse_extensions("hc-q8-inject,moe-wave-rows");
         expect(e.hc_q8_inject && !e.hc_lane_projection && e.moe_wave_rows, "ext list parse");
-        expect(!qwen_lever::parse_extensions(nullptr).any() && !qwen_lever::parse_extensions("").any() &&
+        const auto unset = qwen_lever::parse_extensions(nullptr);
+        expect(unset.hc_q8_inject && unset.hc_lane_projection && unset.moe_wave_rows, "ext unset = all (default)");
+        expect(!qwen_lever::parse_extensions("").any() &&
             !qwen_lever::parse_extensions("0").any() && !qwen_lever::parse_extensions("off").any(), "ext off forms");
         for (const char* bad : {"hc-q8", "all,moe-wave-rows", "moe-wave-rows,", ",hc-lane-proj", "1"}) {
             bool threw = false;

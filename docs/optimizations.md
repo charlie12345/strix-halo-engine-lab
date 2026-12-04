@@ -1601,6 +1601,26 @@ than the decode window read back the one argmax the engine returns for them (the
   [plan and tables](../include/strix/attn_row_share.hpp), [device test](../tests/hip_dense_decode_rows_tests.hip),
   [source-form test](../tests/dense_decode_exact_form_tests.py)
 
+<a id="qwen-lever-ext"></a>
+
+### Qwen decode capability extensions / Extensiones de la capacidad de decode Qwen
+
+**Control:** `STRIX_QWEN_LEVER_EXT` (read once at startup, CLI and server alike). **Default:** ON (unset = `all`,
+applied wherever the capability set applies). **OFF:** `STRIX_QWEN_LEVER_EXT=0` (tester switch; a comma list
+`hc-q8-inject,hc-lane-proj,moe-wave-rows` selects single levers; anything else is a startup refusal).
+
+Three EXACT levers, each bitwise its incumbent path:
+- `hc-q8-inject`: the typed HC projections also take a Q8_0 injection tensor (Qwen4 packs), which unlocks the typed,
+  Q8-output and lane-chain HC levers on those packs.
+- `hc-lane-proj`: HC down/inject projections as one ascending lane chain per output (HC width % 256).
+- `moe-wave-rows`: routed experts with one wave per output row (the 256 virtual leaves and tree of the block GEMV),
+  all top_k slots in three launches; the down chain sums the slots from +0 in the incumbent order. Packs outside
+  gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
+  workspace is the max of both layouts.
+
+Device tests: `strix-hip-lane-chain-hyper-projection-tests`, `strix-hip-moe-wave-rows-probe-tests` (differing bytes 0).
+Measured: Qwen4-35B-A3B one Strix node, EXACT plain decode 59.85 -> 25.01 ms/token (16.7 -> 40.0 tok/s), AB+BA, same ids.
+
 <a id="qwen-decode-fuse"></a>
 
 ### Qwen R1 GDN preparation fusion / Fusión de preparación GDN R1

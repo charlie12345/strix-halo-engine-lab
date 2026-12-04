@@ -137,6 +137,19 @@ int main() {
     expect(strix::build_serial_execution_buffer_plan(model, a8_down).mlp_intermediate_bytes ==
                quantized_down_buffers.mlp_intermediate_bytes,
            "Q8 extension reuses the same exclusive down workspace");
+    {
+        // Review P2-1: A8 and moe-wave-rows together reserve the max of both layouts (a layer without the A8 pack
+        // falls through to the wave-row launches, whose slots follow the incumbent block).
+        auto both = a8_down;
+        both.moe_wave_rows = true;
+        strix::ExecutionBufferRequest wave_only;
+        wave_only.moe_wave_rows = true;
+        const auto both_bytes = strix::build_serial_execution_buffer_plan(model, both).mlp_intermediate_bytes;
+        const auto wave_bytes = strix::build_serial_execution_buffer_plan(model, wave_only).mlp_intermediate_bytes;
+        expect(both_bytes >= quantized_down_buffers.mlp_intermediate_bytes && both_bytes >= wave_bytes &&
+                   (both_bytes == quantized_down_buffers.mlp_intermediate_bytes || both_bytes == wave_bytes),
+            "A8 + moe-wave-rows MoE temporary = max(A8 layout, wave-row layout)");
+    }
     for (unsigned failure_case = 0; failure_case != 4; ++failure_case) {
         auto bad = a8_down;
         if (failure_case == 0) bad.a8_down_q51 = false;

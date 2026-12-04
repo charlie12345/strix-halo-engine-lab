@@ -319,7 +319,7 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
     }
     const std::pair<const char*, std::uint64_t> dimensions[] = {
         {"vocab_size", m.vocab_size}, {"embedding_length", m.hidden_size},
-        {"context_length", m.max_position_embeddings}, {"block_count", m.hidden_layers},
+        {"context_length", m.max_position_embeddings},
         {"attention.head_count", m.attention_heads}, {"attention.head_count_kv", m.kv_heads},
         {"attention.key_length", m.head_dim}, {"attention.value_length", m.head_dim},
         {"attention.full_attention_interval", m.full_attention_interval},
@@ -335,6 +335,14 @@ std::vector<std::string> assert_gguf_matches(const ModelContract& m, const gguf:
     };
     const std::string prefix = std::string(m.gguf_architecture) + ".";
     for (const auto& [suffix, expected] : dimensions) uint_key(prefix + suffix, expected);
+    // A pack that carries the MTP layer (published llama.cpp-style files) declares it with nextn_predict_layers and
+    // counts it in block_count (hidden layers + MTP layers); without that key block_count is the hidden depth.
+    std::uint64_t mtp_layers = 0;
+    if (const auto* e = file.find_metadata(prefix + "nextn_predict_layers"); e && integer_type(e->type) &&
+        ((e->unsigned_value && *e->unsigned_value != 0) || (e->signed_value && *e->signed_value != 0)))
+        mtp_layers = m.mtp_full_attention_layers;
+    uint_key(prefix + "nextn_predict_layers", mtp_layers);  // when present: 0 or this contract's MTP depth
+    uint_key(prefix + "block_count", m.hidden_layers + mtp_layers);
     if (const auto* e = file.find_metadata("tokenizer.ggml.tokens")) {
         checked.push_back(e->key);
         if (e->type != gguf::ValueType::array || e->array_element_type != gguf::ValueType::string || e->array_length != m.vocab_size)

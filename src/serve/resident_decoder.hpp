@@ -3429,6 +3429,7 @@ private:
     };
     bool lazy_backfill_ = false;
     bool backfill_error_reported_ = false;
+    BackfillHysteresis backfill_hysteresis_;  // no re-backfill of a wave the idle hold just returned
     unsigned adopt_backfilled_slots(bool wait);
     LaneBackfill<BackfilledLane> backfill_;
 };

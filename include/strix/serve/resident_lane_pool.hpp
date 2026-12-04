@@ -82,6 +82,39 @@ private:
     return std::min(unbacked_free, backed);
 }
 
+// Backfill hysteresis. An idle release means the lanes backfilled ahead went unused for a whole hold: at a steady
+// load the 3/4 rule would allocate the same wave again at once and the hold would return it again (an allocate/free
+// cycle of the whole wave per hold period). After an idle release the next backfill therefore waits until the live
+// count exceeds the peak seen since the last backfill started (the load the released lanes were not needed for),
+// capped by the lanes still backed after the release (a load that fell from a higher peak re-arms once it again
+// needs more than the kept lanes). Residency timing only: the burst path (grow_served_slots) still backs any lane a
+// request needs.
+class BackfillHysteresis {
+public:
+    void observe(std::uint32_t live) noexcept { peak_ = std::max(peak_, live); }
+    void started(std::uint32_t live) noexcept { peak_ = live; }
+    // `backed` counts the lanes still backed after the release (slot 0 included).
+    void idle_released(std::uint32_t backed) noexcept {
+        latched_ = true;
+        ceiling_ = std::min(peak_, backed);
+        peak_ = 0U;
+    }
+    // Observes `live`, then answers whether a backfill may start now (the latch clears once the load is new).
+    [[nodiscard]] bool allows(std::uint32_t live) noexcept {
+        observe(live);
+        if (latched_ && live <= ceiling_) return false;
+        latched_ = false;
+        return true;
+    }
+    [[nodiscard]] bool latched() const noexcept { return latched_; }
+    [[nodiscard]] std::uint32_t ceiling() const noexcept { return ceiling_; }
+
+private:
+    std::uint32_t peak_ = 0U;
+    std::uint32_t ceiling_ = 0U;
+    bool latched_ = false;
+};
+
 // One in-flight batch of lane preparations on a worker thread. The factory runs off the owner thread and may only
 // allocate (no stream work, no shared mutable state: it reads values captured by the owner); it returns nullopt to
 // stop the batch (the next lane does not fit). take() hands the finished items to the owner thread, which installs

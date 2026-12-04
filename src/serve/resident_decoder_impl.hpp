@@ -320,10 +320,11 @@ bool ResidentDecoder<Binding>::lazy_slot_fits(unsigned slot, std::string_view or
 template <class Binding>
 void ResidentDecoder<Binding>::ensure_slot(unsigned slot) {
     if (slot >= slots_.size()) throw std::out_of_range("resident slot outside admitted capacity");
-    idle_lanes_.claimed(slot);  // admitted again: no longer an idle-release candidate
     // A finished backfill batch is installed first; an unfinished one is waited for before this lane is allocated here
     // (its lanes are already under way, and one allocator at a time keeps the free-memory figure exact).
     if (backfill_.in_flight()) (void)adopt_backfilled_slots(!slots_.get_if(slot));
+    // Claimed after the adoption: adopted lanes are held as idle, and this one is admitted (never an idle candidate).
+    idle_lanes_.claimed(slot);
     bool allocated = false;
     if (!slots_.get_if(slot)) {
         if (!lazy_slot_fits(slot, "prepare"))
@@ -430,14 +431,17 @@ template <class Binding>
 void ResidentDecoder<Binding>::backfill_served_slots(std::uint32_t live) {
     if (!lazy_backfill_ || staged_window_) return;
     if (backfill_.in_flight()) {
+        backfill_hysteresis_.observe(live);
         if (backfill_.finished()) (void)adopt_backfilled_slots(false);
         if (backfill_.in_flight()) return;
     }
+    if (!backfill_hysteresis_.allows(live)) return;
     std::vector<std::uint32_t> unbacked;
     for (std::uint32_t slot = 1U; slot < slots_.size(); ++slot)
         if (!slots_.get_if(slot)) unbacked.push_back(slot);
     const auto wave = lazy_backfill_wave(live, resident_slots_, static_cast<std::uint32_t>(unbacked.size()));
     if (wave == 0U) return;
+    backfill_hysteresis_.started(live);
     unbacked.resize(wave);
     // Everything the worker reads is captured here by value (layout_ is fixed after configuration and outlives the
     // worker: backfill_ is the decoder's last member). The worker allocates only; the owner installs between forwards.
@@ -559,6 +563,11 @@ unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_
     if (backed.empty()) return 0U;
     evict_slot_batch(backed);
     report_slot_memory("idle-release", static_cast<unsigned>(backed.size()));
+    if (lazy_backfill_) {
+        backfill_hysteresis_.idle_released(resident_slots_);
+        std::cerr << "strix-lazy-lanes/v1 event=backfill-hold ceiling=" << backfill_hysteresis_.ceiling()
+                  << " backed=" << resident_slots_ << '\n';
+    }
     return static_cast<unsigned>(backed.size());
 }
 

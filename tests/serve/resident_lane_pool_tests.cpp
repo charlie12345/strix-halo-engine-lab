@@ -317,10 +317,77 @@ void lazy_backfill() {
     }  // destruction joins the worker and frees the items not taken
 }
 
+// Steady load at 3/4 of the backed lanes: the backfilled wave is never used, the idle hold returns it, and without
+// hysteresis the same wave is allocated again at once (one allocate/free cycle per hold period).
+void backfill_hysteresis() {
+    using namespace std::chrono_literals;
+    using strix::serve::BackfillHysteresis;
+    using strix::serve::IdleLaneHold;
+    using strix::serve::lazy_backfill_wave;
+    struct Run {
+        std::uint32_t starts = 0U;
+        std::uint32_t releases = 0U;
+        std::uint32_t backed = 0U;
+    };
+    const auto steady = [](bool hysteresis, const std::vector<std::uint32_t>& live_by_second) {
+        IdleLaneHold hold;
+        hold.configure(64U, {.hold = 30s, .keep_warm = 8U});
+        BackfillHysteresis gate;
+        Run run{.backed = 8U};
+        const auto t0 = IdleLaneHold::Clock::time_point{} + 1h;
+        for (std::size_t second = 0U; second < live_by_second.size(); ++second) {
+            const auto now = t0 + std::chrono::seconds(static_cast<long long>(second));
+            const auto live = live_by_second[second];
+            // evict_idle_slots: due lanes are the most recent (highest) backed lanes in this model.
+            const auto due = hold.due(now, run.backed);
+            if (!due.empty()) {
+                for (const auto lane : due) hold.claimed(lane);
+                run.backed -= static_cast<std::uint32_t>(due.size());
+                ++run.releases;
+                gate.idle_released(run.backed);
+            }
+            // backfill_served_slots: the gate observes every step; adopted lanes are held as idle.
+            if (hysteresis && !gate.allows(live)) continue;
+            const auto wave = lazy_backfill_wave(live, run.backed, 64U - run.backed);
+            if (wave == 0U) continue;
+            gate.started(live);
+            for (std::uint32_t lane = run.backed; lane < run.backed + wave; ++lane) hold.released(lane, now);
+            run.backed += wave;
+            ++run.starts;
+        }
+        return run;
+    };
+    const std::vector<std::uint32_t> six(150U, 6U);
+    const auto churn = steady(false, six);
+    require(churn.starts >= 4U && churn.releases >= 4U, "without hysteresis the same wave is re-backfilled per hold");
+    const auto held = steady(true, six);
+    require(held.starts == 1U && held.releases == 1U && held.backed == 8U,
+            "with hysteresis one unused wave is returned once and not backfilled again at the same load");
+    auto rising = six;
+    for (std::size_t second = 125U; second < rising.size(); ++second) rising[second] = 7U;
+    const auto grew = steady(true, rising);
+    require(grew.starts == 2U && grew.backed == 16U, "a load above the released wave's peak re-arms the backfill");
+    // A load that fell from a higher peak re-arms once it needs more than the lanes kept after the release.
+    BackfillHysteresis gate;
+    gate.started(20U);
+    gate.idle_released(8U);
+    require(gate.latched() && gate.ceiling() == 8U && !gate.allows(6U) && !gate.allows(8U),
+            "after a drop the kept lanes cap the ceiling");
+    require(gate.allows(9U) && !gate.latched(), "past the kept lanes the latch clears");
+    // ensure_slot order: the adopted batch is held idle first, then the admitted lane is claimed (never idle).
+    IdleLaneHold order;
+    order.configure(4U, {});
+    const auto now = IdleLaneHold::Clock::time_point{} + 1h;
+    order.released(2U, now);  // adopt_backfilled_slots holds lane 2 (and the rest of its batch) as idle
+    order.claimed(2U);        // then ensure_slot(2) admits it
+    require(!order.idle(2U), "an admitted lane adopted from the backfill is not an idle-release candidate");
+}
+
 int main() {
     pool_lifecycle();
     test_lazy_planners();
     lazy_backfill();
+    backfill_hysteresis();
     pressure_budget();
     precision_fallback();
     lazy_switch_gates_pressure();

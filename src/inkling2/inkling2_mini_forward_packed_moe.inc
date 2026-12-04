@@ -99,7 +99,12 @@
                     batch, stream_, rows, moe_verify_union_.data()));
             return;
         }
-        if (chunk_kind_ != MiniAppendKind::prefill) {
+#if defined(__HIPCC__)
+        const bool grouped_tiles = dense_policy_.hip_grouped_expert_decode();
+#else
+        constexpr bool grouped_tiles = true;
+#endif
+        if (chunk_kind_ != MiniAppendKind::prefill && grouped_tiles) {
             if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
                     format, rows, batch, scratch, stream_, integer_kind_ == MiniAppendKind::verify,
                     cuda_small_moe_union_)) {

@@ -48,7 +48,7 @@ struct ResidentDensePolicy {
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
-    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@4";
+    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@5";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
@@ -177,6 +177,13 @@ struct ResidentDensePolicy {
     // and its KV (and every later token of that request) follows how the scheduler cut the prompt.
     [[nodiscard]] constexpr bool hip_fixed_rows(unsigned rows) const noexcept { return hip_fixed_wmma() && rows != 0U; }
     [[nodiscard]] constexpr bool hip_prompt_image_routes() const noexcept { return !hip_fixed_wmma(); }
+
+    // Routed experts of decode / verify rows. The grouped expert tiles start at a row count
+    // (moe_core::grouped_decode::admit_packed_rows, kWidePackedMinRows) and below it the rows take the one-row R1
+    // launches, so a routed row's bits followed the live width (C32 trace @4: first anchored breaks between wo and the
+    // next layer at widths 4|16 and 8|7). Under the fixed identity every width keeps the one-row R1 arithmetic (the rows
+    // and cohort launches store each row's one-row bits); otherwise the grouped tiles stay as they are.
+    [[nodiscard]] constexpr bool hip_grouped_expert_decode() const noexcept { return !hip_fixed_wmma(); }
 
     // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
     // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too

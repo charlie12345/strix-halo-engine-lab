@@ -669,6 +669,7 @@ inline MiniServeCohort make_mini_device_cohort(
                     ? "on" : "off")
               << " bf16_fixed_register " << (dense_policy.hip_fixed_wmma() &&
                     core::fma_rows::bf16_fixed_register_enabled() ? "on" : "off")
+              << " expert_decode " << (dense_policy.hip_grouped_expert_decode() ? "grouped" : "r1-rows")
 #else
               << " bf16_fixed_rows32 off"
               << " bf16_fixed_register off"

@@ -2377,6 +2377,17 @@ inline bool served_context_implies_unqualified(const Options& o) {
     return o.http_serve && o.context_explicit && o.context_tokens != 8192U && !o.unqualified_context;
 }
 
+// Quality tier of the run (product profile, `--profile`; none = the FAST preset) for the capability default.
+inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
+    switch (tier) {
+    case strix::profile::Name::standard: return qwen_lever::Tier::exact;
+    case strix::profile::Name::quality: return qwen_lever::Tier::quality;
+    case strix::profile::Name::turbo: return qwen_lever::Tier::turbo;
+    case strix::profile::Name::fast: break;
+    }
+    return qwen_lever::Tier::fast;
+}
+
 inline Options parse_options(
     int argc,
     char** argv, bool defer_qpf2k_defaults = false, std::string bundle_path = {},
@@ -4271,6 +4282,8 @@ inline Options parse_options(
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
+    // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
+    qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
 }
 
@@ -4291,17 +4304,6 @@ inline bool ordinary_cpu_generation(const Options& options, bool permit_generati
         !options.qsa_hierarchical_selection && options.qsa_gqa_heads_per_block == 1 &&
         !options.prefetch_hc_projection_next_tile && !options.prefetch_q8_lm_head && !options.wave8_q8_lm_head &&
         !options.wave8_q8_qsa_output;
-}
-
-// Quality tier of the run (product profile, `--profile`; none = the FAST preset) for the capability default.
-inline qwen_lever::Tier lever_tier(strix::profile::Name tier) noexcept {
-    switch (tier) {
-    case strix::profile::Name::standard: return qwen_lever::Tier::exact;
-    case strix::profile::Name::quality: return qwen_lever::Tier::quality;
-    case strix::profile::Name::turbo: return qwen_lever::Tier::turbo;
-    case strix::profile::Name::fast: break;
-    }
-    return qwen_lever::Tier::fast;
 }
 // Whether the A8 routed set of this contract passed FAST gate v2 (then FAST takes it by default). No capability-path
 // contract holds that receipt yet (models/qwen4-35b-a3b.toml [presets]: every preset resolves the EXACT column until

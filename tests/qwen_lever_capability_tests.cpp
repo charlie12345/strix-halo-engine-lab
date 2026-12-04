@@ -175,6 +175,28 @@ int main() try {
         try { (void)parse({"decoder", "m", "1"}); } catch (const std::invalid_argument&) { threw = true; }
         expect(threw, "parse_options refuses a bad switch value at startup");
         set_mode(nullptr);
+        // EXACT stays exact by construction: the explicit A8 set under --profile exact / quality is a startup refusal;
+        // the same switch under FAST / TURBO and exact/off under every tier are admitted.
+        const auto refused = [](std::initializer_list<const char*> args) {
+            try { (void)parse(args); } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        set_mode("fast");
+        expect(refused({"decoder", "m", "1", "--profile", "exact"}), "fast under --profile exact refused");
+        expect(refused({"decoder", "m", "1", "--profile", "quality"}), "fast under --profile quality refused");
+        expect(!refused({"decoder", "m", "1"}) && !refused({"decoder", "m", "1", "--profile", "turbo"}),
+            "fast under FAST / TURBO admitted");
+        set_mode("exact");
+        expect(!refused({"decoder", "m", "1", "--profile", "exact"}), "exact under --profile exact admitted");
+        set_mode("0");
+        expect(!refused({"decoder", "m", "1", "--profile", "quality"}), "off under --profile quality admitted");
+        set_mode(nullptr);
+        threw = false;
+        try { qwen_lever::check_switch_tier(qwen_lever::Mode::fast, qwen_lever::Tier::exact); }
+        catch (const std::invalid_argument&) { threw = true; }
+        expect(threw, "check_switch_tier(fast, exact) throws");
+        qwen_lever::check_switch_tier(qwen_lever::Mode::fast, qwen_lever::Tier::turbo);
+        qwen_lever::check_switch_tier(std::nullopt, qwen_lever::Tier::exact);
     }
     using qwen_lever::Tier;
     expect(qwen_lever::tier_mode(Tier::exact, true) == qwen_lever::Mode::exact &&

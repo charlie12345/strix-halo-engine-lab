@@ -56,6 +56,13 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     }
     return Mode::exact;
 }
+// EXACT and quality stay exact by construction: an explicit A8 routed set (switch = fast, lossy) under those tiers is one
+// startup refusal, never a silent override of the tier. off/exact are admitted under every tier.
+inline void check_switch_tier(std::optional<Mode> explicit_mode, Tier tier) {
+    if (explicit_mode == Mode::fast && (tier == Tier::exact || tier == Tier::quality))
+        throw std::invalid_argument(std::string("STRIX_QWEN_LEVER_CAPABILITY=fast (A8 routed set, lossy) is refused under --profile ") +
+            (tier == Tier::exact ? "exact" : "quality") + "; use the FAST or TURBO tier");
+}
 
 struct Capability {
     // EXACT hyper-connection chain (parallel -> staged -> fused -> typed -> prefetch rows -> Q8 output -> lane chain).

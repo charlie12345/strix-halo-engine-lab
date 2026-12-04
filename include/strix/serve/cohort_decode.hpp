@@ -950,6 +950,9 @@ struct CohortConfig {
     // measured round arms even without deterministic_mixed_rounds.
     // This keeps verify widths repeatable where target arithmetic depends on the physical row count.
     bool exact_schedule = false;
+    // The backend's mixed pass picks its arithmetic by physical row count (ResidentArithmeticPolicy::
+    // width_dependent_mixed_kind, e.g. CUDA TURBO): prompt windows decline, their ids would depend on live width.
+    bool width_dependent_mixed_arithmetic = false;
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;

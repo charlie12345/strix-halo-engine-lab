@@ -71,6 +71,8 @@ struct RoundWorkCalibration {
 
 constexpr std::uint32_t max_round_work_width = 64U, max_calibration_depth = 7U, round_price_samples = 2U;
 constexpr unsigned wide_price_samples = 4U, wide_foreground_samples = 2U;
+// Back-to-back alone window passes before one wide round (bounds the decode lanes' wait; the rest goes next step).
+constexpr std::size_t kWideWindowPassesMax = 16U;
 constexpr std::array wide_context_ends{128U, 512U, 2048U};
 // Class 0 seeds short enough that four plain/foreground/steady sweeps fit
 // before the generated context leaves the class (16 + 16 warm + 4 x 18 < 128).
@@ -1023,6 +1025,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
             : backend_.live_decode_weight_routes() ? "live-decode-weight-routes"
             // EXACT: the window route replaces the prefill program; without a bitwise receipt it stays declined.
             : config_.exact_schedule ? "exact-route"
+            // TURBO on a width-kind mixed pass: a window's KV and first id would follow the live row count.
+            : config_.width_dependent_mixed_arithmetic ? "width-dependent-mixed-arithmetic"
             : "certified-windows";
         const bool on = std::string_view(reason) == "certified-windows";
         if (on) {
@@ -3404,10 +3408,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // (device-proposed drafts). Same pieces and bits as merged ones. A backend failure fails the windows' lanes only.
     double windows_alone_ms = 0.0;   // walls of the alone window verifies of this step (never decode time)
     bool windows_alone_done = false;
-    const auto serve_windows_alone = [&] {
+    bool windows_alone_ran = false;  // an alone window verify ran (or failed) this step: no price sample, no warm block
+    const auto serve_window_pass = [&]() -> bool {
         windows_alone_done = true;
         const auto room = std::min<std::uint64_t>(backend_.max_round_verify_rows(), step_token_cap);
-        if (plan_windows(room, backend_.lanes()) == 0U) return;
+        if (plan_windows(room, backend_.lanes()) == 0U) return false;
+        windows_alone_ran = true;
         wnd.groups.clear();
         wnd.tokens.clear();
         const double w0 = now_ms();
@@ -3435,7 +3441,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             }
             fail();
             windows_alone_ms += now_ms() - w0;
-            return;
+            return false;
         }
         const double ms = now_ms() - w0;
         prompt_ms += ms;
@@ -3444,15 +3450,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         ++window_alone_;
         advance_windows(wnd.top, 0U, w0, ms);
         wnd.grants.clear();
+        return true;
     };
+    const auto serve_windows_alone = [&] { (void)serve_window_pass(); };
 
     // A planned wide round keeps its padded bucket for the decode lanes: the step's windows run first, alone, outside
     // the round's wall (as the prefill program did), so the wide prices and the windows' bits are both unchanged.
-    if (windows_waiting && planned_wide && !decode_ids.empty()) serve_windows_alone();
+    // An alone verify drops the decode lanes' prepared wide continuation (the backend discards its decode advance
+    // before a window), so the waiting prompts are served whole here, back to back (same pieces, same room per pass,
+    // so the same bits): one lost continuation per refill instead of one per piece-step. The decode lanes then draft
+    // their block in the foreground of this round, and are counted so.
+    if (windows_waiting && planned_wide && !decode_ids.empty()) {
+        for (std::size_t pass = 0; pass < kWideWindowPassesMax && serve_window_pass(); ++pass) {
+        }
+        if (windows_alone_ran)
+            for (const auto id : decode_ids) lanes_[id]->wide_warm = false;
+    }
     // 3. Decode round: every decoding lane holds its certain row; draft rows are bought by plan_rows.
     const double t0 = now_ms();
     const double alone_before_round_ms = windows_alone_ms;
-    const bool alone_before_round = windows_alone_done;
     auto& run = round.run;
     run.clear();
     for (const auto id : decode_ids) run.push_back(lanes_[id].get());
@@ -4497,29 +4513,30 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 backend_.verify_with_prompts(riders, groups, tokens, top);
             }
         };
-        if (round.lookahead.empty()) {
-            try {
+        // Both the plain and the overlapped forward (the served route whenever the backend overlaps decode) fail
+        // the same way: the windows are this forward's new demand (fresh pages, reset lanes), they fail alone, as
+        // a failed prefill would, and the running lanes retry their own rows once without the overlap (a missed
+        // continuation is only a lookahead miss: the next step checks its step stamp before reuse).
+        try {
+            if (round.lookahead.empty())
                 forward();
-            } catch (const std::logic_error&) {
-                throw;
-            } catch (const std::exception& ex) {
-                if (wnd.grants.empty()) throw;
-                // The windows are this forward's new demand (fresh pages, reset lanes): they fail alone, as a failed
-                // prefill would, and the running lanes retry their own rows once.
-                cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-                wnd.failed.clear();
-                for (const auto& g : wnd.grants) wnd.failed.push_back(lanes_[g.lane].get());
-                wnd.grants.clear();
-                groups.resize(n);
-                tokens.resize(window_base);
-                top.assign(tokens.size(), 0U);
-                device_prefixes = false;
-                fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
-                ++window_retried_;
-                forward();
-            }
-        } else {
-            backend_.with_decode_overlap(overlap, std::ref(forward));
+            else
+                backend_.with_decode_overlap(overlap, std::ref(forward));
+        } catch (const std::logic_error&) {
+            throw;
+        } catch (const std::exception& ex) {
+            if (wnd.grants.empty()) throw;
+            cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
+            wnd.failed.clear();
+            for (const auto& g : wnd.grants) wnd.failed.push_back(lanes_[g.lane].get());
+            wnd.grants.clear();
+            groups.resize(n);
+            tokens.resize(window_base);
+            top.assign(tokens.size(), 0U);
+            device_prefixes = false;
+            fail_lanes(wnd.failed, std::string("prefill: ") + ex.what());
+            ++window_retried_;
+            forward();
         }
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
@@ -4852,7 +4869,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         if (selection_receipt) selection_receipt->publish();  // the model prefix is committed: the selection state follows it
     const double decode_ms = now_ms() - t0 - (windows_alone_ms - alone_before_round_ms);
     // A round beside prompt windows (merged rows, or an alone window verify inside its wall) is no price sample.
-    const bool window_step = windows_merged || (windows_alone_done && !alone_before_round);
+    // Includes the alone verifies before a wide round: they discarded that round's prepared continuation, so its
+    // wall carries a foreground draft that a clean wide price must not learn.
+    const bool window_step = windows_merged || windows_alone_ran;
     decode_ms_ += decode_ms;
     ++decode_passes_;
     std::uint32_t total_rows = 0;

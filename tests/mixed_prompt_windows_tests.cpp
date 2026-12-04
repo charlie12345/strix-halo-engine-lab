@@ -3,12 +3,14 @@
 // Invariants: every request's ids equal its solo greedy run; a window-route prompt never takes a prefill pass; once a
 // lane decodes, every later forward carries it until it ends (no prompt-only pass beside a decoder); the pieces are
 // fixed by the prompt (multiples of the window width from position 0), whatever the traffic.
+#include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/mixed_prompt_windows.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -61,6 +63,14 @@ public:
     std::uint32_t max_positions() const override { return 4096U; }
     bool prefill_emits_first() const override { return true; }
     bool supports_prompt_windows() const override { return windows_; }
+    // The served backends overlap decode (STRIX_SERVE_ASYNC_DECODE, default on): the scheduler then takes the
+    // overlapped forward. The continuation runs before the work here, so a failing forward leaves it prepared.
+    bool supports_decode_overlap() const override { return overlap_; }
+    void with_decode_overlap(DecodeOverlap& overlap, const std::function<void()>& forward) override {
+        ++overlapped_forwards;
+        overlap.prepare_next();
+        forward();
+    }
     bool begin_prompt_window(std::uint32_t lane) override {
         check(open_.empty(), "begin_prompt_window with an open window");
         ctx_.at(lane).clear();
@@ -135,6 +145,8 @@ public:
     std::uint64_t forwards = 0, prefills = 0, begins = 0, prefills_beside_decode = 0;
     std::uint64_t forwards_missing_decoders = 0, mixed_forwards = 0, route_mismatch = 0, failed_forwards = 0;
     std::uint32_t fail_mixed_ = 0;
+    bool overlap_ = false;
+    std::uint64_t overlapped_forwards = 0;
 
 private:
     std::uint32_t lanes_, rows_, window_rows_, vocab_, prompt_rows_;
@@ -176,6 +188,7 @@ struct Run {
     std::uint64_t window_rows = 0, pieces = 0, merged = 0, alone = 0;
     std::uint64_t nofit = 0, retries = 0, failed = 0, route_mismatch = 0;
     bool windows_on = false;
+    std::uint64_t overlapped = 0;
 };
 
 struct Options {
@@ -183,6 +196,8 @@ struct Options {
     std::uint32_t window = 8U;   // the backend's per-lane window
     std::uint32_t fail_mixed = 0U;  // merged forwards that fail (out of pages)
     bool exact = false;          // EXACT tier schedule
+    bool overlap = false;        // the backend overlaps decode (the served route)
+    bool width_dependent = false;  // the mixed pass picks its arithmetic by row count (CUDA TURBO)
 };
 
 // Two cold prompts, then two refills arriving while they decode (second wave, staggered by `gap` steps).
@@ -190,8 +205,10 @@ Run staggered(bool windows, std::uint32_t prompt_rows, std::uint32_t gap, bool d
     const std::uint32_t vocab = 23U, lanes = 4U;
     WindowBackend be(lanes, opt.rows, opt.window, vocab, windows, prompt_rows);
     be.fail_mixed_ = opt.fail_mixed;
+    be.overlap_ = opt.overlap;
     CohortConfig cfg;
     cfg.exact_schedule = opt.exact;
+    cfg.width_dependent_mixed_arithmetic = opt.width_dependent;
     cfg.mixed_windows = windows;
     cfg.mixed_window_prompt_rows = 64U;
     cfg.context_draft = draft;
@@ -232,7 +249,7 @@ Run staggered(bool windows, std::uint32_t prompt_rows, std::uint32_t gap, bool d
     return {be.forwards, be.prefills, be.begins, be.prefills_beside_decode, be.forwards_missing_decoders,
             be.mixed_forwards, dec.window_rows(), dec.window_pieces(), dec.window_merged_steps(),
             dec.window_alone_steps(), dec.window_nofit_steps(), dec.window_retries(), failed, be.route_mismatch,
-            dec.prompt_windows().enabled()};
+            dec.prompt_windows().enabled(), be.overlapped_forwards};
 }
 
 void windows_end_to_end() {
@@ -281,6 +298,30 @@ void merged_failure_fails_only_windows() {
     check(on.failed >= 1U && on.failed <= 2U, "merged failure: only the window lanes of that forward fail");
 }
 
+// The same failure on the served route: a backend that overlaps decode takes the overlapped forward every round, and
+// the retry covers it too (was: only the plain branch retried, every lane of the overlapped forward failed).
+void merged_failure_with_overlap() {
+    Options opt;
+    opt.fail_mixed = 1U;
+    opt.overlap = true;
+    const Run on = staggered(true, 20U, 0U, false, opt);
+    check(on.overlapped >= 1U, "overlap: the scheduler took the overlapped forward");
+    check(on.retries == 1U, "overlap: one retry without the windows");
+    check(on.failed >= 1U && on.failed <= 2U, "overlap: only the window lanes of that forward fail");
+    opt.fail_mixed = 0U;
+    const Run clean = staggered(true, 20U, 0U, false, opt);
+    check(clean.retries == 0U && clean.failed == 0U && clean.merged >= 3U, "overlap: windows merge, ids == solo");
+}
+
+// CUDA TURBO's mixed pass picks the decode kind above the verify width: a window sharing a pass with live lanes would
+// take width-dependent KV and first id, so the route is declined (the prefill program serves the prompt).
+void width_dependent_declines() {
+    Options opt;
+    opt.width_dependent = true;
+    const Run r = staggered(true, 20U, 0U, false, opt);
+    check(!r.windows_on && r.pieces == 0U && r.begins == 0U && r.prefills >= 4U, "width-dependent arithmetic declines");
+}
+
 // EXACT: the window route replaces the prefill program without a bitwise receipt, so the switch is declined in code.
 void exact_declines() {
     Options opt;
@@ -302,6 +343,8 @@ int main() {
     long_prompts_keep_prefill();
     small_budget_never_starves();
     merged_failure_fails_only_windows();
+    merged_failure_with_overlap();
+    width_dependent_declines();
     exact_declines();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

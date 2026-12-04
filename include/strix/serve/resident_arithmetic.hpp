@@ -37,6 +37,11 @@ struct ResidentArithmeticPolicy {
         return cuda_fast() && width_kind == ResidentAppendKind::decode ? ResidentAppendKind::verify : width_kind;
     }
 
+    // The mixed pass picks its append kind by row count unless FAST fixes it (CUDA: decode kind above the verify
+    // width); the HIP mixed pass always appends with the verify kind. A width-dependent kind makes a prompt that
+    // shares a pass with live lanes width-dependent.
+    [[nodiscard]] constexpr bool width_dependent_mixed_kind() const noexcept { return !hip && !fixed_fast; }
+
     [[nodiscard]] bool allow_width_dependent_trial(bool requested, std::string_view setting, std::ostream& out) const {
         if (!requested || !fixed_fast) return requested;
         profile::record_decline({std::string(setting), "on", width_trials ? "on" : "off", profile::DeclineOrigin::backend,

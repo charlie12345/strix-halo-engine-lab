@@ -294,8 +294,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 // width): the attention half of the fixed identity, set before any capture.
                 const auto chunk = attn_core::dense::configure_fixed_identity_partition(static_cast<unsigned>(opt.context));
                 std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v1 chunk_keys=" << chunk
-                          << " context=" << opt.context << '
-';
+                          << " context=" << opt.context << '\n';
             }
 #endif
             // The route and the startup receipt follow the decoder's decision, not the request.

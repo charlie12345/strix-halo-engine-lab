@@ -1,5 +1,7 @@
 #include "strix/lowprec/capability.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
+#include "strix/qwen_fused_rows.hpp"
+#include "strix/qwen_weight_packs.hpp"
 #include "device/hip_cost_identity.hpp"
 #include "strix/numeric/logit_comparison.hpp"
 #include "strix/pair/link_flags.hpp"
@@ -1298,7 +1300,7 @@ static int run_decode_entry(
         (void)::setenv("STRIX_QWEN_PF_PIPE_DECODE", "1", 1);
     }
     if (options.print_model_graph || options.print_plan) {
-        const auto weights = strix::gguf::read_file(options.model_path);
+        const auto weights = strix::qwen_fused::read_model_header(options.model_path);
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1416,7 +1418,7 @@ static int run_decode_entry(
     if (host_telemetry.enabled) setup_phase.emplace(strix::ExecutionPhase::admission);
 
     // Described contract from the GGUF header (Flash Next unless another described contract is opted in).
-    auto model = strix::qwen_description::resolve_described_model(strix::gguf::read_file(options.model_path));
+    auto model = strix::qwen_description::resolve_described_model(strix::qwen_fused::read_model_header(options.model_path));
     // Opt-in KV identity: every state size, layout/execution identity and launcher derives from it.
     model.attention_kv_storage = options.attention_kv_storage;
 
@@ -1496,9 +1498,19 @@ static int run_decode_entry(
     }
 
 
-    const auto info =
-        strix::gguf::read_file(
-            options.model_path);
+    // Published fused-row tensors (e.g. attn_qkv_gate) become the split tensors every role reads, as byte
+    // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
+    strix::gguf::FusedRowReceipt fused_rows;
+    const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
+    if (!fused_rows.splits.empty()) {
+        // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
+        const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
+        std::cerr << fused_rows.line() << "
+"
+                  << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
+                                                   : "undeclared (" + pack.reason + ")") << "
+";
+    }
     strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;
     auto weight_status = strix::weight::open_source(options.model_path, weight_source);

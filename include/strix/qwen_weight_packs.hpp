@@ -77,6 +77,31 @@ inline constexpr weight_pack::Decl gsq_i8_turbo_pack{
     "qwen38-gsq-rco-iq3s-i8turbo-v1","turbo:gsq-iq-i8mma-turbo-cuda-v1",
     "legacy dense images; routed GSQ integer codes x A8 int8 rows on int8 IMMA, one FP32 FMA per group (unqualified TURBO)",gsq_a8_rules};
 
+// Qwen4-35B-A3B as published by Unsloth (UD-Q4_K_XL, imatrix), read as is: fused-row tensors are split at load
+// (strix/qwen_fused_rows.hpp), every tensor keeps its published type, the HIP generic families run it (EXACT on those
+// bits). Explicit-only: never part of `family` (first match), so no existing file changes pack or label.
+inline constexpr std::array<std::uint32_t, 2> ud_routed_gate{t::q4_k, t::q5_k}, ud_routed_down{t::q5_k, t::q6_k};
+inline constexpr std::array<std::uint32_t, 1> ud_embedding{t::iq4_nl}, ud_head{t::q6_k};
+inline constexpr std::array<std::uint32_t, 5> ud_dense{t::q8_0, t::q5_k, t::f32, t::f16, t::bf16};
+inline constexpr std::array<weight_pack::Rule, 9> qwen4_ud_rules{{
+    {"routed gate/up", "_gate_exps", ud_routed_gate}, {"routed gate/up", "_up_exps", ud_routed_gate},
+    {"routed down", "_down_exps", ud_routed_down}, {"PLE table", "per_layer_token_embd", ple},
+    {"embedding", "token_embd", ud_embedding}, {"indexer", ".indexer.", indexer},
+    {"dense", "attn_output", ud_dense}, {"lm head", "output.weight", ud_head},
+    {"dense", "", ud_dense}}};
+inline constexpr weight_pack::Decl qwen4_ud_pack{
+    "qwen4-ud-q4kxl-v1", "exact",
+    "published UD-Q4_K_XL types kept; fused rows split at load; HIP generic families (embedding/head/experts native)",
+    qwen4_ud_rules};
+// Admission of the split tensor list (after strix::qwen_fused::read_model_header) against the UD declaration only.
+inline weight_pack::Admission admit_qwen4_ud(const gguf::FileInfo& info) {
+    std::vector<weight_pack::Tensor> v;
+    v.reserve(info.tensors.size());
+    for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
+    static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
+    return weight_pack::admit(std::span<const weight_pack::Decl>(&qwen4_ud_pack, 1), v, paired);
+}
+
 inline constexpr std::array<weight_pack::Decl, 3> family{{
     {"qwen38-ud-q4kxl-a8-v1", "exact", "A8 dense + A8 MoE kernels (cuda-qwen-a8-*)", product_all},
     {"qwen38-gsq-rco-iq3s-v1", "fast:gsq-iq-q8transcode-v1",

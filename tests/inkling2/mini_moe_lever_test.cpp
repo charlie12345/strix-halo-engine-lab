@@ -347,14 +347,27 @@ void test_cuda_fixed_grouped_regime() {
     static_assert(Policy::cuda_fixed_grouped_mode("1") == Mode::on);
     static_assert(Policy::cuda_fixed_grouped_mode("0") == Mode::off);
     static_assert(Policy::cuda_fixed_grouped_mode("yes") == Mode::off);
+    // Measured crossovers by configured lanes: speculation on grouped at 1 lane and from 32 (C8 -10.6 % AB+BA keeps
+    // 2..31 packed), speculation off from 32.
     static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 1U}));
-    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 8U}));
+    for (unsigned lanes : {2U, 4U, 8U, 16U, Policy::kCudaFixedGroupedSpeculation.min_lanes - 1U})
+        require(!Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = lanes}) &&
+                    Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = lanes}) == "spec-narrow",
+                "speculation on, 2..31 configured lanes: packed R1 (the measured C8 loss)");
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 32U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 64U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = true, .lanes = 128U}));
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = 1U}) == "spec-one-lane");
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = true, .lanes = 64U}) == "spec-wide");
     static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 1U}));
     static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 4U}));
+    static_assert(!Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 8U}));
     static_assert(!Policy::cuda_fixed_grouped_wins(
-        {.speculation = false, .lanes = Policy::kCudaFixedGroupedPlainMinLanes - 1U}));
-    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = Policy::kCudaFixedGroupedPlainMinLanes}));
+        {.speculation = false, .lanes = Policy::kCudaFixedGroupedPlain.min_lanes - 1U}));
+    static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = Policy::kCudaFixedGroupedPlain.min_lanes}));
     static_assert(Policy::cuda_fixed_grouped_wins({.speculation = false, .lanes = 128U}));
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = false, .lanes = 1U}) == "plain-narrow");
+    static_assert(Policy::cuda_fixed_grouped_reason({.speculation = false, .lanes = 32U}) == "plain-wide");
     static_assert(Policy::cuda_fixed_grouped_requested(Mode::on, {.speculation = false, .lanes = 1U}));
     static_assert(!Policy::cuda_fixed_grouped_requested(Mode::off, {.speculation = true, .lanes = 128U}));
 
@@ -366,7 +379,9 @@ void test_cuda_fixed_grouped_regime() {
         auto r = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, regime);
         require(r.bound && mini::mini_cuda_fixed_grouped_moe(r.resolution) && r.resolution.fingerprint() != r.before &&
                     r.receipt.find("strix-cuda-grouped-moe/v1 mode=regime") != std::string::npos &&
-                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos,
+                    r.receipt.find(lp::kCudaFixedGroupedBf16DecodeIdentity) != std::string::npos &&
+                    (r.receipt.find("reason=spec-one-lane") != std::string::npos ||
+                     r.receipt.find("reason=plain-wide") != std::string::npos),
                 "unset switch, winning regime: the FAST default binds the fixed image with a receipt");
         require(Policy::bound(profile::Name::fast, false, r.bound).cuda_fixed_grouped,
                 "the bound fact is the policy's fixed-image fact (dense bands then decline)");
@@ -389,17 +404,23 @@ void test_cuda_fixed_grouped_regime() {
     require(!turbo_lose.bound && turbo_lose.resolution.fingerprint() == turbo_lose.before &&
                 turbo_lose.receipt.find("choice=packed-r1") != std::string::npos,
             "TURBO losing regime: packed R1 as FAST, fingerprint unchanged");
-    // Unset + losing regime: packed R1, the resolution and fingerprint unchanged, the receipt says packed-r1.
-    auto lose = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, plain_c4);
-    require(!lose.bound && !mini::mini_cuda_fixed_grouped_moe(lose.resolution) &&
-                lose.resolution.fingerprint() == lose.before &&
-                lose.receipt.find("choice=packed-r1") != std::string::npos,
-            "unset switch, losing regime: packed R1, fingerprint unchanged");
-    require(!Policy::bound(profile::Name::fast, false, lose.bound).cuda_fixed_grouped, "losing regime: no fixed fact");
+    // Unset + losing regime: packed R1, the resolution and fingerprint unchanged, the receipt says packed-r1 and why.
+    const Policy::ServedMoeRegime spec_c8{.speculation = true, .lanes = 8U};
+    for (const auto& [regime, reason] : {std::pair{plain_c4, "reason=plain-narrow"}, std::pair{spec_c8, "reason=spec-narrow"}}) {
+        auto lose = fixed_grouped_run(profile::Name::fast, nullptr, nullptr, false, true, false, regime);
+        require(!lose.bound && !mini::mini_cuda_fixed_grouped_moe(lose.resolution) &&
+                    lose.resolution.fingerprint() == lose.before &&
+                    lose.receipt.find("choice=packed-r1") != std::string::npos &&
+                    lose.receipt.find(reason) != std::string::npos &&
+                    lose.receipt.find("rule=speculation:1|>=32,plain:>=32") != std::string::npos,
+                "unset switch, losing regime: packed R1, fingerprint unchanged, receipt names the reason");
+        require(!Policy::bound(profile::Name::fast, false, lose.bound).cuda_fixed_grouped, "losing regime: no fixed fact");
+    }
     // A set switch wins over the regime in both directions.
     auto forced_on = fixed_grouped_run(profile::Name::fast, nullptr, "1", false, true, false, plain_c4);
     require(forced_on.bound && mini::mini_cuda_fixed_grouped_moe(forced_on.resolution) &&
-                forced_on.receipt.find("mode=forced-on") != std::string::npos,
+                forced_on.receipt.find("mode=forced-on") != std::string::npos &&
+                forced_on.receipt.find("reason=switch") != std::string::npos,
             "switch 1 binds in a losing regime");
     auto forced_off = fixed_grouped_run(profile::Name::fast, nullptr, "0", false, true, false, spec_c1);
     require(!forced_off.bound && forced_off.resolution.fingerprint() == forced_off.before &&

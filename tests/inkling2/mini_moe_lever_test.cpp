@@ -1805,11 +1805,31 @@ void test_block_scaled_moe_decode() {
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto request = inputs(name);
         const auto defaults = profile::resolve(mini::kMiniProfile, request);
-        require(!mini::mini_block_scaled_moe_decode(defaults, "cuda"), "candidate defaults off in every profile");
-        auto incumbent = mini::kMiniProfile;
-        incumbent.table = incumbent.table.first(incumbent.table.size() - 1U);
-        require(defaults.fingerprint() == profile::resolve(incumbent, request).fingerprint(),
-                "the disabled candidate preserves the existing profile fingerprint");
+        const bool turbo = name == profile::Name::turbo;
+        // TURBO column (provisional, main decision 2026-12-03): CUDA binds the image, HIP declines and runs FAST's.
+        require(mini::mini_block_scaled_moe_decode(defaults, "cuda") == turbo &&
+                    mini::mini_block_scaled_moe_from_column(defaults) == turbo,
+                "block-scaled decode is the TURBO column default only");
+        require(!mini::mini_block_scaled_moe_decode(defaults, "hip"), "HIP declines the TURBO column without refusing");
+        if (!turbo) {
+            auto incumbent = mini::kMiniProfile;
+            incumbent.table = incumbent.table.first(incumbent.table.size() - 1U);
+            require(defaults.fingerprint() == profile::resolve(incumbent, request).fingerprint(),
+                    "EXACT and FAST keep the existing profile fingerprint");
+        } else {
+            auto off = request;
+            off.env = [](const char* key) -> const char* {
+                return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "0" : nullptr;
+            };
+            const auto disabled = profile::resolve(mini::kMiniProfile, off);
+            require(!mini::mini_block_scaled_moe_decode(disabled, "cuda") &&
+                        !mini::mini_block_scaled_moe_from_column(disabled),
+                    "STRIX_INK_MOE_BLOCK_SCALED_DECODE=0 turns the TURBO default off");
+            FakeDecoder decoder;
+            static_cast<void>(mini::configure_mini_decoder(decoder, defaults));
+            require(decoder.block_scaled_decode == (std::string_view(mini::kMiniBuildBackend) == "cuda"),
+                    "the TURBO column binds the decoder on the CUDA build only");
+        }
         request.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "1" : nullptr;
         };

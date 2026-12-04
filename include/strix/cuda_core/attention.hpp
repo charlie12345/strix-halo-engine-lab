@@ -446,10 +446,6 @@ struct PreparedBf16EagerRowSplit {
     const std::uint32_t* position = nullptr;
 };
 
-// Contiguous BF16 decode/verify schedule. The default retains the historical
-// per-position MMA layout and its environment-controlled 4/8-row CTA.
-enum class PreparedDecodeLanes { legacy, four_rows, packed_queries };
-
 // Decode lanes (strix/attn/prepared_lanes.hpp, the backend-neutral lane contract): lane l is packed
 // row l of these images, with its own cache and position. Row widths: queries/output heads x dim,
 // keys/values kv_heads x dim, relative logits heads x extent, sinks heads.

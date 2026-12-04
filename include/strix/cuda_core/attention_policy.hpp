@@ -16,4 +16,8 @@ enum class FlashPipe : std::uint8_t { pad2 = 0, swz3 = 1 };
 // FlashTail = wave-tail split of the flash grid (scheduling only, SAME bits).
 enum class FlashTail : std::uint8_t { off = 0, split = 1 };
 
+// Contiguous BF16 decode/verify schedule. The default retains the historical
+// per-position MMA layout and its environment-controlled 4/8-row CTA.
+enum class PreparedDecodeLanes { legacy, four_rows, packed_queries };
+
 }  // namespace strix::cuda_core

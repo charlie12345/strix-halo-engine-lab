@@ -4,6 +4,8 @@
 #include "inkling2_mini_weight_options.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/serve/resident_arithmetic.hpp"
+#include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/model_content_hash.hpp"
 
 #include <algorithm>

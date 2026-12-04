@@ -1443,16 +1443,73 @@ __device__ __forceinline__ unsigned lane_chain_q8_byte(const uint4* words,unsign
     const unsigned word=slot==0U?v.x:slot==1U?v.y:slot==2U?v.z:v.w;
     return (word>>(8U*(byte%4U)))&255U;
 }
+// LaneX form (all-Q8_0 production binding): every lane of the wave stays resident; lane L loads normalized features
+// 8L .. 8L + 7 of each 256-feature group (two float4) and the chains read feature f as readlane(f / 8) instead of one
+// uniform global load per feature. Same chain order, same coefficient and same operand values -> same bits. Lanes
+// without a chain load no weights and store nothing.
+template <unsigned OutputsPerWave,unsigned Prefetch>
+__device__ __forceinline__ void lane_chain_q8_lane_x(const float* normalized,const void* down,const void* inject,
+    unsigned width,unsigned streams,unsigned rank,float* low,float* injection,bool is_inject,unsigned chain,
+    unsigned lane,unsigned row){
+    const unsigned outputs=is_inject?streams:rank;
+    const bool active=lane<OutputsPerWave && chain<outputs;
+    const auto* weight_row=static_cast<const unsigned char*>(is_inject?inject:down)+
+        static_cast<std::uint64_t>(active?chain:0U)*(width/32U)*34U;
+    const auto input_row=static_cast<std::uint64_t>(row)*width;
+    const unsigned groups=width/256U;
+    float sum=0.0F;
+    for(unsigned first=0;first<groups;first+=Prefetch){
+        uint4 packed[Prefetch][17];
+        float4 xs[Prefetch][2];
+#pragma unroll
+        for(unsigned p=0;p<Prefetch;++p)if(first+p<groups){
+#pragma unroll
+            for(unsigned v=0;v<17U;++v)
+                packed[p][v]=active?*reinterpret_cast<const uint4*>(weight_row+static_cast<std::uint64_t>(first+p)*272U+v*16U):
+                    make_uint4(0U,0U,0U,0U);
+            const auto* x=normalized+input_row+static_cast<std::uint64_t>(first+p)*256U+lane*8U;
+            xs[p][0]=*reinterpret_cast<const float4*>(x);
+            xs[p][1]=*reinterpret_cast<const float4*>(x+4U);
+        }
+#pragma unroll
+        for(unsigned p=0;p<Prefetch;++p)if(first+p<groups){
+            const float xv[8]={xs[p][0].x,xs[p][0].y,xs[p][0].z,xs[p][0].w,xs[p][1].x,xs[p][1].y,xs[p][1].z,xs[p][1].w};
+#pragma unroll
+            for(unsigned b=0;b<8U;++b){
+                const auto bits=static_cast<unsigned short>(lane_chain_q8_byte(packed[p],b*34U)|(lane_chain_q8_byte(packed[p],b*34U+1U)<<8U));
+                const float scale=__half2float(__ushort_as_half(bits));
+                ::strix::core::hc::lane_chain_block<true,1U>(scale,
+                    [&](unsigned k) STRIX_HC_LANE_ACCESSOR {return static_cast<signed char>(lane_chain_q8_byte(packed[p],b*34U+2U+k));},
+                    [&](unsigned,unsigned k) STRIX_HC_LANE_ACCESSOR {
+                        const unsigned f=b*32U+k;
+                        return __builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,xv[f%8U]),static_cast<int>(f/8U)));},
+                    [&](unsigned) STRIX_HC_LANE_ACCESSOR ->float&{return sum;});
+            }
+        }
+    }
+    if(active){
+        const float scaled=sum/static_cast<float>(streams);
+        if(is_inject) injection[static_cast<std::uint64_t>(row)*streams+chain]=2.0F*sigmoid(scaled);
+        else low[static_cast<std::uint64_t>(row)*rank+chain]=scaled*sigmoid(scaled);
+    }
+}
+
 // Q8Inject (production binding for Q8_0 injection packs, STRIX_QWEN_LEVER_EXT=hc-lane-proj): the injection rows run
-// the same Q8_0 lane chain as the down rows; F32 injection keeps its float4 chain.
-template <unsigned OutputsPerWave,unsigned Prefetch,bool Q8Inject=false>
+// the same Q8_0 lane chain as the down rows; F32 injection keeps its float4 chain. LaneX: lane_chain_q8_lane_x.
+template <unsigned OutputsPerWave,unsigned Prefetch,bool Q8Inject=false,bool LaneX=false>
 __global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const float* normalized,const void* down,const void* inject_weights,
     unsigned width,unsigned streams,unsigned rank,float* low,float* injection,unsigned low_blocks){
     static_assert(OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
     static_assert(Prefetch==1 || Prefetch==2); // P4 needs 272 packed dwords alone.
+    static_assert(!LaneX || Q8Inject, "the lane-x form is the all-Q8_0 binding");
     const unsigned lane=threadIdx.x,row=blockIdx.y;
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned chain=(is_inject?blockIdx.x-low_blocks:blockIdx.x)*OutputsPerWave+lane;
+    if constexpr(LaneX){
+        lane_chain_q8_lane_x<OutputsPerWave,Prefetch>(normalized,down,inject_weights,width,streams,rank,low,injection,
+            is_inject,chain,lane,row);
+        return;
+    }
     if(lane>=OutputsPerWave || chain>=(is_inject?streams:rank))return;
     float sum=0.0F;
     const auto input_row=static_cast<std::uint64_t>(row)*width;
@@ -3925,7 +3982,12 @@ void launch_typed(
                         const dim3 grid(low_waves + inject_waves, context.logical_rows);
                         const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
                         auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
-                        if (q8_injection)
+                        if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true>),
+                                grid, dim3(32U), 0, hip_execution_stream(), normalized,
+                                reinterpret_cast<const void*>(down_runtime.address), inject_weights,
+                                static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
+                        else if (q8_injection)
                             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true>),
                                 grid, dim3(32U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), inject_weights,

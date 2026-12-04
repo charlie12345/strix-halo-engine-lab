@@ -655,6 +655,43 @@ __device__ __forceinline__ void virtual256_tree(float (&partial)[8], std::uint32
     }
 }
 
+// Whole-block chunks of the wave leaves (chunk % 256 == 0, chunk + 256 <= width). Leaves 8 * lane + j (j < 8) of a
+// chunk share one 32-feature group, so the group factors and the scale halves are read once per lane and the eight
+// codes are adjacent bytes; each weight is load_k_weight's / load_weight<q5_1>'s expression on the same operands and
+// each leaf adds `a * w` in the incumbent order, so the bits are the per-feature loaders'.
+template <typename Input>
+__device__ __forceinline__ void q4k_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
+    std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, float (&partial)[8]) {
+    const auto& block = static_cast<const Q4KBlock*>(weights)[row * (width / 256U) + chunk / 256U];
+    const auto group = lane / 4U;  // ((8 * lane + j) % 256) / 32 for every j < 8
+    std::uint32_t scale = 0, minimum = 0;
+    k_group_factors(block.scales, group, scale, minimum);
+    const float d = __half2float(block.d), dmin = __half2float(block.dmin);
+    const auto* codes = block.qs + (group / 2U) * 32U + (8U * lane) % 32U;
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const auto byte = codes[j];
+        const auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+        partial[j] += load_activation(&input[chunk + 8U * lane + j]) *
+            ((d * static_cast<float>(scale)) * static_cast<float>(code) - dmin * static_cast<float>(minimum));
+    }
+}
+
+__device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const void* weights, std::uint32_t width,
+    std::uint64_t row, std::uint32_t chunk, std::uint32_t lane, float (&partial)[8]) {
+    const auto& block = static_cast<const Q51Block*>(weights)[row * (width / 32U) + (chunk + 8U * lane) / 32U];
+    const auto first = (8U * lane) % 32U;  // in-block position of leaf j = 0
+    const float d = __half2float(block.d), m = __half2float(block.m);
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) {
+        const auto position = first + j;
+        const auto byte = block.qs[position % 16U];
+        const auto low = position < 16U ? byte & 15U : byte >> 4U;
+        const auto high = (block.qh[position / 8U] >> (position % 8U)) & 1U;
+        partial[j] += intermediate[chunk + 8U * lane + j] * (d * static_cast<float>(low | (high << 4U)) + m);
+    }
+}
+
 // moe-wave-rows (STRIX_QWEN_LEVER_EXT, default off): selected_projection_kernel with one wave per output row. Leaf
 // t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
 // same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight rows per 256-thread
@@ -674,6 +711,12 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const auto row = static_cast<std::uint64_t>(expert) * output_width + out;
     float partial[8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
+        if constexpr (Kind == WeightKind::q4_k) {
+            if (input_width % 256U == 0U) {
+                q4k_wave_chunk(input, weights, input_width, row, chunk, lane, partial);
+                continue;
+            }
+        }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = chunk + 8U * lane + j;
@@ -700,6 +743,12 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const auto row = static_cast<std::uint64_t>(expert) * hidden_size + out;
     float partial[8] = {};
     for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
+        if constexpr (Kind == WeightKind::q5_1) {
+            if (intermediate_size % 256U == 0U) {
+                q51_wave_chunk(intermediate, weights, intermediate_size, row, chunk, lane, partial);
+                continue;
+            }
+        }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = chunk + 8U * lane + j;

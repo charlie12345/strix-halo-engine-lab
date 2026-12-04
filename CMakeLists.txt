@@ -4486,6 +4486,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-mtp-draft-cycle-input-tests)
     add_test(NAME strix-mtp-draft-cycle-input-tests COMMAND strix-mtp-draft-cycle-input-tests)
 
+    add_executable(strix-mtp-fast-draft-geometry-tests tests/mtp_fast_draft_geometry_tests.cpp)
+    target_link_libraries(strix-mtp-fast-draft-geometry-tests PRIVATE strix_core)
+    strix_target_warnings(strix-mtp-fast-draft-geometry-tests)
+    add_test(NAME strix-mtp-fast-draft-geometry-tests COMMAND strix-mtp-fast-draft-geometry-tests)
+
     add_executable(strix-mtp-ngram-draft-tests tests/mtp_ngram_draft_tests.cpp)
     target_link_libraries(strix-mtp-ngram-draft-tests PRIVATE strix_core)
     strix_target_warnings(strix-mtp-ngram-draft-tests)

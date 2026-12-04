@@ -5,6 +5,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-exec-cuda-key-tests)
     add_test(NAME exec_cuda_keys COMMAND strix-exec-cuda-key-tests)
     set_tests_properties(exec_cuda_keys PROPERTIES LABELS "cpu;plan" TIMEOUT 30)
+    # Output-major head raster plan + STRIX_CUDA_HEAD_RASTER switch/receipt (device bitwise: screened_head_cuda).
+    add_executable(strix-head-raster-tests tests/head_raster_tests.cpp)
+    target_include_directories(strix-head-raster-tests PRIVATE include)
+    target_compile_features(strix-head-raster-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-head-raster-tests)
+    add_test(NAME head_raster COMMAND strix-head-raster-tests)
+    set_tests_properties(head_raster PROPERTIES LABELS "cpu;plan" TIMEOUT 30)
 endif()
 
 option(STRIX_EXEC_CUDA "Build the shared CUDA program executor and its fixture" OFF)

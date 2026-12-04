@@ -49,6 +49,57 @@ constexpr bool dense_fma_rows_split(unsigned outputs, unsigned rows) {
 static_assert(dense_fma_rows_split(24, 8) && dense_fma_rows_split(128, 8) && dense_fma_rows_split(255, 2));
 static_assert(!dense_fma_rows_split(128, 1) && !dense_fma_rows_split(256, 8) && !dense_fma_rows_split(4608, 8));
 
+// Output-major raster of the FP32 softcap score rows (wide verify / cohort heads). The incumbent grid
+// (outputs / dense_warps, rows / 4) runs x-fastest, so each 4-row tile streams the whole head again: a 512-row
+// verify reads a 922 MB head 128 times. Here a linear block id maps to (row tile = id % tiles, output block =
+// id / tiles): every row tile of one output block runs back to back and its weight block is served from L2, so
+// DRAM reads the head once per pass. Rows per tile 16 and two outputs per warp (the incumbent 16-row bucket's
+// shape, dense.cu by_rows/launch_oro). Each (output, row) keeps its one-row chain (row_dot.cuh dot_bf16), so the
+// stored bits equal the incumbent form for every rows count: the choice may depend on rows.
+inline constexpr unsigned head_raster_rows = 16;
+inline constexpr unsigned head_raster_min_rows = 2U * head_raster_rows;
+
+struct HeadRaster {
+    unsigned row_tile = 0;          // input rows per CTA
+    unsigned outputs_per_warp = 0;  // consecutive outputs per warp (ORO)
+    unsigned groups = 0;            // output blocks (dense_warps x ORO outputs each)
+    unsigned tiles = 0;             // row tiles
+    [[nodiscard]] constexpr bool active() const noexcept { return tiles != 0U; }
+    [[nodiscard]] constexpr unsigned blocks() const noexcept { return groups * tiles; }
+    // Warp groups of ORO outputs: the unit of MultiArgs::row_end in the kernel.
+    [[nodiscard]] constexpr unsigned warp_groups(unsigned outputs) const noexcept {
+        return outputs_per_warp == 0U ? 0U : outputs / outputs_per_warp;
+    }
+};
+
+// Inactive (incumbent form) below two row tiles, for an empty shape, or when the linear grid would not fit one
+// x dimension. ORO = 2 needs an even output count (no tail group); otherwise one output per warp.
+constexpr HeadRaster head_raster(unsigned outputs, unsigned rows) {
+    if (outputs == 0U || rows < head_raster_min_rows) return {};
+    const unsigned oro = outputs % 2U == 0U ? 2U : 1U;
+    const unsigned groups = (outputs / oro - 1U) / dense_warps + 1U;
+    const unsigned tiles = (rows - 1U) / head_raster_rows + 1U;
+    if (static_cast<unsigned long long>(groups) * tiles > 0x7fffffffULL) return {};
+    return {head_raster_rows, oro, groups, tiles};
+}
+
+struct RasterBlock {
+    unsigned group;  // output block: warp groups [group * dense_warps, +dense_warps)
+    unsigned tile;   // row tile: rows [tile * row_tile, +row_tile)
+};
+
+constexpr RasterBlock raster_block(unsigned linear, unsigned tiles) { return {linear / tiles, linear % tiles}; }
+
+constexpr LaunchGeometry dense_fma_raster(const HeadRaster& plan) {
+    return row_groups(plan.blocks(), 1U, dense_warps * 32U);
+}
+
+static_assert(!head_raster(200058, 31).active() && head_raster(200058, 32).active());
+static_assert(head_raster(200058, 512).outputs_per_warp == 2 && head_raster(200058, 512).tiles == 32 &&
+              head_raster(200058, 512).groups == 12504);
+static_assert(head_raster(200057, 64).outputs_per_warp == 1 && head_raster(200057, 64).groups == 25008);
+static_assert(raster_block(33, 32).group == 1 && raster_block(33, 32).tile == 1);
+
 constexpr LaunchGeometry mapped_dense(unsigned blocks, unsigned rows) {
     return row_groups(blocks, rows, dense_warps * 32U);
 }

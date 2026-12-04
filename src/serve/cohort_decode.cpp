@@ -4216,6 +4216,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto& work_prior = calibrated_round ? band->prior : config_.prior;
     double work_plain_ms = 0.0;
     const char* wide_reason = nullptr;
+    // Fixed-K rounds (STRIX_SPEC_FIXED_DEPTH, default off): K is offered as a candidate and chosen whenever one lane
+    // is admitted (its own estimated kept prefix at K >= STRIX_SPEC_FIXED_DEPTH_MIN_ACCEPT); admitted lanes draft
+    // min(room, K) rows untrimmed, the others keep their measured prefix. Wide rounds keep their priced band.
+    const auto fixed_k = spec::draft::fixed_depth();
+    const double fixed_min = fixed_k != 0U ? spec::draft::fixed_depth_min_accept() : 0.0;
+    std::uint32_t fixed_round = 0U;
+    if (fixed_k != 0U && !wide_round)
+        for (std::size_t k = 0; k < n && fixed_round == 0U; ++k)
+            if (fixed_lane_prefix({run[k]->tried, run[k]->kept}, rooms[k], fixed_k, fixed_min, config_.accept_prior,
+                                  std::max(1.0, config_.accept_weight)).depth != 0U)
+                fixed_round = fixed_k;
     if (full_round_price) {
         const bool idle_width = measured_width && prompt_rows == 0U;
         if (idle_width) measured_width->probes.advance();
@@ -4246,14 +4257,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             (measured_depth && measured_depth->plain_ms() > 0.0 && (probe || measured_depth->has_draft_prices())))) {
             const auto max_room = *std::ranges::max_element(rooms);
             for (std::uint32_t depth = 1U; depth <= max_room;
-                 depth += calibrated_round || startup_policy ? 1U : std::min(depth, max_room - depth)) {
+                 depth = next_candidate_depth(depth, max_room, calibrated_round || startup_policy, fixed_round)) {
                 spec::MeasuredRoundDepth::Candidate candidate{{}, static_cast<double>(width)};
                 constexpr std::uint64_t acceptance_scale = 1U << 20U;
                 std::uint64_t accepted_units = 0U;
                 for (std::size_t k = 0; k < n; ++k) {
                     const auto& lane = *run[k];
-                    const auto prefix = measured_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], depth),
-                                                                 config_.accept_prior, prior_weight);
+                    const auto prefix = served_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], depth),
+                        config_.accept_prior, prior_weight, depth == fixed_round ? fixed_round : 0U, fixed_min);
                     candidate.shape.depth = std::max(candidate.shape.depth, prefix.depth);
                     candidate.shape.draft_lanes += prefix.depth > 0U ? 1U : 0U;
                     candidate.shape.draft_rows += prefix.depth;
@@ -4307,7 +4318,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     measured_choice = {candidate.shape, false, 0.0, candidate.expected};
                     wide_reason = "wide-default";
                 } else {
-                    measured_choice = choose_round_work({}, work_prior, width, 1U, candidates, false, 0.0, &priced);
+                    measured_choice = choose_round_work({}, work_prior, width, 1U, candidates, false, 0.0, &priced, 0U);
                     if (measured_choice.shape.depth != 0U) {
                         live.won();
                         wide_reason = "wide-wins";
@@ -4336,7 +4347,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             work_plain_ms = frozen_work ? work_band.plain_ms : plain_round_work_ms(work_prior, width, passes);
             measured_choice = choose_round_work(*round_work, work_prior, width, passes, candidates,
                 !calibrated_round && !frozen_work && prompt_rows == 0U && round_work->advance_probe(),
-                calibrated_round ? band->verify_row_ms : 0.0, frozen_work ? &work_band : nullptr);
+                calibrated_round ? band->verify_row_ms : 0.0, frozen_work ? &work_band : nullptr, fixed_round);
         } else if (measured_depth) {
             measured_choice = measured_depth->choose(width, candidates, probe);
             if (measured_choice.probe) measured_width->probes.start();
@@ -4366,8 +4377,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         for (std::size_t k = 0; k < n; ++k) {
             const auto& lane = *run[k];
             rooms[k] = wide_round || spec_floored ? std::min(rooms[k], draft_cap)
-                : measured_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], draft_cap),
-                                            config_.accept_prior, prior_weight).depth;
+                : served_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], draft_cap), config_.accept_prior,
+                                         prior_weight, draft_cap == fixed_round ? fixed_round : 0U, fixed_min).depth;
         }
         // The floored shape is the one the rooms run (the priced candidate was trimmed by acceptance, the rooms are
         // not): a round is learned under a priced key only when the two agree.
@@ -4420,7 +4431,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         auto& lanes = round.proposal_depth_lanes;
         lanes.clear();
         for (const Lane* lane : run) lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
-        round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior, config_.accept_weight);
+        round.proposal_depth.plan(rooms, lanes, spare, decode_passes_, row_cost, config_.accept_prior, config_.accept_weight,
+                                  fixed_round, fixed_min);
     } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
     }

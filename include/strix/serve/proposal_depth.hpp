@@ -4,6 +4,7 @@
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,6 +82,42 @@ struct ProposalPrefixEstimate {
         ++prefix.depth;
     }
     return prefix;
+}
+
+// Fixed-K depth of one lane: min(room, K) rows, untrimmed, when the lane's estimated accepted prefix at that depth
+// reaches min_accept (0 admits every lane); depth 0 when the switch is off or the lane is not admitted, and the
+// lane then keeps the incumbent priced depth. A function of the lane's own tried/kept counts only: it never
+// depends on how many lanes are live, and emitted ids never depend on depth (greedy verify keeps target tokens).
+[[nodiscard]] inline ProposalPrefixEstimate fixed_lane_prefix(const ProposalDepthLane& lane, std::uint32_t room,
+                                                              std::uint32_t fixed, double min_accept, double prior,
+                                                              double weight) noexcept {
+    ProposalPrefixEstimate prefix;
+    const auto depth = std::min(room, fixed);
+    if (depth == 0U) return prefix;
+    double estimated = 1.0;
+    for (std::uint32_t d = 0; d < depth; ++d) {
+        estimated *= proposal_depth_acceptance(lane, d, prior, weight);
+        prefix.accepted += estimated;
+    }
+    if (prefix.accepted < min_accept) return {};
+    prefix.depth = depth;
+    return prefix;
+}
+
+// Next depth of the served candidate ladder (1, 2, 4, ... or every depth when calibrated), with the fixed depth
+// always offered when it lies inside the ladder's range.
+[[nodiscard]] constexpr std::uint32_t next_candidate_depth(std::uint32_t depth, std::uint32_t max_room, bool every,
+                                                           std::uint32_t fixed) noexcept {
+    const auto next = depth + (every ? 1U : std::min(depth, max_room - depth));
+    return fixed > depth && fixed < next ? fixed : next;
+}
+
+// The prefix a served round drafts for one lane: the admitted fixed-K prefix, else the trimmed measured prefix.
+[[nodiscard]] inline ProposalPrefixEstimate served_proposal_prefix(const ProposalDepthLane& lane, std::uint32_t room,
+                                                                   double prior, double weight, std::uint32_t fixed,
+                                                                   double min_accept) noexcept {
+    if (const auto f = fixed_lane_prefix(lane, room, fixed, min_accept, prior, weight); f.depth != 0U) return f;
+    return measured_proposal_prefix(lane, room, prior, weight);
 }
 
 // Each lane's acceptance is conditional on reaching that depth. Keep the
@@ -239,15 +276,22 @@ struct WideLivePrice {
     const spec::RoundWorkHistory& history, const CycleCost& prior,
     std::uint32_t width, std::uint32_t plain_passes,
     std::span<const spec::MeasuredRoundDepth::Candidate> candidates, bool retry, double verify_row_ms = 0.0,
-    const MeasuredRoundWorkBand* measured = nullptr) {
+    const MeasuredRoundWorkBand* measured = nullptr, std::uint32_t fixed_depth = spec::draft::fixed_depth()) {
     const auto anchors = static_cast<double>(width);
     const double plain = measured ? measured->plain_ms : plain_round_work_ms(prior, width, plain_passes);
     spec::MeasuredRoundDepth::Choice best{{}, false, plain, anchors};
     if (!(plain > 0.0)) return best;
+    // Fixed-K rounds take the deepest offered shape within K, whatever its price.
+    std::uint32_t fixed = 0U;
+    if (fixed_depth != 0U)
+        for (const auto& candidate : candidates)
+            if (candidate.verify_passes != 0U && candidate.shape.depth <= fixed_depth)
+                fixed = std::max(fixed, candidate.shape.depth);
     auto probe = best;
     for (const auto& candidate : candidates) {
         if (candidate.verify_passes == 0U) continue;
         const auto& shape = candidate.shape;
+        if (fixed != 0U && shape.depth != fixed) continue;
         const auto quote = history.quote(shape);
         const auto passes = std::max(candidate.verify_passes, quote.verify_passes);
         const auto physical_rows = std::max({width + shape.draft_rows, candidate.verify_rows,
@@ -266,6 +310,8 @@ struct WideLivePrice {
             cost = prior.fixed_ms * passes + prior.lane_ms * anchors +
                 row_cost + prior.draft_fixed_ms + prior.draft_row_ms * shape.draft_rows;
         }
+        if (fixed != 0U && cost > 0.0)
+            return {shape, false, cost, candidate.expected, plain * candidate.expected / (anchors * cost)};
         if (!(cost > 0.0) || !(plain * candidate.expected > anchors * cost)) continue;
         const double local = candidate.expected - anchors;
         // Two prior rounds keep very short previous periods from dominating
@@ -287,8 +333,25 @@ class ProposalDepthPlanner {
 public:
     void plan(std::span<std::uint32_t> rooms, std::span<const ProposalDepthLane> lanes,
               std::uint32_t spare, std::uint64_t round, const CycleCost& cost,
-              double prior, double prior_weight) {
+              double prior, double prior_weight, std::uint32_t fixed_depth = spec::draft::fixed_depth(),
+              double fixed_min_accept = 0.0) {
         if (rooms.empty()) return;
+        if (fixed_depth != 0U) {
+            // Fixed-K rounds: every admitted lane drafts min(K, room) rows untrimmed, a lane below the admission
+            // keeps its measured prefix, both while the forward has spare rows, in the same rotating order the
+            // priced planner uses.
+            const auto first = round % rooms.size();
+            const auto weight = std::max(1.0, prior_weight);
+            auto unreserved = spare;
+            for (std::size_t at = 0; at < rooms.size(); ++at) {
+                const auto i = (first + at) % rooms.size();
+                auto& room = rooms[i];
+                room = std::min(served_proposal_prefix(lanes[i], room, prior, weight, fixed_depth, fixed_min_accept).depth,
+                                unreserved);
+                unreserved -= room;
+            }
+            return;
+        }
         std::size_t entries = 0;
         for (const auto room : rooms) entries += std::size_t{room} + 1U;
         probabilities_.resize(entries);

@@ -97,11 +97,13 @@ STRIX_TALL_HD constexpr Form form(FormId id) {
     // decode instructions per MMA drop by 42 %. 3 slots and chunked scales fit 99 KiB.
     case FormId::r256_k32_s3: return {256U, 32U, 3U, 8U, 2U, true, true};
     // 8 warps along N, warp tile 16 x 16: one m16 block (the incumbent decode body's row positions), 6 ring slots so a
-    // CTA keeps 5 stages (10 KiB of NVFP4 codes) in flight, direct scales, two CTAs per SM (42,624 B NVFP4 shared memory).
+    // CTA keeps 5 stages (10 KiB of NVFP4 codes) in flight, two CTAs per SM (47,744 B NVFP4 shared memory). Chunked scales:
+    // a 16-row stage is too short to hide a direct scale byte fetched one stage ahead, so the scale rows ride the ring's
+    // commit groups as 4-byte copies 8 .. 15 stages ahead (same bytes, same bits).
     // Plain code copies: an L2 evict-first cache-hinted 8-byte cp.async here faulted on sm_120 ("illegal instruction"): ptxas
     // (CUDA 13.0) encodes it as LDGSTS [R+UR] with uniform registers the function never writes (desc[UR1]), in the
     // exponent-shift instance only. The copies are the same bytes every proven form issues.
-    case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, false, false, 2U};
+    case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, true, true, 2U};
     }
     return {128U, 32U, 4U, 4U, 2U, true};
 }
@@ -283,6 +285,9 @@ STRIX_TALL_HD constexpr bool chunk_copy_at(unsigned iteration) {
     return iteration != 0U && iteration % kScaleChunkStages == 0U;
 }
 STRIX_TALL_HD constexpr unsigned chunk_copied_at(unsigned iteration) { return iteration / kScaleChunkStages + 1U; }
+// The chunk copied in iteration s (commit group stages - 1 + s) must have landed at the wait of iteration s + 7, which decodes
+// its first stage; that wait leaves loop_pending() = stages - 3 groups open, so it covers groups up to s + 8: stages - 1 <= 8.
+STRIX_TALL_HD constexpr bool stages_fit_chunks(Form f) { return !f.chunked_scales || f.stages - 1U <= kScaleChunkStages; }
 // Prologue: copies of stages 0 .. stages - 2 (one commit group each), wait until prologue_pending() groups remain, barrier,
 // decode stage 0. Iteration s: wait until loop_pending() groups remain (stage s + 1 landed), barrier, copy stage
 // copy_stage(s) into slot(copy_stage(s)) (one commit group, empty past the last stage), decode stage s + 1 into slab(s + 1),
@@ -309,7 +314,7 @@ STRIX_TALL_HD constexpr unsigned fragment_column(Form f, unsigned warp, unsigned
 STRIX_TALL_HD constexpr bool valid(Form f, bool nvfp4) {
     const Layout l = layout(f, nvfp4);
     const unsigned per_output = f.threads() / kOutputs;
-    return f.stages >= 3U && (!f.chunked_scales || f.staged_scales) && f.k_slab % 32U == 0U && f.warps_m >= 1U && f.warps_n >= 1U &&
+    return f.stages >= 3U && (!f.chunked_scales || f.staged_scales) && stages_fit_chunks(f) && f.k_slab % 32U == 0U && f.warps_m >= 1U && f.warps_n >= 1U &&
            f.rows % (16U * f.warps_m) == 0U && kOutputs % (8U * f.warps_n) == 0U && f.warp_n_blocks() % 2U == 0U &&
            f.threads() % kOutputs == 0U && per_output >= 1U && f.k_slab % per_output == 0U &&
            (decode_columns(f) == 8U || decode_columns(f) == 16U) && (act_chunks_whole(f) || act_chunks(f) < f.threads()) &&

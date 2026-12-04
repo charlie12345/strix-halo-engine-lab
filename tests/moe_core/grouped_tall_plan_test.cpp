@@ -20,7 +20,8 @@
 //     256-row form chosen for a wide cut and its 128-row fallback, admission of the 256-row form's shapes and shared bytes;
 // 10. the narrow form (r16_k32_s6, fewer activation chunks than threads: idle copies) through 1-6 like every form, and the
 //     narrow policy: mode parsing, the 1..16 known-row window, Inkling's R8 gate-up / down admitted, two CTAs per SM of
-//     shared memory, the incumbent forms' copy counts unchanged (whole chunks per thread).
+//     shared memory with its chunked scales (served shapes admitted, chunk schedule bound), the incumbent forms' copy counts
+//     unchanged (whole chunks per thread).
 #include "core/f16_tile_gemm.hpp"
 #include "cuda/core/mma_tile.cuh"
 #include "moe_core/device_grouped_plan.hpp"
@@ -766,7 +767,7 @@ void narrow() {
     const tall::FormId id = tall::FormId::r16_k32_s6;
     const tall::Form f = tall::form(id);
     bool ok = f.rows == tall::kNarrowRows && f.warps_m == 1U && f.threads() == 256U && f.min_blocks == 2U &&
-              !f.staged_scales && tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
+              tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
               !tall::act_chunks_whole(f) && tall::act_chunk_live(f, 63U, 0U) && !tall::act_chunk_live(f, 64U, 0U);
     check(ok, "r16: one m16 block, 256 threads, 64 activation chunks on threads 0..63", id, true);
     // Incumbent forms: whole chunks per thread, so their copy loops are unchanged (no guard compiled in).
@@ -778,9 +779,18 @@ void narrow() {
             check(false, "incumbent forms: whole activation chunks, one CTA bound", other, true);
     }
     // Two CTAs per SM (sm_120: 100 KiB per SM, 1 KiB reserved per CTA) for NVFP4, one for MXFP8.
-    const unsigned nv = tall::layout(f, true).smem, mx = tall::layout(f, false).smem;
-    ok = nv == 42624U && 2U * (nv + 1024U) <= 100U * 1024U && mx == 52736U && mx <= kSm120OptinShared;
-    check(ok, "r16 shared bytes: NVFP4 42,624 (two CTAs per SM), MXFP8 52,736", id, true);
+    // Chunked scales: two chunk buffers of 128 outputs x (8 stages x scale bytes per stage + 4) on top of the layout.
+    const unsigned nv = tall::shared_bytes(f, tall::layout(f, true), 2304U, true),
+                   mx = tall::shared_bytes(f, tall::layout(f, false), 2304U, false);
+    ok = tall::layout(f, true).smem == 42624U && tall::layout(f, false).smem == 52736U && nv == 47744U &&
+         2U * (nv + 1024U) <= 100U * 1024U && mx == 55808U && mx <= kSm120OptinShared && f.staged_scales &&
+         f.chunked_scales && tall::shared_bytes(f, tall::layout(f, true), 1152U, true) == nv;
+    check(ok, "r16 shared bytes: NVFP4 47,744 with chunked scales (two CTAs per SM), MXFP8 55,808", id, true);
+    // Chunked scales admit the served shapes (K 2304 / 1152: whole scale words) and refuse a K without whole words.
+    ok = tall::fits_shape(f, 2304U, 2304U, true) && tall::fits_shape(f, 1152U, 2304U, true) &&
+         tall::fits_shape(f, 2304U, 2304U, false) && tall::fits_shape(f, 1152U, 2304U, false) &&
+         !tall::fits_shape(f, 2336U, 2304U, true) && tall::stages_fit_chunks(f);
+    check(ok, "r16 chunked scales: served shapes admitted, chunk lands before its first decode", id, true);
     // Policy: 0 / 1 / 2 and anything else = off; a known bound of 1..16 rows is narrow.
     ok = tall::narrow_mode(0) == tall::NarrowMode::off && tall::narrow_mode(1) == tall::NarrowMode::narrow &&
          tall::narrow_mode(2) == tall::NarrowMode::narrow_pdl && tall::narrow_mode(3) == tall::NarrowMode::off &&

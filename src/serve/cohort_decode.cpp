@@ -14,6 +14,7 @@
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/session/staged_commit_counters.hpp"
 #include "strix/serve/speculation_grant.hpp"
 #include "strix/serve/speculative_replay.hpp"
 #include "strix/serve/startup_phases.hpp"
@@ -605,6 +606,8 @@ struct CohortDecoder::StepScratch {
     StartupRoundTrial* startup_trial = nullptr;
     bool startup_pricing = false;
     bool speculation_floor = false;  // FAST/TURBO: a priced plain drafts at the floor (speculation_grant.hpp)
+    std::map<std::uint32_t, SpeculationFloorGuard> floor_guards;  // live exit of the floor, per live width
+    std::uint64_t floor_receipt_steps = 0U;
     bool round_work_pricing = false;
     bool pending_round_work = false, pending_wide_work = false, startup_calibrated = false, replay_warmed = false;
     bool pending_depth_table = true;
@@ -1064,11 +1067,16 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     // managed proposer contract. Price the path that actually runs.
     const bool mixed_drafter = lane_spec.batch_verify && backend_.max_batch_verify_rows() > 1U &&
         backend_.device_drafts();
-    step_scratch_->speculation_floor = !config_.exact_schedule && speculation_floor_enabled();
+    step_scratch_->speculation_floor = speculation_floor_enabled(config_.speculation_floor, config_.exact_schedule);
     if (static std::atomic<bool> floor_receipt{false}; n > 1U && lane_spec.batch_verify && !floor_receipt.exchange(true))
-        std::fprintf(stderr, "strix-spec-floor/v1 on=%u depth=%u exact=%u fixed_plan=%u cost_policy=%s\n",
-                     step_scratch_->speculation_floor ? 1U : 0U, kSpeculationFloorDepth, config_.exact_schedule ? 1U : 0U,
-                     config_.qualified_schedules ? 1U : 0U, lane_cost_mode(lane_spec.cost_policy));
+        std::fprintf(stderr, "strix-spec-floor/v2 on=%u engine=%u depth=%u exact=%u fixed_plan=%u cost_policy=%s "
+                     "guard_min_floor=%u guard_probe_every=%u guard_suspend=%u..%u guard_margin=%.2f wide=measured\n",
+                     step_scratch_->speculation_floor ? 1U : 0U, config_.speculation_floor ? 1U : 0U,
+                     kSpeculationFloorDepth, config_.exact_schedule ? 1U : 0U,
+                     config_.qualified_schedules ? 1U : 0U, lane_cost_mode(lane_spec.cost_policy),
+                     SpeculationFloorGuard::kMinFloorSamples, SpeculationFloorGuard::kPlainProbeRounds,
+                     SpeculationFloorGuard::kSuspendRounds, SpeculationFloorGuard::kMaxSuspendRounds,
+                     SpeculationFloorGuard::kLossMargin);
     if (!config_.exact_schedule && config_.deterministic_mixed_rounds && mixed_drafter)
         step_scratch_->round_work_calibration = load_round_work_calibration();
     if (!config_.exact_schedule && lane_spec.round_proposer && mixed_drafter && !live_weights)
@@ -1270,7 +1278,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
             key.binary = cost_table_executable_identity();
             if (!key.binary.empty()) {
                 key.policy = cost_table_policy_identity(key.policy +
-                    (wide.rows != 0U ? ";round-wide-verify-v4;slots=" : ";round-work-v1;slots=") +
+                    (wide.rows != 0U ? ";round-wide-verify-v4;slots=" : ";round-work-v2;slots=") +
                     std::to_string(lanes_.size()) +
                     ";width=" + std::to_string(max_width) + ";prompt=" + std::to_string(prompt_rows) +
                     ";slice=" + std::to_string(config_.prompt_slice) + ";positions=" + std::to_string(positions) +
@@ -3746,11 +3754,24 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         draft_cap = width == startup_trial->width && batch_speculate && prompt_rows == 0U && riders.empty()
             ? std::min({draft_cap, startup_trial->depth, spec::round_depth_limit(width, verify_budget, physical)}) : 0U;
     }
-    // The structural cap is final here; a price below may only pick a depth, never plain (speculation_grant.hpp).
+    // The structural cap is final here; a price below may only pick a depth, or plain under the live loss guard
+    // (speculation_grant.hpp). Wide rounds keep their measured wide decision: never floored.
     const auto spec_floor = speculation_floor({.enabled = step_scratch_->speculation_floor,
         .exact_schedule = config_.exact_schedule, .startup_trial = startup_trial != nullptr,
-        .width = static_cast<std::uint32_t>(width), .cap = draft_cap});
+        .width = static_cast<std::uint32_t>(width), .cap = wide_round ? 0U : draft_cap});
     bool spec_floored = false;
+    bool floor_priced_shape = false;  // the floored shape is a priced candidate (learned under its own key)
+    std::optional<SpeculationFloorGuard::Decision> floor_decision;
+    SpeculationFloorGuard* floor_guard = nullptr;
+    // One guard decision per round, taken only where a price chose plain and the floor could draft.
+    const auto floor_grants = [&]() {
+        if (spec_floor == 0U) return false;
+        if (!floor_decision) {
+            floor_guard = &round.floor_guards[static_cast<std::uint32_t>(width)];
+            floor_decision = floor_guard->decide();
+        }
+        return *floor_decision == SpeculationFloorGuard::Decision::floor;
+    };
     spec::RoundDepth* depth_policy = nullptr;
     spec::RoundDepth::Choice depth_choice{};
     spec::MeasuredRoundWidth* measured_width = nullptr;
@@ -3843,13 +3864,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             depth_choice = config_.qualified_schedules ? depth_policy->choose_cached(prompt_rows == 0U)
                                                        : depth_policy->choose(prompt_rows == 0U);
         }
-        // A priced plain drafts at the floor (and is observed as that depth); no room stays plain.
-        if (!full_round_price && (depth_policy || (startup_policy && priced_cap != 0U)) && depth_choice.depth == 0U &&
-            spec_floor != 0U) {
+        // A priced plain drafts at the floor (and is observed as that depth); a probe runs as asked (the plain arm
+        // must be measured, or no deeper depth is ever priced against it); no room stays plain.
+        if (!full_round_price && depth_policy && floors_depth_choice(depth_choice.depth, depth_choice.probe, spec_floor) &&
+            floor_grants()) {
             depth_choice = {.depth = spec_floor};
             spec_floored = true;
         }
-        draft_cap = full_round_price ? (measured_depth || round_work || wide_round || work_band.plain_ms > 0.0 ? priced_cap : 0U)
+        // A full-round price without a quote (queued arrivals, prefill turns, an unsampled width or context band)
+        // drafts at the floor depth instead of staying plain; the rooms below keep every structural limit.
+        const bool round_priced = measured_depth || round_work || wide_round || work_band.plain_ms > 0.0;
+        draft_cap = full_round_price ? (round_priced ? priced_cap
+                                        : priced_cap != 0U && floor_grants() ? std::min(priced_cap, spec_floor) : 0U)
                                      : depth_choice.depth;
     }
     // Round arms (CohortConfig::round_arms): 0 = drafts (device + context), 1 = context only, 2 = off.
@@ -4050,8 +4076,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     } else wide_reason = "wide-plain";
                 }
                 // A granted K (priced or default) re-measures plain now and then.
-                // Not under the speculation floor: plain is never bought, so it is not re-measured.
-                if (measured_choice.shape.depth != 0U && !measured_choice.probe && spec_floor == 0U &&
+                // Wide rounds are never floored (their measured decision stands), so the refresh always runs.
+                if (measured_choice.shape.depth != 0U && !measured_choice.probe &&
                     live.plain_refresh_due(wide_plain_refresh_rounds())) {
                     measured_choice = {};
                     wide_reason = "wide-plain-refresh";
@@ -4078,9 +4104,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // The one plain round that measures a regime's plain price first stays plain: without it no deeper depth
         // could ever be priced against plain.
         const bool measures_plain = measured_depth && measured_depth->plain_ms() == 0.0;
-        if (measured_choice.shape.depth == 0U && spec_floor != 0U && !measured_choice.probe && !measures_plain) {
+        if (measured_choice.shape.depth == 0U && spec_floor != 0U && !measured_choice.probe && !measures_plain &&
+            floor_grants()) {
             if (!candidates.empty()) {
                 measured_choice = {candidates.front().shape, false, 0.0, candidates.front().expected};
+                floor_priced_shape = true;
             } else {
                 std::uint32_t lanes = 0U, rows = 0U;
                 for (std::size_t k = 0; k < n; ++k) {
@@ -4099,6 +4127,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 : measured_proposal_prefix({lane.tried, lane.kept}, std::min(rooms[k], draft_cap),
                                             config_.accept_prior, prior_weight).depth;
         }
+        // The floored shape is the one the rooms run (the priced candidate was trimmed by acceptance, the rooms are
+        // not): a round is learned under a priced key only when the two agree.
+        if (spec_floored) {
+            spec::MeasuredRoundDepth::Shape ran{};
+            for (std::size_t k = 0; k < n; ++k) {
+                ran.depth = std::max(ran.depth, rooms[k]);
+                ran.draft_lanes += rooms[k] != 0U ? 1U : 0U;
+                ran.draft_rows += rooms[k];
+            }
+            floor_priced_shape = floor_priced_shape && ran == measured_choice.shape;
+            measured_choice.shape = ran;
+            draft_cap = ran.depth;
+            spec_floored = ran.depth != 0U;
+        }
         if (round_work) {
             lane_cost_reason = frozen_work && work_plain_ms == 0.0 ? "work-unpriced" :
                 measured_choice.probe ? "work-retry" : draft_cap != 0U ? "work-wins" : "work-plain";
@@ -4115,6 +4157,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         else lane_cost_reason = probe ? "plain-wins" : "probe-backoff";
     }
     if (spec_floored) lane_cost_reason = "spec-floor";
+    else if (floor_decision) lane_cost_reason = floor_decision_reason(*floor_decision);
     const bool cap_round_proposals = drafts_on_device && backend_.proposes_in_round() &&
         (price_mixed || (co_forward && config_.unified_token_budget));
     const bool dynamic_depth_available = config_.dynamic_draft_depth && !uniform && draft_cap != 0U &&
@@ -4983,8 +5026,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             wide_round ? wide_context : startup_context_band, decode_ms, receipt.draft_ms, receipt.verify_ms, resident_drafts,
             partial_commit_lanes(keep, groups)};
     }
-    // A floored round whose shape was not priced (adaptive depth floor) is not a sample of the plain arm.
-    const bool unpriced_floor = spec_floored && measured_choice.shape.depth == 0U;
+    // A floored round whose shape was not priced (adaptive depth floor, unquoted round, trimmed candidate) is not a
+    // sample of any priced arm; the depth policy and the floor guard observe it below.
+    const bool unpriced_floor = spec_floored && !floor_priced_shape;
     if (startup_cost && !wide_round && config_.learn_cost && !captured && !captured_draft && !window_step &&
         !unpriced_floor && std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
@@ -5013,6 +5057,46 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         (priced_depth || draft_cap == 0U || std::ranges::any_of(rooms, [](auto room) { return room != 0U; }))) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), 0.0) - static_cast<double>(n);
         depth_policy->observe(draft_cap, accepted / static_cast<double>(n), decode_ms);
+    }
+    // The floor's live exit: clean rounds of a width whose price chose plain are timed per committed token, floored
+    // and plain alike (served tok/s of the width with and without the floor). A losing width suspends the floor.
+    if (floor_guard && prompt_rows == 0U && riders.empty() && !captured && !captured_draft && !window_step &&
+        std::ranges::find(keep, 0U) == keep.end()) {
+        const double committed = std::accumulate(keep.begin(), keep.end(), 0.0);
+        if (spec_floored) {
+            if (floor_guard->observe_floor(decode_ms, committed))
+                std::fprintf(stderr, "strix-spec-floor-exit/v1 width=%zu plain_ms_per_token=%.4f "
+                    "floor_ms_per_token_last=%.4f suspensions=%llu floored=%llu probes=%llu\n", n,
+                    floor_guard->plain_ms_per_token(), decode_ms / committed,
+                    static_cast<unsigned long long>(floor_guard->suspensions()),
+                    static_cast<unsigned long long>(floor_guard->floored_rounds()),
+                    static_cast<unsigned long long>(floor_guard->probe_rounds()));
+        } else if (draft_cap == 0U) {
+            floor_guard->observe_plain(decode_ms, committed);
+        }
+    }
+    // Served commit receipt: how the windows were committed (full / taped prefix / replayed prefix) and the floor's
+    // decisions, every 1024 batched steps of an engine that binds the floor.
+    if (step_scratch_->speculation_floor && n > 1U && (++round.floor_receipt_steps % 1024U) == 0U) {
+        const auto& commits = ::strix::session::staged_commit_counters();
+        std::uint64_t floored = 0U, probes = 0U, suspended = 0U, suspensions = 0U;
+        for (const auto& [guard_width, guard] : round.floor_guards) {
+            floored += guard.floored_rounds();
+            probes += guard.probe_rounds();
+            suspended += guard.suspended_rounds();
+            suspensions += guard.suspensions();
+        }
+        std::fprintf(stderr, "strix-spec-commit/v1 steps=%llu full=%llu taped=%llu replayed=%llu rejected=%llu "
+            "replay_host_ms=%.3f floored=%llu floor_probes=%llu floor_suspended=%llu suspensions=%llu widths=%zu\n",
+            static_cast<unsigned long long>(round.floor_receipt_steps),
+            static_cast<unsigned long long>(commits.full.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(commits.taped.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(commits.replayed.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(commits.rejected.load(std::memory_order_relaxed)),
+            static_cast<double>(commits.replay_ns.load(std::memory_order_relaxed)) * 1.0e-6,
+            static_cast<unsigned long long>(floored), static_cast<unsigned long long>(probes),
+            static_cast<unsigned long long>(suspended), static_cast<unsigned long long>(suspensions),
+            round.floor_guards.size());
     }
     if ((cost_controlled || calibrated_round || startup_policy) && (receipt_on || config_.trace_steps)) {
         const auto accepted = std::accumulate(keep.begin(), keep.end(), std::uint64_t{0},

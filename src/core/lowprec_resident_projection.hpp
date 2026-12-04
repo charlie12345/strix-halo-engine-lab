@@ -37,6 +37,16 @@ inline constexpr auto success = cudaSuccess;
     static const bool enabled = env_flag_default_on("STRIX_CUDA_ROW_WEIGHT_REUSE");
     return enabled;
 }
+
+// W6 (q6p32) scale-after-accumulate, a bit-changing FAST/TURBO candidate (pending the FAST gate; not in EXACT).
+// STRIX_CUDA_W6_POST_SCALE = off (default, EXACT bf16(scale * code) weights) | decode (TilesM = 1 producer and local
+// split) | wide (TilesM = 2 reuse producer, C64-class M) | all. Selected per regime so a receipt can pick each.
+[[nodiscard]] inline body::W6ScalePolicy w6_scale_policy() {
+    static const auto choice = env_choice("STRIX_CUDA_W6_POST_SCALE", 0U, {"off", "decode", "wide", "all"});
+    using body::detail::W6Scale;
+    return {.decode = choice == 1U || choice == 3U ? W6Scale::post : W6Scale::pre,
+            .wide = choice == 2U || choice == 3U ? W6Scale::post : W6Scale::pre};
+}
 #endif
 
 struct Device {
@@ -193,11 +203,11 @@ public:
             image->stage_row_weight(operand, layout, source, stream);
         } else if (group6) {
             gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->launch_, reuse,
-                           false, local_min_blocks),
+                           false, local_min_blocks, w6_scale_policy()),
                        "bind W6 tensor projection body");
             if (candidate)
                 gpu::check(body::prepare_q6p_row_weight(plan, device.caps, cap->pdl, image->fused_launch_, 0U,
-                               true, local_min_blocks),
+                               true, local_min_blocks, w6_scale_policy()),
                            "bind fused W6 tensor projection body");
             image->stage_group6(source, packed_w6, stream);
         } else if (native_fp8_attention) {

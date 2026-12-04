@@ -24,6 +24,7 @@
 #include "../../moe_core/grouped_tall_plan.hpp"
 #include "../../moe_core/grouped_plan_tile.hpp"
 #include "native_mma.hpp"
+#include "block_fma.cuh"
 
 #include <array>
 
@@ -136,12 +137,7 @@ __device__ __forceinline__ unsigned u4_bytes_to_half2(unsigned u) {
 }
 
 // Per-32-K-block FP32 scale epilogue: acc += scale * (block partial) for one c fragment (s0 / s1: scales of columns 2t, 2t+1).
-__device__ __forceinline__ void block_fma(float (&acc)[4], const float (&blk)[4], float s0, float s1) {
-    acc[0] = __fmaf_rn(s0, blk[0], acc[0]);
-    acc[1] = __fmaf_rn(s1, blk[1], acc[1]);
-    acc[2] = __fmaf_rn(s0, blk[2], acc[2]);
-    acc[3] = __fmaf_rn(s1, blk[3], acc[3]);
-}
+// block_fma lives in block_fma.cuh (shared with the W6 row-weight post-scale policy).
 
 // Code traits: W words hold the thread's 8 consecutive codes (k 8t .. 8t+7 of the 32-block) of one weight column n = g.
 struct Int8Codes {  // signed int8 (Q8_0 style), 2 words, byte i of word 0 = k 8t + i, word 1 = k 8t + 4 + i

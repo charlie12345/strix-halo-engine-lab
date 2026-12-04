@@ -2,6 +2,12 @@
 #include "cuda/core/few_row_schedule.hpp"
 #include "cuda/core/route_project_serial.cuh"
 #include "cuda/core/paired_half_dot.hpp"
+#include "moe_core/expert_gemm_select.hpp"
+// Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the GLM CUDA MoE expert storage has no table row on any backend
+// or regime (no block-scaled body for it), so every launch keeps the incumbent kernels of this file.
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::exl3_trellis,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "GLM CUDA MoE: a shared expert GEMM body now exists for exl3_trellis; bind it here (expert_tile_plan + launch_small_m)");
 #include <cuda_bf16.h>
 #include <math_constants.h>
 #include "cuda/core/dense/trellis_row_mma.cuh"

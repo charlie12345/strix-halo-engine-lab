@@ -1,0 +1,51 @@
+// Shared expert GEMM table (src/moe_core/expert_gemm_select.hpp): format x backend x M regime selection.
+#include "moe_core/expert_gemm_select.hpp"
+
+#include <cstdio>
+
+namespace {
+namespace g = strix::moe_core::expert_gemm;
+namespace lp = strix::lowprec;
+int failures = 0;
+void check(bool ok, const char* what, unsigned rows) {
+    if (ok) return;
+    ++failures;
+    std::printf("FAIL %s rows=%u\n", what, rows);
+}
+} // namespace
+
+int main() {
+    const auto sm120 = lp::capabilities(lp::Device::sm_120);
+    const auto sm90 = lp::capabilities(lp::Device::sm_90);
+    const auto rdna35 = lp::capabilities(lp::Device::rdna35);
+    unsigned cases = 0;
+    for (unsigned rows = 1U; rows <= 512U; ++rows) {
+        const auto regime = g::regime_for(rows);
+        check(regime == (rows <= 16U ? g::Regime::small_m : rows <= 64U ? g::Regime::mid : g::Regime::prefill), "regime", rows);
+        // NVFP4 on sm_120: body for every regime; small-M / mid opt-in, prefill default.
+        const bool small = rows <= 64U;
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
+              "nvfp4 sm120 table default", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::w4a4) == g::Body::grouped_w4a4,
+              "nvfp4 sm120 override w4a4", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::incumbent) == g::Body::incumbent,
+              "nvfp4 sm120 override incumbent", rows);
+        // EXACT never selects a body, whatever the override.
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "exact", rows);
+        // No body: other backends, and formats without a block-scaled body (MXFP8 coda, GGUF, EXL3).
+        for (const auto caps : {sm90, rdna35})
+            check(g::select(g::ExpertWeights::nvfp4, caps, rows, true, g::Override::w4a4) == g::Body::incumbent,
+                  "nvfp4 other backend", rows);
+        for (const auto weights : {g::ExpertWeights::mxfp8, g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq,
+                                   g::ExpertWeights::exl3_trellis})
+            check(g::select(weights, sm120, rows, true, g::Override::w4a4) == g::Body::incumbent, "unsupported format", rows);
+        cases += 7U;
+    }
+    check(g::has_body(g::ExpertWeights::nvfp4, sm120), "has_body nvfp4", 0U);
+    for (const auto weights : {g::ExpertWeights::mxfp8, g::ExpertWeights::gguf_kquant, g::ExpertWeights::gguf_iq,
+                               g::ExpertWeights::exl3_trellis})
+        check(!g::has_body(weights, sm120), "has_body unsupported", 0U);
+    check(!g::has_body(g::ExpertWeights::nvfp4, lp::capabilities(lp::Device::cpu_reference)), "has_body cpu", 0U);
+    std::printf("expert_gemm_select: %u cases, %d failures\n", cases, failures);
+    return failures == 0 ? 0 : 1;
+}

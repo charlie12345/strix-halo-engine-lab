@@ -1,0 +1,105 @@
+#pragma once
+// Shared expert GEMM body selection (Home: shared, backend-neutral moe_core policy; wave4/merge/moeport-SPEC.md 3.5).
+//
+// One table keyed by expert weight format x backend (lowprec::DeviceCaps) x M regime picks the expert GEMM body of a
+// routed MoE launch. Models only say which format their experts are stored in and how many rows the launch carries;
+// they never own a switch of their own. A key without a row in the table is unsupported: the caller keeps its
+// incumbent path. Only FAST-class bodies are listed: EXACT launches never consult the table (the W4A4 body changes
+// the arithmetic identity, grouped-nvfp4-w4a4-f32-v1).
+//
+// Regimes follow the reference tile table (expert_tile_plan::tile_rows): small-M = decode / verify launches of at
+// most 16 rows, mid = at most 64 rows, prefill = larger chunks.
+//
+// Run-time override for A/B (generic, every model): STRIX_MOE_EXPERT_GEMM = table (default) | w4a4 | incumbent.
+// "w4a4" forces the block-scaled body where the table has a body for the key; "incumbent" forces the incumbent path.
+// The override can never bind a body to an unsupported key or to an EXACT launch.
+#include "moe_core/expert_tile_plan.hpp"
+#include "strix/env_flags.hpp"
+#include "strix/lowprec/capability.hpp"
+
+#include <cstdint>
+#include <string_view>
+
+namespace strix::moe_core::expert_gemm {
+
+// How a model stores its routed expert weights.
+enum class ExpertWeights : std::uint8_t {
+    nvfp4,         // E2M1 codes, E4M3 scale per 16 inputs (Inkling2 nvfp4 banks)
+    mxfp8,         // E4M3 codes, E8M0 scale per 32 inputs (Inkling2 coda layers)
+    gguf_kquant,   // GGUF K / legacy quants (Qwen q4_k / q5_k / q5_1 / q8_0)
+    gguf_iq,       // GSQ / IQ storage types (Qwen 18 / 20 / 21 / 22 / 23 / 42)
+    exl3_trellis,  // EXL3 trellis codes (MiniMax, GLM)
+};
+
+enum class Regime : std::uint8_t { small_m, mid, prefill };
+
+enum class Body : std::uint8_t {
+    incumbent,     // the caller's existing path
+    grouped_w4a4,  // sm_120 grouped block-scaled body (src/cuda/core/arch/sm120/grouped_w4a4.cuh), small-M policy below 64 rows
+};
+
+enum class Override : std::uint8_t { table, w4a4, incumbent };
+
+inline constexpr std::string_view kOverrideEnv = "STRIX_MOE_EXPERT_GEMM";
+
+[[nodiscard]] constexpr Regime regime_for(unsigned rows) noexcept {
+    const unsigned tile = expert_tile_plan::tile_rows(rows);
+    return tile <= 16U ? Regime::small_m : tile <= 64U ? Regime::mid : Regime::prefill;
+}
+
+struct Row {
+    ExpertWeights weights;
+    lowprec::Device device;
+    Regime regime;
+    Body body;
+    bool default_on;  // FAST default; false = opt-in until the device gate (gate v2) passes (two-step landing)
+};
+
+// The capability table. Prefill W4A4 is already the bound FAST class (set_moe_w4a4) wherever the class is selected;
+// small-M and mid stay opt-in until the moeport device ticket passes. MXFP8 has no block-scaled small-M body yet
+// (kind::mxf8f6f4 m16n8k32, phase two): no row, so it is unsupported and keeps the incumbent path.
+inline constexpr Row kTable[] = {
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true},
+};
+
+[[nodiscard]] constexpr const Row* find(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
+    for (const Row& row : kTable) {
+        if (row.weights != weights || row.device != caps.device || row.regime != regime) continue;
+        if (row.body == Body::grouped_w4a4 && !caps.supports(lowprec::MatrixClass::nvfp4)) return nullptr;
+        return &row;
+    }
+    return nullptr;
+}
+
+[[nodiscard]] constexpr bool supported(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
+    return find(weights, caps, regime) != nullptr;
+}
+
+// Any regime with a body: a model whose format has none keeps its incumbent kernels for every launch.
+[[nodiscard]] constexpr bool has_body(ExpertWeights weights, lowprec::DeviceCaps caps) noexcept {
+    return supported(weights, caps, Regime::small_m) || supported(weights, caps, Regime::mid) ||
+           supported(weights, caps, Regime::prefill);
+}
+
+// fast = the launch runs a FAST-class arithmetic (EXACT callers pass false and always get the incumbent).
+[[nodiscard]] constexpr Body select(ExpertWeights weights, lowprec::DeviceCaps caps, unsigned rows, bool fast,
+                                    Override over = Override::table) noexcept {
+    const Row* row = fast ? find(weights, caps, regime_for(rows)) : nullptr;
+    if (row == nullptr || over == Override::incumbent) return Body::incumbent;
+    if (over == Override::w4a4 || row->default_on) return row->body;
+    return Body::incumbent;
+}
+
+[[nodiscard]] constexpr std::string_view name(Body body) noexcept {
+    return body == Body::grouped_w4a4 ? "grouped-nvfp4-w4a4-f32-v1" : "incumbent";
+}
+
+// Read once per process; an unknown value is rejected by env_choice.
+[[nodiscard]] inline Override override_from_env() {
+    static const Override value = static_cast<Override>(
+        ::strix::env_choice(kOverrideEnv.data(), 0U, {"table", "w4a4", "incumbent"}));
+    return value;
+}
+} // namespace strix::moe_core::expert_gemm

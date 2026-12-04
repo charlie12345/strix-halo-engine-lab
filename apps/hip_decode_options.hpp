@@ -4293,9 +4293,7 @@ inline Options parse_options(
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
     options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));
-    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
-    options.lever_ext = qwen_lever::parse_extensions(std::getenv("STRIX_QWEN_LEVER_EXT"));
-    if (const char* pair = std::getenv("STRIX_QWEN_MOE_WAVE_PAIR"); pair != nullptr && pair[0] != 0) {
+    if (const char* pair = strix::envcfg::lookup_unrecorded("STRIX_QWEN_MOE_WAVE_PAIR"); pair != nullptr && pair[0] != 0) {
         const std::string_view v(pair);
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";

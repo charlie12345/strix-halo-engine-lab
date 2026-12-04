@@ -939,7 +939,7 @@ int main(int argc, char** argv) {
                                         loaded->plan.roles(), lowbit, mini_expert_nvfp4_policy(options.tier),
                                         mini_prompt_fp8_attention(options.tier));
                 });
-                const bool pack_declined = weight_options.governed_sp4 &&
+                const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
                     loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
                 mini_record_decode_entry(options.tier, selected,
                                          pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});
@@ -1016,7 +1016,7 @@ int main(int argc, char** argv) {
                 return std::move(admitted.service);
             });
             if (options.kv_capacity) emit_kv(effective);
-            const bool pack_declined = weight_options.governed_sp4 &&
+            const bool pack_declined = (weight_options.governed_sp4 || weight_options.governed_head) &&
                                        loaded->plan.head_storage != strix::weight::kSP4TWeightStorage;
             mini_record_decode_entry(options.tier, lowbit_head,
                                      pack_declined ? std::string_view(loaded->plan.reason) : std::string_view{});

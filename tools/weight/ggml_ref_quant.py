@@ -158,7 +158,7 @@ def _iq4nl_index(a):
     return np.where(a <= v[0], 0, np.where(a >= v[15], 15, i)).astype(np.uint8)
 
 
-def quant_iq4_nl(x):
+def _quant_iq4_nl_numpy(x):
     """quantize_row_iq4_nl_impl(32, 32, ..., quant_weights=NULL, ntry=7): weights x^2, scale -max/v0, 15 tried
     inverse scales (itry + v0)/max, the weighted least-squares scale of the best, final indices from 1/scale."""
     b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 32)
@@ -201,3 +201,93 @@ def dequant_iq4_nl(raw, rows, k):
     qs = b[:, 2:]
     L = np.concatenate([qs & 0x0F, qs >> 4], axis=1)
     return (IQ4NL_VALUES[L] * d).reshape(rows, k)
+
+
+# The sequential ggml loop (same float32 order as quantize_row_iq4_nl_impl, so the bytes equal the C reference) is
+# compiled with numba when it is installed; numpy's vectorised form above is the fallback (it may break an exact
+# tie differently). The PLE table (~20 G elements) needs the compiled loop: numpy runs ~2 s per million elements.
+try:
+    import numba as _nb
+except ImportError:  # pragma: no cover - depends on the host
+    _nb = None
+
+if _nb is not None:
+    @_nb.njit(cache=False, inline="always")
+    def _iq4_idx(a, v):
+        if a <= v[0]:
+            return 0
+        if a >= v[15]:
+            return 15
+        ml, mu = 0, 15
+        while mu - ml > 1:
+            mav = (ml + mu) // 2
+            if a < v[mav]:
+                mu = mav
+            else:
+                ml = mav
+        if a - v[mu - 1] < v[mu] - a:
+            return mu - 1
+        return mu
+
+    @_nb.njit(parallel=True, cache=False)
+    def _iq4_nl_blocks(b, v, d_out, q_out):
+        f = np.float32
+        for i in _nb.prange(b.shape[0]):
+            xb = b[i]
+            amax = f(0.0)
+            mx = f(0.0)
+            for j in range(32):
+                ax = abs(xb[j])
+                if ax > amax:
+                    amax = ax
+                    mx = xb[j]
+            d = f(0.0)
+            if amax >= f(1e-15):
+                inv = f(1.0) / f(-mx / v[0])
+                sqx = f(0.0)
+                sq2 = f(0.0)
+                for j in range(32):
+                    q = v[_iq4_idx(f(inv * xb[j]), v)]
+                    w = f(xb[j] * xb[j])
+                    sqx = f(sqx + f(f(w * q) * xb[j]))
+                    sq2 = f(sq2 + f(f(w * q) * q))
+                d = f(sqx / sq2)
+                best = f(d * sqx)
+                for itry in range(-7, 8):
+                    inv = f(f(f(itry) + v[0]) / mx)
+                    sqx = f(0.0)
+                    sq2 = f(0.0)
+                    for j in range(32):
+                        q = v[_iq4_idx(f(inv * xb[j]), v)]
+                        w = f(xb[j] * xb[j])
+                        sqx = f(sqx + f(f(w * q) * xb[j]))
+                        sq2 = f(sq2 + f(f(w * q) * q))
+                    if sq2 > f(0.0) and f(sqx * sqx) > f(best * sq2):
+                        d = f(sqx / sq2)
+                        best = f(d * sqx)
+            d_out[i] = d
+            inv = f(1.0) / d if d != f(0.0) else f(0.0)
+            for j in range(16):
+                lo = _iq4_idx(f(inv * xb[j]), v)
+                hi = _iq4_idx(f(inv * xb[16 + j]), v)
+                q_out[i, j] = np.uint8(lo | (hi << 4))
+
+
+def set_threads(n):
+    """Threads of the compiled loops (numba); a no-op without numba."""
+    if _nb is not None:
+        _nb.set_num_threads(max(1, min(int(n), _nb.config.NUMBA_NUM_THREADS)))
+
+
+def quant_iq4_nl(x):
+    """ggml quantize_row_iq4_nl_ref (no imatrix, ntry 7): numba sequential loop if available, else numpy."""
+    if _nb is None:
+        return _quant_iq4_nl_numpy(x)
+    b = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 32)
+    d = np.empty(b.shape[0], dtype=np.float32)
+    q = np.empty((b.shape[0], 16), dtype=np.uint8)
+    _iq4_nl_blocks(b, IQ4NL_VALUES, d, q)
+    out = np.empty((b.shape[0], 18), dtype=np.uint8)
+    out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = q
+    return out.tobytes()

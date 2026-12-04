@@ -401,9 +401,76 @@ def _shutdown_pool():
         _POOL = None
 
 
+class Raw(bytes):
+    """A chunk already in the tensor's stored format (copied from a reused pack)."""
+
+
+def gguf_index(path):
+    """name -> (ggml type, torch-order shape, absolute byte offset) of a GGUF file (header only)."""
+    with open(path, "rb") as f:
+        data = f.read(1 << 26)
+    pos = [4]
+
+    def take(fmt):
+        v = base.struct.unpack_from("<" + fmt, data, pos[0])
+        pos[0] += base.struct.calcsize("<" + fmt)
+        return v[0]
+
+    def s():
+        n = take("Q")
+        pos[0] += n
+        return data[pos[0] - n:pos[0]].decode("utf-8")
+    scal = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+
+    def val(t):
+        if t == 8:
+            return s()
+        if t == 9:
+            et, n = take("I"), take("Q")
+            return [val(et) for _ in range(n)]
+        return take(scal[t])
+    if data[:4] != b"GGUF":
+        raise Refused("not a GGUF file: " + path)
+    _, nt, nkv = take("I"), take("Q"), take("Q")
+    for _ in range(nkv):
+        s()
+        val(take("I"))
+    rows = []
+    for _ in range(nt):
+        name = s()
+        ne = [take("Q") for _ in range(take("I"))]
+        rows.append((name, take("I"), tuple(reversed(ne)), take("Q")))
+    start = (pos[0] + base.ALIGN - 1) // base.ALIGN * base.ALIGN
+    return {n: (t, sh, start + o) for n, t, sh, o in rows}
+
+
+def reuse_from(p, path):
+    """Plan items whose name, type and shape equal a tensor of `path` copy its stored bytes instead of re-quantizing
+    (the same deterministic quantizers wrote them). Returns the reused names."""
+    idx, reused = gguf_index(path), []
+    for i, (name, shape, gtype, prod) in enumerate(p.items):
+        hit = idx.get(name)
+        if not hit or hit[0] != gtype or tuple(hit[1]) != tuple(shape):
+            continue
+
+        def copy(off=hit[2], n=nbytes(shape, gtype)):
+            with open(path, "rb") as f:
+                f.seek(off)
+                while n:
+                    b = f.read(min(n, 1 << 26))
+                    if not b:
+                        raise Refused("reused pack is truncated: " + path)
+                    n -= len(b)
+                    yield Raw(b)
+        p.items[i] = (name, shape, gtype, copy)
+        reused.append(name)
+    return reused
+
+
 class Writer(base.GGUFWriter):
     quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
-                  GGML_IQ4_NL: _rows_parallel(ggml_ref_quant.quant_iq4_nl)}
+                  GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl}  # compiled loop, threads = --jobs
+
 
     def kv(self, key, typ, val):
         self.kvs.append(_kv_u64_array_patch()(key, typ, val))
@@ -476,7 +543,7 @@ def write(p, path, tc, tok, blocks, nextn, ple):
             for n, s, t, _ in p.items]
 
 
-def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False):
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -497,6 +564,11 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if pm:
         rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
                       "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
+    if reuse:
+        if os.path.abspath(reuse) == os.path.abspath(out):
+            raise Refused("--reuse must name another file than OUT")
+        rec["main"]["reused_from"] = os.path.abspath(reuse)
+        rec["main"]["reused_tensors"] = len(reuse_from(p, reuse))
     if mtp_only:
         if not pm:
             raise Refused("--mtp-only needs --mtp-out")
@@ -669,24 +741,27 @@ def main(argv=None):
     ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default=None,
                     help="PLE n-gram table storage override (default: bf16 for the bf16 file, iq4_nl = the family "
                          "product rule for q8_0 / q4_k)")
+    ap.add_argument("--reuse", metavar="GGUF", help="copy the stored bytes of every tensor whose name, type and shape "
+                    "equal one of this earlier pack (e.g. only the PLE table changes)")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
     a = ap.parse_args(argv)
     global JOBS
     JOBS = max(1, a.jobs)
+    ggml_ref_quant.set_threads(JOBS)
     try:
         if a.synthetic_hf:
             synthetic_hf(a.synthetic_hf)
             return 0
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
-        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only)
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]
-                print("qwen4 convert %s: pack=%s ple=%s tensors=%d bytes=%d%s" % (
-                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+                print("qwen4 convert %s: pack=%s ple=%s tensors=%d reused=%d bytes=%d%s" % (
+                    part, a.pack, rec["ple_type"] if part == "main" else "-", r["tensors"], r.get("reused_tensors", 0), r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
         print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
             rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
             rec["tokenizer"]["merges"]))

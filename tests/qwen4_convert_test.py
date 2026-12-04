@@ -198,6 +198,11 @@ def test_layout(tmp):
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
+        # --reuse: the same file when every other tensor is copied from the default pack
+        outr = os.path.join(tmp, "m4-%s-reuse.gguf" % name)
+        recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
+        check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
+              open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
     try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")

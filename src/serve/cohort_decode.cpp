@@ -454,6 +454,7 @@ void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, s
 struct CohortDecoder::Lane {
     CohortRequest request;
     CohortResult result;
+    unsigned failure_requeues = 0U;  // failed passes this request was requeued after (Waiting::failure_requeues)
     std::uint64_t order = 0;
     std::uint64_t prompt_read = 0;  // prompt rows appended to the lane (the last prompt token is the first decode row)
     std::uint64_t position = 0;     // committed positions
@@ -892,6 +893,17 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
         config_.prompt_group.route_lookahead, 0U, 64U);
+    {
+        // Failure requeue (CohortConfig::failure_requeue_limit): retry a failed pass's not-yet-emitting requests.
+        constexpr auto requeue_option = "STRIX_SERVE_FAILURE_REQUEUE";
+        const bool lazy = backend_.lazy_resident_lanes();
+        const char* origin = config_.failure_requeue_limit ? "config" : envcfg::text(requeue_option) ? "env" : "default";
+        failure_requeue_limit_ = config_.failure_requeue_limit
+            ? *config_.failure_requeue_limit
+            : envcfg::number<unsigned>(requeue_option, lazy ? 2U : 0U, 0U, 16U);
+        std::fprintf(stderr, "strix-serve-requeue/v1 limit=%u origin=%s lazy=%u\n", failure_requeue_limit_, origin,
+                     lazy ? 1U : 0U);
+    }
     // Each running lane holds one certain row in the logical round.
     config_.unified_token_budget = unified_token_budget_enabled(config_.unified_token_budget);
     if (config_.unified_token_budget) {
@@ -1842,6 +1854,8 @@ void CohortDecoder::submit(CohortRequest request) {
         else w.bytes = *bytes;
     }
     if (!error.empty()) {
+        std::fprintf(stderr, "strix-request-error/v1 id=%llu stage=submit error=%s\n",
+                     static_cast<unsigned long long>(request.id), error.c_str());
         CohortResult r;
         r.id = request.id;
         r.error = std::move(error);
@@ -1971,6 +1985,7 @@ bool CohortDecoder::preempt_waiter(bool slots_full) {
         paused.order = lane.order;
         paused.bytes = lane.bytes;
         paused.submit_ms = lane.result.submit_ms;
+        paused.failure_requeues = lane.failure_requeues;
         used_bytes_ -= lane.bytes;
         ++preemptions_;
         if (config_.trace_steps)
@@ -2077,6 +2092,13 @@ void CohortDecoder::admit() {
         return true;
     });
     const bool lazy_lanes = backend_.lazy_resident_lanes();
+    // A failed pass requeued its requests: install what a background allocation prepared before they run again, so
+    // the retry does not overlap that allocator (one allocator at a time, as the owner's own growth already waits).
+    if (std::exchange(settle_before_admit_, false) && !waiting_.empty()) {
+        const auto settled = settle_background_lanes();
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=requeue-settle installed=%u live=%zu\n", settled,
+                     static_cast<std::size_t>(live()));
+    }
     if (lazy_lanes && !waiting_.empty()) {
         std::vector<std::uint32_t> free_lanes;
         for (std::size_t i = 0U; i < lanes_.size(); ++i)
@@ -2193,6 +2215,14 @@ void CohortDecoder::admit() {
                     ++admission_blocked_;
                     return;
                 }
+                // Nothing runs, but a background allocation may still hold lanes it prepared: install them and admit
+                // again (they need no memory) before this request is refused.
+                if (settle_background_lanes() != 0U) {
+                    ++admission_blocked_;
+                    continue;
+                }
+                std::fprintf(stderr, "strix-request-error/v1 id=%llu stage=admit error=%s\n",
+                             static_cast<unsigned long long>(waiting_[pick].request.id), declined.c_str());
                 Waiting refused = std::move(waiting_[pick]);
                 waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
                 CohortResult r = refused.suspended ? std::move(refused.suspended->result) : CohortResult{};
@@ -2211,6 +2241,7 @@ void CohortDecoder::admit() {
         waiting_.erase(waiting_.begin() + static_cast<std::ptrdiff_t>(pick));
         lane->request = std::move(w.request);
         lane->order = w.order;
+        lane->failure_requeues = w.failure_requeues;
         lane->result.id = lane->request.id;
         lane->result.submit_ms = w.submit_ms;
         lane->bytes = w.bytes;
@@ -2306,12 +2337,71 @@ void CohortDecoder::fail_lanes(std::span<Lane* const> lanes, const std::string& 
     std::exception_ptr release_error;
     for (Lane* lane : lanes) {
         try {
+            // A request that emitted nothing yet is retried from its first row (bounded); any other ends here.
+            if (requeue_failed_lane(*lane, error)) continue;
             finish(*lane, error);  // frees the lane and returns its budget before the backend release
         } catch (...) {
             if (!release_error) release_error = std::current_exception();
         }
     }
     if (release_error) std::rethrow_exception(release_error);
+}
+
+bool CohortDecoder::requeue_failed_lane(Lane& lane, const std::string& error) {
+    // Only a request with nothing delivered: its retry recomputes it from its first row like any admission, so no id
+    // that already left the server is computed twice. Startup trials keep failing (their caller owns the outcome).
+    if (failure_requeue_limit_ == 0U || lane.failure_requeues >= failure_requeue_limit_ || !lane.result.ids.empty() ||
+        lane.result.cancelled || step_scratch_->startup_trial)
+        return false;
+    const auto slot = std::ranges::find_if(lanes_, [&](const auto& l) { return l.get() == &lane; });
+    if (slot == lanes_.end()) return false;
+    const auto index = static_cast<std::uint32_t>(slot - lanes_.begin());
+    std::fprintf(stderr, "strix-request-requeue/v1 id=%llu lane=%u attempt=%u limit=%u live=%zu error=%s\n",
+                 static_cast<unsigned long long>(lane.result.id), index, lane.failure_requeues + 1U,
+                 failure_requeue_limit_, static_cast<std::size_t>(live()), error.c_str());
+    timeline("requeue", lane, lane.position, timeline_now_ms());
+    try {
+        if (config_.lane_home != nullptr) {
+            // every admitted lane leaves its home (failed ones too); nothing of this one is reusable
+            std::vector<std::uint32_t> committed = lane.request.prompt;
+            committed.resize(static_cast<std::size_t>(std::min<std::uint64_t>(committed.size(), lane.position)));
+            config_.lane_home->retire(index, lane.request, committed, false);
+        }
+    } catch (const std::exception& ex) {
+        if (config_.lane_home) config_.lane_home->forget_resident(index);
+        std::cerr << "cohort decoder: lane home retire failed (" << ex.what() << "); lane requeued without it\n";
+    }
+    used_bytes_ -= lane.bytes;
+    Waiting retry;
+    retry.request = std::move(lane.request);
+    retry.order = lane.order;
+    retry.submit_ms = lane.result.submit_ms;
+    retry.bytes = lane.bytes;
+    retry.failure_requeues = lane.failure_requeues + 1U;
+    // Back at its arrival place: ahead of every request that arrived after it.
+    const auto at = std::ranges::find_if(waiting_, [&](const Waiting& w) { return w.order > retry.order; });
+    waiting_.insert(at, std::move(retry));
+    ++failure_requeues_;
+    settle_before_admit_ = true;  // the retry runs with one allocator (admit settles a background allocation)
+    try {
+        backend_.release(index);
+    } catch (...) {
+        if (config_.lane_home) config_.lane_home->forget_resident(index);
+        lanes_[index].reset();
+        throw;
+    }
+    lanes_[index].reset();
+    return true;
+}
+
+std::uint32_t CohortDecoder::settle_background_lanes() {
+    if (step_scratch_->startup_trial || !backend_.lazy_resident_lanes()) return 0U;
+    try {
+        return backend_.settle_background_lanes();
+    } catch (const std::runtime_error& ex) {
+        std::fprintf(stderr, "strix-lazy-lanes/v1 event=settle-failed error=%s\n", ex.what());
+        return 0U;
+    }
 }
 
 void CohortDecoder::finish(Lane& lane, std::string error) {
@@ -2327,6 +2417,10 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
         else lane.result.finish = r.context_tokens != 0 && ids.size() >= r.context_tokens ? "context" : "length";
     }
     lane.result.done_ms = now_ms();
+    if (!lane.result.error.empty())  // a failed request is never silent (the API answers it with its error status)
+        std::fprintf(stderr, "strix-request-error/v1 id=%llu stage=lane ids=%zu requeues=%u live=%zu error=%s\n",
+                     static_cast<unsigned long long>(lane.result.id), lane.result.ids.size(), lane.failure_requeues,
+                     static_cast<std::size_t>(live()), lane.result.error.c_str());
     if (lane.result.weight_route != nullptr) {
         std::fprintf(stderr, "strix-request-weights {\"id\":%llu,\"positions\":%llu,\"effective\":\"%s\",\"wall_ms\":%.3f}\n",
                      static_cast<unsigned long long>(lane.result.id),

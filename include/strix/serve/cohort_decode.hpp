@@ -454,6 +454,10 @@ public:
     [[nodiscard]] virtual bool prefer_backed_lanes() const { return false; }
     [[nodiscard]] virtual bool lane_pending(std::uint32_t) { return false; }
     virtual std::uint32_t settle_startup_lanes() { return 0U; }
+    // Lazy lanes: finish and install any lane allocation still running beside the forwards (owner thread, between
+    // forwards), so the next pass runs with one allocator. Called before a failed pass's requests are retried.
+    // Returns the lanes installed. No-op without a background allocator.
+    virtual std::uint32_t settle_background_lanes() { return 0U; }
     // Idle release (lazy lanes): return the backed free lanes whose idle hold expired at `now` (never a live lane;
     // returns the lanes released). next_idle_release: when the next held lane becomes due (none: nothing pending).
     virtual std::uint32_t release_idle_lanes(std::chrono::steady_clock::time_point) { return 0U; }
@@ -782,6 +786,12 @@ struct CohortConfig {
         c.copy_edit = true;
         return c;
     }
+    // Failure requeue: a lane whose backend pass fails (std::runtime_error, never a contract error) before it emitted
+    // any id goes back to the queue (its original order and submit time) instead of finishing with an error, at most
+    // this many times per request; it is recomputed from its first row like any admission (no delivered id is
+    // replayed). nullopt = STRIX_SERVE_FAILURE_REQUEUE, else 2 on lazy resident lanes (a background allocator runs
+    // beside the forwards) and 0 otherwise (the previous behaviour). Receipt strix-serve-requeue/v1 at construction.
+    std::optional<unsigned> failure_requeue_limit;
     bool context_draft = true;
     MtpContextDraftConfig draft = default_draft();  // n-gram suffix drafts plus long copy spans (copy_edit)
     double min_p = 0.0;                 // the drafter's min_probability
@@ -1118,6 +1128,8 @@ public:
     [[nodiscard]] bool idle() const noexcept;  // nothing queued or running
     [[nodiscard]] std::uint64_t lazy_lane_declines() const noexcept { return lazy_lane_declines_; }
     [[nodiscard]] std::uint64_t lazy_lane_pending() const noexcept { return lazy_lane_pending_; }
+    [[nodiscard]] std::uint64_t failure_requeues() const noexcept { return failure_requeues_; }
+    [[nodiscard]] unsigned failure_requeue_limit() const noexcept { return failure_requeue_limit_; }
     void step(std::uint64_t external_queued = 0U, CohortHostStep* timing = nullptr);
     // Lazy lanes: return the lanes whose idle hold expired (between forwards; step() calls it too). The owner of an
     // idle cohort waits at most until idle_release_due() instead of blocking, so an idle server shrinks.
@@ -1227,6 +1239,7 @@ private:
         bool share_wait = false;  // counted once in burst_prefix_waits
         std::unique_ptr<Lane> suspended;
         bool preemption_granted = false;
+        unsigned failure_requeues = 0U;  // times this request's lane failed a pass and was requeued
 
 
     };
@@ -1247,6 +1260,10 @@ private:
     void finish(Lane& lane, std::string error = {});
     // Fails every lane of a failed backend pass, even when a release throws; rethrows the first such error once.
     void fail_lanes(std::span<Lane* const> lanes, const std::string& error);
+    // fail_lanes' retry branch: true when the lane went back to the queue (CohortConfig::failure_requeue_limit).
+    [[nodiscard]] bool requeue_failed_lane(Lane& lane, const std::string& error);
+    // CohortBackend::settle_background_lanes outside a startup trial; a runtime failure is logged and counts as none.
+    std::uint32_t settle_background_lanes();
     // Rows of the lane's next prefill call under bounded slices (prompt_slice_decoding != 0): the unbounded call at a
     // region start when the grant covers it (beside a decoding lane, `bounded`: only its first backend chunk), else
     // one piece of the backend chunk being read (prompt_piece_rows). Under a priced grant (`priced`, gap pieces) the
@@ -1300,6 +1317,9 @@ private:
     std::chrono::steady_clock::time_point idle_release_retry_{};  // after a release that returned nothing
     std::uint64_t lazy_lane_pending_ = 0;   // admissions deferred to a lane the backfill worker is preparing
     std::uint64_t lazy_lane_declines_ = 0;  // lazy lane preparations refused (request requeued or failed alone)
+    std::uint64_t failure_requeues_ = 0;    // failed-pass lanes requeued (CohortConfig::failure_requeue_limit)
+    unsigned failure_requeue_limit_ = 0U;   // resolved at construction
+    bool settle_before_admit_ = false;      // a requeued failure: the next admission settles background allocation
     std::uint64_t burst_prefix_waits_ = 0, burst_prefix_checkpoints_ = 0;
     std::uint64_t prompt_groups_ = 0, grouped_prompts_ = 0, gap_overshoots_ = 0;
     std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;

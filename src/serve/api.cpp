@@ -3168,10 +3168,15 @@ void ApiService::handle(const HttpRequest& request, HttpResponseWriter& raw_resp
         response.send(e.status,"application/json",session_error(e.code,e.what()).dump());
     } catch (const ApiError& e) {
         RecentRequest entry{"", request.path, "error", unix_now()};
-        if (e.status() >= 500) impl.record(entry);
+        if (e.status() >= 500) {
+            impl.record(entry);
+            std::fprintf(stderr, "strix-http-error/v1 status=%d path=%s error=%s\n", e.status(), request.path.c_str(),
+                         e.what());
+        }
         response.send(e.status(), "application/json", error_body(e));
     } catch (const std::exception& e) {
         impl.record(RecentRequest{"", request.path, "error", unix_now()});
+        std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=%s\n", request.path.c_str(), e.what());
         response.send(500, "application/json", error_body(ApiError(500, anthropic ? "api_error" : "server_error", e.what())));
     }
 }

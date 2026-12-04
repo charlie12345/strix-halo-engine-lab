@@ -418,6 +418,12 @@ public:
         if constexpr (requires(Decoder& d) { d.lane_pending(lane); }) return decoder_->lane_pending(lane);
         else return false;
     }
+    std::uint32_t settle_background_lanes() override {
+        if constexpr (requires(Decoder& d) { d.settle_backfilled_slots(); }) {
+            if (!staged_) return decoder_->settle_backfilled_slots();
+        }
+        return 0U;
+    }
     void backfill_lanes(std::uint32_t live) override {
         if constexpr (requires(Decoder& d, std::uint32_t n) { d.backfill_served_slots(n); }) {
             if (!staged_) decoder_->backfill_served_slots(live);

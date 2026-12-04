@@ -427,6 +427,15 @@ public:
     // Background backfill (lazy only, STRIX_SERVE_KV_LAZY_BACKFILL, default on with lazy; lazy_backfill_wave): between
     // forwards, install a finished batch and start the next wave while `live` lanes keep >= 3/4 of the backed lanes busy.
     void backfill_served_slots(std::uint32_t live);
+    // Owner thread, between forwards: wait for and install an in-flight backfill batch (CohortBackend::
+    // settle_background_lanes; a failed pass's retry then runs with one allocator). Returns the lanes installed.
+    unsigned settle_backfilled_slots() {
+        if (!backfill_.in_flight()) return 0U;
+        const auto start = std::chrono::steady_clock::now();
+        const auto installed = adopt_backfilled_slots(true);
+        lazy_cost_.backfill_wait_ms += elapsed_ms(start);
+        return installed;
+    }
 
     [[nodiscard]] unsigned paged_kv_block_rows() const {
         return layout_.paged() ? layout_.page_groups().front().block_rows : 0U;

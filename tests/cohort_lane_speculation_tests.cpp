@@ -177,6 +177,12 @@ public:
     bool lazy_residency = false;
     std::uint32_t backed_limit = UINT32_MAX;  // lanes at or above it never fit (lazy preparation refuses them)
     unsigned settles = 0U;
+    unsigned fail_verifies = 0U;        // the next N verifies throw a runtime error
+    unsigned background_settles = 0U;   // settle_background_lanes calls
+    std::uint32_t settle_background_lanes() override {
+        ++background_settles;
+        return 0U;
+    }
     std::vector<std::uint32_t> grow_waves, prepared;
     std::uint32_t rows_per_forward() const override { return physical_rows; }
     PrefillGroupCapacity prompt_group_capacity() const override {
@@ -292,6 +298,10 @@ public:
                     check(group.rows <= physical_rows, "a split verify keeps each window whole");
             auto& recorded = group_rows.emplace_back();
             for (const auto& group : groups) recorded.push_back(group.rows);
+        }
+        if (fail_verifies != 0U) {
+            --fail_verifies;
+            throw std::runtime_error("injected verify failure");
         }
         if (fail_next_verify) {
             fail_next_verify = false;
@@ -2931,6 +2941,73 @@ void test_ragged_tap_batches() {
         "tap batches preserve the lane, absolute position and packed offset");
 }
 
+void test_failure_requeue() {
+    // Lazy lanes (a background allocator beside the forwards): a pass that fails before its requests emitted any id
+    // requeues them (bounded) instead of answering an error; the retry settles the background allocation first and
+    // every request completes with its solo IDs.
+    const auto a = request(1U, {1U, 2U, 3U}, 12U);
+    const auto b = request(2U, {3U, 2U, 1U}, 12U);
+    {
+        SpecBackend engine(2, true, false);
+        engine.physical_rows = engine.mixed_rows = 12;
+        engine.lazy_residency = true;
+        CohortDecoder decoder(engine, batch_config(4U));
+        check(decoder.failure_requeue_limit() == 2U, "lazy lanes requeue failed passes by default (limit 2)");
+        engine.fail_next_verify = true;
+        decoder.submit(a);
+        decoder.submit(b);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U && decoder.failure_requeues() == 2U, "both failed lanes were requeued once");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(result.id == 1U ? a : b),
+                  "a requeued request completes with its solo IDs");
+        check(engine.background_settles != 0U, "the retry settles the background allocation first");
+        check(decoder.idle(), "nothing stays queued after the retry");
+    }
+    {
+        // The limit bounds the retries: a pass that keeps failing ends with the error (a real fault is reported).
+        SpecBackend engine(2, true, false);
+        engine.physical_rows = engine.mixed_rows = 12;
+        engine.lazy_residency = true;
+        auto config = batch_config(4U);
+        config.failure_requeue_limit = 1U;
+        CohortDecoder decoder(engine, config);
+        engine.fail_verifies = 2U;
+        decoder.submit(a);
+        decoder.submit(b);
+        decoder.run();
+        const auto results = decoder.take_finished();
+        check(results.size() == 2U && decoder.failure_requeues() == 2U, "one retry per request, then the error");
+        for (const auto& result : results)
+            check(result.error.find("injected verify failure") != std::string::npos && result.ids.empty(),
+                  "an exhausted retry answers the pass error");
+        check(decoder.idle(), "an exhausted retry leaves nothing queued");
+    }
+    {
+        // Eager lanes keep the previous behaviour by default; an explicit limit applies to them too.
+        SpecBackend eager(2, true, false);
+        eager.physical_rows = eager.mixed_rows = 12;
+        CohortDecoder off(eager, batch_config(4U));
+        check(off.failure_requeue_limit() == 0U, "eager lanes do not requeue by default");
+        SpecBackend opted(2, true, false);
+        opted.physical_rows = opted.mixed_rows = 12;
+        auto config = batch_config(4U);
+        config.failure_requeue_limit = 2U;
+        CohortDecoder on(opted, config);
+        opted.fail_next_verify = true;
+        on.submit(a);
+        on.submit(b);
+        on.run();
+        const auto results = on.take_finished();
+        check(results.size() == 2U && on.failure_requeues() == 2U && opted.background_settles == 0U,
+              "an explicit limit requeues eager lanes (no background allocator to settle)");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(result.id == 1U ? a : b),
+                  "an eager requeued request completes with its solo IDs");
+    }
+}
+
 void test_joint_failure() {
     SpecBackend engine(2, true, false);
     engine.physical_rows = engine.mixed_rows = 12;
@@ -3503,6 +3580,7 @@ int main() {
     test_resident_escape_policy();
     test_resident_runtime_refusal_backoff();
     test_joint_failure();
+    test_failure_requeue();
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";
         return 1;

@@ -8,6 +8,7 @@
 #include <optional>
 #include <cerrno>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <set>
@@ -455,6 +456,8 @@ struct HttpServer::Impl {
                     // A failed handler may have left a response half written (e.g. an open chunked stream): never
                     // reuse this connection for another request.
                     connection.keep_alive = false;
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s responded=%u error=%s\n",
+                                 request.path.c_str(), connection.responded() ? 1U : 0U, error.what());
                     if (!connection.responded()) {
                         std::string body = R"({"error":{"message":")";
                         // Valid UTF-8 is kept, every invalid sequence becomes U+FFFD (the body stays valid JSON
@@ -471,10 +474,15 @@ struct HttpServer::Impl {
                 } catch (...) {
                     // Any thrown type is a failed request, never a dead server.
                     connection.keep_alive = false;
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=non-standard exception\n",
+                                 request.path.c_str());
                     if (!connection.responded())
                         connection.send(500, "application/json", R"({"error":{"message":"internal error","type":"server_error"}})");
                 }
-                if (!connection.responded()) connection.send(500, "application/json", R"({"error":{"message":"no response","type":"server_error"}})");
+                if (!connection.responded()) {
+                    std::fprintf(stderr, "strix-http-error/v1 status=500 path=%s error=no response\n", request.path.c_str());
+                    connection.send(500, "application/json", R"({"error":{"message":"no response","type":"server_error"}})");
+                }
             }
             if (!connection.keep_alive || connection.client_gone()) break;
         }

@@ -184,12 +184,18 @@ struct ServedLanePolicy {
     bool hip, const spec::ResolvedDrafter& block, spec::BlockRoutePolicy route, std::uint32_t slots,
     bool wide_enabled, bool exact_schedule, bool sidecar) {
     const bool named = route.legacy_named;
-    const bool automatic = route.measured_cohort || (block.enabled() && spec::is_auto_drafter(block.source));
+    // FAST and TURBO price either drafter source on one route: the explicit
+    // round switch and the wide-cohort workspace protection follow the block
+    // route there, not the source (EXACT keeps the named-only contract).
+    const bool block_route = named || route.measured_cohort;
+    const bool rounds_off = route.measured_cohort && !explicit_block_rounds_requested(true, slots) && slots > 1U;
+    const bool automatic = !rounds_off &&
+        (route.measured_cohort || (block.enabled() && spec::is_auto_drafter(block.source)));
     const bool explicit_round = explicit_block_rounds_requested(named, slots);
-    const bool wide_named = named && wide_cohort_admits(slots, wide_enabled);
+    const bool wide_named = block_route && wide_cohort_admits(slots, wide_enabled);
     const bool proposer = !exact_schedule && slots > 1U &&
         envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
-    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool automatic_round = automatic || (proposer && !block_route && sidecar);
     const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named);
     auto cost_policy = LaneCostPolicy::legacy;
     if (automatic_round) {

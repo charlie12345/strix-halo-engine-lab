@@ -797,6 +797,23 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         policy.limit(true, slots, 2U) == slots,
                         "the physical pass must hold a window, and the logical budget prices its depth");
             }
+        // FAST/TURBO keep the wide workspace protection and the explicit round
+        // switch on the block route, for either drafter source.
+        for (const auto hip : {false, true}) {
+            require(lane_policy(named, hip, 64U).wide_named_block && lane_policy(discovered, hip, 64U).wide_named_block &&
+                        !lane_policy(named, hip, 32U).wide_named_block,
+                    "FAST wide DFlash keeps its tap/slot protection on both sources");
+            set_env(block_switch, "0");
+            for (const auto* block : {&named, &discovered}) {
+                const auto off = lane_policy(*block, hip, 32U);
+                require(!off.native_block_round && !off.round_proposer && off.max_live == 1U,
+                        "the explicit round off arm removes FAST block rounds for either source");
+                require(lane_policy(*block, hip, 1U).served_block == !hip &&
+                            lane_policy(*block, hip, 1U).max_live == 1U,
+                        "the round off arm leaves the singleton route");
+            }
+            set_env(block_switch, nullptr);
+        }
         }
         // A single request runs on the same loaded geometry as a busy cohort.
         constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;

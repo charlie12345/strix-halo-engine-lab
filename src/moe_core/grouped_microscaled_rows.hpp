@@ -165,12 +165,12 @@ inline bool short_wmma_enabled() {
     return forced >= 0 ? forced == 1 : wide_pretile_enabled();
 }
 
-// STRIX_HIP_MOE_PRETILE_M128=1 binds Schedule::pretile_m128 where the BF16 wide program binds pretile_m64.
-// Default off. EXACT: each row keeps the pretile_m64 operand words and K16 chain. One startup receipt; down
+// Schedule::pretile_m128 binds where the BF16 wide program binds pretile_m64 (STRIX_HIP_MOE_PRETILE_M128=0 disables).
+// Default ON (12-04: b8 prefill -5.8 %, C1/C32/C64 tie, ids equal). EXACT: each row keeps the pretile_m64 operand words and K16 chain. One startup receipt; down
 // programs on N % 256 outputs take the N256 panel (register_wmma::launch_wide_pretile).
 inline bool pretile_m128_enabled() {
     static const bool enabled = [] {
-        const bool on = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_M128")) == 1;
+        const bool on = ::strix::serve::explicit_switch(envcfg::text("STRIX_HIP_MOE_PRETILE_M128")) != 0;
         using N128 = WideM128Layout<128U>;
         using N256 = WideM128Layout<256U>;
         std::fprintf(stderr, "strix-hip-moe-pretile-m128/v2 enabled=%d rows=128 waves=8 k=%u w13=n128:%ux%u lds=%u "

@@ -341,6 +341,17 @@ if(BUILD_TESTING)
         add_test(NAME strix-cuda-expert-tile-plan-test COMMAND strix-cuda-expert-tile-plan-test)
         set_tests_properties(strix-cuda-expert-tile-plan-test PROPERTIES LABELS "gpu;cuda;moe;exactness" SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
+    # Small-M grouped MXFP8 expert tile (moeport F): plan-driven m16n8k32 block-scaled E4M3 body, quantiser, rows 1..512. sm_120a only.
+    if(STRIX_CUDA_NVFP4_ARCHITECTURES)
+        add_executable(strix-cuda-grouped-mxfp8-small-m-test ${_cc_root}/tests/moe_core/grouped_mxfp8_small_m_cuda.cu)
+        target_include_directories(strix-cuda-grouped-mxfp8-small-m-test PRIVATE ${_cc_root}/src ${_cc_root}/include)
+        strix_cuda_nvfp4_images(strix-cuda-grouped-mxfp8-small-m-test TRUE)
+        target_compile_options(strix-cuda-grouped-mxfp8-small-m-test PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${_cc_mini_warnings}>")
+        target_compile_options(strix-cuda-grouped-mxfp8-small-m-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
+        if(MSVC)
+            target_compile_options(strix-cuda-grouped-mxfp8-small-m-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
+        endif()
+    endif()
     # Low-precision GEMM and quantised KV read bodies (src/cuda/core/lowprec) against the CPU oracle; skip = 77.
     if(NOT TARGET strix_lowprec_ref)
         add_library(strix_lowprec_ref STATIC ${_cc_root}/src/cpu/lowprec_ref.cpp ${_cc_root}/src/moe_q4k_a8_contract.cpp

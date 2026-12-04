@@ -1873,6 +1873,8 @@ static int run_decode_entry(
     const auto base_optimization_profile = optimization_profile.selected;
     if (!optimization_profile.capability_receipt.empty())
         std::cerr << optimization_profile.capability_receipt << " selected " << optimization_profile.selected << "\n";
+    if (!optimization_profile.prompt_capability_receipt.empty())
+        std::cerr << optimization_profile.prompt_capability_receipt << "\n";
     strix::decode_cli::apply_numerical_profile(options, model, manifest,
         admitted_content, has_auto_a8_runtime, optimization_profile);
     strix::decode_cli::apply_model_copy_profile(options, optimization_profile);

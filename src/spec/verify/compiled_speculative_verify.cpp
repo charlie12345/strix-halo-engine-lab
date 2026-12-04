@@ -451,25 +451,25 @@ bool window_same_arena(const ExecutionArenaPlan& left, const ExecutionArenaPlan&
     }
     return true;
 }
-constexpr std::string_view known_shared_base = "hip.shared_expert.bf16.h2560.m640.r1.c1";
-constexpr std::string_view known_gdn_wave8_head = "hip.gdn.bf16.h2560.kh16.vh48.d128.r1.c1.scalar.wave8-input-v1.wave8-q8-output-v1";
+// Id prefixes and operand shapes come from the compiled contract (KnownWindowGeometry, strix/known_window_geometry.hpp);
+// the Flash Next geometry reproduces the former literals byte for byte.
 constexpr std::string_view known_gdn_wave8_tail = ".prefetch8.virtual256.q8-input.virtual256.q8-output";
 constexpr std::string_view known_trellis_marker = ".trellis-g1-fp32-s4-v1";
 // The serial plan's dense A8 marker (one identity for the whole plan, checked by the
 // serial compiler) carries over to every window/prefill row of the step.
-bool known_shared_id(std::string_view id) {
+bool known_shared_id(const KnownWindowGeometry& g, std::string_view id) {
     for (const bool dense : {false, true})
         for (const bool prefetch : {false, true})
-            if (id == std::string(known_shared_base) + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
+            if (id == g.shared_base() + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
                     std::string(prefetch ? shared_expert_prefetch::kernel_suffix : ""))
                 return true;
     return false;
 }
-bool known_gdn_id(std::string_view id) {
+bool known_gdn_id(const KnownWindowGeometry& g, std::string_view id) {
     for (const bool dense : {false, true})
       for (const bool trellis : {false, true}) {
         if (trellis && !dense) continue;
-        if (id == std::string(known_gdn_wave8_head) + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
+        if (id == g.gdn_wave8_head() + std::string(dense ? q8_projection_organization::dense_a8_marker : "") +
                 std::string(trellis ? known_trellis_marker : "") +
                 std::string(known_gdn_wave8_tail))
             return true;
@@ -480,8 +480,8 @@ bool known_gdn_id(std::string_view id) {
 // (slot-parallel Q5_1 down) or the A8 profile (Q5_1 A8 down, optional Q8_0
 // A8 down and Q5_K A8 gate/up layers), read from the serial kernel id.
 struct RoutedUnionProfile { bool a8 = false, q5k = false, q80 = false; };
-std::optional<RoutedUnionProfile> routed_union_profile(std::string_view id) {
-    constexpr std::string_view base="hip.moe_experts.bf16.h2560.m640.e512.k10.r1.c1";
+std::optional<RoutedUnionProfile> routed_union_profile(const KnownWindowGeometry& g, std::string_view id) {
+    const std::string base=g.moe_experts_base();
     constexpr std::string_view suffix=".deferred-status-v1.q51-slot-parallel-v1"
         ".grouped-exact-q51-down-v1.q4k-a8g32-gateup-v2";
     if(id==std::string(base)+std::string(suffix) ||
@@ -495,8 +495,8 @@ std::optional<RoutedUnionProfile> routed_union_profile(std::string_view id) {
     }
     return std::nullopt;
 }
-bool known_qsa_id(std::string_view id) {
-    constexpr std::string_view base="hip.indexed_attention.bf16.h2560.q24x256.kv2.idx4x128.b2048.r1.c1.scalar";
+bool known_qsa_id(const KnownWindowGeometry& g, std::string_view id) {
+    const std::string base=g.qsa_base();
     for(const bool wave8:{false,true}) for(const bool dense:{false,true}) for(const bool prefetch:{false,true})
       for(const bool trellis:{false,true}) {
         if (trellis && !dense) continue;
@@ -552,15 +552,15 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
     window_require(matches == 1, "known window promoted tensor is not selected exactly once");
     return *selected;
 }
-bool window_routed_union_types(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
+bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, RoutedUnionProfile profile) {
     bool eligible=true;
     std::uint32_t gate_type=0;
     for(const auto suffix:{"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"}) {
         const bool down=std::string_view(suffix)=="ffn_down_exps.weight";
-        const auto width=down?640ULL:2560ULL, outputs=down?2560ULL:640ULL;
+        const auto width=down?g.moe_intermediate:g.hidden, outputs=down?g.hidden:g.moe_intermediate;
         const auto& tensor=window_tensor(manifest,access,step.id,step.op,*step.layer,suffix);
-        window_require(tensor.dimensions==std::vector<std::uint64_t>{width,outputs,512ULL},
+        window_require(tensor.dimensions==std::vector<std::uint64_t>{width,outputs,g.experts},
             "known window routed expert shape differs from canonical operands");
         const auto type=tensor.ggml_type;
         // STRIX_GSQ_WINDOW_EXPERTS=0 (diagnostic): GSQ routed experts stay out of windows (per-op serial fallback).
@@ -572,7 +572,7 @@ bool window_routed_union_types(const ModelManifest& manifest, const ExecutionTen
         const auto geometry=gguf::tensor_type_geometry(tensor.ggml_type);
         window_require(geometry && geometry->block_elements && width%geometry->block_elements==0,
             "known window routed expert block geometry is invalid");
-        const auto bytes=width/geometry->block_elements*geometry->block_bytes*outputs*512ULL;
+        const auto bytes=width/geometry->block_elements*geometry->block_bytes*outputs*g.experts;
         window_require(tensor.byte_size==bytes && tensor.absolute_offset%16U==0 &&
             bytes<=std::numeric_limits<std::uint64_t>::max()-tensor.absolute_offset,
             "known window routed expert extent/alignment is invalid");
@@ -580,9 +580,8 @@ bool window_routed_union_types(const ModelManifest& manifest, const ExecutionTen
     return eligible;
 }
 // Typed prefetched Q8 HC selection, optional split-K FP32 projection and lane-chain output.
-bool known_hyper_rows_id(std::string_view id) {
-    constexpr std::string_view base="hip.hyper_mix.bf16.h2560.hc4.lr320.r1.c1.parallel.staged.fused-injection-v5"
-        ".typed-q8-f32-v1.prefetch-rows8-v2.prefetch-q8-output-v1";
+bool known_hyper_rows_id(const KnownWindowGeometry& g, std::string_view id) {
+    const std::string base=g.hyper_rows_base();
     if(!id.starts_with(base)) return false;
     id.remove_prefix(base.size());
     if(id.starts_with(".splitk-hc-proj-fp32-v1")) id.remove_prefix(std::string_view(".splitk-hc-proj-fp32-v1").size());
@@ -596,8 +595,8 @@ KnownWindowR2Variant hyper_rows_variant(std::uint32_t rows) {
         rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1;
 }
 // Q8 down + Q8 up (+ F32 injection) per mixer, read once per window instead of per row.
-std::uint64_t known_hyper_projection_bytes(SerialOp op) {
-    return 2ULL*(10240ULL/32ULL*34ULL*320ULL) + (op==SerialOp::final_hyper_mix ? 0ULL : 10240ULL*4ULL*4ULL);
+std::uint64_t known_hyper_projection_bytes(const KnownWindowGeometry& g, SerialOp op) {
+    return g.hyper_projection_bytes(op==SerialOp::final_hyper_mix);
 }
 bool known_router_rows_id(std::string_view id) {
     return id.starts_with("hip.moe_route.") && id.ends_with(".parallel");
@@ -635,31 +634,35 @@ bool window_matrix(const ManifestTensor& tensor, std::uint64_t width, std::uint6
         "known window Q8 weight extent/alignment is invalid");
     return true;
 }
-bool window_shared_types(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
+bool window_shared_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step) {
     const auto layer = *step.layer;
     const auto& gate = window_tensor(manifest, access, step.id, step.op, layer, "ffn_gate_shexp.weight");
     const auto& up = window_tensor(manifest, access, step.id, step.op, layer, "ffn_up_shexp.weight");
     const auto& down = window_tensor(manifest, access, step.id, step.op, layer, "ffn_down_shexp.weight");
     const auto& scalar = window_tensor(manifest, access, step.id, step.op, layer, "ffn_gate_inp_shexp.weight");
-    const bool g = window_matrix(gate, 2560, 640), u = window_matrix(up, 2560, 640),
-               d = window_matrix(down, 640, 2560);
-    window_require(scalar.dimensions == std::vector<std::uint64_t>{2560}, "known window scalar gate shape mismatch");
+    const bool gm = window_matrix(gate, g.hidden, g.shared_intermediate), u = window_matrix(up, g.hidden, g.shared_intermediate),
+               d = window_matrix(down, g.shared_intermediate, g.hidden);
+    window_require(scalar.dimensions == std::vector<std::uint64_t>{g.hidden}, "known window scalar gate shape mismatch");
     if (scalar.ggml_type != 0U) return false;
-    window_require(scalar.byte_size == 10240 && scalar.absolute_offset % 16U == 0 &&
+    window_require(scalar.byte_size == 4U * g.hidden && scalar.absolute_offset % 16U == 0 &&
         scalar.byte_size <= std::numeric_limits<std::uint64_t>::max() - scalar.absolute_offset,
         "known window scalar gate extent/alignment mismatch");
-    return g && u && d;
+    return gm && u && d;
 }
-constexpr std::array<std::pair<std::string_view, std::array<std::uint64_t, 2>>, 6> known_qsa_matrices{{
-    {"attn_q.weight", {2560, 12288}}, {"attn_k.weight", {2560, 512}}, {"attn_v.weight", {2560, 512}},
-    {"attn_output.weight", {6144, 2560}}, {"indexer.q_proj.weight", {2560, 512}}, {"indexer.k_proj.weight", {2560, 128}}}};
+std::array<std::pair<std::string_view, std::array<std::uint64_t, 2>>, 6> known_qsa_matrices(const KnownWindowGeometry& g) {
+    return {{{"attn_q.weight", {g.hidden, g.qsa_q_rows()}}, {"attn_k.weight", {g.hidden, g.qsa_kv_rows()}},
+        {"attn_v.weight", {g.hidden, g.qsa_kv_rows()}}, {"attn_output.weight", {g.qsa_out_width(), g.hidden}},
+        {"indexer.q_proj.weight", {g.hidden, g.index_q_rows()}}, {"indexer.k_proj.weight", {g.hidden, g.index_k_rows()}}}};
+}
 enum class WindowQsaFormat { unsupported, all_q8, q8_bf16_indexer };
-WindowQsaFormat window_qsa_format(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access, const ExecutionStep& step) {
+WindowQsaFormat window_qsa_format(const KnownWindowGeometry& g, const ModelManifest& manifest,
+    const ExecutionTensorAccessPlan& access, const ExecutionStep& step) {
+    const auto matrices = known_qsa_matrices(g);
     bool attention_q8 = true, indexer_q8 = true, indexer_bf16 = true;
     // Always resolve and shape-check all six operands, even for fallback.
-    for (std::size_t i = 0; i < known_qsa_matrices.size(); ++i) {
-        const auto& item = known_qsa_matrices[i];
+    for (std::size_t i = 0; i < matrices.size(); ++i) {
+        const auto& item = matrices[i];
         const auto& tensor = window_tensor(manifest, access, step.id, step.op, *step.layer, item.first);
         const bool q8 = window_matrix(tensor, item.second[0], item.second[1]);
         if (i < 4U) { attention_q8 = q8 && attention_q8; continue; }
@@ -685,14 +688,14 @@ KnownWindowR2Variant gdn_deferred_variant(std::uint32_t rows) {
         rows==4U ? KnownWindowR2Variant::gdn_deferred_rows4_v1 : KnownWindowR2Variant::gdn_deferred_rows8_v1;
 }
 enum class WindowGdnFormat { unsupported, all_q8, q8_large_f32_gates };
-WindowGdnFormat window_gdn_format(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
+WindowGdnFormat window_gdn_format(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, bool admit_f32_gates) {
     bool all_q8 = true, large_q8 = true, f32_gates = true;
     std::size_t index = 0;
     for (const auto& item : std::array<std::pair<std::string_view, std::array<std::uint64_t, 2>>, 5>{{
-        {"attn_qkv.weight", {2560, 10240}}, {"attn_gate.weight", {2560, 6144}},
-        {"ssm_beta.weight", {2560, 48}}, {"ssm_alpha.weight", {2560, 48}},
-        {"ssm_out.weight", {6144, 2560}}}}) {
+        {"attn_qkv.weight", {g.hidden, g.gdn_qkv_rows()}}, {"attn_gate.weight", {g.hidden, g.gdn_value_width()}},
+        {"ssm_beta.weight", {g.hidden, g.gdn_value_heads}}, {"ssm_alpha.weight", {g.hidden, g.gdn_value_heads}},
+        {"ssm_out.weight", {g.gdn_value_width(), g.hidden}}}}) {
         const auto& tensor = window_tensor(manifest, access, step.id, step.op, *step.layer, item.first);
         // Always resolve and shape-check all five operands, even for fallback.
         const bool q8 = window_matrix(tensor, item.second[0], item.second[1]);
@@ -700,10 +703,10 @@ WindowGdnFormat window_gdn_format(const ModelManifest& manifest, const Execution
         if (index == 2U || index == 3U) {
             f32_gates = (tensor.ggml_type == 0U || (tensor.ggml_type == 30U && moe_q4k_a8::q20_a8_enabled())) && f32_gates;
             if (admit_f32_gates && tensor.ggml_type == 30U && moe_q4k_a8::q20_a8_enabled()) {
-                window_require(tensor.byte_size == 245760ULL && tensor.absolute_offset % 16U == 0,
+                window_require(tensor.byte_size == g.gdn_bf16_gate_bytes() && tensor.absolute_offset % 16U == 0,
                     "known window BF16 gate extent/alignment is invalid");
             } else if (admit_f32_gates && tensor.ggml_type == 0U) {
-                window_require(tensor.byte_size == 491520ULL && tensor.absolute_offset % 16U == 0 &&
+                window_require(tensor.byte_size == g.gdn_f32_gate_bytes() && tensor.absolute_offset % 16U == 0 &&
                     tensor.byte_size <= std::numeric_limits<std::uint64_t>::max() - tensor.absolute_offset,
                     "known window F32 gate extent/alignment is invalid");
             }
@@ -714,16 +717,16 @@ WindowGdnFormat window_gdn_format(const ModelManifest& manifest, const Execution
     if (admit_f32_gates && large_q8 && f32_gates) return WindowGdnFormat::q8_large_f32_gates;
     return WindowGdnFormat::unsupported;
 }
-bool known_head_id(std::string_view id, std::uint64_t vocab) {
-    const auto base = "hip.lm_head.bf16.h2560.v" + std::to_string(vocab) + ".r1.c1";
+bool known_head_id(const KnownWindowGeometry& g, std::string_view id, std::uint64_t vocab) {
+    const auto base = g.head_base(vocab);
     return id == base + ".prefetch8-wave8-v1.virtual256.q8" || id == base + ".prefetch8-load-v1.virtual256.q8";
 }
 KnownWindowR2Variant head_rows_variant(std::uint32_t rows) {
     return rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
         rows==4U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows4_v1:KnownWindowR2Variant::lm_head_q8_prefetch8_rows8_v1;
 }
-std::uint64_t known_head_bytes(std::uint64_t vocab) { return 2560ULL / 32ULL * 34ULL * vocab; }
-bool window_head_types(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
+std::uint64_t known_head_bytes(const KnownWindowGeometry& g, std::uint64_t vocab) { return g.head_bytes(vocab); }
+bool window_head_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, std::uint64_t vocab) {
     const ManifestTensor* selected = nullptr;
     for (const auto& item : access.accesses) if (item.step_id == step.id) {
@@ -732,21 +735,13 @@ bool window_head_types(const ModelManifest& manifest, const ExecutionTensorAcces
         selected = &manifest.tensors[item.tensor_indices[0]];
     }
     window_require(selected && selected->role == TensorRole::output_head, "known window head tensor is missing");
-    return window_matrix(*selected, 2560, vocab);
+    return window_matrix(*selected, g.hidden, vocab);
 }
-constexpr std::uint64_t known_shared_projection_bytes = 3ULL * (2560ULL / 32ULL * 34ULL * 640ULL);
-constexpr std::uint64_t known_gdn_projection_bytes = 2560ULL / 32ULL * 34ULL *
-    (10240ULL + 6144ULL + 48ULL + 48ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
-constexpr std::uint64_t known_qsa_attention_bytes = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) +
-    6144ULL / 32ULL * 34ULL * 2560ULL;
-constexpr std::uint64_t known_qsa_projection_bytes = known_qsa_attention_bytes + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL);
-constexpr std::uint64_t known_qsa_bf16_indexer_projection_bytes = known_qsa_attention_bytes + 2560ULL * (512ULL + 128ULL) * 2ULL;
 // Serial: five input and one output projection launch per row; rows: one each.
 constexpr std::uint32_t known_qsa_launches_saved(std::uint32_t rows) { return 6U * rows - 2U; }
-constexpr std::uint64_t known_gdn_q8_large_projection_bytes = 2560ULL / 32ULL * 34ULL *
-    (10240ULL + 6144ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
 std::pair<std::uint64_t, std::uint64_t> known_window_identities(
     const CompiledKnownPrefixWindow& window, const CompiledSerialExecution& serial) {
+    const auto& g = window.geometry;
     window_require(window.mode.size() == serial.execution.steps.size() &&
         window.r2_variant.size() == window.mode.size(), "known window mode table is incomplete");
     window_require(window.logical_rows==2U || window.logical_rows==4U || window.logical_rows==8U,
@@ -783,25 +778,25 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
             ++loops; if (binding.host_or_runtime_step) ++runtime;
         } else if (mode == KnownWindowStepMode::r2_shared_q8) {
             window_require(step.op == SerialOp::shared_expert && variant == KnownWindowR2Variant::shared_q8_virtual256_r2_v1 &&
-                binding.kernel_id && known_shared_id(*binding.kernel_id), "known window shared variant/source ID mismatch"); ++r2;
+                binding.kernel_id && known_shared_id(g,*binding.kernel_id), "known window shared variant/source ID mismatch"); ++r2;
             window_require(window.logical_rows==2U,"R2 shared mode requires a two-row window");
-            avoided += known_shared_projection_bytes; launches += 3;
+            avoided += g.shared_projection_bytes(); launches += 3;
         } else if(mode==KnownWindowStepMode::shared_rows) {
-            window_require(step.op==SerialOp::shared_expert && binding.kernel_id && known_shared_id(*binding.kernel_id) &&
+            window_require(step.op==SerialOp::shared_expert && binding.kernel_id && known_shared_id(g,*binding.kernel_id) &&
                 ((window.logical_rows==4U && variant==KnownWindowR2Variant::shared_q8_virtual256_r4_v1) ||
                  (window.logical_rows==8U && variant==KnownWindowR2Variant::shared_q8_virtual256_r8_v1)),
                 "known window shared rows variant/source ID mismatch");
-            ++shared_rows;avoided+=known_shared_projection_bytes*(window.logical_rows-1U);
+            ++shared_rows;avoided+=g.shared_projection_bytes()*(window.logical_rows-1U);
             launches+=3U*(window.logical_rows-1U);
         } else if (mode == KnownWindowStepMode::gdn_rows) {
-            window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(*binding.kernel_id) &&
+            window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(g,*binding.kernel_id) &&
                 ((window.logical_rows==4U && variant==KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1) ||
                  (window.logical_rows==8U && variant==KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1)),
                 "known window GDN rows variant/source ID mismatch");
-            ++gdn_rows; avoided+=known_gdn_q8_large_projection_bytes*(window.logical_rows-1U);
+            ++gdn_rows; avoided+=g.gdn_q8_large_projection_bytes()*(window.logical_rows-1U);
             launches+=3U*(window.logical_rows-1U);
         } else if (mode==KnownWindowStepMode::routed_expert_union) {
-            const auto profile=binding.kernel_id?routed_union_profile(*binding.kernel_id):std::nullopt;
+            const auto profile=binding.kernel_id?routed_union_profile(g,*binding.kernel_id):std::nullopt;
             window_require(step.op==SerialOp::moe_experts && profile &&
                 variant==routed_union_variant(window.logical_rows,*profile),
                 "known window routed expert union variant/source ID mismatch");
@@ -809,21 +804,21 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
             // Routes are device results. No static weight-byte or launch-saving
             // claim is inferred before the actual union has been constructed.
         } else if (mode==KnownWindowStepMode::hyper_mix_rows) {
-            window_require(hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(*binding.kernel_id) &&
+            window_require(hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(g,*binding.kernel_id) &&
                 variant==hyper_rows_variant(window.logical_rows), "known window HC rows variant/source ID mismatch");
-            ++hyper_rows; avoided+=known_hyper_projection_bytes(step.op)*(window.logical_rows-1U);
+            ++hyper_rows; avoided+=known_hyper_projection_bytes(g,step.op)*(window.logical_rows-1U);
             launches+=2U*(window.logical_rows-1U);
         } else if(mode==KnownWindowStepMode::qsa_rows) {
             const bool bf16=variant==qsa_rows_variant(window.logical_rows,WindowQsaFormat::q8_bf16_indexer);
-            window_require(step.op==SerialOp::indexed_attention && binding.kernel_id && known_qsa_id(*binding.kernel_id) &&
+            window_require(step.op==SerialOp::indexed_attention && binding.kernel_id && known_qsa_id(g,*binding.kernel_id) &&
                 (bf16 || variant==qsa_rows_variant(window.logical_rows,WindowQsaFormat::all_q8)),
                 "known window QSA rows variant/source ID mismatch");
-            ++qsa_rows; avoided+=(bf16?known_qsa_bf16_indexer_projection_bytes:known_qsa_projection_bytes)*(window.logical_rows-1U);
+            ++qsa_rows; avoided+=(bf16?g.qsa_bf16_indexer_projection_bytes():g.qsa_projection_bytes())*(window.logical_rows-1U);
             launches+=known_qsa_launches_saved(window.logical_rows);
         } else if(mode==KnownWindowStepMode::gdn_deferred_rows) {
-            window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(*binding.kernel_id) &&
+            window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(g,*binding.kernel_id) &&
                 variant==gdn_deferred_variant(window.logical_rows), "known window deferred GDN variant/source ID mismatch");
-            ++gdn_deferred; avoided+=known_gdn_q8_large_projection_bytes*(window.logical_rows-1U);
+            ++gdn_deferred; avoided+=g.gdn_q8_large_projection_bytes()*(window.logical_rows-1U);
             launches+=3U*(window.logical_rows-1U);
         } else if(mode==KnownWindowStepMode::ple_rows) {
             window_require(step.op==SerialOp::ple && variant==KnownWindowR2Variant::ple_rows_host_staged_v1,
@@ -831,9 +826,9 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
             ++ple_rows;
         } else if (mode==KnownWindowStepMode::lm_head_rows) {
             window_require(step.op==SerialOp::lm_head && i+1U==window.mode.size() && binding.kernel_id &&
-                known_head_id(*binding.kernel_id,serial.vocab_size) && variant==head_rows_variant(window.logical_rows),
+                known_head_id(g,*binding.kernel_id,serial.vocab_size) && variant==head_rows_variant(window.logical_rows),
                 "known window LM head rows variant/source ID mismatch");
-            ++head_rows; avoided+=known_head_bytes(serial.vocab_size)*(window.logical_rows-1U);
+            ++head_rows; avoided+=known_head_bytes(g,serial.vocab_size)*(window.logical_rows-1U);
             launches+=window.logical_rows-1U;
         } else if (mode==KnownWindowStepMode::moe_route_rows) {
             window_require(step.op==SerialOp::moe_route && binding.kernel_id && known_router_rows_id(*binding.kernel_id) &&
@@ -847,11 +842,11 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
             window_require(step.op == SerialOp::gated_delta_net &&
                 (variant == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ||
                  variant == KnownWindowR2Variant::gdn_q8_rows2_f32_gates_r1_v1) &&
-                binding.kernel_id && known_gdn_id(*binding.kernel_id), "known window GDN variant/source ID mismatch"); ++r2;
+                binding.kernel_id && known_gdn_id(g,*binding.kernel_id), "known window GDN variant/source ID mismatch"); ++r2;
             if (variant == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1) {
-                avoided += known_gdn_projection_bytes*(window.logical_rows/2U); launches += 5U*(window.logical_rows/2U);
+                avoided += g.gdn_projection_bytes()*(window.logical_rows/2U); launches += 5U*(window.logical_rows/2U);
             } else {
-                avoided += known_gdn_q8_large_projection_bytes*(window.logical_rows/2U); launches += 3U*(window.logical_rows/2U);
+                avoided += g.gdn_q8_large_projection_bytes()*(window.logical_rows/2U); launches += 3U*(window.logical_rows/2U);
             }
         } else throw std::invalid_argument("known window mode is not in the closed table");
         if (binding.kernel_id) {
@@ -901,14 +896,14 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
     const ModelManifest& manifest, const ExecutionTensorAccessPlan& tensor_access,
     const KnownWindowRequest& request) {
     if (const auto error = model.validate(); !error.empty()) throw std::invalid_argument(error);
-    window_require(model.hidden_layers == 48 && model.hidden_size == 2560 && model.hc_count == 4 &&
-        model.hc_lowrank == 320 && model.moe_intermediate_size == 640 && model.shared_expert_intermediate_size == 640 &&
-        model.gdn_key_heads == 16 && model.gdn_key_head_dim == 128 && model.gdn_value_heads == 48 &&
-        model.gdn_value_head_dim == 128 && model.full_attention_layers == 12 && model.gdn_layers == 36 &&
-        model.attention_heads == 24 && model.kv_heads == 2 && model.head_dim == 256 &&
-        model.num_experts == 512 && model.num_experts_per_token == 10 &&
+    // The window envelope (any described Qwen contract): the rows variants are admitted per step from the contract
+    // geometry (KnownWindowGeometry) and fall back to the serial kernel per row otherwise. Fixed by the row kernels: GDN
+    // head dims 128, attention head_dim 256, hidden a multiple of 256, hyper-connections 2..8 streams.
+    window_require(model.hidden_size % 256U == 0 && model.hc_count >= 2 && model.hc_count <= 8 &&
+        model.gdn_key_head_dim == 128 && model.gdn_value_head_dim == 128 && model.gdn_key_heads &&
+        model.gdn_value_heads % model.gdn_key_heads == 0 && model.head_dim == 256 &&
         model.bytes_bf16 == 2 && model.bytes_fp32 == 4,
-        "known window currently supports the canonical R2 model only");
+        "known window requires a Qwen contract inside the row-kernel envelope");
     // The serial limit follows the resolved rotary identity, independently of
     // the checkpoint's native maximum and the allocated session context.
     window_require(serial.execution_identity && serial.kernel_plan_identity && serial.logical_rows == 1 &&
@@ -941,6 +936,8 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         "known window rows must be two, four or eight");
     CompiledKnownPrefixWindow output;
     output.logical_rows=request.logical_rows;
+    output.geometry=KnownWindowGeometry::of(model);
+    const auto& g=output.geometry;
     validate_known_window_output_policy(request.output_policy);
     output.output_policy=request.output_policy;
     for(std::uint32_t row=0;row<output.logical_rows;++row)
@@ -957,7 +954,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         const auto avoided_before=output.logical_projection_weight_bytes_avoided;
         const auto launches_before=output.projection_launches_saved;
         if (request.r2_shared_expert && step.op == SerialOp::shared_expert && binding.kernel_id &&
-            known_shared_id(*binding.kernel_id) && window_shared_types(manifest, tensor_access, step)) {
+            known_shared_id(g,*binding.kernel_id) && window_shared_types(g,manifest, tensor_access, step)) {
             output.mode[i] = output.logical_rows==2U ? KnownWindowStepMode::r2_shared_q8 : KnownWindowStepMode::shared_rows;
             output.r2_variant[i] = output.logical_rows==2U ? KnownWindowR2Variant::shared_q8_virtual256_r2_v1 :
                 output.logical_rows==4U ? KnownWindowR2Variant::shared_q8_virtual256_r4_v1 : KnownWindowR2Variant::shared_q8_virtual256_r8_v1;
@@ -966,8 +963,8 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
                     window_tensor(manifest, tensor_access, step.id, step.op, *step.layer, suffix).byte_size*(output.logical_rows-1U);
             output.projection_launches_saved += 3U*(output.logical_rows-1U);
         } else if (request.r2_gdn && step.op == SerialOp::gated_delta_net && binding.kernel_id &&
-            known_gdn_id(*binding.kernel_id)) {
-            const auto format = window_gdn_format(manifest, tensor_access, step, request.r2_gdn_f32_gates);
+            known_gdn_id(g,*binding.kernel_id)) {
+            const auto format = window_gdn_format(g,manifest, tensor_access, step, request.r2_gdn_f32_gates);
             if (format != WindowGdnFormat::unsupported) {
                 const bool mixed = format == WindowGdnFormat::q8_large_f32_gates;
                 const bool wide = mixed && output.logical_rows!=2U;
@@ -986,20 +983,20 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             }
         }
         const auto qsa_format=request.qsa_rows && step.op==SerialOp::indexed_attention && binding.kernel_id &&
-            known_qsa_id(*binding.kernel_id) ? window_qsa_format(manifest,tensor_access,step) : WindowQsaFormat::unsupported;
+            known_qsa_id(g,*binding.kernel_id) ? window_qsa_format(g,manifest,tensor_access,step) : WindowQsaFormat::unsupported;
         if(qsa_format!=WindowQsaFormat::unsupported) {
             output.mode[i]=KnownWindowStepMode::qsa_rows;
             output.r2_variant[i]=qsa_rows_variant(output.logical_rows,qsa_format);
-            for(const auto& item:known_qsa_matrices)
+            for(const auto& item:known_qsa_matrices(g))
                 output.logical_projection_weight_bytes_avoided+=
                     window_tensor(manifest,tensor_access,step.id,step.op,*step.layer,item.first).byte_size*(output.logical_rows-1U);
             output.projection_launches_saved+=known_qsa_launches_saved(output.logical_rows);
         }
         if(request.deferred_gdn && step.op==SerialOp::gated_delta_net && binding.kernel_id &&
-            known_gdn_id(*binding.kernel_id) && window_gdn_format(manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported) {
+            known_gdn_id(g,*binding.kernel_id) && window_gdn_format(g,manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported) {
             if(output.mode[i]==KnownWindowStepMode::r2_gdn_staged || output.mode[i]==KnownWindowStepMode::gdn_rows) {
                 // Replace the checkpointed wide GDN entry and its claimed savings.
-                const bool mixed=window_gdn_format(manifest,tensor_access,step,request.r2_gdn_f32_gates)==WindowGdnFormat::q8_large_f32_gates;
+                const bool mixed=window_gdn_format(g,manifest,tensor_access,step,request.r2_gdn_f32_gates)==WindowGdnFormat::q8_large_f32_gates;
                 const bool wide=mixed && output.logical_rows!=2U;
                 const auto saved=wide ? output.logical_rows-1U : output.logical_rows/2U;
                 for(const auto suffix:{"attn_qkv.weight","attn_gate.weight","ssm_beta.weight","ssm_alpha.weight","ssm_out.weight"}) {
@@ -1011,7 +1008,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             }
             output.mode[i]=KnownWindowStepMode::gdn_deferred_rows;
             output.r2_variant[i]=gdn_deferred_variant(output.logical_rows);
-            output.logical_projection_weight_bytes_avoided+=known_gdn_q8_large_projection_bytes*(output.logical_rows-1U);
+            output.logical_projection_weight_bytes_avoided+=g.gdn_q8_large_projection_bytes()*(output.logical_rows-1U);
             output.projection_launches_saved+=3U*(output.logical_rows-1U);
         }
         if(request.rows_ple && step.op==SerialOp::ple) {
@@ -1019,24 +1016,24 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             output.r2_variant[i]=KnownWindowR2Variant::ple_rows_host_staged_v1;
         }
         if(const auto profile=request.routed_expert_union && step.op==SerialOp::moe_experts && binding.kernel_id ?
-               routed_union_profile(*binding.kernel_id) : std::nullopt;
-           profile && window_routed_union_types(manifest,tensor_access,step,*profile)) {
+               routed_union_profile(g,*binding.kernel_id) : std::nullopt;
+           profile && window_routed_union_types(g,manifest,tensor_access,step,*profile)) {
             output.mode[i]=KnownWindowStepMode::routed_expert_union;
             output.r2_variant[i]=routed_union_variant(output.logical_rows,*profile);
         }
-        if(request.rows_hyper_mix && hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(*binding.kernel_id)) {
+        if(request.rows_hyper_mix && hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(g,*binding.kernel_id)) {
             output.mode[i]=KnownWindowStepMode::hyper_mix_rows;
             output.r2_variant[i]=hyper_rows_variant(output.logical_rows);
-            output.logical_projection_weight_bytes_avoided+=known_hyper_projection_bytes(step.op)*(output.logical_rows-1U);
+            output.logical_projection_weight_bytes_avoided+=known_hyper_projection_bytes(g,step.op)*(output.logical_rows-1U);
             output.projection_launches_saved+=2U*(output.logical_rows-1U);
         }
         if(request.lm_head_rows && output.output_policy==KnownWindowOutputPolicy::all_rows &&
             i+1U==output.mode.size() && step.op==SerialOp::lm_head && binding.kernel_id &&
-            known_head_id(*binding.kernel_id,serial.vocab_size) &&
-            window_head_types(manifest,tensor_access,step,serial.vocab_size)) {
+            known_head_id(g,*binding.kernel_id,serial.vocab_size) &&
+            window_head_types(g,manifest,tensor_access,step,serial.vocab_size)) {
             output.mode[i]=KnownWindowStepMode::lm_head_rows;
             output.r2_variant[i]=head_rows_variant(output.logical_rows);
-            output.logical_projection_weight_bytes_avoided+=known_head_bytes(serial.vocab_size)*(output.logical_rows-1U);
+            output.logical_projection_weight_bytes_avoided+=known_head_bytes(g,serial.vocab_size)*(output.logical_rows-1U);
             output.projection_launches_saved+=output.logical_rows-1U;
         }
         if(request.router_rows && step.op==SerialOp::moe_route && binding.kernel_id && known_router_rows_id(*binding.kernel_id)) {
@@ -1127,6 +1124,7 @@ void validate_known_prefix_window_formats(
     const CompiledKnownPrefixWindow& window, const CompiledSerialExecution& serial,
     const ModelManifest& manifest, const ExecutionTensorAccessPlan& tensor_access) {
     validate_compiled_known_prefix_window(window, serial);
+    const auto& g = window.geometry;
     window_require(manifest.layout_identity == window.manifest_layout_identity &&
         tensor_access.plan_identity == window.tensor_access_plan_identity &&
         tensor_access.manifest_layout_identity == manifest.layout_identity,
@@ -1134,28 +1132,28 @@ void validate_known_prefix_window_formats(
     for (std::size_t i = 0; i < window.mode.size(); ++i) {
         const auto& step = serial.execution.steps[i];
         if (window.mode[i] == KnownWindowStepMode::r2_shared_q8 || window.mode[i] == KnownWindowStepMode::shared_rows) {
-            window_require(window_shared_types(manifest, tensor_access, step),
+            window_require(window_shared_types(g,manifest, tensor_access, step),
                 "known window shared variant differs from the selected tensor formats");
         } else if(window.mode[i]==KnownWindowStepMode::qsa_rows) {
-            const auto format=window_qsa_format(manifest,tensor_access,step);
+            const auto format=window_qsa_format(g,manifest,tensor_access,step);
             window_require(format!=WindowQsaFormat::unsupported && window.r2_variant[i]==qsa_rows_variant(window.logical_rows,format),
                 "known window QSA rows differ from the selected tensor formats");
         } else if(window.mode[i]==KnownWindowStepMode::lm_head_rows) {
-            window_require(window_head_types(manifest,tensor_access,step,serial.vocab_size),
+            window_require(window_head_types(g,manifest,tensor_access,step,serial.vocab_size),
                 "known window LM head rows differ from the selected head format");
         } else if(window.mode[i]==KnownWindowStepMode::routed_expert_union) {
             const auto& id=serial.bindings.bindings[i].kernel_id;
-            const auto profile=id?routed_union_profile(*id):std::nullopt;
-            window_require(profile && window_routed_union_types(manifest,tensor_access,step,*profile) &&
+            const auto profile=id?routed_union_profile(g,*id):std::nullopt;
+            window_require(profile && window_routed_union_types(g,manifest,tensor_access,step,*profile) &&
                 window.r2_variant[i]==routed_union_variant(window.logical_rows,*profile),
                 "known window routed union differs from the selected tensor formats");
         } else if(window.mode[i]==KnownWindowStepMode::gdn_deferred_rows) {
-            window_require(window_gdn_format(manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported,
+            window_require(window_gdn_format(g,manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported,
                 "known window deferred GDN differs from the selected tensor formats");
         } else if (window.mode[i] == KnownWindowStepMode::r2_gdn_staged || window.mode[i] == KnownWindowStepMode::gdn_rows) {
             const auto expected = window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ?
                 WindowGdnFormat::all_q8 : WindowGdnFormat::q8_large_f32_gates;
-            window_require(window_gdn_format(manifest, tensor_access, step, true) == expected,
+            window_require(window_gdn_format(g,manifest, tensor_access, step, true) == expected,
                 "known window GDN variant differs from the selected tensor formats");
         }
     }

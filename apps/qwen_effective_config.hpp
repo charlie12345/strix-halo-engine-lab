@@ -220,6 +220,20 @@ inline Environment requested_prefill_environment() {
 // failing "prefetch Q8 LM head requires resolved virtual Q8 LM head" at every tile (issue 758). Every base that
 // carries the virtual Q8 LM head gets the same items as before.
 inline void apply_measured_prompt_organization(Options& o) {
+    if (o.lever_capability_applied) {
+        // Capability route: only the EXACT copy organizations the decode capability admitted; the A8 items follow
+        // the resolved A8 set (absent in EXACT), never forced on.
+        o.q51_slot_parallel_down = o.grouped_exact_q51_down;
+        o.batched_moe_activation = o.q4k_a8g32_gate_up;
+        o.wave8_q8_gdn_input = true;
+        o.wave8_q8_gdn_output = true;
+        if (o.virtual_q8_lm_head && o.capability_wave8_lm_head) {
+            o.prefetch_q8_lm_head = true;
+            o.wave8_q8_lm_head = true;
+        }
+        o.wave8_q8_qsa_output = o.capability_wave8_qsa_output;
+        return;
+    }
     o.q51_slot_parallel_down = true;
     o.batched_moe_activation = true;
     o.wave8_q8_gdn_input = true;
@@ -721,6 +735,19 @@ inline bool explicit_execution_control(const Environment& environment) {
 inline bool qualified_checkpoint_content(const ModelManifest& manifest, std::string_view verified_content) {
     return !qpf2k::has_gsq_gate(manifest) && verified_content == validated_model_content_identity;
 }
+// The capability prompt route (STRIX_QWEN_PROMPT_CAPABILITY=1, default off): a described Qwen contract other than the
+// qualified content whose files the tiled rows families admit (qwen_lever::prompt_capability, the window planner's own
+// operand rules at the contract geometry). Before the decode profile resolves (single request): from the file.
+inline bool capability_prompt_candidate(const Options& o, const ModelContract& model, const gguf::FileInfo& info,
+    const ModelManifest& manifest, std::string_view verified_content, bool a8_runtime) {
+    if (!o.prompt_capability || qualified_checkpoint_content(manifest, verified_content) || model.is_qwen38_flash_next() ||
+        qpf2k::has_gsq_gate(manifest)) return false;
+    return qwen_lever::prompt_capability(model, manifest, qwen_lever::capability(model, manifest, info, a8_runtime)).admitted();
+}
+// After the decode profile resolved (server, pair ranks): the capability profile applied and admitted the prompt rows.
+inline bool capability_prompt_resolved(const Options& o) noexcept {
+    return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
+}
 // The plain documented MTP command: no oracle or state it writes or reads besides the independent golden (no
 // golden dump, metadata-only diagnostic, RTX state import, session save/load/continuation or prefix-cache restore),
 // greedy selection (no sampling option) and the default n-gram policy (no explicit --mtp-ngram-draft mode, no
@@ -773,7 +800,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     candidate.automatic_prefill = true;
     candidate.known_prefix_window = true;
     candidate.known_prefix_full_rows = true;
-    candidate.known_prefix_expert_union = true;
+    // Capability route: the routed-expert union is the A8 identity (gate v2 pending for every capability pack), so MoE
+    // runs its serial kernel per row there; the qualified route keeps the union.
+    candidate.known_prefix_expert_union = !candidate.lever_capability_applied;
     candidate.known_window_router_rows = true;
     candidate.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
     for (const auto rows : prompt_route_ladder)
@@ -788,6 +817,12 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
     route.primary_rows = candidate.known_prefix_prefill_rows;
     apply_measured_prompt_organization(candidate);
+    if (candidate.lever_capability_applied) {
+        // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
+        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit.
+        route.arithmetic_fallback = "capability-exact-prompt";
+        return route;
+    }
     if (!candidate.numerical_profile_explicit && !shape.keep_decode_profile) candidate.numerical_profile = dense_a8_profile;
     const bool f16_off = env_is(requested, "STRIX_PREFILL_F16", "0");
     if (candidate.prefill_numerical_profile) route.arithmetic_fallback = shape.keep_decode_profile ? "explicit-prefill-profile" : "";
@@ -813,12 +848,12 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
 // flags do not change the result; the exclusions only keep routes whose configuration identity, diagnostics or
 // qualification must not change. YaRN resolves separately; STRIX_DISPATCH_FUSE=0 (or any explicit value) wins.
 inline bool single_session_mtp_route(const Options& o, const Environment& environment, const ModelManifest& manifest,
-    std::string_view verified_content, const PrefillCapabilities& capabilities) {
+    std::string_view verified_content, const PrefillCapabilities& capabilities, bool capability_prompt = false) {
     return o.mtp.enabled && o.mtp.cohort.empty() && !o.route_owned_beyond_mtp && plain_mtp_command(o) &&
         !o.http_serve && o.serving_prefix_files.empty() && !o.prefix_cache_roundtrip &&
         !o.prompt_lookup && !o.teacher_forced_score && o.raw_recording_path.empty() && o.validation_final_state_path.empty() &&
         o.rotary.mode() != RotaryMode::yarn && !explicit_execution_control(environment) &&
-        qualified_checkpoint_content(manifest, verified_content) && capabilities.target_qualified;
+        (qualified_checkpoint_content(manifest, verified_content) || capability_prompt) && capabilities.target_qualified;
 }
 // One organisation value, one application: the single-request route and the resident server both come here after
 // their route is admitted. provenance limits the source rows this call may rewrite (an earlier application keeps its own).
@@ -897,7 +932,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         result.environment["STRIX_QPF2K_DEFAULTS"] = "0";
         result.sources["STRIX_QPF2K_DEFAULTS"] = OptionSource::baseline;
     }
-    const bool single_session_mtp = single_session_mtp_route(o, request.environment, manifest, verified_content, capabilities);
+    const bool capability_prompt = capability_prompt_candidate(o, model, info, manifest, verified_content,
+        capabilities.a8_runtime);
+    const bool single_session_mtp = single_session_mtp_route(o, request.environment, manifest, verified_content, capabilities,
+        capability_prompt);
     const auto decline = [&](std::string reason) {
         // The default drafter bundle exists only on the automatic prompt route; the caller falls back to plain decode.
         // The HTTP server owns its prompt route (serve-prefill) and runs the bundle on it: it is not declined.
@@ -961,7 +999,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (explicit_execution_control(request.environment)) return decline("explicit-diagnostic-or-execution-control");
     if (!automatic_prompt_route_disabled(o, request.environment).empty()) return decline("feature-disabled");
     if (o.tokens.size() < 16U || !o.generate_tokens) return decline("prompt-not-eligible");
-    if (!qualified_checkpoint_content(manifest, verified_content)) return decline("checkpoint-content-not-qualified");
+    if (!qualified_checkpoint_content(manifest, verified_content) && !capability_prompt)
+        return decline("checkpoint-content-not-qualified");
     if (!capabilities.target_qualified) return decline("target-not-qualified");
     if (!capabilities.a8_runtime) return decline("a8-runtime-not-built");
     if (!o.context_explicit && (o.tokens.size() > model.max_position_embeddings ||
@@ -973,6 +1012,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     auto organization = resolve_optimization_profile(candidate, model, info, manifest, verified_content,
         capabilities.a8_runtime, false);
     if (!organization.automatic_applied) return decline(organization.reason);
+    if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
     try {
         const auto route = resolve_prompt_route(candidate, request.environment, capabilities, {candidate.tokens.size()});
         const bool explicit_t16k = route.t16k_policy_source == OptionSource::explicit_value;
@@ -1640,6 +1680,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
             " does not match validated identity " + std::string(validated_model_content_identity) +
             "; explicit tiled configuration required");
     if (!capabilities.target_qualified ||
+    if ((content != validated_model_content_identity && !capability_prompt_resolved(o)) || !capabilities.target_qualified ||
         (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
         o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
         o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||

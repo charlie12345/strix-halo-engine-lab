@@ -138,6 +138,8 @@ struct OptimizationProfileResolution {
     bool automatic_applied = false;
     // Startup receipt of the capability path (strix/qwen_lever_capability.hpp); empty on the qualified Flash Next path.
     std::string capability_receipt;
+    // Startup receipt of the tiled prompt capability (STRIX_QWEN_PROMPT_CAPABILITY); empty when the switch is off.
+    std::string prompt_capability_receipt;
 };
 // Local, externally pinned MTP assets and independent replay evidence are
 // mandatory. None of these fields is an execution/qualification override.
@@ -390,6 +392,14 @@ struct Options {
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
+    // STRIX_QWEN_PROMPT_CAPABILITY=1 (read once by parse_options; default OFF): a capability-path contract may take the
+    // automatic tiled prompt route (CLI, served, pair) when qwen_lever::prompt_capability admits its rows families.
+    bool prompt_capability = false;
+    // Set by resolve_capability_profile: the prompt capability admitted this file (switch on), and the two EXACT
+    // prompt-organization items the decode capability admitted (wave8 LM head pair, wave8 QSA output).
+    bool prompt_rows_admitted = false;
+    bool capability_wave8_lm_head = false;
+    bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
     bool numerical_profile_explicit = false;
     // Prompt prefill arithmetic (--prefill-numerical-profile). Absent: the prefill uses
@@ -4298,6 +4308,8 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
+    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
+    options.prompt_capability = qwen_lever::parse_prompt_switch(std::getenv("STRIX_QWEN_PROMPT_CAPABILITY"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4376,6 +4388,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.q4k_a8g32_gate_up = a8;
     options.grouped_exact_q51_down = a8_down;
     options.lever_capability_applied = true;
+    options.capability_wave8_lm_head = cap.lm_head_q8 && cap.lm_head_wave8;
+    options.capability_wave8_qsa_output = cap.qsa_output_wave8;
+    if (options.prompt_capability) {
+        const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
+        options.prompt_rows_admitted = prompt.admitted();
+        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt);
+    }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
     result.selected = base;

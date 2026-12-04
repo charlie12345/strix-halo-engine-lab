@@ -1759,9 +1759,10 @@ const ExecutionMemoryBinding& known_shared_memory(const ExecutionDispatchContext
 KnownSharedR2Views known_shared_r2_views(std::span<const ExecutionDispatchContext, 2> rows,
                                        const HipSharedExpertLauncherConfig& config) {
     validate_config(config);
-    if (config.activation != HipActivationStorage::bf16 || config.hidden_size != 2560U ||
-        config.intermediate_size != 640U)
-        throw std::invalid_argument("known-window shared R2 requires canonical BF16 geometry");
+    // validate_config holds the contract bounds; the R2 views size every row from hidden/intermediate at runtime.
+    if (config.activation != HipActivationStorage::bf16 || config.hidden_size % 256U != 0U ||
+        config.intermediate_size % 32U != 0U)
+        throw std::invalid_argument("known-window shared R2 requires BF16 geometry inside the row-kernel envelope");
     if (const auto* scope = current_hip_launch_context(); scope && scope->graph_capture)
         throw std::invalid_argument("known-window shared R2 is eager only");
     const auto& first = rows[0];

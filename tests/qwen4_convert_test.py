@@ -161,8 +161,9 @@ def test_layout(tmp):
     _, T8 = read_gguf(out8)
     check(set(T8) == set(T), "packs hold the same tensors")
     check(T8["blk.0.attn_qkv.weight"][2] == base.quant_q8_0(G("blk.0.attn_qkv.weight")), "q8_0 = reference quant")
-    check(T8["blk.0.ssm_a"][2] == T["blk.0.ssm_a"][2] and T8["per_layer_token_embd.weight"][0] == cv.GGML_BF16,
-          "gains and PLE table unchanged by the pack")
+    check(T8["blk.0.ssm_a"][2] == T["blk.0.ssm_a"][2], "gains unchanged by the pack")
+    check(T["per_layer_token_embd.weight"][0] == cv.GGML_BF16 and T8["per_layer_token_embd.weight"][0] == cv.GGML_IQ4_NL,
+          "PLE table: BF16 in the reference file, IQ4_NL (family product rule) in the Strix packs")
     err = np.abs(f32_of(T8["blk.3.ffn_down_exps.weight"]) - G("blk.3.ffn_down_exps.weight")).max()
     check(err < 0.01, "q8_0 dequant close (%g)" % err)
     # Q4_K product pack: routed gate/up Q4_K, down Q5_1, everything else as the q8_0 pack
@@ -175,7 +176,7 @@ def test_layout(tmp):
     gq = gq_quant.dequant_q4_k(T4["blk.0.ffn_gate_exps.weight"][2], 4 * 32, tc["hidden_size"]).reshape(4, 32, -1)
     err4 = np.abs(gq - G("blk.0.ffn_gate_exps.weight")).max()
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
-    # --ple-type: the PLE table in a gather block type, everything else byte-equal to the BF16-PLE q4_k pack
+    # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
     table = np.concatenate(shards).astype(np.float32)
     for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
         outp = os.path.join(tmp, "m4-%s.gguf" % name)
@@ -187,12 +188,13 @@ def test_layout(tmp):
         y = deq(pt[2], table.shape[0], table.shape[1])
         rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
-    for pack in ("bf16", "q8_0"):
-        try:
-            cv.convert(hf, os.path.join(tmp, "x.gguf"), pack, plan_only=True, ple_type="iq4_nl")
-            raise AssertionError("lossy PLE accepted for " + pack)
-        except cv.Refused as e:
-            check("q4_k FAST/TURBO pack only" in str(e), "lossy PLE refusal: %s" % e)
+        if name == "iq4_nl":
+            check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
+        raise AssertionError("lossy PLE accepted for the bf16 reference")
+    except cv.Refused as e:
+        check("keeps the BF16 PLE table" in str(e), "lossy PLE refusal: %s" % e)
 
 
 def test_refusals(tmp):

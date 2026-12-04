@@ -46,9 +46,11 @@ GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
 TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL"}
 PACKS = ("bf16", "q8_0", "q4_k")
-# PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). BF16 keeps the
-# release values; Q5_1 / IQ4_NL are lossy and only for the q4_k (FAST / TURBO) pack, judged by gate v2 vs BF16.
+# PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
+# product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
+# to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
 PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
+PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
 LM = "model.language_model."
@@ -105,11 +107,12 @@ def rope_dims(tc):
 class Plan:
     """Ordered engine tensors: (name, shape, ggml type, producer of row chunks). Producers yield float32 / BF16 raw."""
 
-    def __init__(self, st, pack, ple_type="bf16"):
+    def __init__(self, st, pack, ple_type=None):
+        ple_type = PLE_DEFAULT.get(pack, "bf16") if ple_type is None else ple_type
         if ple_type not in PLE_TYPES:
             raise Refused("unknown PLE table type " + str(ple_type))
-        if ple_type != "bf16" and pack != "q4_k":
-            raise Refused("a lossy PLE table (%s) is for the q4_k FAST/TURBO pack only; %s keeps BF16" % (ple_type, pack))
+        if ple_type != "bf16" and pack == "bf16":
+            raise Refused("the bf16 reference file keeps the BF16 PLE table (%s refused)" % ple_type)
         self.st, self.pack, self.ple_type, self.items, self.used = st, pack, ple_type, [], set()
 
     def src(self, name):
@@ -411,7 +414,7 @@ def nbytes(shape, gtype):
 
 
 # ----------------------------------------------------------------------------- build
-def plan_main(st, tc, pack, ple_type="bf16"):
+def plan_main(st, tc, pack, ple_type=None):
     p = Plan(st, pack, ple_type)
     kinds = layer_kinds(tc)
     ple_i = ple_layer(tc)
@@ -468,7 +471,7 @@ def write(p, path, tc, tok, blocks, nextn, ple):
             for n, s, t, _ in p.items]
 
 
-def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type="bf16"):
+def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -480,7 +483,7 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     stray = [k for k in skipped if not k.startswith("model.visual.") and not (k.startswith("mtp.") and not mtp_out)]
     if stray:
         raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
-    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": ple_type, "source": os.path.abspath(hf_dir),
+    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": p.ple_type, "source": os.path.abspath(hf_dir),
            "release_tensors": len(st.index), "skipped_vision": len(vision),
            "skipped_mtp": 0 if mtp_out else sum(1 for k in skipped if k.startswith("mtp.")),
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
@@ -653,8 +656,9 @@ def main(argv=None):
     ap.add_argument("--mtp-out")
     ap.add_argument("--receipt")
     ap.add_argument("--plan-only", action="store_true", help="check the map and print sizes, write nothing")
-    ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default="bf16",
-                    help="PLE n-gram table storage (q5_1 / iq4_nl: q4_k pack only, lossy, gate v2 vs the BF16 reference)")
+    ap.add_argument("--ple-type", choices=sorted(PLE_TYPES), default=None,
+                    help="PLE n-gram table storage override (default: bf16 for the bf16 file, iq4_nl = the family "
+                         "product rule for q8_0 / q4_k)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
     a = ap.parse_args(argv)
@@ -671,7 +675,7 @@ def main(argv=None):
             if part in rec:
                 r = rec[part]
                 print("qwen4 convert %s: pack=%s ple=%s tensors=%d bytes=%d%s" % (
-                    part, a.pack, a.ple_type, r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
+                    part, a.pack, rec["ple_type"], r["tensors"], r["bytes"], " sha256=" + r["sha256"] if "sha256" in r else ""))
         print("qwen4 convert: skipped vision=%d mtp=%d tokenizer pre=%s tokens=%d merges=%d" % (
             rec["skipped_vision"], rec["skipped_mtp"], rec["tokenizer"]["pre"], rec["tokenizer"]["tokens"],
             rec["tokenizer"]["merges"]))

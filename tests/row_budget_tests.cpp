@@ -738,6 +738,56 @@ namespace window_geometry {
     static_assert(resident_taped_window_limit(16U, 16U, 4096U, 8U) == 8U);
     static_assert(resident_taped_window_limit(8U, 16U, 4096U, 32U) == 8U);
 }  // namespace window_geometry
+
+// The round reply storage follows the configuration, never the first round.
+void round_reply_storage_tests() {
+    using strix::serve::RoundReplyStorage;
+    using strix::serve::WideRoundInputs;
+    using strix::serve::WideVerifyPlan;
+    using strix::serve::wide_round_missing;
+    constexpr WideVerifyPlan off{}, wide{512U, 0U};
+    // Switch off: the incumbent flags bit for bit (chained = tiles or chain candidate, native adds async).
+    for (const bool tiles : {false, true})
+        for (const bool candidate : {false, true})
+            for (const bool async : {false, true}) {
+                const auto storage = RoundReplyStorage::resolve(tiles, off, candidate, async);
+                check(storage.chained == (tiles || candidate) && storage.native == (tiles || candidate || async),
+                      "reply storage: off plan keeps the incumbent flags");
+                const auto widened = RoundReplyStorage::resolve(tiles, wide, candidate, async);
+                check(widened.chained && widened.native, "reply storage: a wide plan always sizes the chained reply");
+            }
+    // The rf_widespec3 receipt shape: CUDA, live row tiles off, plain first round, no async reply.
+    static_assert(!RoundReplyStorage::resolve(false, off, false, false).native);
+    static_assert(RoundReplyStorage::resolve(false, wide, false, false).chained);
+    // Chained words for the largest padded round fit the chained capacity: 1 + 512 + 2 * 64 <= 1 + 3 * 512.
+    static_assert(1U + WideVerifyPlan::max_rows + 2U * WideVerifyPlan::max_lanes <= 1U + 3U * WideVerifyPlan::max_rows);
+    static_assert(1U + WideVerifyPlan::max_rows + 2U * WideVerifyPlan::max_lanes > 1U + WideVerifyPlan::max_rows);
+
+    constexpr WideRoundInputs all{true, true, true, true, true, true, true, true, true, true};
+    static_assert(wide_round_missing(all) == nullptr);
+    const auto without = [&](bool WideRoundInputs::*field) {
+        auto inputs = all;
+        inputs.*field = false;
+        return std::string(wide_round_missing(inputs));
+    };
+    check(without(&WideRoundInputs::drafter) == "eager:no-resident-drafter", "wide round: drafter");
+    check(without(&WideRoundInputs::resident) == "eager:host-fed-inputs", "wide round: resident");
+    check(without(&WideRoundInputs::greedy) == "eager:sampled-round", "wide round: sampled");
+    check(without(&WideRoundInputs::chained_reply) == "eager:chained-reply-storage", "wide round: chained reply");
+    check(without(&WideRoundInputs::tape_staging) == "eager:tape-staging", "wide round: tape staging");
+    check(without(&WideRoundInputs::round_admitted) == "eager:round-graph-not-admitted", "wide round: admitted");
+    check(without(&WideRoundInputs::launch_ok) == "eager:round-launch-failed", "wide round: launch");
+    check(without(&WideRoundInputs::allocation_ok) == "eager:round-allocation-failed", "wide round: allocation");
+    check(without(&WideRoundInputs::chain_plan) == "eager:no-chain-plan", "wide round: chain plan");
+    check(without(&WideRoundInputs::next_lanes) == "eager:no-successor-lanes", "wide round: successor lanes");
+    // No new stderr literal carries the lever's decline word.
+    for (const auto field : {&WideRoundInputs::drafter, &WideRoundInputs::resident, &WideRoundInputs::greedy,
+                             &WideRoundInputs::chained_reply, &WideRoundInputs::tape_staging,
+                             &WideRoundInputs::round_admitted, &WideRoundInputs::launch_ok,
+                             &WideRoundInputs::allocation_ok, &WideRoundInputs::chain_plan,
+                             &WideRoundInputs::next_lanes})
+        check(without(field).find("declin") == std::string::npos, "wide round: neutral sub-condition text");
+}
 }  // namespace
 
 int main() {
@@ -751,6 +801,7 @@ int main() {
     hip_live_cohort_tiles();
     resident_window_program_budget_tests();
     resident_window_admission_tests();
+    round_reply_storage_tests();
     std::cout << "row budget failures: " << failures << '\n';
     return failures ? 1 : 0;
 }

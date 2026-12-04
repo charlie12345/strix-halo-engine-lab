@@ -448,6 +448,11 @@ public:
     }
 
     [[nodiscard]] bool native_reply() const noexcept { return native_reply_ != nullptr; }
+    // A chained reply also returns two words per lane: storage sized for it.
+    [[nodiscard]] bool chained_reply() const noexcept {
+        return native_reply_ &&
+            native_reply_->device.span().size() >= NativeReply::reply_capacity(table_.span().size(), true);
+    }
     [[nodiscard]] const exec::CohortTableRow* device_table() const noexcept { return table_.data(); }
     [[nodiscard]] const PreparedRoundTokens* prepared_tokens() const noexcept { return native_reply_->prepared.data(); }
 

@@ -3134,7 +3134,10 @@ private:
                     speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
             }
         };
-        if (tail && resident && !sampled && native_reply && repair_tapes && chained_speculative_round_enabled() &&
+        // The chained round writes two successor words per lane: it needs the
+        // chained reply storage, not only a native reply.
+        const bool chained_reply = speculative_round_graph_->chained_reply();
+        if (tail && resident && !sampled && chained_reply && repair_tapes && chained_speculative_round_enabled() &&
             tail->resident_inputs().next_lanes != 0U) {
             using Phase = SpeculativeRoundGraph::Phase;
             const auto history_work = stage_chain_history();
@@ -3183,6 +3186,18 @@ private:
                 SpeculativeRoundGraph::ChainedReply{active_lanes, binding});
         }
         if (wide) {
+            const WideRoundInputs inputs{tail != nullptr, resident, !sampled, chained_reply, repair_tapes,
+                admits_speculative_round(), !resident_round_launch_failed_, !speculative_round_allocation_failed_,
+                live_cohort_tiles_.chained_spec_round || wide_verify_.rows != 0U,
+                tail != nullptr && tail->resident_inputs().next_lanes != 0U};
+            wide_round_missing_ = wide_round_missing(inputs);
+            if (wide_round_missing_ != wide_round_reported_) {
+                wide_round_reported_ = wide_round_missing_;
+                std::fprintf(stderr, "strix-wide-verify-round/v1 model=%s bucket=%u lanes=%u missing=%s native_reply=%d "
+                             "chained_storage=%d tape_staging=%d\n", Model::model_id, width, active_lanes,
+                             wide_round_missing_ ? wide_round_missing_ : "none", native_reply ? 1 : 0,
+                             chained_reply ? 1 : 0, repair_tapes ? 1 : 0);
+            }
             decline_wide_verify("padded chained reply or tape staging unavailable");
             return {};
         }
@@ -3365,6 +3380,10 @@ private:
     std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;
     std::optional<device::native::Buffer<serve::RepairTapedHistory>> mixed_repair_device_;
     bool resident_round_launch_failed_ = false;
+    // First absent sub-condition of the last padded round that fell back,
+    // and the last one printed (one receipt line per change).
+    const char* wide_round_missing_ = nullptr;
+    const char* wide_round_reported_ = nullptr;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;
 #if defined(__HIPCC__)

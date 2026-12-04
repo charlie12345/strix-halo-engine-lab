@@ -117,6 +117,50 @@ struct WideVerifyPlan {
     }
 };
 
+// The speculative round graph is emplaced once and keeps its reply storage.
+// Chained (successor) storage follows the configuration: chained live tiles
+// or an admitted wide plan. A plain or non-resident first round must not
+// leave a later padded round without its chained reply.
+struct RoundReplyStorage {
+    bool native = false;
+    bool chained = false;
+
+    [[nodiscard]] static constexpr RoundReplyStorage resolve(bool chained_tiles, WideVerifyPlan wide,
+                                                             bool chain_candidate, bool async_reply) noexcept {
+        const bool chained = chained_tiles || wide.rows != 0U || chain_candidate;
+        return {chained || async_reply, chained};
+    }
+};
+
+// Inputs of the padded chained round. Each field is one sub-condition the
+// wide submission needs; the first absent one names the fallback.
+struct WideRoundInputs {
+    bool drafter = false;            // a resident drafter prepared this round
+    bool resident = false;           // resident greedy inputs, not host fed
+    bool greedy = false;             // not a sampled round
+    bool chained_reply = false;      // native reply sized for the chained words
+    bool tape_staging = false;       // history tapes admitted and staged
+    bool round_admitted = false;     // round graph admitted by the programs
+    bool launch_ok = false;          // no earlier resident round launch failure
+    bool allocation_ok = false;      // no earlier round allocation failure
+    bool chain_plan = false;         // chained tiles or a wide plan
+    bool next_lanes = false;         // the drafter prepared successor lanes
+};
+
+[[nodiscard]] constexpr const char* wide_round_missing(WideRoundInputs in) noexcept {
+    return !in.drafter ? "eager:no-resident-drafter"
+        : !in.resident ? "eager:host-fed-inputs"
+        : !in.greedy ? "eager:sampled-round"
+        : !in.chained_reply ? "eager:chained-reply-storage"
+        : !in.tape_staging ? "eager:tape-staging"
+        : !in.round_admitted ? "eager:round-graph-not-admitted"
+        : !in.launch_ok ? "eager:round-launch-failed"
+        : !in.allocation_ok ? "eager:round-allocation-failed"
+        : !in.chain_plan ? "eager:no-chain-plan"
+        : !in.next_lanes ? "eager:no-successor-lanes"
+        : nullptr;
+}
+
 // Candidate for wide packed serving. The slot reservation is independent of
 // the rows executed by one pass.
 struct LiveCohortTiles {

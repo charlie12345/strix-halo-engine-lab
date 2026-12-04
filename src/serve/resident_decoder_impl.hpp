@@ -2779,10 +2779,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             }
             if ((draft_key != 0U || host_fed_full_step) && bucket <= exec::kCohortTableMaxRows) {
                 optional_host_setup = draft_key == 0U;
-                if (!speculative_round_graph_)
+                if (!speculative_round_graph_) {
+                    // Sized from the configuration: an admitted wide plan needs the
+                    // chained reply even when this first round is plain.
+                    const auto storage = RoundReplyStorage::resolve(live_cohort_tiles_.chained_spec_round,
+                        configured_wide_verify(), false, decode_step_.async_output(decode_advance_enabled()));
                     speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
-                                                     live_cohort_tiles_.chained_spec_round,
-                                                     decode_step_.async_output(decode_advance_enabled()));
+                                                     storage.chained, storage.native);
+                }
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
                 if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U);
                 speculative_ready = true;
@@ -2803,6 +2807,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             std::fprintf(stderr, "%s speculative round setup declined: %s\n", Model::short_name, error.what());
         }
     }
+    if (wide_bucket != 0U && !speculative_ready)
+        wide_fallback = !admits_draft ? "eager:round-not-admitted"
+            : draft_key == 0U ? "eager:no-draft-prepared" : "eager:round-setup";
 #if defined(__HIPCC__)
     if (hip_full_step_graph_requested() && (!speculative_ready || !hip_full_step_graph_enabled())) {
         using enum exec::FullStepDecline;
@@ -2845,6 +2852,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     Clock::time_point submitted_at, wait_start, wait_end;
     AppendState::stage_batch(backend_.programs(), std::span<const typename AppendState::StagedGroup>(staged_groups_), [&] {
         submitted_at = stamp();
+        wide_round_missing_ = nullptr;
         if (speculative_ready) {
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
                 wide_bucket != 0U, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
@@ -2958,7 +2966,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         ++mixed_screened_;
     }
     if (requested_wide_bucket != 0U && !speculative.wide_result)
-        mixed_slot_work_.wide_result = wide_fallback;
+        mixed_slot_work_.wide_result = wide_round_missing_ ? wide_round_missing_ : wide_fallback;
     const auto physical_rows = graphed || speculative.launched ? bucket : rows;
     if (trace_pass) {
         std::fprintf(stderr,

@@ -128,6 +128,8 @@ struct StartupRoundTrial {
     StartupRoundSample sample;
     bool work_pricing = false;
     bool wide_ready = false;
+    // Which padded-replay sub-condition the last wide trial round missed.
+    const char* wide_detail = "no-wide-trial-round";
 };
 
 StartupWorkTable read_startup_work_prices(const CostTableCache& cache, std::span<const std::uint32_t> widths,
@@ -1606,10 +1608,12 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
                     static_cast<double>(std::uint64_t{width} * trial_prompt_rows));
             if (wide_pricing && !expired() && trial.live() == width && !still_prefilling()) {
                 probe.depth = cap;
+                probe.wide_detail = "no-wide-trial-round";
                 for (unsigned warm = 0U; warm < 2U && trial.live() == width && (!expired() || warm_ladder); ++warm)
                     trial.step();
-                std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=%s\n",
-                             key, width, probe.wide_ready ? "ready" : "unavailable");
+                std::fprintf(stderr, "strix-wide-verify-warmup/v1 bucket=%u lanes=%u result=%s detail=%s\n",
+                             key, width, probe.wide_ready ? "ready" : "unavailable",
+                             probe.wide_ready ? "none" : probe.wide_detail);
                 if (!probe.wide_ready)
                     WideVerifyPlan::decline("startup replay capture unavailable", "bucket=" + std::to_string(key));
                 if (warm_ladder) {
@@ -5463,6 +5467,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     if (startup_trial && padded_replay && (work.captures != 0U || work.replays != 0U))
         startup_trial->wide_ready = true;
+    else if (startup_trial && wide_bucket != 0U)
+        startup_trial->wide_detail = !wide_round ? "not-wide-round" : !resident_drafts ? "resident-drafts-unavailable"
+            : work.wide_result && !padded_replay ? work.wide_result
+            : work.round_readbacks == 0U ? "no-round-readback" : work.eager != 0U ? "eager-pass"
+            : work.passes != 1U ? "multi-pass" : work.physical_rows != wide_bucket ? "bucket-mismatch"
+            : "no-capture-no-replay";
     if (startup_trial && width == startup_trial->width && prompt_rows == 0U && riders.empty() && !captured && !window_step &&
         (!startup_trial->work_pricing || (work.physical_rows >= total_rows && work.passes != 0U)) &&
         !captured_draft && (!wide_round || startup_trial->depth == 0U ||

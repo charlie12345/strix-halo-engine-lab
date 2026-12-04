@@ -819,6 +819,26 @@ public:
         check(enqueue_controller_dense(weights_.controller_certificate(), input, width, rows, projections, stream_,
                                        big_context_.get(), operand, cuda_dense_rows()).status);
     }
+
+    // Before a drafter's graph records (ResidentDFlashTarget::prepare_dense_capture): the dense context of this
+    // stream holds planes for max_rows_ x the widest drafter input and the split table of each width, so the big
+    // path never allocates, copies or synchronizes inside a capture. Same kernels, same bits. A failure is
+    // reported and left to the capture's eager fallback.
+    void prepare_dense_capture(std::span<const unsigned> requested) {
+        if (!big_context_) return;
+        const auto widths = ::strix::device::capture_dense_widths(requested);
+        if (widths.empty()) return;
+        auto status = cuda_core::dense_big_reserve(max_rows_, std::max(widths.back(), 2U * kHiddenWidth), 0U, 3,
+                                                   big_context_.get());
+        if (status == cudaSuccess) status = cuda_core::dense_big_prepare_bf16(widths, *big_context_.get());
+        if (status != cudaSuccess) (void)cudaGetLastError();
+        std::string list;
+        for (const auto width : widths) list += (list.empty() ? "" : ",") + std::to_string(width);
+        std::fprintf(stderr, "strix-dense-capture-prep/v1 route=draft widths=%s max_rows=%u reserved_bytes=%llu "
+                     "status=%s\n", list.c_str(), max_rows_,
+                     static_cast<unsigned long long>(cuda_core::dense_big_reserved_bytes(big_context_.get())),
+                     status == cudaSuccess ? "ok" : cudaGetErrorName(status));
+    }
 #endif
 
 #if defined(__HIPCC__)

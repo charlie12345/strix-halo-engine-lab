@@ -17,6 +17,18 @@ inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-
 
 inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int8-head-cuda-fixed-w8a8@1";
 
+// The receipt identity of a bound resident head image: an INT8 row head names its activation policy (fixed INT8,
+// fixed A16 or the row-banded wide W8A8), else the wide BF16 head or the incumbent.
+[[nodiscard]] constexpr std::string_view resident_head_identity(lowprec::TensorWeight head,
+    lowprec::TensorActivationPolicy activation, bool wide_bf16) noexcept {
+    if (head == lowprec::TensorWeight::int8_row) {
+        if (activation == lowprec::TensorActivationPolicy::fixed_int8) return kResidentFixedInt8HeadIdentity;
+        if (activation == lowprec::TensorActivationPolicy::fixed_bf16) return kResidentCudaFixedA16HeadIdentity;
+        return kResidentInt8HeadIdentity;
+    }
+    return wide_bf16 ? kResidentWideBf16HeadIdentity : std::string_view{"incumbent"};
+}
+
 enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
 
 // One choice for the live score rows of an epilogue. Forward padding and

@@ -2438,6 +2438,7 @@ private:
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
+            prepare_capture_dense();
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
@@ -2484,6 +2485,7 @@ private:
                     return false;
                 }
             }
+            prepare_capture_dense();
             const auto* staged = staged_graph_input_->data();
             const auto publish = [&] {
                 device_ops::gpu::copy(staged_graph_input_->data(), inputs, lanes.size() * sizeof(*inputs),
@@ -2514,17 +2516,22 @@ private:
                 key.blocks = rung;
                 const auto padded = pad_replay_lanes(lanes, rung);
                 const char* cause = "none";
+                std::string detail;
                 const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
                     publish();
                     fill_replay_lanes(live, rung);
                     const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
                         forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
                     }, exec::kCohortTableMaxRows);
-                    if (!ran) cause = graph.capture_failure();
+                    if (!ran) {
+                        cause = graph.capture_failure();
+                        detail = graph.capture_detail();
+                    }
                     return ran;
                 });
                 indirect_lane_graphs_.count_lanes(live, rung);
-                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, live, cause);
+                if (result == serve::SpeculativeReplayResult::capture_failed)
+                    report_capture_failure(key, live, cause, detail);
                 trace_staged_replay(key, lanes, serve::speculative_replay_result(result));
                 if (indirect_lane_graphs_.receipt_due())
                     serve::print_speculative_replay_receipt("draft_staged_lanes", indirect_lane_graphs_.counts(),
@@ -2582,6 +2589,23 @@ private:
     // or sampled drafting: up to four bindings of every (rung, depth). The
     // limit holds all of them unless the compile-time ceiling cuts it, which
     // the ladder line reports (capacity misses are then possible).
+    // A target whose row-scaled dense context grows its workspace and split
+    // tables on first use (cudaMalloc, pageable copies and a synchronize: all
+    // illegal while a graph is recorded) stages them for every input width of
+    // this drafter before its first capture. No device work on draft state;
+    // the same kernels then run, so the arithmetic is unchanged. Once.
+    void prepare_capture_dense() {
+        if (capture_dense_prepared_) return;
+        capture_dense_prepared_ = true;
+        if constexpr (requires(Target& target, std::span<const unsigned> widths) {
+                          target.prepare_dense_capture(widths);
+                      }) {
+            const std::array widths{static_cast<unsigned>(c_.hidden), static_cast<unsigned>(plan_.query_width),
+                                    static_cast<unsigned>(c_.intermediate), static_cast<unsigned>(c_.tap_width())};
+            target_.prepare_dense_capture(widths);
+        }
+    }
+
     static constexpr unsigned kReplayBindings = 4U;
     void bind_replay_ladder(unsigned capacity) {
         if (replay_ladder_ != 0U) return;
@@ -2596,11 +2620,14 @@ private:
     }
 
     // One line per failed capture (at most two per key: one retry).
-    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause) const {
+    // `detail`: the text of the exception a throwing body raised (cause=work-threw), already quote-safe.
+    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause,
+                                const std::string& detail) const {
         std::fprintf(stderr, "strix-speculative-replay-capture-failed/v1 route=draft_staged_lanes blocks=%u live=%u "
-            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu\n", key.blocks, live, key.depth,
+            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu detail=\"%s\"\n", key.blocks, live, key.depth,
             unsigned{key.sampled}, key.native_projection.dense, cause,
-            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed));
+            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed),
+            detail.empty() ? "none" : detail.c_str());
     }
 
 public:  // a device kernel template argument must not name a private type
@@ -2665,15 +2692,20 @@ private:
                 if (indirect_lane_graphs_.contains(key) || indirect_lane_graphs_.size() >= indirect_lane_graphs_.limit())
                     continue;
                 const char* cause = "none";
+                std::string detail;
                 const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
                     const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
                         forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
                     }, exec::kCohortTableMaxRows);
-                    if (!ran) cause = graph.capture_failure();
+                    if (!ran) {
+                        cause = graph.capture_failure();
+                        detail = graph.capture_detail();
+                    }
                     return ran;
                 });
                 replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
-                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, rung, cause);
+                if (result == serve::SpeculativeReplayResult::capture_failed)
+                    report_capture_failure(key, rung, cause, detail);
             }
         }
         // Filler work may raise the shared failure flag; the live pass
@@ -3060,6 +3092,7 @@ private:
     unsigned replay_captures_ = 0U;
     std::uint64_t replay_runs_ = 0U;
     bool staged_graph_allocation_failed_ = false;
+    bool capture_dense_prepared_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;

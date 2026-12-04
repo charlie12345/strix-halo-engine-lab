@@ -62,6 +62,12 @@ public:
                 target_->backend_.dense(slice, width, take, outputs, stream);
             });
     }
+    // Draft dense rows are sliced to max_rows() above: a backend with a row-scaled dense context stages its
+    // workspace and split tables for these widths before a draft graph records (a backend without one: no-op).
+    void prepare_dense_capture(std::span<const unsigned> widths) {
+        if constexpr (requires { target_->backend_.prepare_dense_capture(widths); })
+            target_->backend_.prepare_dense_capture(widths);
+    }
     [[nodiscard]] serve::DeviceSideStream& side_stream() const noexcept { return target_->backend_.programs().side_stream(); }
     [[nodiscard]] const std::uint16_t* embed_table() const { return Model::embed(target_->weights_).data(); }
     [[nodiscard]] const std::uint16_t* embed_norm() const { return Model::embed_norm(target_->weights_).data(); }

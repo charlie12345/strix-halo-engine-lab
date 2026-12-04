@@ -4,6 +4,7 @@
 // rows repeating row 0 with every flag clear, refusals), the device-side lane resolution evaluated on a host
 // directory (slot directory state-major then slot-major, plane offset in bytes, padded rows never write), the
 // strided position column, and the per-width capture/replay policy.
+#include "strix/device/capture_detail.hpp"
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_replay.hpp"
@@ -522,10 +523,53 @@ void wide_mixed_graph_rows() {
 
 }  // namespace
 
+// The step receipt names the head that is bound: an INT8 row head under the fixed round's A16 activation is the fixed
+// A16 head (not the row-banded wide W8A8 one), explicit W8A8 is the fixed W8A8 head.
+void resident_head_identity_receipt() {
+    using strix::lowprec::TensorActivationPolicy;
+    using strix::lowprec::TensorWeight;
+    using strix::serve::resident_head_identity;
+    CHECK(resident_head_identity(TensorWeight::int8_row, TensorActivationPolicy::fixed_bf16, false) ==
+          strix::serve::kResidentCudaFixedA16HeadIdentity);
+    CHECK(resident_head_identity(TensorWeight::int8_row, TensorActivationPolicy::fixed_int8, false) ==
+          strix::serve::kResidentFixedInt8HeadIdentity);
+    CHECK(resident_head_identity(TensorWeight::int8_row, TensorActivationPolicy::by_rows, true) ==
+          strix::serve::kResidentInt8HeadIdentity);
+    CHECK(resident_head_identity(TensorWeight::bf16, TensorActivationPolicy::fixed_bf16, true) ==
+          strix::serve::kResidentWideBf16HeadIdentity);
+    CHECK(resident_head_identity(TensorWeight::bf16, TensorActivationPolicy::by_rows, false) == "incumbent");
+}
+
+// A body that throws during a capture keeps its text for the capture-failed receipt: quote-safe, one line, bounded.
+void capture_failure_detail() {
+    using strix::device::capture_exception_text;
+    CHECK(capture_exception_text(nullptr).empty());
+    CHECK(capture_exception_text(std::make_exception_ptr(std::runtime_error("device copy: operation not permitted"))) ==
+          "device copy: operation not permitted");
+    CHECK(capture_exception_text(std::make_exception_ptr(std::logic_error("a \"b\"\\c\nd"))) == "a 'b''c d");
+    CHECK(capture_exception_text(std::make_exception_ptr(42)) == "non-standard exception");
+    const std::string longer(400U, 'x');
+    CHECK(capture_exception_text(std::make_exception_ptr(std::runtime_error(longer))).size() ==
+          strix::device::kCaptureDetailMax);
+}
+
+// The drafter's dense input widths staged before its first capture: zero and non-multiples of 32 dropped, sorted,
+// unique (the widest one sizes the planes).
+void capture_dense_width_list() {
+    using strix::device::capture_dense_widths;
+    const std::array widths{3072U, 2048U, 0U, 8192U, 2048U, 100U, 12288U};
+    const auto out = capture_dense_widths(widths);
+    CHECK((out == std::vector<unsigned>{2048U, 3072U, 8192U, 12288U}));
+    CHECK(capture_dense_widths(std::span<const unsigned>{}).empty());
+}
+
 int main() {
     width_classes();
     resident_decode_step();
     resident_decode_step_fixed_round();
+    resident_head_identity_receipt();
+    capture_failure_detail();
+    capture_dense_width_list();
     step_block();
     lane_resolution();
     width_policy();

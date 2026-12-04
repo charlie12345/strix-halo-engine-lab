@@ -422,12 +422,23 @@ cudaError_t bind_device(BigCtx& ctx) {
     return cudaSuccess;
 }
 
+// The old buffer stays bound until the larger one exists: a refused growth (for example a first use inside a stream
+// capture, where cudaMalloc is illegal) leaves the context as it was for the eager retry. Only a plain out-of-memory
+// refusal releases the old buffer first and tries once more (the previous order, for the peak it avoids).
 cudaError_t grow(void** p, std::uint64_t* have, std::uint64_t need) {
     if (*have >= need) return cudaSuccess;
-    if (*p) cudaFree(*p);
-    *p = nullptr;
-    *have = 0;
-    if (auto e = cudaMalloc(p, need); e != cudaSuccess) return e;
+    void* fresh = nullptr;
+    auto e = cudaMalloc(&fresh, need);
+    if (e == cudaErrorMemoryAllocation && *p) {
+        (void)cudaGetLastError();
+        (void)cudaFree(*p);
+        *p = nullptr;
+        *have = 0;
+        e = cudaMalloc(&fresh, need);
+    }
+    if (e != cudaSuccess) return e;
+    if (*p) (void)cudaFree(*p);
+    *p = fresh;
     *have = need;
     return cudaSuccess;
 }

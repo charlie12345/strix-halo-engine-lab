@@ -23,6 +23,7 @@
 #include <string_view>
 #include "strix/device/graph_inspection.hpp"
 #include "strix/device/memory_budget.hpp"
+#include "strix/device/capture_detail.hpp"
 #include "strix/exec/graph_submission.hpp"
 #include "strix/exec/route_counters.hpp"
 
@@ -233,7 +234,7 @@ inline void synchronize(Stream stream) {
 // its unfinished graph before the serial owner may enter the eager path.
 template <class Work>
 STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work& work,
-                                           const char** cause = nullptr) {
+                                           const char** cause = nullptr, std::string* detail = nullptr) {
     const auto failed = [&](const char* why) {
         if (cause) *cause = why;
         return STRIX_DEVICE_RT(Graph_t){};
@@ -249,6 +250,8 @@ STRIX_DEVICE_RT(Graph_t) record_step_graph(Stream stream, bool& capturing, Work&
     } catch (...) {
         // Retry through the ordinary path once capture has ended. Its
         // checkpoint/rollback handles a failure that occurs there too.
+        // The text names the call that was illegal during capture.
+        if (detail) *detail = ::strix::device::capture_exception_text(std::current_exception());
     }
     STRIX_DEVICE_RT(Graph_t) graph{};
     const auto end = STRIX_DEVICE_RT(StreamEndCapture)(stream, &graph);
@@ -369,6 +372,8 @@ public:
     [[nodiscard]] const exec::StepGraphSubmissions& submissions() const noexcept { return submissions_; }
     // Why the last capture of this graph did not install ("none" after a success).
     [[nodiscard]] const char* capture_failure() const noexcept { return capture_failure_; }
+    // The text of the exception a failed capture body threw (empty otherwise).
+    [[nodiscard]] const std::string& capture_detail() const noexcept { return capture_detail_; }
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
     // Program replay supplies a stable device block and stages its transfers
@@ -464,7 +469,8 @@ private:
             work();
         };
         const exec::GraphRecording recording;
-        const auto graph = record_step_graph(stream, capturing_, capture, &capture_failure_);
+        capture_detail_.clear();
+        const auto graph = record_step_graph(stream, capturing_, capture, &capture_failure_, &capture_detail_);
         if (!graph) return false;
         std::size_t count{};
         const bool inspected = inspect_raw_step_graph(graph, count, upload_ == StepDescriptorUpload::resident,
@@ -504,6 +510,7 @@ private:
     unsigned instantiations_{};
     std::size_t nodes_{};
     const char* capture_failure_ = "none";
+    std::string capture_detail_;
     GraphNodeCounts node_kinds_;
     bool count_kinds_{};
     exec::StepGraphSubmissions submissions_;

@@ -88,7 +88,7 @@ inline std::optional<hipError_t> try_enqueue_bf16_row_tail(const float* input, u
 // store_used (optional) receives the round store the WMMA tile or the FMA rows were launched with (incumbent when the
 // call does not round or runs the tight rows).
 template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
-inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, unsigned rows,
+inline hipError_t enqueue_bf16_rows_untraced(const float* input, unsigned input_width, unsigned rows,
                                     std::span<const Bf16RowProjection> projections, unsigned max_outputs,
                                     hipStream_t stream, RoundStore* store_used = nullptr,
                                     Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic,
@@ -199,7 +199,7 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
             return hipGetLastError();
         }); };
         // STRIX_HIP_BF16_FIXED_TRACE (default off): per-row input/output digests of every fixed call on its stream.
-        if (!fixed_wmma || !fixed_trace::State::get().on()) return run();
+        if (!fixed_wmma || !fixed_trace::State::get().on() || fixed_trace::State::depth() != 0U) return run();
         auto& trace = fixed_trace::State::get();
         unsigned* const cell = trace.begin(input, input_width, rows, projections, pitch,
                                            static_cast<unsigned>(placement), stream);
@@ -228,6 +228,42 @@ inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, un
         launch<128, 64, 1, 16, true>(input, Weight::BF16, input_width, rows, group, stream);
     }
     return hipGetLastError();
+}
+
+// The dense rows entry. STRIX_HIP_BF16_FIXED_TRACE_SCOPE=all (diagnostic, default off) also records the calls outside the
+// fixed identity (tight rows, wide verify rows, the WMMA tile, the FMA rows) with their path code; off or scope fixed:
+// the untraced entry as before (the fixed identity's calls record themselves inside it).
+template <Bf16RowsSchedule Schedule = Bf16RowsSchedule::legacy>
+inline hipError_t enqueue_bf16_rows(const float* input, unsigned input_width, unsigned rows,
+                                    std::span<const Bf16RowProjection> projections, unsigned max_outputs,
+                                    hipStream_t stream, RoundStore* store_used = nullptr,
+                                    Bf16RowsPurpose purpose = Bf16RowsPurpose::automatic,
+                                    bool packed_window = false) {
+    const auto untraced = [&] {
+        return enqueue_bf16_rows_untraced<Schedule>(input, input_width, rows, projections, max_outputs, stream,
+                                                    store_used, purpose, packed_window);
+    };
+    auto& trace = fixed_trace::State::get();
+    if (!trace.all() || purpose == Bf16RowsPurpose::fixed_wmma || fixed_trace::State::depth() != 0U ||
+        projections.empty() || !bf16_rows_input_aligned(input))
+        return untraced();
+    const auto path = bf16_rows_path(input_width, rows, projections, max_outputs, purpose);
+    if (path == Bf16RowsPath::refused) return untraced();
+    using fixed_trace::TracedPath;
+    const bool verify_rows = path == Bf16RowsPath::tight_rows &&
+        ((purpose == Bf16RowsPurpose::verify && rows > gemv_rows::max_rows) || (packed_window && rows > 1U));
+    const auto code = path == Bf16RowsPath::wmma ? TracedPath::wmma_tile :
+        path == Bf16RowsPath::fma ? TracedPath::fma_rows :
+        verify_rows ? TracedPath::verify_rows : TracedPath::tight_rows;
+    const auto& front = projections.front();
+    const std::size_t pitch = front.row_bytes != 0U ? front.row_bytes : std::size_t{input_width} * sizeof(std::uint16_t);
+    unsigned* const cell = trace.begin(input, input_width, rows, projections, pitch, fixed_trace::path_placement(code),
+                                       stream);
+    ++fixed_trace::State::depth();
+    const auto status = untraced();
+    --fixed_trace::State::depth();
+    trace.end(cell, input, input_width, rows, projections, stream);
+    return status;
 }
 
 // Rows whose activations arrive as a BF16 operand image (u16 [rows][input_width], element = the RNE BF16 encoding of
@@ -654,12 +690,25 @@ inline hipError_t enqueue_bf16_rows_routed(const float* input, unsigned input_wi
         });
     if (!detail::bf16_image_disjoint(input, input_width, rows, projections, image.data())) return hipErrorInvalidValue;
     if (image_used) *image_used = true;
-    if (const auto status = enqueue_bf16_operand_image(input, input_width, rows, image.data(), stream);
-        status != hipSuccess)
-        return status;
-    return detail::run_bf16_image_routes<Schedule>(
-        input, image.data(), input_width, rows, projections, max_outputs,
-        std::span<const ImageRoute>(routes, projections.size()), stream, store_used, launched, pitch_used);
+    // STRIX_HIP_BF16_FIXED_TRACE_SCOPE=all (default off): the image routes as one traced call (inner launches unrecorded).
+    auto& trace = fixed_trace::State::get();
+    const bool traced = trace.all() && fixed_trace::State::depth() == 0U;
+    unsigned* const cell = traced ?
+        trace.begin(input, input_width, rows, projections,
+                    projections.front().row_bytes != 0U ? projections.front().row_bytes :
+                                                          std::size_t{input_width} * sizeof(std::uint16_t),
+                    fixed_trace::path_placement(fixed_trace::TracedPath::image_routes), stream) : nullptr;
+    if (traced) ++fixed_trace::State::depth();
+    auto status = enqueue_bf16_operand_image(input, input_width, rows, image.data(), stream);
+    if (status == hipSuccess)
+        status = detail::run_bf16_image_routes<Schedule>(
+            input, image.data(), input_width, rows, projections, max_outputs,
+            std::span<const ImageRoute>(routes, projections.size()), stream, store_used, launched, pitch_used);
+    if (traced) {
+        --fixed_trace::State::depth();
+        trace.end(cell, input, input_width, rows, projections, stream);
+    }
+    return status;
 }
 
 class Bf16ImageCallPlan;

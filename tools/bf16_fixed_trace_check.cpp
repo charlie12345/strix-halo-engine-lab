@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -18,12 +20,56 @@ void print_record(const char* label, const strix::core::fixed_trace::Record& r, 
                 static_cast<unsigned long long>(r.out));
 }
 
+std::optional<std::vector<strix::core::fixed_trace::Record>> load(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    return strix::core::fixed_trace::parse(bytes);
+}
+
+void print_side(const char* name, unsigned run, const strix::core::fixed_trace::DivergenceSide& side,
+                const std::vector<strix::core::fixed_trace::Record>& own,
+                const std::vector<strix::core::fixed_trace::Record>& other) {
+    std::printf("%s rows=%zu matched=%zu fresh=%zu breaks=%zu\n", name, side.rows, side.matched, side.fresh, side.breaks);
+    if (side.first) {
+        const auto& b = *side.first;
+        std::printf("  first-break position=%u before=%016llx after=%016llx M=%u other_M=%u\n", b.position,
+                    static_cast<unsigned long long>(b.before), static_cast<unsigned long long>(b.after), b.M, b.other_M);
+        print_record("missing", own[b.record], run);
+        print_record("matched", other[b.other_record], 1U - run);
+    }
+    std::size_t shown = 0U;
+    for (const auto& boundary : side.boundaries) {
+        if (shown++ == 8U) break;
+        std::printf("  boundary position=%u before=%016llx after=%016llx count=%zu\n", boundary.position,
+                    static_cast<unsigned long long>(boundary.before), static_cast<unsigned long long>(boundary.after),
+                    boundary.count);
+    }
+}
+
+// --first-divergence A B: the op between two projections where the runs' row inputs first differ.
+int first_divergence(const char* path_a, const char* path_b) {
+    namespace ft = strix::core::fixed_trace;
+    const auto a = load(path_a), b = load(path_b);
+    if (!a || !b) {
+        std::fprintf(stderr, "unreadable trace: %s\n", !a ? path_a : path_b);
+        return 2;
+    }
+    std::printf("run 0 %s records=%zu\nrun 1 %s records=%zu\n", path_a, a->size(), path_b, b->size());
+    const auto result = ft::first_divergence(*a, *b);
+    print_side("A->B", 0U, result.a, *a, *b);
+    print_side("B->A", 1U, result.b, *b, *a);
+    std::printf("strix-bf16-fixed-trace-check/v1 first-divergence breaks=%zu/%zu %s\n", result.a.breaks, result.b.breaks,
+                result.clean() ? "CLEAN" : "BREAKS");
+    return result.clean() ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     namespace ft = strix::core::fixed_trace;
+    if (argc == 4 && std::string_view(argv[1]) == "--first-divergence") return first_divergence(argv[2], argv[3]);
     if (argc < 2) {
-        std::fprintf(stderr, "usage: %s <trace.bin>...\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <trace.bin>... | --first-divergence <A.bin> <B.bin>\n", argv[0]);
         return 2;
     }
     std::vector<ft::Record> all;

@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <ostream>
+#include <string_view>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -129,6 +130,14 @@ public:
     }
 
     [[nodiscard]] bool on() const noexcept { return on_; }
+    // STRIX_HIP_BF16_FIXED_TRACE_SCOPE=all: every dense rows call is recorded (path code in Record::placement), not
+    // only the fixed identity's calls. Default (unset / "fixed"): the v1 records.
+    [[nodiscard]] bool all() const noexcept { return on_ && all_; }
+    // Nesting depth of a traced wrapper on this thread: a call made inside a traced call is not recorded again.
+    [[nodiscard]] static unsigned& depth() noexcept {
+        thread_local unsigned nested = 0U;
+        return nested;
+    }
 
     // One traced call: reserve + input digest before the GEMM; returns the cell end() must use.
     [[nodiscard]] unsigned* begin(const float* input, unsigned K, unsigned rows,
@@ -165,7 +174,7 @@ public:
 
     void receipt(std::ostream& out) const {
         out << "strix-hip-bf16-fixed-trace/v1 " << (on_ ? "on" : "off");
-        if (on_) out << " capacity=" << capacity_ << " path=" << path_;
+        if (on_) out << " capacity=" << capacity_ << " scope=" << (all_ ? "all" : "fixed") << " path=" << path_;
         out << '\n';
     }
 
@@ -176,6 +185,8 @@ private:
         if (const char* raw = envcfg::text("STRIX_HIP_BF16_FIXED_TRACE_RECORDS"); raw && *raw)
             capacity_ = static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10));
         if (capacity_ == 0U) return;
+        if (const char* scope = envcfg::text("STRIX_HIP_BF16_FIXED_TRACE_SCOPE"); scope && std::string_view(scope) == "all")
+            all_ = true;
         path_ = std::string(prefix) + "." + std::to_string(STRIX_FIXED_TRACE_PID) + ".bin";
         void* host = nullptr;
         if (hipHostMalloc(&host, std::size_t{capacity_} * sizeof(Record),
@@ -255,6 +266,7 @@ private:
     }
 
     bool on_ = false;
+    bool all_ = false;
     std::atomic<bool> dumped_{false};
     Handler previous_term_ = SIG_DFL;
     Handler previous_int_ = SIG_DFL;

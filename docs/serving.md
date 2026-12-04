@@ -117,6 +117,16 @@ every other HIP device. An explicit `0` or `1` wins on every backend. Startup pr
 its origin, e.g. `[serve] STRIX_SERVE_KV_LAZY=1 origin=default:hip-gfx1151-integrated` (`env` when set,
 `default:eager` otherwise). Generated tokens are the same either way; the switch changes memory residency only.
 
+## Full-depth speculative round
+
+`STRIX_SERVE_FIXED_ROUND=1` (default off) composes the existing wide speculative round into one served path on
+CUDA FAST/TURBO: every lane drafts 7 tokens every round, the cohort verifies lanes x 8 rows padded to the wide
+bucket ladder (up to 512 rows) through replayed programs, and the successor draft runs in the same chained program.
+It makes `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` and `STRIX_SERVE_SPECULATIVE_REPLAY` default to
+`1` (an explicit `0` or `1` of any of them still wins) and grants the full depth instead of pricing each round.
+EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v1 state=... reason=...`. The verify
+rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

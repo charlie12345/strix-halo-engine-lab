@@ -4,6 +4,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/exec/descriptor.hpp"
+#include "strix/serve/fixed_spec_round.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -28,6 +29,7 @@ struct WideVerifyPlan {
     static constexpr unsigned max_drafts = 7U;
     static constexpr unsigned lane_rows = 1U + max_drafts;
     static constexpr unsigned max_lanes = max_rows / lane_rows;
+    static_assert(FixedSpecRound::depth == max_drafts && FixedSpecRound::lane_rows == lane_rows);
     static constexpr auto control = "STRIX_SERVE_WIDE_VERIFY";
     // Zero-flag default per tier {FAST, TURBO}: data, flipped only by the
     // AB+BA C1/C8/C32/C64 receipt of its own route. With
@@ -65,7 +67,8 @@ struct WideVerifyPlan {
 
     [[nodiscard]] static WideVerifyPlan from_env(profile::Name tier, Admission input, unsigned capacity,
                                                std::string_view model) {
-        if (!envcfg::flag(control, default_on(tier), EnvFlagMatch::exact)) return {};
+        // STRIX_SERVE_FIXED_ROUND (bound at serve load) makes the wide plan the default of its tier.
+        if (!envcfg::flag(control, default_on(tier) || FixedSpecRound::implied(tier), EnvFlagMatch::exact)) return {};
         const char* reason = tier != profile::Name::fast && tier != profile::Name::turbo ? "requires FAST or TURBO"
             : input.slots < 2U ? "requires at least two resident slots"
             : !input.packed_target ? "requires packed target decode"

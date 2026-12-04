@@ -4,6 +4,7 @@
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
+#include "strix/serve/fixed_spec_round.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 
 #include <optional>
@@ -36,7 +37,8 @@ struct ResidentArithmeticPolicy {
     }
 
     [[nodiscard]] static bool cuda_fixed_grouped_requested() {
-        return envcfg::flag(cuda_fixed_grouped_control, false, EnvFlagMatch::exact);
+        // STRIX_SERVE_FIXED_ROUND (CUDA FAST/TURBO, bound at serve load) makes the fixed image the default.
+        return envcfg::flag(cuda_fixed_grouped_control, FixedSpecRound::active(), EnvFlagMatch::exact);
     }
 
     [[nodiscard]] static ResidentArithmeticPolicy from_env(profile::Name tier, bool hip) {

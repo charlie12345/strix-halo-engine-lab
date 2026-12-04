@@ -61,3 +61,7 @@ strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
 strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
     SOURCES tests/cohort_lane_speculation_tests.cpp
     LIBS strix_serve)
+# Composed full-depth speculative round switch (STRIX_SERVE_FIXED_ROUND): resolution, receipt, implied defaults.
+strix_servespec_host_test(NAME strix-fixed-spec-round-tests
+    SOURCES tests/serve/fixed_spec_round_tests.cpp
+    LIBS strix_serve)

@@ -154,6 +154,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
+    // STRIX_SERVE_FIXED_ROUND: bound with the backend fact before any switch it implies is read (receipt when set).
+    (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
     out.sp4_batch_requested = serve::live_sp4_batch_requested(resolution,
         resolved.backend.empty() ? static_cast<bool>(backends.hip) : resolved.backend == "hip");

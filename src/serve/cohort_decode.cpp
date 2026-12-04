@@ -4222,8 +4222,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const double prior_weight = std::max(1.0, config_.accept_weight);
         auto& candidates = round.depth_candidates;
         candidates.clear();
+        // STRIX_SERVE_FIXED_ROUND: the full depth for every lane every round, whatever the startup quote says.
+        const bool fixed_round = wide_round && FixedSpecRound::active();
         if (wide_round) {
-            const auto* quote = work_band.drafts.empty() ? nullptr : &work_band.drafts.front();
+            const auto* quote = fixed_round || work_band.drafts.empty() ? nullptr : &work_band.drafts.front();
             const auto depth = quote ? quote->depth : std::min(draft_cap, WideVerifyPlan::max_drafts);
             if (depth != 0U && (!quote || (quote->verify_rows == wide_bucket && quote->verify_passes == 1U))) {
                 for (auto& room : rooms) room = std::min(room, depth);
@@ -4297,7 +4299,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 const double horizon = foreground_amortising_rounds(remaining_tokens / width, candidate.expected / width);
                 const MeasuredRoundWorkBand priced{work_plain_ms, quote,
                     static_cast<double>(foreground_lanes) / width / horizon};
-                if (!(work_plain_ms > 0.0) || !(quote.front().ms > 0.0)) {
+                if (fixed_round) {
+                    measured_choice = {candidate.shape, false, 0.0, candidate.expected};
+                    wide_reason = "wide-fixed";
+                } else if (!(work_plain_ms > 0.0) || !(quote.front().ms > 0.0)) {
                     measured_choice = {candidate.shape, false, 0.0, candidate.expected};
                     wide_reason = "wide-default";
                 } else {
@@ -4313,7 +4318,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 }
                 // A granted K (priced or default) re-measures plain now and then.
                 // Wide rounds are never floored (their measured decision stands), so the refresh always runs.
-                if (measured_choice.shape.depth != 0U && !measured_choice.probe &&
+                if (!fixed_round && measured_choice.shape.depth != 0U && !measured_choice.probe &&
                     live.plain_refresh_due(wide_plain_refresh_rounds())) {
                     measured_choice = {};
                     wide_reason = "wide-plain-refresh";

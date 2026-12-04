@@ -4,6 +4,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/exec/width_graph_lru.hpp"
+#include "strix/serve/fixed_spec_round.hpp"
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 
@@ -16,8 +17,8 @@
 namespace strix::serve {
 
 [[nodiscard]] inline bool speculative_replay_enabled(profile::Name tier) {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_SPECULATIVE_REPLAY", false, EnvFlagMatch::exact);
-    return enabled && (tier == profile::Name::fast || tier == profile::Name::turbo);
+    static const ImpliedSwitch control("STRIX_SERVE_SPECULATIVE_REPLAY");
+    return control.value(FixedSpecRound::implied(tier)) && (tier == profile::Name::fast || tier == profile::Name::turbo);
 }
 
 [[nodiscard]] inline bool speculative_replay_trace() {
@@ -28,7 +29,7 @@ namespace strix::serve {
 // The switch without the tier: the serving owner's startup warm trial asks
 // it before it knows which route a backend resolved.
 [[nodiscard]] inline bool speculative_replay_requested() {
-    return envcfg::flag("STRIX_SERVE_SPECULATIVE_REPLAY", false, EnvFlagMatch::exact);
+    return envcfg::flag("STRIX_SERVE_SPECULATIVE_REPLAY", FixedSpecRound::active(), EnvFlagMatch::exact);
 }
 
 // True while the serving owner runs its startup replay warm trial, so the

@@ -69,6 +69,12 @@ inline hipError_t hipHostFree(void* pointer) {
     std::free(pointer);
     return hipSuccess;
 }
+enum hipDeviceAttribute_t { hipDeviceAttributeIntegrated = 18 };
+// Every stub device is discrete: the integrated (UMA) memory clamp stays off in host tests.
+inline hipError_t hipDeviceGetAttribute(int* value, hipDeviceAttribute_t, int) {
+    *value = 0;
+    return hipSuccess;
+}
 inline hipError_t hipSetDevice(int) { return hipSuccess; }
 inline hipError_t hipGetLastError() { return hipSuccess; }
 inline hipError_t hipMemGetInfo(std::size_t* free, std::size_t* total) {

@@ -18,6 +18,7 @@
 #include "strix/serve/startup_phases.hpp"
 #include "strix/serve/startup_warmup.hpp"
 #include "strix/spec/lane/propose_round.hpp"
+#include "strix/spec/verify/resident_escape.hpp"
 #include "strix/spec/round_receipt.hpp"
 
 #include "strix/serve/short_first.hpp"
@@ -460,6 +461,7 @@ struct CohortDecoder::Lane {
     std::uint32_t empty_lookups = 0;
     std::shared_ptr<TokenSampler> sampler;  // a sampled request's sampler (shared with the backend: bind_sampler)
     bool sampled_drafts = false;  // a sampled lane that takes device drafts (CohortConfig::sampled_drafts)
+    spec::ResidentEscape resident_escape;  // FAST/TURBO resident vs chain route (STRIX_SERVE_RESIDENT_ESCAPE)
     bool pass_selects = false;    // the backend runs the lane's selection inside its forwards (bind_selection)
     // Lone-lane speculation (CohortConfig::lane_speculation): the lane's speculator, made at its first speculator step
     // and kept for the request (suspended while the lane takes the round), and the ids it emitted that the context
@@ -874,7 +876,15 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         std::fprintf(stderr, "cohort decoder: lane speculation max_live %u (STRIX_SERVE_LANE_SPEC_MAX_LIVE)\n", live);
     }
     if (config_.lane_speculation.enabled) lane_spec_rows_ = validate_lane_speculation(backend_, config_.lane_speculation);
-    if (lane_spec.model_only) config_.context_draft = false;
+    // EXACT keeps the model-only contract. FAST/TURBO keep the cohort lookup so a
+    // runtime resident refusal reaches the same fallback as an admission refusal.
+    if (lane_spec.model_only && config_.exact_schedule) config_.context_draft = false;
+    resident_escape_ = lane_spec.model_only && !config_.exact_schedule && spec::resident_escape_enabled();
+    if (lane_spec.model_only)
+        std::fprintf(stderr, "strix-resident-escape/v1 mode=%s window=%llu warm=%u margin=%.2f\n",
+                     resident_escape_ ? "on" : "off",
+                     static_cast<unsigned long long>(spec::ResidentEscape::kFirstWindow),
+                     spec::ResidentEscape::kWarmSteps, spec::ResidentEscape::kMargin);
     if (lane_spec.cost_policy != LaneCostPolicy::legacy) {
         std::fprintf(stderr, "strix-lane-cost/v1 mode=%s max_live=%u max_window_rows=%u max_pass_rows=%u\n",
                      lane_cost_mode(lane_spec.cost_policy), lane_spec.max_live,
@@ -2048,6 +2058,12 @@ void CohortDecoder::finish(Lane& lane, std::string error) {
     }
     timeline(lane.result.cancelled ? "cancel" : "finish", lane, lane.result.ids.size(), lane.result.done_ms);
     if (lane.sampler) lane.result.sampling_receipt = job_sampling_receipt(*lane.sampler);
+    if (resident_escape_) {
+        const auto& esc = lane.resident_escape;
+        std::fprintf(stderr, "strix-resident-escape/v1 request=%llu escapes=%u refusals=%u resident_tok_ms=%.4f "
+                     "chain_tok_ms=%.4f\n", static_cast<unsigned long long>(lane.request.id), esc.escapes(),
+                     esc.refusals(), esc.resident_rate(), esc.chain_rate());
+    }
     for (std::size_t i = 0; i < lanes_.size(); ++i) {
         if (lanes_[i].get() != &lane) continue;
         if (lane.resident_draft_steps != 0U) {
@@ -3229,6 +3245,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             continue;
         }
         const bool try_resident = resident_scope && (!l.sampler || config_.sampled_drafts) &&
+            (!resident_escape_ || l.resident_escape.allows(l.position)) &&
             backend_.resident_draft_available(l.sampler != nullptr);
         const bool use_native = native_scope && !l.request.selection && native_rows != 0U &&
             (greedy || (l.sampler && l.sampler->coupled() && backend_.samples_policy_on_device(l.sampler->policy())));
@@ -3255,8 +3272,13 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     done.emplace_back(&l, std::string("resident draft: ") + ex.what());
                     continue;
                 }
+                if (resident_escape_ && native.keep == 0U) l.resident_escape.refused(l.position);
             }
-            if (use_native || native.keep != 0U || (!lane_speculation.model_only && (greedy || coupled_window))) {
+            // The production resident policy governs the preferred path. A
+            // refused transaction may still use the validated chain or lookup.
+            const bool chain_fallback = (greedy || coupled_window) &&
+                (!lane_speculation.model_only || (!config_.exact_schedule && room > 1U));
+            if (use_native || native.keep != 0U || chain_fallback) {
                 spec::StepRecord record{};
                 std::vector<std::uint32_t> legacy_ids;
                 std::span<const std::uint32_t> out;
@@ -3330,6 +3352,14 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         .prompt = prompt_rows != 0U, .device = {}});
                 }
                 spec_ms += elapsed;
+                if (resident_escape_ && !use_native) {
+                    const auto emitted = static_cast<std::uint32_t>(l.result.ids.size() - emitted_before);
+                    if (native.keep != 0U) {
+                        if (l.resident_escape.observe_resident(l.position, emitted, elapsed)) ++resident_escapes_;
+                    } else {
+                        l.resident_escape.observe_chain(emitted, elapsed);
+                    }
+                }
                 ++decode_passes_;
                 timeline("decode", l, record.rows, s0, elapsed);
                 ++spec_lanes;

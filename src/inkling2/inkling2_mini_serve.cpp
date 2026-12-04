@@ -1,5 +1,6 @@
 #include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
+#include "inkling2_mini_drafters.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
@@ -64,7 +65,6 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     std::string scl_text;                      // --scl off|on|on:key=value,...
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string_view name = args[i];
-        if (name == "--dspark") throw std::invalid_argument("Inkling serving does not support --dspark");
         const auto next = [&]() -> const std::string& {
             if (++i == args.size()) throw std::invalid_argument("missing value for " + std::string(name));
             return args[i];
@@ -121,8 +121,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         else if (name == "--kv-host-tail")
             out.kv_host_tail_rows = value == "0" ? 0U : static_cast<unsigned>(number(name, value, kMaxContext));
         else if (name == "--dflash") {
-            if (value.empty()) throw std::invalid_argument("Inkling --dflash requires a directory");
-            out.dflash = value;
+            out.dflash_off = spec::drafter_option_off(name, value);
+            out.dflash = out.dflash_off ? std::string{} : value;
+        } else if (name == "--dspark") {
+            out.dspark_off = spec::drafter_option_off(name, value);
+            out.dspark = out.dspark_off ? std::string{} : value;
         } else if (name == "--speculation") {
             if (value != "off" && value != "auto") throw std::invalid_argument("Inkling --speculation must be off or auto");
             explicit_speculation = value == "auto";
@@ -201,7 +204,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.screened_head = resolution.selected(kMiniScreenedVariant) || mini_screened_head(resolution);
     out.controller_one_plane = mini_controller_one_plane(resolution);
     out.dense_a4w4 = mini_dense_a4w4(resolution);
-    if (out.checkpoint.empty()) throw std::invalid_argument("Inkling requires --checkpoint FILE");
+    out.checkpoint = weight::resolve_local_checkpoint(out.checkpoint, kMiniCheckpointLayout, selection.root).string();
     if (out.tokenizer.empty())
         out.tokenizer = (std::filesystem::path(out.checkpoint).parent_path() / "tokenizer.json").string();
     if (out.context < 3U) throw std::invalid_argument("Inkling context must hold a prompt and a reply");
@@ -547,7 +550,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 << " slot_cap " << mini_serve_lane_rows(opt) << " slot_target " << opt.lane_target
                 << " chunk_slot_floor " << mini_serve_geometry(opt).chunk_slot_floor
                 << " queue_depth " << opt.queue_depth << " kv_budget_bytes " << opt.kv_bytes
-                << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt);
+                << " profile " << mini_profile_name(opt.tier) << " speculation " << mini_served_speculation_name(opt)
+                << " checkpoint " << opt.checkpoint;
             if (opt.conversation_cache_bytes != 0U)
                 out << " conversation_cache_bytes " << opt.conversation_cache_bytes;
             const auto backend = resolved.backend == "hip" ? weight::Backend::hip : weight::Backend::cuda;
@@ -610,6 +614,7 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
             });
         }
     };
+    factory.asset_option = "--checkpoint";
     factory.serves_cuda = serves_cuda;  // the CUDA backend runs in process, not through the shell launcher
     factories.install("inkling2", std::move(factory));
 }

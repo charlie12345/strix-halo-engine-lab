@@ -285,6 +285,11 @@ void test_row_weight_graph_geometry() {
     static_assert(context_graph_tail(begin, begin, 16U, block, false, true).clear_in_graph);
     static_assert(!context_graph_tail(begin, begin + 3U, 16U, block, true, false).clear_in_graph);
 
+    static_assert(is_context_kv(LayerLinear::k) && is_context_kv(LayerLinear::v));
+    static_assert(!is_context_kv(LayerLinear::q) && !is_context_kv(LayerLinear::o));
+    static_assert(context_kv_weight_bytes(5U, 1024U, 2304U) == 47'185'920U);
+    static_assert(context_graph_identity(17U, false) == 17U);
+    static_assert(context_graph_identity(17U, true) != context_graph_identity(17U, false));
     static_assert(is_context_projection("fc.weight"));
     for (unsigned layer : {0U, 10U}) {
         expect(is_context_projection(layer_linear_name(layer, LayerLinear::k)) &&

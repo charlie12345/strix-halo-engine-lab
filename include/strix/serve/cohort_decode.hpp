@@ -1136,6 +1136,8 @@ public:
     [[nodiscard]] std::uint64_t lane_speculation_suspends() const noexcept { return lane_spec_suspends_; }
     [[nodiscard]] std::uint64_t lane_speculation_resumes() const noexcept { return lane_spec_resumes_; }
     [[nodiscard]] std::uint64_t lane_speculation_lookup_only() const noexcept { return lane_spec_lookup_only_; }
+    // Lanes returned from the resident route to the chain by measured price (STRIX_SERVE_RESIDENT_ESCAPE).
+    [[nodiscard]] std::uint64_t resident_escapes() const noexcept { return resident_escapes_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
     // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
@@ -1245,6 +1247,8 @@ private:
     std::uint64_t forward_prompt_rows_ = 0, forward_prompt_passes_ = 0;
     std::uint64_t prefill_passes_ = 0, prefill_rows_ = 0, decode_passes_ = 0, timeline_sequence_ = 0;
     std::uint64_t lane_spec_steps_ = 0, lane_spec_suspends_ = 0, lane_spec_resumes_ = 0, lane_spec_lookup_only_ = 0;
+    std::uint64_t resident_escapes_ = 0;
+    bool resident_escape_ = false;
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)
     double gap_overshoot_ms_ = 0;

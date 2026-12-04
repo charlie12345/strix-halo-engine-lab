@@ -189,16 +189,22 @@ struct ServedLanePolicy {
 // Size the verify and tap workspace for the candidate. The scheduler gates
 // batched drafting at runtime, while the taps also serve the singleton chain.
 [[nodiscard]] inline ServedLanePolicy resolve_served_lane_policy(
-    bool hip, const spec::ResolvedDrafter& block, std::uint32_t slots, bool wide_enabled,
-    bool exact_schedule = false, bool sidecar = false, WideVerifyPlan wide_verify = {}) {
-    const bool named = block.enabled() && block.source == spec::DrafterSource::explicit_file;
-    const bool automatic = block.enabled() && spec::is_auto_drafter(block.source);
+    bool hip, const spec::ResolvedDrafter& block, spec::BlockRoutePolicy route, std::uint32_t slots,
+    bool wide_enabled, bool exact_schedule, bool sidecar, WideVerifyPlan wide_verify = {}) {
+    const bool named = route.legacy_named;
+    // FAST and TURBO price either drafter source on one route: the explicit
+    // round switch and the wide-cohort workspace protection follow the block
+    // route there, not the source (EXACT keeps the named-only contract).
+    const bool block_route = named || route.measured_cohort;
+    const bool rounds_off = route.measured_cohort && !explicit_block_rounds_requested(true, slots) && slots > 1U;
+    const bool automatic = !rounds_off &&
+        (route.measured_cohort || (block.enabled() && spec::is_auto_drafter(block.source)));
     const bool explicit_round = explicit_block_rounds_requested(named, slots);
     const bool wide_round = block.enabled() && wide_verify.rows != 0U;
-    const bool wide_named = named && (wide_cohort_admits(slots, wide_enabled) || wide_round);
+    const bool wide_named = block_route && (wide_cohort_admits(slots, wide_enabled) || wide_round);
     const bool proposer = !exact_schedule && slots > 1U &&
         envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
-    const bool automatic_round = automatic || (proposer && !named && sidecar);
+    const bool automatic_round = automatic || (proposer && !block_route && sidecar);
     const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named || wide_round);
     // Admission first also binds the measured round proposer for a named
     // drafter whose served round was requested explicitly.
@@ -214,10 +220,7 @@ struct ServedLanePolicy {
         cost_policy == LaneCostPolicy::measured;
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
     const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));
-    // Discovered drafters use the singleton chain until resident block verify
-    // has a C1 win. Named drafters retain their explicit served route.
-    const bool served_block = spec::served_block_verify_enabled(named);
-    return {.max_live = live, .served_block = served_block, .model_only = served_block && named,
+    return {.max_live = live, .served_block = route.resident, .model_only = route.model_only,
             .native_block_round = live > 1U && (automatic_round || explicit_round || wide_round), .automatic_block = automatic,
             .wide_named_block = wide_named, .exact_schedule = exact_schedule, .cost_policy = cost_policy,
             .round_proposer = round_proposer, .admission_first = admission_first && round_proposer};
@@ -227,6 +230,7 @@ struct ServedLanePolicy {
                                                                bool verify_matches_decode, bool resident_block) {
     const bool native = backend.device_drafts();
     policy.served_block = policy.served_block && resident_block;
+    policy.model_only = policy.model_only && policy.served_block;
     policy.max_live = policy.limit(verify_matches_decode, backend.lanes(),
                                    std::min(backend.max_round_verify_rows(), backend.rows_per_round()));
     if ((policy.automatic_block || policy.round_proposer) && !native) policy.max_live = 1U;

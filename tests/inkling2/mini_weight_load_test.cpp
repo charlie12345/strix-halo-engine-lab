@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -773,6 +774,11 @@ void test_drafter_resolver() {
             "a malformed installed DFlash config declines before either backend allocates weights");
     r = mini::mini_resolve_drafters({.speculating = false, .block_by_default = true}, ckpt, ok, ok);
     require(!r.block.enabled() && !r.dspark.enabled(), "no speculation: no drafter");
+    r = mini::mini_resolve_drafters({.dflash = "d", .dspark = "s.safetensors", .sidecar_for_scl = true}, ckpt, ok, ok);
+    require(!r.block.enabled() && r.dspark.source == DrafterSource::explicit_file && r.dspark.path == "s.safetensors",
+            "SCL and speculation off retain the explicitly requested DSpark for lookahead");
+    r = mini::mini_resolve_drafters({.sidecar_for_scl = true}, ckpt, ok, ok);
+    require(!r.block.enabled() && !r.dspark.enabled(), "SCL with speculation off does not discover drafters");
     const auto sibling = root / "inkling2-mini-dflash2";
     fs::rename(dir / strix::model_data::inkling2_mini::drafter::policy::block_drafter, sibling);
     for (const bool hip : {true, false}) {
@@ -786,6 +792,110 @@ void test_drafter_resolver() {
     r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, ckpt, refuse, ok);
     require(r.block.source == DrafterSource::rejected && r.dspark.enabled(),
             "the installed sibling still goes through target validation");
+    // File and directory entry points use the same checkpoint and lexical
+    // path, including any symlinks into an HF cache's blobs directory.
+    std::ofstream(ckpt).put('x');
+    require(weight::resolve_local_checkpoint(dir, mini::kMiniCheckpointLayout) == ckpt,
+            "a directory selects the published single shard");
+    const auto published = root / "Inkling-2-Mini-DFlash2";
+    fs::rename(sibling, published);
+    const strix::TokenSampler sampler(strix::TokenSamplingPolicy{.temperature = 1.0F}, strix::TokenSamplerOptions{});
+    for (const auto tier : {strix::profile::Name::fast, strix::profile::Name::turbo}) {
+        for (const bool hip : {false, true}) {
+            mini::MiniDrafterRequest request{.speculating = true, .block_by_default = mini::mini_block_by_default(tier, hip),
+                                            .resident_block_by_default = mini::mini_resident_block_default(hip),
+                                            .production_tier = true};
+            const auto cli_auto = mini::mini_resolve_drafters(request, ckpt, ok, ok);
+            request.serving = true;
+            const auto serve_auto = mini::mini_resolve_drafters(request, ckpt, ok, ok);
+            const auto name = published.string();
+            request.dflash = name;
+            const auto serve_named = mini::mini_resolve_drafters(request, ckpt, ok, ok);
+            request.serving = false;
+            const auto cli_named = mini::mini_resolve_drafters(request, ckpt, ok, ok);
+            require(cli_auto.block.path == name && serve_auto.block.path == name &&
+                    serve_named.block.path == name && cli_named.block.path == name &&
+                    cli_auto.block.source == DrafterSource::sibling_directory &&
+                    serve_named.block.source == DrafterSource::explicit_file,
+                    "published spelling binds the same checkpoint with either source on both entry points");
+            require(cli_auto.route == serve_auto.route && cli_auto.route == serve_named.route &&
+                    cli_auto.route == cli_named.route && cli_auto.route.measured_cohort &&
+                    cli_auto.route.resident == !hip && cli_auto.route.model_only == !hip &&
+                    cli_auto.dspark.enabled() && serve_auto.dspark.path == cli_auto.dspark.path &&
+                    serve_named.dspark.path == cli_auto.dspark.path && cli_named.dspark.path == cli_auto.dspark.path,
+                    "same source-independent arm set and policy in FAST and TURBO");
+            const auto admitted = strix::spec::resident_block_pass_requested(
+                &sampler, mini::mini_resident_sampling_tier(tier), cli_auto.route.resident);
+            require(admitted == strix::spec::resident_block_pass_requested(
+                        &sampler, mini::mini_resident_sampling_tier(tier), serve_named.route.resident) &&
+                    admitted == strix::spec::resident_block_sampling_requested(
+                        sampler.policy(), sampler.options(), true),
+                    "temperature one uses the common sampled admission independently of greedy route");
+        }
+    }
+
+    const auto hub = root / "hub";
+    const auto target_repo = hub / "models--thinkingmachines--Inkling-2-Mini";
+    const auto model_snapshot = target_repo / "snapshots" / "a0";
+    const auto cache_draft = hub / "models--incoai--Inkling-2-Mini-DFlash2";
+    const auto other_org = hub / "models--publisher--Inkling-2-Mini-DFlash2" / "snapshots" / "c0";
+    const auto old_snapshot = cache_draft / "snapshots" / "b0";
+    const auto draft_snapshot = cache_draft / "snapshots" / "b1";
+    fs::create_directories(model_snapshot);
+    fs::create_directories(other_org);
+    std::ofstream(model_snapshot / "model.safetensors").put('x');
+    std::ofstream(other_org / "config.json") << "{}";
+    const auto cached_checkpoint = weight::resolve_local_checkpoint(target_repo, mini::kMiniCheckpointLayout);
+    require(cached_checkpoint == model_snapshot / "model.safetensors", "checkpoint in a cached pinned snapshot");
+    r = mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, cached_checkpoint, ok, ok);
+    const auto warning = strix::spec::missing_block_drafter_warning(r.block);
+    require(r.block.source == DrafterSource::absent && warning.starts_with("WARN:") &&
+            warning.find(cache_draft.string()) != std::string::npos && warning.find("--dflash DIR") != std::string::npos &&
+            warning.find((model_snapshot / "dflash2" / "config.json").string()) != std::string::npos,
+            "a different organization cannot auto-bind the same basename");
+    r = mini::mini_resolve_drafters({.dflash = other_org.string(), .speculating = true}, cached_checkpoint, ok, ok);
+    require(r.block.source == DrafterSource::explicit_file && fs::path(r.block.path) == other_org,
+            "an explicit path can select another repository");
+    fs::create_directories(old_snapshot);
+    fs::create_directories(draft_snapshot);
+    fs::create_directories(cache_draft / "refs");
+    std::ofstream(old_snapshot / "config.json") << "{}";
+    std::ofstream(draft_snapshot / "config.json") << "{}";
+    std::ofstream(cache_draft / "refs" / "main") << "b1\n";
+    const auto find_draft = [&](const fs::path& path) {
+        return mini::mini_resolve_drafters({.speculating = true, .block_by_default = true}, path, ok, ok).block;
+    };
+    const auto from_cache = find_draft(cached_checkpoint);
+    require(from_cache.source == DrafterSource::hub_snapshot && fs::path(from_cache.path) == draft_snapshot &&
+            strix::spec::drafter_receipt("test", from_cache).find(draft_snapshot.string()) != std::string::npos,
+            "the exact published repo uses its own main revision and reports the full snapshot path");
+
+    // A local target has no lexical HF repository, so it uses the configured cache root.
+    const auto* previous = std::getenv("HF_HUB_CACHE");
+    const bool had_previous_hub = previous != nullptr;
+    const auto previous_hub = had_previous_hub ? std::string(previous) : std::string();
+#ifdef _WIN32
+    require(_putenv_s("HF_HUB_CACHE", hub.string().c_str()) == 0, "set fixture HF_HUB_CACHE");
+#else
+    require(setenv("HF_HUB_CACHE", hub.string().c_str(), 1) == 0, "set fixture HF_HUB_CACHE");
+#endif
+    fs::remove_all(published);
+    const auto from_local = find_draft(ckpt);
+#ifdef _WIN32
+    (void)_putenv_s("HF_HUB_CACHE", previous_hub.c_str());
+#else
+    if (had_previous_hub) (void)setenv("HF_HUB_CACHE", previous_hub.c_str(), 1);
+    else (void)unsetenv("HF_HUB_CACHE");
+#endif
+    require(from_local.source == DrafterSource::hub_snapshot && fs::path(from_local.path) == draft_snapshot,
+            "a plain checkpoint directory finds the published cached drafter");
+    fs::remove(cache_draft / "refs" / "main");
+    const auto ambiguous = find_draft(cached_checkpoint);
+    require(ambiguous.source == DrafterSource::rejected && ambiguous.reason.find("ambiguous") != std::string::npos,
+            "an ambiguous exact repository reports the refusal");
+    fs::remove_all(old_snapshot);
+    require(fs::path(find_draft(cached_checkpoint).path) == draft_snapshot,
+            "an unambiguous exact repository can be used without a main ref");
     fs::remove_all(root);
 }
 

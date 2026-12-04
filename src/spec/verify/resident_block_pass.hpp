@@ -167,6 +167,13 @@ struct RebuildHistory {
     }
 };
 
+template <class Draft>
+[[nodiscard]] std::uint64_t draft_binding_identity(const Draft& draft, std::uint64_t target) {
+    if constexpr (requires(const Draft& binding, std::uint64_t identity) { binding.context_identity(identity); })
+        return draft.context_identity(target);
+    return target;
+}
+
 }  // namespace resident_block_detail
 
 // One workspace and ordered stream own every address captured here. The
@@ -751,7 +758,8 @@ public:
             taps = ahead && ahead->warm ? previous.frontier.context
                                       : draft.stage_resident_context(input, width - 1U, sampler, pass->captures_io());
             const auto submit = [&](const auto& forward) {
-                pass->submit({input, taps}, width, block, &draft, target.resident_draft_identity(), sampler,
+                const auto identity = resident_block_detail::draft_binding_identity(draft, target.resident_draft_identity());
+                pass->submit({input, taps}, width, block, &draft, identity, sampler,
                     target.resident_verify_flags(),
                     [&](const exec::ResidentDraftVerifyInput* verify_input, const exec::DraftGraphInput* draft_context,
                         ResidentBlockProposalStorage storage) {

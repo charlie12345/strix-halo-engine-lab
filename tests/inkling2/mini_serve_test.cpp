@@ -16,6 +16,8 @@
 #include <array>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <future>
 #include <initializer_list>
@@ -708,7 +710,7 @@ void cuda_sp4_decode_band() {
     }
 }
 
-void profile_parity() {
+void profile_parity(const std::filesystem::path& source, bool local_assets_only = false) {
     {
         constexpr auto rows_switch = "STRIX_CUDA_COHORT_ROWS";
         constexpr auto wide_switch = "STRIX_SERVE_WIDE_COHORT";
@@ -762,8 +764,10 @@ void profile_parity() {
         const strix::spec::ResolvedDrafter absent{{}, strix::spec::DrafterSource::absent, {}};
         const strix::spec::ResolvedDrafter discovered{"dflash2", strix::spec::DrafterSource::beside_model, {}};
         const strix::spec::ResolvedDrafter named{"dflash2", strix::spec::DrafterSource::explicit_file, {}};
-        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes) {
-            return sv::resolve_served_lane_policy(hip, block, lanes, true);
+        const auto lane_policy = [](const auto& block, bool hip, unsigned lanes, bool exact = false,
+                                    bool sidecar = false) {
+            return sv::resolve_served_lane_policy(hip, block, strix::spec::resolve_block_route(block, !exact, !hip),
+                                                  lanes, true, exact, sidecar);
         };
         set_env(mixed_switch, nullptr);
         set_env(lane_switch, nullptr);
@@ -778,18 +782,44 @@ void profile_parity() {
                 const auto policy = lane_policy(discovered, hip, slots);
                 require(policy.cost_policy == sv::LaneCostPolicy::measured && policy.max_live == slots &&
                         policy.round_proposer == (slots > 1U) &&
-                        !policy.served_block && !policy.model_only && policy.automatic_block &&
+                        policy.served_block == !hip && policy.model_only == !hip && policy.automatic_block &&
                         policy.native_block_round == (slots > 1U),
-                        "auto DFlash defaults to measured batching and keeps the singleton chain");
+                        "FAST DFlash uses measured batching and the backend's singleton route");
+                const auto explicit_policy = lane_policy(named, hip, slots);
+                require(explicit_policy.max_live == policy.max_live &&
+                        explicit_policy.cost_policy == policy.cost_policy &&
+                        explicit_policy.served_block == policy.served_block &&
+                        explicit_policy.model_only == policy.model_only &&
+                        explicit_policy.round_proposer == policy.round_proposer &&
+                        explicit_policy.native_block_round == policy.native_block_round &&
+                        explicit_policy.wide_named_block == policy.wide_named_block,
+                        "FAST route and pricing are independent of the drafter source");
                 require(policy.limit(false, slots) == 1U && policy.limit(true, slots, 1U) == 1U &&
                         policy.limit(true, slots, 2U) == slots,
                         "the physical pass must hold a window, and the logical budget prices its depth");
             }
+        // FAST/TURBO keep the wide workspace protection and the explicit round
+        // switch on the block route, for either drafter source.
+        for (const auto hip : {false, true}) {
+            require(lane_policy(named, hip, 64U).wide_named_block && lane_policy(discovered, hip, 64U).wide_named_block &&
+                        !lane_policy(named, hip, 32U).wide_named_block,
+                    "FAST wide DFlash keeps its tap/slot protection on both sources");
+            set_env(block_switch, "0");
+            for (const auto* block : {&named, &discovered}) {
+                const auto off = lane_policy(*block, hip, 32U);
+                require(!off.native_block_round && !off.round_proposer && off.max_live == 1U,
+                        "the explicit round off arm removes FAST block rounds for either source");
+                require(lane_policy(*block, hip, 1U).served_block == !hip &&
+                            lane_policy(*block, hip, 1U).max_live == 1U,
+                        "the round off arm leaves the singleton route");
+            }
+            set_env(block_switch, nullptr);
+        }
         }
         // A single request runs on the same loaded geometry as a busy cohort.
         constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;
         const auto singleton_taps = [&](bool exact) {
-            const auto policy = sv::resolve_served_lane_policy(true, discovered, slots, true, exact);
+            const auto policy = lane_policy(discovered, true, slots, exact);
             const auto spec_limit = policy.limit(true, slots);
             const auto plan = sv::plan_cohort_rows({slots, 16U, 64U, 16U, slots, true, false, true},
                                                   {}, spec_limit > 1U);
@@ -822,7 +852,7 @@ void profile_parity() {
             set_env(mixed_switch, "1");
             set_env(block_switch, "1");
             for (const auto exact : {false, true}) {
-                const auto policy = sv::resolve_served_lane_policy(true, named, 8U, true, exact);
+                const auto policy = lane_policy(named, true, 8U, exact);
                 require(policy.exact_schedule == exact && policy.max_live > 1U,
                         "a named drafter requests mixed rounds in every tier");
                 RoomBackend tight;
@@ -844,10 +874,19 @@ void profile_parity() {
         set_env(cost_switch, "0");
         require(singleton_taps(false) == sv::LaneCostPolicy::off,
                 "the plain multi-lane control keeps the singleton workspace");
-        const auto named_policy = lane_policy(named, true, 64U);
+        const auto exact_named = [&](bool hip, unsigned lanes) { return lane_policy(named, hip, lanes, true); };
+        const auto named_policy = exact_named(true, 64U);
         require(named_policy.cost_policy == sv::LaneCostPolicy::legacy &&
                 named_policy.served_block && named_policy.model_only,
-                "a named drafter preserves its explicit resident block route");
+                "EXACT preserves its named resident block route");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", "resident");
+        require(lane_policy(discovered, true, 32U).served_block && lane_policy(named, true, 32U).served_block,
+                "the resident control affects either HIP source");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", "chain");
+        require(!lane_policy(discovered, false, 32U).served_block && !lane_policy(named, false, 32U).served_block &&
+                exact_named(false, 32U).served_block,
+                "the chain control affects either CUDA source and leaves EXACT inert");
+        set_env("STRIX_SERVE_BLOCK_ROUTE", nullptr);
         set_env(cost_switch, nullptr);
         set_env("STRIX_SERVE_BLOCK_VERIFY", "0");
         const auto block_off = lane_policy(named, false, 32U);
@@ -855,21 +894,21 @@ void profile_parity() {
                 "the served-block off arm preserves multi-lane availability");
         set_env("STRIX_SERVE_BLOCK_VERIFY", nullptr);
         set_env(mixed_switch, "0");
-        const auto mixed_off = lane_policy(discovered, false, 32U);
+        const auto mixed_off = lane_policy(discovered, true, 32U);
         require(mixed_off.max_live == 1U && !mixed_off.served_block && !mixed_off.native_block_round,
-                "the mixed off arm keeps the foreground singleton chain");
+                "the HIP mixed off arm keeps the foreground singleton chain");
         set_env(mixed_switch, nullptr);
         set_env(block_switch, "0");
-        require(lane_policy(named, false, 32U).max_live == 1U,
+        require(exact_named(false, 32U).max_live == 1U,
                 "the explicit block round off arm preserves the incumbent live-lane limit");
-        require(lane_policy(named, false, 64U).wide_named_block,
+        require(exact_named(false, 64U).wide_named_block,
                 "explicit DFlash retains wide-cohort admission");
         set_env("STRIX_SERVE_C64_WIDE_ROWS", "0");
-        require(lane_policy(named, false, 64U).max_live == 1U,
+        require(exact_named(false, 64U).max_live == 1U,
                 "both off switches restore single-lane explicit DFlash admission at C64");
         set_env("STRIX_SERVE_C64_WIDE_ROWS", nullptr);
         set_env(block_switch, nullptr);
-        require(lane_policy(named, false, 128U).max_live == 128U,
+        require(exact_named(false, 128U).max_live == 128U,
                 "an explicit wide drafter retains the admitted cohort as its upper limit");
         set_env(mixed_switch, "1");
         require(lane_policy(absent, false, wide_pass.slots).max_live == wide_pass.slots,
@@ -881,7 +920,7 @@ void profile_parity() {
         require(lane_policy(discovered, false, wide_pass.slots).max_live == 4U,
                 "disabling the round proposer restores the prior live-lane override");
         set_env(proposer_switch, nullptr);
-        const auto dspark = sv::resolve_served_lane_policy(true, absent, 64U, true, false, true);
+        const auto dspark = lane_policy(absent, true, 64U, false, true);
         require(dspark.round_proposer && dspark.max_live == 64U && !dspark.served_block,
                 "a DSpark-only service offers the round proposer independently of served block verify");
         set_env(mixed_switch, nullptr);
@@ -929,6 +968,76 @@ void profile_parity() {
     sv::ServiceSelection selection;
     selection.model.name = "inkling2-mini";
     selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", "hip", "--profile", "fast"};
+    {
+        namespace fs = std::filesystem;
+        const auto root = fs::temp_directory_path() / "strix-inkling2-serve-layout";
+        const auto directory = root / "models" / "inkling2-mini";
+        const auto checkpoint = directory / "model-00001-of-00001.safetensors";
+        fs::remove_all(root);
+        fs::create_directories(directory);
+        std::ofstream(checkpoint).put('x');
+        fs::copy_file(source / "models/registry.toml", root / "models/registry.toml");
+        fs::copy_file(source / "models/inkling2-mini.toml", root / "models/inkling2-mini.toml");
+        fs::create_directories(directory / "dflash2");
+        std::ofstream(directory / "dflash2" / "config.json") << "{}";
+        std::ofstream(directory / "dflash2" / "model.safetensors").put('x');
+        const auto original_cwd = fs::current_path();
+        const auto cwd = root / "cwd";
+        fs::create_directories(cwd);
+        std::ofstream(cwd / "model.safetensors").put('y');
+        fs::current_path(cwd);
+        for (const auto* backend : {"hip", "cuda"}) {
+            sv::ServiceFactories native_factories;
+            mini::MiniServeBackends native;
+            (std::string_view(backend) == "hip" ? native.hip : native.cuda) = create;
+            mini::install_mini_service(native_factories, std::move(native),
+                [](const std::string&) {
+                    return sv::BpeTokenizer::from_parts({"a", "b", "c", "d"}, {1, 1, 1, 1}, {}, "o200k");
+                }, {});
+            for (const auto* tier : {"fast", "turbo"}) {
+                sv::ServeShell shell;
+                shell.registry_root = root.string();
+                bool listening = false;
+                shell.serve = [&](const auto&, auto, auto&) { listening = true; };
+                std::vector<std::string> arguments{"strix-serve", "--model", "inkling2-mini", "--profile", tier};
+                std::vector<char*> argv;
+                for (auto& argument : arguments) argv.push_back(argument.data());
+                std::ostringstream out, error;
+                loaded.reset();
+                const auto status = sv::run(static_cast<int>(argv.size()), argv.data(), native_factories, out, error, shell);
+                if (status != 0) throw std::runtime_error(error.str());
+                require(listening && loaded && loaded->checkpoint == checkpoint.string() &&
+                        loaded->tokenizer == (directory / "tokenizer.json").string() && loaded->speculation,
+                        "registry model selects its own checkpoint and tokenizer despite a generic CWD shard");
+                const auto block = strix::spec::resolve_drafter_dir({.speculating = loaded->speculation},
+                    loaded->checkpoint, "dflash2");
+                require(block.source == strix::spec::DrafterSource::beside_model &&
+                        fs::path(block.path) == directory / "dflash2",
+                        "the zero-flag shell reaches the checkpoint's installed drafter");
+                auto installed = selection;
+                installed.root = root.string();
+                installed.arguments = {"--backend", backend, "--profile", tier};
+                installed.arguments.insert(installed.arguments.end(),
+                    {"--checkpoint", directory.string(), "--dflash", "off", "--dspark", "sidecar.safetensors"});
+                require(factory->create(installed) && loaded && loaded->checkpoint == checkpoint.string() &&
+                        loaded->dflash_off && loaded->dflash.empty() && loaded->dspark == "sidecar.safetensors",
+                        "server binds a checkpoint directory and the drafter options");
+                std::vector<std::string> cli_arguments{"mini", directory.string(), "1", "--generate", "2",
+                    "--profile", tier, "--dflash", "off", "--dspark", "sidecar.safetensors"};
+                std::vector<char*> cli_argv;
+                for (auto& argument : cli_arguments) cli_argv.push_back(argument.data());
+                const auto cli = mini::cli::parse(static_cast<int>(cli_argv.size()), cli_argv.data(), family, backend);
+                require(cli.dflash_off == loaded->dflash_off && cli.dspark == loaded->dspark,
+                        "CLI and server parse the same explicit drafter controls");
+                installed.arguments.back() = "off";
+                require(factory->create(installed) && loaded && loaded->dspark_off && loaded->dspark.empty(),
+                        "server accepts --dspark off");
+            }
+        }
+        fs::current_path(original_cwd);
+        fs::remove_all(root);
+    }
+    if (local_assets_only) return;
     set_image_env("1");
     for (const auto* backend : {"hip", "cuda"}) {
         selection.arguments[3] = backend;
@@ -2275,7 +2384,11 @@ int main(int argc, char** argv) try {
     test_resident_screen_identity();
     test_packed_head_role_arbitration();
     if (argc == 3 && std::string_view(argv[2]) == "--profile-parity") {
-        profile_parity();
+        profile_parity(argv[1]);
+        return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "--local-assets") {
+        profile_parity(argv[1], true);
         return 0;
     }
     if (argc == 3 && std::string_view(argv[2]) == "--controller-planes-only") {

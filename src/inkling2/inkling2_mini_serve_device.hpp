@@ -69,8 +69,11 @@ inline MiniServeCohort make_mini_device_cohort(
     MiniDrafters drafters;
     if (opt.speculation) {
         drafters = mini_resolve_drafters(
-            {.dflash = opt.dflash, .dspark_off = !opt.dflash.empty(), .speculating = true,
-             .block_by_default = mini_block_by_default(opt.tier, kServeHip)}, opt.checkpoint, mini_dflash_asset_problem,
+            {.dflash = opt.dflash, .dflash_off = opt.dflash_off, .dspark = opt.dspark,
+             .dspark_off = opt.dspark_off, .speculating = true,
+             .block_by_default = mini_block_by_default(opt.tier, kServeHip),
+             .resident_block_by_default = mini_resident_block_default(kServeHip), .serving = true,
+             .production_tier = mini_resident_sampling_tier(opt.tier)}, opt.checkpoint, mini_dflash_asset_problem,
             [](const std::filesystem::path& file) { return MiniDSparkDeviceWeights::sidecar_problem(file.string()); });
     }
     const auto step_limits = serve::resolve_cohort_step_limits(serve::unified_token_budget_enabled());
@@ -79,10 +82,12 @@ inline MiniServeCohort make_mini_device_cohort(
         .fixed_arithmetic = !arithmetic.width_trials, .dflash = drafters.block.enabled(),
         .grouped_verify = wide_grouped_moe.includes_verify || opt.block_scaled_moe_decode, .slots = slot_cap},
         step_limits.rows(row_limit), MiniResidentModel::model_id);
-    const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, slot_cap,
-                                                              serve::wide_cohort_enabled(),
-                                                              opt.tier == profile::Name::standard,
-                                                              drafters.dspark.enabled(), wide_verify);
+    if (mini_resident_sampling_tier(opt.tier))
+        if (const auto warning = spec::missing_block_drafter_warning(drafters.block); !warning.empty())
+            std::cerr << warning << '
+';
+    const auto lane_policy = serve::resolve_served_lane_policy(kServeHip, drafters.block, drafters.route, slot_cap,
+        serve::wide_cohort_enabled(), opt.tier == profile::Name::standard, drafters.dspark.enabled(), wide_verify);
     std::uint64_t wide_target_row_bytes = 0U;
     const bool wide_dflash = lane_policy.wide_named_block;
     const auto spec_limit = lane_policy.limit(packed_decode, slot_cap);
@@ -104,10 +109,6 @@ inline MiniServeCohort make_mini_device_cohort(
     const bool split_spec_default = (packed_decode && mixed_requested) ||
                                     (!kServeHip && opt.tier != profile::Name::standard);
     const bool spec_blocked = !serve::windows_in_split_round(row_plan.verify_pass, slot_cap, split_spec_default);
-    if (!spec_blocked && drafters.block.source == spec::DrafterSource::explicit_file) {
-        if (auto problem = mini_dflash_asset_problem(drafters.block.path); !problem.empty())
-            throw std::invalid_argument("--dflash " + drafters.block.path + ": " + problem);
-    }
     const auto extent = mini_serve_weight_extent(opt, slot_cap);
     const auto probe = mini_weight_scope(opt.checkpoint, opt.tier, opt.weight_options, extent);
     const auto promotion = profile::promotion_scope(mini_tensor_promotion_key_wanted() ||
@@ -316,8 +317,8 @@ inline MiniServeCohort make_mini_device_cohort(
             );
             const bool model_round = !integer.active() && windows && draft_taps &&
                 lane_policy.admits_model_round(spec_limit, decoder->max_mixed_rows(), decoder->max_mixed_round_rows());
-            const bool mixed_dspark = model_round && drafter.enabled() &&
-                                     envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
+            const bool mixed_dspark = model_round && !lane_policy.model_only && drafter.enabled() &&
+                                      envcfg::flag("STRIX_INKLING_MIXED_DSPARK", true);
             const bool mixed_dflash = model_round && drafters.block.enabled();
             round_tap_rows = mixed_dflash || mixed_dspark ? opt.context : 0U;
             decoder->set_window_programs(windows && wants_programs);
@@ -326,7 +327,7 @@ inline MiniServeCohort make_mini_device_cohort(
             if (windows && draft_taps)
                 binding = serve::measure_startup("drafter_load", [&] {
                     return std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
-                        block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block,
+                        block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
                         lane_policy.round_proposer && model_round);
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
@@ -648,7 +649,7 @@ inline MiniServeCohort make_mini_device_cohort(
         for (auto* found : {&drafter, &drafters.block}) {
             if (lanes_bound || !found->enabled()) continue;
             const auto requested_source = spec::drafter_source_name(found->source);
-            *found = spec::decline_drafter(*found, "verify windows declined");
+            *found = {{}, spec::DrafterSource::rejected, "verify windows declined"};
             profile::record_decline({"serve-drafter", std::string(requested_source), "off",
                 profile::DeclineOrigin::backend, std::string(backend), found->reason}, std::cerr);
         }

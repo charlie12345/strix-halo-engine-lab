@@ -82,6 +82,14 @@ inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
 } // namespace forms
+namespace legacy_env {
+inline constexpr std::string_view STRIX_PAIR_STAGE_MAP = "forms.layers.cut";
+inline constexpr std::string_view STRIX_QWEN_PAIR_CHUNK_POLICY = "forms.layers.window_rows";
+inline constexpr std::string_view STRIX_QWEN_PAIR_HALF_CUT = "forms.layers.cut";
+inline constexpr std::string_view STRIX_QWEN_PF_PIPE = "forms.layers";
+inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows";
+inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut";
+} // namespace legacy_env
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

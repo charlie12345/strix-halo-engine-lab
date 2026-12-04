@@ -819,6 +819,8 @@ void geometry_checks() {
     expect_throw([] { (void)PairGeometry::of(1U, 2048U, 4U); });
     expect_throw([] { (void)SeamGeometry::of(2050U, 4U); });
     expect_throw([] { (void)SeamGeometry::of(2048U, 0U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 2U); });
+    expect_throw([] { (void)SeamGeometry::of(2048U, 8U); });
     // Legal cuts stop at the model depth.
     struct Step { std::uint32_t layer; int op; };
     std::vector<Step> steps;

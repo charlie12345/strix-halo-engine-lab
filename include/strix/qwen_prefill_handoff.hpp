@@ -51,7 +51,7 @@ inline StateHeader state_header(const StatePart& part, std::uint64_t identity,
 template<class Send, class Receive, class Copy>
 std::uint64_t handoff(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
-    Send send, Receive receive, Copy copy, std::uint32_t terminal_layer = 48U) {
+    Send send, Receive receive, Copy copy, std::uint32_t terminal_layer) {
     // Synthetic layer `terminal_layer` (the model depth) carries only terminal logits. The shared input PLE
     // history belongs to stage A. Check before transport or device copies.
     for (const auto& part : parts)
@@ -104,7 +104,7 @@ template<class Send, class Receive, class Copy, class Checksum, class Abort>
 std::uint64_t handoff_overlap(bool producer, std::span<const StatePart> parts,
     std::uint64_t identity, std::uint64_t position, std::uint32_t cut,
     StateStaging& staging, Send send, Receive receive, Copy copy, Checksum checksum, Abort abort,
-    std::uint32_t terminal_layer = 48U) {
+    std::uint32_t terminal_layer) {
     struct Piece { std::size_t part; std::uint64_t offset; StateHeader header; };
     std::vector<Piece> pieces;
     std::uint64_t total = 0;

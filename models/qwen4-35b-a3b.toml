@@ -137,5 +137,15 @@ phase = "request"
 min_ready_requests = 2
 prefer = ["replica"]
 
+# Engine-read switches of the shared Qwen layer pipeline (two-node prefill + state handoff, strix-hip-decode-token
+# STRIX_QWEN_PF_PIPE=1 --rank 0|1); the pipeline takes the layer count and seam row of this contract.
+[multi_device.legacy_env]
+STRIX_QWEN_PF_PIPE = "forms.layers"
+STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut"
+STRIX_QWEN_PAIR_HALF_CUT = "forms.layers.cut"
+STRIX_PAIR_STAGE_MAP = "forms.layers.cut"
+STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows"
+STRIX_QWEN_PAIR_CHUNK_POLICY = "forms.layers.window_rows"
+
 [catalogue]
 engines = ["qwen", "qwen-rtx-moe"]

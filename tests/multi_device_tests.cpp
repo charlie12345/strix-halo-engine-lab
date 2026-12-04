@@ -428,7 +428,8 @@ void registered_models(const std::filesystem::path& root) {
                     "hy4-flash: the router's endpoints are concurrent requests");
         }
         // Whole-model engines that fit one node and declare only single + replica.
-        if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "nemotron-3.5-bolt-e4b") {
+        if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "qwen4-35b-a3b" ||
+            entry.name == "nemotron-3.5-bolt-e4b") {
             const std::string name = entry.name;
             // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
             // for every tier and phase.

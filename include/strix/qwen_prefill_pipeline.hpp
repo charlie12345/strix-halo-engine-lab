@@ -16,10 +16,11 @@ struct SeamGeometry {
     std::uint32_t hidden = 2560U;
     std::uint32_t hc_count = 4U;
     static constexpr SeamGeometry flash_next() noexcept { return {}; }
-    // Refuses a width the wire cannot carry (BF16 rows of whole 16-byte pieces, 1..8 streams).
+    // Refuses a width the wire cannot carry (BF16 rows of whole 16-byte pieces) and any stream count but the
+    // four-stream HC wire the seam pack/unpack kernels are written for.
     static SeamGeometry of(std::uint64_t hidden, std::uint64_t hc_count) {
-        if (hidden == 0U || hidden > 65536U || hidden % 8U != 0U || hc_count == 0U || hc_count > 8U)
-            throw std::invalid_argument("pair seam requires hidden %8 in 8..65536 and 1..8 HC streams");
+        if (hidden == 0U || hidden > 65536U || hidden % 8U != 0U || hc_count != 4U)
+            throw std::invalid_argument("pair seam requires hidden %8 in 8..65536 and four HC streams");
         return {static_cast<std::uint32_t>(hidden), static_cast<std::uint32_t>(hc_count)};
     }
     constexpr std::size_t hc_bytes() const noexcept { return std::size_t{hc_count} * hidden * sizeof(std::uint16_t); }

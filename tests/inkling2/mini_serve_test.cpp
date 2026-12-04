@@ -798,6 +798,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         policy.limit(true, slots, 2U) == slots,
                         "the physical pass must hold a window, and the logical budget prices its depth");
             }
+        }
         // FAST/TURBO keep the wide workspace protection and the explicit round
         // switch on the block route, for either drafter source.
         for (const auto hip : {false, true}) {
@@ -814,7 +815,6 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         "the round off arm leaves the singleton route");
             }
             set_env(block_switch, nullptr);
-        }
         }
         // A single request runs on the same loaded geometry as a busy cohort.
         constexpr unsigned slots = 8U, chunk = 128U, context = 4096U;

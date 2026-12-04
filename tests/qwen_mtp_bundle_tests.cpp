@@ -369,14 +369,14 @@ int main(int argc,char** argv) try {
         // A target without the batched verify window (Qwen4-35B-A3B) gets the same bundle minus the window options.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool window=false,chain=false,sha=false;
+        bool window=false,chain=false,pinned=false;
         for(const auto& argument:q4.argv) {
             window|=argument.starts_with("--mtp-window") || argument.starts_with("--mtp-target-window");
             chain|=argument=="--mtp-draft-chain";
-            sha|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
+            pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
         }
         // dropped: 8 valued window options (16 words), 4 window switches, and the draft vocabulary (2 words)
-        require(!window && chain && sha && q4.argv.size()+22U==built.argv.size(),
+        require(!window && chain && pinned && q4.argv.size()+22U==built.argv.size(),
             "the Qwen4 registry bundle drops exactly the window options");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});

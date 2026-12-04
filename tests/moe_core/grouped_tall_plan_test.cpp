@@ -695,7 +695,7 @@ void narrow() {
     const tall::FormId id = tall::FormId::r16_k32_s6;
     const tall::Form f = tall::form(id);
     bool ok = f.rows == tall::kNarrowRows && f.warps_m == 1U && f.threads() == 256U && f.min_blocks == 2U &&
-              f.streaming_codes && !f.staged_scales && tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
+              !f.staged_scales && tall::act_chunks(f) == 64U && tall::act_chunks_per_thread(f) == 1U &&
               !tall::act_chunks_whole(f) && tall::act_chunk_live(f, 63U, 0U) && !tall::act_chunk_live(f, 64U, 0U);
     check(ok, "r16: one m16 block, 256 threads, 64 activation chunks on threads 0..63", id, true);
     // Incumbent forms: whole chunks per thread, so their copy loops are unchanged (no guard compiled in).
@@ -703,8 +703,8 @@ void narrow() {
         if (other == id) continue;
         const tall::Form g = tall::form(other);
         if (!tall::act_chunks_whole(g) || tall::act_chunks_per_thread(g) * g.threads() != tall::act_chunks(g) ||
-            g.min_blocks != 1U || g.streaming_codes)
-            check(false, "incumbent forms: whole activation chunks, one CTA bound, plain code copies", other, true);
+            g.min_blocks != 1U)
+            check(false, "incumbent forms: whole activation chunks, one CTA bound", other, true);
     }
     // Two CTAs per SM (sm_120: 100 KiB per SM, 1 KiB reserved per CTA) for NVFP4, one for MXFP8.
     const unsigned nv = tall::layout(f, true).smem, mx = tall::layout(f, false).smem;

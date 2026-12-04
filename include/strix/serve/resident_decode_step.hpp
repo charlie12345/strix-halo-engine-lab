@@ -109,7 +109,9 @@ struct ResidentDecodeStepPlan {
                                        std::ostream* receipt = nullptr) const {
         if (!enabled) return source;
         const std::array bindings{
-            std::pair{settings.grouped_moe, moe ? (block_scaled() ? "0" : "all") : nullptr},
+            // MoE off (STRIX_RESIDENT_DECODE_STEP_MOE=0, the packed control) binds "0": no profile default or process
+            // switch (STRIX_CUDA_FAST_GROUPED_MOE) may turn the control grouped.
+            std::pair{settings.grouped_moe, moe && !block_scaled() ? "all" : "0"},
             std::pair{settings.block_scaled_moe, moe ? (block_scaled() ? "1" : "0") : nullptr},
             std::pair{settings.coda, block_scaled() ? "optimal21" : nullptr},
             std::pair{settings.head, head ? "w8a8" : nullptr},  // fixed W8A8 head in FAST and TURBO (shared served head policy)

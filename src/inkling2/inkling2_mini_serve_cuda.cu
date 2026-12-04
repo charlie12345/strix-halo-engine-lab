@@ -16,20 +16,14 @@ MiniServeCohort make_mini_cuda_cohort(const MiniServeOptions& opt) {
     const auto& arch = bound->visible.arch;
     const auto device = arch == "sm_120" || arch == "sm_121" ? lowprec::Device::sm_120 : lowprec::Device::unknown;
     opt.decode_step.require_native(device == lowprec::Device::sm_120);
-    const auto grouped = lowprec::grouped_decode_capability(lowprec::capabilities(device), opt.cuda_fixed_grouped_moe);
-    // Binding: the FAST profile default is HIP-only (shared resolver); an explicit setting keeps its CUDA route.
-    bool wide = opt.wide_grouped_moe;
-    // The resident step plan requests one fixed grouped image through the resolver, not through the raw setting.
-    if (wide && !opt.cuda_fixed_grouped_moe && envcfg::text("STRIX_INK_WIDE_GROUPED_MOE") == nullptr) {
-        const auto decision = serve::resolve_hip_grouped_moe({.profile_default = true, .backend = "cuda"});
-        serve::report_hip_moe_default(decision, serve::kHipWideGroupedSwitch, "fast-default",
-                                      profile::DeclineOrigin::backend, std::cerr);
-        wide = decision.grouped;
-    }
-    if (wide && grouped.min_rows == 0U)
-        throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires a CUDA SM120 device");
-    return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers,
-                                  wide ? grouped : lowprec::GroupedDecodeCapability{});
+    // Binding: the shared CUDA grouped rule (serve::ResidentArithmeticPolicy::bind_cuda_grouped_switch, also the command
+    // line). The FAST default declines to packed R1; the fixed image comes only from the resolution (`all`: explicit,
+    // the resident step plan, or STRIX_CUDA_FAST_GROUPED_MOE=1 through mini_bind_cuda_fixed_grouped).
+    const auto grouped = serve::ResidentArithmeticPolicy::from_env(opt.tier, false).bind_cuda_grouped_switch(
+        opt.wide_grouped_moe, opt.cuda_fixed_grouped_moe, envcfg::text(serve::kHipWideGroupedSwitch.data()),
+        !opt.grouped_decode_flag && !opt.route_prune && opt.integer_projection.decode_moe == MiniIntegerMode::off,
+        lowprec::capabilities(device), kMiniWideGroupedMoe, std::cerr);
+    return make_mini_device_cohort(opt, *bound, "CUDA", cold_layers, grouped);
 }
 
 } // namespace strix::inkling2

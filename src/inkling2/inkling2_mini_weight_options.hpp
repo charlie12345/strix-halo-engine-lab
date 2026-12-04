@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_decode_step.hpp"
 
 #include "strix/lowprec/tensor_projection.hpp"
@@ -1005,17 +1006,36 @@ inline profile::Resolution mini_bind_hip_startup_device(MiniWeightOptions& weigh
     return tier;
 }
 
+// CUDA FAST under STRIX_CUDA_FAST_GROUPED_MOE=1 (serve::ResidentArithmeticPolicy::bind_fixed_grouped_entry): the
+// resolution's grouped entry becomes `all` before strix-serve or the command line reads it, so both bind one image and
+// the receipts and the fingerprint name it. `route_ok`: no route prune, no integer MoE decode and no grouped decode
+// flag. Returns true when the entry holds the fixed image.
+inline bool mini_bind_cuda_fixed_grouped(profile::Resolution& tier, bool cuda, bool grouped_decode_flag,
+                                         std::ostream& out) {
+    if (!cuda) return false;
+    const bool route_ok = !grouped_decode_flag && !mini_route_prune(tier) &&
+                          mini_integer_selection(tier).decode_moe == MiniIntegerMode::off;
+    for (auto& entry : tier.entries)
+        if (entry.lever && entry.lever->name == kMiniWideGroupedMoe)
+            return serve::ResidentArithmeticPolicy::from_env(tier.profile, false).bind_fixed_grouped_entry(
+                &entry, route_ok, out);
+    return false;
+}
+
 // Keep serve-only choices out of the serial receipt. The decode gates consume
 // the same expert recipe as their served candidate, with a route tap. A native HIP command line keeps the
-// grouped MoE switch (1 or the FAST default): it binds the same shared resolver as strix-serve.
+// grouped MoE switch (1 or the FAST default): it binds the same shared resolver as strix-serve. `cuda_fixed_grouped`
+// (mini_bind_cuda_fixed_grouped): the command line keeps the fixed image strix-serve binds.
 inline void mini_cli_decline_served_route(profile::Resolution& tier, bool register_gate = false,
-                                          bool resident_step_gate = false, bool hip_grouped = false) {
+                                          bool resident_step_gate = false, bool hip_grouped = false,
+                                          bool cuda_fixed_grouped = false) {
     for (auto& entry : tier.entries) {
         if (!entry.lever || (entry.lever->name != kMiniServedCliRoute && entry.lever->name != kMiniWideGroupedMoe))
             continue;
         if (entry.lever->name == kMiniWideGroupedMoe &&
             ((register_gate && entry.value == "wmma") ||
-             (resident_step_gate && entry.value == lowprec::kCudaFixedGroupedBf16Value))) continue;
+             ((resident_step_gate || cuda_fixed_grouped) && entry.value == lowprec::kCudaFixedGroupedBf16Value)))
+            continue;
         if (entry.lever->name == kMiniWideGroupedMoe && hip_grouped && entry.value == "1") continue;
         if (entry.value == entry.lever->builtin && entry.requested.empty()) continue;
         if (entry.requested.empty()) entry.requested = entry.value;

@@ -552,6 +552,19 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
     window_require(matches == 1, "known window promoted tensor is not selected exactly once");
     return *selected;
 }
+// The batched HC rows kernels (hip_hyper_mix_launcher.hip rows_*) read an F32 injection only: a mixer whose selected
+// injection tensor is quantized (Q8_0 hc-q8-inject packs, Qwen4) stays on the single-row HC path inside the window.
+bool window_hyper_rows_injection_f32(const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
+    const ExecutionStep& step) {
+    for (const auto& item : access.accesses) if (item.step_id == step.id)
+        for (const auto candidate : item.tensor_indices) {
+            window_require(candidate < manifest.tensors.size(), "known window tensor access index is invalid");
+            const auto& tensor = manifest.tensors[candidate];
+            if ((tensor.name.find("hc_attn_inject.") != std::string::npos ||
+                 tensor.name.find("hc_ffn_inject.") != std::string::npos) && tensor.ggml_type != 0U) return false;
+        }
+    return true;
+}
 bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, RoutedUnionProfile profile) {
     bool eligible=true;
@@ -1021,7 +1034,8 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             output.mode[i]=KnownWindowStepMode::routed_expert_union;
             output.r2_variant[i]=routed_union_variant(output.logical_rows,*profile);
         }
-        if(request.rows_hyper_mix && hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(g,*binding.kernel_id)) {
+        if(request.rows_hyper_mix && hyper_mix_op(step.op) && binding.kernel_id && known_hyper_rows_id(g,*binding.kernel_id) &&
+           window_hyper_rows_injection_f32(manifest,tensor_access,step)) {
             output.mode[i]=KnownWindowStepMode::hyper_mix_rows;
             output.r2_variant[i]=hyper_rows_variant(output.logical_rows);
             output.logical_projection_weight_bytes_avoided+=known_hyper_projection_bytes(g,step.op)*(output.logical_rows-1U);

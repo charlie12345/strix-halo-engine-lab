@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/qwen_model_description.hpp"
 
 #include <cstdio>
@@ -38,7 +39,7 @@ inline void refuse_unless_described(const strix::ModelContract& baked, const str
 // contract, or any run with the switch set, prints one startup receipt line on stderr.
 inline strix::ModelContract resolve_described_model(const strix::gguf::FileInfo& info) {
     auto model = resolve_gguf_contract(info);
-    const char* admitted = std::getenv("STRIX_QWEN_DESCRIBED_MODELS");
+    const char* admitted = strix::envcfg::lookup_unrecorded("STRIX_QWEN_DESCRIBED_MODELS");
     if (const auto refusal = strix::admit_described_qwen_contract(model, admitted); !refusal.empty())
         throw std::invalid_argument(refusal);
     if (!model.is_qwen38_flash_next() || (admitted && *admitted))

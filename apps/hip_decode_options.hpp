@@ -4281,7 +4281,7 @@ inline Options parse_options(
     options.attention_kv_storage = options.kv.precision == strix::session::kv_precision::Precision::int8
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
     // One startup refusal for a bad value (the resolver never parses the environment).
-    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
+    options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;

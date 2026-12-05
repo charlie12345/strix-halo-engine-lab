@@ -98,15 +98,37 @@
         }
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
-            enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
+            const auto packed = [&](const auto& packed_tail) {
+                enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
 #if defined(__HIPCC__)
-                                  router,
+                                      router,
 #endif
-                                  prune, planned.combine_rows, planned.assignment_weights, tail,
-                                  {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
+                                      prune, planned.combine_rows, planned.assignment_weights, packed_tail,
+                                      {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
+            };
+#if defined(__HIPCC__)
+            // The R1 tail only on the route moe_tail_enabled admitted it for; else the caller's nodes run.
+            if constexpr (Tail::enabled) {
+                if (!packed_moe_tail()) {
+                    packed(moe_core::r1_tail::NoTail{});
+                    return;
+                }
+                if (moe_tail_done_) *moe_tail_done_ = true;
+            }
+#endif
+            packed(tail);
             return;
         }
+#if defined(__HIPCC__)
+        if constexpr (std::is_same_v<Tail, moe_core::grouped_microscaled::DownTail>) {
+            workspace.down_tail = &tail;
+            workspace.down_tail_done = moe_tail_done_;
+        } else if constexpr (Tail::enabled) {
+            throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
+        }
+#else
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
+#endif
 #if defined(__HIPCC__)
         if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
             planned.tile_capacity = tiles_;

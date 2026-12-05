@@ -1385,10 +1385,17 @@ public:
 #if defined(__HIPCC__)
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
-    [[nodiscard]] bool moe_tail_enabled() const noexcept {
-        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U && !wide_grouped_decode_.hip_fp16 &&
+    [[nodiscard]] bool packed_moe_tail() const noexcept {
+        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
+    }
+    // The grouped route (short-WMMA image down) takes the same tail as the per-panel epilogue of its down launch
+    // (moe_core::grouped_microscaled::launch_image_combine, STRIX_HIP_MOE_IMAGE_COMBINE); where that launch does not
+    // admit it, moe_tail runs the incumbent convolution and add after moe().
+    [[nodiscard]] bool moe_tail_enabled() const noexcept {
+        return moe_tail_ && chunk_rows_ == 1U &&
+               (packed_moe_tail() || moe_core::grouped_microscaled::image_combine_enabled());
     }
 
     // moe(), then convolve(moe stream) and add(residual, conv, sum, BF16 round) as one down-combine launch: the tail
@@ -1404,7 +1411,17 @@ public:
             mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), conv_output.data(),
             residual.data(), sum.data(), attn_core::kPreparedGqaPostConvolutionRound, true,
         };
+        bool done = false;
+        moe_tail_done_ = &done;
         moe_with(visit, input, moe_output, tail);
+        moe_tail_done_ = nullptr;
+        if (done) return;
+        // The incumbent nodes (MiniResidentDecoder convolve_add on the MoE stream: add(residual, conv), BF16 sum).
+        constexpr auto moe = MiniConvolutionStream::moe;
+        if (!try_convolve_add(visit, moe, MiniConstRows(moe_output), history, conv_output, residual, sum, false, true)) {
+            convolve(visit, moe, MiniConstRows(moe_output), history, conv_output);
+            add(residual, MiniConstRows(conv_output), sum, true);
+        }
     }
 
     // The attention mirror of moe_tail: one decode row whose output projection stores its rounded row and, in the same
@@ -1946,6 +1963,9 @@ private:
     // (STRIX_RESIDUAL_BANK_BATCH=0 keeps one readout per controller) and the MoE tail (STRIX_MOE_TAIL=0).
     bool bank_batch_ = mini_residual_bank_batch_switch();
     bool moe_tail_ = mini_moe_tail_switch();
+#if defined(__HIPCC__)
+    bool* moe_tail_done_ = nullptr;  // Set by moe_with when a launch consumed the MoE tail (moe_tail only).
+#endif
 #if defined(__HIPCC__)
     // attention_tail(): the switch, and the tail of the one attention call in flight (set only inside attention_tail).
     bool attention_tail_switch_ = env_flag_default_on("STRIX_ATTN_TAIL");

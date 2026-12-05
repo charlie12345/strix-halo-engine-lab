@@ -364,7 +364,7 @@ void materialize_sparse(Args a) {
 // materialize_sparse as the epilogue of the grouped BF16 router/top-k launch (route_wave_kernel.hpp
 // bf16_route_topk_hip, After hook): CTA b < image_chunks writes token-image chunk b before its projection; the
 // last-arrival CTA runs sparse_plan_block after the selection. Same expressions and stores as the separate launch.
-// Admission (host): enqueue_sparse's checks, no down arrivals to clear, the planner's failure word is the router's
+// Admission (host): enqueue_sparse's checks (down panel arrivals cleared by the same block), the planner's failure word is the router's
 // arrival ticket (the plan then writes its verdict there, as the separate launch did), and the CTA shape matches.
 template<unsigned Experts, unsigned TopK>
 struct SparsePlanAfterRoute {
@@ -376,12 +376,12 @@ struct SparsePlanAfterRoute {
     }
     __device__ void after() const {
         __syncthreads();  // the selecting wave's ids / weights / status stores, block scope
-        sparse_plan_block<Experts, TopK, false>(args);
+        sparse_plan_block<Experts, TopK, true>(args);  // clears sparse_panels words (none when 0)
     }
     static std::optional<SparsePlanAfterRoute> bind(const Args& a, const unsigned* arrivals, unsigned blocks,
                                                     unsigned threads) {
         if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a) ||
-            a.sparse_panels != 0U || a.out.failure != arrivals || threads != kThreads)
+            (a.sparse_panels != 0U && !a.sparse_arrivals) || a.out.failure != arrivals || threads != kThreads)
             return std::nullopt;
         unsigned chunks = 0U;
         if (a.sparse_token_input) {

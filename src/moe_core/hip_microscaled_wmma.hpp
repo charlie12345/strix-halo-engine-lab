@@ -735,10 +735,16 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
     // Depth 2 assumes K is a positive multiple of the K64 stage (project_decode's clamped tail loads).
     if (depth == 2U && (args.inputs < kRegisterDecodeStageK || args.inputs % kRegisterDecodeStageK != 0U))
         return hipErrorInvalidValue;
+    // A per-panel finish counts one CTA per (tile, panel): launch_short never asks it for the persistent grid.
+    constexpr bool has_finish = requires { Binding::template finish<waves * kWaveThreads>(args); };
     if (width != 0U) {
-        if (depth == 2U)
-            return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
-        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
+        if constexpr (has_finish) {
+            return hipErrorInvalidValue;
+        } else {
+            if (depth == 2U)
+                return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
+            return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
+        }
     }
     if (depth == 2U)
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);

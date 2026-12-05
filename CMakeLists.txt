@@ -1351,6 +1351,14 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-chunk-exact-combine-tests COMMAND strix-chunk-exact-combine-tests)
     set_tests_properties(strix-chunk-exact-combine-tests PROPERTIES LABELS "cpu;attn;oracle")
+    # Split-KV window block attention (src/attn_core/split_kv_window_decode.hpp): segment
+    # layout coverage and the partitioned host statement vs a direct softmax. hipcc -x hip adds the device cases.
+    add_executable(strix-split-kv-window-decode-tests tests/split_kv_window_decode_tests.cpp)
+    target_include_directories(strix-split-kv-window-decode-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(strix-split-kv-window-decode-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-split-kv-window-decode-tests)
+    add_test(NAME strix-split-kv-window-decode-tests COMMAND strix-split-kv-window-decode-tests)
+    set_tests_properties(strix-split-kv-window-decode-tests PROPERTIES LABELS "cpu;attn")
     # Staged selected-slot value chain (HIP body attention_value_draft_kernel): the block schedule's bits equal the
     # ascending fma chain for every count, depth and head group.
     add_executable(strix-staged-value-chain-tests tests/staged_value_chain_tests.cpp)

@@ -51,6 +51,7 @@
 
 #if defined(__HIPCC__)
 #include "attn_core/prepared_bf16_blocks.hpp"
+#include "attn_core/split_kv_window_decode.hpp"
 #include "core/hip_weight_uploader.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
@@ -327,9 +328,22 @@ template <bool RowWindow>
 hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
                             const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                             unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
-                            std::span<float> split_workspace) {
+                            std::span<float> split_workspace, std::span<float> window_workspace = {}) {
     namespace dense = attn_core::dense;
     using Policy = HipAttentionPolicy<RowWindow>;
+    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention (attn_core/split_kv_window_decode.hpp).
+    if (!window_workspace.empty() && attn_core::split_kv_window::admits(block.count, window, kGroup)) {
+        const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
+        if (device_anchor)
+            ring.store_indirect(block.keys, block.values, block.count, device_anchor, nullptr, failure, stream);
+        else
+            ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
+        if (const auto status = attn_core::split_kv_window::launch<Policy, RowWindow>(args, device_anchor,
+                window_workspace, stream); status != hipSuccess)
+            return status;
+        return attn_core::enqueue_validate_prepared_finite(block, kv_heads * kGroup, kv_heads, kHeadDim, 0U,
+                                                           failure, stream);
+    }
     if (!device_anchor && (split_workspace.empty() ||
         dense::block_key_split_plan(block.first_position, block.count, window, RowWindow).splits <= 1U))
         return dense::append_prepared_bf16<Policy, true>(kv_heads, window, 0U, block, view, failure, stream, {}, 1U);
@@ -352,17 +366,20 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
                    unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
-                   std::span<float> split_workspace = {}) {
+                   std::span<float> split_workspace = {}, std::span<float> window_workspace = {}) {
 #if defined(__HIPCC__)
     (void)heads;
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
-        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace)
-        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace);
+        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
+                                 window_workspace)
+        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
+                                  window_workspace);
     check(status, "attend DFlash block");
 #else
     (void)zeros;
+    (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
@@ -438,6 +455,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     check(status, "attend DFlash block lanes");
 #else
     (void)zeros;
+    (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions, caches),
@@ -776,6 +794,7 @@ private:
           gate_(block_rows() * c_.intermediate), up_(gate_.span().size()),
           delta_(block_rows() * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
           split_workspace_(split_workspace_size(c_, split)),
+          window_workspace_(window_workspace_size(c_, tier)),
           wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
           ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(proposal_rows() * vocab_out_),
@@ -1815,6 +1834,22 @@ private:
         return rings;
     }
 
+    // TURBO only, default off: records of the 3D split-KV window attention (attn_core/split_kv_window_decode.hpp).
+    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier) {
+#if defined(__HIPCC__)
+        namespace skw = attn_core::split_kv_window;
+        if (!envcfg::flag("STRIX_DRAFT_SPLITKV_WINDOW", false, EnvFlagMatch::exact)) return 0U;
+        if (tier != profile::Name::turbo)
+            throw std::invalid_argument("STRIX_DRAFT_SPLITKV_WINDOW=1 requires the TURBO profile");
+        if (!skw::admits(c.block, c.window, device_ops::kGroup)) return 0U;
+        return skw::workspace_floats(c.block, c.heads, c.head_dim);
+#else
+        (void)c;
+        (void)tier;
+        return 0U;
+#endif
+    }
+
     [[nodiscard]] static std::size_t split_workspace_size(const Config& c, BlockSplitQualification split) {
         namespace dense = attn_core::dense;
         if (!split.admits() || !envcfg::flag("STRIX_DFLASH_SPLIT_KV", true, EnvFlagMatch::exact)) return 0U;
@@ -2195,7 +2230,7 @@ private:
                 device_ops::attend(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window,
                                    position, c_.block, ring, q_.data() + q_offset, k_.data() + kv_offset,
                                    v_.data() + kv_offset, att_.data() + q_offset, zero_.data(), failure_.data(),
-                                   stream_, device_position, split_workspace_.span());
+                                   stream_, device_position, split_workspace_.span(), window_workspace_.span());
             }
         }
         device_ops::transform(std::size_t{R} * plan_.query_width, core::row_transforms::Bf16Round{att_.data()}, stream_,
@@ -3060,6 +3095,7 @@ private:
     device_ops::gpu::Buffer<std::uint16_t> zero_;
     device_ops::gpu::Buffer<unsigned> failure_;
     device_ops::gpu::Buffer<float> split_workspace_;
+    device_ops::gpu::Buffer<float> window_workspace_;
     device_ops::gpu::Buffer<float> wide_, fused_, ck_, cv_, logits_, top_values_;
     device_ops::gpu::Buffer<std::uint32_t> top_ids_;
     device_ops::gpu::Buffer<float> mid_values_;

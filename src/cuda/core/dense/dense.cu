@@ -152,6 +152,25 @@ __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 #undef STRIX_DENSE_STORE
 }
 
+// Pitched trait of the store kernel (score rows at a padded logit pitch): up to R <= 8 live rows read the head once,
+// every (output, row) on the same one-row dot_bf16 chain as the tile-4 batch below, so the stored bits are equal.
+template <int R>
+__global__ void __launch_bounds__(kWarpsPerBlock * 32)
+    dense_bf16_fp32_softcap_pitched(MultiArgs ma, const float* x, std::uint32_t in, std::uint32_t rows,
+                                    std::uint32_t pitch, float cap) {
+    constexpr auto F = WeightFormat::bf16;
+    constexpr int ORO = 1;
+    constexpr bool FUSED = false, RowGrid = false;
+    constexpr const void* w1 = nullptr;
+    constexpr const float* resid = nullptr;
+    const Bf16Store<Bf16Fp32Store::softcap> store{cap};
+#define STRIX_DENSE_OUTPUT_PITCH pitch
+#define STRIX_DENSE_STORE(value) store(value)
+#include "rows_body.inc"
+#undef STRIX_DENSE_STORE
+#undef STRIX_DENSE_OUTPUT_PITCH
+}
+
 // Score stripes reuse each BF16 weight load across four input rows and keep
 // the same FP32 dot and softcap as the separate rows. Padding is never written.
 constexpr int kSoftcapRowTile = 4;
@@ -425,6 +444,16 @@ cudaError_t dense_bf16_fp32_softcap_rows(const std::uint16_t* weights, const flo
     }
     if (reinterpret_cast<std::uintptr_t>(weights) % 16U != 0U || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U)
         return cudaErrorInvalidValue;
+    if (pitch != out && rows >= 2U && rows <= 8U && serve::head_pitched_rows_enabled()) {
+        // One head read for 2..8 pitched rows (verify windows up to depth 7): bits of the tile-4 batch below.
+        const auto geometry = device::decode_geometry::dense_fma(out);
+        const auto grid = geometry.grid<dim3>(), block = geometry.block<dim3>();
+        if (rows == 2U)
+            return launch_pdl(dense_bf16_fp32_softcap_pitched<2>, grid, block, stream, args, input, in, rows, pitch, cap);
+        if (rows <= 4U)
+            return launch_pdl(dense_bf16_fp32_softcap_pitched<4>, grid, block, stream, args, input, in, rows, pitch, cap);
+        return launch_pdl(dense_bf16_fp32_softcap_pitched<8>, grid, block, stream, args, input, in, rows, pitch, cap);
+    }
     if (const auto plan = device::decode_geometry::head_raster(out, rows); raster && plan.active()) {
         // Row tiles of one output block reuse its weight block from L2: keep the default cache policy (a hint only).
         args.stream_weights = false;

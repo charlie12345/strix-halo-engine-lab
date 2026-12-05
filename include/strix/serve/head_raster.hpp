@@ -25,6 +25,14 @@ inline constexpr std::string_view kHeadRasterIdentity = "dense-bf16-fp32-softcap
     return enabled;
 }
 
+// Pitched short rows (2..8 score rows at a padded logit pitch): one head read per pass instead of one per 4-row
+// tile, same one-row chain per (output, row), so bits are identical in every tier. Default ON;
+// STRIX_CUDA_HEAD_PITCHED_ROWS=0 restores the tile-4 batch for A/B.
+[[nodiscard]] inline bool head_pitched_rows_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_CUDA_HEAD_PITCHED_ROWS", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
 [[nodiscard]] inline std::string head_raster_receipt(bool on, unsigned rows_per_tile, unsigned min_rows) {
     std::string out = "strix-head-raster/v1 state=";
     out += on ? "on" : "off";

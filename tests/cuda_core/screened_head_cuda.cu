@@ -678,6 +678,25 @@ void raster_head_rows(std::mt19937& rng) {
             std::printf("%s raster head vocab=%u rows=%u (all pitch slots bitwise incl. unwritten padding)\n",
                         same ? "PASS" : "FAIL", vocab, rows);
         }
+    // Pitched short rows (2..8, STRIX_CUDA_HEAD_PITCHED_ROWS default on): one launch vs one single-row launch per
+    // row (the tile-4 batch at rows=1), every pitch slot bitwise incl. unwritten padding.
+    for (const unsigned vocab : {1062U, 1061U})
+        for (const unsigned rows : {2U, 3U, 4U, 5U, 7U, 8U}) {
+            const std::size_t bytes = std::size_t{rows} * pitch * sizeof(float);
+            CK(cudaMemsetAsync(tile4, 0x7f, bytes, stream));
+            CK(cudaMemsetAsync(raster, 0x7f, bytes, stream));
+            CK(cc::dense_bf16_fp32_softcap_rows(dw, dx, raster, width, vocab, rows, pitch, cap, stream, false));
+            for (unsigned r = 0U; r < rows; ++r)
+                CK(cc::dense_bf16_fp32_softcap_rows(dw, dx + std::size_t{r} * width, tile4 + std::size_t{r} * pitch,
+                                                    width, vocab, 1U, pitch, cap, stream, false));
+            CK(cudaStreamSynchronize(stream));
+            CK(cudaMemcpy(want.data(), tile4, bytes, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(got.data(), raster, bytes, cudaMemcpyDeviceToHost));
+            const bool same = std::memcmp(want.data(), got.data(), bytes) == 0;
+            if (!same) ++failures;
+            std::printf("%s pitched head vocab=%u rows=%u (one read vs per-row, bitwise)\n",
+                        same ? "PASS" : "FAIL", vocab, rows);
+        }
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(raster));
     CK(cudaFree(tile4));

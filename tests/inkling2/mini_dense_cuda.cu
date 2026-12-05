@@ -455,16 +455,20 @@ bool check_declared_operand(unsigned rows) {
     return ok;
 }
 
-// The resident attention group on BF16-exact rows: the one-plane operand (one MMA term) gives the three-plane bits on
-// the short rows kernel (rows <= 32) and the wide rows kernel (33..64), the decode routes of the resident prologue.
-// Row 0 holds -0, row 1 FP32 subnormals (subnormal partial sums), row 2 large magnitudes; the rest are random.
-bool check_one_plane_rows(unsigned rows) {
+// The resident attention groups on finite BF16-exact rows: the one-plane operand (one MMA term) gives the three-plane
+// bits on the short rows kernel (rows <= 32) and the wide rows kernel (33..64), the decode routes of the resident
+// prologue: the q/k/v group (K = hidden width) and the output projection (K = query width), unrounded and rounded.
+// Row 0 holds -0, row 1 FP32 subnormals (subnormal partial sums), row 2 large magnitudes; the rest are random. Above
+// 32 rows the wide kernel is also called directly (terms 1 against 3), so a silent fallback cannot hide it.
+bool check_one_plane_rows(unsigned rows, bool round_bf16, bool output_projection) {
     using strix::core::Bf16Operand;
     using strix::serve::ResidentDenseRows;
-    constexpr unsigned width = mini::kHiddenWidth;
-    constexpr std::array roles{Role::query, Role::relative, Role::sink, Role::output_gate, Role::key, Role::value};
+    const std::vector<Role> roles = output_projection
+        ? std::vector<Role>{Role::output}
+        : std::vector<Role>{Role::query, Role::relative, Role::sink, Role::output_gate, Role::key, Role::value};
+    const unsigned width = mini::mini_attention_projection_spec(roles.front()).input_width;
     Buffer<float> input(std::size_t{rows} * width);
-    std::uint32_t seed = 0x0B1E5EEDU;
+    std::uint32_t seed = 0x0B1E5EEDU ^ rows;
     const auto next = [&] { seed = 1664525U * seed + 1013904223U; return seed; };
     for (std::size_t i = 0; i < input.size; ++i) {
         const float unit = static_cast<float>(static_cast<int>(next() >> 8U) - 8388608) * 0x1p-23F;
@@ -475,16 +479,26 @@ bool check_one_plane_rows(unsigned rows) {
         input.data[i] = strix::attn::group_indexer::bf16_round(x);
     }
     std::vector<std::unique_ptr<Buffer<std::uint16_t>>> weights;
-    std::vector<std::unique_ptr<Buffer<float>>> three, one;
+    std::vector<std::unique_ptr<Buffer<float>>> three, one, wide3, wide1;
     std::vector<mini::MiniCudaDenseProjection> ref, test;
+    std::vector<cc::DenseWeight> dense;
+    std::vector<float*> wide3_out, wide1_out;
     for (const auto role : roles) {
-        const unsigned out = mini::mini_attention_projection_spec(role).output_width;
+        const auto spec = mini::mini_attention_projection_spec(role);
+        if (spec.input_width != width) return false;
+        const unsigned out = spec.output_width;
         weights.push_back(std::make_unique<Buffer<std::uint16_t>>(std::size_t{out} * width));
         fill_bf16_weights(*weights.back(), seed);
-        three.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * out, -1234.5F));
-        one.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * out, 4321.5F));
-        ref.push_back({weights.back()->data, out, three.back()->data, false});
-        test.push_back({weights.back()->data, out, one.back()->data, false});
+        const auto elements = std::size_t{rows} * out;
+        three.push_back(std::make_unique<Buffer<float>>(elements, -1234.5F));
+        one.push_back(std::make_unique<Buffer<float>>(elements, 4321.5F));
+        wide3.push_back(std::make_unique<Buffer<float>>(elements, -1234.5F));
+        wide1.push_back(std::make_unique<Buffer<float>>(elements, 4321.5F));
+        ref.push_back({weights.back()->data, out, three.back()->data, round_bf16});
+        test.push_back({weights.back()->data, out, one.back()->data, round_bf16});
+        dense.push_back({weights.back()->data, cc::WeightFormat::bf16, out, width});
+        wide3_out.push_back(wide3.back()->data);
+        wide1_out.push_back(wide1.back()->data);
     }
     const auto route = rows > cc::kMaxShortRows ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
     const strix::device::native::StreamOwner stream;
@@ -497,17 +511,32 @@ bool check_one_plane_rows(unsigned rows) {
     };
     run(ref, Bf16Operand::fp32);
     run(test, Bf16Operand::bf16_exact);
-    require(cudaStreamSynchronize(stream.get()));
-    std::size_t differ = 0, words = 0;
-    for (std::size_t p = 0; p < roles.size(); ++p) {
-        words += three[p]->size;
-        for (std::size_t i = 0; i < three[p]->size; ++i)
-            differ += std::memcmp(&three[p]->data[i], &one[p]->data[i], sizeof(float)) != 0;
+    const bool direct = rows > cc::kMaxShortRows;
+    if (direct) {
+        for (std::size_t first = 0; first < dense.size(); first += cc::kMaxBf16RowProjections) {
+            const auto n = static_cast<int>(std::min(cc::kMaxBf16RowProjections, dense.size() - first));
+            require(cc::dense_bf16_mma3_rows_wide(dense.data() + first, wide3_out.data() + first, n, input.data, rows,
+                                                  round_bf16, stream.get(), cc::Bf16WideRowsReuse::standard, 3));
+            require(cc::dense_bf16_mma3_rows_wide(dense.data() + first, wide1_out.data() + first, n, input.data, rows,
+                                                  round_bf16, stream.get(), cc::Bf16WideRowsReuse::standard, 1));
+        }
     }
-    std::cerr << "CUDA Mini one-plane rows: rows " << rows << " route " << static_cast<int>(route) << " words "
-              << words << " differ " << differ << '
-';
-    return differ == 0;
+    require(cudaStreamSynchronize(stream.get()));
+    const auto count_differ = [](const auto& a, const auto& b) {
+        std::size_t d = 0;
+        for (std::size_t p = 0; p < a.size(); ++p)
+            for (std::size_t i = 0; i < a[p]->size; ++i)
+                d += std::memcmp(&a[p]->data[i], &b[p]->data[i], sizeof(float)) != 0;
+        return d;
+    };
+    std::size_t words = 0;
+    for (const auto& buffer : three) words += buffer->size;
+    const auto differ = count_differ(three, one);
+    const auto wide_differ = direct ? count_differ(wide3, wide1) + count_differ(three, wide3) : 0U;
+    std::cerr << "CUDA Mini one-plane rows: rows " << rows << " K " << width << " round " << round_bf16 << " route "
+              << static_cast<int>(route) << " words " << words << " differ " << differ << " wide_direct " << direct
+              << " wide_differ " << wide_differ << '\n';
+    return differ == 0 && wide_differ == 0;
 }
 
 }  // namespace
@@ -878,8 +907,10 @@ int main(int argc, char** argv) {
         {"tall projection bits, 2048 rows", [] { return check_tall_attention_projection_bits(2048U); }},
         {"declared operand, 2048 rows", [] { return check_declared_operand(2048U); }},
         {"one-plane rows bits, 1..64 rows", [] {
-            for (const unsigned rows : {1U, 2U, 8U, 16U, 24U, 32U, 33U, 40U, 48U, 64U})
-                if (!check_one_plane_rows(rows)) return false;
+            for (const unsigned rows : {1U, 2U, 3U, 5U, 7U, 8U, 16U, 24U, 32U, 33U, 40U, 47U, 48U, 64U})
+                for (const bool round_bf16 : {false, true})
+                    for (const bool output_projection : {false, true})
+                        if (!check_one_plane_rows(rows, round_bf16, output_projection)) return false;
             return true;
         }},
         {"tall raw prepare, 2048 rows", [] { return check_tall_raw_prepare(2048U); }},

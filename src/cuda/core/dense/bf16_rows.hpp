@@ -240,7 +240,7 @@ inline cudaError_t enqueue_bf16_dense_rows(const float* input, unsigned input_wi
         }
     }
     cudaError_t status = cudaSuccess;
-    // The short and wide MMA rows kernels split the operand into the arithmetic's planes; a BF16-exact operand has one
+    // The short and wide MMA rows kernels split the operand into the arithmetic's planes; a finite BF16-exact operand has one
     // (its lower planes are zero, so the skipped MMAs only add zero: bitwise in tests/inkling2/mini_dense_cuda.cu).
     const DenseArith short_arithmetic = arithmetic == DenseArith::mma3 && terms == 1 ? DenseArith::mma1 : arithmetic;
     if (wide && !context && rows > kMaxShortRows && rows <= kMaxDecodeRows &&

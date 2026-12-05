@@ -890,7 +890,7 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s,
     }
     for (int j = c.n; j < kMmaMaxMulti; ++j) ma.tile_end[j] = tiles;
     if constexpr (Wide) {
-        // One term when the caller's operand is BF16-exact: its lower planes are zero, so the skipped MMAs add zero.
+        // One term when the caller's operand is finite and BF16-exact (the Bf16Operand contract): its lower planes are zero, so the skipped MMAs add zero.
         if (c.rows <= kMaxWideBf16Rows)
             return c.terms == 1 ? go<WeightFormat::bf16, 8, 1, false, RoundBf16>(c, ma, tiles, s)
                                 : go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);

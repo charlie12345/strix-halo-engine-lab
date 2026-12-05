@@ -400,7 +400,8 @@ int main() {
                 if (!explicit_tier && std::string_view(claim.preset) != "turbo-wide") continue;
                 const std::string tag = std::string(claim.preset) + "/" + claim.backend + "/" +
                                         profile::name(claim.tier) + (explicit_tier ? "" : "/tier-from-preset");
-                profile::Lookup lookup = lookup_of(Env{{"STRIX_SERVE_PRESET", claim.preset}});
+                const Env claim_env{{"STRIX_SERVE_PRESET", claim.preset}};
+                profile::Lookup lookup = lookup_of(claim_env);
                 std::optional<profile::Name> tier;
                 if (explicit_tier) tier = claim.tier;
                 kvp::Request kv;

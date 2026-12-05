@@ -1229,6 +1229,14 @@ bool wide_row_split() {
         k(values.make<float>(width * kv_width, 0.9F)), v(values.make<float>(width * kv_width, 0.8F)),
         bias(values.make<float>(width * heads * bias_extent, 0.5F)), sinks(values.make<float>(width * heads, 1.5F)),
         out(width * q_width), solo(width * q_width);
+    // Fused output gate on the row-split merge (contiguous step lanes): logits spanning the sigmoid range, a
+    // poisoned destination, and the separate gate kernel over the same attended rows as the bitwise reference.
+    std::vector<float> gate_host(std::size_t{width} * q_width);
+    for (std::size_t i = 0; i < gate_host.size(); ++i)
+        gate_host[i] = static_cast<float>(static_cast<int>((i * 2654435761U + 7301U) % 4001U) - 2000) * 0.006F;
+    const Device<float> gate_logits(gate_host);
+    Device<float> fused_gated(width * q_width), separate_gated(width * q_width);
+    bool used_gate = false, gate_ok = true;
     Device<unsigned> failure(std::vector<unsigned>{0U});
     constexpr auto partials = strix::attn::DecodeRowSplit::workspace_floats(64U,
         strix::attn::DecodeRowSplit::capacity(context), heads, dim);
@@ -1246,8 +1254,9 @@ bool wide_row_split() {
                 strix::kv::Form::bf16, stream.get(), failure.data(), {work, true}), "M512 paged row-split append");
         else
             check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, images, step, stream.get(),
-                cc::FlashPipe::pad2, failure.data(), cc::PreparedDecodeLanes::packed_queries, {.row_split = true}),
-                "M512 row-split append");
+                cc::FlashPipe::pad2, failure.data(), cc::PreparedDecodeLanes::packed_queries,
+                {.row_split = true, .gate_logits = gate_logits.data(), .gated_output = fused_gated.data()}, nullptr,
+                false, &used_gate), "M512 row-split append");
     };
     std::array<unsigned, slots> position{};
     for (unsigned slot = 0U; slot < slots; ++slot) position[slot] = slot % 2U ? 2039U + slot % 5U : 12U + slot % 7U;
@@ -1265,6 +1274,7 @@ bool wide_row_split() {
         const std::vector<unsigned> tokens(active, 7U);
         directory.upload_step(ex::make_cohort_window_step(windows, tokens, width, slots, context));
         check(cudaMemsetAsync(out.data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison M512 output");
+        check(cudaMemsetAsync(fused_gated.data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison gate");
         if (!graph.try_launch_resident(stream.get(), width, capture, width)) return false;
         unsigned row = 0U;
         for (const auto& window : windows) {
@@ -1294,6 +1304,16 @@ bool wide_row_split() {
             position[slot] += std::min(window.rows, 1U + slot % 2U);
         }
         gpu::synchronize(stream.get());
+        if constexpr (!Paged) {
+            separate_output_gate<<<width * q_width / 256U, 256U, 0, stream.get()>>>(out.data(), gate_logits.data(),
+                separate_gated.data(), std::size_t{width} * q_width);
+            check(cudaGetLastError(), "separate gate");
+            gpu::synchronize(stream.get());
+            const bool same = used_gate && same_bytes(fused_gated.download(), separate_gated.download());
+            std::printf("step-lanes fused-gate-row-split live=%u used=%u %s\n", live, unsigned{used_gate},
+                        same ? "PASS" : "FAIL");
+            gate_ok = gate_ok && same;
+        }
         const auto actual = out.download();
         const auto reference = solo.download();
         if (failure.download().front() != 0U ||
@@ -1302,7 +1322,7 @@ bool wide_row_split() {
             return false;
         ++turn;
     }
-    const bool pass = graph.instantiations() == 1U && graph.submissions().launches == 3U &&
+    const bool pass = gate_ok && graph.instantiations() == 1U && graph.submissions().launches == 3U &&
         same_bytes(keys.download(), solo_keys.download()) && same_bytes(vals.download(), solo_vals.download());
     std::printf("M512 vs M1 %s row-split attention and cache bytes %s, C64/C63/C40\n",
                 Paged ? "paged BF16 GQA" : "contiguous BF16", pass ? "PASS" : "FAIL");

@@ -402,7 +402,7 @@
                     step_attention_split_.launch()};
                 auto planning = step_attention_split_.planning(
                     replay->attention_requests, replay->attention_full_window, attended_bf16, row_split);
-                // STRIX_CUDA_ATTN_FUSED_GATE (default 0): the planned split merge also stores the output gate, element
+                // STRIX_CUDA_ATTN_FUSED_GATE (default 0): the split merge (planned or row split) also stores the output gate, element
                 // for element the separate gate kernel (EXACT); the output stage then skips that launch.
                 static const bool fused_gate = strix::envcfg::flag("STRIX_CUDA_ATTN_FUSED_GATE", false);
                 if (fused_gate) {
@@ -413,11 +413,14 @@
                     visit, packed, step_lanes, stream_, failure, cuda_decode_lanes_, planning, &direct_bf16, kv_write.written,
                     fused_gate ? &gate_fused : nullptr));
                 if (fused_gate) {
-                    static bool reported = false;
-                    if (!reported) {
+                    // Once for the first step and once more for the first fused step, so a first unsplit step is not
+                    // read as a no-op.
+                    static bool reported = false, reported_fused = false;
+                    if (!reported || (gate_fused && !reported_fused)) {
                         reported = true;
-                        std::fprintf(stderr, "inkling2 attention output gate: STRIX_CUDA_ATTN_FUSED_GATE=1 fused=%d (planned split merge)\n",
-                                     gate_fused ? 1 : 0);
+                        reported_fused = reported_fused || gate_fused;
+                        std::fprintf(stderr, "inkling2 attention output gate: STRIX_CUDA_ATTN_FUSED_GATE=1 fused=%d (%s merge)\n",
+                                     gate_fused ? 1 : 0, row_split ? "row-split" : "planned split");
                     }
                 }
                 return;

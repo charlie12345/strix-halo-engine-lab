@@ -50,7 +50,7 @@ struct PreparedBf16DecodePlanning {
     // tells the consumer which type was written.
     std::uint16_t* direct_bf16_output = nullptr;
     bool row_split = false;  // fixed per-position arithmetic, using step.split.workspace
-    // Optional output gate fused into the planned split merge (STRIX_CUDA_ATTN_FUSED_GATE): [row][head][D] FP32 gate
+    // Optional output gate fused into the split merge, planned (splits > 1) or row split (STRIX_CUDA_ATTN_FUSED_GATE): [row][head][D] FP32 gate
     // logits and gated destination. The merge also stores gate(attended, logits) with the bits of the separate gate
     // kernel; honoured only when that merge stores every row (the used_gate receipt tells the consumer).
     const float* gate_logits = nullptr;

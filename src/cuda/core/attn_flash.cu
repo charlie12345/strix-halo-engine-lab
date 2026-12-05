@@ -2092,19 +2092,30 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
         direct_bf16_output ? direct_bf16_output + std::size_t{tile.first_row} * d.heads * d.head_dim : nullptr);
 }
 
+// STRIX_CUDA_ATTN_FUSED_GATE: a split merge (planned or row split) may also store the output gate of every row it
+// covers, element for element the separate gate kernel (core::row_transforms::Bf16SigmoidProduct over the attended
+// FP32 rows, read back from the value this thread just stored), so the gated rows keep their bits. Gate = false is
+// the incumbent merge instance.
+struct FusedOutputGate {
+    const float* logits = nullptr;
+    float* gated = nullptr;
+    __device__ void store(const float* attended, std::size_t element) const {
+        gated[element] = ::strix::core::row_transforms::Bf16SigmoidProduct::value(attended, logits, element);
+    }
+};
+
+template <bool Gate>
 __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                         state::LaneView lanes, const float* workspace, unsigned partial_rows,
-                                        bool one_full_window, const float* gate_logits, float* gated) {
-    using ::strix::core::row_transforms::Bf16SigmoidProduct;
+                                        bool one_full_window, FusedOutputGate gate) {
     (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
-    const auto query = std::size_t{row} * d.heads + head;
-    const auto element = query * d.head_dim + component;
     if (!state::lane_writes(lanes, row)) {  // already cleared by the cache store
         // The fused output gate covers every row as the separate gate does: here it reads the cleared value.
-        if (gate_logits) gated[element] = Bf16SigmoidProduct::value(images.out, gate_logits, element);
+        if constexpr (Gate) gate.store(images.out, (std::size_t{row} * d.heads + head) * d.head_dim + component);
         return;
     }
+    const auto query = std::size_t{row} * d.heads + head;
     const unsigned stride = d.head_dim + 2U;
     const unsigned partial_row = one_full_window ? row : static_cast<unsigned>(workspace[lanes.lanes + row]);
     const auto* record = workspace + 2U * lanes.lanes + (std::size_t{partial_row} * d.heads + head) * stride;
@@ -2112,10 +2123,9 @@ __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages
                                                     static_cast<unsigned>(workspace[row])};
     constexpr float log2e = 1.4426950408889634f;
     const float sink = images.sinks ? images.sinks[query] * log2e : attn_core::mask::excluded_score;
-    images.out[element] = attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
-    // STRIX_CUDA_ATTN_FUSED_GATE: the output gate of the stored row, element for element the separate gate kernel
-    // (core::row_transforms::Bf16SigmoidProduct over the attended rows), so the gated rows keep their bits.
-    if (gate_logits) gated[element] = Bf16SigmoidProduct::value(images.out, gate_logits, element);
+    images.out[query * d.head_dim + component] =
+        attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+    if constexpr (Gate) gate.store(images.out, query * d.head_dim + component);
 }
 
 // The shared tile planner is host/device, so its continuation must be too.
@@ -2311,15 +2321,21 @@ flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf
     }
 }
 
-template <class Lanes>
+template <class Lanes, bool Gate = false>
 __global__ void merge_row_split_decode_tiles(AttentionDims d, unsigned window, PreparedBf16LaneImages images,
                                              Lanes lanes, unsigned first, unsigned width, const float* workspace,
-                                             bool overlap) {
+                                             FusedOutputGate gate, bool overlap) {
     resident_tail::enter_if(overlap);
+    // A failure exit would leave gated rows unwritten: the gate rides only on lanes without a failure word.
+    static_assert(!Gate || !requires { lanes.failure; });
     if constexpr (requires { lanes.failure; })
         if (*lanes.failure != 0U) return;
     const unsigned row = first + blockIdx.y, head = blockIdx.x, component = threadIdx.x;
-    if (!lanes.writes(row)) return;
+    if (!lanes.writes(row)) {
+        if constexpr (Gate)  // the cleared row, as the separate gate reads it
+            gate.store(images.out, (std::size_t{lanes.image_row(row)} * d.heads + head) * d.head_dim + component);
+        return;
+    }
     const unsigned stride = d.head_dim + 2U;
     const auto query = std::size_t{lanes.image_row(row)} * d.heads + head;
     const auto* record = workspace + (std::size_t{blockIdx.y} * d.heads + head) * stride;
@@ -2329,6 +2345,7 @@ __global__ void merge_row_split_decode_tiles(AttentionDims d, unsigned window, P
     const float sink = images.sinks ? images.sinks[query] * log2e : attn_core::mask::excluded_score;
     images.out[query * d.head_dim + component] =
         attn_core::dense::merge_block_split_component<BlockSplitMath, true>(records, component, sink);
+    if constexpr (Gate) gate.store(images.out, query * d.head_dim + component);
 }
 
 bool decode_plan_receipt_enabled() {
@@ -2413,9 +2430,14 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
     const auto status = resident_tail::launch_step(kernel, dim3(d.kv_heads, plan.tiles, plan.splits), 128U, bytes,
         stream, d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
     if (status != cudaSuccess || plan.splits == 1U) return status;
-    return launch_pdl(merge_planned_step_tiles, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
+    const FusedOutputGate gate{planning.gate_logits, planning.gated_output};
+    if (gate.logits)
+        return launch_pdl(merge_planned_step_tiles<true>, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
+                          d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
+                          planning.one_full_window, gate);
+    return launch_pdl(merge_planned_step_tiles<false>, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
                       d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
-                      planning.one_full_window, planning.gate_logits, planning.gated_output);
+                      planning.one_full_window, gate);
 }
 
 template <int KeyBlock>
@@ -2689,10 +2711,23 @@ std::pair<unsigned, unsigned> row_split_residency() {
     return resident;
 }
 
+// The row-split merge, with the fused output gate when the producer asked for it (never on lanes with a failure word).
+template <class Lanes>
+cudaError_t launch_row_split_merge(const AttentionDims& d, unsigned window, const PreparedBf16LaneImages& images,
+    Lanes lanes, unsigned first, unsigned width, float* records, FusedOutputGate gate, cudaStream_t stream) {
+    const dim3 grid(d.heads, width);
+    if (!gate.logits)
+        return resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, grid, d.head_dim, 0, stream, d, window,
+                                          images, lanes, first, width, records, gate);
+    if constexpr (requires { lanes.failure; }) return cudaErrorInvalidValue;
+    else return resident_tail::launch_step(merge_row_split_decode_tiles<Lanes, true>, grid, d.head_dim, 0, stream, d,
+                                           window, images, lanes, first, width, records, gate);
+}
+
 template <class LY, class Lanes>
 cudaError_t launch_compact_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& images, Lanes lanes, unsigned count, unsigned slice, float* records,
-    unsigned split_bound, bool pack, cudaStream_t stream) {
+    unsigned split_bound, bool pack, cudaStream_t stream, FusedOutputGate gate) {
     constexpr auto kernel = flash_row_split_decode_work<LY, Lanes>;
     constexpr auto bytes = smem_bytes<LY>();
     // CTAs per KV head from the device only (SMs x resident CTAs): never from live rows' arithmetic.
@@ -2705,10 +2740,8 @@ cudaError_t launch_compact_row_split(const AttentionDims& d, const PreparedBf16F
         if (const auto status = resident_tail::launch_step(kernel, dim3(d.kv_heads, ctas),
                 row_split_work_threads, bytes, stream, d, shape, images, lanes, first, width, split_bound, pack,
                 records); status != cudaSuccess) return status;
-        if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
-                d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, records);
+        if (const auto status = launch_row_split_merge(d, shape.window, images, lanes, first, width, records, gate, stream);
             status != cudaSuccess) return status;
-        first += width;
     }
     return cudaSuccess;
 }
@@ -2716,7 +2749,7 @@ cudaError_t launch_compact_row_split(const AttentionDims& d, const PreparedBf16F
 template <class Lanes>
 cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& images, Lanes lanes, unsigned count, std::span<float> workspace,
-    unsigned split_bound, bool pack, cudaStream_t stream) {
+    unsigned split_bound, bool pack, cudaStream_t stream, FusedOutputGate gate = {}) {
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
     pack = pack && packed_decode_lanes();
@@ -2753,9 +2786,9 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
                     }
                     if (deeper)
                         return launch_compact_row_split<Pipelined>(d, shape, images, lanes, count, slice,
-                            workspace.data(), split_bound, pack, stream);
+                            workspace.data(), split_bound, pack, stream, gate);
                     return launch_compact_row_split<Baseline>(d, shape, images, lanes, count, slice,
-                        workspace.data(), split_bound, pack, stream);
+                        workspace.data(), split_bound, pack, stream, gate);
                 }
                 if (status != cudaErrorInvalidValue) return status;
                 // The device cannot opt in to this much shared memory. No work has been enqueued.
@@ -2765,7 +2798,7 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
         if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Baseline, Lanes>);
             status != cudaSuccess) return status;
         return launch_compact_row_split<Baseline>(d, shape, images, lanes, count, slice,
-            workspace.data(), split_bound, pack, stream);
+            workspace.data(), split_bound, pack, stream, gate);
     }
     if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_tiles<Lanes>); status != cudaSuccess)
         return status;
@@ -2774,9 +2807,8 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
         if (const auto status = resident_tail::launch_step(flash_row_split_decode_tiles<Lanes>,
                 dim3(d.kv_heads, width, split_bound), 128U, bytes, stream, d, shape, images, lanes, first, width, pack,
                 workspace.data()); status != cudaSuccess) return status;
-        if (const auto status = resident_tail::launch_step(merge_row_split_decode_tiles<Lanes>, dim3(d.heads, width),
-                d.head_dim, 0, stream, d, shape.window, images, lanes, first, width, workspace.data());
-            status != cudaSuccess) return status;
+        if (const auto status = launch_row_split_merge(d, shape.window, images, lanes, first, width, workspace.data(),
+                                                       gate, stream); status != cudaSuccess) return status;
         first += width;
     }
     return cudaSuccess;
@@ -2784,9 +2816,10 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
 
 cudaError_t lanes_detail::launch_prepared_bf16_row_split(const AttentionDims& d, const PreparedBf16Flash& shape,
     const PreparedBf16LaneImages& images, RowSplitLanes lanes, std::span<float> workspace,
-    unsigned split_bound, bool pack, cudaStream_t stream) {
+    unsigned split_bound, bool pack, cudaStream_t stream, const float* gate_logits, float* gated_output) {
     const unsigned count = lanes.indirect() ? lanes.step.lanes.lanes : lanes.eager.count;
-    const auto status = launch_canonical_row_split(d, shape, images, lanes, count, workspace, split_bound, pack, stream);
+    const auto status = launch_canonical_row_split(d, shape, images, lanes, count, workspace, split_bound, pack, stream,
+                                                   {gate_logits, gated_output});
     if (status != cudaSuccess || !decode_plan_receipt_enabled()) return status;
     receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack && packed_decode_lanes());
     return cudaGetLastError();

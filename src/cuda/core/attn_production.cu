@@ -1353,8 +1353,9 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
     if (!used_bf16_output || plan.matrix_rows == 0U || plan.splits != 1U ||
         reinterpret_cast<std::uintptr_t>(planning.direct_bf16_output) % alignof(std::uint32_t) != 0U)
         planning.direct_bf16_output = nullptr;
-    // The output gate rides only on the planned split merge (one merge launch stores every row).
-    if (!used_gate || planning.row_split || plan.matrix_rows == 0U || plan.splits <= 1U || !planning.gate_logits ||
+    // The output gate rides on a split merge that stores every row: the row-split merge (always runs) or the planned
+    // split merge (splits > 1).
+    if (!used_gate || (!planning.row_split && (plan.matrix_rows == 0U || plan.splits <= 1U)) || !planning.gate_logits ||
         !planning.gated_output || planning.gated_output == images.out) {
         planning.gate_logits = nullptr;
         planning.gated_output = nullptr;
@@ -1369,7 +1370,8 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
         kv_written ? cudaSuccess : resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
     if (status == cudaSuccess) {
         status = planning.row_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
-                {.step = lanes}, lanes.split.workspace, split_bound, layout == PreparedDecodeLanes::packed_queries, stream)
+                {.step = lanes}, lanes.split.workspace, split_bound, layout == PreparedDecodeLanes::packed_queries, stream,
+                planning.gate_logits, planning.gated_output)
             : lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
     }
     if (status != cudaSuccess) return status;

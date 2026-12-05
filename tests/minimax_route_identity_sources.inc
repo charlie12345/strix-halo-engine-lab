@@ -348,7 +348,7 @@
 {"src/moe_core/qwen_k_weight_decode.inc", 0xf49ccca6c9854029ULL},
 {"src/moe_core/r1_route.hpp", 0xdeeb6fc69b6df138ULL},
 {"src/moe_core/r1_tail.hpp", 0x9055496ce35bb0acULL},
-{"src/moe_core/reference.hpp", 0x17b5618c71907472ULL},
+{"src/moe_core/reference.hpp", 0xa461f2c508545b2cULL},
 {"src/moe_core/route.hpp", 0x0b55b388453c72d3ULL},
 {"src/moe_core/route_plan_r1.hpp", 0x28151dddf57f410fULL},
 {"src/moe_core/route_project_kernel.hpp", 0x7133c34963c8a745ULL},

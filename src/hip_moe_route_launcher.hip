@@ -407,29 +407,52 @@ __global__ void parallel_moe_route_logits_kernel(
         workspace[static_cast<std::uint64_t>(row) * expert_count + expert_base + lane] = sum;
 }
 
+// Staged router geometries (include/strix/wave_router_contract.hpp): calls body.template operator()<I>() for the first
+// geometry I admitted by Regime whose Steps equals steps; false when none (the caller keeps its form). Only admitted
+// geometries are instantiated, each from its descriptor constants.
+template <bool StagedRouterGeometry::*Regime, std::size_t I = 0, class Body>
+bool dispatch_staged_router_geometry(std::uint32_t steps, Body&& body) {
+    if constexpr (I == std::size(staged_router_geometries)) {
+        return false;
+    } else {
+        constexpr StagedRouterGeometry geometry = staged_router_geometries[I];
+        if constexpr (geometry.*Regime)
+            if (steps == geometry.steps()) {
+                body.template operator()<I>();
+                return true;
+            }
+        return dispatch_staged_router_geometry<Regime, I + 1>(steps, body);
+    }
+}
+
 // Full-row staging changes data movement only. One lane in each of two
 // waves retains the exact ascending fused accumulation chain used above.
-template <typename Activation>
+// Hidden / Experts: an admitted pair_logits geometry (staged_router_logits_eligible); the block stages the activation
+// row and the rows of staged_router_pair_experts experts, items float4 coefficient loads per thread.
+template <typename Activation, std::uint32_t Hidden, std::uint32_t Experts>
 __global__ void staged_moe_route_logits_kernel(const Activation* hidden, const void* weights,
     float* workspace) {
-    constexpr std::uint32_t width = 2560;
-    constexpr std::uint32_t experts = 512;
-    constexpr std::uint32_t threads = 256;
+    constexpr std::uint32_t width = Hidden;
+    constexpr std::uint32_t experts = Experts;
+    constexpr std::uint32_t threads = staged_router_pair_threads;
+    constexpr std::uint32_t pair = staged_router_pair_experts;
+    constexpr std::uint32_t items = pair * width / 4U / threads;
+    static_assert(pair == 2U && pair * width / 4U % threads == 0U && experts % pair == 0U);
     const auto row = static_cast<std::uint32_t>(blockIdx.y);
     const auto lane = static_cast<std::uint32_t>(threadIdx.x);
-    const auto expert = static_cast<std::uint32_t>(blockIdx.x) * 2U;
+    const auto expert = static_cast<std::uint32_t>(blockIdx.x) * pair;
     __shared__ float input[width];
-    __shared__ float coefficients[2][width];
+    __shared__ float coefficients[pair][width];
     for (std::uint32_t feature = lane; feature < width; feature += threads)
         input[feature] = load_activation(hidden, static_cast<std::uint64_t>(row) * width + feature);
     // Eligibility proves every row starts at a real 16-byte-aligned address.
     const auto* packed = reinterpret_cast<const float4*>(weights);
-    float4 values[5];
+    float4 values[items];
     #pragma unroll
-    for (std::uint32_t item = 0; item < 5; ++item)
+    for (std::uint32_t item = 0; item < items; ++item)
         values[item] = packed[(static_cast<std::uint64_t>(expert) * width) / 4U + lane + item * threads];
     #pragma unroll
-    for (std::uint32_t item = 0; item < 5; ++item) {
+    for (std::uint32_t item = 0; item < items; ++item) {
         const auto flat = lane + item * threads;
         const auto group = flat / (width / 4U);
         const auto feature = (flat % (width / 4U)) * 4U;
@@ -1343,7 +1366,7 @@ ExecutionBufferAddress prepare_parallel_router_workspace(
 // The parallel form waits one DRAM round trip per 256-feature tile (41 us per 2560 x 512 F32 router in the Qwen
 // Flash decode trace); the staged form keeps 64 KB per block in flight. bf16: the registered BF16 copy of
 // BF16-exact F32 weights (half the bytes, the loaders widen them before LDS), else nullptr. STRIX_ROUTER_STAGED=0: off;
-// STRIX_ROUTER_STAGED_STEPS16=0: hidden 2048 keeps the parallel form.
+// STRIX_ROUTER_STAGED_STEPS16=0: a one_row_opt_out geometry (Qwen4-35B-A3B) keeps the parallel form.
 // Returns false when not eligible (the caller keeps its form).
 template <typename Activation>
 bool launch_staged_router_one_row(const void* hidden, const float* f32, const void* bf16,
@@ -1360,20 +1383,17 @@ bool launch_staged_router_one_row(const void* hidden, const float* f32, const vo
     args.workspace[0] = workspace;
     constexpr std::uint32_t experts = 16U, loaders = 8U;
     const dim3 grid((expert_count + experts - 1U) / experts), block(32U * (staged_router_chain_waves<1U>() + loaders));
-    // Steps is the trait of the one staged kernel (20 x 128 = 2560, 16 x 128 = 2048 features); same chain order.
-    if (steps == 20U && bf16)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, true, experts, true>),
-            grid, block, 0, stream, args, bf16, expert_count);
-    else if (steps == 20U)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 20U, loaders, false, experts, true>),
-            grid, block, 0, stream, args, f32, expert_count);
-    else if (bf16)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 16U, loaders, true, experts, true>),
-            grid, block, 0, stream, args, bf16, expert_count);
-    else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, 16U, loaders, false, experts, true>),
-            grid, block, 0, stream, args, f32, expert_count);
-    return true;
+    // Steps is the trait of the one staged kernel, hidden / 128 of a one_row geometry (Qwen3.8 Flash Next 20, Qwen4-35B-A3B
+    // 16); same chain order.
+    return dispatch_staged_router_geometry<&StagedRouterGeometry::one_row>(steps, [&]<std::size_t G>() {
+        constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
+        if (bf16)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, true, experts, true>),
+                grid, block, 0, stream, args, bf16, expert_count);
+        else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, 1U, Steps, loaders, false, experts, true>),
+                grid, block, 0, stream, args, f32, expert_count);
+    });
 }
 
 template <typename Activation, RouterWeightKind WeightKind>
@@ -1397,10 +1417,14 @@ void launch_typed(
             config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), hip_execution_stream());
     if (one_row) {
     } else if (staged) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_moe_route_logits_kernel<Activation>),
-            dim3(256U, context.logical_rows), dim3(256U), 0, hip_execution_stream(),
-            reinterpret_cast<const Activation*>(hidden.address), reinterpret_cast<const void*>(weight.address),
-            reinterpret_cast<float*>(workspace.address));
+        // The pair_logits geometry of this width (eligibility matched its hidden size and expert count).
+        dispatch_staged_router_geometry<&StagedRouterGeometry::pair_logits>(config.hidden_size / staged_router_chunk, [&]<std::size_t G>() {
+            constexpr RouterGeometry g = staged_router_geometries[G].geometry;
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_moe_route_logits_kernel<Activation, g.hidden, g.experts>),
+                dim3(g.experts / staged_router_pair_experts, context.logical_rows), dim3(staged_router_pair_threads), 0,
+                hip_execution_stream(), reinterpret_cast<const Activation*>(hidden.address),
+                reinterpret_cast<const void*>(weight.address), reinterpret_cast<float*>(workspace.address));
+        });
     } else if (half) {
         // Registered BF16 copy of BF16-exact F32 weights: load_weight<bf16> yields the same coefficients.
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<Activation, RouterWeightKind::bf16>),
@@ -1852,22 +1876,26 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
         const bool half = bf16 && bf16->kind == q6p::Kind::bf16 && bf16->rows == config.expert_count &&
             bf16->cols == config.hidden_size;
         const auto lanes = [&]<std::uint32_t R>() {
+            // Steps of a rows geometry of this width (staged_router_rows_steps), else the lanes form below.
+            const auto rows_steps = staged ? staged_router_rows_steps(config.hidden_size) : 0U;
+            const bool staged_rows = dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(rows_steps, [&]<std::size_t G>() {
+            constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
             // Twice as many independent blocks for the 512-expert single-session router.
             // Each (row, expert) retains the ascending fused chain and the same loader ring depth.
             static const bool small = strix::envcfg::flag("STRIX_QKERN_ROUTER8", false);
-            if (small && staged && config.hidden_size == 20U * 128U) {
+            if (small) {
                 constexpr unsigned experts = 8U, loaders = 4U;
                 const auto grid8 = dim3((config.expert_count + experts - 1U) / experts);
                 const auto threads8 = dim3(32U * (staged_router_chain_waves<R, experts>() + loaders));
                 if (half)
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders, true, experts>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, true, experts>),
                         grid8, threads8, 0, stream, p.args, bf16->base, config.expert_count);
                 else
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders, false, experts>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, false, experts>),
                         grid8, threads8, 0, stream, p.args, f32, config.expert_count);
                 return;
             }
-            if (staged && config.hidden_size == 20U * 128U) {
+            {
                 // 16 experts per block: R / 2 chain waves and 8 loader waves keeping 8 chunks in flight.
                 constexpr std::uint32_t experts = 16U, loaders = 8U;
                 // STRIX_ROUTER_STAGE_ACT=1: one-row launches; =2: also the 2- and 4-row window launches (in-situ test).
@@ -1878,36 +1906,38 @@ void launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
                 static const bool chunk256 = strix::envcfg::flag("STRIX_ROUTER_CHUNK256", false);
                 if constexpr (R == 1U) if (stage_act && chunk256) {   // fixture: the staged forms win at one row only
                     if (half)
-                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 10U, loaders, true, experts, true, 256U>),
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps * staged_router_chunk / 256U, loaders, true, experts, true, 256U>),
                             dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                             0, stream, p.args, bf16->base, config.expert_count);
                     else
-                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 10U, loaders, false, experts, true, 256U>),
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps * staged_router_chunk / 256U, loaders, false, experts, true, 256U>),
                             dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                             0, stream, p.args, f32, config.expert_count);
                     return;
                 }
                 if constexpr (R <= 4U && (sizeof(Activation) == 2U || R <= 2U)) if (stage_act) {
                     if (half)
-                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders, true, experts, true>),
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, true, experts, true>),
                             dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                             0, stream, p.args, bf16->base, config.expert_count);
                     else
-                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders, false, experts, true>),
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, false, experts, true>),
                             dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                             0, stream, p.args, f32, config.expert_count);
                     return;
                 }
                 if (half)
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders, true>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders, true>),
                         dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                         0, stream, p.args, bf16->base, config.expert_count);
                 else
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, 20U, loaders>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<Activation, R, Steps, loaders>),
                         dim3((config.expert_count + experts - 1U) / experts), dim3(32U * (staged_router_chain_waves<R>() + loaders)),
                         0, stream, p.args, f32, config.expert_count);
                 return;
             }
+            });
+            if (staged_rows) return;
             if (half && chunk == 128U && config.hidden_size % 128U == 0U)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lanes_rows_moe_route_logits_kernel<Activation, R, 128U, RouterRowsArgs, true>),
                     blocks(R), dim3(256U), 0, stream, p.args, bf16->base, config.hidden_size, config.expert_count);
@@ -2277,7 +2307,7 @@ void register_hip_moe_route_kernel_variant(
     variant.resources.workgroup_threads =
         kThreads;
     variant.resources.lds_bytes =
-        config.staged_logits ? staged_router_logits_lds_bytes :
+        config.staged_logits ? staged_router_logits_lds_bytes(config.hidden_size, config.expert_count) :
         config.parallel_projection ? kRouterDeclaredLdsBytes :
         (kMaxExperts + kThreads) * sizeof(float);
     variant.numerics.input_precision =
@@ -2429,28 +2459,32 @@ void launch_hip_mtp_route(const MtpNativeContext& c,void* stream) {
             dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,
             reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const std::uint16_t*>(hidden0),
             bf16->base,h,e,workspace);
-    } else if(staged && h==20U*128U && hidden0%16U==0U && c.tensors->router.runtime->address%16U==0U) {
-        RouterRowsArgs args{};args.hidden[0]=reinterpret_cast<const void*>(hidden0);args.workspace[0]=workspace;
-        static const bool stage_act=strix::envcfg::flag("STRIX_ROUTER_STAGE_ACT", true);   // default ON
-        static const bool chunk256=strix::envcfg::flag("STRIX_ROUTER_CHUNK256", false);
-        // STRIX_ROUTER_LOADERS16=1 (with STAGE_ACT=1): 16 loader waves, ring depth 16 (4 MiB lookahead).
-        static const bool loaders16=strix::envcfg::flag("STRIX_ROUTER_LOADERS16", false);
-        if(stage_act&&loaders16)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,20U,16U,false,16U,true>),dim3((e+15U)/16U),
-            dim3(32U*(staged_router_chain_waves<1U>()+16U)),0,reinterpret_cast<hipStream_t>(stream),args,
-            reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
-        else if(stage_act&&chunk256)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,10U,8U,false,16U,true,256U>),dim3((e+15U)/16U),
-            dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
-            reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
-        else if(stage_act)
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,20U,8U,false,16U,true>),dim3((e+15U)/16U),
-            dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
-            reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
-        else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,20U,8U>),dim3((e+15U)/16U),
-            dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
-            reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
+    } else if(staged && hidden0%16U==0U && c.tensors->router.runtime->address%16U==0U &&
+        // Steps of a rows geometry of this width (staged_router_rows_steps); none: the parallel form below.
+        dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(h), [&]<std::size_t G>() {
+        constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
+            RouterRowsArgs args{};args.hidden[0]=reinterpret_cast<const void*>(hidden0);args.workspace[0]=workspace;
+            static const bool stage_act=strix::envcfg::flag("STRIX_ROUTER_STAGE_ACT", true);   // default ON
+            static const bool chunk256=strix::envcfg::flag("STRIX_ROUTER_CHUNK256", false);
+            // STRIX_ROUTER_LOADERS16=1 (with STAGE_ACT=1): 16 loader waves, ring depth 16 (4 MiB lookahead).
+            static const bool loaders16=strix::envcfg::flag("STRIX_ROUTER_LOADERS16", false);
+            if(stage_act&&loaders16)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,16U,false,16U,true>),dim3((e+15U)/16U),
+                dim3(32U*(staged_router_chain_waves<1U>()+16U)),0,reinterpret_cast<hipStream_t>(stream),args,
+                reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
+            else if(stage_act&&chunk256)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps*staged_router_chunk/256U,8U,false,16U,true,256U>),dim3((e+15U)/16U),
+                dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
+                reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
+            else if(stage_act)
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U,false,16U,true>),dim3((e+15U)/16U),
+                dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
+                reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
+            else
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,1U,Steps,8U>),dim3((e+15U)/16U),
+                dim3(32U*(staged_router_chain_waves<1U>()+8U)),0,reinterpret_cast<hipStream_t>(stream),args,
+                reinterpret_cast<const float*>(c.tensors->router.runtime->address),e);
+        })) {
     } else
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<std::uint16_t,RouterWeightKind::f32>),
         dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,
@@ -2486,7 +2520,7 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
         const auto& c=contexts[t];
         preflight_hip_mtp_route(c);
         const auto hidden0=c.resources->view(HipMtpBuffer::hidden0).address;
-        if(!staged || h!=20U*128U || hidden0%16U || c.tensors->router.runtime->address%16U ||
+        if(!staged || staged_router_rows_steps(h)==0U || hidden0%16U || c.tensors->router.runtime->address%16U ||
            reinterpret_cast<const float*>(c.tensors->router.runtime->address)!=router ||
            c.model->hidden_size!=h || c.model->num_experts!=e || c.model->num_experts_per_token!=k ||
            c.model->norm_topk_probability!=c0.model->norm_topk_probability)
@@ -2504,17 +2538,21 @@ void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* 
     const auto group=[&]<std::uint32_t R>() {
         RouterRowsArgs g{};
         for(std::uint32_t r=0;r<R;++r){g.hidden[r]=args.hidden[first+r];g.workspace[r]=args.workspace[first+r];}
+        // The rows geometry of this width (admitted above).
+        dispatch_staged_router_geometry<&StagedRouterGeometry::rows>(staged_router_rows_steps(h), [&]<std::size_t G>() {
+        constexpr std::uint32_t Steps = staged_router_geometries[G].steps();
         if (half) {
             if constexpr (R == 1U)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<std::uint16_t,RouterWeightKind::bf16>),
                     dim3((e+kRouterExpertsPerBlock-1)/kRouterExpertsPerBlock),dim3(kRouterProjectionThreads),0,stream,
                     static_cast<const std::uint16_t*>(g.hidden[0]),bf16->base,h,e,g.workspace[0]);
             else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,20U,8U,true>),dim3((e+15U)/16U),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U,true>),dim3((e+15U)/16U),
                     dim3(32U*(staged_router_chain_waves<R>()+8U)),0,stream,g,bf16->base,e);
         } else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,20U,8U>),dim3((e+15U)/16U),
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<std::uint16_t,R,Steps,8U>),dim3((e+15U)/16U),
             dim3(32U*(staged_router_chain_waves<R>()+8U)),0,stream,g,router,e);
+        });
         check_hip(hipGetLastError(),"MTP router batch logits launch");
         first+=R;
     };
@@ -2617,7 +2655,10 @@ std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::
 
 std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bool float_activation, std::uint32_t flavor,
     std::uint32_t seed, std::uint32_t bench_reps) {
-    constexpr std::uint32_t hidden = 2560U, experts = 512U;
+    // The staged rows geometry of Qwen3.8 Flash Next (its descriptor); Steps chunks of 128 features, half as many of 256.
+    constexpr std::uint32_t hidden = router_geometry::qwen3_8_flash_next.hidden, experts = router_geometry::qwen3_8_flash_next.experts;
+    constexpr std::uint32_t Steps = staged_router_rows_steps(hidden), Steps256 = Steps * staged_router_chunk / 256U;
+    static_assert(Steps != 0U);
     if (rows_count != 1U && rows_count != 2U && rows_count != 4U && rows_count != 8U) throw std::invalid_argument("staged self-test: rows");
     if (float_activation && rows_count > 2U) throw std::invalid_argument("staged self-test: float activations take <= 2 rows");
     if ((flavor & 4U) != 0U && rows_count > 4U) throw std::invalid_argument("staged self-test: the chunk-256 form takes <= 4 rows");
@@ -2662,12 +2703,12 @@ std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bo
     const auto run = [&]<typename A, std::uint32_t R>(bool staged) {
         const dim3 threads(32U * (staged_router_chain_waves<R>() + 8U));
         if (staged && (flavor & 8U) != 0U) {
-            if constexpr (R == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, 20U, 16U, false, 16U, true>), grid,
+            if constexpr (R == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, Steps, 16U, false, 16U, true>), grid,
                 dim3(32U * (staged_router_chain_waves<R>() + 16U)), 0, nullptr, a1, weights, experts);
         } else if (staged && (flavor & 4U) != 0U) {
-            if constexpr (R <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, 10U, 8U, false, 16U, true, 256U>), grid, threads, 0, nullptr, a1, weights, experts);
-        } else if (staged) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, 20U, 8U, false, 16U, true>), grid, threads, 0, nullptr, a1, weights, experts);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, 20U, 8U>), grid, threads, 0, nullptr, a0, weights, experts);
+            if constexpr (R <= 4U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, Steps256, 8U, false, 16U, true, 256U>), grid, threads, 0, nullptr, a1, weights, experts);
+        } else if (staged) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, Steps, 8U, false, 16U, true>), grid, threads, 0, nullptr, a1, weights, experts);
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, Steps, 8U>), grid, threads, 0, nullptr, a0, weights, experts);
     };
     const auto both = [&](bool staged) {
         if (float_activation) { if (rows_count == 1U) run.template operator()<float, 1U>(staged); else run.template operator()<float, 2U>(staged); }

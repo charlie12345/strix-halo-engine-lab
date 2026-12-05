@@ -37,14 +37,13 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices of one tensor: a function of its shape (and of the device's CTA capacity) only, so a row's bits never
-// depend on the live height. The CU count is an input: bits are stable per device, not across devices with a
-// different CU count (TURBO lever; do not compare W6 register-B receipts across such devices as bit-identical).
-// The most slices (<= kMaxSlices) that divide the K64 stages, leave each slice >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices within one resident round of CTAs:
-// with the ISA receipt (VGPR 105 for the split instantiations -> 13 waves per SIMD, 2 SIMDs per CU, 4 waves per CTA)
-// a CU holds kResidentCtasPerCu = 6 split CTAs; a grid past CUs x 6 runs a second, mostly empty round.
-// Examples on 40 CUs (240 resident CTAs): kv 1024 x 2304 (16 tiles) -> 6; q 3072 x 2304 (48 tiles) -> 4 (6 would be
-// 288 CTAs); wo 2304 x 3072 (36 tiles, 48 stages) -> 6 (216 CTAs).
+// Logical K slices of one tensor: a function of its shape (and the device's CTA capacity) only, so a row's bits
+// never depend on the live height. The most slices (<= kMaxSlices) that divide the K64 stages, leave each slice
+// >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices within one resident round of
+// CTAs. ISA receipt: VGPR 105 for the split kernel -> 13 waves per SIMD, 2 SIMDs per CU, 4 waves per CTA -> a CU
+// holds kResidentCtasPerCu = 6 split CTAs; a grid past CUs x 6 runs a second, mostly empty round.
+// On 40 CUs (240 resident CTAs): kv 1024 x 2304 (16 tiles) -> 6; q 3072 x 2304 (48 tiles) -> 4 (6 would be 288
+// CTAs); wo 2304 x 3072 (36 tiles, 48 stages) -> 6 (216 CTAs).
 inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kResidentCtasPerCu = 6U;
 [[nodiscard]] constexpr unsigned tensor_slices(unsigned outputs, unsigned inputs, unsigned compute_units) noexcept {
     const unsigned stages = inputs / kStageK, tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
@@ -289,8 +288,6 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
 }  // namespace kernel
 
 // Per projection state of the lever: the tiled image it reads and its ticket counters (no weight copy).
-// Single-stream invariant: the tickets here and the partials of the Workspace are not shared safely between streams;
-// one Image (and its Binding) is run by one stream at a time.
 class Binding {
 public:
     [[nodiscard]] static std::unique_ptr<Binding> bind(const std::uint8_t* tiled, unsigned outputs, unsigned inputs,

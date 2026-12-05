@@ -378,6 +378,9 @@ private:
             }
             if (!input_ready) {
                 const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
+                // The q / k / v controllers are independent: the backend may launch them as one controller site.
+                constexpr bool site_batch = requires { backend_.begin_controller_batch(); };
+                if constexpr (site_batch) if (separate) backend_.begin_controller_batch();
                 backend_.layer_input(visit, MessagePath::query, q_raw, previous, attention_input_[0]);
                 if (separate) {
                     backend_.layer_input(visit, MessagePath::key, full ? readout_[1] : q_raw, previous,
@@ -385,6 +388,7 @@ private:
                     backend_.layer_input(visit, MessagePath::value, full ? readout_[2] : q_raw, previous,
                                          attention_input_[2]);
                 }
+                if constexpr (site_batch) if (separate) backend_.end_controller_batch();
             }
             const MiniConstRows query = attention_input_[0], key = attention_input_[separate ? 1U : 0U],
                                 value = attention_input_[separate ? 2U : 0U];

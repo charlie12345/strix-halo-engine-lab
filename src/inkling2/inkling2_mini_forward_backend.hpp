@@ -212,6 +212,10 @@ public:
             }
             check(bind_mini_convolution_weights(weights_, lag_weights_.data(), stream_));
             mini_gpu::clear(zero_padding_.data(), zero_padding_.span().size_bytes(), stream_);
+#if defined(__HIPCC__)
+            // The one-launch controller site's counters start at zero; every launch returns them to zero.
+            mini_gpu::clear(controller_site_counters_.data(), controller_site_counters_.span().size_bytes(), stream_);
+#endif
             start_chunk(0U, MiniAppendKind::prefill);
             mini_gpu::synchronize(stream_);
         } catch (...) {
@@ -930,10 +934,33 @@ public:
     bool fused_controller(core::controller_block::Args args) {
         if (!serve::controller_fusion_enabled()) return false;
 #if defined(__HIPCC__)
+        namespace block = core::controller_block;
         args.norm_epsilon = kMiniHipRmsEpsilon;
         const auto row_limit = controller_rows().fused_row_limit();
-        if (!core::controller_block::admits(args, row_limit)) return false;
-        check(core::controller_block::enqueue(args, stream_, row_limit));
+        if (!block::admits(args, row_limit)) return false;
+        if (controller_site_switch_ && args.rows == 1U) {
+            if (controller_batch_open_) {
+                // A controller of the open site batch: its own scratch region, launched by end_controller_batch.
+                if (controller_batch_.count < block::kMaxStreams) {
+                    block::Args stream = args;
+                    stream.scratch = controller_site_scratch_.data() + controller_batch_.count * kControllerSiteStride;
+                    stream.scratch_elements = kControllerSiteStride;
+                    if (block::admits(stream, row_limit)) {
+                        controller_batch_.args[controller_batch_.count++] = stream;
+                        return true;
+                    }
+                }
+            } else {
+                block::Streams site{};
+                site.args[0] = args;
+                site.count = 1U;
+                if (block::one_launch_admits(site, controller_site_counters_.data(), row_limit)) {
+                    check(block::enqueue_site(site, controller_site_counters_.data(), stream_, row_limit));
+                    return true;
+                }
+            }
+        }
+        check(block::enqueue(args, stream_, row_limit));
 #else
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
@@ -941,6 +968,33 @@ public:
         check(cuda_core::enqueue_controller_block(args, stream_, wide));
 #endif
         return true;
+    }
+
+    // The controllers of one site (the q / k / v layer inputs of a visit) between these two calls: on HIP, one-row fused
+    // controllers are held and launched together as one controller site launch (core::controller_block::enqueue_site,
+    // blockIdx.z = controller; STRIX_HIP_CONTROLLER_SITE=0 keeps one launch pair per controller). The site's outputs
+    // are read only after end_controller_batch.
+    void begin_controller_batch() {
+#if defined(__HIPCC__)
+        controller_batch_ = {};
+        controller_batch_open_ = controller_site_switch_;
+#endif
+    }
+
+    void end_controller_batch() {
+#if defined(__HIPCC__)
+        namespace block = core::controller_block;
+        controller_batch_open_ = false;
+        const block::Streams site = controller_batch_;
+        controller_batch_ = {};
+        if (site.count == 0U) return;
+        const auto row_limit = controller_rows().fused_row_limit();
+        if (block::one_launch_admits(site, controller_site_counters_.data(), row_limit)) {
+            check(block::enqueue_site(site, controller_site_counters_.data(), stream_, row_limit));
+            return;
+        }
+        for (unsigned i = 0; i < site.count; ++i) check(block::enqueue(site.args[i], stream_, row_limit));
+#endif
     }
 
     void rms(const float* input, const std::uint16_t* scale, float* output, unsigned rows) {
@@ -1831,6 +1885,15 @@ private:
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};
+    // One-row controller sites as one launch (fused_controller, begin/end_controller_batch): the switch, the held
+    // controllers of the open site, one 16-byte aligned scratch region per controller and the per-controller counters.
+    static constexpr std::size_t kControllerSiteStride =
+        (core::controller_block::scratch_elements_for(1U, kHiddenWidth) + 3U) / 4U * 4U;
+    bool controller_site_switch_ = env_flag_default_on("STRIX_HIP_CONTROLLER_SITE");
+    bool controller_batch_open_ = false;
+    core::controller_block::Streams controller_batch_{};
+    mini_gpu::Buffer<float> controller_site_scratch_{core::controller_block::kMaxStreams * kControllerSiteStride};
+    mini_gpu::Buffer<unsigned> controller_site_counters_{core::controller_block::kMaxStreams};
 #endif
     MiniResidentRoute route_{};
     serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};

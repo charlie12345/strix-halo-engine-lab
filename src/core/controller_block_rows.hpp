@@ -160,9 +160,10 @@ __device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsign
 }
 
 // Launch 1 over (kDownBlocks, rows): the row's message and operand rows (recomputed by every block), then one
-// latent per wave.
+// latent per wave. `block` is the block's index among the row's down blocks; a non-null `publish` (one-launch form) is
+// counted once by the block after its latents are visible device-wide.
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
+__device__ __forceinline__ void controller_down_body(const Args& a, unsigned block, unsigned* publish) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned inputs = 2U * width;  // down K
     constexpr unsigned groups = kThreads / 32U;
@@ -177,7 +178,7 @@ __global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
     const SplitRows out = split_rows(a);
 
     message_row_of<Regs>(a, offset, message_row, scratch_a, scratch_b);
-    if (blockIdx.x == 0U) {
+    if (block == 0U) {
         if (a.bank0 != nullptr) {
 #pragma unroll
             for (unsigned k = 0; k < Regs; ++k) out.message[offset + t + k * kThreads] = message_row[t + k * kThreads];
@@ -186,16 +187,23 @@ __global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
     }
     operand_rows_of<Regs>(a, a.raw + offset, message_row, stage, scratch_a);
 
-    const unsigned o = blockIdx.x * groups + wave;
+    const unsigned o = block * groups + wave;
     const auto* const weights = reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U;
     const float sum = dense_linear::wave_sum32(down_lane_chain<inputs>(weights, stage, lane));
     if (lane == 0U) out.latent[std::size_t{row} * kRank + o] = ::strix::attn::group_indexer::bf16_round(sum);
+    if (publish != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (t == 0U) atomicAdd(publish, 1U);
+    }
 }
 
 // Launch 2 over (width / kGateOutputs, rows): kGateOutputs gate pairs and their controller values per block;
-// the row's last block to take the ticket runs the final norm over the whole controller row.
+// the row's last block to take the ticket (the one that reads `last_ticket`) runs the final norm over the whole
+// controller row. `block` is the block's index among the row's gate blocks; `reset` returns the ticket to zero.
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
+__device__ __forceinline__ void controller_gate_body(const Args& a, unsigned block, unsigned* ticket,
+                                                     unsigned last_ticket, bool reset) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned groups = kThreads / 32U;
     static_assert(kGateOutputs % (8U * groups) == 0U);
@@ -215,7 +223,7 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
     for (unsigned e = 0; e < 16U; ++e) lat[e] = out.latent[std::size_t{row} * kRank + 16U * member + e];
 #pragma unroll
     for (unsigned step = 0; step < kGateOutputs / (8U * groups); ++step) {
-        const unsigned n = blockIdx.x * kGateOutputs + step * 8U * groups + 8U * wave + group;
+        const unsigned n = block * kGateOutputs + step * 8U * groups + 8U * wave + group;
         float forget = 0.0F, gain = 0.0F;
         gate_pair_sums(a, n, member, lat, forget, gain);
         if (member == 0U) out.controlled[offset + n] = ::strix::core::controller_mix(raw[n], message[n], forget, gain);
@@ -224,7 +232,10 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
     // every block's.
     __threadfence();
     __syncthreads();
-    if (t == 0U) last = atomicAdd(out.ticket + row, 1U) == gridDim.x - 1U;
+    if (t == 0U) {
+        last = atomicAdd(ticket, 1U) == last_ticket;
+        if (last && reset) atomicExch(ticket, 0U);
+    }
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -233,7 +244,54 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
         offset, ops::norm::NoStore{});
 }
 
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
+    controller_down_body<Regs>(a, blockIdx.x, nullptr);
+}
+
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
+    controller_gate_body<Regs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
+}
+
+// One-launch form (one row, blockIdx.z = stream; controller_block_plan.hpp one_launch_admits): blocks
+// [0, kDownBlocks) run the down body and count on the stream's counter, the rest wait for those kDownBlocks counts
+// (acquire), then run the gate body counting on the same word; the last returns it to zero. Same bodies, same bits.
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_site_kernel(Streams s, unsigned* counters) {
+    const Args& a = s.args[blockIdx.z];
+    unsigned* const counter = counters + blockIdx.z;
+    if (blockIdx.x < kDownBlocks) {
+        controller_down_body<Regs>(a, blockIdx.x, counter);
+        return;
+    }
+    if (threadIdx.x == 0U)
+        while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < kDownBlocks)
+            __builtin_amdgcn_s_sleep(1);
+    __syncthreads();
+    __threadfence();
+    const unsigned gates = a.width / kGateOutputs;
+    controller_gate_body<Regs>(a, blockIdx.x - kDownBlocks, counter, kDownBlocks + gates - 1U, true);
+}
+
 }  // namespace detail
+
+// The fused controllers of one row of s.count streams (a controller site) as one launch; each stream stores the values
+// of its own enqueue. `counters`: s.count device words, zero before the launch and zero after it.
+// hipErrorInvalidValue, nothing launched, where the streams are not admitted.
+inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t stream,
+                               unsigned row_limit = kMaxRows) {
+    if (!one_launch_admits(s, counters, row_limit)) return hipErrorInvalidValue;
+    const Args& a = s.args[0];
+    switch (row_regs(a.width)) {
+    case 9U:
+        detail::controller_site_kernel<9U><<<dim3(kDownBlocks + a.width / kGateOutputs, 1U, s.count), kThreads, 0,
+                                             stream>>>(s, counters);
+        break;
+    default: return hipErrorInvalidValue;
+    }
+    return hipGetLastError();
+}
 
 // The fused controller over a.rows rows (two launches). hipErrorInvalidValue, nothing launched, where the arguments are
 // not admitted.

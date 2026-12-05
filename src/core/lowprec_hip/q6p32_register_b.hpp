@@ -38,8 +38,9 @@ inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
 // Logical K slices: a function of the shape only. The most slices (<= 8) that divide the K64 stages and leave each
-// slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 8.
-inline constexpr unsigned kMaxSlices = 8U, kMinSliceStages = 4U;
+// slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 6. Eight slices at
+// K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
+inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U;
 [[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
     const unsigned stages = inputs / kStageK;
     for (unsigned slices = kMaxSlices; slices > 1U; --slices)
@@ -341,8 +342,6 @@ public:
         };
         const unsigned s = slices_for(rows, inputs);
         switch (s) {
-            case 8U: return run.template operator()<kSplitRows, 8U>();
-            case 7U: return run.template operator()<kSplitRows, 7U>();
             case 6U: return run.template operator()<kSplitRows, 6U>();
             case 5U: return run.template operator()<kSplitRows, 5U>();
             case 4U: return run.template operator()<kSplitRows, 4U>();
@@ -350,7 +349,7 @@ public:
             case 2U: return run.template operator()<kSplitRows, 2U>();
             default: break;
         }
-        static_assert(kMaxSlices == 8U, "one split instantiation per slice count");
+        static_assert(kMaxSlices == 6U, "one split instantiation per slice count");
         if (rows <= 16U) return run.template operator()<16U, 1U>();
         if (rows <= 32U || rows > 48U) return run.template operator()<32U, 1U>();
         return run.template operator()<48U, 1U>();

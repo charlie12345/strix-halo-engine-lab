@@ -321,8 +321,7 @@ void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
                      static_cast<unsigned long long>(per_slot * sizeof(float)));
     // CUDA served windows tape every slot (cohort_pass_limits.hpp served_slot_tapes): a partial commit is copies.
     else if (replacement && !Backend::kBackendHip)
-        std::fprintf(stderr, "strix-served-slot-tapes/v1 model=%s slots_taped=%zu rows=%u bytes_per_slot=%llu
-",
+        std::fprintf(stderr, "strix-served-slot-tapes/v1 model=%s slots_taped=%zu rows=%u bytes_per_slot=%llu\n",
                      Model::model_id, slots_.size() - 1U, max_verify_rows(),
                      static_cast<unsigned long long>(per_slot * sizeof(float)));
     if (replacement) eager_slot_tapes_ = std::move(replacement);

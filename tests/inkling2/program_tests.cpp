@@ -13,6 +13,7 @@
 #include "../graph/capture_packet.hpp"
 #include "core/residual_image_pool.hpp"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdlib>
@@ -23,6 +24,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 #include <string_view>
 
 namespace {
@@ -815,6 +817,55 @@ void check_controller_tail(const exec::CudaRecipeProgram& base, const exec::Cuda
               << fused.program.launches.size() << " controllers=" << pairs << '\n';
 }
 
+// The controller site form (bank batch + controller tail) replaces the tail leaf pairs of the q / k / v controllers of a
+// visit by one site pair (grid z = controller) and changes nothing else: in program order, the streams of every site
+// and the remaining one-controller tails carry the operands, weights and outputs of the site-off tails, each on its
+// own scratch slice.
+void check_controller_site(const exec::CudaRecipeProgram& off, const exec::CudaRecipeProgram& site) {
+    constexpr std::string_view down = "cuda-sm120-controller-norms-down-r1-v1";
+    constexpr std::string_view gate = "cuda-sm120-controller-gate-norm-r1-v1";
+    constexpr std::string_view site_down = "cuda-sm120-controller-site-norms-down-r1-v1";
+    constexpr std::string_view site_gate = "cuda-sm120-controller-site-gate-norm-r1-v1";
+    std::vector<strix::core::controller_block::Args> expected, actual;
+    std::size_t gates = 0, sites = 0, site_gates = 0;
+    for (const auto& launch : off.program.launches) {
+        if (launch.identity == down) expected.push_back(launch_args<decode::ControllerTailDown>(off, launch).args);
+        check(launch.identity != site_down && launch.identity != site_gate, "site-off program holds a site leaf");
+    }
+    for (const auto& launch : site.program.launches) {
+        if (launch.identity == down) {
+            actual.push_back(launch_args<decode::ControllerTailDown>(site, launch).args);
+        } else if (launch.identity == site_down) {
+            const auto streams = launch_args<decode::ControllerSiteDown>(site, launch).site;
+            check(streams.count == 3U && decode::fits(decode::ControllerSiteDown{streams}), "controller site streams");
+            for (unsigned i = 0; i < streams.count; ++i) {
+                actual.push_back(streams.args[i]);
+                for (unsigned j = 0; j < i; ++j)
+                    check(streams.args[i].scratch != streams.args[j].scratch, "controller site scratch slices");
+            }
+            ++sites;
+        }
+        gates += launch.identity == gate ? 1U : 0U;
+        site_gates += launch.identity == site_gate ? 1U : 0U;
+    }
+    check(sites != 0U && site_gates == sites && gates + 3U * sites == expected.size(), "controller site leaves");
+    check(off.program.launches.size() == site.program.launches.size() + 4U * sites,
+          "a controller site replaces six tail leaves by two");
+    check(actual.size() == expected.size(), "controller site keeps every controller");
+    for (std::size_t i = 0; i < std::min(actual.size(), expected.size()); ++i) {
+        const auto& a = actual[i];
+        const auto& e = expected[i];
+        check(a.raw == e.raw && a.message == e.message && a.output == e.output && a.down == e.down &&
+                  a.forget == e.forget && a.gain == e.gain && a.scale == e.scale && a.rows == 1U && e.rows == 1U &&
+                  a.width == e.width && a.rank == e.rank && a.operand_epsilon == e.operand_epsilon &&
+                  a.norm_epsilon == e.norm_epsilon && a.round_operands == e.round_operands &&
+                  a.round_latent == e.round_latent,
+              "controller site stream operands differ from the site-off tail");
+    }
+    std::cout << "inkling2_program_host controller site nodes " << off.program.launches.size() << " -> "
+              << site.program.launches.size() << " sites=" << sites << "\n";
+}
+
 // The bank batch removes the 96 per-controller message readouts of passes 1-2 and adds one batch per captured bank;
 // every pass 1-2 controller pair norm reads its message row from the batch rows.
 void check_bank_batch(const exec::CudaRecipeProgram& base, const exec::CudaRecipeProgram& batch, const float* message,
@@ -893,7 +944,9 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     };
 
     std::vector<float> activations(mini_resident_activation_elements(rows));
-    std::vector<float> controller(decode::low_rank_controller_scratch(kHiddenWidth, kControllerRank)), attention(50000U);
+    // The backend's step controller scratch (one controller, or the held controllers of a site on their own slices).
+    std::vector<float> controller(std::max(decode::low_rank_controller_scratch(kHiddenWidth, kControllerRank),
+                                           kMiniStepControllerElements)), attention(50000U);
     std::vector<float> message_batch(kMiniMessageBatchElements);
     std::vector<float> lag(kMiniConvLayerElements * kPhysicalLayers);
     std::vector<strix::moe_core::device_grouped::ExpertWeights> matrices(kPhysicalLayers * kExperts);
@@ -1474,6 +1527,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
                      weights.message_queries.data(), weights.message_kv_queries.data());
     // The default mix set = batch + transition.
     check_transition(batch, build_recipe(true, false, false, mini_latency_forms(kMiniFormsB3)));
+    check_controller_site(build_recipe(true, false, false, mini_latency_forms(kMiniFormsSiteOff)),
+                          build_recipe(true, false, false, mini_latency_forms(kMiniFormsSite)));
     weights.message_query_tensors = false;
 #endif
     return fused.program.identity;

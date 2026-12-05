@@ -11,9 +11,24 @@
 // - controller values: core::controller_mix(raw, message, forget, gain), each operation rounded;
 // - final norm (norms.cu norm_kernel<rms_bf16>): the same expressions with NREG = 9 (the 16-register incumbent adds +0
 //   products of zero padding to a sum that is never -0), block_sum256, BF16 gain, BF16-rounded output.
+//
+// Source policy of both kernels: OneController binds one controller's Args (the incumbent instance); SiteControllers
+// binds the independent controllers of one site (the q / k / v layer inputs of a visit, plan::Streams, streams_admit)
+// and each z slice of the grid runs the same body on its own Args. No arithmetic depends on blockIdx.z, so every
+// stored value of a stream is the value of its own one-controller launch.
+struct OneController {
+    core::controller_block::Args args;
+    __device__ __forceinline__ const core::controller_block::Args& at() const { return args; }
+};
+struct SiteControllers {
+    core::controller_block::Streams site;
+    __device__ __forceinline__ const core::controller_block::Args& at() const { return site.args[blockIdx.z]; }
+};
 
+template <class Source>
 __global__ void __launch_bounds__(core::controller_block::kThreads)
-controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
+controller_down_kernel(const __grid_constant__ Source source) {
+    const core::controller_block::Args& a = source.at();
     namespace plan = core::controller_block;
     constexpr unsigned kWidth = kControllerWidth, kIn = 2U * kWidth;
     static_assert(kBf16NarrowOutputs * kControllerDownBlocks == plan::kRank);
@@ -53,8 +68,10 @@ controller_down_kernel(const __grid_constant__ core::controller_block::Args a) {
     }
 }
 
+template <class Source>
 __global__ void __launch_bounds__(core::controller_block::kThreads)
-controller_gate_kernel(const __grid_constant__ core::controller_block::Args a) {
+controller_gate_kernel(const __grid_constant__ Source source) {
+    const core::controller_block::Args& a = source.at();
     namespace plan = core::controller_block;
     constexpr unsigned kWidth = kControllerWidth, kNreg = kWidth / plan::kThreads;
     static_assert(kWidth % plan::kThreads == 0U && kNreg == kControllerRegs);

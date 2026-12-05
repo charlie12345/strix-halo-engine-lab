@@ -753,7 +753,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
 static_assert(kLatencyFormsMix == kMiniFormsMix && kLatencyFormsMoe == kMiniFormsMoe &&
               kLatencyFormsAll == kMiniFormsAll && kMiniDefaultForms == kMiniFormsCtl &&
               kLatencyFormsBatch == kMiniFormsBatch && kLatencyFormsB3 == kMiniFormsB3 &&
-              kLatencyFormsCtl == kMiniFormsCtl);
+              kLatencyFormsCtl == kMiniFormsCtl && kLatencyFormsSite == kMiniFormsSite &&
+              kLatencyFormsSiteOff == kMiniFormsSiteOff);
 
 using MiniCudaProgramLoad = std::unique_ptr<serve::SerialGenerationDecoder> (*)(const serve::SerialGenerationLoad&,
                                                                                 moe_core::grouped_w4a4::Activations, bool, bool,
@@ -840,13 +841,13 @@ int main(int argc, char** argv) {
 #endif
                      "]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl|site|site-off] | --no-latency-forms]"
 #endif
                      " [--temperature T] [--top-k K] [--top-p P] [--min-p P] [--seed N]\n"
                      "       MODEL.safetensors --gate-manifest FILE --gate-out DIR --gate-arm NAME"
                      " --gate-rows N --gate-mode prefill|decode [--prefill-chunk N] [--packed-decode | --grouped-decode]"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
-                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl] | --no-latency-forms]"
+                     " [--no-epilogue-fusion] [--latency-forms[=mix|moe|batch|b3|ctl|site|site-off] | --no-latency-forms]"
 #endif
                      "\n"
                      "       MODEL.safetensors --prepare-expert-nvfp4-cache\n"

@@ -418,6 +418,8 @@ void test_cuda_route_options() {
     require(forms({"--latency-forms=moe"}).latency_forms == cli::kLatencyFormsMoe, "--latency-forms=moe");
     require(forms({"--latency-forms=batch"}).latency_forms == cli::kLatencyFormsBatch, "--latency-forms=batch");
     require(forms({"--latency-forms=b3"}).latency_forms == cli::kLatencyFormsB3, "--latency-forms=b3");
+    require(forms({"--latency-forms=site"}).latency_forms == cli::kLatencyFormsSite, "--latency-forms=site");
+    require(forms({"--latency-forms=site-off"}).latency_forms == cli::kLatencyFormsSiteOff, "--latency-forms=site-off");
     require(forms({"--latency-forms=ctl"}).latency_forms == cli::kLatencyFormsCtl, "--latency-forms=ctl");
     expect_invalid([&] { (void)forms({"--latency-forms", "--no-latency-forms"}); });
 }

@@ -24,6 +24,15 @@ static_assert(kControllerRegs != 0U && kControllerRegs * core::controller_block:
            a.bank1 == nullptr && core::controller_block::admits(a);
 }
 
+// The independent controllers of one site as one launch per leaf (grid z = stream): every stream admitted alone and
+// the shared stream rules (same rows and width, writes apart from everything another stream touches).
+[[nodiscard]] inline bool controller_block_site_admits(const core::controller_block::Streams& s) noexcept {
+    if (!core::controller_block::streams_admit(s)) return false;
+    for (unsigned i = 0; i < s.count; ++i)
+        if (!controller_block_admits(s.args[i])) return false;
+    return true;
+}
+
 // The wide tail uses the existing scratch allocation. The controlled plane first
 // holds the two packed BF16 operand rows, then the blend. The unused readout
 // plane holds the FP32 Split-K partials and the latent plane holds the BF16 result.
@@ -66,11 +75,19 @@ inline constexpr unsigned kControllerGateTile = 16U;
     return width / (8U * kControllerGateTile);
 }
 
-[[nodiscard]] constexpr device::LaunchGeometry controller_down_geometry(unsigned rows = 1U) noexcept {
-    return device::decode_geometry::row_groups(kControllerDownBlocks, rows, core::controller_block::kThreads);
+// streams: the controllers of one site launch (grid z; SiteControllers in dense/controller_block_body.inc).
+[[nodiscard]] constexpr device::LaunchGeometry controller_down_geometry(unsigned rows = 1U,
+                                                                        unsigned streams = 1U) noexcept {
+    auto geometry = device::decode_geometry::row_groups(kControllerDownBlocks, rows, core::controller_block::kThreads);
+    geometry.blocks[2] = streams;
+    return geometry;
 }
-[[nodiscard]] constexpr device::LaunchGeometry controller_gate_geometry(unsigned width, unsigned rows = 1U) noexcept {
-    return device::decode_geometry::row_groups(controller_gate_blocks(width), rows, core::controller_block::kThreads);
+[[nodiscard]] constexpr device::LaunchGeometry controller_gate_geometry(unsigned width, unsigned rows = 1U,
+                                                                        unsigned streams = 1U) noexcept {
+    auto geometry = device::decode_geometry::row_groups(controller_gate_blocks(width), rows,
+                                                        core::controller_block::kThreads);
+    geometry.blocks[2] = streams;
+    return geometry;
 }
 
 }  // namespace strix::cuda_core

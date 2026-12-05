@@ -248,16 +248,42 @@ public:
             // The pass's bank batch already holds this controller's message row (same bits as its own readout).
             const auto* message = storage_.messages.data() + (key_value ? kMiniMessageQueryRows : 0U) * std::size_t{kHiddenWidth} +
                                   std::size_t{query} * kHiddenWidth;
-            exec::cuda_decode::lower_low_rank_controller_tail(kHiddenWidth, kControllerRank, epsilon, raw, message,
-                output, storage_.controller, weights_.bf16(stem + "down_weight").data(),
-                weights_.bf16(stem + "forget_weight").data(), weights_.bf16(stem + "gain_weight").data(), scale, add(),
-                mode_.key.forms);
+            // An open controller site holds this tail on its own scratch slice (begin_controller_batch).
+            const std::size_t slot = site_open_ ? site_.count : 0U;
+            const bool hold = site_open_ && slot < core::controller_block::kMaxStreams &&
+                              (slot + 1U) * kSiteStride <= storage_.controller.size();
+            const auto scratch = hold ? storage_.controller.subspan(slot * kSiteStride, kSiteStride) : storage_.controller;
+            const auto* down = weights_.bf16(stem + "down_weight").data();
+            const auto* forget = weights_.bf16(stem + "forget_weight").data();
+            const auto* gain = weights_.bf16(stem + "gain_weight").data();
+            if (hold) {
+                exec::cuda_decode::lower_low_rank_controller_tail(kHiddenWidth, kControllerRank, epsilon, raw, message,
+                    output, scratch, down, forget, gain, scale, held_site(), mode_.key.forms);
+            } else {
+                emit_site();  // a controller that cannot join the open site keeps the program order
+                exec::cuda_decode::lower_low_rank_controller_tail(kHiddenWidth, kControllerRank, epsilon, raw, message,
+                    output, scratch, down, forget, gain, scale, add(), mode_.key.forms);
+            }
             return;
         }
         exec::cuda_decode::lower_low_rank_controller(kHiddenWidth, kControllerRank, epsilon,
             queries.subspan(std::size_t{query} * kHiddenWidth, kHiddenWidth), raw, previous, output, storage_.controller,
             weights_.bf16(stem + "down_weight").data(), weights_.bf16(stem + "forget_weight").data(),
             weights_.bf16(stem + "gain_weight").data(), scale, add(), mode_.key.forms);
+    }
+
+    // The q / k / v layer inputs of a visit (the resident forward brackets them). With the pass's bank batch rows as
+    // messages, each one-row controller tail is held on its own scratch slice, and end_controller_batch launches the
+    // held tails as one site per leaf (ControllerSiteDown / ControllerSiteGate: the same bodies on grid z, so every
+    // controller stores the bits of its own two leaves); a single held tail keeps its own two leaves.
+    void begin_controller_batch() {
+        site_ = {};
+        const auto& forms = mode_.key.forms;
+        site_open_ = message_batch_ && forms.controller && forms.controller_site && serve::controller_fusion_enabled();
+    }
+    void end_controller_batch() {
+        site_open_ = false;
+        emit_site();
     }
 
     void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view name,
@@ -508,6 +534,8 @@ private:
     void begin() {
         recording_ = true;
         message_batch_ = false;
+        site_open_ = false;
+        site_ = {};
         recipe_.stage("flags");
         recipe_.clear({storage_.flags.data(), storage_.flags.size_bytes(), 0});
         if (mode_.moe_route_topk && !mode_.key.program.tap && storage_.route_arrivals)
@@ -529,6 +557,43 @@ private:
     void add_leaf(const auto& args, bool pdl = false) {
         flush();
         recipe_.native_kernel(bind_(args), pdl);
+    }
+
+    // Scratch floats of one held controller: the whole one-row controller scratch (it covers the message row slot plus
+    // the plan's scratch of the tail leaves, and the five-leaf tail if a held tail does not fit), 16-byte aligned.
+    static constexpr std::size_t kSiteStride =
+        std::max(exec::cuda_decode::low_rank_controller_scratch(kHiddenWidth, kControllerRank),
+                 kHiddenWidth + core::controller_block::scratch_elements_for(1U, kHiddenWidth));
+    static_assert(kSiteStride % 4U == 0U && kHiddenWidth % 4U == 0U);
+
+    // The add of a held controller: its tail leaves join the open site; any other leaf (the tail did not fit) first
+    // emits what the site holds, then itself.
+    auto held_site() {
+        return [this](const auto& args, bool pdl) {
+            using Args = std::remove_cvref_t<decltype(args)>;
+            if constexpr (std::is_same_v<Args, exec::cuda_decode::ControllerTailDown>) {
+                site_.args[site_.count++] = args.args;
+            } else if constexpr (!std::is_same_v<Args, exec::cuda_decode::ControllerTailGate>) {
+                emit_site();
+                add_leaf(args, pdl);
+            }  // The gate leaf reads the Args of its down leaf.
+        };
+    }
+
+    void emit_site() {
+        using namespace exec::cuda_decode;
+        const auto site = site_;
+        site_ = {};
+        if (site.count == 0U) return;
+        if (site.count > 1U && fits(ControllerSiteDown{site}) && fits(ControllerSiteGate{site})) {
+            add_leaf(ControllerSiteDown{site}, true);
+            add_leaf(ControllerSiteGate{site}, true);
+            return;
+        }
+        for (unsigned i = 0; i < site.count; ++i) {
+            add_leaf(ControllerTailDown{site.args[i]}, true);
+            add_leaf(ControllerTailGate{site.args[i]}, true);
+        }
     }
 
     // Emission of the leaves the transition chain held: a held add / readout / transition carries its own stage
@@ -772,6 +837,8 @@ private:
     exec::cuda_decode::TransitionChain transition_;
     bool recording_ = false;
     bool message_batch_ = false;
+    bool site_open_ = false;
+    core::controller_block::Streams site_{};
 };
 
 struct MiniLowBitRows;
@@ -816,9 +883,13 @@ inline constexpr unsigned kMiniFormsMix = 3U, kMiniFormsMoe = 4U, kMiniFormsAll 
 inline constexpr unsigned kMiniFormsBatch = kMiniFormsMix | 8U, kMiniFormsB3 = kMiniFormsBatch | 16U;
 // 32 = the controller tail after its message in two launches (norms + down, gate pair + controller + final norm).
 inline constexpr unsigned kMiniFormsCtl = kMiniFormsMix | 32U;
+// batch + controller tail: the q / k / v tails of a visit as one site launch per leaf (exact, on whenever both forms
+// are); 64 = keep one launch pair per controller (the A/B of the site launch alone).
+inline constexpr unsigned kMiniFormsSite = kMiniFormsBatch | 32U, kMiniFormsSiteOff = kMiniFormsSite | 64U;
 [[nodiscard]] constexpr exec::cuda_decode::R1Forms mini_latency_forms(unsigned mask) noexcept {
     return {.bank_tiled = (mask & 1U) != 0U, .output_split = (mask & 2U) != 0U, .moe_pipe = (mask & 4U) != 0U,
-            .transition = (mask & 16U) != 0U, .bank_batch = (mask & 8U) != 0U, .controller = (mask & 32U) != 0U};
+            .transition = (mask & 16U) != 0U, .bank_batch = (mask & 8U) != 0U, .controller = (mask & 32U) != 0U,
+            .controller_site = (mask & 64U) == 0U};
 }
 inline constexpr exec::cuda_decode::R1Forms kMiniLatencyForms = mini_latency_forms(kMiniFormsAll);
 // RTX r1 (11-22, ink_rtx_dec kit out/r1, bitwise ids / logits / 31 decode rows): greedy 256 tok/s base 102.8,
@@ -957,7 +1028,8 @@ struct MiniCudaProgramDecoder::Impl {
                           << " latency_forms=" << (forms == exec::cuda_decode::R1Forms{} ? "off" : "")
                           << (forms.bank_tiled ? "B" : "") << (forms.output_split ? "S" : "")
                           << (forms.moe_pipe ? "P" : "") << (forms.bank_batch ? "B3-batch" : "")
-                          << (forms.transition ? "B3-transition" : "") << (forms.controller ? "C-controller" : "") << (screened ? " head=screened" : "")
+                          << (forms.transition ? "B3-transition" : "") << (forms.controller ? "C-controller" : "")
+                          << (forms.bank_batch && forms.controller && forms.controller_site ? "S-site" : "") << (screened ? " head=screened" : "")
                           << (split ? " decode_attention=split" : "")
                           << (moe_tail ? (mode.moe_tail ? " moe_tail=on" : " moe_tail=declined") : "")
                           << (moe_route_inline ? (mode.moe_route_inline ? " moe_route=inline" : " moe_route=declined") : "")

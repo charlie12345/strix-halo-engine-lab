@@ -2471,6 +2471,10 @@ private:
     }
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
+    // No tensor images, or every bound image gives a row its bits at every call height up to rows.
+    [[nodiscard]] bool tensor_images_rows_invariant(unsigned rows) const noexcept {
+        return !tensor_weights_ || tensor_weights_->prompt_group_rows_invariant(rows);
+    }
 
     [[nodiscard]] const ResidentHeadPolicy& head_policy() const noexcept { return head_policy_; }
 

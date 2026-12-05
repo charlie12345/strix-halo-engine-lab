@@ -100,7 +100,9 @@ ResidentDecoder<Binding>::ResidentDecoder(const std::string& checkpoint, unsigne
         cohort_policy_.capture_enabled(step_graphs, Backend::kBackendHip && decode_rows_ > 1U));
     if (tensor_formats.attention())
         backend_.bind_tensor_weights(*tensor_weights_, tensor_formats.attention_policy());
-    if (weight_plan_.repacked_prompt_experts() && !tensor_weights_)
+    // Tensor images join the group only when each is height-invariant up to the prefill pass rows (a member's rows
+    // then get their solo bits inside the group call); otherwise the NVFP4 expert group stays refused.
+    if (weight_plan_.repacked_prompt_experts() && tensor_images_rows_invariant(max_rows_))
         repacked_prefill_groups_ = backend_.supports_repacked_prefill_groups();
 #if defined(__HIPCC__)
     const bool screenable = has_tensor_head() ? admit_packed_candidate_head() :

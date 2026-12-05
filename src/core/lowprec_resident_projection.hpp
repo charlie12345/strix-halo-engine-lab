@@ -770,6 +770,14 @@ private:
 public:
     // True when this image runs the TURBO register-B W6 kernel (receipts name only the bound tensors).
     [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
+    // A row's bits are the same at every call height up to max_rows (grouped prefill concatenates member rows):
+    // the activation class does not change with the height, and the bound body is height-invariant. Only the HIP
+    // register-B W6 body is (q6p32_register_b.hpp: a row's bits never depend on the live height or the chunking;
+    // project() and project_group() take it at every height). Other bodies pick splits / operands by height.
+    [[nodiscard]] bool rows_invariant(unsigned max_rows) const noexcept {
+        return register_b_ != nullptr &&
+            tensor_projection_activation_rows_invariant(wide_activation_, max_rows, native_fp8_attention_, activation_policy_);
+    }
 
 private:
     std::unique_ptr<hip_backend::w6_register_b::Binding> register_b_;
@@ -838,6 +846,11 @@ private:
     }
 
 #else
+public:
+    // The CUDA bodies choose split-K and the A8/A16 operand from the call height: no height-invariant body.
+    [[nodiscard]] bool rows_invariant(unsigned) const noexcept { return false; }
+
+private:
     body::RowWeightLaunch launch_;
     body::RowWeightLaunch fused_launch_;
     body::RowWeightLaunch local_group_launch_;

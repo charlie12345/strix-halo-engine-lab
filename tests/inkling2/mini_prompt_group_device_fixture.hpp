@@ -18,6 +18,7 @@
 #include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
+#include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/resident_plan.hpp"
@@ -297,8 +298,22 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 
     MiniTensorWeights formats;
     std::vector<MemberImage> bf16;
-    if (tensor_attention) {
-        if (hip) throw std::invalid_argument("--tensor-attention requires CUDA");
+    if (tensor_attention && hip) {
+        // HIP: the turbo-wide attention image (TURBO + the preset's W6 tiled / register-B members). Prefill runs the
+        // tensor projections too (tensor-all-phases), so there is no BF16 prefill to compare: the group arm below
+        // must give every member, including one shorter than the W6 split height, its solo bits.
+        if (!narrow) throw std::invalid_argument("--tensor-attention on HIP is the narrow (--nvfp4/--coda) group");
+        profile::Inputs inputs;
+        inputs.profile = profile::Name::turbo;
+        inputs.env = [](const char* name) -> const char* {
+            for (const auto& member : kTurboWideMembers)
+                if (member.env == name) return member.value.data();
+            return nullptr;
+        };
+        formats = mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+        if (!formats.attention() || !formats.w6_tiled_attention || !formats.w6_register_b)
+            throw std::logic_error("the turbo-wide fixture requires the W6 tiled register-B attention image");
+    } else if (tensor_attention) {
         profile::Inputs inputs;
         inputs.profile = profile::Name::fast;
         inputs.env = [](const char* name) -> const char* {
@@ -366,7 +381,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     for (unsigned i = 0; i < n; ++i) {
         cohort.prefill(i, prompts[i], true);
         solo[i] = read_member(i);
-        if (tensor_attention) {
+        if (tensor_attention && !hip) {
             if (const auto why = difference(bf16[i], solo[i]); !why.empty())
                 throw std::runtime_error("E4M3 attention changed prefill rows " + std::to_string(lengths[i]) + ": " + why);
         }
@@ -387,7 +402,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         solo0 = copy_taps(decoder, decoder.committed_taps(), lengths.front());
     }
 
-    if (tensor_attention) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
+    if (tensor_attention && !hip) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
     std::vector<serve::GroupCandidate> candidates;

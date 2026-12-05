@@ -197,6 +197,16 @@ public:
         return bound;
     }
 
+    // Grouped prefill may bind these images only when every one gives a row the same bits at every call height
+    // up to max_rows (the group call's height is the members' summed rows, not each member's own).
+    [[nodiscard]] bool prompt_group_rows_invariant(unsigned max_rows) const noexcept {
+        if (head && !head->rows_invariant(max_rows)) return false;
+        for (const auto& layer : layers)
+            for (const auto& image : layer)
+                if (image && !image->rows_invariant(max_rows)) return false;
+        return true;
+    }
+
     std::array<Layer, kPhysicalLayers> layers;
     std::unique_ptr<Image> head;
     std::unique_ptr<tensor_projection::TargetWorkspaces> workspaces;

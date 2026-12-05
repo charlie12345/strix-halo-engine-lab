@@ -455,6 +455,61 @@ bool check_declared_operand(unsigned rows) {
     return ok;
 }
 
+// The resident attention group on BF16-exact rows: the one-plane operand (one MMA term) gives the three-plane bits on
+// the short rows kernel (rows <= 32) and the wide rows kernel (33..64), the decode routes of the resident prologue.
+// Row 0 holds -0, row 1 FP32 subnormals (subnormal partial sums), row 2 large magnitudes; the rest are random.
+bool check_one_plane_rows(unsigned rows) {
+    using strix::core::Bf16Operand;
+    using strix::serve::ResidentDenseRows;
+    constexpr unsigned width = mini::kHiddenWidth;
+    constexpr std::array roles{Role::query, Role::relative, Role::sink, Role::output_gate, Role::key, Role::value};
+    Buffer<float> input(std::size_t{rows} * width);
+    std::uint32_t seed = 0x0B1E5EEDU;
+    const auto next = [&] { seed = 1664525U * seed + 1013904223U; return seed; };
+    for (std::size_t i = 0; i < input.size; ++i) {
+        const float unit = static_cast<float>(static_cast<int>(next() >> 8U) - 8388608) * 0x1p-23F;
+        const std::size_t row = i / width;
+        const float x = row == 0U && rows > 3U ? -0.0F
+            : row == 1U && rows > 3U ? unit * 0x1p-127F
+            : row == 2U && rows > 3U ? unit * 0x1p100F : unit;
+        input.data[i] = strix::attn::group_indexer::bf16_round(x);
+    }
+    std::vector<std::unique_ptr<Buffer<std::uint16_t>>> weights;
+    std::vector<std::unique_ptr<Buffer<float>>> three, one;
+    std::vector<mini::MiniCudaDenseProjection> ref, test;
+    for (const auto role : roles) {
+        const unsigned out = mini::mini_attention_projection_spec(role).output_width;
+        weights.push_back(std::make_unique<Buffer<std::uint16_t>>(std::size_t{out} * width));
+        fill_bf16_weights(*weights.back(), seed);
+        three.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * out, -1234.5F));
+        one.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * out, 4321.5F));
+        ref.push_back({weights.back()->data, out, three.back()->data, false});
+        test.push_back({weights.back()->data, out, one.back()->data, false});
+    }
+    const auto route = rows > cc::kMaxShortRows ? ResidentDenseRows::packed : ResidentDenseRows::automatic;
+    const strix::device::native::StreamOwner stream;
+    const auto run = [&](std::span<const mini::MiniCudaDenseProjection> projections, Bf16Operand operand) {
+        require(strix::core::for_each_bf16_projection_group<cc::kMaxBf16RowProjections>(projections, cudaSuccess,
+            [&](std::span<const mini::MiniCudaDenseProjection> group) {
+                return mini::enqueue_mini_cuda_dense_rows(input.data, width, rows, group, stream.get(),
+                                                          cc::DenseArith::mma3, nullptr, operand, nullptr, route);
+            }));
+    };
+    run(ref, Bf16Operand::fp32);
+    run(test, Bf16Operand::bf16_exact);
+    require(cudaStreamSynchronize(stream.get()));
+    std::size_t differ = 0, words = 0;
+    for (std::size_t p = 0; p < roles.size(); ++p) {
+        words += three[p]->size;
+        for (std::size_t i = 0; i < three[p]->size; ++i)
+            differ += std::memcmp(&three[p]->data[i], &one[p]->data[i], sizeof(float)) != 0;
+    }
+    std::cerr << "CUDA Mini one-plane rows: rows " << rows << " route " << static_cast<int>(route) << " words "
+              << words << " differ " << differ << '
+';
+    return differ == 0;
+}
+
 }  // namespace
 
 
@@ -822,6 +877,11 @@ int main(int argc, char** argv) {
         {"tall projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U); }},
         {"tall projection bits, 2048 rows", [] { return check_tall_attention_projection_bits(2048U); }},
         {"declared operand, 2048 rows", [] { return check_declared_operand(2048U); }},
+        {"one-plane rows bits, 1..64 rows", [] {
+            for (const unsigned rows : {1U, 2U, 8U, 16U, 24U, 32U, 33U, 40U, 48U, 64U})
+                if (!check_one_plane_rows(rows)) return false;
+            return true;
+        }},
         {"tall raw prepare, 2048 rows", [] { return check_tall_raw_prepare(2048U); }},
         {"resident producers, 2048 rows", [] { return check_resident_producers(2048U); }},
     };

@@ -890,8 +890,10 @@ static cudaError_t launch_mma(const MmaCall& c, cudaStream_t s,
     }
     for (int j = c.n; j < kMmaMaxMulti; ++j) ma.tile_end[j] = tiles;
     if constexpr (Wide) {
+        // One term when the caller's operand is BF16-exact: its lower planes are zero, so the skipped MMAs add zero.
         if (c.rows <= kMaxWideBf16Rows)
-            return go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);
+            return c.terms == 1 ? go<WeightFormat::bf16, 8, 1, false, RoundBf16>(c, ma, tiles, s)
+                                : go<WeightFormat::bf16, 8, 3, false, RoundBf16>(c, ma, tiles, s);
         // Bind the existing striped row kernel. Each stripe keeps the short tile's K reduction.
         MmaGroupArgs group{};
         for (int j = 0; j < c.n; ++j) {
@@ -1188,13 +1190,13 @@ cudaError_t dense_mma3_rows_grouped(const rows::Plan& plan, cudaStream_t stream,
 }
 
 static bool bf16_mma3_rows_call(MmaCall& call, const DenseWeight* ws, float* const* ys, int n,
-                               const float* x, std::uint32_t rows) {
-    if (!ws || !ys || !x || n < 1 || n > kMmaMaxMulti || ws[0].in == 0U) return false;
+                               const float* x, std::uint32_t rows, int terms = 3) {
+    if (!ws || !ys || !x || n < 1 || n > kMmaMaxMulti || ws[0].in == 0U || (terms != 1 && terms != 3)) return false;
     call.n = n;
     call.format = WeightFormat::bf16;
     call.in = ws[0].in;
     call.rows = rows;
-    call.terms = 3;
+    call.terms = terms;
     call.x = x;
     for (int i = 0; i < n; ++i) {
         if (ws[i].format != call.format || ws[i].in != call.in || ws[i].out == 0U || !ws[i].data || !ys[i])
@@ -1216,9 +1218,11 @@ cudaError_t dense_bf16_mma3_rows_round(const DenseWeight* ws, float* const* ys, 
 
 cudaError_t dense_bf16_mma3_rows_wide(const DenseWeight* ws, float* const* ys, int n, const float* x,
                                      std::uint32_t rows, bool round_bf16, cudaStream_t stream,
-                                     Bf16WideRowsReuse reuse) {
+                                     Bf16WideRowsReuse reuse, int terms) {
     MmaCall call{};
-    if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows) ||
+    // The striped kernel above 64 rows keeps three terms (a superset: zero planes add zero).
+    if (rows > kMaxWideBf16Rows) terms = 3;
+    if (rows <= kMaxShortRows || !bf16_mma3_rows_call(call, ws, ys, n, x, rows, terms) ||
         !dense_mma_supported_up_to(call, kMaxDecodeRows))
         return cudaErrorInvalidValue;
     return round_bf16 ? launch_mma<true, true>(call, stream, reuse) : launch_mma<false, true>(call, stream, reuse);

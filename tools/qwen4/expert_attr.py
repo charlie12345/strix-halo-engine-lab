@@ -86,7 +86,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("hf_dir")
     ap.add_argument("pack")
-    ap.add_argument("--ids", required=True, help="window token ids (u32 little-endian)")
+    ap.add_argument("--ids", required=True, help="window token ids (whitespace-separated text, or u32)")
     ap.add_argument("--rows", required=True)
     ap.add_argument("--head-rows", type=int, default=64)
     ap.add_argument("--layers", default="")
@@ -96,7 +96,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.threads:
         torch.set_num_threads(a.threads)
-    ids = rf.read_u32(a.ids)
+    raw = open(a.ids, "rb").read()
+    try:  # gate manifests store whitespace-separated ids; prompt dirs store u32
+        ids = [int(t) for t in raw.decode("ascii").split()]
+    except (UnicodeDecodeError, ValueError):
+        ids = rf.read_u32(a.ids)
     rows = [int(r) for r in a.rows.split(",")]
     pos = [len(ids) - a.head_rows + r for r in rows]
     ids = ids[:max(pos) + 1]

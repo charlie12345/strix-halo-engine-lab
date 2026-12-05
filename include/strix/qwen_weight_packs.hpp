@@ -127,7 +127,22 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     v.reserve(info.tensors.size());
     for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
     static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
-    return weight_pack::admit(qwen4_explicit, v, paired);
+    auto admission = weight_pack::admit(qwen4_explicit, v, paired);
+    // The rules check the types of the tensors present; a Qwen4 4-bit pack must also carry its defining tensors, so an
+    // all-Q8_0 file of another model (no routed experts, no PLE table) is never labelled with it.
+    static constexpr std::array<std::string_view, 6> required{
+        "_gate_exps", "_up_exps", "_down_exps", "per_layer_token_embd.weight", "token_embd.weight", "output.weight"};
+    for (const auto need : required) {
+        if (admission.pack == nullptr) break;
+        bool found = false;
+        for (const auto& tensor : v)  // '_..._exps' by substring; the whole-model tensors by exact name
+            found |= need.front() == '_' ? tensor.name.find(need) != std::string_view::npos : tensor.name == need;
+        if (!found) {
+            admission.reason = std::string(admission.pack->id) + " requires a tensor matching " + std::string(need);
+            admission.pack = nullptr;
+        }
+    }
+    return admission;
 }
 // A TURBO-class pack (arithmetic "turbo:...") carries lossy bits: a run on it is labelled TURBO whatever the profile.
 inline constexpr bool turbo_class(const weight_pack::Decl& decl) { return decl.arithmetic.starts_with("turbo:"); }

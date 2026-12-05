@@ -75,6 +75,9 @@ def plan_sources(conv, hf_dir):
         p, _ = conv.plan_main(st, conv.text_config(hf_dir), "q4_k")
     finally:
         p_cls.src, p_cls.add = orig_src, orig_add
+    tc = conv.text_config(hf_dir)
+    if tc["linear_value_head_dim"] % 32:  # ssm_out keeps whole value-head column blocks: they must not split a block
+        raise RuntimeError("value head dim %d is not a multiple of the Q8_0 block" % tc["linear_value_head_dim"])
     return {k: v for k, v in pairs.items() if "_exps." not in k and k != "per_layer_token_embd.weight"}, p
 
 

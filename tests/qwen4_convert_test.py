@@ -632,7 +632,7 @@ def test_pack_ref_q8_0(tmp):
     rng = np.random.default_rng(11)
     x = (rng.standard_normal((6, 128)) * rng.choice([1e-3, 1.0, 40.0], (6, 1))).astype(np.float32)
     x[1, 32:64] = 0.0
-    x[2, :32] = np.arange(32, dtype=np.float32) - 15.5  # amax 16.5 -> .5 ties on the integer grid of d
+    x[2, :32] = np.arange(32, dtype=np.float32) - 15.5  # amax 15.5: many values on half steps of d
     x[3, :2] = (-1e-4, 1e-4)  # codes 0 of both signs: +0 after dequantization, as ggml
     x[3, 2:32] = 1.0
     want = cv.ggml_ref_quant.dequant_q8_0(cv.base.quant_q8_0(x), 6, 128).astype(np.float32)

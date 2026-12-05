@@ -377,7 +377,8 @@ def main(argv=None):
     r.add_argument("--ple-pack", metavar="GGUF", help="pack (or pack part) whose PLE table the --ple-arms read")
     r.add_argument("--ple-arms", default="", help="REPLAY,FREE: two arm names that read the --ple-pack PLE rows")
     r.add_argument("--pack", metavar="GGUF", help="run the reference on this pack's stored weights (tools/qwen4/"
-                   "pack_ref.py: experts, Q8_0 matrices; with --ple-pack PACK --ple-arms R,F for its PLE table too)")
+                   "pack_ref.py: experts, Q8_0 matrices and its PLE table, in every arm; arm names other than REF / NULL* "
+                   "need --ple-pack PACK --ple-arms REPLAY,FREE)")
     e = sub.add_parser("engine")
     e.add_argument("--bin", required=True)
     e.add_argument("--model", required=True)

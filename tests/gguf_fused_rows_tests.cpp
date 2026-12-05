@@ -260,6 +260,16 @@ int main() {
         for (auto& t : ple.info.tensors)
             if (t.name == "per_layer_token_embd.weight") t.ggml_type = iq4_nl;
         check(!strix::qwen_packs::admit_qwen4_pack(ple.info).pack, "UD+5 requires the Q5_1 PLE table");
+        const auto without = [&](std::string_view drop) {
+            auto b = udp;
+            std::erase_if(b.info.tensors, [&](const auto& t) { return t.name.find(drop) != std::string::npos; });
+            return strix::qwen_packs::admit_qwen4_pack(b.info);
+        };
+        const auto no_ple = without("per_layer_token_embd");
+        check(!no_ple.pack && no_ple.reason.find("per_layer_token_embd.weight") != std::string::npos,
+              "UD+5 refused without its PLE table");
+        check(!without("_exps").pack, "UD+5 refused without routed experts (an all-Q8_0 file of another model)");
+        check(!without("token_embd.weight").pack, "UD+5 refused without the embedding (token_embd also covers the PLE name)");
     }
     if (failures != 0) {
         std::fprintf(stderr, "gguf fused rows tests: %d failure(s)\n", failures);

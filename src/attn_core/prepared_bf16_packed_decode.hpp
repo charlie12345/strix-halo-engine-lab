@@ -63,8 +63,10 @@ struct WmmaShortLanes : Lanes {
 template <class Policy>
 inline constexpr bool lowbit_paged = [] {
     if constexpr (DensePagedPieces<Policy> && requires { Policy::kv_form; }) {
+        // The E4M3 group-32 form decodes through the same read_piece as the 4-bit forms; without it the FP8 KV
+        // (--kv fp8) took the spilling flash_lanes fallback.
         return Policy::kv_form == kv::Form::int4_g16 || Policy::kv_form == kv::Form::nvfp4_g16_row ||
-               Policy::kv_form == kv::Form::nvfp4_g16_paged;
+               Policy::kv_form == kv::Form::nvfp4_g16_paged || Policy::kv_form == kv::Form::e4m3_e8m0_g32;
     }
     return false;
 }();

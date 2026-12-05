@@ -772,7 +772,7 @@ public:
                               std::span<unsigned> usable, unsigned wide_bucket = 0U) const {
         const auto rows = wide_bucket == 0U ? top.size() : wide_bucket;
         const auto lanes = wide_bucket == 0U ? groups.size() : wide_bucket / WideVerifyPlan::lane_rows;
-        const auto prefix = reply_host(slots_.last_read()).subspan(1U + rows, 2U * lanes);
+        const auto prefix = reply_host(slots_.readable_last()).subspan(1U + rows, 2U * lanes);
         std::ranges::copy(prefix.first(groups.size()), keep.begin());
         std::ranges::copy(prefix.subspan(lanes, groups.size()), usable.begin());
         core::CohortGreedyPrefix::restore_resident_inputs(groups, top, accepted, keep, usable);
@@ -839,8 +839,10 @@ public:
     // The host is done with the slot's picks and prefixes; the slot may take a later round.
     void collect_reply(unsigned slot) { slots_.collect(slot); }
 
-    [[nodiscard]] unsigned pick(unsigned row) const noexcept {
-        return reply_host(slots_.last_read())[std::size_t{row} + 1U];
+    // Slot-less pick: the last read slot. With two slots it is a std::logic_error once that slot was collected (a
+    // later no-arg wait_reply() frees it before reading the next); a lagged reader uses pick(row, slot).
+    [[nodiscard]] unsigned pick(unsigned row) const {
+        return reply_host(slots_.readable_last())[std::size_t{row} + 1U];
     }
 
     [[nodiscard]] unsigned pick(unsigned row, unsigned slot) const {

@@ -370,13 +370,13 @@ public:
         return dflash_->device_draft_ring();
     }
     [[nodiscard]] std::uint64_t prepare_from_draft_ring(std::span<const ::strix::session::SlotRows> windows,
-                                                        std::span<const std::uint32_t> committed, bool resident,
+                                                        std::span<const std::uint32_t> starts, bool resident,
                                                         unsigned wide_lanes = 0U) override {
         if (!admitted_.empty() && (!wide_round_ || !resident)) return 0U;
         if (resident_sidecar_ || !dflash_ || !block_round_available() || block_reply_pending_) return 0U;
         if (!wide_round_ && !std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); }))
             return 0U;
-        return dflash_->prepare_round_lookahead_from_ring(windows, committed, decoder_.cohort_draft_tap_rows(),
+        return dflash_->prepare_round_lookahead_from_ring(windows, starts, decoder_.cohort_draft_tap_rows(),
                                                           resident, wide_lanes);
     }
 

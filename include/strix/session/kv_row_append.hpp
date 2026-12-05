@@ -1052,15 +1052,24 @@ public:
     // overrun stub (its lagged window restored by settle_lag) is repaired by re-running the window at the committed
     // frontier through the same staged append as a synchronous stage (chunk.first_position == committed()), so its KV
     // rows, convolution history and tape are bitwise those of staging it there directly. The window keeps its shape.
-    // A failed re-run leaves nothing staged (and follows append's poison rules).
+    // The stub is dropped only once the re-run is staged; a re-run that throws poisons the state (the stub cannot
+    // stand for a window that may have been partly written).
     template <class Backend, class Work, class Validate>
     void repair_overrun(Backend& backend, KvAppendChunk chunk, std::span<float> history_checkpoint,
                         std::span<std::uint16_t> kv_checkpoint, Work work, Validate validate) {
         if (poisoned_ || !pending_ || !pending_->overrun || lagged_ || chunk.first_position != committed_ ||
             chunk.rows != pending_->rows)
             throw std::invalid_argument("invalid resident lagged window repair");
+        auto stub = std::move(pending_);
         pending_.reset();
-        append(backend, chunk, history_checkpoint, kv_checkpoint, std::move(work), std::move(validate), nullptr, true);
+        try {
+            append(backend, chunk, history_checkpoint, kv_checkpoint, std::move(work), std::move(validate), nullptr,
+                   true);
+        } catch (...) {
+            if (!pending_) pending_ = std::move(stub);
+            poison();
+            throw;
+        }
     }
 
     template <class Backend>

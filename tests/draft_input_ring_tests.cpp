@@ -190,15 +190,17 @@ int main() {
                 }
             }
             // Consumer: lagged round N+1 from the ring vs the host-built N+1 inputs (start = committed + keep,
-            // tokens = bonus + chained drafts), bitwise, over random window rows and committed rows.
+            // tokens = bonus + chained drafts), bitwise, over random window rows. `committed` is the lane's committed
+            // rows before N's head commits; the start is the entry's own frontier, so a consumer that runs before or
+            // after the head's commit (committed + keep) gets the same start.
             {
-                const std::uint32_t committed = uniform(0U, 5000U);
+                const std::uint32_t committed = position[seed.slot];
                 const unsigned depth = host.frontier.depth;
                 const unsigned rows = uniform(1U, 8U);
                 const spec::RoundFrontier grant{lease[seed.slot], host.frontier.position, host.frontier.anchor, depth,
                                                 true};
                 std::vector<std::uint32_t> got_ids(rows, 0xFFFFU), got_pos(rows, 0xFFFFU);
-                const bool taken = spec::apply_draft_ring_window(ring, seed.slot, grant, committed, rows,
+                const bool taken = spec::apply_draft_ring_window(ring, seed.slot, grant, rows,
                     [&](unsigned i, std::uint32_t token, std::uint32_t pos) {
                         got_ids[i] = token;
                         got_pos[i] = pos;
@@ -222,6 +224,16 @@ int main() {
                     for (unsigned i = 0; i < rows; ++i)
                         same = same && got_ids[i] == packed[i] && got_pos[i] == committed + keep[seed.window] + i;
                     check(same, "consumer bitwise == host N+1", round, lane);
+                    // One position convention before and after N's head commit.
+                    const auto take = spec::take_draft_ring_input(entry, grant, rows);
+                    const auto start = spec::draft_ring_window_start(entry);
+                    check(take.rows == rows && take.start == got_pos[0] && start == got_pos[0],
+                          "take / apply / start agree", round, lane);
+                    check(spec::draft_ring_start_matches(entry, committed, false) &&
+                              spec::draft_ring_start_matches(entry, committed + keep[seed.window], true),
+                          "start before head commit == start after", round, lane);
+                    check(!spec::draft_ring_start_matches(entry, committed + keep[seed.window], false),
+                          "keep counted twice is refused", round, lane);
                     ++consumer_takes;
                 } else {
                     ++consumer_fallbacks;
@@ -229,12 +241,12 @@ int main() {
                 // A stale lease (evicted + readmitted slot) or a moved frontier always falls back.
                 auto stale = grant;
                 stale.lease += 1U;
-                check(!spec::apply_draft_ring_window(ring, seed.slot, stale, committed, rows,
+                check(!spec::apply_draft_ring_window(ring, seed.slot, stale, rows,
                                                      [](unsigned, std::uint32_t, std::uint32_t) {}),
                       "consumer stale lease", round, lane);
                 auto moved = grant;
                 moved.position += 1U;
-                check(!spec::apply_draft_ring_window(ring, seed.slot, moved, committed, rows,
+                check(!spec::apply_draft_ring_window(ring, seed.slot, moved, rows,
                                                      [](unsigned, std::uint32_t, std::uint32_t) {}),
                       "consumer moved frontier", round, lane);
             }
@@ -283,7 +295,7 @@ int main() {
         spec::AdvanceDraftRingHead{&head}(0U);
         check(head == start + 1U, "head advance (wrap)", start, 0U);
         const spec::RoundFrontier grant{9U, 4U, 5U, 3U, true};
-        check(spec::apply_draft_ring_window(ring, 1U, grant, 10U, 2U, [](unsigned, std::uint32_t, std::uint32_t) {}),
+        check(spec::apply_draft_ring_window(ring, 1U, grant, 2U, [](unsigned, std::uint32_t, std::uint32_t) {}),
               "fresh entry taken", start, 0U);
         check(&ring.at(1U, head - 1U) == &ring.at(1U, start) && &ring.at(1U, head) != &ring.at(1U, head - 1U),
               "wrap slot mapping", start, 0U);
@@ -293,7 +305,7 @@ int main() {
         for (unsigned slot = 0; slot < kSlots; ++slot) {
             check(!ring.at(slot, head).next.frontier.ready && !ring.at(slot, head - 1U).next.frontier.ready,
                   "skip clears both entries", start, slot);
-            check(!spec::apply_draft_ring_window(ring, slot, grant, 10U, 1U,
+            check(!spec::apply_draft_ring_window(ring, slot, grant, 1U,
                                                  [](unsigned, std::uint32_t, std::uint32_t) {}),
                   "skip falls back", start, slot);
         }

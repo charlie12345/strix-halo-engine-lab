@@ -96,6 +96,23 @@ void one_slot() {
     expect_throw([] { ReplySlotRing bad{3U}; (void)bad; }, "three slots refused");
 }
 
+// A slot-less read (pick(row) of the round graph) after the no-arg wait collected its slot: a logic_error with two
+// slots, always slot 0 with one.
+void slotless_read_after_collect() {
+    ReplySlotRing ring{2U};
+    const unsigned a = ring.submit();
+    (void)ring.submit();
+    expect(ring.mark_read(a, false), "first read");
+    expect(ring.readable_last() == a, "slot-less read while the slot is read");
+    ring.collect_read();  // what the next no-arg wait does before it reads the other slot
+    expect_throw([&] { (void)ring.readable_last(); }, "slot-less read after collect refused");
+    ReplySlotRing one{1U};
+    (void)one.submit();
+    (void)one.mark_read(0U, true);
+    (void)one.submit();
+    expect(one.readable_last() == 0U, "one slot: slot-less read is slot 0");
+}
+
 }  // namespace
 
 int main() {
@@ -104,6 +121,7 @@ int main() {
     error_drain();
     reuse_after_collect();
     one_slot();
+    slotless_read_after_collect();
     if (failures != 0) return 1;
     std::puts("spec reply slots: ok");
     return 0;

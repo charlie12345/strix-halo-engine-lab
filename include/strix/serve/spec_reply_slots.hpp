@@ -86,6 +86,14 @@ public:
 
     [[nodiscard]] unsigned last_submitted() const noexcept { return last_submitted_; }
     [[nodiscard]] unsigned last_read() const noexcept { return last_read_; }
+    // The slot a slot-less pick reads (the last read). With two slots the no-arg wait collects every read slot before
+    // it reads the next one, so a slot-less read is valid only while that slot is still read (not collected, not
+    // reused): otherwise std::logic_error. One slot: always slot 0.
+    [[nodiscard]] unsigned readable_last() const {
+        if (count_ > 1U && states_[last_read_] != State::read)
+            throw std::logic_error("slot-less reply read after its slot was collected");
+        return last_read_;
+    }
     [[nodiscard]] std::uint64_t reads(unsigned slot) const { return reads_.at(checked(slot)); }
     [[nodiscard]] std::uint64_t blocked_waits(unsigned slot) const { return blocked_waits_.at(checked(slot)); }
 

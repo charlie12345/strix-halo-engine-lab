@@ -1316,6 +1316,7 @@ public:
         const auto& round = *round_drafts_;
         unsigned mismatches = 0U;
         draft_ring_checked_.assign(ring.slots, false);
+        draft_ring_expected_.assign(ring.slots, RoundFrontier{});
         for (const auto& seed : round.seeds.host().first(round.launch_lanes().size())) {
             if (seed.width == 0U || seed.slot >= ring.slots || seed.window >= keep.size() ||
                 seed.window >= usable.size() || seed.window >= stops.size() || seed.row + seed.width > top.size())
@@ -1328,6 +1329,7 @@ public:
                 ++mismatches;
             } else {
                 draft_ring_checked_[seed.slot] = true;
+                draft_ring_expected_[seed.slot] = expected.frontier;
             }
         }
         // A slot this round did not write (or did not check) still holds an older round's entry at head - 1.
@@ -1352,23 +1354,27 @@ public:
     }
 
     // The lookahead of round N+1 seeded from the ring head instead of host ids: each window's first row is the
-    // entry's bonus and the following rows its chained drafts. A lane whose entry is not ready, whose lease does not
-    // match the target's sequence, or whose chain does not cover the window returns 0 (synchronous path).
+    // entry's bonus and the following rows its chained drafts. The lease is the host's own: the target's sequence and
+    // the frontier (position, anchor, depth) the host computed from round N's reply at reconcile, never the entry's.
+    // A lane whose entry is not ready, was not reconciled, whose lease does not match, whose start is not `starts[i]`
+    // (the caller's planned window start) or whose chain does not cover the window returns 0 (synchronous path).
     [[nodiscard]] std::uint64_t prepare_round_lookahead_from_ring(std::span<const ::strix::session::SlotRows> windows,
-                                                                  std::span<const std::uint32_t> committed,
+                                                                  std::span<const std::uint32_t> starts,
                                                                   unsigned tap_limit, bool resident,
                                                                   unsigned wide_lanes = 0U) {
         const auto ring = reconciled_draft_ring();
-        if (!ring || committed.size() != windows.size()) return 0U;
+        if (!ring || starts.size() != windows.size()) return 0U;
         ring_ids_.clear();
         for (std::size_t i = 0; i < windows.size(); ++i) {
             const auto& window = windows[i];
             const auto* entry = newest_draft_ring_entry(*ring, window.slot);
-            if (entry == nullptr) return 0U;
-            const auto& frontier = entry->next.frontier;
+            if (entry == nullptr || window.slot >= draft_ring_checked_.size() || !draft_ring_checked_[window.slot] ||
+                window.slot >= draft_ring_expected_.size() || draft_window_start_mismatch(*entry, starts[i]))
+                return 0U;
+            const auto& frontier = draft_ring_expected_[window.slot];
             const RoundFrontier expected{target_.lane_sequence(window.slot), frontier.position, frontier.anchor,
                                          frontier.depth, true};
-            const bool covered = apply_draft_ring_window(*ring, window.slot, expected, committed[i], window.rows,
+            const bool covered = apply_draft_ring_window(*ring, window.slot, expected, window.rows,
                 [&](unsigned, std::uint32_t token, std::uint32_t) { ring_ids_.push_back(token); });
             if (!covered) return 0U;
         }
@@ -3225,6 +3231,10 @@ private:
     std::optional<serve::SpeculativeRoundHostBuffer<std::uint32_t>> draft_ring_head_;
     std::uint32_t draft_ring_seen_ = 0U;
     std::vector<bool> draft_ring_checked_;
+    std::vector<RoundFrontier> draft_ring_expected_;  // host successor frontier per slot at the last reconcile
+    [[nodiscard]] static bool draft_window_start_mismatch(const DraftRingEntry& entry, std::uint32_t start) noexcept {
+        return draft_ring_window_start(entry) != start;
+    }
     std::vector<std::uint32_t> ring_ids_;
     std::uint64_t draft_ring_mismatches_ = 0U;
     std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> sampled_round_takes_;

@@ -185,30 +185,49 @@ inline void invalidate_draft_ring(const DraftRingView& ring) noexcept {
 // --- Consumer: round N+1's inputs from the ring (lagged round) ---
 //
 // The lagged round N+1 is prepared before the host reads round N. Its window for a lane is the ring's newest entry:
-// the first row is the bonus (ids[0]) and the next rows the chained drafts, at positions committed + keep_N + i
-// (committed: the lane's committed rows before round N's head commits; keep_N: the device greedy prefix stored in the
-// entry). The entry is taken only when it is ready and its lease (sequence, frontier position, anchor) matches the
-// take the scheduler grants (matches_round_draft); otherwise the lane falls back to the synchronous path.
+// the first row is the bonus (ids[0]) and the next rows the chained drafts, at positions draft_ring_window_start(entry)
+// + i. The start is the entry's own frontier (advance_round_draft: the drafter frontier of round N moved by keep_N,
+// which is the lane's committed rows before N's head commits + keep_N): it does not depend on whether the host has
+// committed N's head yet. The entry is taken only when it is ready and its lease (sequence, frontier position, anchor)
+// matches the take the scheduler grants (matches_round_draft); otherwise the lane falls back to the synchronous path.
 struct DraftRingInput {
     std::uint32_t start = 0U;  // position of ids[0]
     std::uint32_t rows = 0U;   // rows of the window, 0 = fall back to the synchronous path
     std::uint32_t ids[exec::kResidentDraftVerifyRows]{};
 };
 
+// The one definition of round N+1's first position for a ring entry (every consumer uses it).
+[[nodiscard]] STRIX_DRAFT_RING_HD constexpr std::uint32_t draft_ring_window_start(const DraftRingEntry& entry) noexcept {
+    return entry.next.frontier.position;
+}
+
+// Host check of the start against the lane's committed rows: before N's head commits the start is committed + keep_N,
+// after it the start is committed (the commit moved the lane by keep_N).
+[[nodiscard]] constexpr bool draft_ring_start_matches(const DraftRingEntry& entry, std::uint32_t committed,
+                                                      bool head_committed) noexcept {
+    const std::uint64_t at = std::uint64_t{committed} + (head_committed ? 0U : entry.keep);
+    return std::uint64_t{draft_ring_window_start(entry)} == at;
+}
+
+// The entry may be taken: ready chain, a kept head, a lease that matches, room for the window's positions.
+[[nodiscard]] STRIX_DRAFT_RING_HD constexpr bool draft_ring_entry_takes(const DraftRingEntry& entry,
+                                                                      const RoundFrontier& expected) noexcept {
+    return entry.usable != 0U && entry.usable <= exec::kResidentDraftVerifyRows && entry.keep != 0U &&
+           matches_round_draft(entry.next.frontier, expected, 1U) &&
+           draft_ring_window_start(entry) <= UINT32_MAX - exec::kResidentDraftVerifyRows;
+}
+
 // `expected`: the grant for the lane (lease = sequence, position / anchor of the frontier the drafter must stand at,
 // depth = drafts granted). `rows` caps the window (0 = the whole chain). A take needs ready + matching lease.
 [[nodiscard]] STRIX_DRAFT_RING_HD constexpr DraftRingInput take_draft_ring_input(const DraftRingEntry& entry,
                                                                                 const RoundFrontier& expected,
-                                                                                std::uint32_t committed,
                                                                                 unsigned rows) noexcept {
     DraftRingInput input{};
-    if (entry.usable == 0U || entry.usable > exec::kResidentDraftVerifyRows || entry.keep == 0U) return input;
-    if (!matches_round_draft(entry.next.frontier, expected, 1U)) return input;
-    if (committed > UINT32_MAX - entry.keep - exec::kResidentDraftVerifyRows) return input;
+    if (!draft_ring_entry_takes(entry, expected)) return input;
     unsigned take = entry.usable;
     if (expected.depth + 1U < take) take = expected.depth + 1U;
     if (rows != 0U && rows < take) take = rows;
-    input.start = committed + entry.keep;
+    input.start = draft_ring_window_start(entry);
     input.rows = take;
     for (unsigned i = 0U; i < take; ++i) input.ids[i] = entry.ids[i];
     return input;
@@ -226,19 +245,16 @@ struct DraftRingInput {
 // Writes token / position of each row through `row(i, token, position)`; returns false for the synchronous path.
 template <class Row>
 STRIX_DRAFT_RING_HD constexpr bool apply_draft_ring_window(const DraftRingView& ring, unsigned slot,
-                                                         const RoundFrontier& expected, std::uint32_t committed,
-                                                         unsigned window_rows, const Row& row) {
+                                                         const RoundFrontier& expected, unsigned window_rows,
+                                                         const Row& row) {
     const auto* entry = newest_draft_ring_entry(ring, slot);
     if (entry == nullptr || window_rows == 0U) return false;
     // Same rule as take_draft_ring_input, reading the entry in place (no per-thread copy of the id array).
-    if (entry->usable == 0U || entry->usable > exec::kResidentDraftVerifyRows || entry->keep == 0U ||
-        !matches_round_draft(entry->next.frontier, expected, 1U) ||
-        committed > UINT32_MAX - entry->keep - exec::kResidentDraftVerifyRows)
-        return false;
+    if (!draft_ring_entry_takes(*entry, expected)) return false;
     unsigned take = entry->usable;
     if (expected.depth + 1U < take) take = expected.depth + 1U;
     if (take < window_rows) return false;
-    const std::uint32_t start = committed + entry->keep;
+    const std::uint32_t start = draft_ring_window_start(*entry);
     for (unsigned i = 0U; i < window_rows; ++i) row(i, entry->ids[i], start + i);
     return true;
 }

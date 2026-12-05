@@ -2798,7 +2798,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 if (chain_candidate && speculative_round_graph_)
                     speculative_round_graph_->mark_phase(Phase::foreground_begin);
                 draft_key = lag_ring
-                    ? draft->prepare_from_draft_ring(lanes, lag_ring_committed_, resident)
+                    ? draft->prepare_from_draft_ring(lanes, lag_ring_starts_, resident)
                     : draft->prepare(lanes, ids, resident, wide_bucket / WideVerifyPlan::lane_rows);
                 if (wide_bucket != 0U && draft_key != 0U)
                     round_foreground = !draft->resident_inputs().reuses_prepared;

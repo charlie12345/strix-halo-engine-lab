@@ -340,6 +340,38 @@ void backend_failures() {
     }
 }
 
+// A repair whose re-run throws (the append's work, then its finish) keeps no silent stub: the state is poisoned and
+// still refuses commits other than keep 0 of the stub it held.
+void repair_failures() {
+    const std::vector<std::uint32_t> tokens(kMaxChunk, 7U);
+    for (unsigned form = 0; form < 2U; ++form) {
+        Lane lane;
+        lane.append(4U, true);
+        check(lane.stage_lag(3U), "lagged window staged");
+        lane.commit(1U, false, tokens);
+        check(lane.state.staged() && lane.state.overrun() && !lane.state.poisoned(), "overrun stub after keep 1");
+        const auto first = lane.state.committed();
+        const unsigned slot = 1U - lane.head_slot;
+        bool thrown = false;
+        try {
+            if (form == 0U) {
+                lane.state.repair_overrun(lane, {first, 3U}, lane.history_backup[slot], lane.kv_backup[slot],
+                                          [] { throw std::runtime_error("injected repair work failure"); }, [] {});
+            } else {
+                lane.fail_finish = true;
+                lane.state.repair_overrun(lane, {first, 3U}, lane.history_backup[slot], lane.kv_backup[slot],
+                                          [&] { lane.forward(first, 3U); }, [] {});
+            }
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        lane.fail_finish = false;
+        check(thrown, "a throwing repair append propagates");
+        check(lane.state.poisoned(), "a throwing repair append poisons the lane");
+        check(lane.state.committed() == first, "a throwing repair append commits nothing");
+    }
+}
+
 // A taped head may not publish its tape prefix while a lagged window sits on its frontier.
 void publish_refused_under_lag() {
     Lane lane;
@@ -361,6 +393,7 @@ void publish_refused_under_lag() {
 int main() {
     refusals();
     backend_failures();
+    repair_failures();
     publish_refused_under_lag();
     for (unsigned seed = 1; seed <= 200U; ++seed) {
         random_sequences(seed, false, false);

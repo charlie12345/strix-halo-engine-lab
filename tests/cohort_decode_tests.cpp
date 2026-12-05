@@ -3625,6 +3625,20 @@ public:
             check(accept[g] == round.keep[g], "lagged commit: the host commits the device greedy prefix");
             auto& ctx = ctx_.at(lane);
             ctx.insert(ctx.end(), round.windows[g].begin(), round.windows[g].begin() + accept[g]);
+            if (zero_ended_keep && rounds_.size() > 1U) {
+                // The lane stops in this round: the device drops its queued window and reports keep 0 (anchors stay).
+                bool stopped = false;
+                for (std::uint32_t r = 0U; r < accept[g]; ++r)
+                    stopped = stopped ||
+                        std::ranges::find(round.stops[g], round.top[round.offsets[g] + r]) != round.stops[g].end();
+                auto& next = rounds_[1];
+                for (std::size_t n = 0; stopped && n < next.lanes.size(); ++n)
+                    if (next.lanes[n] == lane) {
+                        next.keep[n] = 0U;
+                        ++zeroed_keeps;
+                    }
+                if (stopped) continue;
+            }
             if (accept[g] != round.rows[g]) {
                 // Partial keep: the device frontier moves to committed + keep, and a queued round is repaired there.
                 auto& device = device_.at(lane);
@@ -3644,7 +3658,8 @@ public:
     }
 
     std::uint64_t lagged_submits = 0U, aborted_lanes = 0U, resident_rounds = 0U, steady_reads = 0U, steady_waits = 0U,
-                  repairs = 0U;
+                  repairs = 0U, zeroed_keeps = 0U;
+    bool zero_ended_keep = false;
     std::uint64_t fail_submit_at = 0U, corrupt_anchor_at = 0U, discards = 0U;
     mutable std::uint64_t anchor_reads = 0U;
     [[nodiscard]] std::size_t unread() const noexcept { return rounds_.size(); }
@@ -3855,6 +3870,35 @@ void test_lagged_commit() {
         check(lag.steady_waits * 16U <= lag.steady_reads, "lagged commit band edges: fence waits ~0 away from edges");
         std::cout << "lagged commit band edges C4: fence waits " << lag.reads[1] << "/" << lag.reads[0]
                   << " (unbanded " << free.reads[1] << "/" << free.reads[0] << ")\n";
+    }
+    // An ended lane whose queued window the device dropped (keep 0) while anchors are reported: the host skips it
+    // before the keep and anchor checks; ids stay those of the solo run.
+    {
+        LaggedResidentFixture backend(4U, true);
+        backend.zero_ended_keep = true;
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.device_greedy_prefix = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.lagged_commit = true;
+        CohortDecoder decoder(backend, cfg);
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < 4U; ++i) {
+            requests.push_back({i, {i % 7U + 1U, i % 3U + 2U}, 140U, {}});
+            requests.back().stop.push_back(solo(requests.back(), 97U)[5U + i % 11U]);
+            decoder.submit(requests.back());
+        }
+        decoder.run();
+        for (auto& result : decoder.take_finished()) {
+            check(result.error.empty(), "lagged commit ended keep 0: no request fails (" + result.error + ")");
+            check(result.ids == solo(requests.at(result.id), 97U), "lagged commit ended keep 0: ids == solo run");
+        }
+        check(backend.zeroed_keeps != 0U && backend.anchor_reads != 0U,
+              "lagged commit ended keep 0: the device dropped an ended window with anchors present");
     }
     // A submit failure with a round queued, and an anchor mismatch: every unread round is dropped (discard_verify)
     // and its lanes fail; nothing stays queued, no lane is released while in flight (release check above).

@@ -819,8 +819,8 @@ public:
 
     // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT; host form of
     // serve::ApplyDraftRingRows). For each planned window, takes the ring's newest entry of the slot when it is ready,
-    // its lease matches `expected` and its chain covers the window: tokens = bonus + chained drafts, start = the
-    // slot's committed rows + the device keep of round N stored in the entry. Writes `tokens` (sum of rows) and
+    // its lease matches `expected` and its chain covers the window: tokens = bonus + chained drafts, start =
+    // spec::draft_ring_window_start(entry) (the entry's own frontier; the same before and after N's head commits). Writes `tokens` (sum of rows) and
     // `starts` (one per lane) and returns true when every lane is covered; false = the round stays synchronous
     // (stage_resident_slot_rows(..., lag) with host tokens). `ring` is the drafter's reconciled host view
     // (RoundProposer::reconciled_draft_ring()).
@@ -834,11 +834,9 @@ public:
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto& lane = lanes[i];
             if (at + lane.rows > tokens.size()) return false;
-            const auto& state = slots_.at(lane.slot)->state();
-            const auto committed = static_cast<std::uint32_t>(state.committed());
             auto* out = tokens.data() + at;
             std::uint32_t first = 0U;
-            const bool covered = spec::apply_draft_ring_window(ring, lane.slot, expected[i], committed, lane.rows,
+            const bool covered = spec::apply_draft_ring_window(ring, lane.slot, expected[i], lane.rows,
                 [&](unsigned row, std::uint32_t token, std::uint32_t position) {
                     out[row] = token;
                     if (row == 0U) first = position;
@@ -879,19 +877,23 @@ public:
         const auto ring = speculative_round_draft_->reconciled_draft_ring();
         if (!ring) return false;
         lag_ring_expected_.clear();
-        lag_ring_committed_.clear();
         lag_ring_starts_.assign(lanes.size(), 0U);
         for (const auto& lane : lanes) {
             const auto* entry = spec::newest_draft_ring_entry(*ring, lane.slot);
             if (entry == nullptr) return false;
-            // The lease is checked against the target's sequence by prepare_from_draft_ring.
+            // The lease is checked against the target's sequence and the drafter's reconciled frontier by
+            // prepare_from_draft_ring.
             lag_ring_expected_.push_back(entry->next.frontier);
-            lag_ring_committed_.push_back(static_cast<std::uint32_t>(slots_.at(lane.slot)->state().committed()));
         }
         if (!lagged_round_inputs_from_ring(lanes, *ring, lag_ring_expected_, tokens, lag_ring_starts_)) return false;
         at_head_frontier = true;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             const auto& state = slots_.at(lanes[i].slot)->state();
+            // One position convention: the ring start is the entry's frontier, which is the head's start + keep_N
+            // while the head is staged and the committed rows once it committed.
+            const auto* entry = spec::newest_draft_ring_entry(*ring, lanes[i].slot);
+            if (!spec::draft_ring_start_matches(*entry, static_cast<std::uint32_t>(state.committed()), !state.staged()))
+                throw std::logic_error("lagged commit: the draft ring start differs from the lane's committed rows");
             at_head_frontier = at_head_frontier && lag_ring_starts_[i] == state.committed() + state.staged_rows();
         }
         lag_ring_round_ = at_head_frontier;
@@ -3617,7 +3619,7 @@ private:
     bool lag_ring_round_ = false;
     bool defer_reply_ = false;
     std::vector<spec::RoundFrontier> lag_ring_expected_;
-    std::vector<std::uint32_t> lag_ring_committed_, lag_ring_starts_;
+    std::vector<std::uint32_t> lag_ring_starts_;
     struct DeferredReply {
         unsigned slot = 0U;
         std::vector<::strix::session::SlotRows> lanes;

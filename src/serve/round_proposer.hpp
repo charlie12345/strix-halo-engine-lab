@@ -359,6 +359,27 @@ public:
         }
     }
 
+    // Lagged round N+1 (STRIX_SPEC_LAGGED_COMMIT): the drafter's reconciled ring (host view) and device ring, and
+    // the lookahead seeded from the ring head. Without a DFlash ring (DSpark sidecar, switch off): nullopt / 0.
+    [[nodiscard]] std::optional<spec::DraftRingView> reconciled_draft_ring() const {
+        if (resident_sidecar_ || !dflash_) return std::nullopt;
+        return dflash_->reconciled_draft_ring();
+    }
+    [[nodiscard]] std::optional<spec::DraftRingView> device_draft_ring() const {
+        if (resident_sidecar_ || !dflash_) return std::nullopt;
+        return dflash_->device_draft_ring();
+    }
+    [[nodiscard]] std::uint64_t prepare_from_draft_ring(std::span<const ::strix::session::SlotRows> windows,
+                                                        std::span<const std::uint32_t> committed, bool resident,
+                                                        unsigned wide_lanes = 0U) {
+        if (!admitted_.empty() && (!wide_round_ || !resident)) return 0U;
+        if (resident_sidecar_ || !dflash_ || !block_round_available() || block_reply_pending_) return 0U;
+        if (!wide_round_ && !std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); }))
+            return 0U;
+        return dflash_->prepare_round_lookahead_from_ring(windows, committed, decoder_.cohort_draft_tap_rows(),
+                                                          resident, wide_lanes);
+    }
+
     [[nodiscard]] const char* drafters_name() const noexcept {
         return dspark_ && dflash_ ? "dspark+dflash2 (selector)" : dflash_ ? "dflash2" : "dspark";
     }

@@ -7,6 +7,7 @@
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_mailbox.hpp"
 #include "strix/session/step_replay.hpp"
+#include "strix/spec/draft_input_ring.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -71,6 +72,44 @@ struct DraftWindowPicks {
         return pick.failure != 0U ? vocabulary : pick.token;
     }
 };
+
+// Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT): pointwise over the lanes of the
+// planned N+1 window, each lane's table rows [starts[lane], starts[lane + 1]) take the ring's newest entry of
+// `slots[lane]` (bonus, then chained drafts) at positions committed[lane] + keep_N + i, when the entry is ready, its
+// lease matches expected[lane] (spec::matches_round_draft) and its chain covers the window. A lane that does not
+// qualify keeps its rows and sets fallback[lane] = 1: the host runs it synchronously. Integration (other owner): the
+// table-side call goes in the speculative graph's lagged prepare, on the stream after spec::AdvanceDraftRingHead and
+// before the target pass; the decoder's lagged_round_inputs_from_ring is the host form of the same mapping.
+struct ApplyDraftRingRows {
+    exec::CohortTableRow* table;
+    const std::uint32_t* starts;  // lanes + 1
+    const std::uint32_t* slots;
+    const std::uint32_t* committed;
+    const spec::RoundFrontier* expected;
+    spec::DraftRingView ring;
+    std::uint32_t* fallback;
+    unsigned lanes;
+
+    __device__ void operator()(std::size_t index) const {
+        if (index >= lanes) return;
+        const auto lane = static_cast<unsigned>(index);
+        const auto start = starts[lane];
+        const auto rows = starts[lane + 1U] - start;
+        auto* window = table + start;
+        const bool taken = spec::apply_draft_ring_window(ring, slots[lane], expected[lane], committed[lane], rows,
+            [window](unsigned i, std::uint32_t token, std::uint32_t position) {
+                window[i].token = token;
+                window[i].position = position;
+            });
+        fallback[lane] = taken ? 0U : 1U;
+    }
+};
+
+// Launch of ApplyDraftRingRows over `lanes` lanes on `stream` (the integrator's call site, see above).
+inline void enqueue_draft_ring_rows(const ApplyDraftRingRows& apply, device::native::Stream stream) {
+    if (apply.lanes == 0U) return;
+    device::native::check(core::pointwise::elements(apply.lanes, apply, stream), "apply draft ring rows");
+}
 
 // The source is from the current target's picks. An invalid pick will
 // fail current-round validation; use a valid embedding address meanwhile.

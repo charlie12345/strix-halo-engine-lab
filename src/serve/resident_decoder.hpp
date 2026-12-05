@@ -815,6 +815,39 @@ public:
         stage_lag_ = false;
     }
 
+    // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT; host form of
+    // serve::ApplyDraftRingRows). For each planned window, takes the ring's newest entry of the slot when it is ready,
+    // its lease matches `expected` and its chain covers the window: tokens = bonus + chained drafts, start = the
+    // slot's committed rows + the device keep of round N stored in the entry. Writes `tokens` (sum of rows) and
+    // `starts` (one per lane) and returns true when every lane is covered; false = the round stays synchronous
+    // (stage_resident_slot_rows(..., lag) with host tokens). `ring` is the drafter's reconciled host view
+    // (RoundProposer::reconciled_draft_ring()).
+    [[nodiscard]] bool lagged_round_inputs_from_ring(std::span<const ::strix::session::SlotRows> lanes,
+                                                     const spec::DraftRingView& ring,
+                                                     std::span<const spec::RoundFrontier> expected,
+                                                     std::span<std::uint32_t> tokens,
+                                                     std::span<std::uint32_t> starts) const {
+        if (expected.size() != lanes.size() || starts.size() != lanes.size()) return false;
+        std::size_t at = 0U;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& lane = lanes[i];
+            if (at + lane.rows > tokens.size()) return false;
+            const auto& state = slots_.at(lane.slot)->state();
+            const auto committed = static_cast<std::uint32_t>(state.committed());
+            auto* out = tokens.data() + at;
+            std::uint32_t first = 0U;
+            const bool covered = spec::apply_draft_ring_window(ring, lane.slot, expected[i], committed, lane.rows,
+                [&](unsigned row, std::uint32_t token, std::uint32_t position) {
+                    out[row] = token;
+                    if (row == 0U) first = position;
+                });
+            if (!covered || !layout_.admits_sequence(first, lane.rows)) return false;
+            starts[i] = first;
+            at += lane.rows;
+        }
+        return at == tokens.size();
+    }
+
     // Rolls back each lane's lagged window (keep 0) while its head stays staged.
     void abort_lagged_slot_rows(std::span<const ::strix::session::SlotRows> lanes) {
         for (const auto& lane : lanes) {

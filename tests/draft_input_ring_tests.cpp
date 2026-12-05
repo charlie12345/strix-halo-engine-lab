@@ -65,6 +65,7 @@ int main() {
     std::vector<std::uint32_t> position(kSlots, 3U);
     std::uint16_t taps[4]{};
     unsigned ready_lanes = 0U, stale_checks = 0U, corrupt_checks = 0U;
+    unsigned id_checks = 0U, consumer_takes = 0U, consumer_fallbacks = 0U;
 
     for (unsigned round = 0; round < 4000U; ++round) {
         // Admit / evict: an evicted slot readmits with a new lease (sequence) and position.
@@ -158,7 +159,85 @@ int main() {
             check(same_next(host, expected), "expect == host finish", round, lane);
             check(entry.next.frontier.ready == host.frontier.ready, "ready == host ready", round, lane);
             check(entry.keep == keep[seed.window], "keep", round, lane);
-            check(spec::reconcile_draft_ring(entry, expected, keep[seed.window]), "reconcile", round, lane);
+            check(spec::reconcile_draft_ring(entry, expected, keep[seed.window], kVocab), "reconcile", round, lane);
+            {
+                std::uint32_t host_ids[strix::exec::kResidentDraftVerifyRows]{};
+                const auto draft_of = [&](unsigned i) {
+                    if (i >= kStride) return kVocab;
+                    const auto& pick = drafts[std::size_t{lane} * kStride + i];
+                    return pick.failure != 0U ? kVocab : pick.token;
+                };
+                const auto count = spec::expect_draft_ring_ids(host, draft_of, kVocab, host_ids);
+                check(spec::reconcile_draft_ring(entry, expected, keep[seed.window], kVocab,
+                                                 std::span<const std::uint32_t>(host_ids, count)),
+                      "reconcile ids", round, lane);
+                if (host.frontier.ready && count > 1U) {
+                    auto bad = entry;
+                    bad.ids[uniform(1U, count - 1U)] ^= 1U;
+                    check(!spec::reconcile_draft_ring(bad, expected, keep[seed.window], kVocab,
+                                                      std::span<const std::uint32_t>(host_ids, count)),
+                          "corrupt chained id", round, lane);
+                    auto shortened = entry;
+                    --shortened.usable;
+                    check(!spec::reconcile_draft_ring(shortened, expected, keep[seed.window], kVocab,
+                                                      std::span<const std::uint32_t>(host_ids, count)),
+                          "corrupt usable", round, lane);
+                    auto oov = entry;
+                    oov.ids[count - 1U] = kVocab + 2U;
+                    check(!spec::reconcile_draft_ring(oov, expected, keep[seed.window], kVocab), "oov chained id",
+                          round, lane);
+                    ++id_checks;
+                }
+            }
+            // Consumer: lagged round N+1 from the ring vs the host-built N+1 inputs (start = committed + keep,
+            // tokens = bonus + chained drafts), bitwise, over random window rows and committed rows.
+            {
+                const std::uint32_t committed = uniform(0U, 5000U);
+                const unsigned depth = host.frontier.depth;
+                const unsigned rows = uniform(1U, 8U);
+                const spec::RoundFrontier grant{lease[seed.slot], host.frontier.position, host.frontier.anchor, depth,
+                                                true};
+                std::vector<std::uint32_t> got_ids(rows, 0xFFFFU), got_pos(rows, 0xFFFFU);
+                const bool taken = spec::apply_draft_ring_window(ring, seed.slot, grant, committed, rows,
+                    [&](unsigned i, std::uint32_t token, std::uint32_t pos) {
+                        got_ids[i] = token;
+                        got_pos[i] = pos;
+                    });
+                // Host-built: the host reads round N, packs anchor + drafts (capped at the grant) and starts at
+                // committed + keep; the window is covered only when the pack is at least `rows` long.
+                std::vector<unsigned> packed;
+                if (host.frontier.ready) {
+                    packed.push_back(host.frontier.anchor);
+                    unsigned limit = std::min({depth, kStride, strix::exec::kResidentDraftVerifyRows - 1U});
+                    for (unsigned i = 0; i < limit; ++i) {
+                        const auto& pick = drafts[std::size_t{lane} * kStride + i];
+                        if (pick.failure != 0U || pick.token >= kVocab) break;
+                        packed.push_back(pick.token);
+                    }
+                }
+                const bool host_covers = host.frontier.ready && keep[seed.window] != 0U && packed.size() >= rows;
+                check(taken == host_covers, "consumer covers == host", round, lane);
+                if (taken && host_covers) {
+                    bool same = true;
+                    for (unsigned i = 0; i < rows; ++i)
+                        same = same && got_ids[i] == packed[i] && got_pos[i] == committed + keep[seed.window] + i;
+                    check(same, "consumer bitwise == host N+1", round, lane);
+                    ++consumer_takes;
+                } else {
+                    ++consumer_fallbacks;
+                }
+                // A stale lease (evicted + readmitted slot) or a moved frontier always falls back.
+                auto stale = grant;
+                stale.lease += 1U;
+                check(!spec::apply_draft_ring_window(ring, seed.slot, stale, committed, rows,
+                                                     [](unsigned, std::uint32_t, std::uint32_t) {}),
+                      "consumer stale lease", round, lane);
+                auto moved = grant;
+                moved.position += 1U;
+                check(!spec::apply_draft_ring_window(ring, seed.slot, moved, committed, rows,
+                                                     [](unsigned, std::uint32_t, std::uint32_t) {}),
+                      "consumer moved frontier", round, lane);
+            }
             if (!host.frontier.ready) continue;
             ++ready_lanes;
             check(same_next(entry.next, host), "next bitwise", round, lane);
@@ -181,12 +260,51 @@ int main() {
             // A corrupted entry fails the reconcile.
             auto corrupt = entry;
             corrupt.next.frontier.position += 1U;
-            check(!spec::reconcile_draft_ring(corrupt, expected, keep[seed.window]), "corrupt", round, lane);
+            check(!spec::reconcile_draft_ring(corrupt, expected, keep[seed.window], kVocab), "corrupt", round, lane);
             ++corrupt_checks;
         }
         for (unsigned w = 0; w < windows; ++w) position[slots[w]] += keep[w];
     }
-    std::printf("draft-input-ring: ready_lanes=%u stale=%u corrupt=%u failures=%d\n", ready_lanes, stale_checks,
-                corrupt_checks, failures);
-    return failures == 0 && ready_lanes > 1000U ? EXIT_SUCCESS : EXIT_FAILURE;
+    // Head wrap / skip: a head that moved by more than one round since the last reconcile leaves every slot of both
+    // entries not ready, so no consumer takes an unchecked entry; a head that wraps the 32-bit counter still maps
+    // round % depth consistently.
+    unsigned wrap_checks = 0U;
+    for (const std::uint32_t start : {0U, 7U, 0xFFFFFFFEU}) {
+        head = start;
+        for (auto& entry : storage) {
+            entry = {};
+            entry.next.frontier = {9U, 4U, 5U, 3U, true};
+            entry.keep = 2U;
+            entry.bonus = 5U;
+            entry.usable = 2U;
+            entry.ids[0] = 5U;
+            entry.ids[1] = 6U;
+        }
+        spec::AdvanceDraftRingHead{&head}(0U);
+        check(head == start + 1U, "head advance (wrap)", start, 0U);
+        const spec::RoundFrontier grant{9U, 4U, 5U, 3U, true};
+        check(spec::apply_draft_ring_window(ring, 1U, grant, 10U, 2U, [](unsigned, std::uint32_t, std::uint32_t) {}),
+              "fresh entry taken", start, 0U);
+        check(&ring.at(1U, head - 1U) == &ring.at(1U, start) && &ring.at(1U, head) != &ring.at(1U, head - 1U),
+              "wrap slot mapping", start, 0U);
+        // Skip: the head moves twice before the host reconciles -> everything leaves the ring.
+        spec::AdvanceDraftRingHead{&head}(0U);
+        spec::invalidate_draft_ring(ring);
+        for (unsigned slot = 0; slot < kSlots; ++slot) {
+            check(!ring.at(slot, head).next.frontier.ready && !ring.at(slot, head - 1U).next.frontier.ready,
+                  "skip clears both entries", start, slot);
+            check(!spec::apply_draft_ring_window(ring, slot, grant, 10U, 1U,
+                                                 [](unsigned, std::uint32_t, std::uint32_t) {}),
+                  "skip falls back", start, slot);
+        }
+        ++wrap_checks;
+    }
+    std::uint32_t empty_head = 0U;
+    check(spec::newest_draft_ring_entry({storage.data(), &empty_head, kSlots}, 0U) == nullptr, "empty ring", 0U, 0U);
+    std::printf("draft-input-ring: ready_lanes=%u stale=%u corrupt=%u ids=%u consumer_takes=%u consumer_fallbacks=%u "
+                "wrap=%u failures=%d\n",
+                ready_lanes, stale_checks, corrupt_checks, id_checks, consumer_takes, consumer_fallbacks, wrap_checks,
+                failures);
+    return failures == 0 && ready_lanes > 1000U && consumer_takes > 500U && id_checks > 200U ? EXIT_SUCCESS
+                                                                                           : EXIT_FAILURE;
 }

@@ -647,7 +647,8 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 // STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
 // profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
 // the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2, where the
-// backend qualifies it; paged BF16 on CUDA until ticket i30-e3_kvgate qualifies paged quantised K/V), INT8 head, W8 attention, INT8 drafter, and the serve switches that
+// backend qualifies it; paged BF16 on CUDA until ticket i30-e3_kvgate qualifies paged quantised K/V), INT8 head,
+// W8 attention, INT8 drafter, and the serve switches that
 // the tree defines (fixed served depth, wide mixed graphs; strix/serve/serve_switches.hpp, which also exports the bound
 // serve switches to the process environment). CUDA members below: tensor-core MoE at every width.
 // Absent members are listed in the receipt so a ticket sets them explicitly.

@@ -963,8 +963,9 @@ inline Device upload(const void* host, std::size_t bytes) {
 // The resident screen of one BF16 softcap head: device plane, per-row norms, scratch. Built once at load from the
 // resident weights (one device -> host copy of the live rows); engine-neutral. Device bytes: the plane
 // (rows * plane row_bytes, 0.53 x the BF16 head at 8 bits) + 8 B per row of norms + scratch_layout(rows, capacity).
-// Default 8 bits: at K 2304 the rigorous 4-bit bound keeps nearly every row as a candidate (CPU test: Gaussian rows
-// 1200 of 1200, peaked cos 0.15 1175 of 1500) while 8 bits keeps 1-6, so 4 bits would only reach the fallback.
+// Plane width: screened_head_plan::plane_bits. On synthetic Gaussian rows the 4-bit bound keeps nearly every row (CPU
+// test: 1200 of 1200, peaked cos 0.15 1175 of 1500), but on the real inkling2 head (K 2304, 201024 rows, gfx1151) the
+// one-lane 4-bit pass 2 runs 7.3 us vs 5.7 us at 8 bits (no capacity fallback) while pass 1 drops 2181 -> 1801 us.
 class ResidentScreen {
 public:
     static constexpr unsigned kCapacity = screened_head_plan::kCapacity;

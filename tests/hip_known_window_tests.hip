@@ -2808,7 +2808,7 @@ int main(int argc, char** argv) try {
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
         // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).
         const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
-        for (const std::uint32_t down : {12U, 13U}) {
+        for (const std::uint32_t down : {12U, 13U, 14U}) {  // Q4_K, Q5_K, Q6_K down (the UD pack's kinds)
             const auto r = moe_exact_grouped_selftest(rows, down, 11U + down);
             std::cout << "exact grouped moe rows " << rows << " down " << down << ": " << r[1] << " of " << r[0]
                       << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";

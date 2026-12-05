@@ -3838,8 +3838,8 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U))
-        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12 or 13");
+    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U))
+        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12, 13 or 14");
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -3853,7 +3853,14 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     };
     const auto gate = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     const auto up = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
-    const auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U), down_ggml_type == 12U ? sizeof(Q4KBlock) : sizeof(Q5KBlock));
+    constexpr std::uint32_t q6k_block = 210U;  // ql[128] qh[64] scales[16] d (FP16 at byte 208)
+    auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
+        down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
+    if (down_ggml_type == 14U)
+        for (std::size_t i = 0; i < down.size(); i += q6k_block) {
+            const auto d = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U);
+            std::memcpy(&down[i + 208U], &d, 2);
+        }
     std::vector<std::uint16_t> input(static_cast<std::size_t>(rows) * H);
     for (auto& x : input) {
         const float v = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 6.0 - 3.0);
@@ -3881,13 +3888,13 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
     check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
     auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
-    const auto ws_bytes = exact_grouped_workspace_bytes(rows, c);
+    const auto ws_bytes = moe_exact_serial_scratch_bytes(rows, c);  // one chunk, as the full-T prompt step
     void* grouped_ws = upload(nullptr, ws_bytes);
     hipEvent_t ev[3];
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
     // Serial: launch_typed's sequence per row (separate gate/up), the kernels and grids of the row loop.
     check_hip(hipEventRecord(ev[0], nullptr), "self-test event");
-    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : WeightKind::q5_k;
+    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k : WeightKind::q6_k;
     for (std::uint32_t r = 0; r < rows; ++r) {
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
@@ -3902,6 +3909,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
             if (down_kind == WeightKind::q4_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q4_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+            else if (down_kind == WeightKind::q6_k)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q6_k>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
             else
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
@@ -3911,8 +3921,12 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
-    enqueue_exact_grouped_moe<std::uint16_t>(c, rows, {din, H, 0}, {droute, K, 1}, {dweight, K, 1}, {grouped_out, H, 0}, WeightKind::q4_k, dg, WeightKind::q4_k, du, false,
-        down_kind, dd, grouped_ws, ws_bytes, nullptr);
+    // Grouped: chunk after chunk of moe_exact_serial_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
+    for (std::uint32_t first = 0; first < rows; first += moe_exact_serial_chunk_rows)
+        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_exact_serial_chunk_rows, rows - first),
+            {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
+            {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
+            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);
     check_hip(hipEventRecord(ev[2], nullptr), "self-test event");
     check_hip(hipDeviceSynchronize(), "self-test sync");
     float serial_ms = 0.0F, grouped_ms = 0.0F;

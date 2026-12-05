@@ -38,7 +38,7 @@
 {"include/strix/pinned_host.hpp", 0xf08b4e94e80fede7ULL},
 {"include/strix/prefill_headless.hpp", 0xf242052dcb4a1b87ULL},
 {"include/strix/qwen35/mtp/mtp_draft_discovery.hpp", 0xc690740364fe85c5ULL},
-{"include/strix/serve/cohort_decode.hpp", 0x00e65d2d8c886eb6ULL},
+{"include/strix/serve/cohort_decode.hpp", 0x6887c456ca084555ULL},
 {"include/strix/serve/cohort_draft_context.hpp", 0xc4e243872099427fULL},
 {"include/strix/serve/cohort_draft_context_hip.hpp", 0x8d8bb9a7a4109e90ULL},
 {"include/strix/serve/cohort_host_timing.hpp", 0x3e7673655c3191cfULL},

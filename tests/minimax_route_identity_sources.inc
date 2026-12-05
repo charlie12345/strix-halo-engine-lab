@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x51852ea12caf5f90ULL},
+{"CMakeLists.txt", 0x6b35fe3e4debcbc1ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -81,11 +81,11 @@
 {"include/strix/session/kv.hpp", 0x9935ab6854f31fb5ULL},
 {"include/strix/session/kv_block_pool.hpp", 0x39d17c61eab16c6cULL},
 {"include/strix/session/kv_capacity.hpp", 0x10270e9d987065f9ULL},
-{"include/strix/session/kv_form_matrix.hpp", 0x2fec430b1215172cULL},
+{"include/strix/session/kv_form_matrix.hpp", 0xee7a51ab54d9ec52ULL},
 {"include/strix/session/kv_page_plan.hpp", 0xe10cac12e436c6e1ULL},
 {"include/strix/session/kv_pages.hpp", 0x89f84970e7f03a77ULL},
-{"include/strix/session/kv_precision.hpp", 0xb5295bdf01b8139dULL},
-{"include/strix/session/kv_row_append.hpp", 0x4f53037127824e30ULL},
+{"include/strix/session/kv_precision.hpp", 0x8fcdfe7119a0980bULL},
+{"include/strix/session/kv_row_append.hpp", 0x75c3b4920b89526cULL},
 {"include/strix/session/kv_row_codec.hpp", 0x3d426674d87994d6ULL},
 {"include/strix/session/linear_verify_step.hpp", 0x13f12fce7e373c2bULL},
 {"include/strix/session/mark_plan.hpp", 0x63d75c627ff466c0ULL},

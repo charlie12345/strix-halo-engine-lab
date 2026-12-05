@@ -1,6 +1,7 @@
 // Per-kernel-family device timer (strix/serve/step_family_timer.hpp): the packed stamp arithmetic the device stamp
 // kernel runs (family partition of the stamped timeline, clock wrap, stale-interval drop, launches charged to the
 // family that issued them, rounds), window deltas and the receipt line, and the off switch.
+#include "strix/env_flags.hpp"
 #include "strix/serve/step_family_timer.hpp"
 
 #include <array>
@@ -126,7 +127,7 @@ int main() {
     window_line();
     window_hooks();
     // Unset switch: off (the hooks of the serving loop return at once).
-    if (!std::getenv("STRIX_STEP_FAMILY_TIMER")) CHECK(sv::step_family_timer_level() == 0U);
+    if (!strix::envcfg::lookup_unrecorded("STRIX_STEP_FAMILY_TIMER")) CHECK(sv::step_family_timer_level() == 0U);
     sv::step_family_round_begin();
     sv::step_family_round_end();
     if (failures == 0) std::printf("step-family-timer-tests PASS\n");

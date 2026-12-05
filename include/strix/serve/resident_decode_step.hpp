@@ -188,11 +188,10 @@ struct ResidentDecodeStepPlan {
         constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv, "17..512"sv};
         const auto grouped = members.grouped_moe.min_rows == 0U ? "off"sv : members.grouped_moe.identity();
         const auto& tensors = members.tensors;
-        const auto head_id = resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head);
-        const auto head_id = tensors.head == lowprec::TensorWeight::int8_row &&
-            tensors.head_activation == lowprec::TensorActivationPolicy::fixed_int8 ? kResidentFixedInt8HeadIdentity :
-            tensors.head == lowprec::TensorWeight::int8_row ? kResidentInt8HeadIdentity :
-            resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
+        // INT8 row heads name their activation policy; a BF16 head names wide / pad-narrow / incumbent.
+        const auto head_id = tensors.head == lowprec::TensorWeight::int8_row
+            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head)
+            : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},
             {"moe", members.block_scaled ? lowprec::kBlockScaledDecodeIdentity :

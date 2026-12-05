@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x267cd7ec66f5efc4ULL},
+{"CMakeLists.txt", 0x9a5b1248d70617ccULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -332,10 +332,10 @@
 {"src/moe_core/kquant_block_reads.hpp", 0x1f136c48af232f68ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
 {"src/moe_core/microscaled_grouped_decode.hpp", 0x201d1b71057d23ccULL},
-{"src/moe_core/microscaled_r1.hpp", 0x308234626beac3fcULL},
+{"src/moe_core/microscaled_r1.hpp", 0x44a58c97ba1679a9ULL},
 {"src/moe_core/microscaled_r1_cuda_plan.hpp", 0xdac2a2a769bffb30ULL},
 {"src/moe_core/microscaled_r1_geometry.hpp", 0xbe1b6a09f74fee07ULL},
-{"src/moe_core/microscaled_r1_pipe_plan.hpp", 0xe42b2007907e4267ULL},
+{"src/moe_core/microscaled_r1_pipe_plan.hpp", 0x7aace9c723b76a12ULL},
 {"src/moe_core/microscaled_r1_sp.hpp", 0x1f71ff5b0ba0f3a8ULL},
 {"src/moe_core/microscaled_r1_sp_launch.hpp", 0x0f4aebd6de50bd75ULL},
 {"src/moe_core/nvfp4_act_rule.hpp", 0xc8f1ef40f62175cbULL},

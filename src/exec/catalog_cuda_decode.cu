@@ -11,6 +11,7 @@
 #include "cuda/core/mix_cuda.cuh"
 #include "cuda/core/mix_cuda_latency.cuh"
 #include "cuda/core/mix_cuda_transition.cuh"
+#include "cuda/core/moe_r1_bound.hpp"
 #include "cuda/core/moe_r1_pipe.cuh"
 #include "cuda/core/mma_tile.cuh"
 #include "cuda/core/dense/rows_bf16_epilogue.cuh"
@@ -192,13 +193,13 @@ cudaError_t enqueue(const ControllerTailGate& a, cudaStream_t stream) {
 }
 
 cudaError_t enqueue(const PackedGateUpPipe& a, cudaStream_t stream) {
-    if (a.format == MatrixFormat::nvfp4) return packed::pipe::launch_gate_up<MatrixFormat::nvfp4>(a.args, stream);
-    return packed::pipe::launch_gate_up<MatrixFormat::mxfp8>(a.args, stream);
+    if (a.format == MatrixFormat::nvfp4) return packed::pipe::launch_gate_up<MatrixFormat::nvfp4, kPackedExpertsPerToken>(a.args, stream);
+    return packed::pipe::launch_gate_up<MatrixFormat::mxfp8, kPackedExpertsPerToken>(a.args, stream);
 }
 
 cudaError_t enqueue(const PackedDownCombinePipe& a, cudaStream_t stream) {
-    if (a.format == MatrixFormat::nvfp4) return packed::pipe::launch_down_combine<MatrixFormat::nvfp4>(a.args, stream);
-    return packed::pipe::launch_down_combine<MatrixFormat::mxfp8>(a.args, stream);
+    if (a.format == MatrixFormat::nvfp4) return packed::pipe::launch_down_combine<MatrixFormat::nvfp4, kPackedExpertsPerToken>(a.args, stream);
+    return packed::pipe::launch_down_combine<MatrixFormat::mxfp8, kPackedExpertsPerToken>(a.args, stream);
 }
 
 argmax::View greedy_view(const GreedyPartial& a) {
@@ -446,6 +447,10 @@ constexpr LauncherRef gate_up_pipe{"strix::moe_core::microscaled_r1::pipe::launc
     "src/cuda/core/moe_r1_pipe.cuh", "r1.k8.pipe", 1};
 constexpr LauncherRef down_combine_pipe{"strix::moe_core::microscaled_r1::pipe::launch_down_combine",
     "src/cuda/core/moe_r1_pipe.cuh", "r1.k8.pipe", 1};
+// The pipe is instantiated for kPackedExpertsPerToken (the bound model's top_k); its identities name that k.
+static_assert(::strix::cuda::core::r1_bound::StepTopK::admits(kPackedExpertsPerToken));
+static_assert(::strix::cuda::core::r1_bound::identity_top_k(gate_up_pipe.mode) == kPackedExpertsPerToken &&
+              ::strix::cuda::core::r1_bound::identity_top_k(down_combine_pipe.mode) == kPackedExpertsPerToken);
 constexpr LauncherRef convolution_round{"strix::core::causal_conv::launch_with_store",
     "src/core/short_convolution.hpp", "r1.round_bf16", 1};
 constexpr LauncherRef screen_prep{"strix::cuda::core::head_screened::launch_prep", "src/cuda/core/head_screened.cuh",
@@ -637,6 +642,15 @@ constexpr KernelEntry catalogue[] = {
         "cuda-sm120-prepared-kv-convolution-bf16-v1", kv_convolution),
 };
 static_assert(std::size(catalogue) == kv_convolution_store + 1U, "decode catalogue order follows Leaf");
+// Every pipe entry's identity names the top_k its kernels are instantiated for.
+constexpr bool pipe_identities_name_top_k() {
+    for (const auto& e : catalogue)
+        if ((e.launcher == &gate_up_pipe || e.launcher == &down_combine_pipe) &&
+            ::strix::cuda::core::r1_bound::identity_top_k(e.identity) != kPackedExpertsPerToken)
+            return false;
+    return true;
+}
+static_assert(pipe_identities_name_top_k());
 
 template <class Args>
 KernelBinding bind_leaf(Leaf leaf, Grid grid, const Args& args, const LaunchSite& site = {}) {
@@ -1068,7 +1082,6 @@ KernelBinding bind(const ControllerTailGate& a) {
          .macs = macs, .scratch = {}, .bytes_written = std::uint64_t{a.args.width} * sizeof(float)});
 }
 
-static_assert(packed::pipe::kTop == kPackedExpertsPerToken);
 
 KernelBinding bind(const PackedGateUpPipe& a) {
     if (!fits_packed(a.args, a.format)) throw std::invalid_argument("invalid CUDA R1 packed gate-up pipe");
@@ -1076,7 +1089,7 @@ KernelBinding bind(const PackedGateUpPipe& a) {
     const auto cost = packed_projection_cost(a.format, a.args.hidden, 2ULL * a.args.intermediate, kPackedExpertsPerToken,
         std::uint64_t{a.args.hidden} * sizeof(float),
         std::uint64_t{kPackedExpertsPerToken} * a.args.intermediate * sizeof(*a.args.activation));
-    return bind_leaf(leaf, packed::pipe::gate_up_launch(a.args.intermediate), a, cost);
+    return bind_leaf(leaf, packed::pipe::gate_up_launch<kPackedExpertsPerToken>(a.args.intermediate), a, cost);
 }
 
 KernelBinding bind(const PackedDownCombinePipe& a) {
@@ -1085,7 +1098,7 @@ KernelBinding bind(const PackedDownCombinePipe& a) {
     const auto cost = packed_projection_cost(a.format, a.args.intermediate, a.args.hidden, kPackedExpertsPerToken,
         std::uint64_t{kPackedExpertsPerToken} * a.args.intermediate * sizeof(*a.args.activation),
         std::uint64_t{a.args.hidden} * sizeof(float));
-    return bind_leaf(leaf, packed::pipe::down_combine_launch(a.args.hidden), a, cost);
+    return bind_leaf(leaf, packed::pipe::down_combine_launch<kPackedExpertsPerToken>(a.args.hidden), a, cost);
 }
 
 // Same grid as PackedDownCombine; the tail adds its per-channel operands (weights, history, residual) and stores

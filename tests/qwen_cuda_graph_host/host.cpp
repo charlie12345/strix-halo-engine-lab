@@ -8,6 +8,7 @@
 
 // No assert/abort: failures are ordinary process exits, including on Windows.
 constexpr unsigned kMaxStepRows = 8, kMaxSegments = 8, kScoreRowsPerWave = 4;
+constexpr unsigned kQsaLayers = 12;  // Flash Next shape (the driver: qwen_exp::kShape.qsa_layers())
 constexpr unsigned kMaxSelected = 2048, kRun = 128;
 constexpr unsigned kTreeRows = 64, kTreeSeg = 256;  // tree scorer tiles (qwen_qsa.cu)
 struct dim3 {

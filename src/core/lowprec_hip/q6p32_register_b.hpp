@@ -181,63 +181,64 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     if (first + 1U < last) fetch(first + 1U, q_after, h_after, d_after);
     const unsigned stage_row = tid / 8U, stage_col = (tid % 8U) * 8U;
 
-    for (unsigned stage = first; stage < last; ++stage) {
-#pragma unroll
-        for (unsigned f = 0U; f < kFragments; ++f) {
-            const unsigned row = row0 + 16U * f + stage_row;
-            const uint4 v = row < rows ? stage_words(x + std::size_t{row} * inputs + stage * kStageK + stage_col)
-                                       : make_uint4(0U, 0U, 0U, 0U);
-            *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = v;
-        }
-        __syncthreads();
-        const uint4 q = q_next;
-        const uint2 h = h_next;
-        const std::uint32_t d_own = d_next;
-        q_next = q_after;
-        h_next = h_after;
-        d_next = d_after;
-        if (stage + 2U < last) fetch(stage + 2U, q_after, h_after, d_after);
-        // This half decodes its block (units 0 and 1). Block b's fragments are read from the lane of half b holding
-        // the same column (ds_bpermute from lane c + 16 b): every lane, own half included, takes the owner's words,
-        // so no per-lane select and no fragment re-assembly.
-        std::uint32_t own0[8], own1[8];
-        unit_codes(q.x, q.y, h.x, own0);
-        unit_codes(q.z, q.w, h.y, own1);
-#pragma unroll
-        for (unsigned block = 0U; block < 2U; ++block) {
-            const unsigned owner = 4U * (c + 16U * block);
-            std::uint32_t words0[8], words1[8];
-#pragma unroll
-            for (unsigned i = 0U; i < 8U; ++i) {
-                words0[i] = from_lane(owner, own0[i]);
-                words1[i] = from_lane(owner, own1[i]);
-            }
-            const Bf16x16 w0 = fragment(words0), w1 = fragment(words1);
-            const auto d = static_cast<float>(
-                __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(from_lane(owner, d_own))));
+    // Outer loop: logical slices of this CTA's K range; inner loop: their K64 stages (no per-stage slice test).
+    for (unsigned slice_end = first + per_logical; slice_end <= last; slice_end += per_logical) {
+        for (unsigned stage = slice_end - per_logical; stage < slice_end; ++stage) {
 #pragma unroll
             for (unsigned f = 0U; f < kFragments; ++f) {
-                const std::uint16_t* xr = &xs[16U * f + c][32U * block];
-                F32x8 sum{};
-                sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr), w0, sum);
-                sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr + 16U), w1, sum);
-#pragma unroll
-                for (unsigned j = 0U; j < 8U; ++j) acc[f][j] = __builtin_fmaf(sum[j], d, acc[f][j]);
+                const unsigned row = row0 + 16U * f + stage_row;
+                const uint4 v = row < rows ? stage_words(x + std::size_t{row} * inputs + stage * kStageK + stage_col)
+                                           : make_uint4(0U, 0U, 0U, 0U);
+                *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = v;
             }
+            __syncthreads();
+            const uint4 q = q_next;
+            const uint2 h = h_next;
+            const std::uint32_t d_own = d_next;
+            q_next = q_after;
+            h_next = h_after;
+            d_next = d_after;
+            if (stage + 2U < last) fetch(stage + 2U, q_after, h_after, d_after);
+            // This half decodes its block (units 0 and 1). Block b's fragments are read from the lane of half b holding
+            // the same column (ds_bpermute from lane c + 16 b): every lane, own half included, takes the owner's words,
+            // so no per-lane select and no fragment re-assembly.
+            std::uint32_t own0[8], own1[8];
+            unit_codes(q.x, q.y, h.x, own0);
+            unit_codes(q.z, q.w, h.y, own1);
+#pragma unroll
+            for (unsigned block = 0U; block < 2U; ++block) {
+                const unsigned owner = 4U * (c + 16U * block);
+                std::uint32_t words0[8], words1[8];
+#pragma unroll
+                for (unsigned i = 0U; i < 8U; ++i) {
+                    words0[i] = from_lane(owner, own0[i]);
+                    words1[i] = from_lane(owner, own1[i]);
+                }
+                const Bf16x16 w0 = fragment(words0), w1 = fragment(words1);
+                const auto d = static_cast<float>(
+                    __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(from_lane(owner, d_own))));
+#pragma unroll
+                for (unsigned f = 0U; f < kFragments; ++f) {
+                    const std::uint16_t* xr = &xs[16U * f + c][32U * block];
+                    F32x8 sum{};
+                    sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr), w0, sum);
+                    sum = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lds_fragment(xr + 16U), w1, sum);
+#pragma unroll
+                    for (unsigned j = 0U; j < 8U; ++j) acc[f][j] = __builtin_fmaf(sum[j], d, acc[f][j]);
+                }
+            }
+            __syncthreads();
         }
         // End of a logical slice inside this CTA: fold it in ascending slice order (the split path's order).
         if constexpr (Slices == 1U) {
-            if ((stage + 1U) % per_logical == 0U) {
-                const bool lead = stage + 1U == per_logical;
+            const bool lead = slice_end == per_logical;
 #pragma unroll
-                for (unsigned f = 0U; f < kFragments; ++f) {
+            for (unsigned f = 0U; f < kFragments; ++f) {
 #pragma unroll
-                    for (unsigned j = 0U; j < 8U; ++j) total[f][j] = lead ? acc[f][j] : total[f][j] + acc[f][j];
-                    acc[f] = F32x8{};
-                }
+                for (unsigned j = 0U; j < 8U; ++j) total[f][j] = lead ? acc[f][j] : total[f][j] + acc[f][j];
+                acc[f] = F32x8{};
             }
         }
-        __syncthreads();
     }
     // acc[f][j] -> row row0 + 16 f + 2 j + half, this lane's column.
     if constexpr (Slices == 1U) {

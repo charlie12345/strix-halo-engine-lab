@@ -1938,6 +1938,21 @@ inline std::vector<const IdentityVariant*> Resolution::resolve_variants(const En
     return admitted;
 }
 
+// A startup-scope row (LadderRow::startup_backends) records main's decision for one backend: under a model preset it
+// admits the provisional column it names (lever, column value, tier, declared identity) on the backend and startup
+// device it matches. The ladder still judges the cell; every other provisional column waits for its gate.
+[[nodiscard]] constexpr bool startup_admitted_column(std::span<const LadderRow> rows, const Lever& lever,
+                                                     unsigned column, const Regime& regime) noexcept {
+    const auto value = lever.value[column];
+    if (value.empty() || regime.backend.empty()) return false;
+    const auto identity = declared_identity(lever.identity, value);
+    return std::ranges::any_of(rows, [&](const LadderRow& row) {
+        return !row.incumbent && !row.startup_backends.empty() && row.joint.empty() && row.lever == lever.name &&
+               row.value == value && static_cast<unsigned>(row.tier) == column && row.identity == identity &&
+               startup_scope_matches(row, regime);
+    });
+}
+
 inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
     Resolution out;
     out.engine = &engine;
@@ -1955,12 +1970,13 @@ inline Resolution resolve(const Engine& engine, const Inputs& inputs) {
         if (!lever.env_flag_match) return raw;
         return envcfg::parse_flag(raw, lever.builtin == "1", *lever.env_flag_match) ? "1" : "0";
     };
-    const auto admit = [&](const Lever& lever, unsigned column) {
-        return column_admission(lever, column, out.allow_pending, preset);
-    };
     auto regime = measured_receipt_regime(inputs.regime, inputs.env);
     if (!inputs.backend.empty()) regime.backend = inputs.backend;
     if (!inputs.startup_device.empty()) regime.startup_device = inputs.startup_device;
+    const auto admit = [&](const Lever& lever, unsigned column) {
+        return column_admission(lever, column, out.allow_pending,
+                                preset && !startup_admitted_column(engine.ladder, lever, column, regime));
+    };
     out.decision_regime =
         decline_regime(regime.phase == Phase::prefill ? "prefill" : "decode", regime.context, regime.lanes, regime.device);
     out.entries = resolve_switches(engine.table, profile_column, regime, out.allow_pending,

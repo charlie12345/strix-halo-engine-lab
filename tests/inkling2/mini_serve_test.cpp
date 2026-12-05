@@ -1396,6 +1396,29 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     !loaded->weight_options.qualify_decode_only && loaded->weight_options.qualify == nullptr,
                 "the SP4 column selects no arm on CUDA, CLI and server alike");
     }
+    // strix-serve --model resolves under a model preset (serve/run.cpp PresetScope), which refuses provisional columns
+    // except the one a startup-scope row admits on its backend: the server binds co-forward on CUDA FAST / TURBO,
+    // HIP declines, EXACT never runs it, an explicit 0 wins.
+    set_env(strix::profile::kPresetEnv, "1");
+    for (const auto* tier : {"fast", "turbo", "exact"}) {
+        selection.arguments.back() = tier;
+        loaded.reset();
+        const auto service = factory->create(selection);
+        require(service && loaded && loaded->co_forward_requested == (std::string_view(tier) != "exact"),
+                "the preset server binds the provisional co-forward column on CUDA FAST / TURBO only");
+    }
+    selection.arguments.back() = "fast";
+    set_env("STRIX_INK_CO_FORWARD", "0");
+    loaded.reset();
+    require(factory->create(selection) && loaded && !loaded->co_forward_requested,
+            "STRIX_INK_CO_FORWARD=0 turns the preset co-forward column off");
+    set_env("STRIX_INK_CO_FORWARD", nullptr);
+    selection.arguments[3] = "hip";
+    loaded.reset();
+    require(factory->create(selection) && loaded && !loaded->co_forward_requested,
+            "the HIP preset server declines the CUDA-only provisional co-forward column");
+    selection.arguments[3] = "cuda";
+    set_env(strix::profile::kPresetEnv, nullptr);
     // The column runs in the decode regimes of its kMiniLadder rows only (one lane, 175..32832 resident positions,
     // gfx1151, HIP): the command line (prompt + generated positions, one lane) and the server (context, slot cap) call
     // mini_decode_lowbit_head with their extent. EXACT never takes it; outside the band the tier below (builtin 0).
@@ -2538,6 +2561,18 @@ int main(int argc, char** argv) try {
                 "co-forward: refused in EXACT, provisional FAST/TURBO on CUDA only, explicit 0/1 win");
         require(declined.str().find("strix-decline/v1 lever=serve.chunked-prefill") != std::string::npos,
                 "co-forward: the HIP provisional decline is a strix-decline/v1 receipt");
+        // The device caller's regime (serve_device.hpp) under the model preset strix-serve sets: CUDA still binds.
+        strix::profile::Regime device{strix::profile::Phase::prefill, 4096U, 64U, "sm_120"};
+        device.backend = "cuda";
+        std::ostringstream served;
+        set_env(strix::profile::kPresetEnv, "1");
+        const bool cuda_served = mini_co_forward_requested(Profile::fast, co_forward_unset, device, &served) &&
+                                 mini_co_forward_requested(Profile::turbo, co_forward_unset, device, &served);
+        device.backend = "hip";
+        const bool hip_served = mini_co_forward_requested(Profile::fast, co_forward_unset, device);
+        set_env(strix::profile::kPresetEnv, nullptr);
+        require(cuda_served && served.str().empty() && !hip_served,
+                "co-forward: the preset device regime binds on CUDA without a decline and declines on HIP");
     }
     prompt_group_policy();
     admission();

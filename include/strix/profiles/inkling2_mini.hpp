@@ -662,16 +662,18 @@ inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetMemb
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
-// TURBO members of the same set (bound only under --profile turbo): W6 register-B K64 decode projection.
-inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboMembers{{
-    {"STRIX_INK_W6_REGISTER_B", "1"},
+// TURBO members of the same set (bound only under --profile turbo; HIP only): W6 register-B K64 decode projection
+// on the tiled W6 attention images it requires. CUDA skips them (switch_set member backend).
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetTurboMembers{{
+    {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
+    {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
 // TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
 // strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
-    {profile::drafter::kSplitKvWindowEnv, "1"},
+    {profile::drafter::kSplitKvWindowEnv, "1", "hip"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_PRESET", "wide",
                                                                    "serve-preset-turbo-hip",
@@ -682,8 +684,8 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
 // moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
 // exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE.
 inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
-    {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1"},
-    {"STRIX_MOE_EXPERT_GEMM", "w4a4"},
+    {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "cuda"},
+    {"STRIX_MOE_EXPERT_GEMM", "w4a4", "cuda"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};
@@ -710,14 +712,17 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
-    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
+    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt,
+                                    backend);
     if (on && requested_tier == profile::Name::turbo)
-        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present, receipt);
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present,
+                                        receipt, backend);
     if (on && requested_tier == profile::Name::turbo && backend == "hip")
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
-                                        receipt);
+                                        receipt, backend);
     if (on && backend == "cuda")
-        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present, receipt);
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present,
+                                        receipt, backend);
     // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
     if (on)
         (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },

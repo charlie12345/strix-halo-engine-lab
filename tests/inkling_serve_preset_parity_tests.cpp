@@ -5,6 +5,7 @@
 // CUDA/HIP) and checks identical members, K/V request, paged flag, K/V resolution and refusal; and that both sources
 // call the shared binder (no private copy of the set binding).
 #include "inkling2/inkling2_mini_serve_preset.hpp"
+#include "inkling2/inkling2_mini_weight_options.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -197,16 +198,25 @@ int main() {
             }
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
-    // TURBO adds the W6 register-B member; FAST does not; an explicit value wins.
+    // TURBO on HIP adds the W6 register-B member (with the tiled W6 attention it requires); FAST does not, CUDA skips
+    // it (HIP-only body); an explicit value wins.
     for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
         Env explicit_off = base_on;
         explicit_off["STRIX_INK_W6_REGISTER_B"] = "0";
         for (const Env* env : std::array<const Env*, 2>{&base_on, &explicit_off}) {
             profile::Lookup lookup = lookup_of(*env);
             std::ostringstream receipt;
-            static_cast<void>(bind_mini_serve_preset(tier, "cuda", lookup, &receipt));
+            static_cast<void>(bind_mini_serve_preset(tier, "hip", lookup, &receipt));
             const char* v = profile::environment(lookup, "STRIX_INK_W6_REGISTER_B");
             const bool want_on = tier == profile::Name::turbo && env == &base_on;
+            const char* tiled = profile::environment(lookup, "STRIX_INK_W6_TILED_ATTENTION");
+            check(tier != profile::Name::turbo || (tiled && std::string_view(tiled) == "1"),
+                  "preset binds the tiled W6 attention register-B requires");
+            profile::Lookup cuda_lookup = lookup_of(*env);
+            std::ostringstream cuda_receipt;
+            static_cast<void>(bind_mini_serve_preset(tier, "cuda", cuda_lookup, &cuda_receipt));
+            const char* cv = profile::environment(cuda_lookup, "STRIX_INK_W6_REGISTER_B");
+            check(env == &base_on ? cv == nullptr : cv != nullptr, "CUDA skips the HIP-only register-B member");
             check(want_on ? (v && std::string_view(v) == "1") : (!v || std::string_view(v) != "1"),
                   "preset W6 register-B member follows the tier");
         }
@@ -415,6 +425,14 @@ int main() {
                     const bool paged = mini_preset_kv_paged(wide, claim.backend, *tier, 0U, kv, false);
                     const auto res = resolve_mini_kv(*tier, kv, claim.backend, paged);
                     const auto form = mini_kv_form(res);
+                    // The bound members must pass the weight resolution the backend runs at startup (a member of
+                    // another backend, e.g. a HIP-only W6 body on CUDA, must be skipped by the binder, not bound).
+                    profile::Inputs inputs;
+                    inputs.profile = *tier;
+                    inputs.env = lookup;
+                    inputs.backend = claim.backend;
+                    const auto resolution = profile::resolve(kMiniProfile, inputs);
+                    (void)mini_tensor_weights(resolution, std::string_view(claim.backend) == "hip");
                     check(serve::admit_resident_kv_form(form, paged, std::string_view(claim.backend) == "cuda") == form,
                           "startup admits " + tag);
                     ++startup;

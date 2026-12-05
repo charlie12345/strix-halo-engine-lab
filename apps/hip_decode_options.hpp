@@ -1633,7 +1633,7 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
         !options.q51_slot_parallel_down && options.deferred_moe_status;
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
-        throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1 or the exact D1 profile");
+        throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
     if ((!options.generate_tokens && !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
         options.execution.mode != strix::DecodeExecutionMode::eager ||

@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xc517aef86288e0cbULL},
+{"CMakeLists.txt", 0xb25d5b8195b5fa45ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -50,7 +50,7 @@
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0xf07c7b72eae87288ULL},
-{"include/strix/serve/fixed_kv_cohort.hpp", 0x752b22cc09bbd4abULL},
+{"include/strix/serve/fixed_kv_cohort.hpp", 0x648ba5efd8c42d82ULL},
 {"include/strix/serve/forward_graphs.hpp", 0x5c264afcbc5a1485ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x9e0830438d53853eULL},
@@ -85,7 +85,7 @@
 {"include/strix/session/kv_page_plan.hpp", 0xe10cac12e436c6e1ULL},
 {"include/strix/session/kv_pages.hpp", 0x89f84970e7f03a77ULL},
 {"include/strix/session/kv_precision.hpp", 0x8fcdfe7119a0980bULL},
-{"include/strix/session/kv_row_append.hpp", 0x75c3b4920b89526cULL},
+{"include/strix/session/kv_row_append.hpp", 0x0af33792d2a96b4aULL},
 {"include/strix/session/kv_row_codec.hpp", 0x3d426674d87994d6ULL},
 {"include/strix/session/linear_verify_step.hpp", 0x13f12fce7e373c2bULL},
 {"include/strix/session/mark_plan.hpp", 0x63d75c627ff466c0ULL},
@@ -361,7 +361,7 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
-{"src/serve/cohort_decode.cpp", 0xef84cbe1fca3d51bULL},
+{"src/serve/cohort_decode.cpp", 0x397cc0d9adfc14f9ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xad196b2365ffa350ULL},
 {"src/serve/cohort_session.cpp", 0x88ea4d9c0de8392eULL},

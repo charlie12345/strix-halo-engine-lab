@@ -247,6 +247,7 @@ tall::NarrowMode fixture_narrow() {
     return mode;
 }
 constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120
+#if !defined(STRIX_INKLING2_TEST_CUDA_BINDINGS)
 constexpr unsigned kSm120Sms = 188U;  // cudaDevAttrMultiProcessorCount of the RTX PRO 6000 (narrow form: tall::multi_wave)
 
 // R1 grouped projection grid: the incumbent decode body (32 outputs, 128 threads), or the 16-row tall form when the
@@ -263,6 +264,8 @@ exec::Grid r1_projection_grid(const grouped_view::Args& args, bool nvfp4) {
     }
     return {{args.outputs / 32U, 1U, args.count}, {128U, 1U, 1U}, 0U};
 }
+
+#endif
 
 // When built with CUDA, use the actual catalogue's host binders. The
 // SDK-free build supplies source-recorded geometry for the same typed leaves.

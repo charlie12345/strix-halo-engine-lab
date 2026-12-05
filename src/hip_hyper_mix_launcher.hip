@@ -1948,7 +1948,10 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
     }
 }
 
-template <class Rows = HyperRows>
+// InjectKind (trait): 0 = F32 injection, 8 = Q8_0 injection (hc-q8-inject packs). The Q8_0 injection role is the
+// down role's typed Q8_0 chain (typed_projection_weight<8>, ascending features, one FP32 accumulator), so each row is
+// bitwise the single-row decode (lane_chain_hyper_projection_kernel<.., Q8Inject>, batched_typed_..._q8_inject).
+template <class Rows = HyperRows, std::uint32_t InjectKind = 0U>
 __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint32_t count,
     const void* down, std::uint32_t width, std::uint32_t streams, std::uint32_t lowrank,
     const void* inject, std::uint32_t lowrank_blocks) {
@@ -1964,10 +1967,10 @@ __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint3
     } else {
         const auto role_block = blockIdx.x - lowrank_blocks;
         if (streams - role_block * kStagedOutputs >= kStagedOutputs)
-            rows_typed_batched_projection_role<0U, true, true>(rows, count, inject, width, streams, streams,
+            rows_typed_batched_projection_role<InjectKind, true, true>(rows, count, inject, width, streams, streams,
                 role_block, values, coefficients);
         else
-            rows_typed_batched_projection_role<0U, true, false>(rows, count, inject, width, streams, streams,
+            rows_typed_batched_projection_role<InjectKind, true, false>(rows, count, inject, width, streams, streams,
                 role_block, values, coefficients);
     }
 }
@@ -4975,10 +4978,16 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             else launch.template operator()<4U>();
         } else {
             const auto blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows>),
-                dim3(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles),
-                dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
-                reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
+            const dim3 grid(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles);
+            // prepare_hyper_mix admits a Q8_0 injection only with config.q8_injection and without split-K/next-tile.
+            if (inject && p.inject_manifest->ggml_type == 8U)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows, 8U>),
+                    grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
+                    reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
+            else
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows>),
+                    grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
+                    reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
         }
         check_hip(hipGetLastError(), "known-window HC rows projection launch");
         if (config.lane_chain_output) {

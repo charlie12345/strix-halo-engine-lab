@@ -80,6 +80,8 @@ void draft_targets() {
     // both windows run the routed expert union (Qwen4: the exact grouped profile without A8)
     check(strix::find_mtp_draft_profile("base")->target.window_expert_union && q->target.window_expert_union);
     check(strix::find_mtp_draft_profile("base")->target.window_hyper_rows && !q->target.window_hyper_rows);
+    // the Qwen4 window verifies without the A8 expert union (its EXACT MoE is the per-row chain)
+    check(strix::find_mtp_draft_profile("base")->target.window_expert_union && !q->target.window_expert_union);
 }
 int main() try {
     draft_min_p_profiles();

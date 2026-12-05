@@ -366,8 +366,8 @@ int main(int argc,char** argv) try {
             require(built_map.count(key) && (key=="--mtp-draft-vocab"?built_map[key]=="auto:draft-vocab":built_map[key]==expected),
                 "registry bundle equals the recipe option");
         }
-        // Qwen4-35B-A3B verifies in the batched window but without the A8 expert union and the batched HC rows
-        // (its EXACT MoE is the per-row chain; its HC injection is Q8_0): the same bundle minus exactly those options.
+        // Qwen4-35B-A3B verifies in the batched window (HC rows included: Q8_0 injection trait) but without the A8
+        // expert union (its EXACT MoE is the per-row chain): the same bundle minus exactly those options.
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
         bool window=false,union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
@@ -379,11 +379,11 @@ int main(int argc,char** argv) try {
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
         }
-        // dropped: the union switch, the union bytes (2 words), the HC rows switch, the draft vocabulary (2 words) and
-        // the context head (context vocab 2 words, Q4 head switch 1 or 2 words): the full Q8 draft head
-        require(window && !union_rows && !hyper_rows && !context_head && chain && pinned &&
-                (q4.argv.size()+9U==built.argv.size() || q4.argv.size()+10U==built.argv.size()),
-            "the Qwen4 registry bundle drops exactly the union and HC rows window options");
+        // dropped: the union switch, the union bytes (2 words), the draft vocabulary (2 words) and the context head
+        // (context vocab 2 words, Q4 head switch 1 or 2 words): the full Q8 draft head
+        require(window && !union_rows && hyper_rows && !context_head && chain && pinned &&
+                (q4.argv.size()+8U==built.argv.size() || q4.argv.size()+9U==built.argv.size()),
+            "the Qwen4 registry bundle drops exactly the union window options");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

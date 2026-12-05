@@ -397,6 +397,120 @@ struct Fixture {
         }
     }
 
+    // --stamp-chain: phase stamps (wall_clock64, 100 MHz) of the fused router + selection + plan launch at the decode
+    // shape (K 2304, 128 experts, top-8, rows 1): launch start (first CTA), projection end (last CTA), last-arrival
+    // acquire, selection stored, plan done. Medians over back-to-back launches, per projection policy. Timing only.
+    template <class Inner>
+    struct StampAfter : Inner {
+        unsigned long long* t;  // this launch's [blocks][5]
+        __device__ void put(unsigned phase) const {
+            __builtin_amdgcn_s_waitcnt(0);
+            if (threadIdx.x == 0U)
+                t[std::size_t{blockIdx.x} * 7U + phase] = static_cast<unsigned long long>(wall_clock64());
+        }
+        __device__ void before() const {
+            put(0U);
+            Inner::before();
+        }
+        __device__ void stamp(unsigned phase) const { put(phase); }
+        template <class Select>
+        __device__ void after(const Select& select) const {
+            Inner::after(select);
+            __syncthreads();
+            put(4U);
+        }
+    };
+
+    // cold: a 256 MiB memset before every launch evicts L2 and the memory-side cache (decode streams GBs of expert
+    // weights between two router visits); the event time then includes the memsets and is not printed.
+    void stamp_chain(strix::moe_core::RouteProjection projection, const char* name, bool cold) const {
+        using Traits = moe::RouteWaveTraits<true, true>;
+        constexpr unsigned width = 2304U, launches = 2000U;
+        const auto schedule = gm::register_wmma::short_wmma_enabled() ? gm::Schedule::short_wmma
+                                                                     : gm::Schedule::sparse_decode;
+        std::mt19937 rng(2304U);
+        std::vector<std::uint16_t> image(std::size_t{width} * Shape::experts);
+        for (auto& v : image)
+            v = strix::weight::scalar_float::bf16_encode(static_cast<float>(static_cast<int>(rng() % 257U) - 128) / 512.0F);
+        std::vector<float> x(width);
+        for (auto& v : x) v = static_cast<float>(static_cast<int>(rng() % 2001U) - 1000) / 997.0F;
+        Device<std::uint16_t> router(image.size());
+        Device<float> wide_input(x.size());
+        router.upload(image);
+        wide_input.upload(x);
+        csr::Args args{
+            ids.data(), route_weights.data(), status.data(), 1U, Shape::top_k, Shape::experts,
+            gm::kSparseDecodeRows, matrices.data(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
+            {bf16.data(), fp32.data(), Shape::hidden, Shape::intermediate}};
+        args.sparse_token_input = input.data();
+        args.sparse_nan_seen = nan_seen.data();
+        require(csr::fits_sparse_decode(args), "stamp chain plan admission", 1U, 0U);
+        using Plan = csr::SparsePlanAfterRoute<Shape::experts, Shape::top_k>;
+        const unsigned blocks = strix::moe_core::grouped_route_topk_blocks<Route>(projection);
+        const auto plan = Plan::bind(args, failure.data(), blocks, strix::moe_core::kGroupedRouteTopkThreads);
+        require(plan.has_value(), "stamp chain plan bind", 1U, 0U);
+        Device<unsigned long long> stamps(std::size_t{launches} * blocks * 7U);
+        check(hipMemset(failure.data(), 0, sizeof(unsigned)), "clear router arrival");
+        Device<std::uint8_t> evict(cold ? std::size_t{256} << 20U : 1U);
+        hipEvent_t e0{}, e1{};
+        check(hipEventCreate(&e0), "event");
+        check(hipEventCreate(&e1), "event");
+        for (unsigned pass = 0U; pass < 2U; ++pass) {  // pass 0 warms, pass 1 is timed with events
+            stamps.poison();  // stamp 2 marks the last-arrival CTA of each launch
+            if (pass == 1U) check(hipEventRecord(e0, nullptr), "event record");
+            for (unsigned l = 0U; l < launches; ++l) {
+                if (cold) check(hipMemsetAsync(evict.data(), static_cast<int>(l & 0xffU), evict.span().size_bytes(), nullptr),
+                                "evict");
+                const StampAfter<Plan> after{*plan, stamps.data() + std::size_t{l} * blocks * 7U};
+                const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits, StampAfter<Plan>>(
+                    schedule, 1U, width, wide_input.data(), router.data(), logits.data(), bias.data(), ids.data(),
+                    route_weights.data(), status.data(), failure.data(), nullptr, true, after, projection);
+                require(fused.has_value(), "stamp chain launch admitted", 1U, l);
+                check(*fused, "stamp chain launch");
+            }
+            if (pass == 1U) check(hipEventRecord(e1, nullptr), "event record");
+            check(hipDeviceSynchronize(), "stamp chain sync");
+        }
+        float ms = 0.0F;
+        check(hipEventElapsedTime(&ms, e0, e1), "event elapsed");
+        const auto t = stamps.download(stamps.span().size());
+        std::vector<double> ph[9];
+        for (unsigned l = 0U; l < launches; ++l) {
+            const auto* s = t.data() + std::size_t{l} * blocks * 7U;
+            unsigned long long t0 = ~0ULL, p_end = 0ULL;
+            unsigned last = blocks;
+            for (unsigned b = 0U; b < blocks; ++b) {
+                t0 = std::min(t0, s[b * 7U]);
+                p_end = std::max(p_end, s[b * 7U + 1U]);
+                if (s[b * 7U + 2U] != ~0ULL) last = b;
+            }
+            require(last < blocks, "stamp chain last arrival", 1U, l);
+            const auto* z = s + last * 7U;
+            const auto us = [](unsigned long long a, unsigned long long b) { return (double(b) - double(a)) / 100.0; };
+            ph[0].push_back(us(t0, p_end));      // projection span: first CTA start -> last CTA projection end
+            ph[1].push_back(us(z[1], z[2]));      // last CTA: its projection end -> acquire (arrival atomic)
+            ph[2].push_back(us(z[2], z[3]));      // selection (one wave)
+            ph[3].push_back(us(z[3], z[4]));      // plan (one CTA)
+            ph[4].push_back(us(t0, z[4]));        // launch span
+            ph[5].push_back(us(z[0], z[1]));      // last CTA's own projection
+            ph[6].push_back(us(z[2], z[5]));      // selection: logits load + score + keys to LDS
+            ph[7].push_back(us(z[5], z[6]));      // selection: rank
+            ph[8].push_back(us(z[6], z[3]));      // selection: one-thread epilogue (sum, divides, stores)
+        }
+        const auto med = [](std::vector<double>& v) {
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+        std::printf("stamp-chain %s%s blocks %u: projection-span %.2f us, last-CTA projection %.2f, arrival %.2f, "
+                    "selection %.2f (load %.2f rank %.2f epilogue %.2f), plan %.2f, launch-span %.2f; event %.2f us/launch\n",
+                    cold ? "cold " : "", name, blocks, med(ph[0]), med(ph[5]), med(ph[1]), med(ph[2]), med(ph[6]), med(ph[7]), med(ph[8]), med(ph[3]), med(ph[4]),
+                    cold ? 0.0 : 1000.0 * ms / launches);
+        check(hipEventDestroy(e0), "event");
+        check(hipEventDestroy(e1), "event");
+    }
+
     template<packed::MatrixFormat Format>
     Result run(std::span<const unsigned> arrival, gm::Schedule schedule = gm::Schedule::automatic,
                grouped::RegisterScales caches = {}, grouped::SparsePretile pretile = {}) const {
@@ -829,6 +943,13 @@ int main(int argc, char** argv) {
     }
     std::mt19937 rng(20261202U);
     const Fixture fixture;
+    if (argc > 1 && std::strcmp(argv[1], "--stamp-chain") == 0) {
+        for (const bool cold : {false, true}) {
+            fixture.stamp_chain(strix::moe_core::RouteProjection::wave_per_expert, "wave-per-expert", cold);
+            fixture.stamp_chain(strix::moe_core::RouteProjection::cta_per_expert, "cta-per-expert", cold);
+        }
+        return 0;
+    }
     fixture.check_fused_router();
     test<packed::MatrixFormat::nvfp4>(fixture, rng, prefill_splits);
     test<packed::MatrixFormat::mxfp8>(fixture, rng, prefill_splits);

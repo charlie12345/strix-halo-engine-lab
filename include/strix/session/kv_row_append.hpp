@@ -900,7 +900,7 @@ public:
         validate_staged_prefix(keep);
         const auto first = committed_;
         const bool replay_prefix = staged_prefix_needs_replay(keep);
-        staged_commit_counters().count(keep, pending_->rows, pending_->taped);
+        if (!pending_->overrun) staged_commit_counters().count(keep, pending_->rows, pending_->taped);
         try {
             const bool lag_copied = settle_lag(backend, keep);
             if (copy_staged_prefix(backend, keep, *pending_) || lag_copied) backend.finish();
@@ -973,7 +973,8 @@ public:
                         replay(state, prefix.tokens.first(kept));
                     });
                 } else {
-                    staged_commit_counters().count(prefix.keep, state.pending_->rows, state.pending_->taped);
+                    if (!state.pending_->overrun)
+                        staged_commit_counters().count(prefix.keep, state.pending_->rows, state.pending_->taped);
                     state.committed_ += prefix.keep;
                     state.pending_ = std::exchange(state.lagged_, std::nullopt);
                 }
@@ -1054,6 +1055,7 @@ public:
             if (copy_staged_prefix(backend, 0U, *lagged_)) backend.finish();
             lagged_.reset();
         } catch (...) {
+            lagged_.reset();
             poison();
             drain_or_poison([&] { backend.finish(); });
             throw;
@@ -1099,6 +1101,8 @@ private:
     bool settle_lag(Backend& backend, unsigned keep) {
         if (!lagged_ || lagged_->overrun || keep == pending_->rows) return false;
         const bool copied = copy_staged_prefix(backend, 0U, *lagged_);
+        // The stub is built only after the copy was enqueued: a throwing copy leaves the lagged window as it was, and
+        // the caller's catch resets it and poisons the state.
         lagged_.emplace(Pending{lagged_->rows, {}, {}, false, false, true});
         return copied;
     }

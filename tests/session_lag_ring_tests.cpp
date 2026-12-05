@@ -11,6 +11,7 @@
 #include <random>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -67,12 +68,18 @@ struct Lane {
     bool use_stage_batch = false;  // stage windows through State::stage_batch (the mixed verify pass form)
     unsigned replays = 0;
 
+    bool fail_copy = false;    // the next backend copy throws
+    bool fail_finish = false;  // every backend finish throws
+
     template <class T>
     void copy(std::span<const T> from, std::span<T> to) {
+        if (std::exchange(fail_copy, false)) throw std::runtime_error("injected copy failure");
         check(from.size() == to.size(), "copy extents");
         std::copy(from.begin(), from.end(), to.begin());
     }
-    void finish() {}
+    void finish() {
+        if (fail_finish) throw std::runtime_error("injected finish failure");
+    }
 
     void forward(unsigned first, unsigned rows) {
         for (const auto visit : Plan::visits()) {
@@ -286,10 +293,52 @@ void refusals() {
     check(refused, "ordinary append refused while staged");
 }
 
+// A backend copy or finish that throws while the ring rolls a lagged window back resets the ring and poisons the lane.
+void backend_failures() {
+    const std::vector<std::uint32_t> tokens(kMaxChunk, 7U);
+    for (unsigned form = 0; form < 6U; ++form) {
+        const bool fail_copy = form % 2U == 0U;
+        Lane lane;
+        lane.append(4U, true);
+        check(lane.stage_lag(3U), "lagged window staged");
+        if (fail_copy) lane.fail_copy = true;
+        else lane.fail_finish = true;
+        bool thrown = false;
+        try {
+            if (form < 4U) lane.commit(1U, form >= 2U, tokens);  // settle_lag under a partially kept head
+            else lane.state.abort_lagged(lane);
+        } catch (const std::runtime_error&) {
+            thrown = true;
+        }
+        check(thrown, "injected backend failure propagates");
+        check(lane.state.poisoned(), "a failed lag rollback poisons the lane");
+        check(!lane.state.lagged(), "a failed lag rollback resets the lagged window");
+        if (form == 2U || form == 3U) check(!lane.state.staged(), "a failed batch commit resets the head");
+    }
+}
+
+// A taped head may not publish its tape prefix while a lagged window sits on its frontier.
+void publish_refused_under_lag() {
+    Lane lane;
+    bind_tape(lane);
+    lane.append(4U, true);
+    check(lane.stage_lag(2U), "lagged window staged over a taped head");
+    bool refused = false;
+    try {
+        lane.state.publish_resident_tape(2U);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    check(refused, "resident tape publication refused under a lagged window");
+    check(lane.state.staged() && lane.state.lagged() && !lane.state.poisoned(), "refusal leaves the ring intact");
+}
+
 }  // namespace
 
 int main() {
     refusals();
+    backend_failures();
+    publish_refused_under_lag();
     for (unsigned seed = 1; seed <= 200U; ++seed) {
         random_sequences(seed, false, false);
         random_sequences(seed, true, false);

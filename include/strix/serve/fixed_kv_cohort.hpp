@@ -942,7 +942,7 @@ public:
         if constexpr (kMixed && requires(const Decoder& decoder) { decoder.admits_resident_round_inputs(stop_ids); }) {
             if constexpr (requires(Decoder& decoder) { decoder.discard_resident_preview(); })
                 decoder_->discard_resident_preview();
-            const bool admitted = (!staged_ || can_stage_lagged()) && lanes_binding_ &&
+            const bool admitted = (!staged_ || lagged_round_admits(lanes)) && lanes_binding_ &&
                                   decoder_->admits_resident_round_inputs(stop_ids) &&
                                   lanes_binding_->reserve_resident_round(lanes);
             if (!admitted) discard_decode_advance();
@@ -965,9 +965,13 @@ public:
                 }))
                 throw std::invalid_argument("fixed KV cohort: invalid resident greedy round");
             require_prefill_idle();
-            if (stage_lagged_over_head(groups)) {
-                // Round N stays staged as the ring head; round N+1 goes to each lane's lag slot.
+            if (can_stage_lagged()) {
+                // Round N stays staged as the ring head; round N+1 goes to each lane's lag slot. Checked before N
+                // moves: a refused or invalid round N+1 leaves N pending and committable.
+                if (!lagged_groups_match(groups))
+                    throw std::logic_error("fixed KV cohort: lagged round does not match the pending round");
                 validate_decode_groups(groups, tokens, top);
+                stage_lagged_over_head(groups);
                 stage_lagged_ = true;
                 try {
                     verify_mixed(groups, tokens, top, stops, keep, usable);
@@ -978,6 +982,8 @@ public:
                 stage_lagged_ = false;
                 return;
             }
+            if (spec_lagged_commit_enabled() && staged_ && verify_pending_)
+                throw std::logic_error("fixed KV cohort: resident round over an uncommitted round");
             discard_staged(true);
             withdraw();
             validate_decode_groups(groups, tokens, top);
@@ -2248,6 +2254,22 @@ private:
                 for (std::size_t row = 0; row < window_.size(); ++row) top[window_rows_[row]] = one_top_[row];
             }
         } catch (...) {
+            if constexpr (kLaggedStage) {
+                if (stage_lagged_ && lag_head_) {
+                    // The lagged stage failed: a decoder stage that threw unwound its own lag windows; one that
+                    // completed is rolled back here (a failing rollback poisons the decoder lanes). Round N is the
+                    // pending round again, still committable.
+                    if (mixed_staged_) {
+                        try {
+                            decoder_->abort_lagged_slot_rows(std::span<const SlotRows>(mixed_lanes_));
+                        } catch (...) {
+                        }
+                    }
+                    mixed_staged_ = false;
+                    restore_lag_head();
+                    throw;
+                }
+            }
             try {
                 discard_staged();
             } catch (...) {
@@ -2303,12 +2325,29 @@ private:
         return false;
     }
 
+    // Round N+1 (groups) covers the slots of the pending round N in the same order and reads no scores.
+    [[nodiscard]] bool lagged_groups_match(std::span<const CohortGroup> groups) const {
+        if (groups.size() != mixed_lanes_.size()) return false;
+        for (std::size_t i = 0; i < groups.size(); ++i)
+            if (groups[i].lane != mixed_lanes_[i].slot || groups[i].reads_scores) return false;
+        return true;
+    }
+
+    // Admission of a resident round while round N is staged: the same conditions stage_lagged_over_head checks, on
+    // the proposals (one greedy proposal per lane of N, same order).
+    [[nodiscard]] bool lagged_round_admits(std::span<const CohortProposal> lanes) const {
+        if (!can_stage_lagged() || lanes.size() != mixed_lanes_.size()) return false;
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (lanes[i].lane != mixed_lanes_[i].slot || lanes[i].output != CohortOutput::greedy ||
+                lanes[i].sampler != nullptr)
+                return false;
+        return true;
+    }
+
     // Moves the pending round N into lag_head_ when round N+1 (groups) covers the same slots in the same order.
     bool stage_lagged_over_head(std::span<const CohortGroup> groups) {
         if constexpr (kLaggedStage) {
-            if (!can_stage_lagged() || groups.size() != mixed_lanes_.size()) return false;
-            for (std::size_t i = 0; i < groups.size(); ++i)
-                if (groups[i].lane != mixed_lanes_[i].slot || groups[i].reads_scores) return false;
+            if (!can_stage_lagged() || !lagged_groups_match(groups)) return false;
             lag_head_.emplace(LagHead{std::move(mixed_lanes_), std::move(window_tokens_), std::move(groups_),
                                       std::move(windows_)});
             mixed_lanes_.clear();
@@ -2351,6 +2390,7 @@ private:
             std::vector<std::uint32_t> head_keep(head.lanes.size(), 0U);
             for (std::size_t g = 0; g < head.groups.size(); ++g)
                 if (head.windows[head.groups[g]].lane != kNoLane) head_keep[head.groups[g]] = keep[g];
+            lag_dropped_.reserve(mixed_lanes_.size());  // no allocation after the decoder commit
             decoder_->commit_slot_rows(std::span<const SlotRows>(head.lanes),
                                        std::span<const std::uint32_t>(head.tokens),
                                        std::span<const std::uint32_t>(head_keep));

@@ -15,6 +15,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using strix::serve::CohortGroup;
@@ -46,6 +47,7 @@ struct RingDecoder {
     };
     std::vector<Slot> slots;
     std::uint32_t promotions = 0, restores = 0, aborts = 0;
+    bool fail_lag = false;
 
     static std::uint32_t model(const std::vector<std::uint32_t>& h) {
         std::uint32_t x = static_cast<std::uint32_t>(h.size()) * 2654435761U;
@@ -73,6 +75,7 @@ struct RingDecoder {
     }
     void stage(std::span<const SlotRows> lanes, std::span<std::uint32_t> ids, std::span<std::uint32_t> top,
                std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, bool lag) {
+        if (lag && fail_lag) throw std::runtime_error("injected lagged stage failure");
         std::size_t at = 0;
         for (std::size_t i = 0; i < lanes.size(); ++i) {
             auto& s = slots.at(lanes[i].slot);
@@ -267,6 +270,41 @@ void run(unsigned seed) {
     check(lag_raw->promotions != 0U && lag_raw->restores != 0U && lag_raw->aborts != 0U, tag + "every ring path ran");
 }
 
+// Round N+1 that does not match the pending round N (other lane order, a score reader) or whose lagged stage throws:
+// N stays pending and committable, no lag slot is left dirty, and the committed rows equal the synchronous order.
+void refused_lagged_rounds() {
+    for (unsigned form = 0; form < 3U; ++form) {
+        const std::string tag = "refused lagged form " + std::to_string(form) + ": ";
+        Rng rng(1000U + form);
+        RingDecoder* sync_raw = nullptr;
+        RingDecoder* lag_raw = nullptr;
+        auto sync = make(sync_raw);
+        auto lag = make(lag_raw);
+        const auto n = make_round(rng);
+        auto next = make_round(rng);
+        if (form == 0U) std::swap(next.groups[0].lane, next.groups[1].lane);
+        if (form == 1U) next.groups[2].reads_scores = true;
+        if (form == 2U) lag_raw->fail_lag = true;
+        const auto vs = verify(*sync, n);
+        const auto vl = verify(*lag, n);
+        bool thrown = false;
+        try {
+            (void)verify(*lag, next);
+        } catch (const std::exception&) {
+            thrown = true;
+        }
+        check(thrown, tag + "refused");
+        check(!lag->lagged_round_staged(), tag + "no lagged round");
+        for (std::uint32_t s = 0; s < kLanes; ++s)
+            check(lag_raw->slots[s].head.has_value() && !lag_raw->slots[s].lag, tag + "head intact, lag slot clean");
+        lag->commit_or_abort(vl.keep);
+        sync->commit_or_abort(vs.keep);
+        for (std::uint32_t s = 0; s < kLanes; ++s)
+            check(lag_raw->slots[s].history == sync_raw->slots[s].history && !lag_raw->slots[s].head,
+                  tag + "round N committed as synchronous");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -276,6 +314,7 @@ int main() {
     setenv("STRIX_SPEC_LAGGED_COMMIT", "1", 1);
 #endif
     for (unsigned seed = 1; seed <= 64U && failures == 0; ++seed) run(seed);
+    if (failures == 0) refused_lagged_rounds();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

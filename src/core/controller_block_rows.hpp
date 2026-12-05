@@ -269,9 +269,13 @@ __global__ __launch_bounds__(kThreads) void controller_site_kernel(Streams s, un
     // the grid is tiny (3 x (kDown + width / kGate) blocks), so every block is co-resident on gfx1151. An aborted or
     // faulted launch can leave a counter nonzero: the next site launch would then skip this wait (wrong bits, not a
     // hang); a launch fault is already fatal through check().
+    // Bounded: a lost arrival traps (a reported launch fault) instead of hanging the kernel.
     if (threadIdx.x == 0U)
-        while (__hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < kDownBlocks)
+        for (unsigned spins = 0U;
+             __hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < kDownBlocks; ++spins) {
+            if (spins == (1U << 26U)) __builtin_trap();
             __builtin_amdgcn_s_sleep(1);
+        }
     __syncthreads();
     __threadfence();
     const unsigned gates = a.width / kGateOutputs;

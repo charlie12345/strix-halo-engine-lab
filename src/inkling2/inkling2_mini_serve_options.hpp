@@ -230,6 +230,7 @@ struct MiniServeCohort {
     serve::ServedLanePolicy lane_policy{};
     std::optional<session::kv_precision::Resolution> kv{};
     std::shared_ptr<const serve::LaneDepthCalibration> scalar_depth_calibration{};
+    spec::AdaptiveDraftPolicy adaptive_draft{};
 };
 
 // On the HIP CLI route a server reservation only sizes the resident workspaces.

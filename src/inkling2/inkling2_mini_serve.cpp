@@ -352,6 +352,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
                                                          backend.max_window(0U), full_round_depth, &depth_by_live);
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
         hip && windows && profile::includes_fast(opt.tier), kMiniProbeDrafts);
+    config.lane_speculation.adaptive_draft = device.adaptive_draft;
     config.lane_speculation.batch_verify = mixed_rounds;
     // TURBO nests FAST: without the depth prices and the startup calibration the lane selector loses its priced plain
     // arm and steady probes (spec::LaneSpeculator::build_arms), so TURBO C1 drafted below FAST on the same target.

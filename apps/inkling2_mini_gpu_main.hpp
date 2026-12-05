@@ -182,7 +182,8 @@ public:
                      bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& draft_env = {},
-                     bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0")
+                     bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
+                     spec::AdaptiveDraftPolicy adaptive_draft = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -190,7 +191,7 @@ public:
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),
-          served_block_verify_(served_block_verify), tier_(tier) {
+          served_block_verify_(served_block_verify), tier_(tier), adaptive_draft_(std::move(adaptive_draft)) {
         if (tensor_formats.attention() && (integer.active() || dense_a4w4 != 0U))
             throw std::invalid_argument("choose one attention projection format");
         decoder_.set_integer_projection(integer, tier);
@@ -371,10 +372,9 @@ public:
 
     exec::ResidentDraftVerifyOutput resident_speculation_step(std::uint32_t anchor, std::uint32_t first,
         std::uint32_t room, std::uint32_t eos, TokenSampler* sampler) override {
-        if (can_resident_dflash())
-            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, std::span(&eos, 1U), sampler,
-                                        served_block_verify_);
-        return resident_owner_.step(decoder_, *drafter_, anchor, first, room, std::span(&eos, 1U), sampler);
+        return resident_owner_.step_with_drafters(decoder_, can_resident_dflash() ? dflash_.get() : nullptr,
+            drafter_ ? &*drafter_ : nullptr, adaptive_draft_, anchor, first, room,
+            std::span(&eos, 1U), sampler, served_block_verify_);
     }
 
     spec::VerifyTarget* verify_target() override { return &target_; }
@@ -477,6 +477,7 @@ private:
     bool block_wins_ties_ = false;
     bool served_block_verify_ = false;
     profile::Name tier_;
+    spec::AdaptiveDraftPolicy adaptive_draft_;
 };
 
 inline void bind_startup_expert_image(Options& options, std::string_view arch) {
@@ -1026,6 +1027,8 @@ int main(int argc, char** argv) {
             [](const std::filesystem::path& file) {
                 return strix::inkling2::MiniDSparkDeviceWeights::sidecar_problem(file.string());
             });
+        if (may_draft && (drafters.block.enabled() || drafters.dspark.enabled()))
+            family.adaptive_draft = mini_adaptive_draft(options.tier.profile);
         const auto& block_drafter = drafters.block;
         const auto& drafter = drafters.dspark;
         const bool served_block_verify = drafters.route.resident;
@@ -1071,7 +1074,8 @@ int main(int argc, char** argv) {
         else
 #endif
         family.load = [&loaded, &resolve_weights, &options, &weight_options, &emit_kv, &drafter, &block_drafter, plain_program,
-                       block_arm, integer, resident_candidate, served_block_verify, hip_moe_fp16, parsed_weights = weight_options, device = early.scope.device_class,
+                       adaptive_draft = family.adaptive_draft, block_arm, integer, resident_candidate, served_block_verify,
+                       hip_moe_fp16, parsed_weights = weight_options, device = early.scope.device_class,
                        product = early.scope.cost_device,
                        combine_image = mini_combine_image(options.tier),
                        round_fold = mini_prepared_round_fold(options.tier),
@@ -1133,7 +1137,7 @@ int main(int argc, char** argv) {
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
-                            mini_hip_decode_wmma_unset(options.tier));
+                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });
@@ -1166,6 +1170,7 @@ int main(int argc, char** argv) {
             std::cerr << "strix-decode-route/v1 moe_decode " << mini_decode_form_name(options.generation.packed_decode)
                       << '\n';
             std::cerr << mini_served_route_cli_line(options.tier) << '\n';
+            std::cerr << family.adaptive_draft.receipt() << '\n';
             std::cerr << strix::spec::depth_by_live_line(mini_depth_by_live(options.tier.profile)) << '\n';
             {
                 auto shown = speculation_policy;  // the server prints the same line (mini_speculation_line)

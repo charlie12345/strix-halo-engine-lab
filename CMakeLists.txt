@@ -2591,6 +2591,12 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(strix-qwen-described-contract-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
 
+    add_executable(strix-projection-role-policy-tests tests/projection_role_policy_tests.cpp)
+    target_link_libraries(strix-projection-role-policy-tests PRIVATE strix_qwen_model_description)
+    strix_target_warnings(strix-projection-role-policy-tests)
+    add_test(NAME strix-projection-role-policy-tests COMMAND strix-projection-role-policy-tests)
+    set_tests_properties(strix-projection-role-policy-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+
     add_executable(strix-model-registry-tests tests/model_registry_tests.cpp)
     target_link_libraries(strix-model-registry-tests PRIVATE strix_model_registry)
     strix_target_warnings(strix-model-registry-tests)

@@ -309,7 +309,7 @@
 {"src/moe_core/hip_ds41_prefill_variants.inc", 0x163937d290f8e346ULL},
 {"src/moe_core/hip_expert_tile_plan.hpp", 0x652170fe461261a7ULL},
 {"src/moe_core/hip_grouped_round_receipt.hpp", 0x4bb11440103ef5cdULL},
-{"src/moe_core/hip_microscaled_wmma.hpp", 0xbe7c5c5b1acd4c66ULL},
+{"src/moe_core/hip_microscaled_wmma.hpp", 0x6f47de2242f88a46ULL},
 {"src/moe_core/hip_moe_da16_down_body.inc", 0x40da10934c91c2a6ULL},
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},
 {"src/moe_core/hip_moe_f16x_down_body.inc", 0x548452c5c959bb66ULL},

@@ -43,6 +43,10 @@ strix_servespec_host_test(NAME strix-cohort-passes-tests
 strix_servespec_host_test(NAME strix-fixed-kv-cohort-tests
     SOURCES tests/fixed_kv_cohort_tests.cpp
     LIBS strix_serve)
+# Lagged staging (STRIX_SPEC_LAGGED_COMMIT): round N+1 on the lag slot over round N, committed rows == synchronous.
+strix_servespec_host_test(NAME strix-fixed-kv-cohort-lag-tests
+    SOURCES tests/fixed_kv_cohort_lag_tests.cpp
+    LIBS strix_serve)
 # Shared slot-window contract of the FixedKvCohort decoders (DeepSeek, GLM, MiniMax): one copy of the checks.
 strix_servespec_host_test(NAME strix-slot-windows-tests
     SOURCES tests/slot_windows_tests.cpp)

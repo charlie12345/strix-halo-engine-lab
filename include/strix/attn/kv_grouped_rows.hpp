@@ -23,6 +23,7 @@ namespace strix::attn::kv_grouped_rows {
 // One token and one plane. All head codes precede their group scales.
 // Rows are padded to 16 bytes so a visit and its next row remain aligned.
 struct Fp8 {
+    static constexpr bool scaled = true;
     static constexpr unsigned group = kv::row_codec::fp8_group;
     static constexpr kv::Form form = kv::Form::e4m3_e8m0_g32;
     static constexpr const char* identity = "kv-e4m3-e8m0-g32-token-rows-v1";
@@ -40,6 +41,24 @@ struct Fp8 {
     STRIX_KV_GROUPED_HD static inline std::uint16_t decode(std::uint8_t code, std::uint8_t scale) {
         namespace sf = weight::scalar_float;
         return sf::bf16_encode(sf::e4m3(code) * sf::e8m0(scale));
+    }
+};
+
+// Unit-scale E4M3 rows (kv-fp8-e4m3-unit-v1): code = e4m3 round-to-nearest-even satfinite cast of the value, no scale;
+// decode = e4m3 value (exact in BF16). Same 16-byte row padding as Fp8; FAST class, explicit only. vLLM's FP8 KV cache
+// (Apache-2.0) stores the same unit-scale form; this is an independent implementation.
+struct Fp8Unit {
+    static constexpr bool scaled = false;
+    static constexpr const char* identity = "kv-fp8-e4m3-unit-v1";
+
+    unsigned width{};
+    STRIX_KV_GROUPED_HD constexpr std::size_t stride() const { return (std::size_t{width} + 15U) & ~std::size_t{15U}; }
+    STRIX_KV_GROUPED_HD constexpr std::size_t offset(unsigned slot) const { return stride() * slot; }
+    STRIX_KV_GROUPED_HD constexpr std::size_t scale_offset(unsigned) const { return 0U; }
+    STRIX_KV_GROUPED_HD static inline std::uint8_t encode(float x) { return weight::scalar_float::e4m3_encode(x); }
+    STRIX_KV_GROUPED_HD static inline std::uint16_t decode(std::uint8_t code, std::uint8_t /*scale*/) {
+        namespace sf = weight::scalar_float;
+        return sf::bf16_encode(sf::e4m3(code));
     }
 };
 

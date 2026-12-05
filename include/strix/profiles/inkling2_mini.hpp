@@ -7,6 +7,8 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/profile/tensor_w6.hpp"
+#include "strix/profile/switch_set.hpp"
+#include "strix/serve/serve_switches.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_head_policy.hpp"
@@ -48,20 +50,32 @@ namespace strix::inkling2 {
     namespace kvp = session::kv_precision;
     if (backend.empty()) return kvp::resolve(tier, request, {"inkling2-cpu", kvp::Precision::bf16});
     const auto device = backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip;
-    auto result = forms::resolve(forms::Engine::inkling, device, tier, request, pages);
+    // A writer variant word (--kv nvfp4-recip / nvfp4-mae-v1 / fp8-e4m3) resolves through the shared variant table.
+    auto result = request.variant.empty()
+        ? forms::resolve(forms::Engine::inkling, device, tier, request, pages)
+        : forms::resolve_variant(forms::Engine::inkling, device, tier, request.variant, pages);
     if (device == forms::Backend::cuda && !pages) {
         constexpr auto qualified = model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
         if (result.precision == kvp::Precision::fp8 && tier != profile::Name::turbo)
             throw kvp::RequestError("--kv fp8 requires the turbo profile or STRIX_INK_KV_PAGED=1");
-        if (tier == profile::Name::turbo && !request.given()) {
+        if (tier == profile::Name::turbo && !request.given() && request.variant.empty()) {
             if (qualified)
                 return kvp::resolve(tier, request, forms::caps(forms::row(forms::Engine::inkling, device)));
             result.note = "FP8 default pending gate v2 and timing; use --kv fp8 for qualification";
         }
     }
     if (result.precision == kvp::Precision::int4) result.form = kv::name(mini_kv_form(result));
-    serve::resolve_resident_kv_layout(result, pages);
+    serve::resolve_resident_kv_layout(result, pages, device == forms::Backend::cuda);
     return result;
+}
+
+// The process K/V writer of a bound resolution (kv::process_writer, read by the CUDA cache plans). The command line and
+// the server call it after bind_kv with the same resolution.
+inline kv::Writer bind_mini_kv_writer(const session::kv_precision::Resolution& resolution) {
+    const auto writer = serve::resident_kv_writer(resolution);
+    if (!kv::bind_process_writer(writer))
+        throw std::logic_error("Inkling: a second K/V configuration with another writer in one process");
+    return writer;
 }
 
 inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
@@ -624,6 +638,66 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
 }};
+
+// STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
+// profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
+// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2), INT8 head, W8 attention, INT8 drafter, and the serve switches that
+// bind once the tree defines them (fixed served depth, wide mixed graphs, W4A4 MoE decode; strix/serve/serve_switches.hpp).
+// Absent members are listed in the receipt so a ticket sets them explicitly.
+inline constexpr std::array<profile::switch_set::Member, 7> kMiniServePresetMembers{{
+    {"STRIX_INK_KV_PAGED", "1"},
+    {"STRIX_INK_TENSOR_HEAD", "1"},
+    {"STRIX_INK_TENSOR_ATTENTION", "1"},
+    {"STRIX_INK_TENSOR_DRAFT", "1"},
+    {"STRIX_SERVE_FIXED_DEPTH", "1"},
+    {"STRIX_SERVE_WIDE_MIXED_GRAPHS", "1"},
+    {"STRIX_INK_MOE_W4A4_DECODE", "1"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
+                                                           kMiniServePresetMembers};
+inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
+
+// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
+// switch the tree defines (serve::kServeSwitches).
+[[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
+    if (env == "STRIX_INK_KV_PAGED" || serve::serve_switch_defined(env)) return true;
+    for (const auto& lever : kMiniLevers)
+        if (lever.env == env) return true;
+    return false;
+}
+
+// The one binder the command line and the server call (CLI values = server values): STRIX_SERVE_PRESET=wide binds the
+// set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
+// Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
+// STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
+[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, profile::Lookup& env,
+                                                 std::ostream* receipt = nullptr) {
+    const bool on = profile::switch_set::requested(env, kMiniServePreset);
+    if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
+    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
+    return on;
+}
+
+// The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP,
+// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). An
+// explicit --kv always wins.
+inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
+                                 session::kv_precision::Request& kv_request) {
+    if (!on || !paged || kv_request.given()) return;
+    session::kv_precision::set(kv_request, backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4"),
+                               "STRIX_SERVE_PRESET");
+}
+
+// Paging + K/V request of the command line and the server in one call: the set pages K/V by default, then its K/V
+// default follows the resolved paging.
+[[nodiscard]] inline bool mini_preset_kv_paged(bool preset, std::string_view backend, profile::Name tier,
+                                               unsigned host_tail_rows, session::kv_precision::Request& kv_request,
+                                               bool plan_default) {
+    const bool paged = mini_kv_paged(backend, tier, host_tail_rows, kv_request, plan_default || preset);
+    mini_serve_preset_kv(preset, paged, backend, kv_request);
+    return paged;
+}
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real
 // prose / code / chat, 2,268 rows, plan frozen before capture) under the TURBO bar (KL 0.12, top-1 0.85, dNLL 0.06,

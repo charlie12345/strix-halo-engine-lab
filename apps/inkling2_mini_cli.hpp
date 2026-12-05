@@ -130,11 +130,16 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
             kMiniDecodeStepSettings, &std::cerr);
         options.generation.packed_decode = options.decode_step.packed_decode(options.generation.packed_decode);
     }
+    // STRIX_SERVE_PRESET=wide: the same shared binder as the server (members, paged default, K/V request, receipt).
+    const bool serve_preset = !generation.tokenize_file &&
+        bind_mini_serve_preset(options.weights.tier.profile.value_or(profile::Name::standard),
+                               options.weights.tier.env, &std::cerr);
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
-    options.kv_paged = !generation.tokenize_file && mini_kv_paged(backend, options.tier.profile,
+    options.kv_paged = !generation.tokenize_file && mini_preset_kv_paged(serve_preset, backend, options.tier.profile,
         options.kv_host_tail_rows, kv_request, options.decode_step.paged_default(kv_request));
     options.kv = resolve_mini_kv(options.tier.profile, kv_request, backend, options.kv_paged);
     options.decode_step.bind_kv(options.kv, options.kv_paged);
+    (void)bind_mini_kv_writer(options.kv);
     if (!gate && !generation.tokenize_file && !options.forced_verify_rows && !options.step_graphs.value_or(false))
         options.kv_capacity = mini_kv_capacity_candidate(backend, options.tier.profile, kv_request);
     require_mini_kv_host_tail(options.kv_host_tail_rows, backend);

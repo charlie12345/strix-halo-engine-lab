@@ -872,14 +872,16 @@ __global__ void kv_store_planned_step_lanes_kernel(AttentionDims d, PreparedBf16
                         lane.prepared.wrapped);
 }
 
-template <bool Write>
+// Unit = false: E4M3 codes with E8M0 group scales (kv-e4m3-e8m0-g32-token-rows-v1); Unit = true: unit-scale E4M3 rows
+// (kv-fp8-e4m3-unit-v1, kv_grouped_rows::Fp8Unit, FAST explicit) on the same row allocation.
+template <bool Write, bool Unit = false>
 __global__ void store_grouped_fp8(AttentionDims dims, const float* k, const float* v,
                                   void* keys, void* values, unsigned first, bool wrapped, unsigned* failure,
                                   PreparedKvTail tail) {
     if constexpr (Write) {
         if (*failure != 0U) return;
     }
-    using Layout = attn::kv_grouped_rows::Fp8;
+    using Layout = std::conditional_t<Unit, attn::kv_grouped_rows::Fp8Unit, attn::kv_grouped_rows::Fp8>;
     const Layout layout{dims.kv_heads * dims.head_dim};
     const unsigned position = first + blockIdx.y;
     const unsigned slot = wrapped ? position % dims.max_positions : session::kv_tail_local_row(position, tail.device_rows);
@@ -896,9 +898,14 @@ __global__ void store_grouped_fp8(AttentionDims dims, const float* k, const floa
         __device__ std::uint16_t operator[](unsigned i) const {
             return weight::scalar_float::bf16_encode(data[i]);
         }
+        __device__ float fp32_value(unsigned i) const { return data[i]; }  // the unit-scale rows read the FP32 value
     };
-    cuda::core::lowprec::kv_q_pack::detail::pack_head<Layout::form, Write>(
-        Bf16Source{source}, dims.head_dim, row + column, row + layout.scale_offset(column), nullptr, failure);
+    if constexpr (Unit)
+        ::strix::attn_core::kv_pack::pack_e4m3_unit<Write>(Bf16Source{source}, dims.head_dim, row + column,
+                                                                      failure);
+    else
+        cuda::core::lowprec::kv_q_pack::detail::pack_head<Layout::form, Write>(
+            Bf16Source{source}, dims.head_dim, row + column, row + layout.scale_offset(column), nullptr, failure);
 }
 
 }  // namespace
@@ -1001,8 +1008,8 @@ bool admits_paged_row_split(const AttentionDims& d, const PreparedBf16Flash& sha
 cudaError_t finish_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
                            const float* k, const float* v, const void* keys, const void* values,
                            std::uint32_t first, std::uint32_t rows, float* out, cudaStream_t stream,
-                           unsigned* failure, PreparedKvTail tail, bool fp8) {
-    const auto status = flash_prepared_kv_view(d, prepared, q, keys, values, first, rows, out, failure, stream, tail, fp8);
+                           unsigned* failure, PreparedKvTail tail, KvViewForm form) {
+    const auto status = flash_prepared_kv_view(d, prepared, q, keys, values, first, rows, out, failure, stream, tail, form);
     if (status != cudaSuccess) return status;
     return attn_core::enqueue_validate_prepared_finite(
         {q, k, v, prepared.relative_bias, prepared.sinks, out, first, rows},
@@ -1033,7 +1040,7 @@ cudaError_t append_attention_prepared_bf16_tail(const AttentionDims& d, const Pr
             static_cast<__nv_bfloat16*>(tail.values), first + device_rows - tail.device_rows, host_rows, false, stream);
         if (status != cudaSuccess) return status;
     }
-    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, false);
+    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, KvViewForm::bf16);
 }
 
 cudaError_t append_attention_prepared_paged(const AttentionDims& d, const PreparedBf16Flash& prepared,
@@ -1041,9 +1048,11 @@ cudaError_t append_attention_prepared_paged(const AttentionDims& d, const Prepar
                                            attn::kv_grouped_rows::Pages pages, kv::Form form,
                                            std::uint32_t first, std::uint32_t rows, float* out,
                                            cudaStream_t stream, unsigned* failure,
-                                           const std::uint32_t* device_position, PreparedPagedRowSplit row_split, bool kv_written) {
+                                           const std::uint32_t* device_position, PreparedPagedRowSplit row_split, bool kv_written,
+                                           kv::Writer writer) {
     namespace pk = attn_core::paged_kv;
-    const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure};
+    const pk::Append append{pages, k, v, first, rows, d.kv_heads, d.head_dim, d.max_positions, prepared.wrapped, failure,
+                            writer};
     if (!pk::valid(append) || prepared.bidirectional ||
         !admits_paged_row_split(d, prepared, form, row_split) ||
         !can_launch_prepared_flash_geometry(d, prepared, q, first, rows, out, FlashPipe::pad2))
@@ -1065,7 +1074,8 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
                                                  std::span<const attn::kv_grouped_rows::Lane> lanes, kv::Form form,
                                                  cudaStream_t stream, unsigned* failure,
                                                  attn::kv_grouped_rows::DeviceLaneBlock metadata,
-                                                 std::span<float> split_records, PreparedPagedRowSplit row_split, bool kv_written) {
+                                                 std::span<float> split_records, PreparedPagedRowSplit row_split, bool kv_written,
+                                                 kv::Writer writer) {
     namespace grouped = attn::kv_grouped_rows;
     namespace pk = attn_core::paged_kv;
     if (shape.bidirectional || lanes.empty() || !admits_paged_row_split(d, shape, form, row_split) ||
@@ -1073,7 +1083,7 @@ cudaError_t append_attention_prepared_paged_lanes(const AttentionDims& d, const 
         !grouped::valid_lanes(lanes, d.max_positions, shape.wrapped, shape.window))) return cudaErrorInvalidValue;
     const auto count = static_cast<unsigned>(lanes.size());
     const pk::Append stores{lanes.front().pages, images.k, images.v, 0U, count, d.kv_heads, d.head_dim,
-                            d.max_positions, shape.wrapped, failure};
+                            d.max_positions, shape.wrapped, failure, writer};
     auto geometry = stores;
     geometry.count = 1U;
     if (!pk::valid(geometry) || !images.q || !images.out) return cudaErrorInvalidValue;
@@ -1125,7 +1135,8 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
                                                         const PreparedBf16LaneImages& images,
                                                         const attn::PagedStepLanes& lanes, kv::Form form,
                                                         cudaStream_t stream, unsigned* failure,
-                                                        PreparedPagedRowSplit row_split, bool kv_written) {
+                                                        PreparedPagedRowSplit row_split, bool kv_written,
+                                                        kv::Writer writer) {
     namespace pk = attn_core::paged_kv;
     auto geometry = shape;
     geometry.relative_bias = images.relative_bias;
@@ -1138,7 +1149,7 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
         !can_launch_prepared_flash_geometry(d, geometry, images.q, 0U, 1U, images.out, FlashPipe::pad2))
         return cudaErrorInvalidValue;
     const pk::Append stores{{}, images.k, images.v, 0U, lanes.count, d.kv_heads, d.head_dim,
-                            d.max_positions, shape.wrapped, failure};
+                            d.max_positions, shape.wrapped, failure, writer};
     auto status = kv_written ? cudaSuccess : attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         return pk::enqueue_lanes<F>(stores, lanes, stream);
     }, cudaErrorNotSupported);
@@ -1153,16 +1164,24 @@ cudaError_t append_attention_prepared_paged_step_lanes(const AttentionDims& d, c
 cudaError_t append_attention_prepared_fp8(const AttentionDims& d, const PreparedBf16Flash& prepared,
                                          const float* q, const float* k, const float* v, void* keys, void* values,
                                          std::uint32_t first, std::uint32_t rows, float* out,
-                                         cudaStream_t stream, unsigned* failure, PreparedKvTail tail) {
+                                         cudaStream_t stream, unsigned* failure, PreparedKvTail tail, kv::Writer writer) {
     if (!admits_prepared_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, failure, tail))
         return cudaErrorInvalidValue;
 
     const dim3 grid(d.kv_heads, rows, 2U);
-    store_grouped_fp8<false><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure, tail);
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    store_grouped_fp8<true><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure, tail);
-    if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail, true);
+    const bool unit = writer == kv::Writer::fp8_unit;
+    const auto store = [&]<bool Unit>() {
+        store_grouped_fp8<false, Unit><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure,
+                                                                  tail);
+        if (const auto status = cudaGetLastError(); status != cudaSuccess) return status;
+        store_grouped_fp8<true, Unit><<<grid, 32U, 0U, stream>>>(d, k, v, keys, values, first, prepared.wrapped, failure,
+                                                                 tail);
+        return cudaGetLastError();
+    };
+    if (const auto status = unit ? store.template operator()<true>() : store.template operator()<false>();
+        status != cudaSuccess) return status;
+    return finish_kv_view(d, prepared, q, k, v, keys, values, first, rows, out, stream, failure, tail,
+                          unit ? KvViewForm::fp8_unit : KvViewForm::fp8_g32);
 }
 
 namespace {

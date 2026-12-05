@@ -79,6 +79,13 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& dims, const PreparedBf16
                                   const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
                                   float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
                                   bool fp8);
+// Row form of a contiguous prepared K/V view: BF16, E4M3 with E8M0 group scales (kv-e4m3-e8m0-g32-token-rows-v1) or
+// unit-scale E4M3 (kv-fp8-e4m3-unit-v1, FAST explicit). The bool overload is fp8 ? fp8_g32 : bf16.
+enum class KvViewForm : std::uint8_t { bf16, fp8_g32, fp8_unit };
+cudaError_t flash_prepared_kv_view(const AttentionDims& dims, const PreparedBf16Flash& prepared, const float* q,
+                                  const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
+                                  float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
+                                  KvViewForm form);
 
 bool can_launch_prepared_flash_geometry(const AttentionDims& dims, const PreparedBf16Flash& prepared,
                                          const float* q, std::uint32_t first, std::uint32_t rows,

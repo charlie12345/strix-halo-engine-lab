@@ -159,6 +159,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
         kMiniDecodeStepSettings, &std::cerr);
+    // STRIX_SERVE_PRESET=wide: the wide served configuration as one switch set (FAST or TURBO; explicit values win).
+    const bool serve_preset = bind_mini_serve_preset(requested_tier, out.weight_options.tier.env, &std::cerr);
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
@@ -170,10 +172,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
-    out.kv_paged = mini_kv_paged(resolved.backend, out.tier, out.kv_host_tail_rows, kv_request,
-                                out.decode_step.paged_default(kv_request));
+    out.kv_paged = mini_preset_kv_paged(serve_preset, resolved.backend, out.tier, out.kv_host_tail_rows, kv_request,
+                                        out.decode_step.paged_default(kv_request));
     out.kv = resolve_mini_kv(out.tier, kv_request, resolved.backend, out.kv_paged);
     out.decode_step.bind_kv(out.kv, out.kv_paged);
+    (void)bind_mini_kv_writer(out.kv);
     out.kv_capacity = mini_kv_capacity_candidate(resolved.backend, out.tier, kv_request);
     require_mini_kv_host_tail(out.kv_host_tail_rows, resolved.backend);
     if (out.kv_host_tail_rows >= out.context)

@@ -95,10 +95,23 @@ struct Caps {
 };
 
 // What the command line (or the serve-config key, expanded to the same flag) asked for.
+// Writer variant words: a --kv word that keeps a precision's storage layout and reader but names another writer / form
+// identity. The engine table (session/kv_form_matrix.hpp kVariants, resolve_variant) admits or refuses each word.
+struct VariantWord {
+    std::string_view word;
+    Precision precision;
+};
+inline constexpr std::array<VariantWord, 3> kVariantWords{{
+    {"nvfp4-recip", Precision::nvfp4},
+    {"nvfp4-mae-v1", Precision::nvfp4},
+    {"fp8-e4m3", Precision::fp8},
+}};
+
 struct Request {
     std::optional<Precision> value;  // explicit precision
     bool native = false;             // explicit `--kv native`
     std::string spelling;            // the option that set it ("--kv", or an engine's legacy spelling)
+    std::string variant;             // a kVariantWords word (value is its precision); empty for a plain precision
     [[nodiscard]] bool given() const noexcept { return value.has_value() || native; }
 };
 
@@ -108,8 +121,17 @@ inline void set(Request& r, std::string_view value, std::string_view spelling = 
         throw RequestError(std::string(spelling) + ": the KV precision is already set by " + r.spelling);
     if (value == "native") r.native = true;
     else if (const auto p = parse(value)) r.value = *p;
-    else throw RequestError(std::string(spelling) + " expects native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4|nvfp4-rne (got '" +
-                                     std::string(value) + "')");
+    else {
+        for (const auto& v : kVariantWords)
+            if (v.word == value) {
+                r.value = v.precision;
+                r.variant = std::string(v.word);
+                r.spelling = std::string(spelling);
+                return;
+            }
+        throw RequestError(std::string(spelling) + " expects native|fp32|fp16|bf16|fp8|int8|int4|nvfp4|k8v4|nvfp4-rne|"
+                           "nvfp4-recip|nvfp4-mae-v1|fp8-e4m3 (got '" + std::string(value) + "')");
+    }
     r.spelling = std::string(spelling);
 }
 
@@ -198,7 +220,10 @@ struct Resolution {
     // Cache-key / rank-agreement field.
     [[nodiscard]] std::string identity() const {
         std::string out = "kv=" + std::string(word());
-        if (form == kv::name(kv::Form::nvfp4_g16_paged)) out += "@" + form;
+        // Writer variants share a precision word: their form identity enters the cache key (kv_form_matrix kVariants).
+        if (form == kv::name(kv::Form::nvfp4_g16_paged) || form == kv::kNvfp4PagedRecipName ||
+            form == kv::kFp8UnitName)
+            out += "@" + form;
         return out;
     }
     // One receipt line: "kv=fp8 native=bf16 source=turbo-default form=kv-e4m3-tok-v1 tier=turbo[ note=...]".

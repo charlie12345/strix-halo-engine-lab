@@ -251,6 +251,25 @@ slot. Paged attention currently uses eager resident launches.
 - With paging enabled, FAST and TURBO accept explicit `fp8`, `int8` and
   `int4` on both backends. CUDA also accepts `nvfp4` with power-of-two
   scales. CUDA defaults to BF16.
+- `STRIX_SERVE_PRESET=wide` (server and command line, FAST or TURBO, default
+  off) turns on the wide served configuration as one switch set: paged K/V,
+  the INT8 head, W8 attention and the INT8 drafter. With pages and no `--kv`
+  the K/V request is `nvfp4-recip` on CUDA (plain `nvfp4` on HIP); with `STRIX_INK_KV_PAGED=0` the backend default
+  stays. An explicit `--kv` or member switch wins. Members that this build does
+  not define are listed as `absent` in the `[serve-preset] wide` startup line.
+  The server and the command line bind the set through one function
+  (`bind_mini_serve_preset`); `strix-inkling-serve-preset-parity-tests` checks
+  that both give the same members, K/V request, paging, writer and refusal.
+- `--kv nvfp4-recip` (CUDA, paged, FAST or TURBO, opt-in) selects the
+  reciprocal-scale paged16 NVFP4 writer (`kv-nvfp4-g16-paged16-mae-v2`): one
+  reciprocal per candidate scale instead of 16 divides, the four-over-six
+  pick, and FP32 input values where the prologue holds them. Its bytes equal
+  `nvfp4_group::encode_4o6` (`strix-kv-nvfp4-recip-tests`). The paged16
+  default stays `kv-nvfp4-g16-paged16-mae-v1` (`x / s`, also named by
+  `--kv nvfp4-mae-v1`) until the mae-v2 gate v2 and TURBO quality rows pass.
+- `--kv fp8-e4m3` (CUDA, linear layout, TURBO, explicit only, no gate
+  receipt) stores unit-scale E4M3 rows (`kv-fp8-e4m3-unit-v1`: satfinite cast
+  of the value, no scales; `kv_grouped_rows::Fp8Unit`).
 - With paging disabled, CUDA retains its explicit TURBO
   `--kv fp8` option. FP8 uses E4M3 codes and one E8M0 scale per 32 values.
 

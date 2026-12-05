@@ -1,0 +1,194 @@
+// CLI values = server values for STRIX_SERVE_PRESET: the command line (apps/inkling2_mini_cli.hpp) and the server
+// (src/inkling2/inkling2_mini_serve.cpp) both bind the set through bind_mini_serve_preset and page K/V through
+// mini_preset_kv_paged (the set's K/V default follows the resolved paging), then bind the process K/V writer. This test drives both call sequences over the env combinations
+// (set on/off, explicit member overrides, --kv given/absent, STRIX_INK_KV_PAGED explicit, profile exact/fast/turbo,
+// CUDA/HIP) and checks identical members, K/V request, paged flag, K/V resolution and refusal; and that both sources
+// call the shared binder (no private copy of the set binding).
+#include "strix/profiles/inkling2_mini.hpp"
+
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+
+using namespace strix;
+using namespace strix::inkling2;
+namespace kvp = session::kv_precision;
+
+namespace {
+
+int failures = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++failures;
+        std::cerr << "FAIL " << what << '\n';
+    }
+}
+
+struct Outcome {
+    bool refused = false;
+    bool baseline = false;
+    std::map<std::string, std::string> members;
+    std::optional<kvp::Precision> kv_value;
+    bool kv_native = false;
+    std::string kv_spelling;
+    bool paged = false;
+    std::string kv_word;
+    std::string receipt;
+    unsigned writer = 0U;
+    bool operator==(const Outcome&) const = default;
+};
+
+using Env = std::map<std::string, std::string>;
+
+profile::Lookup lookup_of(const Env& env) {
+    return [&env](const char* key) -> const char* {
+        const auto it = env.find(key);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+}
+
+Outcome finish(bool on, const profile::Lookup& bound, const kvp::Request& request, std::string_view backend,
+               profile::Name tier, std::ostringstream& receipt) {
+    Outcome o;
+    o.baseline = on;
+    for (const auto& m : kMiniServePresetMembers)
+        if (const char* v = profile::environment(bound, m.env)) o.members[std::string(m.env)] = v;
+    kvp::Request kv = request;
+    o.paged = mini_preset_kv_paged(on, backend, tier, 0U, kv, false);
+    o.kv_value = kv.value;
+    o.kv_native = kv.native;
+    o.kv_spelling = kv.spelling;
+    try {
+        const auto res = resolve_mini_kv(tier, kv, backend, o.paged);
+        o.kv_word = std::string(kvp::word(res.precision)) + "@" + res.form;
+        o.writer = static_cast<unsigned>(serve::resident_kv_writer(res));
+    } catch (const std::exception& e) {
+        o.kv_word = std::string("error: ") + e.what();
+    }
+    o.receipt = receipt.str();
+    return o;
+}
+
+// The server sequence (inkling2_mini_serve.cpp): requested tier from --profile, bind, then K/V.
+Outcome server(const Env& env, std::optional<std::string> kv, std::string_view backend, profile::Name tier) {
+    profile::Lookup lookup = lookup_of(env);
+    kvp::Request request;
+    if (kv) kvp::set(request, *kv);
+    std::ostringstream receipt;
+    try {
+        const bool on = bind_mini_serve_preset(tier, lookup, &receipt);
+        return finish(on, lookup, request, backend, tier, receipt);
+    } catch (const std::invalid_argument&) {
+        Outcome o;
+        o.refused = true;
+        return o;
+    }
+}
+
+// The command-line sequence (apps/inkling2_mini_cli.hpp): optional --profile (unset = default), bind, then K/V.
+Outcome cli(const Env& env, std::optional<std::string> kv, std::string_view backend, std::optional<profile::Name> tier) {
+    profile::Lookup lookup = lookup_of(env);
+    kvp::Request request;
+    if (kv) kvp::set(request, *kv);
+    std::ostringstream receipt;
+    const auto requested = tier.value_or(profile::Name::standard);
+    try {
+        const bool on = bind_mini_serve_preset(requested, lookup, &receipt);
+        return finish(on, lookup, request, backend, requested, receipt);
+    } catch (const std::invalid_argument&) {
+        Outcome o;
+        o.refused = true;
+        return o;
+    }
+}
+
+std::string source(const char* rel) {
+    std::ifstream in(std::string(STRIX_SOURCE_DIR) + "/" + rel);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+}  // namespace
+
+int main() {
+    const Env base_off{};
+    const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
+    Env base_override = base_on;
+    base_override["STRIX_INK_TENSOR_HEAD"] = "0";
+    base_override["STRIX_INK_TENSOR_DRAFT"] = "0";
+    const Env envs[] = {base_off, base_on, base_override, Env{{"STRIX_SERVE_PRESET", "0"}}};
+    const std::optional<std::string> kvs[] = {std::nullopt, std::string("bf16"), std::string("nvfp4"),
+                                              std::string("nvfp4-recip"), std::string("nvfp4-mae-v1"),
+                                              std::string("fp8-e4m3")};
+    const profile::Name tiers[] = {profile::Name::standard, profile::Name::fast, profile::Name::turbo};
+    const char* paged_env[] = {nullptr, "0", "1"};
+    const std::string_view backends[] = {"cuda", "hip"};
+    unsigned cases = 0;
+    for (const char* pe : paged_env) {
+        if (pe) setenv("STRIX_INK_KV_PAGED", pe, 1);
+        else unsetenv("STRIX_INK_KV_PAGED");
+        for (const auto& env : envs)
+            for (const auto& kv : kvs)
+                for (const auto tier : tiers)
+                    for (const auto backend : backends) {
+                        const auto s = server(env, kv, backend, tier);
+                        const auto c = cli(env, kv, backend, tier);
+                        ++cases;
+                        const std::string tag = std::string(backend) + " tier=" +
+                                                std::to_string(static_cast<unsigned>(tier)) + " kv=" +
+                                                kv.value_or("-") + " paged=" + (pe ? pe : "-") +
+                                                " set=" + (env.count("STRIX_SERVE_PRESET") ? env.at("STRIX_SERVE_PRESET") : "-");
+                        check(s == c, "cli != server " + tag);
+                        const bool on = env.count("STRIX_SERVE_PRESET") && env.at("STRIX_SERVE_PRESET") == "wide";
+                        if (on && tier == profile::Name::standard) check(s.refused, "EXACT must refuse " + tag);
+                        if (!on) {
+                            check(!s.refused && !s.baseline && s.receipt.empty(), "off binds nothing " + tag);
+                            check(s.members.size() == static_cast<std::size_t>(env.count("STRIX_INK_TENSOR_HEAD")),
+                                  "off members " + tag);
+                        }
+                        if (on && tier != profile::Name::standard) {
+                            check(s.baseline && !s.refused, "on " + tag);
+                            check(s.members.at("STRIX_INK_TENSOR_ATTENTION") == "1", "member bound " + tag);
+                            check(s.members.at("STRIX_INK_TENSOR_HEAD") == (env.count("STRIX_INK_TENSOR_HEAD") ? "0" : "1"),
+                                  "explicit member wins " + tag);
+                            const bool paged = pe ? std::string(pe) == "1" : true;
+                            check(s.paged == paged, "paged " + tag);
+                            // Explicit --kv wins; otherwise NVFP4 only when K/V is paged (STRIX_INK_KV_PAGED=0 keeps
+                            // the backend default).
+                            check(kv ? s.kv_spelling == "--kv"
+                                     : paged ? (s.kv_value == kvp::Precision::nvfp4 && s.kv_spelling == "STRIX_SERVE_PRESET" &&
+                                                (backend == "hip" || s.kv_word == "nvfp4@kv-nvfp4-g16-paged16-mae-v2"))
+                                             : !s.kv_value.has_value(),
+                                  "kv request " + tag);
+                            check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
+                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH=1(absent)") != std::string::npos,
+                                  "serve switch absent until defined " + tag);
+                        }
+                    }
+    }
+    // An unset CLI --profile is the default (EXACT) column: the set refuses the same way the server's exact does.
+    check(cli(base_on, std::nullopt, "cuda", std::nullopt).refused, "cli unset profile refuses");
+    // Both entry points call the shared binder; neither binds the set privately.
+    for (const char* rel : {"apps/inkling2_mini_cli.hpp", "src/inkling2/inkling2_mini_serve.cpp"}) {
+        const auto text = source(rel);
+        check(!text.empty(), std::string("read ") + rel);
+        check(text.find("bind_mini_serve_preset(") != std::string::npos, std::string("shared binder in ") + rel);
+        check(text.find("switch_set::bind(") == std::string::npos, std::string("no private set binding in ") + rel);
+        check(text.find("mini_preset_kv_paged(serve_preset") != std::string::npos, std::string("paged default in ") + rel);
+        check(text.find("bind_mini_kv_writer(") != std::string::npos, std::string("kv writer in ") + rel);
+        // Same order on both paths: decode-step settings, then the preset, then the profile resolution.
+        const auto step = text.find("kMiniDecodeStepSettings"), preset = text.find("bind_mini_serve_preset("),
+                   profile_at = text.find("resolve_mini_profile(");
+        check(step != std::string::npos && step < preset && preset < profile_at, std::string("bind order in ") + rel);
+    }
+    unsetenv("STRIX_INK_KV_PAGED");
+    // A value other than the preset's is refused on both paths; "0" is off.
+    check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
+    std::cout << "inkling serve preset parity: " << cases << " cases, " << failures << " failures\n";
+    return failures == 0 ? 0 : 1;
+}

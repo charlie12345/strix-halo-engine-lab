@@ -152,6 +152,45 @@ struct PlaneLayout {
     return "?";
 }
 
+// Writer variants of a form: the same layout and reader, another writer and form identity. The serve resolver picks one
+// per process from the K/V resolution (serve::resident_kv_writer; CLI = server) and the CUDA K/V writers and readers
+// take it as a template argument (VisitKvRows::writer). A variant applies only to its own form (effective_writer).
+//   standard     the form's own writer (kv-nvfp4-g16-paged16-mae-v1 for nvfp4_g16_paged, scaled E4M3 for e4m3_e8m0_g32).
+//   nvfp4_recip  reciprocal-scale NVFP4 writer on nvfp4_g16_paged (kv-nvfp4-g16-paged16-mae-v2, opt-in).
+//   fp8_unit     unit-scale E4M3 KV rows on the e4m3_e8m0_g32 row allocation (kv-fp8-e4m3-unit-v1, explicit only).
+enum class Writer : std::uint8_t { standard = 0, nvfp4_recip = 1, fp8_unit = 2 };
+inline constexpr std::string_view kNvfp4PagedRecipName = "kv-nvfp4-g16-paged16-mae-v2";
+inline constexpr std::string_view kFp8UnitName = "kv-fp8-e4m3-unit-v1";
+
+[[nodiscard]] constexpr Writer effective_writer(Form f, Writer w) noexcept {
+    if (w == Writer::nvfp4_recip && f == Form::nvfp4_g16_paged) return w;
+    if (w == Writer::fp8_unit && f == Form::e4m3_e8m0_g32) return w;
+    return Writer::standard;
+}
+
+// The process K/V writer. One resolved K/V configuration per process: the Inkling CLI and server resolve --kv once
+// and bind it here before any cache plan is built (kv::effective_writer then applies it only to its own form, so a
+// drafter or another engine with a different form keeps its standard writer). A second, different binding in the same
+// process is refused (bind_process_writer), so no instance can inherit another configuration's writer.
+namespace detail {
+inline Writer& process_writer_slot() noexcept {
+    static Writer writer = Writer::standard;
+    return writer;
+}
+inline bool& process_writer_bound() noexcept {
+    static bool bound = false;
+    return bound;
+}
+}  // namespace detail
+[[nodiscard]] inline Writer process_writer() noexcept { return detail::process_writer_slot(); }
+// Returns false (and keeps the first binding) when the process already bound a different writer.
+[[nodiscard]] inline bool bind_process_writer(Writer w) noexcept {
+    if (detail::process_writer_bound() && detail::process_writer_slot() != w) return false;
+    detail::process_writer_slot() = w;
+    detail::process_writer_bound() = true;
+    return true;
+}
+
 // CLI word of a draft / target cache form: "bf16" or "kv8" (the backend's 8-bit token form: e4m3_token on CUDA, int8_token
 // on HIP, where gfx1151 has no FP8). nullopt for any other word.
 [[nodiscard]] constexpr std::optional<Form> parse(std::string_view word, Form eight_bit) noexcept {

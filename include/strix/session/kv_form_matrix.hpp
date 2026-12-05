@@ -17,6 +17,7 @@
 // capability mask from the table; tests/kv_form_matrix_tests.cpp keeps it equal to each engine's own kKvCaps.
 #include "strix/attn/kv_row_forms.hpp"
 #include "strix/attn/kv_grouped_rows.hpp"
+#include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/session/kv_precision.hpp"
 
 #include <array>
@@ -285,6 +286,63 @@ inline constexpr std::array<Row, 20> kRows{{
         if (r.capacity_only && tier_candidate(r, tier) != r.native)
             res.note = "compact KV requires a resident capacity gain";
     }
+    return res;
+}
+
+// Form variants: a --kv word that keeps a precision's storage layout and reader but names another writer / form
+// identity (kvp::kVariantWords). FAST class: explicit only, refused by EXACT, no gate receipt.
+//   nvfp4-recip   precision nvfp4, paged16 layout (STRIX_INK_KV_PAGED=1), reciprocal-scale writer
+//                 (kv-nvfp4-g16-paged16-mae-v2, also the CUDA paged default); the paged16 reader is unchanged.
+//   nvfp4-mae-v1  the previous paged16 writer (kv-nvfp4-g16-paged16-mae-v1: x / s), kept selectable.
+//   fp8-e4m3      precision fp8, attn::kv_grouped_rows::Fp8Unit rows (kv-fp8-e4m3-unit-v1: satfinite E4M3 cast, no scale),
+//                 linear layout only (the row allocation of the scaled E4M3 form).
+struct Variant {
+    std::string_view word;
+    kvp::Precision precision;
+    std::string_view identity;
+    Engine engine;
+    Backend backend;
+    bool needs_pages;
+    bool linear_only;
+    std::string_view note;
+};
+inline constexpr std::array<Variant, 3> kVariants{{
+    {"nvfp4-recip", kvp::Precision::nvfp4, attn::nvfp4_group::kRecipIdentity, Engine::inkling, Backend::cuda, true, false,
+     "reciprocal-scale NVFP4 writer on the paged16 layout; FAST explicit, gate v2 row pending"},
+    {"nvfp4-mae-v1", kvp::Precision::nvfp4, kv::name(kv::Form::nvfp4_g16_paged), Engine::inkling, Backend::cuda, true, false,
+     "previous paged16 NVFP4 writer (x / s); FAST explicit"},
+    {"fp8-e4m3", kvp::Precision::fp8, attn::kv_grouped_rows::Fp8Unit::identity, Engine::inkling, Backend::cuda, false, true,
+     "unit-scale E4M3 KV rows; FAST explicit, no gate receipt"},
+}};
+static_assert(kVariants.size() == kvp::kVariantWords.size());
+
+[[nodiscard]] constexpr const Variant* variant(std::string_view word) noexcept {
+    for (const Variant& v : kVariants)
+        if (v.word == word) return &v;
+    return nullptr;
+}
+
+// Resolve a variant word: refuses an unknown word, another engine/backend, EXACT, and a paged-only variant without
+// pages and a linear-only variant with pages; otherwise the precision resolves through the table and the form names the variant identity.
+[[nodiscard]] inline kvp::Resolution resolve_variant(Engine e, Backend b, profile::Name tier, std::string_view word,
+                                                     bool pages = true) {
+    const Variant* v = variant(word);
+    const Row& r = row(e, b);
+    const std::string who = std::string(r.caps_engine) + ": --kv " + std::string(word);
+    if (!v) throw kvp::RequestError(who + " is not a KV form variant");
+    if (v->engine != e || v->backend != b)
+        throw kvp::RequestError(who + " refused: only " + std::string(engine_name(v->engine)) + "/" +
+                                std::string(backend_name(v->backend)) + " has this writer");
+    if (tier != profile::Name::fast && tier != profile::Name::turbo)
+        throw kvp::RequestError(who + " requires --profile fast or --profile turbo");
+    if (v->needs_pages && !pages) throw kvp::RequestError(who + " requires STRIX_INK_KV_PAGED=1");
+    if (v->linear_only && pages) throw kvp::RequestError(who + " requires STRIX_INK_KV_PAGED=0 (linear rows)");
+    kvp::Request request;
+    request.value = v->precision;
+    request.spelling = "--kv";
+    auto res = resolve(e, b, tier, request, pages);
+    res.form = std::string(v->identity);
+    res.note = std::string(v->note);
     return res;
 }
 

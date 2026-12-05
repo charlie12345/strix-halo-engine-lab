@@ -257,7 +257,10 @@ struct ResidentDecodeStepPlan {
         if (kv && !turbo && (resolved.precision == session::kv_precision::Precision::nvfp4 ||
                             resolved.precision == session::kv_precision::Precision::nvfp4_rne))
             throw session::kv_precision::RequestError("NVFP4 KV requires TURBO for the resident decode step");
-        if (compact_kv(resolved, paged)) resolved.form = ::strix::kv::name(::strix::kv::Form::nvfp4_g16_paged);
+        // The paged16 default stays the x / s writer (mae-v1); an explicit variant word (--kv nvfp4-recip, mae-v2)
+        // keeps its own identity.
+        if (compact_kv(resolved, paged) && resolved.form != ::strix::kv::kNvfp4PagedRecipName)
+            resolved.form = ::strix::kv::name(::strix::kv::Form::nvfp4_g16_paged);
     }
 };
 

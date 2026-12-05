@@ -1025,6 +1025,19 @@ if(BUILD_TESTING)
     target_compile_features(strix-kv-storage-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-kv-storage-tests)
     add_test(NAME strix-kv-storage-tests COMMAND strix-kv-storage-tests)
+    # Reciprocal-scale NVFP4 K/V group codec (strix/attn/nvfp4_group_codec.hpp encode_4o6) == scalar reference.
+    add_executable(strix-kv-nvfp4-recip-tests tests/kv_nvfp4_recip_tests.cpp)
+    target_include_directories(strix-kv-nvfp4-recip-tests PRIVATE include)
+    target_compile_features(strix-kv-nvfp4-recip-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-kv-nvfp4-recip-tests)
+    add_test(NAME strix-kv-nvfp4-recip-tests COMMAND strix-kv-nvfp4-recip-tests)
+    # STRIX_SERVE_PRESET: the command line and the server resolve the set through one binder (members, --kv, pages, refusal).
+    add_executable(strix-inkling-serve-preset-parity-tests tests/inkling_serve_preset_parity_tests.cpp)
+    target_include_directories(strix-inkling-serve-preset-parity-tests PRIVATE include src)
+    target_compile_features(strix-inkling-serve-preset-parity-tests PRIVATE cxx_std_20)
+    target_compile_definitions(strix-inkling-serve-preset-parity-tests PRIVATE STRIX_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    strix_target_warnings(strix-inkling-serve-preset-parity-tests)
+    add_test(NAME strix-inkling-serve-preset-parity-tests COMMAND strix-inkling-serve-preset-parity-tests)
     # NVFP4 K/V shadow decode contract (strix/attn/kv_nvfp4_decode.hpp): layout, BF16 sink / recent tile policy, dequantisation ==
     # the row codec, bytes per step, tile-split merge.
     add_executable(strix-kv-nvfp4-decode-tests tests/kv_nvfp4_decode_tests.cpp)

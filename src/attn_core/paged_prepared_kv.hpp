@@ -23,6 +23,7 @@ struct Append {
     unsigned slots;
     bool wrapped;
     unsigned* failure;
+    kv::Writer writer = kv::Writer::standard;  // nvfp4_recip selects the reciprocal-scale paged16 writer
 };
 
 struct AppendRows {
@@ -76,6 +77,7 @@ struct Bf16Source {
     __device__ std::uint16_t operator[](unsigned i) const {
         return weight::scalar_float::bf16_encode(data[i]);
     }
+    __device__ float fp32_value(unsigned i) const { return data[i]; }  // FAST writers read the FP32 value
 };
 
 // Other heads can flag a rejected append while this block is running. Read
@@ -194,9 +196,10 @@ __device__ __forceinline__ void store_hip_head128(Bf16Source source, std::uint8_
 
 // A fused store is transactional at the visit owner. Validate this head before
 // touching its cache row, with the same checks from the standalone pack.
-template <kv::Form Form, bool HipFast = false, class LaneOf>
+template <kv::Form Form, bool HipFast = false, kv_pack::Nvfp4Rule Rule = kv_pack::Nvfp4Rule::mae_v1, class LaneOf>
 __device__ __forceinline__ void store_fused_head(Bf16Source source, LaneOf lane, unsigned ring,
     bool value, unsigned heads, unsigned head, unsigned dim, unsigned* failure) {
+    static_assert(Rule == kv_pack::Nvfp4Rule::mae_v1 || (Form == kv::Form::nvfp4_g16_paged && !HipFast));
     static_assert(can_fuse<Form>);
     if (failed_append(failure)) return;
     if constexpr (Form != kv::Form::int8_token && !HipFast) {
@@ -221,11 +224,11 @@ __device__ __forceinline__ void store_fused_head(Bf16Source source, LaneOf lane,
         }
     }
 #endif
-    kv_pack::pack_head<Form, true>(source, dim, layout.codes(row, head), layout.scales(row, head),
-                                  layout.outer(row, head), failure);
+    kv_pack::pack_head<Form, true, false, Rule>(source, dim, layout.codes(row, head), layout.scales(row, head),
+                                               layout.outer(row, head), failure);
 }
 
-template <kv::Form Form, StorePass Pass, class Lanes>
+template <kv::Form Form, StorePass Pass, class Lanes, kv_pack::Nvfp4Rule Rule = kv_pack::Nvfp4Rule::mae_v1>
 __global__ void store_lanes(Append a, Lanes block) {
     if constexpr (requires { block.writes(blockIdx.y); }) {
         if (!block.writes(blockIdx.y)) return;
@@ -238,14 +241,14 @@ __global__ void store_lanes(Append a, Lanes block) {
     if constexpr (Pass == StorePass::validate) {
         kv_pack::pack_head<Form, false>(source, a.dim, nullptr, nullptr, nullptr, a.failure);
     } else if constexpr (Pass == StorePass::fused || Pass == StorePass::hip_fused_4bit) {
-        store_fused_head<Form, Pass == StorePass::hip_fused_4bit>(source, [&] { return block[blockIdx.y]; },
+        store_fused_head<Form, Pass == StorePass::hip_fused_4bit, Rule>(source, [&] { return block[blockIdx.y]; },
             a.wrapped ? a.slots : 0U, value, a.heads, head, a.dim, a.failure);
     } else {
         if (*a.failure != 0U) return;
         const rows::Row<Form> layout{a.heads, a.dim};
         auto* row = block[blockIdx.y].write(a.wrapped ? a.slots : 0U, value, layout.bytes());
-        kv_pack::pack_head<Form, true>(source, a.dim, layout.codes(row, head), layout.scales(row, head),
-                                      layout.outer(row, head), a.failure);
+        kv_pack::pack_head<Form, true, false, Rule>(source, a.dim, layout.codes(row, head), layout.scales(row, head),
+                                                   layout.outer(row, head), a.failure);
     }
 }
 
@@ -287,13 +290,19 @@ Error enqueue(Append a, Stream stream, const std::uint32_t* device_position = nu
 
 // The append owns writable rows. The caller must discard or restore them
 // on failure, even if a different head or lane has already written its bytes.
-template <kv::Form Form, class Lanes>
+template <kv::Form Form, class Lanes, kv_pack::Nvfp4Rule Rule = kv_pack::Nvfp4Rule::mae_v1>
 Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused) {
+#if !defined(__HIPCC__)
+    // CUDA: the paged16 NVFP4 writer rule follows the bound writer variant (kv::Writer::nvfp4_recip = mae-v2).
+    if constexpr (Form == kv::Form::nvfp4_g16_paged && Rule == kv_pack::Nvfp4Rule::mae_v1)
+        if (a.writer == kv::Writer::nvfp4_recip)
+            return enqueue_quantized<Form, Lanes, kv_pack::Nvfp4Rule::reciprocal_scale>(a, block, stream, fused);
+#endif
     const dim3 grid(a.heads, block.count, 2U);
     if constexpr (can_fuse<Form>) {
         if (fused) {
             const auto launch = [&]<StorePass Pass> {
-                store_lanes<Form, Pass><<<grid, 32U, 0U, stream>>>(a, block);
+                store_lanes<Form, Pass, Lanes, Rule><<<grid, 32U, 0U, stream>>>(a, block);
                 const auto status = last_error();
 #if defined(__HIPCC__)
                 if (status == success) note_hip_store<Form, HipStore::fused_append>();
@@ -309,9 +318,9 @@ Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused)
             return launch.template operator()<StorePass::fused>();
         }
     }
-    store_lanes<Form, StorePass::validate><<<grid, 32U, 0U, stream>>>(a, block);
+    store_lanes<Form, StorePass::validate, Lanes, Rule><<<grid, 32U, 0U, stream>>>(a, block);
     if (const auto status = last_error(); status != success) return status;
-    store_lanes<Form, StorePass::write><<<grid, 32U, 0U, stream>>>(a, block);
+    store_lanes<Form, StorePass::write, Lanes, Rule><<<grid, 32U, 0U, stream>>>(a, block);
     const auto status = last_error();
 #if defined(__HIPCC__)
     if constexpr (can_fuse<Form>)

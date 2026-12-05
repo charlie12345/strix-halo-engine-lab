@@ -136,6 +136,11 @@ and lets an incomplete calibration use the incumbent costs.
 The floor balance may fall 16 plain tokens below zero before it closes, and a
 closed floor reopens after 64 plain tokens with that allowance plus one plain
 token of credit per 16 tokens waited.
+These are the defaults (`steady_plain_floor_allowance_tokens` 16,
+`steady_plain_floor_recheck_tokens` 64): a deployment that already set
+`STRIX_SERVE_CHAIN_PLAIN_FLOOR=1` now keeps speculating through small losses and
+retries speculation after a close, where before one loss closed the floor for the
+rest of the request. Set both to 0 for the previous strict close.
 The `strix-chain-startup-calibration/v1` line reports its source and elapsed
 time. These prices apply to greedy scalar chains under FAST.
 

@@ -13,6 +13,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <map>
@@ -818,6 +819,48 @@ void test_chain_plain_floor_serving() {
     }
 }
 
+// The cohort's scalar route asks the lane drafters' plain_floor_holds(position): a closed floor
+// hands the lane to ordinary decode only until the recheck span has passed, then speculation reopens.
+void test_chain_plain_floor_recheck_serving() {
+    const char* saved = std::getenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR");
+    const std::string restore = saved ? saved : "";
+    ::setenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR", "1", 1);
+    constexpr std::array<double, 8> prices{25.0, 34.0, 42.0, 50.0, 64.0, 72.0, 80.0, 109.0};
+    constexpr std::array<double, 7> prior{0.95, 0.9, 0.9, 0.8, 0.7, 0.6, 0.5};
+    const auto input = request(902U, 12U, 32U, 9U);
+    const auto run = [&](std::uint32_t recheck) {
+        double clock = 0.0;
+        HookBackend backend(1U, 8U);
+        CalibratedChain synthetic({}, &clock, 7.0);
+        CalibratedChain wrong(input.prompt, nullptr, 0.0, 0U);
+        backend.verify_clock = &clock;
+        backend.verify_prices = prices;
+        backend.chain_arms = {{&synthetic, "model"}};
+        backend.chain_arms.front().position_prior = prior;
+        CohortConfig config;
+        config.context_draft = false;
+        config.lane_speculation.enabled = true;
+        config.lane_speculation.arm_selector.clock_ms = [&] { return clock; };
+        config.lane_speculation.arm_selector.steady_plain_floor_allowance_tokens = 0.0;
+        config.lane_speculation.arm_selector.steady_plain_floor_recheck_tokens = recheck;
+        config.lane_speculation.startup_depth_calibration =
+            lane_depth_calibration(65536U, "host-fixture", strix::device::Visible{}, {}, "test");
+        CohortDecoder decoder(backend, config);
+        backend.verify_price_sample = {};
+        backend.chain_arms.front().chain = &wrong;
+        decoder.submit(input);
+        const auto result = run_all(decoder).at(input.id);
+        check(result.error.empty() && result.ids == solo(input), "recheck: the handoff preserves target IDs");
+        return decoder.lane_speculation_steps();
+    };
+    const auto strict = run(0U);
+    const auto rechecked = run(4U);
+    check(strict == 1U, "recheck 0: a closed floor keeps the lane on ordinary decode");
+    check(rechecked > strict, "recheck: the cohort reopens speculation after the recheck span");
+    if (saved) ::setenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR", restore.c_str(), 1);
+    else ::unsetenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR");
+}
+
 void test_paged_prefix(bool live_weights, bool stable_prompt_kv) {
     const bool enabled = (!live_weights || stable_prompt_kv) &&
         strix::envcfg::flag("STRIX_SERVE_PAGED_PREFIX", true, strix::EnvFlagMatch::exact);
@@ -1258,6 +1301,7 @@ int main() {
     test_chain_startup_calibration();
     test_chain_cold_start_and_request_evidence();
     test_chain_plain_floor_serving();
+    test_chain_plain_floor_recheck_serving();
     test_calibrated_lane_depth();
     test_work_priced_lane_arms();
     test_decode_advance_admission();

@@ -8,6 +8,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/mixed_forward.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -756,7 +757,7 @@ public:
                 return;
             }
         }
-        if constexpr (kLegacyCoForward) {
+        if constexpr (kStageMixedForward || kLegacyCoForward) {
             const auto limits = forward_prompt_rows();
             if (limits.enabled() && !prompts.empty()) {
                 before_work();
@@ -788,7 +789,9 @@ public:
                         if (group.rows > max_window(group.lane) ||
                             (limits.unified_window_rows != 0U && group.rows > limits.unified_window_rows))
                             throw std::invalid_argument("fixed KV cohort: co-forward window exceeds its lane capacity");
-                        co_forward_members_.push_back({group.lane, tokens.subspan(offset, group.rows), group.rows, false});
+                        co_forward_members_.push_back({group.lane, tokens.subspan(offset, group.rows), group.rows, false,
+                            group.rows == 1U ? ForwardRowRole::decode : ForwardRowRole::verify,
+                            group.reads_scores, group.prompt_window, group.live_lanes});
                         if (staged) {
                             groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                             windows_.push_back({group.lane, group.lane, offset, group.rows, group.reads_scores});
@@ -800,16 +803,25 @@ public:
                         offset += group.rows;
                     }
                 };
-                const bool decode_first = limits.decode_first || staged;
+                const bool decode_first = kStageMixedForward || limits.decode_first || staged;
                 if (decode_first) append_decode();
                 for (const auto& member : prompts)
-                    co_forward_members_.push_back({member.lane, member.tokens, member.final ? 1U : 0U, member.first});
+                    co_forward_members_.push_back({member.lane, member.tokens, member.final ? 1U : 0U, member.first,
+                        ForwardRowRole::prompt, member.reads_scores, false, 0U, member.prompt_rows, member.positions});
                 if (!decode_first) append_decode();
 
                 co_forward_top_.resize(scores);
                 auto lease = lease_co_forward(prompt_rows + tokens.size());
                 try {
-                    decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged ? groups.size() : 0U);
+                    const auto staged_members = staged ? groups.size() : 0U;
+                    if constexpr (kStageMixedForward) {
+                        // The backend owns the KV transaction until this call returns. On failure it must unwind
+                        // any new window or prompt state before the cohort withdraws the unpublished replies.
+                        const MixedForwardBatch batch(co_forward_members_, limits.co_forward_rows, scores, staged_members);
+                        decoder_->forward_slots_mixed(batch, co_forward_top_);
+                    } else {
+                        decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged_members);
+                    }
                     if (staged) {
                         mixed_staged_ = true;
                         staged_ = true;
@@ -1865,6 +1877,10 @@ private:
     static constexpr bool kLegacyCoForward = kCoForward && requires(Decoder& decoder,
         std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
         decoder.forward_slots_with_prompts(members, top, std::size_t{});
+    };
+    static constexpr bool kStageMixedForward = kCoForward && requires(Decoder& decoder,
+            const MixedForwardBatch& batch, std::span<std::uint32_t> top) {
+        decoder.forward_slots_mixed(batch, top);
     };
     static constexpr bool kPhasePrograms = kCoForward && requires(Decoder& decoder, const Decoder& view,
         std::span<const CohortPrompt> chunks, std::span<std::uint32_t> top) {

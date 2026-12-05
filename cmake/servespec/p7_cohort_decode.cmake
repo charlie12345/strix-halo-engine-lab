@@ -63,6 +63,11 @@ strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
     SOURCES tests/cohort_forward_prompts_tests.cpp
     LIBS strix_serve)
+if(TARGET strix_backend_cpu)
+    strix_servespec_host_test(NAME strix-mixed-forward-reference-tests
+        SOURCES tests/mixed_forward_reference_tests.cpp
+        LIBS strix_serve strix_backend_cpu)
+endif()
 # Lone-lane speculation (CohortConfig::lane_speculation) over a fake engine, a fake model drafter and a virtual clock:
 # the lane's decisions and ids == the command line's block continuation; hand-over at step boundaries, ids == solo.
 strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests

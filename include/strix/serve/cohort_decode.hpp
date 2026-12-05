@@ -111,6 +111,8 @@ struct CohortPrompt {
     bool reads_scores = false;  // retain this prompt score over the decode program
 };
 
+enum class ForwardRowRole : std::uint8_t { decode = 1U, verify = 2U, prompt = 4U };
+
 // Flat binding order for a mixed resident pass. Score rows are the trailing
 // rows of this member (all verify rows, or the final row of a complete prompt).
 struct CohortForwardMember {
@@ -118,6 +120,12 @@ struct CohortForwardMember {
     std::span<const std::uint32_t> tokens;
     std::uint32_t scores;
     bool first;
+    ForwardRowRole role = ForwardRowRole::decode;
+    bool reads_scores = false;
+    bool prompt_window = false;  // A held-back prompt on the verify route.
+    std::uint32_t live_lanes = 0;
+    std::uint64_t prompt_rows = 0;
+    std::uint64_t positions = 0;
 };
 
 struct CohortPrefillScope {

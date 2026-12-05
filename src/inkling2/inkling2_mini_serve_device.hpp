@@ -507,8 +507,10 @@ inline MiniServeCohort make_mini_device_cohort(
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
                 serve::kPackedPagedAttentionSplit, std::cerr));
 #endif
-            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
-                {profile::Phase::prefill, opt.context, lanes, scope.device_class}, !kServeHip, &std::cerr);
+            profile::Regime co_forward_regime{profile::Phase::prefill, opt.context, lanes, scope.device_class};
+            co_forward_regime.backend = kServeHip ? "hip" : "cuda";
+            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
+                                                              &std::cerr);
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.

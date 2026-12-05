@@ -274,7 +274,7 @@ int main() {
                             // Startup: the preset's own K/V choice is never declined by the backend admission.
                             if (!kv) check(!s.kv_declined, "preset K/V admitted at startup " + tag + ": " + s.kv_word);
                             check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
-                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH=1(bound)") != std::string::npos &&
+                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH") == std::string::npos &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);
@@ -383,8 +383,7 @@ int main() {
     // A value other than the preset's is refused on both paths; "0" is off.
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
-    check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") != nullptr &&
-              std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH")) == "1" &&
+    check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&

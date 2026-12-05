@@ -648,16 +648,15 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 // profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
 // the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2, where the
 // backend qualifies it; paged BF16 on CUDA until ticket i30-e3_kvgate qualifies paged quantised K/V), INT8 head,
-// W8 attention, INT8 drafter, and the serve switches that
-// the tree defines (fixed served depth, wide mixed graphs; strix/serve/serve_switches.hpp, which also exports the bound
-// serve switches to the process environment). CUDA members below: tensor-core MoE at every width.
+// W8 attention, INT8 drafter, and the serve switches that the tree defines (wide mixed graphs;
+// strix/serve/serve_switches.hpp, which also exports the bound serve switches to the process environment). The fixed
+// served depth (STRIX_SERVE_FIXED_DEPTH) is opt-in: it lost C8 throughput in the wide configuration. CUDA members below: tensor-core MoE at every width.
 // Absent members are listed in the receipt so a ticket sets them explicitly.
-inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetMembers{{
+inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetMembers{{
     {"STRIX_INK_KV_PAGED", "1"},
     {"STRIX_INK_TENSOR_HEAD", "1"},
     {"STRIX_INK_TENSOR_ATTENTION", "1"},
     {"STRIX_INK_TENSOR_DRAFT", "1"},
-    {"STRIX_SERVE_FIXED_DEPTH", "1"},
     {"STRIX_SERVE_WIDE_MIXED_GRAPHS", "1"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",

@@ -91,6 +91,7 @@ public:
             last_mixed_decode_lanes = groups.size();
             max_mixed_rows = std::max(max_mixed_rows, phase_prompt_rows_ + tokens.size());
             ++mixed_with_groups;
+            if (std::exchange(reject_phase_verify, false)) throw std::runtime_error("injected decode program failure");
         }
         run_groups(groups, tokens, top);
         check(tokens.size() <= rows_, "verify within rows_per_forward");
@@ -163,7 +164,7 @@ public:
     }
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
-    bool reject_forward = false, offer_drafts = false;
+    bool reject_forward = false, offer_drafts = false, reject_phase_verify = false;
     PromptPieceRule pieces{};
     std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
@@ -652,6 +653,34 @@ void chunked_prompt_only_and_failure() {
     check(recovered.size() == 1U && recovered.front().ids == solo(a), "the next request reuses the failed lanes safely");
 }
 
+// A phase step whose decode program fails after its prompt program published: the rider keeps its committed piece
+// and finishes as solo; only the decode lane fails with the round.
+void phase_program_decode_failure() {
+    MixBackend be(5U, 5U, {.rows = 192U, .lane_rows = 192U, .prompt_rows = 4096U,
+        .co_forward_rows = 197U, .members = 5U, .phase_programs = true}, true);
+    be.pieces = {16U, 16U};
+    CohortConfig cfg;
+    cfg.prompt_slice = 192U;
+    cfg.prompt_slice_decoding = 96U;
+    cfg.short_first_rows = 0U;
+    cfg.prompt_share = 0.0;
+    CohortDecoder dec(be, cfg);
+    const auto anchor = request(1U, 20U, 32U, 1U);
+    dec.submit(anchor);
+    while (be.prompt_pass_rows + be.riding_rows < 20U) dec.step();
+    const auto rider = request(10U, 145U, 2U, 19U);
+    dec.submit(rider);
+    be.reject_phase_verify = true;
+    dec.run();
+    check(!be.reject_phase_verify, "phase decode failure: the decode program failed after a prompt program");
+    const auto results = dec.take_finished();
+    check(results.size() == 2U, "phase decode failure: both requests end");
+    for (const auto& r : results) {
+        if (r.id == rider.id) check(r.error.empty() && r.ids == solo(rider), "phase decode failure: the rider finishes as solo");
+        else check(!r.error.empty(), "phase decode failure: the decode lane fails with its round");
+    }
+}
+
 // No decoding lane: a fresh prompt never rides (prompt passes as today); the hook changes nothing for a lone request.
 void lone_request(bool whole) {
     MixBackend be(2, 8, kLimits, whole);
@@ -1100,6 +1129,7 @@ int main() {
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
     phase_program_fixed_pieces();
+    phase_program_decode_failure();
     for (const int kind : {0, 1, 2})
         for (const bool on : {true, false}) phase_program_staggered(kind, on);
     phase_program_identity_helper();

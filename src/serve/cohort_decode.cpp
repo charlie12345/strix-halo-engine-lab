@@ -5178,12 +5178,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        // Riders published before the decode program failed are decoding lanes now: one that ended on its first id
-        // finishes with `done`, the others fail with the round.
-        if (!riders_published)
+        // Riders published before the decode program failed keep their committed pieces and published ids: they stay
+        // live (one that ended on its first id finishes with `done`); only the decode lanes fail with the round.
+        if (!riders_published) {
             std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
-        for (Lane* rider : rider_run)
-            if (std::ranges::none_of(done, [rider](const auto& entry) { return entry.first == rider; })) run.push_back(rider);
+            run.insert(run.end(), rider_run.begin(), rider_run.end());
+        }
         for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
         wnd.grants.clear();
         fail_lanes(run, std::string(what) + ": " + ex.what(), retryable_failure(ex));
@@ -5422,6 +5422,11 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             work.max_pass_rows = std::max(work.max_pass_rows, rider_work.max_pass_rows);
             work.passes += rider_work.passes;
             work.eager += rider_work.eager;
+            work.captures += rider_work.captures;
+            work.replays += rider_work.replays;
+            work.h2d_bytes += rider_work.h2d_bytes;
+            work.d2h_bytes += rider_work.d2h_bytes;
+            work.d2d_bytes += rider_work.d2d_bytes;
         }
         if (timing) {
             timing->verify_end = CohortHostStep::now();

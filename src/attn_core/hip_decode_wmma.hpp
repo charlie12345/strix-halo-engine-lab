@@ -1,5 +1,6 @@
 #pragma once
 
+#include "head_shape_members.hpp"
 #include "hip_decode_wmma_plan.hpp"
 #include "prepared_bf16_packed_decode.hpp"
 #include "strix/attn/decode_split_fill.hpp"
@@ -66,7 +67,9 @@ inline constexpr kv::Form wmma_kv_form = [] {
 template <class Policy>
 inline constexpr bool wmma_supported = [] {
     if constexpr (!requires { Policy::kHipDecodeWmma; }) return false;
-    else if constexpr (!Policy::kHipDecodeWmma || !supported<Policy> || Policy::Shape::dim != 128U) return false;
+    else if constexpr (!Policy::kHipDecodeWmma || !supported<Policy> ||
+                       !head_members::HipDecodeWmma::contains_dim(Policy::Shape::dim))
+        return false;
     else if constexpr (wmma_kv_form<Policy> == kv::Form::int8_token) return Policy::kPairedPagedKv;
     else return wmma_kv_form<Policy> == kv::Form::bf16;
 }();

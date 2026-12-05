@@ -328,7 +328,7 @@ public:
         }
         const auto weights = compact ? MiniProjectionWeights{} : mini_device_projection_weights(weights_, visit, lag);
         const auto* position = mode_.key.program.tap ? nullptr : &descriptor_->row[0].position;
-        auto kv_write = attn_core::bind_prepared_kv_write(state.kv, MiniAppendKind::decode, 1U,
+        auto kv_write = attn_core::bind_prepared_kv_write(state.kv, kHeadWidth, MiniAppendKind::decode, 1U,
             chunk.first_position, storage_.flags.data() + visit.logical_layer);
         // These scratch images have no readers before their in-place round in prepared GQA.
         // Only full-attention visits consume the last two images, the dynamic taps.

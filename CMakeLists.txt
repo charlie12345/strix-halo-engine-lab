@@ -3386,7 +3386,7 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qwen-startup-policy-tests)
     add_test(NAME strix-qwen-startup-policy-tests COMMAND strix-qwen-startup-policy-tests)
     add_executable(strix-flash-tile-schedule-tests tests/attn_core/flash_tile_schedule_tests.cpp)
-    target_include_directories(strix-flash-tile-schedule-tests PRIVATE src)
+    target_include_directories(strix-flash-tile-schedule-tests PRIVATE src include)
     target_compile_features(strix-flash-tile-schedule-tests PRIVATE cxx_std_20)
     target_compile_options(strix-flash-tile-schedule-tests PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off> $<$<CXX_COMPILER_ID:MSVC>:/fp:strict>)

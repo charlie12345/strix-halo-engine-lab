@@ -431,6 +431,7 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
         return warm.failure.empty();
     };
     // The capability prompt route prefills its routed experts row by row (qwen prompt capability moe=serial-row-loop).
+    // TODO(q4mtp-moe): once the grouped EXACT MoE prefill serves this route, drop this branch (full-tile warm-up again).
     const auto tile = capability_prompt_resolved(options)
         ? serve::plan_startup_warmup_serial_rows(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens)
         : serve::plan_startup_warmup(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens);

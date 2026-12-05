@@ -98,6 +98,8 @@ int main() {
         require(serial.rows == 32U && serial.reason == "serial-row prefill", "serial-row warm-up is 32 rows");
         require(plan_startup_warmup_serial_rows(true, 16U, 8192U).rows == 16U, "smaller tile kept");
         require(plan_startup_warmup_serial_rows(false, 8192U, 8192U).rows == 0U, "off stays off");
+        const auto bounded = plan_startup_warmup_serial_rows(true, 8192U, 20U);
+        require(bounded.rows == 18U && bounded.reason == "context", "context below 32 rows bounds the warm-up");
     }
     require(plan_startup_warmup(false, 8192U, 40960U).rows == 0U, "off");
     require(plan_startup_warmup(true, 0U, 40960U).rows == 0U, "no tile");

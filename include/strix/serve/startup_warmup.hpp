@@ -6,7 +6,9 @@
 // (on a unified-memory node each allocation reclaims page cache: tens to hundreds of milliseconds each) and every
 // repeat of the same size does not. The warm-up runs ONE prompt of the server's prefill tile T (its largest prefill
 // unit: the scratch only grows, so every later prompt whose units are at most T rows fits) and one output token, keeps
-// nothing (no prefix store, no drafting, no conversation), and is timed as its own start phase.
+// nothing (no prefix store, no drafting, no conversation), and is timed as its own start phase. Exception: a route
+// whose prompt prefill runs the routed experts as a serial row loop warms up with a 32-row prompt
+// (plan_startup_warmup_serial_rows); its prefill scratch then grows on the first longer request.
 //
 // Exactness: later requests run the same arithmetic on the same buffers (bitwise lever); the cost is one T-row
 // prompt at start. Not covered: growth that depends on the context position a prompt reaches (prompts longer than T

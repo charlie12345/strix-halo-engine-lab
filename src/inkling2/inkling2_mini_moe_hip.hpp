@@ -35,7 +35,7 @@ struct MiniGroupedRoute {
     unsigned* status;
     unsigned* arrivals;
     bool tight_router;
-    // STRIX_HIP_MOE_ROUTE_KSPLIT=1 (FAST/TURBO lever, bit-changing): one CTA per expert, K split over its waves.
+    // STRIX_HIP_MOE_ROUTE_KSPLIT=1 (TURBO lever, bit-changing): one CTA per expert, K split over its waves.
     moe_core::RouteProjection projection;
     static bool enabled() {
         static const bool on = envcfg::flag("STRIX_HIP_MOE_ROUTE_PLAN", true, EnvFlagMatch::exact);

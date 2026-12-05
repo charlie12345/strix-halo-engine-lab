@@ -2758,7 +2758,12 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     auto* graphs = width == 0U ? nullptr : &backend_.programs().mixed_graphs(mixed_verify_rows_);
     const auto captures_before = graphs ? graphs->instantiations() : 0U;
     bool graphed = false;
-    auto* draft = !stage_lag_ && whole_round && prefix && (!reads_scores || resident_sampled || requested_wide_bucket != 0U) ? speculative_round_draft_ : nullptr;
+    // STRIX_SPEC_LAGGED_COMMIT: a lagged round N+1 whose window rows came from the drafter's reconciled input ring
+    // (lagged_ring_inputs) runs as a resident speculative round seeded from that ring; any other lagged round
+    // verifies its tokens as given (the synchronous form, no draft).
+    const bool lag_ring = stage_lag_ && lag_ring_round_;
+    auto* draft = (!stage_lag_ || lag_ring) && whole_round && prefix &&
+        (!reads_scores || resident_sampled || requested_wide_bucket != 0U) ? speculative_round_draft_ : nullptr;
     ResidentRoundInputs sampled_inputs{};
     std::uint64_t draft_key = 0U;
     bool repair_tapes = false;
@@ -2792,7 +2797,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 using Phase = SpeculativeRoundGraph::Phase;
                 if (chain_candidate && speculative_round_graph_)
                     speculative_round_graph_->mark_phase(Phase::foreground_begin);
-                draft_key = draft->prepare(lanes, ids, resident, wide_bucket / WideVerifyPlan::lane_rows);
+                draft_key = lag_ring
+                    ? draft->prepare_from_draft_ring(lanes, lag_ring_committed_, resident)
+                    : draft->prepare(lanes, ids, resident, wide_bucket / WideVerifyPlan::lane_rows);
                 if (wide_bucket != 0U && draft_key != 0U)
                     round_foreground = !draft->resident_inputs().reuses_prepared;
                 if (chain_candidate && speculative_round_graph_)
@@ -2869,6 +2876,11 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         if (speculative.launched && speculative_round_graph_->native_reply()) return speculative_round_graph_->pick(row);
         return greedy_.token(row);
     };
+    // STRIX_SPEC_LAGGED_COMMIT (defer_reply_): a launched whole resident greedy round on two reply slots returns
+    // before its reply; collect_deferred_reply() queries the slot's fence, reads it and runs the rest of this pass.
+    const bool may_defer = defer_reply_ && whole_round && resident && !resident_sampled && wide_bucket == 0U;
+    bool deferred = false;
+    unsigned reply_slot = 0U;
     const auto stage_start = stamp();
     Clock::time_point submitted_at, wait_start, wait_end;
     AppendState::stage_batch(backend_.programs(), std::span<const typename AppendState::StagedGroup>(staged_groups_), [&] {
@@ -2917,17 +2929,31 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         }
         output();
     }, [&] {
-        for (unsigned r = 0; r < rows; ++r) (void)checked_pick(pick(r));
+        if (!deferred)
+            for (unsigned r = 0; r < rows; ++r) (void)checked_pick(pick(r));
     }, {}, [&] {
         wait_start = stamp();
         if (speculative.launched) {
-            backend_.programs().finish_speculative_round([&] { return speculative_round_graph_->wait_reply(); });
+            reply_slot = speculative_round_graph_->last_reply_slot();
+            deferred = may_defer && speculative.chained && speculative_round_graph_->native_reply() &&
+                speculative_round_graph_->reply_slots() > 1U;
+            if (!deferred)
+                backend_.programs().finish_speculative_round([&] { return speculative_round_graph_->wait_reply(); });
         } else {
             backend_.programs().finish();
         }
         wait_end = stamp();
     });
-    for (unsigned r = 0; r < rows; ++r) top[r] = pick(r);
+    // The rest of the pass reads the reply. A deferred round keeps it (by value) for collect_deferred_reply.
+    auto tail = [=, this](bool lagged_read) mutable {
+    const auto read = [&](unsigned row) -> unsigned {
+        if (speculative.launched && speculative_round_graph_->native_reply())
+            return lagged_read ? speculative_round_graph_->pick(row, reply_slot) : speculative_round_graph_->pick(row);
+        return greedy_.token(row);
+    };
+    if (lagged_read)
+        for (unsigned r = 0; r < rows; ++r) (void)checked_pick(read(r));
+    for (unsigned r = 0; r < rows; ++r) top[r] = read(r);
     if (resident_sampled) {
         if (speculative.launched) {
             mixed_greedy_prefix_->read_usable(usable);
@@ -2969,10 +2995,10 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
                 std::fprintf(stderr, "%s resident round inputs declined: target graph unavailable\n", Model::short_name);
             }
         }
-        // A lagged round prepared no draft inputs: nothing to finish.
-        if (!stage_lag_ && speculative.launched && spec_lagged_commit_enabled())
+        // A lagged round prepared no draft inputs unless it was seeded from the ring: nothing to finish then.
+        if ((!stage_lag_ || lag_ring) && speculative.launched && spec_lagged_commit_enabled())
             (void)speculative_round_draft_->reconcile_resident_inputs(top, keep, usable, stops);
-        if (!stage_lag_) speculative_round_draft_->finish_resident_inputs(lanes, usable, speculative.launched);
+        if (!stage_lag_ || lag_ring) speculative_round_draft_->finish_resident_inputs(lanes, usable, speculative.launched);
     } else if (prefix) {
         mixed_greedy_prefix_->read(keep);
         if (speculative.launched && repair_tapes) speculative_round_keeps_.assign(keep.begin(), keep.end());
@@ -3035,6 +3061,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     if (graphed && mixed_graphed_++ == 0U)
         std::fprintf(stderr, "%s %s mixed program width=%u rows=%u lanes=%zu\n", Model::short_name,
                      Backend::kBackendHip ? "HIP" : "CUDA", width, rows, lanes.size());
+    };
+    if (deferred) {
+        // Spans point into the caller's round storage, which outlives the collect (serve::FixedKvCohort).
+        deferred_reply_.emplace(DeferredReply{reply_slot, std::vector<::strix::session::SlotRows>(lanes.begin(), lanes.end()),
+                                              std::move(tail)});
+        return;
+    }
+    tail(false);
 }
 
 template <class Binding>

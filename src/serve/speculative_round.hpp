@@ -313,6 +313,13 @@ public:
                                                std::span<const unsigned>, std::span<const std::span<const unsigned>>) {
         return 0U;
     }
+    // STRIX_SPEC_LAGGED_COMMIT: the drafter's input ring once its newest round was reconciled (host view), and the
+    // round lookahead seeded from it (strix/spec/draft_input_ring.hpp). Drafters without a ring: nullopt / 0.
+    [[nodiscard]] virtual std::optional<spec::DraftRingView> reconciled_draft_ring() const { return std::nullopt; }
+    [[nodiscard]] virtual std::uint64_t prepare_from_draft_ring(std::span<const session::SlotRows>,
+                                                                std::span<const std::uint32_t>, bool, unsigned = 0U) {
+        return 0U;
+    }
 };
 
 struct CollectRoundStatus {

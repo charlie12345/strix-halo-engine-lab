@@ -810,9 +810,11 @@ public:
             stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
         } catch (...) {
             stage_lag_ = false;
+            lag_ring_round_ = false;
             throw;
         }
         stage_lag_ = false;
+        lag_ring_round_ = false;
     }
 
     // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT; host form of
@@ -846,6 +848,91 @@ public:
             at += lane.rows;
         }
         return at == tokens.size();
+    }
+
+    // Device-positioned lag (serve::FixedKvCohort kPositionedLag): after the head's commit, true while the slot holds
+    // a staged window (the lagged window promoted under a full keep); false for an overrun stub (keep 0 only).
+    [[nodiscard]] bool slot_lag_kept(std::uint32_t slot) const {
+        const auto& state = slots_.at(slot)->state();
+        return state.staged() && !state.overrun();
+    }
+
+    // STRIX_SPEC_LAGGED_COMMIT on the CUDA resident backend: round N+1 may be submitted before round N is committed
+    // (serve::FixedKvCohort submits it over the staged head and collects the deferred reply later).
+    [[nodiscard]] bool lags_resident_rounds() const noexcept {
+#if defined(__HIPCC__)
+        return false;
+#else
+        return spec_lagged_commit_enabled() && speculative_round_draft_ != nullptr;
+#endif
+    }
+
+    // Lagged round N+1 inputs from the drafter's reconciled ring (round N read, not committed). Fills `tokens` (the
+    // planned windows) when every lane is covered; `at_head_frontier` is then true when every window starts at its
+    // head's full-acceptance frontier (committed + staged rows), the only position a lagged window may take, and the
+    // next lagged stage is seeded from the ring. False: no ring inputs (the caller's synchronous form).
+    [[nodiscard]] bool lagged_ring_inputs(std::span<const ::strix::session::SlotRows> lanes,
+                                          std::span<std::uint32_t> tokens, bool& at_head_frontier) {
+        lag_ring_round_ = false;
+        at_head_frontier = false;
+        if (!speculative_round_draft_) return false;
+        const auto ring = speculative_round_draft_->reconciled_draft_ring();
+        if (!ring) return false;
+        lag_ring_expected_.clear();
+        lag_ring_committed_.clear();
+        lag_ring_starts_.assign(lanes.size(), 0U);
+        for (const auto& lane : lanes) {
+            const auto* entry = spec::newest_draft_ring_entry(*ring, lane.slot);
+            if (entry == nullptr) return false;
+            // The lease is checked against the target's sequence by prepare_from_draft_ring.
+            lag_ring_expected_.push_back(entry->next.frontier);
+            lag_ring_committed_.push_back(static_cast<std::uint32_t>(slots_.at(lane.slot)->state().committed()));
+        }
+        if (!lagged_round_inputs_from_ring(lanes, *ring, lag_ring_expected_, tokens, lag_ring_starts_)) return false;
+        at_head_frontier = true;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& state = slots_.at(lanes[i].slot)->state();
+            at_head_frontier = at_head_frontier && lag_ring_starts_[i] == state.committed() + state.staged_rows();
+        }
+        lag_ring_round_ = at_head_frontier;
+        return true;
+    }
+
+    // Deferred reply of the last resident round (defer_resident_reply). collect_deferred_reply() queries the slot's
+    // fence first, blocks only when the copy has not landed, reads picks and prefixes from that slot, runs the rest
+    // of the pass and frees the slot. Returns whether the host blocked. A failed read retires the round's lanes.
+    void defer_resident_reply(bool on) noexcept { defer_reply_ = on; }
+    [[nodiscard]] bool deferred_reply_pending() const noexcept { return deferred_reply_.has_value(); }
+    bool collect_deferred_reply() {
+        if (!deferred_reply_) return false;
+        auto round = std::move(*deferred_reply_);
+        deferred_reply_.reset();
+        bool blocked = true;
+        try {
+#if !defined(__HIPCC__)
+            auto& graph = *speculative_round_graph_;
+            backend_.programs().finish_speculative_round([&] {
+                const bool landed = graph.reply_ready(round.slot);
+                blocked = !landed;
+                return graph.wait_reply(round.slot);
+            });
+            round.tail(true);
+            graph.collect_reply(round.slot);
+#endif
+        } catch (...) {
+            for (const auto& lane : round.lanes)
+                if (auto* state = slots_.at(lane.slot)->active_state()) state->poison();
+            discard_deferred_reply();
+            throw;
+        }
+        return blocked;
+    }
+    void discard_deferred_reply() noexcept {
+        deferred_reply_.reset();
+        lag_ring_round_ = false;
+#if !defined(__HIPCC__)
+        if (speculative_round_graph_) speculative_round_graph_->discard_reply();
+#endif
     }
 
     // Rolls back each lane's lagged window (keep 0) while its head stays staged.
@@ -3526,6 +3613,17 @@ private:
     std::vector<std::unique_ptr<device::native::Buffer<float>>> mixed_lag_history_;
     std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> mixed_lag_kv_;
     bool stage_lag_ = false;
+    // STRIX_SPEC_LAGGED_COMMIT: ring-seeded lagged round (lagged_ring_inputs) and the deferred reply of a round.
+    bool lag_ring_round_ = false;
+    bool defer_reply_ = false;
+    std::vector<spec::RoundFrontier> lag_ring_expected_;
+    std::vector<std::uint32_t> lag_ring_committed_, lag_ring_starts_;
+    struct DeferredReply {
+        unsigned slot = 0U;
+        std::vector<::strix::session::SlotRows> lanes;
+        std::function<void(bool)> tail;
+    };
+    std::optional<DeferredReply> deferred_reply_;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&

@@ -376,6 +376,15 @@ private:
                 input_ready = try_layer_read_norm(hidden_, site, queries, visit, MessagePath::query);
                 if (!input_ready) residual_read(hidden_, site, queries);
             }
+            if (!input_ready && full && visit.pass == 0U) {
+                // The three pass-0 norms of a full-attention visit as one launch where the backend admits it.
+                const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
+                const std::array<MiniConstRows, 3> raw{q_raw, readout_[1], readout_[2]};
+                const std::array<MiniMutableRows, 3> normalized{attention_input_[0], attention_input_[1],
+                                                                attention_input_[2]};
+                if constexpr (requires { backend_.try_layer_input_set(visit, raw, normalized); })
+                    input_ready = backend_.try_layer_input_set(visit, raw, normalized);
+            }
             if (!input_ready) {
                 const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
                 // The q / k / v controllers are independent: the backend may launch them as one controller site.

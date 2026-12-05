@@ -104,7 +104,7 @@ struct UnimodalHinges {
 };
 
 __device__ __forceinline__ void prep_body(const float* x, unsigned width, screened_head::Bound bound,
-                                         float max_amplitude, State* state) {
+                                         float max_amplitude, State* state, unsigned* fold = nullptr) {
     __shared__ float partial[8];
     float s = 0.0F;
     for (unsigned k = threadIdx.x; k < width; k += 256U) s = __fmaf_rn(x[k], x[k], s);
@@ -119,12 +119,14 @@ __device__ __forceinline__ void prep_body(const float* x, unsigned width, screen
         state->flag = __fmul_rn(nx, max_amplitude) < screened_head::kOverflowGuard ? 0U : 1U;  // NaN / inf -> 1
         state->count = 0U;
         state->lkey = 0U;
+        if (fold) *fold = 0U;
     }
 }
 
 [[maybe_unused]] static __global__ void __launch_bounds__(256) prep_kernel(
-    const float* x, unsigned width, screened_head::Bound bound, float max_amplitude, State* state) {
-    prep_body(x, width, bound, max_amplitude, state);
+    const float* x, unsigned width, screened_head::Bound bound, float max_amplitude, State* state,
+    unsigned* fold = nullptr) {
+    prep_body(x, width, bound, max_amplitude, state, fold);
 }
 
 // Pass 1 of one row (pass1_kernel: Monotone, pass1_unimodal_kernel: UnimodalHinges); only the per-row store differs.
@@ -243,17 +245,19 @@ __device__ __forceinline__ void compact_body(const float* upper, unsigned rows, 
 }
 
 // Pick: the incumbent first-max / finite-status rule over g(y) of the candidates (g = the head's post-transform).
-template <class G>
+// Threads: the block size. argmax::choose is a total order on (key, token) with the bad flags OR-ed, so the reply does not
+// depend on the strided split or the tree shape (the 128-thread fold below returns the 256-thread kernel's reply).
+template <class G, unsigned Threads = 256U>
 __device__ __forceinline__ void pick_body(const float* y, const std::uint32_t* ids, const State* state, unsigned rows,
                                           unsigned capacity, G g, HipGreedyRowsReply* reply) {
-    __shared__ argmax::Partial values[256];
+    __shared__ argmax::Partial values[Threads];
     const unsigned count = state->count;
     const bool all = count > capacity;
     const unsigned n = all ? rows : count;
     argmax::Partial best = argmax::empty();
-    for (unsigned i = threadIdx.x; i < n; i += 256U)
+    for (unsigned i = threadIdx.x; i < n; i += Threads)
         best = argmax::choose(best, argmax::load(g(y[i]), all ? i : ids[i]));
-    best = argmax::block_argmax<256>(values, threadIdx.x, best);
+    best = argmax::block_argmax<Threads>(values, threadIdx.x, best);
     if (threadIdx.x == 0U) *reply = HipGreedyRowsReply{best.token, argmax::status(best)};
 }
 [[maybe_unused]] static __global__ void __launch_bounds__(256) pick_kernel(const float* y, const std::uint32_t* ids, const State* state,
@@ -265,6 +269,39 @@ __device__ __forceinline__ void pick_body(const float* y, const std::uint32_t* i
                                                             const State* state, unsigned rows, unsigned capacity,
                                                             UnimodalHinges g, HipGreedyRowsReply* reply) {
     pick_body(y, ids, state, rows, capacity, g, reply);
+}
+
+// The monotone post-transform of pick_kernel as a functor (the fold below takes either trait by value).
+struct SoftcapG {
+    float cap;
+    __device__ __forceinline__ float operator()(float v) const { return head_transform(v, cap); }
+};
+
+// Pass 2 (the incumbent dense_linear::mapped_rows_body, unchanged) with the pick as its last-block epilogue: every block
+// releases its y stores and counts itself in; the last block acquires them and runs pick_body on the same y / ids /
+// state (128 threads: the same reply, see pick_body). `fold` is zero before the launch (prep_kernel resets it) and the
+// last block returns it to zero, so a captured graph replays the node unchanged. One launch instead of two.
+template <class G>
+__global__ void __launch_bounds__(128) pass2_pick_kernel(dense_linear::View w, const float* x, float* y,
+                                                         dense_linear::MappedRows m, const State* state, unsigned rows,
+                                                         unsigned capacity, G g, HipGreedyRowsReply* reply,
+                                                         unsigned* fold) {
+    dense_linear::mapped_rows_body<weight_decode::Format::bf16>(w, x, y, m);
+    __shared__ unsigned last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0U) last = atomicAdd(fold, 1U) == gridDim.x - 1U ? 1U : 0U;
+    __syncthreads();
+    if (last == 0U) return;
+    __threadfence();
+    if (threadIdx.x == 0U) *fold = 0U;
+    pick_body<G, 128U>(y, m.ids, state, rows, capacity, g, reply);
+}
+
+// Default on (EXACT: the same reply bits by construction). STRIX_SCREENED_HEAD_PICK_FOLD=0 keeps the separate pick launch.
+inline bool pick_fold_enabled() {
+    static const bool enabled = env_flag_default_on("STRIX_SCREENED_HEAD_PICK_FOLD");
+    return enabled;
 }
 
 namespace candidates = screened_head_candidates;
@@ -301,7 +338,11 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     auto* ids = reinterpret_cast<std::uint32_t*>(scratch + layout.ids);
     auto* upper = reinterpret_cast<float*>(scratch + layout.upper);
     auto* y = reinterpret_cast<float*>(scratch + layout.y);
-    prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state);
+    // The pick fold's block counter: the padding word after the one-row State (ids start 256 bytes in).
+    static_assert(scratch_layout(1U, 1U).ids >= sizeof(State) + sizeof(unsigned));
+    const bool fold_pick = head.candidates.format == candidates::Format::none && pick_fold_enabled();
+    auto* fold = fold_pick ? reinterpret_cast<unsigned*>(scratch + sizeof(State)) : nullptr;
+    prep_kernel<<<1, 256, 0, stream>>>(x, head.width, bound, plane.max_amplitude, state, fold);
     const std::size_t lds = std::size_t{head.width} * sizeof(float);
     screened_head::dispatch_plane_bits(plane.bits, [&]<unsigned Bits> {
         if (unimodal) {
@@ -315,6 +356,16 @@ inline hipError_t enqueue_screened_greedy(const PlaneView& plane, const screened
     });
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(head.weights), head.width, head.rows,
                                   std::size_t{head.width} * sizeof(std::uint16_t)};
+    if (fold_pick) {
+        const dense_linear::MappedRows mapped{ids, &state->count, capacity};
+        if (unimodal)
+            pass2_pick_kernel<UnimodalHinges><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows,
+                                                                               capacity, *unimodal, device_reply, fold);
+        else
+            pass2_pick_kernel<SoftcapG><<<grids.pass2, 128, 0, stream>>>(view, x, y, mapped, state, head.rows, capacity,
+                                                                         SoftcapG{head.softcap}, device_reply, fold);
+        return hipGetLastError();
+    }
     if (head.candidates.format != candidates::Format::none)
         launch_packed_pass2(head, x, 0U, y, state, ids, capacity, 0U, 0U, dim3(grids.pass2), stream);
     else
@@ -633,9 +684,8 @@ inline constexpr unsigned kRescoreBinsPerThread = kRescoreBins / kRescoreThreads
 static_assert(kRescoreBinsPerThread == 16U, "16 bins per select thread");
 
 template <unsigned Digit>
-__global__ void __launch_bounds__(kRescoreThreads) rescore_hist_kernel(const float* scores, unsigned pitch,
-                                                                       unsigned rows, const RescoreState* states,
-                                                                       unsigned* hist, std::size_t hist_stride) {
+__device__ __forceinline__ void rescore_hist_body(const float* scores, unsigned pitch, unsigned rows,
+                                                  const RescoreState* states, unsigned* hist, std::size_t hist_stride) {
     __shared__ unsigned counts[kRescoreBins];
     const unsigned lane = blockIdx.y;
     const float* s = scores + std::size_t{lane} * pitch;
@@ -652,15 +702,20 @@ __global__ void __launch_bounds__(kRescoreThreads) rescore_hist_kernel(const flo
     for (unsigned b = threadIdx.x; b < kRescoreBins; b += kRescoreThreads)
         if (counts[b] != 0U) atomicAdd(&h[b], counts[b]);
 }
+template <unsigned Digit>
+__global__ void __launch_bounds__(kRescoreThreads) rescore_hist_kernel(const float* scores, unsigned pitch,
+                                                                       unsigned rows, const RescoreState* states,
+                                                                       unsigned* hist, std::size_t hist_stride) {
+    rescore_hist_body<Digit>(scores, pitch, rows, states, hist, hist_stride);
+}
 
 // One block per lane: the largest bin whose suffix count (bins >= it) reaches the rank still needed; none -> the
 // threshold falls to 0 (every row: the lane has fewer rows than k). Thread t owns bins [16 t, 16 t + 16).
 template <unsigned Digit>
-__global__ void __launch_bounds__(kRescoreThreads) rescore_select_kernel(RescoreState* states, const unsigned* hist,
-                                                                         std::size_t hist_stride, unsigned k) {
+__device__ __forceinline__ void rescore_select_body(RescoreState* states, const unsigned* hist, std::size_t hist_stride,
+                                                    unsigned k, unsigned lane) {
     __shared__ unsigned suffix[kRescoreThreads + 1U];
     __shared__ unsigned found;
-    const unsigned lane = blockIdx.x;
     RescoreState& st = states[lane];
     const unsigned* h = hist + std::size_t{lane} * hist_stride + (Digit == 1U ? 0U : kRescoreBins);
     const unsigned need = Digit == 1U ? k : st.need;
@@ -713,6 +768,38 @@ __global__ void __launch_bounds__(kRescoreThreads) rescore_select_kernel(Rescore
             st.key = 0U;
         }
     }
+}
+template <unsigned Digit>
+__global__ void __launch_bounds__(kRescoreThreads) rescore_select_kernel(RescoreState* states, const unsigned* hist,
+                                                                         std::size_t hist_stride, unsigned k) {
+    rescore_select_body<Digit>(states, hist, hist_stride, k, blockIdx.x);
+}
+
+// The digit's histogram with its select as the last-block epilogue of each lane (blockIdx.y): every block releases its
+// bin adds and counts itself in done[lane][Digit - 1]; the lane's last block acquires them and runs rescore_select_body,
+// the select kernel's integer arithmetic on the complete histogram. The counters lie in the cleared prefix (zeroed by
+// every enqueue), so a captured graph replays the node unchanged. One launch instead of two per digit.
+template <unsigned Digit>
+__global__ void __launch_bounds__(kRescoreThreads) rescore_hist_select_kernel(const float* scores, unsigned pitch,
+                                                                              unsigned rows, RescoreState* states,
+                                                                              unsigned* hist, std::size_t hist_stride,
+                                                                              unsigned* done, unsigned k) {
+    rescore_hist_body<Digit>(scores, pitch, rows, states, hist, hist_stride);
+    __shared__ unsigned last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0U) last = atomicAdd(&done[2U * blockIdx.y + (Digit - 1U)], 1U) == gridDim.x - 1U ? 1U : 0U;
+    __syncthreads();
+    if (last == 0U) return;
+    __threadfence();
+    rescore_select_body<Digit>(states, hist, hist_stride, k, blockIdx.y);
+}
+
+// Default on (EXACT: integer histograms and selects, the same state). STRIX_HEAD_RESCORE_SELECT_FOLD=0 keeps the
+// separate select launches.
+inline bool rescore_select_fold_enabled() {
+    static const bool enabled = env_flag_default_on("STRIX_HEAD_RESCORE_SELECT_FOLD");
+    return enabled;
 }
 
 [[maybe_unused]] static __global__ void __launch_bounds__(kRescoreThreads) rescore_compact_kernel(const float* scores, unsigned pitch,
@@ -768,16 +855,26 @@ inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& 
     auto* y = reinterpret_cast<float*>(a.scratch + layout.y);
     if (const auto e = hipMemsetAsync(a.scratch, 0, layout.cleared, stream); e != hipSuccess) return e;
     const dim3 grid(screened_head_plan::rescore_blocks(a.head.rows), a.lanes);
-    rescore_hist_kernel<1U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states, hist,
-                                                                  layout.hist_stride);
-    if (const auto e = hipGetLastError(); e != hipSuccess) return e;
-    rescore_select_kernel<1U><<<a.lanes, kRescoreThreads, 0, stream>>>(states, hist, layout.hist_stride, a.k);
-    if (const auto e = hipGetLastError(); e != hipSuccess) return e;
-    rescore_hist_kernel<2U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states, hist,
-                                                                  layout.hist_stride);
-    if (const auto e = hipGetLastError(); e != hipSuccess) return e;
-    rescore_select_kernel<2U><<<a.lanes, kRescoreThreads, 0, stream>>>(states, hist, layout.hist_stride, a.k);
-    if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+    if (rescore_select_fold_enabled()) {
+        auto* done = reinterpret_cast<unsigned*>(a.scratch + layout.done);
+        rescore_hist_select_kernel<1U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states,
+                                                                             hist, layout.hist_stride, done, a.k);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+        rescore_hist_select_kernel<2U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states,
+                                                                             hist, layout.hist_stride, done, a.k);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+    } else {
+        rescore_hist_kernel<1U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states, hist,
+                                                                      layout.hist_stride);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+        rescore_select_kernel<1U><<<a.lanes, kRescoreThreads, 0, stream>>>(states, hist, layout.hist_stride, a.k);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+        rescore_hist_kernel<2U><<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states, hist,
+                                                                      layout.hist_stride);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+        rescore_select_kernel<2U><<<a.lanes, kRescoreThreads, 0, stream>>>(states, hist, layout.hist_stride, a.k);
+        if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+    }
     rescore_compact_kernel<<<grid, kRescoreThreads, 0, stream>>>(a.scores, a.pitch, a.head.rows, states, ids,
                                                                  layout.ids_stride, a.capacity);
     if (const auto e = hipGetLastError(); e != hipSuccess) return e;

@@ -419,11 +419,14 @@ struct RescoreState {
 };
 static_assert(sizeof(RescoreState) == 16U, "rescore state is four 32-bit words");
 
-// Scratch: RescoreState[lanes] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] | y[lanes][max(capacity, rows)].
-// The state and histogram parts (`cleared` bytes from the start) are zeroed by every enqueue before its first launch.
+// Scratch: RescoreState[lanes] | done[lanes][2] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] |
+// y[lanes][max(capacity, rows)]. The state, block-counter and histogram parts (`cleared` bytes from the start) are zeroed
+// by every enqueue before its first launch. done[lane][digit - 1] counts the finished histogram blocks of that digit (the
+// last one runs the digit's select, hip_screened_head.hpp rescore_hist_kernel).
 struct RescoreLayout {
     std::size_t hist, ids, y, cleared, bytes;
     std::size_t hist_stride, ids_stride, y_stride;
+    std::size_t done = 0U;
 };
 constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigned lanes) noexcept {
     if (lanes == 0U || lanes > kMaxRescoreLanes) return {};
@@ -431,14 +434,16 @@ constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigne
     constexpr std::size_t hist_stride = 2U * kRescoreBins;
     const auto ids_bytes = up(std::uint64_t{capacity} * 4U);
     const auto y_bytes = up(std::uint64_t{std::max(rows, capacity)} * 4U);
-    const auto hist = up(std::uint64_t{lanes} * sizeof(RescoreState));
+    const auto done = std::uint64_t{lanes} * sizeof(RescoreState);
+    const auto hist = up(done + std::uint64_t{lanes} * 2U * sizeof(unsigned));
     const auto ids = hist + std::uint64_t{lanes} * hist_stride * 4U;
     const auto y = ids + lanes * ids_bytes;
     const auto bytes = y + lanes * y_bytes;
     if (bytes > std::numeric_limits<std::size_t>::max()) return {};
     return {static_cast<std::size_t>(hist), static_cast<std::size_t>(ids), static_cast<std::size_t>(y),
             static_cast<std::size_t>(ids), static_cast<std::size_t>(bytes), hist_stride,
-            static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U)};
+            static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U),
+            static_cast<std::size_t>(done)};
 }
 
 // Blocks per lane of the histogram and compaction passes (each thread visits 8 rows of a 256-thread block).

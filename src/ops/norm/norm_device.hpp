@@ -246,6 +246,37 @@ __global__ void rmsnorm_strided_kernel(const typename Traits::Input* x, std::siz
     rmsnorm_row<Traits, L, false>(s, x + row * x_stride, nullptr, nullptr, w, wt, n, eps, y + row * y_stride, row * n, NoStore{});
 }
 
+// K norms of the same shape (rows, n, strides; each its own input, scale and output) in one launch: blockIdx.y = the
+// member, blockIdx.x = the row; each block runs rmsnorm_strided_kernel's row function on its member's operands (the same
+// bits). The member's pointers are chosen by compare-select over the kernel arguments (no indexed private array).
+template <class Traits, unsigned K>
+struct StridedNormSet {
+    const typename Traits::Input* x[K];
+    const typename Traits::Scale* w[K];
+    typename Traits::Output* y[K];
+};
+template <class Traits, unsigned L, unsigned K>
+__global__ void rmsnorm_strided_set_kernel(StridedNormSet<Traits, K> set, std::size_t x_stride,
+                                           typename Traits::ScaleFormat wt, unsigned n, float eps, std::size_t y_stride) {
+    static_assert(std::is_same_v<typename Traits::Input, float>);
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    __shared__ float s[L];
+    const std::size_t row = blockIdx.x;
+    const unsigned member = blockIdx.y;
+    auto x = set.x[0];
+    auto w = set.w[0];
+    auto y = set.y[0];
+#pragma unroll
+    for (unsigned k = 1; k < K; ++k) {
+        if (member == k) {
+            x = set.x[k];
+            w = set.w[k];
+            y = set.y[k];
+        }
+    }
+    rmsnorm_row<Traits, L, false>(s, x + row * x_stride, nullptr, nullptr, w, wt, n, eps, y + row * y_stride, row * n, NoStore{});
+}
+
 // Rows of at most 32 J values (J a power of two), one wave32 per row and kWaveRows rows per block: the bits of
 // rmsnorm_strided_kernel<Traits, L> for any power-of-two L >= 32 J. Lane t holds the values of the L-lane form's lanes
 // t + 32 j (one value each), so every partial is that lane's one-step chain (+0 where i >= n). The L-lane halving tree's

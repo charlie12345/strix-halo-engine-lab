@@ -1005,6 +1005,32 @@ public:
 #endif
     }
 
+#if defined(__HIPCC__)
+    // The pass-0 layer inputs of a full-attention visit (query, key and value: three gains, the rms() bits each) as one
+    // launch (ops::norm::enqueue_rms_bf16_rows_set); false = not admitted (the caller keeps the three layer_input calls).
+    // Default on; STRIX_INK_HIP_RMS_SET=0 keeps the three launches.
+    bool try_layer_input_set(LayerVisit visit, const std::array<MiniConstRows, 3>& inputs,
+                             const std::array<MiniMutableRows, 3>& outputs) {
+        static const bool enabled = env_flag_default_on("STRIX_INK_HIP_RMS_SET");
+        if (!enabled || visit.pass != 0U || !valid_mini_visit(visit)) return false;
+        constexpr std::array paths{MessagePath::query, MessagePath::key, MessagePath::value};
+        const auto rows = rows_of(inputs[0]);
+        if (rows == 0U || rows > kMaxContext) return false;
+        std::array<ops::norm::Bf16RmsRows, paths.size()> set{};
+        for (std::size_t q = 0; q < paths.size(); ++q) {
+            const auto elements = std::size_t{rows} * kHiddenWidth;
+            if (inputs[q].size() != elements || outputs[q].size() != elements) return false;
+            const auto* gain = weights_.bf16(mini_layer_parameter(
+                visit.physical_layer, mini_input_norm_suffix(visit, paths[q]))).data();
+            set[q] = {inputs[q].data(), gain, outputs[q].data(), rows, kHiddenWidth, kHiddenWidth, kHiddenWidth};
+        }
+        const auto status = ops::norm::enqueue_rms_bf16_rows_set(set, kMiniHipRmsEpsilon, stream_);
+        if (status == hipErrorNotSupported) return false;
+        check(status);
+        return true;
+    }
+#endif
+
     void norm(MiniConstRows input, std::string_view scale_name, MiniMutableRows output) {
         rms(input.data(), weights_.bf16(scale_name).data(), output.data(), rows_of(input));
     }

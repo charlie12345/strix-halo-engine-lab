@@ -3,6 +3,9 @@
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #include "../mixed_verify_repair_device.hpp"
 #include "../spec_round_reply_device_fixture.hpp"
+#if !defined(__HIPCC__)
+#include "mini_slot_tape_device_fixture.hpp"
+#endif
 #if defined(__HIPCC__)
 #include "mini_window_program_device_fixture.hpp"
 #endif
@@ -239,6 +242,17 @@ int main(int argc, char** argv) {
             spec::test::chained_round_reply();
             return 0;
         }
+#if !defined(__HIPCC__)
+        // MODEL --slot-tape [--fast|--turbo]: taped partial commit on slots 1.. against the replay of the kept rows.
+        if (argc >= 3 && std::string_view(argv[2]) == "--slot-tape") {
+            const std::string_view arm = argc == 4 ? std::string_view(argv[3]) : std::string_view{};
+            if (argc > 4 || (argc == 4 && arm != "--fast" && arm != "--turbo"))
+                throw std::invalid_argument("expected MODEL --slot-tape [--fast|--turbo]");
+            const auto tier = arm == "--turbo" ? profile::Name::turbo : arm == "--fast" ? profile::Name::fast
+                                                                                        : profile::Name::standard;
+            return inkling2::test::slot_tape_commit(argv[1], tier) == 0U ? 0 : 2;
+        }
+#endif
 #if defined(__HIPCC__)
         if (argc > 2 && std::string_view(argv[2]) == "--window-program")
             return inkling2::test::window_program_command(argv[1],

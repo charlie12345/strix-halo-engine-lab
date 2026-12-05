@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x29207d7a6f711706ULL},
+{"CMakeLists.txt", 0x2ee8d5361a16f1e4ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -38,7 +38,7 @@
 {"include/strix/pinned_host.hpp", 0xf08b4e94e80fede7ULL},
 {"include/strix/prefill_headless.hpp", 0xf242052dcb4a1b87ULL},
 {"include/strix/qwen35/mtp/mtp_draft_discovery.hpp", 0xc690740364fe85c5ULL},
-{"include/strix/serve/cohort_decode.hpp", 0xb44aa0a4b729cb28ULL},
+{"include/strix/serve/cohort_decode.hpp", 0x024e3275732ae2f8ULL},
 {"include/strix/serve/cohort_draft_context.hpp", 0xc4e243872099427fULL},
 {"include/strix/serve/cohort_draft_context_hip.hpp", 0x8d8bb9a7a4109e90ULL},
 {"include/strix/serve/cohort_host_timing.hpp", 0x3e7673655c3191cfULL},
@@ -358,10 +358,10 @@
 {"src/moe_core/route_wave_split.hpp", 0xb1a91fc533a078c5ULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
-{"src/serve/cohort_decode.cpp", 0x317bc4cf1334f4d6ULL},
+{"src/serve/cohort_decode.cpp", 0x35160c0160c6105cULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xad196b2365ffa350ULL},
-{"src/serve/cohort_session.cpp", 0xc5048393691c3f78ULL},
+{"src/serve/cohort_session.cpp", 0x88ea4d9c0de8392eULL},
 {"src/serve/cohort_session_cli.cpp", 0xfa2bcab4105c2ec8ULL},
 {"src/serve/engine.cpp", 0x94d829bbff65cd99ULL},
 {"src/serve/replicated_cohort.cpp", 0x8b58ad23ae7c6a6bULL},

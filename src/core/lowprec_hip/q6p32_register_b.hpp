@@ -44,6 +44,8 @@ inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSpl
 // turns w6portQ3/Q4, hot R1 kernel): q 3072 x 2304 at 6 slices (288 CTAs) 20-21 us, at 2 slices (96 CTAs) 18-19 us,
 // the reference kernel 18.2 us; kv 1024 x 2304 at 6 slices (96 CTAs) 8 us (reference 10.0).
 // On 20 units (120 CTAs): kv -> 6, q -> 2, wo 2304 x 3072 (36 tiles, 48 stages) -> 3.
+// The unit count is an input, so the bits are stable per device but differ between devices with another unit count
+// (TURBO lever): never compare W6 register-B receipts across such devices as bit-identical.
 inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kCtasPerUnit = 6U;
 [[nodiscard]] constexpr unsigned tensor_slices(unsigned outputs, unsigned inputs, unsigned compute_units) noexcept {
     const unsigned stages = inputs / kStageK, tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;

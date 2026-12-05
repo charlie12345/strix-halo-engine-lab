@@ -13,6 +13,7 @@
 // cannot cancel the overrun, max-tokens ends inside the window, cohort membership changes, an error is pending,
 // or the device path does not cover the round. This file is backend-neutral and host-testable.
 
+#include "strix/attn/decode_plan.hpp"
 #include "strix/env_flags.hpp"
 
 #include <array>
@@ -26,7 +27,7 @@ inline bool spec_lagged_commit_enabled() {
     return enabled;
 }
 
-enum class LagBlock : unsigned { none, lag_bound, stop_window, max_tokens, membership, error, uncovered };
+enum class LagBlock : unsigned { none, lag_bound, stop_window, max_tokens, membership, error, uncovered, band_edge };
 
 [[nodiscard]] constexpr const char* lag_block_name(LagBlock block) noexcept {
     switch (block) {
@@ -37,6 +38,7 @@ enum class LagBlock : unsigned { none, lag_bound, stop_window, max_tokens, membe
     case LagBlock::membership: return "membership";
     case LagBlock::error: return "error";
     case LagBlock::uncovered: return "uncovered";
+    case LagBlock::band_edge: return "band_edge";
     }
     return "unknown";
 }
@@ -50,7 +52,29 @@ struct LagRoundView {
     bool rollback = false;             // the backend cancels whole verify windows (aborts_verify_lanes)
     unsigned min_tokens_left = ~0U;    // smallest remaining max-tokens budget over the lanes (committed view)
     unsigned window_rows = 0U;         // rows one round can commit per lane (draft + bonus)
+    bool plan_by_band = false;         // the backend's attention plan / graph key reads the host context band
+    unsigned plan_last_key = 0U;       // max over lanes of the committed attention end (exclusive)
 };
+
+// The attention plan of a round is a function of attn::DecodeRequestShape, whose only position-dependent input is
+// last_key (max exclusive end over lanes) through context_band(). With `unread` rounds in flight, each lane's end
+// for the next round lies in [committed_end, committed_end + (unread + 1) * window_rows]; context_band is monotone,
+// so if the band of the lower and the upper bound of the max agree, every keep (0..window per unread round and
+// lane) yields the same band, graph key, key bound and plan as the host upper bound.
+[[nodiscard]] constexpr unsigned lag_plan_upper_key(unsigned committed_last_key, unsigned unread,
+                                                    unsigned window_rows) noexcept {
+    const auto span = std::uint64_t{unread + 1U} * window_rows;
+    const auto end = std::uint64_t{committed_last_key} + span;
+    return end > UINT32_MAX ? UINT32_MAX : static_cast<unsigned>(end);
+}
+
+[[nodiscard]] constexpr bool lag_plan_band_stable(unsigned committed_last_key, unsigned unread,
+                                                  unsigned window_rows) noexcept {
+    attn::DecodeRequestShape lo, hi;
+    lo.last_key = committed_last_key;
+    hi.last_key = lag_plan_upper_key(committed_last_key, unread, window_rows);
+    return committed_last_key != 0U && lo.context_band() == hi.context_band();
+}
 
 // The reply waits of one synchronous resident round on this thread (P3a: a read counts as a fence wait only when
 // the host really blocked). begin() before the round; wait_reply() notes each read; blocked() is true when a read
@@ -92,6 +116,8 @@ public:
         // The unread rounds can end a budget, which would make the next round an overrun.
         if (view.min_tokens_left <= unread_ * view.window_rows) return LagBlock::max_tokens;
         if (view.stop_tokens && !view.rollback) return LagBlock::stop_window;
+        if (view.plan_by_band && !lag_plan_band_stable(view.plan_last_key, unread_, view.window_rows))
+            return LagBlock::band_edge;
         return LagBlock::none;
     }
 

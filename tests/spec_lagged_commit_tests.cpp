@@ -303,6 +303,70 @@ int main() {
         v.covered = true;
         expect(gate.decide(v) == LagBlock::lag_bound, "no free slot", 0U);
     }
+    // Band-edge proof: when the gate admits a lag, the plan from the host upper bound equals the plan of every
+    // possible keep (0..window per unread round and lane) across random committed ends near every band edge.
+    {
+        using strix::attn::DecodeRequestShape;
+        const unsigned edges[] = {strix::attn::kDecodeSplitMinKeys, 2049U, strix::attn::kDecodeShortMaxKeys + 1U,
+                                  strix::attn::kDecodeMediumMaxKeys + 1U};
+        std::uint64_t admitted = 0U, blocked = 0U, compared = 0U;
+        for (unsigned seed = 1U; seed <= 4000U; ++seed) {
+            const auto r = mix(seed);
+            const unsigned window = 2U + static_cast<unsigned>(r % 7U);  // verify rows 2..8
+            const unsigned lanes = 1U + static_cast<unsigned>((r >> 8U) % 8U);
+            const unsigned edge = edges[(r >> 16U) % 4U];
+            LaggedCommitGate gate(true, 64U);
+            const unsigned unread = static_cast<unsigned>((r >> 20U) % 2U);
+            for (unsigned u = 0U; u < unread; ++u) (void)gate.enqueued();
+            std::vector<unsigned> ends(lanes);
+            unsigned committed_max = 0U;
+            for (unsigned l = 0U; l < lanes; ++l) {
+                const auto off = static_cast<unsigned>(mix(r + l) % 48U);
+                ends[l] = edge + off > 24U ? edge + off - 24U : 1U;
+                committed_max = std::max(committed_max, ends[l]);
+            }
+            LagRoundView v;
+            v.covered = true;
+            v.window_rows = window;
+            v.plan_by_band = true;
+            v.plan_last_key = committed_max;
+            const auto block = gate.decide(v);
+            if (block != LagBlock::none) {
+                expect(block == LagBlock::band_edge, "band-edge block kind", seed);
+                ++blocked;
+                continue;
+            }
+            ++admitted;
+            DecodeRequestShape host;
+            for (unsigned l = 0U; l < lanes; ++l) host.add(window);
+            host.last_key = strix::serve::lag_plan_upper_key(committed_max, unread, window);
+            const auto host_plan = strix::attn::plan_decode(host, 4U, host.key_bound(1U << 20U, 0U), 8U, 170U, 16U);
+            // Random keeps (0..window) of each unread round per lane; trial 0 keeps none, trial 1 keeps all.
+            for (unsigned trial = 0U; trial < 64U; ++trial) {
+                DecodeRequestShape dev;
+                for (unsigned l = 0U; l < lanes; ++l) {
+                    unsigned pos = ends[l];
+                    for (unsigned u = 0U; u < unread; ++u)
+                        pos += trial == 0U ? 0U : trial == 1U ? window :
+                               static_cast<unsigned>(mix(seed * 131U + trial * 17U + l * 7U + u) % (window + 1U));
+                    dev.add(window, pos);  // this round verifies `window` rows from the device-kept position
+                }
+                const auto p = strix::attn::plan_decode(dev, 4U, dev.key_bound(1U << 20U, 0U), 8U, 170U, 16U);
+                ++compared;
+                expect(dev.context_band() == host.context_band(), "band differs under some keep", seed);
+                expect(dev.graph_key() == host.graph_key(), "graph key differs under some keep", seed);
+                expect(dev.key_bound(1U << 20U, 0U) == host.key_bound(1U << 20U, 0U), "key bound differs", seed);
+                expect(p.splits == host_plan.splits && p.matrix_rows == host_plan.matrix_rows &&
+                           p.key_block == host_plan.key_block && p.reason == host_plan.reason &&
+                           p.tiles == host_plan.tiles,
+                       "plan differs under some keep", seed);
+            }
+        }
+        expect(admitted != 0U && blocked != 0U, "band-edge proof covers both outcomes", 0U);
+        std::printf("band-edge proof: admitted=%llu blocked=%llu keep_plans_compared=%llu\n",
+                    static_cast<unsigned long long>(admitted), static_cast<unsigned long long>(blocked),
+                    static_cast<unsigned long long>(compared));
+    }
     std::printf("spec-lagged-commit: rounds=%llu aborts=%llu failures=%d\n",
                 static_cast<unsigned long long>(total_rounds), static_cast<unsigned long long>(total_aborts), failures);
     return failures == 0 ? 0 : 1;

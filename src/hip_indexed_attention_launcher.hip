@@ -10,6 +10,7 @@
 #include "attn_core/index_score_wmma.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
+#include "attn_core/kv_head_group.hpp"
 #include "attn_core/index_score_band.hpp"
 #include "attn_core/index_score_decode_hip.hpp"
 #include "attn_core/indexed_key_walk.hpp"
@@ -5032,18 +5033,9 @@ bool qsa_window_grouped_requested() {
     static const bool on = strix::envcfg::flag("STRIX_QSA_WINDOW_GROUPED", false);
     return on;
 }
-// Query heads per wave / block of the KV-head-grouped score and output kernels. A requested value of
-// 0|2|3|4|6|8|12 is used as given (0 = the per-head kernels); unset (or not admitted), the group is the largest
-// admitted divisor of the query heads per KV head (12 at 24 / 2, 8 at 16 / 2), so every query head of a KV
-// head shares each K / V row load. The per-(row, head, slot) arithmetic does not depend on the group.
-unsigned qsa_head_group(int requested, unsigned per_kv) {
-    if (requested == 0 || requested == 2 || requested == 3 || requested == 4 || requested == 6 || requested == 8 ||
-        requested == 12)
-        return static_cast<unsigned>(requested);
-    for (const unsigned g : {12U, 8U, 6U, 4U, 3U, 2U})
-        if (per_kv && per_kv % g == 0U) return g;
-    return 0U;
-}
+// Query heads per wave / block of the KV-head-grouped score and output kernels (host policy in
+// attn_core/kv_head_group.hpp: unset = all query heads of a KV head, 0 = the per-head kernels).
+unsigned qsa_head_group(int requested, unsigned per_kv) { return strix::attn_core::kv_head_group(requested, per_kv); }
 unsigned qsa_score_slots_per_wave() {
     static const unsigned per_wave = [] {
         const char* v = std::getenv("STRIX_QSA_SCORE_SLOTS");

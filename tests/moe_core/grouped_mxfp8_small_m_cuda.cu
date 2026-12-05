@@ -241,9 +241,9 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
             for (unsigned b = 0; b < G; ++b) {
                 double block = 0.0, abs_block = 0.0;  // 32 products of E4M3 pairs: exact in double
                 for (unsigned k = 32U * b; k < 32U * (b + 1U); ++k) {
-                    const double p = e4m3_value(wc[std::size_t{o} * K + k]) * e4m3_value(qc[std::size_t{t} * K + k]);
-                    block += p;
-                    abs_block += std::fabs(p);
+                    const double product = e4m3_value(wc[std::size_t{o} * K + k]) * e4m3_value(qc[std::size_t{t} * K + k]);
+                    block += product;
+                    abs_block += std::fabs(product);
                 }
                 const int shift = static_cast<int>(ws[std::size_t{o} * G + b]) + static_cast<int>(qs[std::size_t{t} * G + b]) - 254;
                 sum += std::ldexp(block, shift);

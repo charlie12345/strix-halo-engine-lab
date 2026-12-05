@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -45,6 +46,14 @@ inline bool admit_tier(bool turbo_profile) {
 }
 
 inline bool enabled() { return admitted_flag().load(std::memory_order_relaxed); }
+
+// One receipt line the first time the path binds a prefill launch (CLI, server and tests share it).
+inline void receipt_once() {
+    static std::atomic<bool> printed{false};
+    if (!printed.exchange(true, std::memory_order_relaxed))
+        std::fputs("attention route: turbo prefill (STRIX_HIP_TURBO_PREFILL_ATTN=1, 64-row BF16 tiles, bias image)\n",
+                   stderr);
+}
 
 // First key block of the masked near loop for the tile whose first query position is `first_pos`. Full attention
 // (window 0): blocks below it hold keys with key + max(extent, 1) <= first_pos for every row of the tile (no bias, no
@@ -310,6 +319,7 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
         }
         if (status != hipSuccess) return status;
     }
+    receipt_once();
     const Args args{rows.queries, rows.output, relative_extent ? rows.relative_logits : nullptr, rows.sinks,
                     failure, rows.count, heads, relative_extent, rows.first_position, window, Policy::kScaleLog2};
     const dim3 grid{heads, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};

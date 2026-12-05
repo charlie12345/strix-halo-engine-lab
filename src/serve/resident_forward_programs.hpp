@@ -593,6 +593,7 @@ public:
             return;
         }
         head();
+        step_family(StepFamily::head_readout, stream_);  // status readback after the head
         if (prefill_.active() && resident_prefill_pinned()) {
             const auto* auxiliary = model_.auxiliary_status();
             if (decode_readback_.reserve(model_.status_capacity() + 1U)) {

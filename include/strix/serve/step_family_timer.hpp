@@ -49,6 +49,7 @@ enum class StepFamily : unsigned {
     moe_plan,       // CSR plan / materialize
     moe_experts,    // gather, gate_up, activation, down, combine
     head,           // final norm and LM head
+    head_readout,   // after the LM head projection: greedy / argmax, status and score readback up to the next stamp
     sampler,        // sampling / greedy decision / acceptance
     drafter,        // drafter forward (all its layers)
     copies,         // eager copies and clears (level 2)
@@ -58,7 +59,7 @@ enum class StepFamily : unsigned {
 inline constexpr unsigned kStepFamilies = static_cast<unsigned>(StepFamily::count);
 inline constexpr std::array<const char*, kStepFamilies> step_family_names{
     "host", "other", "controller", "dense_proj", "attn_prologue", "attn_core", "attn_out", "conv_residual",
-    "moe_route", "moe_plan", "moe_experts", "head", "sampler", "drafter", "copies"};
+    "moe_route", "moe_plan", "moe_experts", "head", "head_readout", "sampler", "drafter", "copies"};
 
 // Device state, 64-bit words: [0] last stamp packed, then ticks, launches and stamps per family, then rounds.
 inline constexpr unsigned kFamilyTicksAt = 1U, kFamilyLaunchesAt = kFamilyTicksAt + kStepFamilies,

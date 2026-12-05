@@ -5,6 +5,7 @@
 #include "strix/serve/prefill_group_rows.hpp"
 #include "strix/serve/startup_phases.hpp"
 #include "core/lowprec_resident_projection.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #include "core/resident_q8_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
 #include "strix/profile/decline.hpp"
@@ -2879,6 +2880,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #else
             project_cuda_cohort_scores(head_input, head_rows, head_scores, true);
 #endif
+            serve::step_family(serve::StepFamily::head_readout, stream_.get());  // head span ends: projection only
             greedy_.enqueue_rows(head_scores, head_rows, kLogitPitch, stream_.get(), !device_only);
         }
         if (prefix && decide_prefix && !resident_sampled)

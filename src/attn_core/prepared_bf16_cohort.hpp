@@ -175,7 +175,7 @@ hipError_t append_prepared_bf16_cohort(unsigned kv_heads, unsigned window, unsig
             const auto status = launch_prepared_lane_attention<PackedPolicy>(args,
                 PreparedBf16CohortLaneTable{pages.selection}, image.count,
                 lane_key_splits(last, window), stream, workspace.data(), row_ws, route,
-                route.enabled && hip_decode_wmma_short(image.first_position, window));
+                route.enabled && hip_decode_wmma_short(image.first_position, window, route.short_keys()));
             if (status != hipSuccess) return status;
             if constexpr (!ProducersCheckBiasAndSinks)
                 return enqueue_validate_prepared_finite(image, heads, kv_heads, dim, relative_extent, failure, stream);

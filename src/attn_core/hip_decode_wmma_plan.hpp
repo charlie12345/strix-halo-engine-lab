@@ -9,8 +9,9 @@ namespace strix::attn_core {
 #if defined(__HIPCC__)
 __host__ __device__
 #endif
-constexpr bool hip_decode_wmma_short(unsigned position, unsigned window) {
-    return position - mask::window_lo(position, window) < attn::HipDecodeWmma::min_decode_keys - 1U;
+constexpr bool hip_decode_wmma_short(unsigned position, unsigned window,
+                                     unsigned min_keys = attn::HipDecodeWmma::min_decode_keys) {
+    return position - mask::window_lo(position, window) < min_keys - 1U;
 }
 
 struct HipDecodeWmmaBatch {
@@ -28,7 +29,7 @@ inline HipDecodeWmmaBatch hip_decode_wmma_batch(attn::HipDecodeWmma wmma, unsign
     for (unsigned first = 0U; first < count;) {
         unsigned rows = 1U;
         while (!wmma.independent_rows && rows < count - first && continues_window(first + rows)) ++rows;
-        if (rows == 1U && hip_decode_wmma_short(position(first), window)) has_short = true;
+        if (rows == 1U && hip_decode_wmma_short(position(first), window, wmma.short_keys())) has_short = true;
         else if (rows > longest) longest = rows;
         first += rows;
     }

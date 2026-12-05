@@ -273,13 +273,18 @@ void test_hip_decode_wmma_policy() {
 void test_wmma_row_schedule_bytes() {
     using strix::attn::HipDecodeWmma;
     using strix::profile::Name;
-    const auto wmma = HipDecodeWmma::resolve(Name::fast, "gfx1151", true, true).for_decode(true);
-    for (const unsigned position : {2046U, 2047U, 2048U, 8191U}) {
+    constexpr auto wmma = HipDecodeWmma::resolve(Name::fast, "gfx1151", true, true).for_decode(true);
+    // Row mode admits one decode row from row_min_decode_keys visible keys; the legacy window mode keeps 2048.
+    static_assert(wmma.short_keys() == HipDecodeWmma::row_min_decode_keys);
+    static_assert(HipDecodeWmma::resolve(Name::fast, "gfx1151", true).short_keys() == HipDecodeWmma::min_decode_keys);
+    static_assert(!wmma.for_window(1U, 511U).enabled && wmma.for_window(1U, 512U).enabled);
+    static_assert(ac::hip_decode_wmma_short(510U, 0U, 512U) && !ac::hip_decode_wmma_short(511U, 0U, 512U));
+    for (const unsigned position : {510U, 511U, 512U, 1023U, 2046U, 2047U, 2048U, 8191U}) {
         const auto schedule = [&](unsigned rows, unsigned at) {
             const auto route = ac::hip_decode_wmma_batch(wmma, rows, 0U,
                 [](unsigned) { return true; }, [&](unsigned row) { return position - at + row; });
             const bool uses_wmma = route.wmma.enabled &&
-                (!route.filter_short || !ac::hip_decode_wmma_short(position, 0U));
+                (!route.filter_short || !ac::hip_decode_wmma_short(position, 0U, route.wmma.short_keys()));
             const unsigned key_waves = !uses_wmma ? 0U :
                 ac::HipDecodeWmmaTile<3U>::uses_two_panels(route.wmma.max_window_rows) ? 2U : 4U;
             return std::array<unsigned, 2>{uses_wmma, key_waves};

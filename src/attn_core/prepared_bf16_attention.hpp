@@ -304,12 +304,13 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         const auto bound = args.window == 0U ? args.cache_slots : std::min(args.window, args.cache_slots);
         const auto visible = device_position ? bound : last - mask::window_lo(last, args.window) + 1U;
         wmma = wmma.for_window(args.rows, visible);
-        // A one-row replay the WMMA route does not admit keeps the incumbent step flash: both derive the split count
-        // small_row_key_splits(position, 1, window) on the device, and the step is faster than the lane flash
-        // (42.5 vs 39.6 us per sliding-window visit, gfx1151 trace 12-05). Multi-row and host-position windows keep lanes.
-        if (!wmma.enabled && device_position && args.rows == 1U) return std::nullopt;
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
+        // A one-row step the WMMA route does not admit keeps the incumbent flash (39.6 vs 42.5 us per sliding-window
+        // visit on the lane flash, gfx1151 trace 12-05) when that flash takes the lane's split count: a replay derives
+        // small_row_key_splits(position, 1, window) on the device; an eager step (host position, the serve decode
+        // outside a graph capture) must have been given exactly the lane's count. Multi-row windows keep lanes.
+        if (!wmma.enabled && args.rows == 1U && (device_position || splits == lane_splits)) return std::nullopt;
         if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))
             return std::nullopt;
         PreparedSequenceLaneTable table{device_position, {}};
@@ -317,7 +318,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         // A request can move between a singleton submission and a cohort.
         // On this trial, both use packed flash below the same live crossover.
         const bool filter_short = wmma.enabled && (device_position ||
-            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window)));
+            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window, wmma.short_keys())));
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
                                                       workspace.data(), lane_ws, wmma, filter_short);
     }
@@ -782,7 +783,7 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
                     using ShortLanes = packed_decode::WmmaShortLanes<Lanes>;
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, ShortLanes>),
                         grid, dim3(packed_decode::threads<Policy>), 0, stream,
-                        base, (ShortLanes{lanes, wmma.independent_rows}), count, workspace, lane_ws);
+                        base, (ShortLanes{lanes, wmma.independent_rows, wmma.short_keys()}), count, workspace, lane_ws);
                     status = hipGetLastError();
                 }
             }

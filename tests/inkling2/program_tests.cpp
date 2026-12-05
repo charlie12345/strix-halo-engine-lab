@@ -245,6 +245,7 @@ tall::NarrowMode fixture_narrow() {
     return mode;
 }
 constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120
+constexpr unsigned kSm120Sms = 188U;  // cudaDevAttrMultiProcessorCount of the RTX PRO 6000 (narrow form: tall::multi_wave)
 
 // R1 grouped projection grid: the incumbent decode body (32 outputs, 128 threads), or the 16-row tall form when the
 // narrow policy takes the launch and the form fits (catalog bind() resolves like grouped_mma::launch).
@@ -252,7 +253,7 @@ exec::Grid r1_projection_grid(const grouped_view::Args& args, bool nvfp4) {
     if (args.schedule == grouped_view::Schedule::automatic &&
         tall::narrow_takes(fixture_narrow(), args.max_tile_rows, args.mean_tile_rows)) {
         tall::FormId id{};
-        if (tall::resolve_narrow(args, nvfp4, kSm120OptinShared, id)) {
+        if (tall::resolve_narrow(args, nvfp4, kSm120OptinShared, id, kSm120Sms)) {
             const auto f = tall::form(id);
             return {{args.outputs / tall::kOutputs, tall::row_slices(f, args.max_tile_rows), args.count},
                     {f.threads(), 1U, 1U}, tall::shared_bytes(f, tall::layout(f, nvfp4), args.inputs, nvfp4)};

@@ -430,7 +430,10 @@ inline void warm_up_batch_runner(MtpBatchRunner& runner, const Options& options)
         std::cerr << serve::startup_warmup_line("strix serve", plan, warm) << std::endl;
         return warm.failure.empty();
     };
-    const auto tile = serve::plan_startup_warmup(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens);
+    // The capability prompt route prefills its routed experts row by row (qwen prompt capability moe=serial-row-loop).
+    const auto tile = capability_prompt_resolved(options)
+        ? serve::plan_startup_warmup_serial_rows(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens)
+        : serve::plan_startup_warmup(serve::startup_warmup_enabled(), runner.tile_rows(), options.context_tokens);
     if (run(tile) && tile.rows && runner.slots() > 1U)
         run(serve::plan_startup_cohort_warmup(serve::startup_cohort_warmup_enabled(), runner.slots(), options.context_tokens));
 }

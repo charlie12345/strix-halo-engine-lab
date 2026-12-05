@@ -93,6 +93,12 @@ int main() {
     const auto ctx = plan_startup_warmup(true, 8192U, 4096U);
     require(ctx.rows == 4094U && ctx.reason == "context", "context-bounded plan keeps prompt + output < context");
     require(plan_startup_warmup(true, 8192U, 8194U).rows == 8192U, "exact fit: 8192 + 1 output < 8194");
+    {   // serial-row prefill routes warm up with a short prompt
+        const auto serial = plan_startup_warmup_serial_rows(true, 8192U, 8192U);
+        require(serial.rows == 32U && serial.reason == "serial-row prefill", "serial-row warm-up is 32 rows");
+        require(plan_startup_warmup_serial_rows(true, 16U, 8192U).rows == 16U, "smaller tile kept");
+        require(plan_startup_warmup_serial_rows(false, 8192U, 8192U).rows == 0U, "off stays off");
+    }
     require(plan_startup_warmup(false, 8192U, 40960U).rows == 0U, "off");
     require(plan_startup_warmup(true, 0U, 40960U).rows == 0U, "no tile");
     require(plan_startup_warmup(true, 8192U, 2U).rows == 0U && plan_startup_warmup(true, 8192U, 0U).rows == 0U, "no room");

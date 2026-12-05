@@ -136,7 +136,6 @@ public:
                   << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
                       formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
                   << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
-                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
         // Only tensors actually bound to the register-B kernel are named (count of bound attention images).
         if (register_b_images != 0U)
             std::cerr << " attention_kernel " << lowprec::w6::kRegisterBIdentity << " bound " << register_b_images;

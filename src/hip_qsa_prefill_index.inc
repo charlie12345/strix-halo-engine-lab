@@ -437,7 +437,7 @@ template <unsigned Rows, unsigned RowsPerWave>
 __global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const float* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim) {
 #pragma clang fp contract(off)
-    constexpr unsigned Heads = 4U, Dim = 128U;
+    constexpr unsigned Heads = qsa_shape::kIndexHeads, Dim = qsa_shape::kIndexHeadDim;
     __shared__ float park[8][RowsPerWave][32][Heads];
     const auto lane = threadIdx.x % 32U, w = threadIdx.x / 32U;
     const auto wave = blockIdx.x * 8U + w;

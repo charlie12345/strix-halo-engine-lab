@@ -20,7 +20,7 @@
 // non-finite value is not zero). Otherwise it runs the separate products. Same bits either way.
 // Stats (fixtures only): counts of fused / separate (row, block tile) iterations and of selection paths.
 namespace qsa_flash {
-constexpr unsigned kHeads = 4U, kDim = 128U;
+constexpr unsigned kHeads = qsa_shape::kIndexHeads, kDim = qsa_shape::kIndexHeadDim; // strix/qsa_shape.hpp
 constexpr unsigned kScoreRows = 16U, kScoreWaves = 8U; // engine geometry: rows per CTA, waves (32-block tiles) per CTA
 // STRIX_QPF2K_SCORE_ROWS=32 / 64 / auto (stage-batch scorer only, unset 16; decoder injects auto): each CTA keeps its wave's 32 keys in
 // registers across 32 / 64 query rows instead of 16. Every score is the same lane's block_score of the same row and key

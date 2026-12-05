@@ -170,7 +170,7 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     const auto& a = tiles[0].row[0];
     const auto& tensors = a.tensors;
     const auto rotary = checked_u32(model.rotary_dim(), "rotary_dim");
-    if (a.index_dim != 128U || model.indexer_n_heads != 4U || rotary / 2U > 64U ||
+    if (!qsa_shape::index_compiled(model.indexer_n_heads, a.index_dim) || rotary / 2U > 64U ||
         rotary > a.index_dim || rotary > a.head_dim)
         return decline();
     const std::array<const TensorPair*, 3> norm_tensors{&tensors.index_q_norm, &tensors.q_norm, &tensors.k_norm};

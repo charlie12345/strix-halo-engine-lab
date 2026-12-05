@@ -215,15 +215,16 @@ void mapping_diagnostics(const std::vector<float>& got, const std::vector<float>
 }
 // Pattern 0 checks widely separated K16 planes; pattern 1 labels every cell in
 // a 16x16 tile uniquely (and uses powers of two for BF16-exact row scaling).
-void mapping_oracle(hipStream_t stream, unsigned pattern) {
-    constexpr unsigned width = 2560U, outputs = 640U;
+// One cell per described model (strix/qsa_shape.hpp): its hidden width and indexer query / key segments.
+void mapping_oracle(hipStream_t stream, unsigned pattern, const strix::qsa_shape::Shape& shape) {
+    const unsigned width = shape.hidden, q = shape.index_q_width(), outputs = q + shape.index_k_width();
     const auto bits = [](int value) {
         const float f = static_cast<float>(value);
         std::uint32_t u = 0U; std::memcpy(&u, &f, sizeof(u));
         return static_cast<std::uint16_t>(u >> 16U);
     };
     std::vector<std::uint16_t> x(Rows * width, 0U), w(outputs * width);
-    constexpr std::array<unsigned, 4> planes{0U, 16U, 1280U, 2544U};
+    const std::array<unsigned, 4> planes{0U, 16U, width / 2U, width - 16U};
     for (unsigned r = 0U; r < Rows; ++r) for (unsigned plane : planes) {
         if (pattern == 0U || plane == planes.back())
             x[r * width + plane + r % 16U] = bits(static_cast<int>(pattern == 0U ? r / 16U + 1U : 1U << (r / 16U)));
@@ -246,12 +247,12 @@ void mapping_oracle(hipStream_t stream, unsigned pattern) {
     Memory dx(x.size() * sizeof(x[0])), dw(w.size() * sizeof(w[0])), out(Rows * outputs * sizeof(float));
     check(hipMemcpyAsync(dx.p, x.data(), x.size() * sizeof(x[0]), hipMemcpyHostToDevice, stream));
     check(hipMemcpyAsync(dw.p, w.data(), w.size() * sizeof(w[0]), hipMemcpyHostToDevice, stream));
-    Views v{}; v.count = 2U; v.first[1] = 512U; v.first[2] = outputs;
-    v.weights[0] = dw.p; v.weights[1] = static_cast<const std::uint16_t*>(dw.p) + 512U * width;
+    Views v{}; v.count = 2U; v.first[1] = q; v.first[2] = outputs;
+    v.weights[0] = dw.p; v.weights[1] = static_cast<const std::uint16_t*>(dw.p) + q * width;
     for (unsigned r = 0U; r < Rows; ++r) {
         v.input[r] = static_cast<const std::uint16_t*>(dx.p) + r * width;
         v.output[0][r] = static_cast<float*>(out.p) + r * outputs;
-        v.output[1][r] = v.output[0][r] + 512U;
+        v.output[1][r] = v.output[0][r] + q;
     }
     std::vector<float> result(Rows * outputs);
     float traced = 0.0F;
@@ -300,7 +301,8 @@ void mapping_oracle(hipStream_t stream, unsigned pattern) {
         if (native && pattern == 0U) require(result[4U] == traced, "traced/production WMMA mismatch");
         mapping_diagnostics(result, expected, Rows, outputs, native ? "wmma" : "exact_batch", pattern);
         std::cout << (native ? "WMMA_MAPPING_EXACT" : "BATCH_MAPPING_EXACT")
-            << " pattern=" << pattern << " rows=64 outputs=640 width=2560" << std::endl;
+            << " pattern=" << pattern << " rows=64 outputs=" << outputs << " width=" << width
+            << " model=" << shape.name << std::endl;
     }
 }
 // Compare the governed production scope against the original inactive dispatcher,
@@ -576,7 +578,8 @@ int main(int argc, char** argv) try {
     require(qpf2k_index_wmma_enabled(), "run with STRIX_PREFILL_EXACT_FP16=0 and STRIX_PREFILL_INDEX_PROJ_WMMA=1 on gfx1151 wave32");
     Stream stream;
     negative_dispatch(stream.value);
-    for (unsigned pattern = 0U; pattern < 2U; ++pattern) mapping_oracle(stream.value, pattern);
+    for (const auto& shape : strix::qsa_shape::kDescribed)
+        for (unsigned pattern = 0U; pattern < 2U; ++pattern) mapping_oracle(stream.value, pattern, shape);
     for (unsigned kind = 0; kind < 4U; ++kind) run(kind, static_cast<unsigned>(n), stream.value);
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }

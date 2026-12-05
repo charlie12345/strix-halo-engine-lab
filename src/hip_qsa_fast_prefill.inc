@@ -21,7 +21,7 @@ namespace qsa_fast {
 typedef _Float16 f16x16 __attribute__((ext_vector_type(16)));
 typedef float f32x8 __attribute__((ext_vector_type(8)));
 typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
-constexpr unsigned kDim = 256U, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
+constexpr unsigned kDim = qsa_shape::kHeadDim, kPitch = kDim + 8U, kChunk = 16U, kRangeBlocks = 8192U, kPartial = kDim + 2U;
 
 template <unsigned Rows> struct Views {
     const float* q_gate[Rows];

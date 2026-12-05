@@ -454,18 +454,24 @@ public:
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
         (void)logical_rows;
-        // TURBO register-B W6: one BF16 activation copy, then each projection kernel (shared input).
+        // TURBO register-B W6: each projection through its register-B image (shared BF16 activation copy per chunk).
         if (std::all_of(images.begin(), images.end(), [&](const Image* image) {
                 return image && image->register_b_ && image->inputs_ == first_image.inputs_ &&
-                    image->register_b_->partial_floats(rows) <= work.partials.span().size();
-            }) && rows <= w6::kMaxRows && rows <= work.activations.span().size() / first_image.inputs_) {
-            if (const auto status = prepare_activations(TensorActivation::bf16, input, rows, first_image.inputs_, work,
-                                                        stream); status != success) return status;
-            for (std::size_t i = 0U; i < images.size(); ++i) {
-                auto* y = projections[i].output + std::size_t{first} * projections[i].outputs;
-                if (const auto status = images[i]->register_b_->project(work.activations.data(), rows, y,
-                        projections[i].outputs, epilogue, 0.0F, work.partials.data(), stream); status != success)
-                    return status;
+                    image->register_b_chunk(work) != 0U;
+            })) {
+            unsigned chunk = w6::kMaxRows;
+            for (const auto* image : images) chunk = std::min(chunk, image->register_b_chunk(work));
+            for (unsigned base = 0U; base < rows; base += chunk) {
+                const unsigned live = std::min(chunk, rows - base);
+                if (const auto status = prepare_activations(TensorActivation::bf16,
+                        input + std::size_t{base} * first_image.inputs_, live, first_image.inputs_, work, stream);
+                    status != success) return status;
+                for (std::size_t i = 0U; i < images.size(); ++i) {
+                    auto* y = projections[i].output + std::size_t{first + base} * projections[i].outputs;
+                    if (const auto status = images[i]->register_b_->project(work.activations.data(), live, y,
+                            projections[i].outputs, epilogue, 0.0F, work.partials.data(), stream); status != success)
+                        return status;
+                }
             }
             return success;
         }
@@ -735,15 +741,28 @@ private:
     bool tiled_w6_{};
     std::unique_ptr<hip_backend::w6_register_b::Image> register_b_;
 
+    // Register-B rows per launch that fit the workspace (activation copy and split partials). Bits do not depend on
+    // the chunking, so any height runs through this path once the image exists.
+    [[nodiscard]] unsigned register_b_chunk(const Workspace& work) const noexcept {
+        unsigned chunk = static_cast<unsigned>(std::min<std::size_t>(w6::kMaxRows, work.activations.span().size() / inputs_));
+        while (chunk != 0U && register_b_->partial_floats(chunk) > work.partials.span().size()) --chunk;
+        return chunk;
+    }
+
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
-        if (!register_b_ || rows > w6::kMaxRows || rows > work.activations.span().size() / inputs_ ||
-            register_b_->partial_floats(rows) > work.partials.span().size())
-            return std::nullopt;
-        if (const auto status = prepare_activations(TensorActivation::bf16, input, rows, inputs_, work, stream);
-            status != success) return status;
-        return register_b_->project(work.activations.data(), rows, output, output_pitch, epilogue, softcap,
-                              work.partials.data(), stream);
+        if (!register_b_) return std::nullopt;
+        const unsigned chunk = register_b_chunk(work);
+        if (chunk == 0U) return std::nullopt;
+        for (unsigned first = 0U; first < rows; first += chunk) {
+            const unsigned live = std::min(chunk, rows - first);
+            if (const auto status = prepare_activations(TensorActivation::bf16, input + std::size_t{first} * inputs_, live,
+                                                        inputs_, work, stream); status != success) return status;
+            if (const auto status = register_b_->project(work.activations.data(), live,
+                    output + std::size_t{first} * output_pitch, output_pitch, epilogue, softcap, work.partials.data(),
+                    stream); status != success) return status;
+        }
+        return success;
     }
 
     void stage_group8(const weight::Slice& source, gpu::Stream stream) {

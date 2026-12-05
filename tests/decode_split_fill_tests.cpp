@@ -129,6 +129,26 @@ int main() {
     for (unsigned first : {0U, 127U, 1000U, 4090U})
         check(dense::sequence_lane_key_splits(first, 6U, 0U, 0U) == dense::lane_key_splits(first + 5U, 0U),
               "sequence fill 0 = incumbent last row", first);
+    // Sequence route guard: one live request only (C1); C8 groups and an unknown count keep the incumbent rule.
+    check(fill::sequence_route_admits(1U), "sequence route: C1 admitted");
+    check(!fill::sequence_route_admits(0U), "sequence route: unknown count refused");
+    check(!fill::sequence_route_admits(2U), "sequence route: C2 refused");
+    check(!fill::sequence_route_admits(8U), "sequence route: C8 groups refused");
+    // Graph replay plan = eager plan: the captured grid (capture-time fill) covers every replayed position, and each
+    // replayed row's split count and partition are the eager one-row plan of its live position.
+    for (unsigned f : {1U, 5U, 10U, 16U}) {
+        const unsigned grid = dense::replay_lane_key_splits(f);
+        for (unsigned window : {0U, 1024U}) {
+            for (unsigned position = 0U; position < 9000U; position += 7U) {
+                const unsigned eager = dense::sequence_lane_key_splits(position, 1U, window, f);
+                check(dense::lane_key_splits(position, window, f) == eager, "replay row splits = eager", position, window, f);
+                check(eager <= grid, "replay grid covers the eager plan", position, window, f);
+                const auto a = dense::decode_key_partition(position, window, f);
+                check(a.splits == eager, "replay partition = eager", position, window, f);
+            }
+        }
+    }
+    check(dense::replay_lane_key_splits(0U) == 1U, "replay off: one split");
     check(dense::lane_split_fill_bound(10U) == 10U, "default slot: identity off");
     dense::configure_fixed_identity_partition();
     check(dense::lane_split_fill_bound(10U) == 0U, "configured fixed identity refuses the fill");

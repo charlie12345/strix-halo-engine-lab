@@ -42,6 +42,11 @@ STRIX_SPLIT_FILL_HD constexpr unsigned position_splits(unsigned tiles, unsigned 
     return splits == 0U ? 1U : splits;
 }
 
+// The sequence and paged-row routes see one request's rows per call: they take the planner only when the step holds
+// exactly one live request (C1). A cohort step (C8) routes its groups through these calls one by one, and a fill
+// planned for one request would over-split each group; such steps keep the incumbent rule. 0 = unknown: refused.
+STRIX_SPLIT_FILL_HD constexpr bool sequence_route_admits(unsigned live_requests) { return live_requests == 1U; }
+
 }  // namespace strix::attn::split_fill
 
 #undef STRIX_SPLIT_FILL_HD

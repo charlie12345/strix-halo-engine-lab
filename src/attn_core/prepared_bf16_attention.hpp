@@ -324,7 +324,7 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
 // a host-position window of generated rows (one request: the C1 verify window or decode row) runs as lanes of the
 // packed decode kernel with split_fill = fill_splits(1, kv_heads, CUs). Each row's flash and combine read the same
 // decode_key_partition(position, window, fill) from the stamped args; the grid depth is the largest row plan. Refused
-// (incumbent route) for device-position steps (the captured grid keeps the incumbent rule), the fixed identity, EXACT,
+// (incumbent route) for a step with other than one live request (C8 groups), the fixed identity, EXACT,
 // a WMMA route, packed decode off, a low-bit paged KV form, more than kKeySplitMaxRows rows, or a workspace that cannot hold every row's plan.
 template <class Policy>
 std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Policy::Args& args,
@@ -334,16 +334,20 @@ std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Polic
     if constexpr (packed_decode::wmma_supported<Policy>) {
         using Shape = typename Policy::Shape;
         if (!packed_hip_decode_attention_enabled()) return std::nullopt;
-        if (device_position || args.fixed_chunk_keys != 0U || args.rows == 0U || args.rows > kKeySplitMaxRows)
+        if (!attn::split_fill::sequence_route_admits(wmma.live_requests) || args.fixed_chunk_keys != 0U ||
+            args.rows == 0U || args.rows > kKeySplitMaxRows || (device_position && args.rows != 1U))
             return std::nullopt;
         const unsigned fill = prepared_lane_split_fill(wmma, 1U, args.kv_heads);
         if (fill == 0U) return std::nullopt;
-        const unsigned lane_splits = sequence_lane_key_splits(args.first_position, args.rows, args.window, fill);
+        // Graph replay: the grid is the capture-time fill; each row's flash and combine read the stamped split_fill
+        // with the live position, the eager plan of that position.
+        const unsigned lane_splits = device_position ? replay_lane_key_splits(fill)
+                                                     : sequence_lane_key_splits(args.first_position, args.rows, args.window, fill);
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         if (lane_splits > 1U && workspace.size() / args.rows < lane_ws) return std::nullopt;
         auto filled = args;
         filled.split_fill = fill;
-        PreparedSequenceLaneTable table{nullptr, {}};
+        PreparedSequenceLaneTable table{device_position, {}};
         if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
         return launch_prepared_lane_attention<Policy>(filled, table, args.rows, lane_splits, stream,
                                                       lane_splits > 1U ? workspace.data() : nullptr, lane_ws,

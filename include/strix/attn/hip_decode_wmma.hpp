@@ -20,6 +20,9 @@ struct HipDecodeWmma {
     // STRIX_HIP_DECODE_SPLIT_FILL (FAST/TURBO, strix/attn/decode_split_fill.hpp): compute units the batch split
     // planner fills; 0 keeps the incumbent per-position split rule. Lane launches that run the WMMA kernels ignore it.
     unsigned split_fill_cus = 0U;
+    // Live requests of the step (set by the forward that owns the cohort; 0 = unknown). The sequence and paged-row
+    // routes take the split planner only for one live request (split_fill::sequence_route_admits).
+    unsigned live_requests = 0U;
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial,
                                                           bool row_schedule = false) {
@@ -32,7 +35,7 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
-        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus};
+        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests};
     }
 
     [[nodiscard]] constexpr const char* active_identity() const {

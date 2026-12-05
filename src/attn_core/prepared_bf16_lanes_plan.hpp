@@ -66,6 +66,11 @@ inline unsigned sequence_lane_key_splits(unsigned first_position, unsigned rows,
     return splits;
 }
 
+// Grid depth of a captured device-position step (graph replay) under the batch split planner: the fill itself, a
+// capture-time constant (requests, KV heads, CUs). Each replayed row reads its live position and takes
+// lane_key_splits(position, window, fill) <= fill, the eager plan of that position; blocks above it exit.
+inline unsigned replay_lane_key_splits(unsigned fill) { return fill == 0U ? 1U : fill; }
+
 // Grid depth of one launch: the largest lane split count (lanes above their own count exit).
 inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window, unsigned fill = 0U) {
     unsigned splits = 1U;

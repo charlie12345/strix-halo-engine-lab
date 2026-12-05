@@ -69,7 +69,7 @@ public:
         if (dflash_ && dflash_->round_reused_drafts() != 0U)
             std::fprintf(stderr, "%s speculative round reused_drafts=%llu\n", Binding::model.data(),
                          static_cast<unsigned long long>(dflash_->round_reused_drafts()));
-        resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+        resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : dflash_ && !dflash_->failed() ? "dflash" : "dspark");
     }
 
     // Every healthy model drafter is offered alongside the lookup arm.

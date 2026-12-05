@@ -692,6 +692,13 @@ public:
         if (policy.enabled() && sampler && room <= 1U) return {};
         if (policy.enabled() && sidecar && sidecar->failed()) sidecar = nullptr;
         const auto kind = policy.arm(first, block != nullptr, sidecar != nullptr);
+        if (policy.enabled() && kind != last_draft_arm_) {
+            last_draft_arm_ = kind;
+            static const bool trace = envcfg::flag("STRIX_SERVE_BLOCK_VERIFY_TRACE", false, EnvFlagMatch::exact);
+            if (trace)
+                std::fprintf(stderr, "strix-adaptive-draft/v1 position=%u selected=%s\n", first,
+                    kind == DraftArmKind::block ? "block" : kind == DraftArmKind::sidecar ? "sidecar" : "off");
+        }
         if (kind == DraftArmKind::block)
             return step(target, *block, anchor, first, room, stops, sampler, served_block);
         if (kind == DraftArmKind::sidecar)
@@ -903,6 +910,7 @@ public:
     }
 
 private:
+    DraftArmKind last_draft_arm_ = DraftArmKind::other;
     using Output = exec::ResidentDraftVerifyOutput;
 
     static void count_decisions(TokenSampler& sampler, const exec::ResidentDraftVerifyOutput& reply) {

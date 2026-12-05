@@ -119,7 +119,7 @@ public:
         config.arbiter.windows = {1, 2, 4, 8};  // engine windows: the width check reads the widest, not the count
         if (offer_arms) {
             config.copy = false;
-            config.fixed_chain_ms.assign(7U, 0.1);
+            config.chain_seed_flush_ms = config.chain_seed_step_ms = 0.1;
         }
         if (!cost_device.empty()) config.clock_ms = [] { return virtual_ms += 1.0; };
     }

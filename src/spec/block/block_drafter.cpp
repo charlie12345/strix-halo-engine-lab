@@ -48,6 +48,7 @@ double BlockDrafter::now_ms() const { return config_.clock_ms(); }
 void BlockDrafter::set_row_rule(const RowRule& rule) {
     if (sampled_ != rule.sampled()) {
         arbiter_.reset_observations();  // keeps the verify seed table: the observations are what the rule owns
+        adaptive_acceptance_ = {};
         ext_ = {};
         sib_q_ = {};
         gap_q_ = {};

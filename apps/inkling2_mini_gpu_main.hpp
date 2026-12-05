@@ -306,7 +306,7 @@ public:
     ~DeviceCliDecoder() override {
         if (decoder_.window_programs())
             std::cerr << "inkling2 verify window programs captured " << decoder_.window_program_captures() << '\n';
-        resident_owner_.report(can_resident_dflash() ? "dflash" : "dspark");
+        resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : can_resident_dflash() ? "dflash" : "dspark");
         dump_taps();
     }
     DeviceCliDecoder(const DeviceCliDecoder&) = delete;

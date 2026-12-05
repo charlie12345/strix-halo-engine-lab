@@ -4980,14 +4980,14 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             const auto blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
             const dim3 grid(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles);
             // prepare_hyper_mix admits a Q8_0 injection only with config.q8_injection and without split-K/next-tile.
-            if (inject && p.inject_manifest->ggml_type == 8U)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows, 8U>),
+            const auto launch = [&]<std::uint32_t InjectKind>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                    HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows, InjectKind>),
                     grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
                     reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
-            else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows>),
-                    grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
-                    reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
+            };
+            if (inject && p.inject_manifest->ggml_type == 8U) launch.template operator()<8U>();
+            else launch.template operator()<0U>();
         }
         check_hip(hipGetLastError(), "known-window HC rows projection launch");
         if (config.lane_chain_output) {

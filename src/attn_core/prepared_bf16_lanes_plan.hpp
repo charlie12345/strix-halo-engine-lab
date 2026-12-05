@@ -56,6 +56,16 @@ inline unsigned lane_key_splits(unsigned position, unsigned window, unsigned fil
     return decode_key_partition(position, window, fill).splits;
 }
 
+// Grid depth of a sequence window of `rows` consecutive positions under the batch split planner (0 = incumbent).
+inline unsigned sequence_lane_key_splits(unsigned first_position, unsigned rows, unsigned window, unsigned fill) {
+    unsigned splits = 1U;
+    for (unsigned row = 0U; row < rows; ++row) {
+        const unsigned s = lane_key_splits(first_position + row, window, fill);
+        splits = s > splits ? s : splits;
+    }
+    return splits;
+}
+
 // Grid depth of one launch: the largest lane split count (lanes above their own count exit).
 inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window, unsigned fill = 0U) {
     unsigned splits = 1U;

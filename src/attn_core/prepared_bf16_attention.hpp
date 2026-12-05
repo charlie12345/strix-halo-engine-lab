@@ -320,6 +320,38 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
     return std::nullopt;
 }
 
+// Batch split planner on the sequence and paged-row routes (STRIX_HIP_DECODE_SPLIT_FILL, FAST/TURBO, default off):
+// a host-position window of generated rows (one request: the C1 verify window or decode row) runs as lanes of the
+// packed decode kernel with split_fill = fill_splits(1, kv_heads, CUs). Each row's flash and combine read the same
+// decode_key_partition(position, window, fill) from the stamped args; the grid depth is the largest row plan. Refused
+// (incumbent route) for device-position steps (the captured grid keeps the incumbent rule), the fixed identity, EXACT,
+// a WMMA route, packed decode off, a low-bit paged KV form, more than kKeySplitMaxRows rows, or a workspace that cannot hold every row's plan.
+template <class Policy>
+std::optional<hipError_t> try_launch_prepared_sequence_fill(const typename Policy::Args& args,
+    const std::uint32_t* device_position, hipStream_t stream, std::span<float> workspace, attn::HipDecodeWmma wmma) {
+    // The KV forms the sequence WMMA route already instantiates (BF16, token-scaled INT8): no new lane kernels, so the
+    // low-bit paged fallback flash_lanes (spilling when packed decode is off) is not added for this table.
+    if constexpr (packed_decode::wmma_supported<Policy>) {
+        using Shape = typename Policy::Shape;
+        if (!packed_hip_decode_attention_enabled()) return std::nullopt;
+        if (device_position || args.fixed_chunk_keys != 0U || args.rows == 0U || args.rows > kKeySplitMaxRows)
+            return std::nullopt;
+        const unsigned fill = prepared_lane_split_fill(wmma, 1U, args.kv_heads);
+        if (fill == 0U) return std::nullopt;
+        const unsigned lane_splits = sequence_lane_key_splits(args.first_position, args.rows, args.window, fill);
+        const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
+        if (lane_splits > 1U && workspace.size() / args.rows < lane_ws) return std::nullopt;
+        auto filled = args;
+        filled.split_fill = fill;
+        PreparedSequenceLaneTable table{nullptr, {}};
+        if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
+        return launch_prepared_lane_attention<Policy>(filled, table, args.rows, lane_splits, stream,
+                                                      lane_splits > 1U ? workspace.data() : nullptr, lane_ws,
+                                                      attn::HipDecodeWmma{}, false);
+    }
+    return std::nullopt;
+}
+
 // Fixed identity (attention-partition-fixed/v2): a window of generated rows (or a device-position step) runs as
 // lanes of the packed decode kernel (or flash_lanes when packed decode is off), WMMA off, each row with its own-row
 // decode_key_partition and the ascending combine: the form the decode lanes, the step lanes and the cohort launcher
@@ -381,6 +413,8 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                 attention, max_splits, device_position, stream, workspace)) return *fixed_status;
         if (const auto wmma_status = try_launch_prepared_sequence_wmma<Policy>(
                 attention, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
+        if (const auto fill_status = try_launch_prepared_sequence_fill<Policy>(
+                attention, device_position, stream, workspace, wmma)) return *fill_status;
         return device_position
             ? launch<Step, true>({attention, device_position}, heads, stream, workspace.data(), max_splits)
             : launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
@@ -562,6 +596,8 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
                     args, max_splits, device_position, stream, workspace)) return *fixed_status;
             if (const auto wmma_status = try_launch_prepared_sequence_wmma<Policy>(
                     args, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
+            if (const auto fill_status = try_launch_prepared_sequence_fill<Policy>(
+                    args, device_position, stream, workspace, wmma)) return *fill_status;
             const auto dense = [&] {
                 if constexpr (!DenseProjectedBias<Base>) {
                     if (device_position) {

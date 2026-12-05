@@ -122,6 +122,13 @@ int main() {
                   "fixed identity: own-row splits", position, window);
         }
     }
+    // Sequence route (C1 verify window): grid depth = max row plan, each row capped by its own tiles; fill 0 = incumbent.
+    check(dense::sequence_lane_key_splits(4090U, 6U, 0U, 10U) == 10U, "C1 verify 6 rows at 4K: 10");
+    check(dense::sequence_lane_key_splits(60U, 6U, 0U, 10U) == 5U, "C1 verify short prefix: tiles of last row");
+    check(dense::sequence_lane_key_splits(4090U, 6U, 1024U, 10U) == 10U, "C1 verify local layer: 10");
+    for (unsigned first : {0U, 127U, 1000U, 4090U})
+        check(dense::sequence_lane_key_splits(first, 6U, 0U, 0U) == dense::lane_key_splits(first + 5U, 0U),
+              "sequence fill 0 = incumbent last row", first);
     check(dense::lane_split_fill_bound(10U) == 10U, "default slot: identity off");
     dense::configure_fixed_identity_partition();
     check(dense::lane_split_fill_bound(10U) == 0U, "configured fixed identity refuses the fill");

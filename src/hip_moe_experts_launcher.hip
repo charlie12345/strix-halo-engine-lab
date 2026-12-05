@@ -1123,10 +1123,9 @@ void launch_typed(
 //  - Pair order inside an expert's list is atomics order; it selects threads only, never an operand order.
 // Invalid routes or nonfinite route weights set the status word and every later kernel stands down (serial: the same
 // word per call); the caller throws after its drain.
-// TEST-ONLY below up to exact_grouped_workspace_bytes' users: exact_grouped_projection_kernel, exact_grouped_merge_kernel,
-// exact_grouped_project and enqueue_exact_grouped_moe are reached only from moe_exact_grouped_selftest (the q4pf-P1
-// reference of the grouped arithmetic). Production window rows use exact_grouped_lists, exact_grouped_activation_kernel
-// exact_rows_gate_up_kernel and the serial wave_rows_down_accumulate_kernel<1>.
+// Known-window exact rows: layers on the moe-wave-rows chain use exact_grouped_lists, exact_grouped_activation_kernel,
+// exact_rows_gate_up_kernel and the serial wave_rows_down_accumulate_kernel<1>; layers on this serial chain (every
+// kind of weight_kind) run enqueue_exact_grouped_moe over the window or, on the prompt route, over the full-T step.
 constexpr std::uint32_t kExactOut = 4U, kExactPairs = 4U, kExactWaves = 4U;
 
 // Element address of (row r, slot s): base + r * row + s * slot. Rows and per-pair slots of the serial owners are
@@ -1142,7 +1141,8 @@ struct ExactAddr {
 
 std::uint64_t exact_grouped_workspace_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& c) {
     const std::uint64_t pairs = static_cast<std::uint64_t>(rows) * c.top_k;
-    return 4ULL * (2ULL * c.expert_count + 4ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
+    // status 4, counts E, cursor E, offsets E + 1, pairs P, slots P x 2I, dots P x H (enqueue_exact_grouped_moe).
+    return 4ULL * (3ULL * c.expert_count + 5ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
 }
 
 // Count, scan and fill the per-expert (row, slot) lists of `count` rows; status must be cleared with counts.
@@ -1172,18 +1172,23 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
     case WeightKind::q5_1: STRIX_EXACT_CASE(q5_1); break;
     case WeightKind::q4_k: STRIX_EXACT_CASE(q4_k); break;
     case WeightKind::q5_k: STRIX_EXACT_CASE(q5_k); break;
-    default: throw std::invalid_argument("exact grouped routed experts: weight format outside the trait");
+#define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_EXACT_CASE(k); break;
+    STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
+#undef STRIX_GGML_KIND_CASE
     }
 #undef STRIX_EXACT_CASE
     check_hip(hipGetLastError(), "exact grouped projection");
 }
 
-// TEST-ONLY: whole grouped chain (gate/up, activation, down and merge all grouped; moe_exact_grouped_selftest only).
+// Whole grouped chain of `count` rows (gate/up, activation, down and merge all grouped): the serial chain's values
+// (known-window exact rows on the serial chain, exact_serial_rows_enqueue, and moe_exact_grouped_selftest). The status
+// word is sticky across consecutive row chunks: only the first chunk clears it with the counts.
 template <typename Storage>
 void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32_t count,
     ExactAddr<const Storage> inputs, ExactAddr<const std::uint32_t> routes, ExactAddr<const float> route_weights,
     ExactAddr<Storage> outputs, WeightKind gate_kind, const void* gate, WeightKind up_kind, const void* up, bool fused,
-    WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream) {
+    WeightKind down_kind, const void* down, void* workspace, std::uint64_t workspace_bytes, hipStream_t stream,
+    bool clear_status = true) {
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
     if (H % kExactOut || I % kExactOut || (2U * I) % kExactOut || count == 0U || workspace_bytes < exact_grouped_workspace_bytes(count, c))
         throw std::invalid_argument("exact grouped routed experts: geometry or workspace");
@@ -1195,7 +1200,8 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     auto* pairs = offsets + E + 1U;      // P
     auto* slots = reinterpret_cast<float*>(pairs + P);   // P x [gate | up]
     auto* dots = slots + static_cast<std::uint64_t>(P) * 2U * I;  // P x H
-    check_hip(hipMemsetAsync(status, 0, (4U + E) * sizeof(std::uint32_t), stream), "exact grouped clear");
+    check_hip(clear_status ? hipMemsetAsync(status, 0, (4U + E) * sizeof(std::uint32_t), stream) :
+        hipMemsetAsync(counts, 0, E * sizeof(std::uint32_t), stream), "exact grouped clear");
     exact_grouped_lists(count, K, E, routes, route_weights, status, counts, cursor, offsets, pairs, stream);
     const ExactAddr<float> slot_addr{slots, 2ULL * I * K, 2ULL * I};
     if (fused) exact_grouped_project<Storage>(gate_kind, inputs, K, E, gate, H, 2U * I, offsets, pairs, slot_addr, 0U, status, stream);
@@ -3406,17 +3412,26 @@ struct ExactKnownRows {
     const void* gate = nullptr; const void* up = nullptr; const void* down = nullptr;
     q51_known_rows::ExactUnionLayout layout{};
     std::uintptr_t arena = 0;
+    // Chain of the layer: moe-wave-rows (wave) or block GEMV (q4pf-P1 grouped in `serial`, else `rows` one by one).
+    bool wave = true;
+    MoeExactSerialScratch serial{};
+    std::vector<PreparedMoeExperts> rows;
 };
+template <typename T>
+ExactAddr<T> exact_rows_from(ExactAddr<T> a, std::uint32_t first) { return {a.base + first * a.row, a.row, a.slot}; }
 bool exact_rows_down_kind(WeightKind k) noexcept {
     return k == WeightKind::q5_k || k == WeightKind::q5_1 || k == WeightKind::q8_0;  // the serial wave-rows down set
 }
+// prefill: all T rows of a full-T step (block-GEMV chain only); the union workspace stays the 8-row tile's.
 ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext> rows,
-    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra) {
-    if ((rows.size() != 2U && rows.size() != 4U && rows.size() != 8U) || known_window_cohort_active())
-        throw std::invalid_argument("known-window exact routed rows require one R2/R4/R8 window (no cohort union)");
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& extra, MoeExactSerialScratch serial,
+    bool prefill) {
+    if (prefill ? rows.size() < 8U || rows.size() % 8U || rows.size() > q51_known_rows::prefill_max_rows :
+        (rows.size() != 2U && rows.size() != 4U && rows.size() != 8U) || known_window_cohort_active())
+        throw std::invalid_argument("known-window exact routed rows require one R2/R4/R8 window (no cohort union) or a full-T step");
     validate_config(config);
     if (!moe_exact_window_rows_profile(config) || config.hidden_size % kExactOut || config.intermediate_size % kExactOut)
-        throw std::invalid_argument("known-window exact routed rows require the BF16 moe-wave-rows D1 configuration without A8");
+        throw std::invalid_argument("known-window exact routed rows require the BF16 D1 configuration without A8");
     const auto count = static_cast<std::uint32_t>(rows.size());
     const auto* scope = current_hip_launch_context();
     if (!scope || scope->graph_capture || !scope->stream || scope->stream == hipStreamLegacy ||
@@ -3426,15 +3441,17 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
     if (!first.execution_identity || !first.kernel_id || !first.resources || !first.resources->scratch || !first.arena ||
         *first.kernel_id != kernel_id(ExecutionBindingRequest{}, config))
         throw std::invalid_argument("known-window exact routed rows selected serial kernel differs");
-    const auto required = q51_known_rows::required_scratch_bytes(count, config.expert_count, config.top_k);
+    const auto summary_rows = std::min<std::uint32_t>(count, 8U);
+    const auto required = q51_known_rows::required_scratch_bytes(summary_rows, config.expert_count, config.top_k);
     ExactKnownRows out;
-    out.layout = q51_known_rows::exact_union_layout(count, config.expert_count, config.top_k);
+    out.layout = q51_known_rows::exact_union_layout(summary_rows, config.expert_count, config.top_k);
     if (!extra.owner || extra.memory.execution_identity != first.execution_identity || !extra.memory.allocation_generation ||
         !extra.memory.arena_base || extra.memory.arena_base % 256U || extra.memory.arena_bytes != required ||
         out.layout.bytes > required)
         throw std::invalid_argument("known-window exact routed rows workspace owner identity/extent differs");
     out.arena = extra.memory.arena_base;
-    std::array<PreparedMoeExperts, 8> p{};
+    auto& p = out.rows;
+    p.resize(count);
     for (std::uint32_t r = 0; r < count; ++r) {
         const auto& row = rows[r];
         if (row.op != SerialOp::moe_experts || row.layer != first.layer || row.kernel_id != first.kernel_id ||
@@ -3445,9 +3462,15 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
         validate_execution_memory_binding(row.execution_identity, *row.arena, *row.resources->scratch);
         p[r] = prepare_moe_experts(row, const_cast<HipMoeExpertsLauncherConfig*>(&config));
         const auto& t = p[r].tensors;
-        if (t.fused_gate_up || t.gate.manifest->ggml_type != t.up.manifest->ggml_type ||
-            t.gate.runtime->address != p[0].tensors.gate.runtime->address || t.up.runtime->address != p[0].tensors.up.runtime->address ||
-            t.down.runtime->address != p[0].tensors.down.runtime->address ||
+        // The layer's chain is launch_typed's: moe-wave-rows when configured and its kinds admit the layer.
+        if (r == 0U) out.wave = config.wave_rows && !t.fused_gate_up &&
+            wave_rows_kinds(t.gate.manifest->ggml_type, t.up.manifest->ggml_type, t.down.manifest->ggml_type);
+        if (t.fused_gate_up || t.gate.runtime->address != p[0].tensors.gate.runtime->address ||
+            t.up.runtime->address != p[0].tensors.up.runtime->address ||
+            t.down.runtime->address != p[0].tensors.down.runtime->address)
+            throw std::invalid_argument("known-window exact routed rows require separate gate/up of one layer");
+        if (!out.wave) continue;
+        if (prefill || t.gate.manifest->ggml_type != t.up.manifest->ggml_type ||
             !exact_rows_down_kind(weight_kind(t.down.manifest->ggml_type)) ||
             (t.gate.manifest->ggml_type != 12U && t.gate.manifest->ggml_type != 13U && t.gate.manifest->ggml_type != 8U) ||
             p[r].temporary.bytes < wave_rows_slots_offset(config.intermediate_size, config.hidden_size) +
@@ -3470,8 +3493,16 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
     const auto rw = stripe([](const PreparedMoeExperts& x) { return x.route_weights; }, 4U);
     const auto o = stripe([](const PreparedMoeExperts& x) { return x.output; }, 2U);
     const auto tmp = stripe([](const PreparedMoeExperts& x) { return x.temporary; }, 4U);
-    // Writes (outputs, temporaries, the union workspace) never alias each other or the reads.
+    // Block-GEMV chain: the grouped chain needs the owner's serial scratch for one chunk (a full-T step always).
+    if (!out.wave && (serial.base || prefill)) {
+        if (!serial.base || serial.base % 256U || serial.bytes < moe_exact_serial_scratch_bytes(count, config) ||
+            serial.bytes > std::numeric_limits<std::uintptr_t>::max() - serial.base)
+            throw std::invalid_argument("known-window exact routed rows serial scratch is missing or too small");
+        out.serial = serial;
+    }
+    // Writes (outputs, temporaries, the union workspace, the serial scratch) never alias each other or the reads.
     std::vector<std::pair<std::uintptr_t, std::uint64_t>> writes{{extra.memory.arena_base, extra.memory.arena_bytes}}, reads;
+    if (out.serial.base) writes.push_back({out.serial.base, out.serial.bytes});
     for (std::uint32_t r = 0; r < count; ++r) {
         writes.push_back({p[r].output.address, p[r].output.bytes});
         writes.push_back({p[r].temporary.address, p[r].temporary.bytes});
@@ -3479,10 +3510,16 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
         reads.push_back({p[r].route_indices.address, p[r].route_indices.bytes});
         reads.push_back({p[r].route_weights.address, p[r].route_weights.bytes});
     }
-    const auto overlap = [](auto a, auto b) { return a.first < b.first + b.second && b.first < a.first + a.second; };
-    for (std::size_t w = 0; w < writes.size(); ++w) {
-        for (const auto& rd : reads) if (overlap(writes[w], rd)) throw std::invalid_argument("known-window exact routed rows write aliases a read");
-        for (std::size_t v = 0; v < w; ++v) if (overlap(writes[w], writes[v])) throw std::invalid_argument("known-window exact routed rows writes alias");
+    // Sorted sweep (a full-T step has thousands of views): writes pairwise disjoint, then each read against its
+    // neighbours among the sorted disjoint writes.
+    std::sort(writes.begin(), writes.end());
+    for (std::size_t w = 1; w < writes.size(); ++w)
+        if (writes[w].first < writes[w - 1U].first + writes[w - 1U].second)
+            throw std::invalid_argument("known-window exact routed rows writes alias");
+    for (const auto& rd : reads) {
+        auto it = std::lower_bound(writes.begin(), writes.end(), std::pair<std::uintptr_t, std::uint64_t>{rd.first + rd.second, 0U});
+        if (it != writes.begin() && std::prev(it)->first + std::prev(it)->second > rd.first)
+            throw std::invalid_argument("known-window exact routed rows write aliases a read");
     }
     const auto& t = p[0].tensors;
     out.hidden = {reinterpret_cast<const std::uint16_t*>(h.first), h.second, 0U};
@@ -3500,10 +3537,53 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
     return out;
 }
 #include "moe_core/hip_moe_exact_rows.inc"
+// Block-GEMV chain (q4pf-moe): the completion Summary of the last min(count, 8) rows (the 8-row tile's record) in the
+// union workspace, then the rows' serial values: the q4pf-P1 grouped chain chunk by chunk in the serial scratch, or
+// launch_typed row by row (the serial launcher's own function) without one. Inactive rows get a zero routed output.
+void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows& x, std::uint32_t count,
+    std::uint32_t active) {
+    const auto stream = hip_execution_stream();
+    check_hip(hipPeekAtLastError(), "known-window exact routed rows stale error");
+    const std::uint32_t E = config.expert_count, K = config.top_k, H = config.hidden_size;
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
+    auto* status = at(x.layout.status);
+    auto* counts = at(x.layout.counts);
+    const std::uint32_t summary_first = count > 8U ? count - 8U : 0U;
+    const std::uint32_t summary_active = count > 8U ? 8U : active;
+    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "known-window exact routed rows clear");
+    exact_grouped_lists(summary_active, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
+        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
+        E, K, count - summary_first, summary_active, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
+    check_hip(hipGetLastError(), "known-window exact routed rows summary");
+    if (x.serial.base) {
+        auto* scratch = reinterpret_cast<void*>(x.serial.base);
+        for (std::uint32_t first = 0; first < active; first += moe_exact_serial_chunk_rows)
+            enqueue_exact_grouped_moe<std::uint16_t>(config, std::min(moe_exact_serial_chunk_rows, active - first),
+                exact_rows_from(x.hidden, first), exact_rows_from(x.routes, first), exact_rows_from(x.weights, first),
+                exact_rows_from(x.output, first), x.gate_kind, x.gate, x.up_kind, x.up, false, x.down_kind, x.down,
+                scratch, x.serial.bytes, stream, first == 0U);
+        enqueue_deferred_moe_status(static_cast<const std::uint32_t*>(scratch), DeferredMoeDomain::legacy);
+    } else {
+        for (std::uint32_t r = 0; r < active; ++r) {
+            const auto& row = x.rows[r];
+            launch_typed<std::uint16_t>(config, row.hidden, row.route_indices, row.route_weights, row.output, row.temporary,
+                row.tensors);
+        }
+    }
+    if (active < count) {
+        STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_commit_kernel, dim3((H + kThreads - 1U) / kThreads, count - active), dim3(kThreads),
+            0, stream, ExactAddr<const float>{x.accumulation.base, x.accumulation.row, 0U}, exact_rows_from(x.output, active), H,
+            0U, status);
+        check_hip(hipGetLastError(), "known-window exact routed rows inactive commit");
+    }
+    enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+}
 void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const ExactKnownRows& x, std::uint32_t count,
     std::uint32_t active) {
     if (!active) active = count;
     if (active > count) throw std::invalid_argument("known-window routed rows active count exceeds the window");
+    if (!x.wave) { exact_serial_rows_enqueue(config, x, count, active); return; }
     const auto stream = hip_execution_stream();
     check_hip(hipPeekAtLastError(), "known-window exact routed rows stale error");
     const std::uint32_t H = config.hidden_size, I = config.intermediate_size, E = config.expert_count, K = config.top_k;
@@ -3554,9 +3634,22 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 }
 } // namespace
 
+std::uint64_t moe_exact_serial_scratch_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& config) {
+    if (!rows) throw std::invalid_argument("exact serial scratch needs at least one row");
+    return exact_grouped_workspace_bytes(std::min(rows, moe_exact_serial_chunk_rows), config);
+}
+void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
+    (void)prepare_exact_known_rows(rows, config, window, serial, true);
+}
+void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
+    const auto count = static_cast<std::uint32_t>(rows.size());
+    exact_known_rows_enqueue(config, prepare_exact_known_rows(rows, config, window, serial, true), count, 0U);
+}
 void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
-    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace) {
-    if (moe_exact_window_rows_profile(config)) { (void)prepare_exact_known_rows(rows,config,workspace); return; }
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, MoeExactSerialScratch serial) {
+    if (moe_exact_window_rows_profile(config)) { (void)prepare_exact_known_rows(rows,config,workspace,serial,false); return; }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
     (void)prepare_known_moe_rows(rows,config,workspace);
 #else
@@ -3565,9 +3658,11 @@ void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchCo
 #endif
 }
 void moe_experts_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
-    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, std::uint32_t active_rows) {
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, std::uint32_t active_rows,
+    MoeExactSerialScratch serial) {
     if (moe_exact_window_rows_profile(config)) {
-        exact_known_rows_enqueue(config,prepare_exact_known_rows(rows,config,workspace),static_cast<std::uint32_t>(rows.size()),active_rows);
+        exact_known_rows_enqueue(config,prepare_exact_known_rows(rows,config,workspace,serial,false),
+            static_cast<std::uint32_t>(rows.size()),active_rows);
         return;
     }
 #ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
@@ -3744,8 +3839,8 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     HipMoeExpertsLauncherConfig c{};
     c.hidden_size = 2048U; c.intermediate_size = 512U; c.expert_count = 256U; c.top_k = 8U;
     const std::uint32_t H = c.hidden_size, I = c.intermediate_size, E = c.expert_count, K = c.top_k;
-    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U))
-        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12 or 13");
+    if (rows == 0U || rows > 8192U || (down_ggml_type != 12U && down_ggml_type != 13U && down_ggml_type != 14U))
+        throw std::invalid_argument("exact grouped self-test: rows 1..8192, down type 12, 13 or 14");
     std::uint64_t state = 0x2545f4914f6cdd1dULL ^ (static_cast<std::uint64_t>(seed) << 21U) ^ rows;
     const auto next = [&] { state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U; return state; };
     const auto kblocks = [&](std::uint64_t blocks, std::uint32_t block_bytes) {
@@ -3759,7 +3854,14 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     };
     const auto gate = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
     const auto up = kblocks(static_cast<std::uint64_t>(E) * I * (H / 256U), sizeof(Q4KBlock));
-    const auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U), down_ggml_type == 12U ? sizeof(Q4KBlock) : sizeof(Q5KBlock));
+    constexpr std::uint32_t q6k_block = 210U;  // ql[128] qh[64] scales[16] d (FP16 at byte 208)
+    auto down = kblocks(static_cast<std::uint64_t>(E) * H * (I / 256U),
+        down_ggml_type == 12U ? sizeof(Q4KBlock) : down_ggml_type == 13U ? sizeof(Q5KBlock) : q6k_block);
+    if (down_ggml_type == 14U)
+        for (std::size_t i = 0; i < down.size(); i += q6k_block) {
+            const auto d = static_cast<std::uint16_t>(0x1400U + next() % 0xc00U);
+            std::memcpy(&down[i + 208U], &d, 2);
+        }
     std::vector<std::uint16_t> input(static_cast<std::size_t>(rows) * H);
     for (auto& x : input) {
         const float v = static_cast<float>(static_cast<double>(next() >> 40U) / 16777216.0 * 6.0 - 3.0);
@@ -3787,13 +3889,13 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
     check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
     auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
-    const auto ws_bytes = exact_grouped_workspace_bytes(rows, c);
+    const auto ws_bytes = moe_exact_serial_scratch_bytes(rows, c);  // one chunk, as the full-T prompt step
     void* grouped_ws = upload(nullptr, ws_bytes);
     hipEvent_t ev[3];
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
     // Serial: launch_typed's sequence per row (separate gate/up), the kernels and grids of the row loop.
     check_hip(hipEventRecord(ev[0], nullptr), "self-test event");
-    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : WeightKind::q5_k;
+    const auto down_kind = down_ggml_type == 12U ? WeightKind::q4_k : down_ggml_type == 13U ? WeightKind::q5_k : WeightKind::q6_k;
     for (std::uint32_t r = 0; r < rows; ++r) {
         auto* acc = serial_ws + 2U * I; auto* status = reinterpret_cast<std::uint32_t*>(acc + H);
         check_hip(hipMemsetAsync(acc, 0, H * 4U + 4U, nullptr), "self-test clear");
@@ -3808,6 +3910,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
             if (down_kind == WeightKind::q4_k)
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q4_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
+            else if (down_kind == WeightKind::q6_k)
+                STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q6_k>), dim3(H), dim3(kThreads), 0, nullptr,
+                    serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
             else
                 STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(selected_down_accumulate_kernel<float, WeightKind::q5_k>), dim3(H), dim3(kThreads), 0, nullptr,
                     serial_ws, droute + r * K, dweight + r * K, s, dd, I, H, E, acc, status);
@@ -3817,8 +3922,12 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
-    enqueue_exact_grouped_moe<std::uint16_t>(c, rows, {din, H, 0}, {droute, K, 1}, {dweight, K, 1}, {grouped_out, H, 0}, WeightKind::q4_k, dg, WeightKind::q4_k, du, false,
-        down_kind, dd, grouped_ws, ws_bytes, nullptr);
+    // Grouped: chunk after chunk of moe_exact_serial_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
+    for (std::uint32_t first = 0; first < rows; first += moe_exact_serial_chunk_rows)
+        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_exact_serial_chunk_rows, rows - first),
+            {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
+            {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
+            WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);
     check_hip(hipEventRecord(ev[2], nullptr), "self-test event");
     check_hip(hipDeviceSynchronize(), "self-test sync");
     float serial_ms = 0.0F, grouped_ms = 0.0F;

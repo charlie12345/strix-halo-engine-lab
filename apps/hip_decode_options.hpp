@@ -398,6 +398,10 @@ struct Options {
     // Set by resolve_capability_profile: the prompt capability admitted this file (switch on), and the two EXACT
     // prompt-organization items the decode capability admitted (wave8 LM head pair, wave8 QSA output).
     bool prompt_rows_admitted = false;
+    // STRIX_QWEN_PROMPT_GROUPED_MOE (read once by parse_options; default on) and its resolution on the EXACT capability
+    // profile (no A8 arithmetic): the prompt route plans the routed experts as the exact known-window union.
+    bool prompt_grouped_moe_request = true;
+    bool prompt_grouped_moe = false;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -1624,8 +1628,11 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
         return;
     }
     if (options.prompt_lookup) throw std::invalid_argument("known prefix and prompt lookup are separate request routes");
-    if (options.known_prefix_expert_union && (!options.q4k_a8g32_gate_up || !options.grouped_exact_q51_down ||
-        !options.q51_slot_parallel_down || !options.deferred_moe_status))
+    // Without any A8 / Q5_1 arithmetic the union is the exact profile (moe_exact_window_rows_profile): D1 is all it needs.
+    const bool exact_prefix_union = !options.q4k_a8g32_gate_up && !options.grouped_exact_q51_down &&
+        !options.q51_slot_parallel_down && options.deferred_moe_status;
+    if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
+        !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
     if ((!options.generate_tokens && !(options.known_prefix_prefill_rows &&
           options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only)) ||
@@ -4313,6 +4320,8 @@ inline Options parse_options(
         options.moe_wave_pair_request = v == "1";
     }
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
+    options.prompt_grouped_moe_request =
+        qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));
     // The drafter bundle runs only on the automatic tiled prompt route (its verify window is that route's window): a
     // bound native bundle turns the capability prompt route on unless STRIX_QWEN_PROMPT_CAPABILITY says otherwise. The
     // resolver still admits it only for a contract whose rows families qualify (capability_prompt_candidate).
@@ -4404,7 +4413,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
     if (options.prompt_capability) {
         const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
         options.prompt_rows_admitted = prompt.admitted();
-        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt);
+        options.prompt_grouped_moe = options.prompt_rows_admitted && options.prompt_grouped_moe_request && !a8 && !a8_down;
+        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";

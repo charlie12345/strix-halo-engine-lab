@@ -90,6 +90,14 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "1") return true;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_CAPABILITY must be 0 or 1");
 }
+// STRIX_QWEN_PROMPT_GROUPED_MOE (unset or 1 = on, 0 = off): on the EXACT capability prompt route (no A8 arithmetic) the
+// routed experts run as the known-window exact union (the q4pf-P1 grouped chain, bitwise the serial row loop); 0 keeps
+// the serial row loop (the A/B reference).
+[[nodiscard]] inline bool parse_grouped_moe_switch(const char* value) {
+    if (!value || !*value || std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_QWEN_PROMPT_GROUPED_MOE must be 0 or 1");
+}
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
     switch (tier) {
@@ -336,8 +344,8 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
 // contract geometry. Each rule is the window planner's own operand rule (compiled_speculative_verify.cpp, the same
 // KnownWindowGeometry), so a family admitted here is planned as rows; any step not admitted runs the serial kernel per
 // row (bitwise by construction). EXACT: every rows family is bitwise its serial kernel (device-tested per family); the
-// routed-expert union is the A8 identity and is NOT part of this capability (MoE = serial kernel per row) until a pack
-// holds a gate v2 PASS for that set. The tiled route needs gdn_rows (the GDN wave8 projection pair the window requires).
+// A8 routed-expert union is NOT part of this capability until a pack holds a gate v2 PASS for that set; without A8 the
+// route takes the EXACT union (moe=grouped-exact, STRIX_QWEN_PROMPT_GROUPED_MOE), else MoE = serial kernel per row. The tiled route needs gdn_rows (the GDN wave8 projection pair the window requires).
 struct PromptCapability {
     bool gdn_rows = false;     // Q8_0 qkv/gate/out, F32 or Q8_0 beta/alpha, decode wave8 GDN pair
     bool qsa_rows = false;     // Q8_0 q/k/v/out, Q8_0 or BF16 indexer
@@ -445,11 +453,11 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
     return p;
 }
 
-[[nodiscard]] inline std::string prompt_receipt(bool on, const PromptCapability& p) {
+[[nodiscard]] inline std::string prompt_receipt(bool on, const PromptCapability& p, bool grouped_moe = false) {
     const auto yn = [](bool b) { return b ? "1" : "0"; };
     return "qwen prompt capability: " + std::string(on ? "on" : "off") + " digest " + std::to_string(p.digest()) +
         " gdn_rows=" + yn(p.gdn_rows) + " qsa_rows=" + yn(p.qsa_rows) + " shared_rows=" + yn(p.shared_rows) +
-        " hyper_rows=" + yn(p.hyper_rows) + " head_rows=" + yn(p.head_rows) + " moe=serial-row-loop missing " +
+        " hyper_rows=" + yn(p.hyper_rows) + " head_rows=" + yn(p.head_rows) + " moe=" + (grouped_moe ? "grouped-exact" : "serial-row-loop") + " missing " +
         (p.first_missing.empty() ? std::string("none") : p.first_missing);
 }
 

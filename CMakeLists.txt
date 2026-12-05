@@ -2591,6 +2591,12 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(strix-qwen-described-contract-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
 
+    add_executable(strix-gdn-dims-trait-tests tests/gdn_dims_trait_tests.cpp)
+    target_link_libraries(strix-gdn-dims-trait-tests PRIVATE strix_qwen_model_description)
+    strix_target_warnings(strix-gdn-dims-trait-tests)
+    add_test(NAME strix-gdn-dims-trait-tests COMMAND strix-gdn-dims-trait-tests)
+    set_tests_properties(strix-gdn-dims-trait-tests PROPERTIES LABELS "cpu;model" TIMEOUT 30)
+
     add_executable(strix-model-registry-tests tests/model_registry_tests.cpp)
     target_link_libraries(strix-model-registry-tests PRIVATE strix_model_registry)
     strix_target_warnings(strix-model-registry-tests)

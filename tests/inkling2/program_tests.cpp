@@ -11,6 +11,7 @@
 #include "strix/exec/compiler.hpp"
 #include "strix/exec/dry_capture.hpp"
 #include "../graph/capture_packet.hpp"
+#include "core/residual_image_pool.hpp"
 
 #include <array>
 #include <bit>
@@ -21,6 +22,7 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <utility>
 #include <string_view>
 
 namespace {
@@ -1070,6 +1072,24 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     const auto image = [&](unsigned i) { return activations.data() + std::size_t{i} * kHiddenWidth; };
     trace.copy(image(0), embeddings.data());
     unsigned blocks = 0;
+    // Copy fold (core/residual_image_pool.hpp, default on): the loop entry, its restores and the committed blocks
+    // take the hidden image by reference, so the walk binds rotating arena images 0..5 instead of copying into the
+    // fixed slots; every other leaf is unchanged. Independent model of the expected image of each role.
+    const bool fold = strix::core::copy_fold_enabled();
+    constexpr unsigned kNoImage = 6U;
+    std::array<unsigned, 6> refs{1U, 0U, 0U, 0U, 0U, 0U};
+    std::array<unsigned, 4> block_image{kNoImage, kNoImage, kNoImage, kNoImage};
+    unsigned hidden_image = 0U, entry = kNoImage, entry_blocks = 0U, folded = 0U;
+    const auto drop = [&](unsigned i) {
+        if (i == kNoImage) return;
+        check(refs[i] != 0U, "copy fold model released a free image");
+        --refs[i];
+    };
+    const auto free_image = [&] {
+        for (unsigned i = 0; i < refs.size(); ++i)
+            if (refs[i] == 0U) { refs[i] = 1U; return i; }
+        throw std::logic_error("copy fold model has no free image");
+    };
     const auto mix = [&](unsigned banks, unsigned queries, bool normalized = false) {
         const auto args = trace.kernel<residual::MixArgs>("residual-bank-mix-r1",
             grid(1U, banks == 1U ? 256U : 128U, 1U, banks));
@@ -1102,20 +1122,40 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     const auto round = [&](unsigned n) { return trace.kernel<decode::Bf16Round>("pointwise-bf16-round", grid(n)); };
     const auto conv = [&](unsigned n) { return trace.kernel<decode::CausalConvolution>("causal-convolution-r1", grid(n)); };
     const auto add = [&](bool bf16) {
-        check(trace.kernel<residual::AddArgs>("residual-add-r1", grid(9U)).round_bf16 == bf16, "residual add store");
+        const auto args = trace.kernel<residual::AddArgs>("residual-add-r1", grid(9U));
+        check(args.round_bf16 == bf16, "residual add store");
+        return args;
     };
     for (const auto visit : mini_schedule()) {
         const auto physical = visit.physical_layer;
         const auto cached = state.visit(visit);
         const bool full = is_full_attention(physical);
         if (physical == kCoreFirst) {
-            if (visit.pass == 0U) trace.copy(image(1), image(0));
-            else {
+            if (visit.pass == 0U) {
+                if (fold) {
+                    entry = hidden_image;
+                    ++refs[entry];
+                    ++folded;
+                    entry_blocks = blocks;
+                } else {
+                    trace.copy(image(1), image(0));
+                }
+            } else {
                 const auto bank0 = trace.kernel<residual::NormalizeArgs>("residual-bank-norm-r1", grid(1U));
                 const auto bank1 = trace.kernel<residual::NormalizeArgs>("residual-bank-norm-r1", grid(1U));
-                check(bank0.input == image(2U + blocks - 1U) && bank0.output == image(6) &&
-                      bank1.input == image(0) && bank1.output == image(7), "previous pass bank binding");
-                trace.copy(image(0), image(1));
+                const auto last_block = fold ? block_image[blocks - 1U] : 2U + blocks - 1U;
+                check(bank0.input == image(last_block) && bank0.output == image(6) &&
+                      bank1.input == image(fold ? hidden_image : 0U) && bank1.output == image(7), "previous pass bank binding");
+                if (fold) {
+                    check(entry_blocks == 1U, "copy fold loop entry block count");
+                    for (unsigned b = entry_blocks; b < blocks; ++b) drop(std::exchange(block_image[b], kNoImage));
+                    drop(hidden_image);
+                    hidden_image = entry;
+                    ++refs[hidden_image];
+                    ++folded;
+                } else {
+                    trace.copy(image(0), image(1));
+                }
                 blocks = 1U;
             }
         }
@@ -1212,7 +1252,15 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
         const auto output_tail = trace.index;
         epilogues.add(output_head, output_tail, out_projection, round(9U), graph::Form::store_bf16);
         check(conv(9U).history == cached.history[2].data(), "attention post-convolution state");
-        if (starts_residual_block(visit)) trace.copy(image(2U + blocks++), image(0));
+        if (starts_residual_block(visit)) {
+            if (fold) {
+                drop(std::exchange(block_image[blocks++], hidden_image));
+                hidden_image = free_image();
+                ++folded;
+            } else {
+                trace.copy(image(2U + blocks++), image(0));
+            }
+        }
         else add(false);
         static_cast<void>(mix(blocks + 1U, 1U));
         row_input(visit.pass, 11U);
@@ -1288,7 +1336,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
                   down.args.matrices == up.args.matrices && down.args.output == image(14), "packed expert binding");
         }
         check(conv(9U).history == cached.history[3].data(), "MoE post-convolution state");
-        add(true);
+        // The MoE sum writes the walk's current hidden image (with the fold: the image drawn at the block hand-over).
+        check(add(true).output == image(fold ? hidden_image : 0U), "MoE residual sum image");
     }
     static_cast<void>(mix(blocks + 1U, 1U));
     check(rms().output == hidden.data(), "final RMS binding");
@@ -1324,7 +1373,10 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     check(readback.source == &picked && readback.destination == &reply && readback.bytes == sizeof(reply), "pinned reply binding");
     // The screened head: 5 stages for projection + softcap + 2 greedy leaves (one node and one launch more).
     const auto head_extra = screened ? 1U : 0U;
-    const auto expected_nodes = (key.grouped ? 2517U : 2133U) + (key.program.tap ? 48U : 0U) + head_extra;
+    // The copy fold drops only device-to-device copy nodes (no kernel launch): the entry save, its restores and the
+    // block hand-overs (11 per decode step, the -11 of core/residual_image_pool.hpp).
+    check(folded == (fold ? 11U : 0U), "copy fold removed copy count");
+    const auto expected_nodes = (key.grouped ? 2517U : 2133U) + (key.program.tap ? 48U : 0U) + head_extra - folded;
     const auto expected_launches = (key.grouped ? 2455U : 2119U) + head_extra;
     check(trace.index == expected_nodes && trace.index == result.program.launches.size() &&
           trace.index == result.binding.nodes.size() && trace.count_kernels == expected_launches &&
@@ -1391,7 +1443,8 @@ std::uint64_t check_physical_plan(unsigned position, FixtureWeights& weights, de
     check_decode_split(fused, build_recipe(true, false, false, {}, false, false, {}, true), key.program.tap);
     // Fused, the full head is one projection + softcap launch and two greedy leaves; the screened head its five stages.
     const auto fused_extra = screened ? 2U : 0U;
-    check(fused.program.launches.size() == (key.grouped ? 2260U : 1876U) + fused_extra &&
+    // The copy fold removes the same 11 copy nodes from the fused list (launch count unchanged).
+    check(fused.program.launches.size() == (key.grouped ? 2260U : 1876U) + fused_extra - folded &&
           fused.program.predicted.launches == (key.grouped ? 2198U : 1862U) + fused_extra,
           "default fused recipe counts");
     check(fused.program.identity != result.program.identity, "fusion must change the physical recipe identity");

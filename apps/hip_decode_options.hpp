@@ -392,8 +392,8 @@ struct Options {
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
-    // STRIX_QWEN_PROMPT_CAPABILITY=1 (read once by parse_options; default OFF): a capability-path contract may take the
-    // automatic tiled prompt route (CLI, served, pair) when qwen_lever::prompt_capability admits its rows families.
+    // STRIX_QWEN_PROMPT_CAPABILITY (read once by parse_options; default ON, 0 = off): a capability-path contract may take
+    // the automatic tiled prompt route (CLI, served, pair) when qwen_lever::prompt_capability admits its rows families.
     bool prompt_capability = false;
     // Set by resolve_capability_profile: the prompt capability admitted this file (switch on), and the two EXACT
     // prompt-organization items the decode capability admitted (wave8 LM head pair, wave8 QSA output).
@@ -4312,15 +4312,10 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
+    // The capability prompt route is on by default (with or without a drafter bundle; the bundle's verify window is
+    // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
+    // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
-    // The drafter bundle runs only on the automatic tiled prompt route (its verify window is that route's window): a
-    // bound native bundle turns the capability prompt route on unless STRIX_QWEN_PROMPT_CAPABILITY says otherwise. The
-    // resolver still admits it only for a contract whose rows families qualify (capability_prompt_candidate).
-    {
-        const char* prompt_switch = strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY");
-        options.prompt_capability = prompt_switch && *prompt_switch ? qwen_lever::parse_prompt_switch(prompt_switch)
-                                                                    : options.mtp_native_bundle;
-    }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;

@@ -1,4 +1,4 @@
-// Capability-qualified tiled prompt route (STRIX_QWEN_PROMPT_CAPABILITY, default off):
+// Capability-qualified tiled prompt route (STRIX_QWEN_PROMPT_CAPABILITY, default on, 0 = off):
 // 1. KnownWindowGeometry of the Flash Next contract reproduces, byte for byte, every literal the window planner used
 //    (kernel-id prefixes, operand shapes, byte counts), so the Flash Next window plan is unchanged; Qwen4 values follow
 //    its contract (hidden 2048, GDN 16/32 x 128, 16 heads x 256, shared 512, 256 experts top-8).
@@ -169,8 +169,8 @@ int main() try {
 
     // 3. Switch.
     {
-        expect(!qwen_lever::parse_prompt_switch(nullptr) && !qwen_lever::parse_prompt_switch("") &&
-            !qwen_lever::parse_prompt_switch("0") && qwen_lever::parse_prompt_switch("1"), "switch values");
+        expect(qwen_lever::parse_prompt_switch(nullptr) && qwen_lever::parse_prompt_switch("") &&
+            !qwen_lever::parse_prompt_switch("0") && qwen_lever::parse_prompt_switch("1"), "switch values (default on)");
         bool refused = false;
         try { (void)qwen_lever::parse_prompt_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "switch refuses other values");

@@ -23,6 +23,16 @@ static_assert(qwen_geometry.intermediate <= max_rows && qwen_geometry.top_k <= m
 [[nodiscard]] constexpr bool fits_c1(const Geometry& g) {
     return g.hidden <= max_hidden && g.intermediate <= c1_max_rows && g.top_k <= c1_max_top_k && g.experts <= max_experts;
 }
+// FP16 WMMA K-quant prefill envelope (known_rows::enqueue_prefill form 3 with a K-quant down): its contract traits. Weights:
+// gate/up Q4_K or Q5_K (one type), down Q4_K / Q5_K / Q6_K, per layer. Geometry: the C1 envelope with whole superblocks
+// (H % 256, I % 256). The envelope and every route that selects it admit through these two predicates.
+[[nodiscard]] constexpr bool kquant_f16_weights_supported(unsigned gate, unsigned up, unsigned down) noexcept {
+    return (gate == 12U || gate == 13U) && up == gate && (down == 12U || down == 13U || down == 14U);
+}
+[[nodiscard]] constexpr bool kquant_f16_geometry_supported(const Geometry& g) noexcept {
+    return fits_c1(g) && g.hidden > 0U && g.hidden % 256U == 0U && g.intermediate > 0U && g.intermediate % 256U == 0U &&
+           g.experts > 0U && g.top_k > 0U && g.top_k <= g.experts;
+}
 inline constexpr int kquant_gate_a8_form = 67;
 inline constexpr std::string_view kquant_gate_a8_identity = "moe-q4k-a8g32-iu8-kquant-prefill-v1";
 [[nodiscard]] constexpr bool kquant_down_uses_a8(unsigned down) noexcept { return down == 12U; }

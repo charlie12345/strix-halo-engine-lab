@@ -107,6 +107,8 @@ void enqueue_prefill_prologue(const Request&, const PrefillRows&, unsigned rows,
 // bit 4 prologue FP16 image of the prompt rows, bit 6 short exact dequantization.
 // Form 3 selects the same schedules with STRIX_INTPREFILL_MOE_TUNE (default 0).
 // kquant_gate_a8_form selects Q4_K x A8 gate/up, Q4_K x A8 down or the FP16 Q6_K down trait.
+// A K-quant down (Q4_K / Q5_K / Q6_K) selects the K-quant envelope of form 3: FP16 WMMA gate/up (Q4_K or Q5_K) and down,
+// admitted by kquant_f16_weights_supported / kquant_f16_geometry_supported (moe_q4k_a8_contract.hpp).
 struct DirectBOperands { const unsigned char* gate=nullptr; const unsigned char* up=nullptr; };
 void enqueue_prefill(const Request&, const PrefillRows&, unsigned rows, unsigned clear_words,
     const unsigned char* gate, const unsigned char* up, unsigned down_type, const unsigned char* down_weights, hipStream_t,
@@ -201,6 +203,28 @@ void reserve_prefill_pools(unsigned rows);
 // Same, declaring the widest routed expert (intermediate width) the caller runs: the shared DA16 FP16 h image is sized
 // for it (K-quant envelope, e.g. I 1536), so its down stages A as a copy of the image instead of converting FP32 h per tile.
 void reserve_prefill_pools(unsigned rows, unsigned image_width);
+// Prompt rows of a routed-expert step on the K-quant envelope (FAST, lossy vs the serial row loop: FP16 operands): the
+// caller's row views (row r = base + r * stride bytes) in, BF16 routed sum per row out (sum over slots ascending of route
+// weight x raw slot dot, FP32, one BF16 rounding). Weights per layer: kquant_f16_weights_supported, geometry:
+// kquant_f16_geometry_supported. The adapter owns its scratch (CSR, h, raw slot dots) and runs the rows in chunks of at
+// most kquant_prompt_chunk_rows (each a multiple of 8, >= 16). rows: >= 16, multiple of 8.
+inline constexpr unsigned kquant_prompt_chunk_rows = 2048U;
+struct KQuantPromptRows {
+    unsigned rows = 0, hidden = 0, intermediate = 0, experts = 0, top_k = 0;
+    unsigned gate_type = 0, up_type = 0, down_type = 0;
+    const unsigned char *gate = nullptr, *up = nullptr, *down = nullptr;
+    StridedRows<const void> input;  // BF16 [hidden]
+    StridedRows<const unsigned> routes;
+    StridedRows<const float> route_weights;
+    StridedRows<void> output;       // BF16 [hidden]
+    unsigned* status_or = nullptr;  // optional: OR of the rows' envelope status words (caller clears it; nonzero = failed)
+};
+[[nodiscard]] bool kquant_prompt_supported(const KQuantPromptRows&) noexcept;
+// Supported and reserved for its geometry and row count (what enqueue_kquant_prompt requires).
+[[nodiscard]] bool kquant_prompt_ready(const KQuantPromptRows&) noexcept;
+// Before the first enqueue (setup, eager): pools and scratch for up to `rows` rows of this geometry.
+void reserve_kquant_prompt(unsigned rows, unsigned hidden, unsigned intermediate, unsigned experts, unsigned top_k);
+void enqueue_kquant_prompt(const KQuantPromptRows&, hipStream_t);
 std::array<std::uint64_t, 2> prefill_test_image_generations();
 void prefill_test_poison_da16(hipStream_t stream, unsigned rows);
 // qpf2k/moe-mi test hooks: STRIX_QPF2K_MOE_SMALL override (batches with <= rows assignments take the depth-3 body; 0 = off,

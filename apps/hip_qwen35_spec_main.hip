@@ -6,6 +6,7 @@
 // bf16 through the shared dense dispatch). --chain-hidden post|pre, --chain-k N; --mtp-ref = mtp_forward vs a host reference.
 // Home: specific = app glue; drafting logic, VerifyTarget binding and the MTP chain glue are shared (strix/spec/*.hpp), engine is HipEngine.
 #include "strix/weight/prefill_allocation.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include <algorithm>
@@ -330,6 +331,7 @@ int main(int argc, char** argv) try {
                                     "[--kv native|bf16|int8|int4|nvfp4|k8v4] [--kv-bf16-tail N]");
     q::HipEngineOptions opt;
     opt.prefill_allocation = strix::weight::PrefillAllocation::eligible(profile.profile);
+    opt.decode_attn_core = strix::qwen35::decode_attn_core::resolve(profile.profile);
     opt.kv_bf16_tail = decode_kv.bf16_tail;
     opt.decode_kv = decode_kv.k8v4 ? q::DecodeKv::k8v4
                     : decode_kv.kv8 ? q::DecodeKv::kv8 : decode_kv.kv4 ? q::DecodeKv::kv4 : decode_kv.fp4 ? (decode_kv.kv.precision == strix::session::kv_precision::Precision::nvfp4_rne

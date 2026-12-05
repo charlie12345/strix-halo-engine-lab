@@ -7,6 +7,7 @@
 #include "../../attn_core/dense_decode_flash.hpp"
 #include "../../attn_core/cache_shadow.hpp"
 #include "../../attn_core/split_decode.hpp"
+#include "decode_attn_core_hip.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../core/dense_linear_iu4.hpp"
 #include "../../core/tp_join.hpp"
@@ -454,7 +455,63 @@ bool HipEngine::Impl::attention_slots_one(const Layer& y, unsigned layer, std::s
     return true;
 }
 
+namespace {
+// The core route's buffers and the step's live requests (the split planner's fill input).
+template <class Engine>
+decode_attn_core::Resources core_resources(const Engine& m, unsigned live_requests) {
+    attn::HipDecodeWmma fill{};
+    fill.split_fill_cus = m.core_fill_cus;
+    fill.live_requests = live_requests;
+    return {m.core_zero, m.core_fail, {m.core_ws, m.core_ws_floats}, fill};
+}
+}  // namespace
+
+void HipEngine::Impl::attend_core_linear(unsigned rows, unsigned pos0, const float* q_rows, const float* q_scratch,
+                                         float* out, const std::uint16_t* k, const std::uint16_t* v, unsigned slots_cap,
+                                         unsigned live_requests) {
+    const decode_attn_core::Window w{q_scratch, q_rows, out, rows, cfg.heads, cfg.kv_heads, pos0};
+    HK(decode_attn_core::attend_linear(core_on(), w, k, v, slots_cap, core_resources(*this, live_requests), stream));
+}
+
+// Packed slot groups on the shared prepared BF16 core: the group's prep (the same dense_decode prep kernel as the
+// incumbent launch, over the group's linear plane or page table), then the core over that cache and the shared gate.
+void HipEngine::Impl::attention_slots_core(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+    const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
+    const auto planes = decode_attn_core::slot_planes(layer, kv_rows, KW);
+    const auto* qg = reinterpret_cast<const float*>(y.qnorm.data);
+    const auto* kg = reinterpret_cast<const float*>(y.knorm.data);
+    for (const auto& item : packed) {
+        const auto& slot = slots[item.slot];
+        const std::size_t row = item.row0;
+        const attn_core::dense_decode::Params p{item.rows, cfg.heads, cfg.kv_heads, 2U * D, cfg.rotary_dim,
+                                               item.pos0, cfg.rms_eps, 1.0F / std::sqrt(float(D)),
+                                               cfg.rope_theta, true};
+        const float* q_rows = q_in + row * 2U * QW;
+        float* q_scratch = qn + row * QW;
+        float* out = ctx + row * QW;
+        if (opt.packed_paged_kv) {
+            using Cache = attn_core::dense_decode::PagedCache<std::uint16_t, kKvBlockRows>;
+            attn_core::dense_decode::prep<256>(p, q_rows, kk + row * KW, vv + row * KW, qg, kg, q_scratch,
+                                               Cache{slot.kv_table, planes.key}, Cache{slot.kv_table, planes.value}, stream);
+            const decode_attn_core::Window w{q_scratch, q_rows, out, item.rows, cfg.heads, cfg.kv_heads, item.pos0};
+            HK(decode_attn_core::attend_paged<kKvBlockRows>(core_on(), w, slot.kv_table, planes.key, planes.value,
+                                                           opt.max_positions, core_resources(*this, unsigned(packed.size())),
+                                                           stream));
+        } else {
+            std::uint16_t* k = slot.linear_kv + planes.key;
+            std::uint16_t* v = slot.linear_kv + planes.value;
+            attn_core::dense_decode::prep<256>(p, q_rows, kk + row * KW, vv + row * KW, qg, kg, q_scratch, k, v, stream);
+            attend_core_linear(item.rows, item.pos0, q_rows, q_scratch, out, k, v, opt.max_positions,
+                               unsigned(packed.size()));
+        }
+    }
+}
+
 void HipEngine::Impl::attention_slots(const Layer& y, unsigned layer, std::span<const SlotGroup> packed) {
+    bool core_groups = core_on() != 0U;
+    for (const auto& item : packed)
+        core_groups = core_groups && decode_attn_core::slot_group(core_on(), item.rows) == decode_attn_core::Attend::core;
+    if (core_groups) return attention_slots_core(y, layer, packed);
     if (attn_one_launch() && attention_slots_one(y, layer, packed)) return;
     const auto kv_rows = opt.packed_paged_kv ? kKvBlockRows : opt.max_positions;
     const std::size_t kv_stride = std::size_t(kv_rows) * KW;
@@ -718,6 +775,8 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
             // Packed slots attend over their paged KV; the single-session cache, its shadow and the split walk are not touched.
             const bool slots = !packed.empty();
             const bool split = !slots && !flash && split_on();
+            const bool core_attend = !slots && decode_attn_core::single_session(core_on(), n, cache_only, flash, split) ==
+                                                   decode_attn_core::Attend::core;
             if (cache_only && flash)
                 attn_core::dense_decode_flash::launch_kv<256>(p, kk, vv, kg, y.k_cache, y.v_cache,
                                                               y.v_t, vt_stride, vt_from, fws, fws_floats, stream);
@@ -730,7 +789,10 @@ HipRowsOut HipEngine::Impl::run_range(unsigned first, unsigned last, const std::
                                                               y.v_t, vt_stride, vt_from, ffail, fws, fws_floats, ctx, stream);
             else if (split)
                 attn_core::dense_decode::prep<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, stream);
-            else
+            else if (core_attend) {
+                attn_core::dense_decode::prep<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, stream);
+                attend_core_linear(n, pos, q_in, qn, ctx, y.k_cache, y.v_cache, opt.max_positions, 1U);
+            } else
                 attn_core::dense_decode::launch<256>(p, q_in, kk, vv, qg, kg, qn, y.k_cache, y.v_cache, ctx, stream);
             // The shadow follows every cache write of the window, prefill and decode alike (one writer).
             if (y.k8 != nullptr && !tp.on && !slots) {

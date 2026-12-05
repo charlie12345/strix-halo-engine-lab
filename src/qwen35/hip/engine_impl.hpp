@@ -223,6 +223,15 @@ struct HipEngine::Impl {
     unsigned* kv8_fail = nullptr;
     unsigned kv8_valid = 0, win_kv8_from = 0;
     bool split_on() const { return opt.decode_kv != DecodeKv::exact && split_ws != nullptr && !tp.on; }
+    // Full-attention decode on the shared prepared BF16 core (HipEngineOptions::decode_attn_core; adapter
+    // decode_attn_core_hip.hpp). core_group 0 = dense_decode everywhere (every run without the option, EXACT included).
+    unsigned core_group = 0;
+    float* core_ws = nullptr;
+    std::size_t core_ws_floats = 0;
+    unsigned* core_fail = nullptr;
+    std::uint16_t* core_zero = nullptr;
+    unsigned core_fill_cus = 0;  // STRIX_HIP_DECODE_SPLIT_FILL compute units of the core route (0 = per-row rule)
+    unsigned core_on() const { return tp.on ? 0U : core_group; }
     bool wide_flash(unsigned n) const {
         static const bool off = strix::envcfg::choice("STRIX_Q35_WIDE_ATTN", {"flash", "decode"}, 0) == 1;
         return n > kMaxRows && vt_stride && !off;
@@ -329,7 +338,7 @@ struct HipEngine::Impl {
             for (Tensor* t : {&y.attn_norm, &y.post_norm, &y.gate, &y.up, &y.down, &y.qkv, &y.z, &y.beta, &y.alpha, &y.conv, &y.dt,
                               &y.a, &y.snorm, &y.out, &y.q, &y.k, &y.v, &y.o, &y.qnorm, &y.knorm}) fn(*t);
         for (auto& y : L) { fr(y.k_cache); fr(y.v_cache); fr(y.v_t); fr(y.k8); fr(y.v8); fr(y.k8_scale); fr(y.v8_scale); }
-        fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail);
+        fr(fws); fr(ffail); fr(split_ws); fr(kv8_fail); fr(core_ws); fr(core_fail); fr(core_zero);
         fr(checkpoints); fr(conv_samples);
         for (auto* p : {core_r, x, xn, qkv, z, beta, gate, core, proj, q_in, kk, vv,
                         qn, ctx, gu, logits, wide_logits}) fr(p);
@@ -620,6 +629,9 @@ struct HipEngine::Impl {
     bool attention_slots_one(const Layer& y, unsigned layer, std::span<const SlotGroup> packed);
 
     void attention_slots(const Layer& y, unsigned layer, std::span<const SlotGroup> packed);
+    void attention_slots_core(const Layer& y, unsigned layer, std::span<const SlotGroup> packed);
+    void attend_core_linear(unsigned rows, unsigned pos0, const float* q_rows, const float* q_scratch, float* out,
+                            const std::uint16_t* k, const std::uint16_t* v, unsigned slots_cap, unsigned live_requests);
 
     // ---- looped depth -------------------------------------------------------------------------------------------------
     template <class T> T* loop_alloc(std::size_t bytes, bool state) {

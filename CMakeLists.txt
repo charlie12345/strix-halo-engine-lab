@@ -1439,6 +1439,13 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-decode-split-fill-tests)
     add_test(NAME strix-decode-split-fill-tests COMMAND strix-decode-split-fill-tests)
     set_tests_properties(strix-decode-split-fill-tests PROPERTIES LABELS "cpu;attn")
+    # Qwen decode on the shared prepared BF16 core: route selection, admission, slot / page bindings, lever identities.
+    add_executable(strix-qwen35-decode-attn-core-tests tests/qwen35_decode_attn_core_tests.cpp)
+    target_include_directories(strix-qwen35-decode-attn-core-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+    target_compile_features(strix-qwen35-decode-attn-core-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qwen35-decode-attn-core-tests)
+    add_test(NAME strix-qwen35-decode-attn-core-tests COMMAND strix-qwen35-decode-attn-core-tests)
+    set_tests_properties(strix-qwen35-decode-attn-core-tests PROPERTIES LABELS "cpu;attn;qwen")
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
         add_test(NAME strix-glm-dsa-policy-identity-tests

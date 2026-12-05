@@ -939,6 +939,7 @@ template <std::size_t Max, class Find, class Exact>
                 // A register-B image outside a group (output projection, K/V beside a BF16 tap) keeps its bound body
                 // at every height: the height-chosen fallbacks below would make a row's bits depend on its call height.
                 if (images[j]->register_b_bound()) {
+                    prepared.reset();  // register-B stages its own rows in work.activations
                     const auto status = images[j]->project(x, live, y, projection.outputs, epilogue, work, stream);
                     if (status != success) return status;
                     continue;

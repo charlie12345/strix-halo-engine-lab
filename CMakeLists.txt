@@ -4793,6 +4793,8 @@ if(BUILD_TESTING)
     target_link_libraries(strix-compiled-speculative-verify-tests PRIVATE strix_core)
     strix_target_warnings(strix-compiled-speculative-verify-tests)
     add_test(NAME strix-compiled-speculative-verify-tests COMMAND strix-compiled-speculative-verify-tests)
+    add_test(NAME strix-compiled-speculative-verify-gdn-q8-rows-tests COMMAND strix-compiled-speculative-verify-tests)
+    set_tests_properties(strix-compiled-speculative-verify-gdn-q8-rows-tests PROPERTIES ENVIRONMENT "STRIX_PREFILL_GDN_Q8_ROWS=1")
     add_test(NAME strix-compiled-speculative-verify-compact-images-off-tests COMMAND strix-compiled-speculative-verify-tests)
     set_tests_properties(strix-compiled-speculative-verify-compact-images-off-tests PROPERTIES ENVIRONMENT "STRIX_QPF2K_COMPACT_IMAGES=0")
 

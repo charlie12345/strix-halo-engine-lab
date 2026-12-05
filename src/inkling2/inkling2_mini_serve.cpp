@@ -174,7 +174,8 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.tier != requested_tier)
         (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
-    out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
+    out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env, {},
+        resolved.backend == "cuda");
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");

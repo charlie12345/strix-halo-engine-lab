@@ -2516,14 +2516,25 @@ int main(int argc, char** argv) try {
     const auto co_forward_off = [](const char*) { return "0"; };
     const auto co_forward_unset = [](const char*) -> const char* { return nullptr; };
     using Profile = strix::profile::Name;
-    require(!strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_unset) &&
-            !strix::inkling2::mini_co_forward_requested(Profile::standard, co_forward_on) &&
-            !strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_unset) &&
-            !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_unset) &&
-            !strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_off) &&
-            strix::inkling2::mini_co_forward_requested(Profile::fast, co_forward_on) &&
-            strix::inkling2::mini_co_forward_requested(Profile::turbo, co_forward_on),
-            "co-forward phase programs are opt-in in FAST/TURBO and refused in EXACT until the byte-identity receipt");
+    {
+        using strix::inkling2::mini_co_forward_requested;
+        const strix::profile::Regime any{};
+        std::ostringstream declined;
+        // EXACT never runs it; FAST / TURBO provisional: CUDA binds, HIP declines with a receipt; explicit values win.
+        require(!mini_co_forward_requested(Profile::standard, co_forward_unset, any, true) &&
+                !mini_co_forward_requested(Profile::standard, co_forward_on, any, true) &&
+                mini_co_forward_requested(Profile::fast, co_forward_unset, any, true) &&
+                mini_co_forward_requested(Profile::turbo, co_forward_unset, any, true) &&
+                !mini_co_forward_requested(Profile::fast, co_forward_off, any, true) &&
+                !mini_co_forward_requested(Profile::turbo, co_forward_off, any, true) &&
+                !mini_co_forward_requested(Profile::fast, co_forward_unset, any, false, &declined) &&
+                !mini_co_forward_requested(Profile::turbo, co_forward_unset, any, false) &&
+                mini_co_forward_requested(Profile::fast, co_forward_on, any, false) &&
+                mini_co_forward_requested(Profile::turbo, co_forward_on, any, false),
+                "co-forward: refused in EXACT, provisional FAST/TURBO on CUDA only, explicit 0/1 win");
+        require(declined.str().find("strix-decline/v1 lever=serve.chunked-prefill") != std::string::npos,
+                "co-forward: the HIP provisional decline is a strix-decline/v1 receipt");
+    }
     prompt_group_policy();
     admission();
     sampling();

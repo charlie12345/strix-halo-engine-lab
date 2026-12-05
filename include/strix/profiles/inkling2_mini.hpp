@@ -868,15 +868,22 @@ inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "requires mixed-workload byte identity (receipt) and timing; bit_changing until then",
+     .source = "FAST / TURBO columns provisional on CUDA (served receipt 2026-12-05 RTX PRO, FAST spec off, "
+               "--slots 64, C64 x256 T=0: ids equal to the alternating route, prompt_ms 11.1 s -> 0.56 s, "
+               "552.9 vs 462.6 tok/s); HIP declines the provisional column with a receipt (explicit =1 still runs); "
+               "gate v2 mixed-workload identity pending",
+     .provisional = {false, true, false, true},
      .identity = {{{"0", "alternating@1"}, {"1", "phase-programs@2"}}}},
 }};
 inline constexpr profile::Engine kMiniCoForwardProfile{
     "inkling2-mini-serve", "", kMiniCoForwardLevers, false, "inkling2-mini-serve-turbo-v1",
 };
 
+// `provisional_backend`: the backend binds the provisional FAST / TURBO column (CUDA). Elsewhere the provisional
+// column declines with a strix-decline/v1 line on `decline` (when given); an explicit STRIX_INK_CO_FORWARD=1 still runs.
 inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
-                                      const profile::Regime& regime = {}) {
+                                      const profile::Regime& regime = {}, bool provisional_backend = false,
+                                      std::ostream* decline = nullptr) {
     // bit_changing until the mixed-workload byte-identity receipt: EXACT never runs it, even when set explicitly.
     if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
     profile::Inputs inputs;
@@ -890,6 +897,13 @@ inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup&
     const auto* entry = resolved.find(kMiniCoForward);
     if (!entry || entry->value == "0") return false;
     if (entry->value != "1") throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0 or 1");
+    if (entry->status == profile::Status::provisional && !provisional_backend) {
+        if (decline)
+            (void)profile::record_decline({std::string(kMiniCoForward), "1", "0", profile::DeclineOrigin::backend, {},
+                                           "provisional column binds on CUDA only; set STRIX_INK_CO_FORWARD=1 to run"},
+                                          *decline);
+        return false;
+    }
     return true;
 }
 

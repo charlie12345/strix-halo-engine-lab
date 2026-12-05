@@ -1411,10 +1411,11 @@ public:
             mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), conv_output.data(),
             residual.data(), sum.data(), attn_core::kPreparedGqaPostConvolutionRound, true,
         };
+        static_assert(kConvTaps == moe_core::grouped_microscaled::kDownTailTaps);
         bool done = false;
         moe_tail_done_ = &done;
+        struct Reset { bool*& slot; ~Reset() { slot = nullptr; } } reset{moe_tail_done_};
         moe_with(visit, input, moe_output, tail);
-        moe_tail_done_ = nullptr;
         if (done) return;
         // The incumbent nodes (MiniResidentDecoder convolve_add on the MoE stream: add(residual, conv), BF16 sum).
         constexpr auto moe = MiniConvolutionStream::moe;

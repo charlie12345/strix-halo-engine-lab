@@ -173,8 +173,31 @@ template <unsigned Dim, unsigned Heads>
 struct Smem {
     tile::U4 k[kBlockN * (Dim / 8U)];                          // swizzled [key][Dim]
     alignas(16) std::uint16_t vt[Dim * kBlockN];               // [d][key]
-    alignas(16) std::uint16_t p[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key]
+    alignas(16) std::uint16_t p[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key], WMMA operand (edge rows zero)
+    alignas(16) std::uint16_t pu[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key], P of the row's own block
+    alignas(16) std::uint16_t pl[Heads * kWaves][kBlockN * kBlockN]; // per wave [row][key], P of the window start block
+    float ml[Heads * kWaves][kBlockN];                              // per wave [row], m of the window start block
 };
+
+// Row plan (chunk invariance). The P V WMMA result of a row depends on V at the keys where the row's P is zero
+// (with K and V equal elsewhere, only V beyond the chunk end changed the bits; K did not), and those keys hold real V
+// or the zero fill depending on where the scheduler cut the prompt (hi and lo of the tile). So a row's edge blocks
+// (the block of its own position, and with a window the block of its first key when that is not block aligned) leave
+// the WMMA (the row is a zero row there: exact) and keep their BF16 P in LDS; after the key loop an FP32 FMA chain in
+// key order adds P V of those blocks (zero P adds exactly zero, whatever V holds). Every block in which the row's keys
+// are all valid stays in the WMMA. Every choice depends on the row's position alone.
+// Kind 0: none; 1: own block (the last block with a valid key); 2: window start block (the first one).
+// In terms of the block's first key (no per-row loop invariant: the key loop is register bound).
+__device__ __forceinline__ unsigned edge_kind(unsigned pos, unsigned window, unsigned key_begin) {
+    const unsigned rel = pos - key_begin;  // wraps (huge) for blocks past pos
+    if (rel < kBlockN) return 1U;
+    return window != 0U && pos >= window && rel - window < kBlockN - 1U ? 2U : 0U;  // first key in (key_begin, +16)
+}
+__device__ __forceinline__ unsigned window_first(unsigned pos, unsigned window) {
+    return window != 0U && pos + 1U > window ? pos + 1U - window : 0U;
+}
+__device__ __forceinline__ float bf16_lo(unsigned w) { return __builtin_bit_cast(float, w << 16U); }
+__device__ __forceinline__ float bf16_hi(unsigned w) { return __builtin_bit_cast(float, w & 0xFFFF0000U); }
 
 __device__ __forceinline__ float row_max16(float x) {
 #pragma unroll
@@ -187,8 +210,8 @@ __device__ __forceinline__ float row_sum16(float x) {
     return x;
 }
 
-// Stage K (swizzled) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
-template <unsigned Dim, unsigned Heads, class Kv>
+// Stage K (swizzled; WithKeys) and V^T of keys [key_begin, key_begin + 16); keys outside [lo, hi) read as zero.
+template <unsigned Dim, unsigned Heads, bool WithKeys = true, class Kv>
 __device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigned kvh, unsigned key_begin,
                                       unsigned lo, unsigned hi) {
     constexpr unsigned pieces = Dim / 8U;
@@ -197,10 +220,10 @@ __device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigne
         const unsigned key = i / pieces, piece = i % pieces, pos = key_begin + key;
         tile::U4 kp{0, 0, 0, 0}, vp{0, 0, 0, 0};
         if (pos >= lo && pos < hi) {
-            kp = *reinterpret_cast<const tile::U4*>(kv.template row<Dim>(pos, false, kvh) + 8U * piece);
+            if constexpr (WithKeys) kp = *reinterpret_cast<const tile::U4*>(kv.template row<Dim>(pos, false, kvh) + 8U * piece);
             vp = *reinterpret_cast<const tile::U4*>(kv.template row<Dim>(pos, true, kvh) + 8U * piece);
         }
-        s.k[tile::piece_slot(key, piece, pieces)] = kp;
+        if constexpr (WithKeys) s.k[tile::piece_slot(key, piece, pieces)] = kp;
 #pragma unroll
         for (unsigned j = 0; j < 4U; ++j) {
             s.vt[(8U * piece + 2U * j) * kBlockN + key] = static_cast<std::uint16_t>(vp[j]);
@@ -221,7 +244,9 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
 
     const unsigned q0 = blockIdx.y * kBlockQ;
     if (q0 >= a.rows) return;
-    const unsigned wave = threadIdx.x >> 5U, lane = threadIdx.x & 31U, half = lane >> 4U, col = lane & 15U;
+    // wave in an SGPR: the per-wave block skip and the edge/body branches below are scalar branches.
+    const unsigned wave = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(threadIdx.x >> 5U)));
+    const unsigned lane = threadIdx.x & 31U, half = lane >> 4U, col = lane & 15U;
     const unsigned head = blockIdx.x * Heads + wave / kWaves;
     const unsigned kvh = blockIdx.x / (Group / Heads);
     const unsigned row0 = q0 + 16U * (wave % kWaves);
@@ -251,6 +276,8 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
     const unsigned near_begin = near_start_block(first_pos, a.bias ? a.extent : 0U, a.window);
     const unsigned blocks = end_block(hi);
 
+    // Bias rows of this tile from a scalar base: a 32-bit in-tile offset per row (fewer VGPRs than 64-bit row pointers).
+    const float* const bias_tile = a.bias ? a.bias + std::size_t(q0) * a.heads * a.extent : nullptr;
     float m[8], l[8];
     tile::Acc o[chunks];
 #pragma unroll
@@ -258,7 +285,7 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
 #pragma unroll
     for (unsigned c = 0; c < chunks; ++c) o[c] = tile::acc_zero();
 
-    const auto step = [&](unsigned blk, auto near_tag) {
+    const auto step = [&](unsigned blk, auto near_tag, bool edges) {
         constexpr bool near = decltype(near_tag)::value;
         const unsigned key_begin = blk * kBlockN;
         __syncthreads();
@@ -273,11 +300,13 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
 #pragma unroll
         for (unsigned e = 0; e < 8U; ++e) {
             float x = s[e];
+            unsigned edge = 0U;
             if constexpr (near) {
                 const unsigned qrow = row0 + 2U * e + half, pos = a.first_position + qrow;
+                if (edges) edge = qrow < a.rows ? detail::edge_kind(pos, a.window, key_begin) : 0U;
                 const bool valid = qrow < a.rows && key < hi && key <= pos && (a.window == 0U || pos - key < a.window);
                 if (valid && a.bias && pos - key < a.extent)
-                    x += a.bias[(std::size_t(qrow) * a.heads + head) * a.extent + (pos - key)] * kLog2e;
+                    x += bias_tile[((qrow - q0) * a.heads + head) * a.extent + (pos - key)] * kLog2e;
                 x = valid ? x : -INFINITY;
             }
             const float m_new = fmaxf(m[e], detail::row_max16(x));
@@ -286,7 +315,16 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
             const float p = exp2f(x - m_ref);
             l[e] = l[e] * alpha[e] + detail::row_sum16(p);
             m[e] = m_new;
-            sm.p[wave][(2U * e + half) * kBlockN + col] = tile::to_bf16(p);
+            const std::uint16_t pb = tile::to_bf16(p);
+            const unsigned slot = (2U * e + half) * kBlockN + col;
+            sm.p[wave][slot] = edge != 0U ? std::uint16_t{0} : pb;
+            if (near && edges) {
+                if (edge == 1U) sm.pu[wave][slot] = pb;
+                if (edge == 2U) {
+                    sm.pl[wave][slot] = pb;
+                    if (col == 0U) sm.ml[wave][2U * e + half] = m_ref;
+                }
+            }
         }
 #pragma unroll
         for (unsigned c = 0; c < chunks; ++c)
@@ -303,9 +341,63 @@ __global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_k
     using Far = std::false_type;
     using Near = std::true_type;
     if (a.window == 0U) {
-        for (unsigned blk = 0; blk < near_begin; ++blk) step(blk, Far{});
+        for (unsigned blk = 0; blk < near_begin; ++blk) step(blk, Far{}, false);
     }
-    for (unsigned blk = near_begin; blk < blocks; ++blk) step(blk, Near{});
+    const unsigned wave_rows = row0 < a.rows ? (a.rows - row0 < 16U ? a.rows - row0 : 16U) : 0U;
+    const unsigned wave_first = a.first_position + row0, wave_last = wave_first + wave_rows - 1U;
+    // A wave parks edge P only in the blocks that hold an edge of one of its rows (wave-uniform), so every other
+    // block runs the plain loop body.
+    const unsigned own_lo = wave_first / kBlockN, own_hi = wave_last / kBlockN;
+    const unsigned win_lo = detail::window_first(wave_first, a.window) / kBlockN;
+    const unsigned win_hi = detail::window_first(wave_last, a.window) / kBlockN;
+    for (unsigned blk = near_begin; blk < blocks; ++blk)
+        step(blk, Near{}, wave_rows != 0U && ((blk >= own_lo && blk <= own_hi) ||
+                                              (a.window != 0U && blk >= win_lo && blk <= win_hi)));
+
+    // Edge products of the row plan (see edge_kind), one pass over the tile's own blocks and window start blocks:
+    // o += (P V of the block, an FP32 FMA chain in key order) x scale, where scale is 1 for the own block (the last
+    // block with a valid key, so m was final there) and exp2(m there - final m) for the window start block.
+    const unsigned tile_last = first_pos + (a.rows - q0 < kBlockQ ? a.rows - q0 : kBlockQ) - 1U;
+    const unsigned own_begin = first_pos / kBlockN, own_end = tile_last / kBlockN;
+    const unsigned lo_begin = detail::window_first(first_pos, a.window) / kBlockN;
+    const unsigned lo_end = detail::window_first(tile_last, a.window) / kBlockN;
+    // Window start blocks first (merged with the own range when they meet: a block is visited once).
+    const bool split = a.window != 0U && lo_end + 1U < own_begin;
+    const unsigned edge_first = a.window != 0U ? lo_begin : own_begin;
+    const unsigned edge_blocks = own_end + 1U - edge_first - (split ? own_begin - lo_end - 1U : 0U);
+    for (unsigned i = 0; i < edge_blocks; ++i) {
+        const unsigned blk = split && i > lo_end - lo_begin ? own_begin + (i - (lo_end - lo_begin + 1U)) : edge_first + i;
+        __syncthreads();
+        detail::stage<Dim, Heads, false>(sm, kv, kvh, blk * kBlockN, lo, hi);
+        __syncthreads();
+        if (wave_rows == 0U) continue;
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned r = 2U * e + half, qrow = row0 + r;
+            const unsigned kind = qrow < a.rows ? detail::edge_kind(a.first_position + qrow, a.window, blk * kBlockN) : 0U;
+            if (!__any(kind != 0U)) continue;
+            const tile::U4* pr = reinterpret_cast<const tile::U4*>(&(kind == 2U ? sm.pl[wave] : sm.pu[wave])[r * kBlockN]);
+            const tile::U4 p0 = pr[0], p1 = pr[1];
+            unsigned pw[8] = {p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]};
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) pw[j] = kind != 0U ? pw[j] : 0U;
+            const float scale = kind == 1U ? 1.0F : kind == 2U ? exp2f(sm.ml[wave][r] - m[e]) : 0.0F;
+#pragma unroll
+            for (unsigned c = 0; c < chunks; ++c) {
+                __asm__ volatile("" ::: "memory");  // one V^T row live at a time (the key loop is register bound)
+                const tile::U4* vr = reinterpret_cast<const tile::U4*>(&sm.vt[(16U * c + col) * kBlockN]);
+                const tile::U4 v0 = vr[0], v1 = vr[1];
+                const unsigned vw[8] = {v0[0], v0[1], v0[2], v0[3], v1[0], v1[1], v1[2], v1[3]};
+                float acc = 0.0F;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    acc = __builtin_fmaf(detail::bf16_lo(pw[j]), detail::bf16_lo(vw[j]), acc);
+                    acc = __builtin_fmaf(detail::bf16_hi(pw[j]), detail::bf16_hi(vw[j]), acc);
+                }
+                o[c][e] = __builtin_fmaf(acc, scale, o[c][e]);
+            }
+        }
+    }
 
     bool bad = false;
 #pragma unroll

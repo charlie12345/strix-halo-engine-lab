@@ -1852,7 +1852,13 @@ private:
     // TURBO only, default off (shared drafter lever, strix/profile/drafter.hpp): records of the split-KV window
     // attention (attn_core/split_kv_window_decode.hpp) for every block row of the solo and lane paths.
     [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier, std::size_t rows) {
-        const bool on = profile::drafter::split_kv_window(tier);  // refuses an explicit 1 outside TURBO
+#if defined(__HIPCC__)
+        constexpr bool hip_drafter = true;
+#else
+        constexpr bool hip_drafter = false;
+#endif
+        // Refuses an explicit 1 outside TURBO or on a non-HIP drafter (shared resolver).
+        const bool on = profile::drafter::split_kv_window(tier, hip_drafter);
 #if defined(__HIPCC__)
         namespace skw = attn_core::split_kv_window;
         if (!on) return 0U;
@@ -1862,7 +1868,8 @@ private:
                                         ") is outside the split-KV window admission (1..16 rows, windowed)");
         return skw::workspace_floats(c.block, c.heads, c.head_dim) * std::max<std::size_t>(rows / c.block, 1U);
 #else
-        (void)on;
+        // Backstop: the resolver already refuses this on a non-HIP drafter.
+        if (on) throw std::invalid_argument(std::string(profile::drafter::kSplitKvWindowBackendRefusal));
         (void)c;
         (void)rows;
         return 0U;

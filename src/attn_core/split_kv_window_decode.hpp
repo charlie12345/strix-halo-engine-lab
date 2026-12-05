@@ -370,6 +370,12 @@ __global__ __launch_bounds__(Policy::Shape::dim) void reduce_lanes_kernel(dense:
                         records + index * workspace_floats(image.rows, image.kv_heads * G, D));
 }
 
+// Admission of the ring: a wrapped cache must hold the window and the block's rows at once (window + rows <= slots),
+// or the block's stores overwrite keys its rows still read.
+inline bool ring_holds(const dense::PreparedBf16Args& a) {
+    return !a.wrapped || std::size_t{a.window} + a.rows <= a.cache_slots;
+}
+
 // The caller enqueues the ring stores for anchor .. anchor + rows first. device_anchor (graph replay) supplies the
 // anchor at run time; the grid depends only on rows and the KV heads (fixed per captured graph).
 template <class Policy, bool RowWindow>
@@ -377,7 +383,7 @@ hipError_t launch(const dense::PreparedBf16Args& args, const std::uint32_t* devi
                   hipStream_t stream) {
     constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group;
     const unsigned heads = args.kv_heads * G;
-    if (!Policy::valid(args) || !admits(args.rows, args.window, G) ||
+    if (!Policy::valid(args) || !admits(args.rows, args.window, G) || !ring_holds(args) ||
         workspace.size() < workspace_floats(args.rows, heads, D))
         return hipErrorInvalidValue;
     const dim3 grid(query_blocks(args.rows, G), args.kv_heads, kSegments);
@@ -401,7 +407,9 @@ hipError_t launch_lanes(const dense::PreparedBf16Args& image, std::span<const at
         workspace.size() / workspace_floats(image.rows, heads, D) < lanes.size())
         return hipErrorInvalidValue;
     for (unsigned i = 0; i < lanes.size(); ++i)
-        if (!Policy::valid(dense::bind_prepared_block<Policy>(image, i, lanes[i]))) return hipErrorInvalidValue;
+        if (const auto lane = dense::bind_prepared_block<Policy>(image, i, lanes[i]); !Policy::valid(lane) ||
+            !ring_holds(lane))
+            return hipErrorInvalidValue;
     const unsigned qblocks = query_blocks(image.rows, G);
     for (unsigned i = 0; i < attn::lanes::launch_count(lanes.size()); ++i) {
         const auto block = attn::lanes::make_block(lanes, i);

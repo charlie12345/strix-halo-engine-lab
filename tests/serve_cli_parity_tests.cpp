@@ -144,23 +144,25 @@ void helper_tests() {
 void drafter() {
     namespace pd = strix::profile::drafter;
     using strix::profile::Name;
+    for (const bool hip : {true, false})
     for (const char* value : {static_cast<const char*>(nullptr), "0", "1"})
         for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo}) {
             const strix::profile::Lookup env = [value](const char* key) -> const char* {
                 return std::string_view(key) == pd::kSplitKvWindowEnv ? value : nullptr;
             };
             const auto resolved = [&]() -> std::string {
-                try { return pd::split_kv_window(tier, env) ? "1" : "0"; }
+                try { return pd::split_kv_window(tier, hip, env) ? "1" : "0"; }
                 catch (const std::invalid_argument& e) { return std::string("refused: ") + e.what(); }
             };
             const sp::Config cli{{std::string(pd::kSplitKvWindow), resolved()}};
             const sp::Config server{{std::string(pd::kSplitKvWindow), resolved()}};
             gate("drafter", cli, server, {});
             const bool on = value && std::string_view(value) == "1";
-            const std::string want = !on ? "0" : tier == Name::turbo ? "1"
-                : "refused: STRIX_DRAFT_SPLITKV_WINDOW=1 requires the TURBO profile";
+            const std::string want = !on ? "0"
+                : tier != Name::turbo ? "refused: STRIX_DRAFT_SPLITKV_WINDOW=1 requires the TURBO profile"
+                : hip ? "1" : "refused: " + std::string(pd::kSplitKvWindowBackendRefusal);
             check(cli.at(std::string(pd::kSplitKvWindow)) == want,
-                  "drafter: split-KV window resolves to " + want + " (" + strix::profile::name(tier) + ")");
+                  "drafter: split-KV window resolves to " + want + " (" + strix::profile::name(tier) + (hip ? ", hip" : ", other backend") + ")");
         }
 }
 

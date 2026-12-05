@@ -556,6 +556,15 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
     window_require(matches == 1, "known window promoted tensor is not selected exactly once");
     return *selected;
 }
+// The routed launcher's serial kinds (weight_kind of hip_moe_experts_launcher.hip: F32, F16, BF16, Q8_0, IQ4_NL,
+// IQ4_XS, Q5_1, Q4_K, Q5_K and the GSQ-RCO formats Q2_0, Q4_0, Q5_0, Q3_K, Q6_K, IQ2_S, IQ3_XXS, IQ3_S).
+constexpr bool routed_serial_kind(std::uint32_t type) noexcept {
+    switch(type) {
+    case 0U: case 1U: case 30U: case 8U: case 20U: case 23U: case 7U: case 12U: case 13U:
+    case 42U: case 2U: case 6U: case 11U: case 14U: case 22U: case 18U: case 21U: return true;
+    default: return false;
+    }
+}
 bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
     const ExecutionStep& step, RoutedUnionProfile profile) {
     bool eligible=true;
@@ -570,10 +579,9 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         // STRIX_GSQ_WINDOW_EXPERTS=0 (diagnostic): GSQ routed experts stay out of windows (per-op serial fallback).
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
-        // Exact profile: gate == up in the grouped projection's wave set (Q4_K, Q5_K, Q8_0), down in the per-row
-        // wave-rows set (Q5_K, Q5_1, Q8_0; a Q4_K down layer keeps the serial row loop).
-        const bool admitted=profile.exact ?
-            (down ? (type==13U || type==7U || type==8U) : ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type))) :
+        // Exact profile: every serial kind. The launcher runs a layer in the moe-wave-rows kind set on that chain
+        // (when configured) and any other layer on the block-GEMV chain (q4pf-P1 grouped), as launch_typed does.
+        const bool admitted=profile.exact ? routed_serial_kind(type) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}

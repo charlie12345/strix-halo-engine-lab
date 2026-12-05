@@ -1853,6 +1853,7 @@ private:
     }
 
     void enqueue_foreground_round(RoundDrafts& round, std::span<const LaneRequest> lanes) {
+        serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER: foreground cohort draft
         resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
             device_ops::transform(lane_slots_, SeedRoundForeground{round.takes->device(), wide_round_ ? nullptr : round.next.data(), round.input.data()},

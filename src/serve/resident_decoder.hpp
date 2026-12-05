@@ -787,6 +787,42 @@ public:
         stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
     }
 
+    // Lagged resident round (STRIX_SPEC_LAGGED_COMMIT, serve::FixedKvCohort kLaggedStage): with lag, the round is
+    // staged on each slot's lag slot over its uncommitted head (session::RowAppendState append(..., lag = true)), at
+    // the head's full-acceptance frontier, with checkpoints of its own. The ring restores the lagged window whenever
+    // the head keeps fewer rows, so the frontier is the only position the lagged rows can be committed at. The lagged
+    // round verifies the cohort's tokens as given (no device-chained draft, no preview): keep and usable are the
+    // guaranteed row, and its reply is read inside the pass. Without lag: the call above.
+    void stage_resident_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
+                                  std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                  std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, bool lag) {
+        if (!lag) {
+            stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+            return;
+        }
+        if (std::ranges::any_of(lanes, [&](const auto& lane) {
+                const auto& state = slots_.at(lane.slot)->state();
+                return !state.staged() || state.lagged() || state.overrun();
+            }))
+            throw std::logic_error("resident decoder: a lagged round needs a staged head on every lane");
+        stage_lag_ = true;
+        try {
+            stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+        } catch (...) {
+            stage_lag_ = false;
+            throw;
+        }
+        stage_lag_ = false;
+    }
+
+    // Rolls back each lane's lagged window (keep 0) while its head stays staged.
+    void abort_lagged_slot_rows(std::span<const ::strix::session::SlotRows> lanes) {
+        for (const auto& lane : lanes) {
+            auto& state = slots_.at(lane.slot)->state();
+            if (state.lagged()) state.abort_lagged(backend_.programs());
+        }
+    }
+
     void stage_wide_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
                               std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
                               std::span<std::uint32_t> keep, std::span<std::uint32_t> usable,
@@ -2913,16 +2949,19 @@ private:
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
     void stage_cohort_group(unsigned slot, AppendState& state, ::strix::session::KvAppendChunk chunk) {
-        if (mixed_history_.size() < slot_capacity_) {
-            mixed_history_.resize(slot_capacity_);
-            mixed_kv_.resize(slot_capacity_);
+        // A lagged window keeps its own checkpoints: the head's are live until the head commits.
+        auto& histories = stage_lag_ ? mixed_lag_history_ : mixed_history_;
+        auto& kvs = stage_lag_ ? mixed_lag_kv_ : mixed_kv_;
+        if (histories.size() < slot_capacity_) {
+            histories.resize(slot_capacity_);
+            kvs.resize(slot_capacity_);
         }
-        auto& history = mixed_history_.at(slot);
-        auto& kv = mixed_kv_.at(slot);
+        auto& history = histories.at(slot);
+        auto& kv = kvs.at(slot);
         if (!history)
             history = std::make_unique<device::native::Buffer<float>>(session::cache_buffer_elements<float>(layout_.convolution_elements()));
         if (!kv) kv = std::make_unique<device::native::Buffer<std::uint16_t>>(Model::kv_checkpoint_elements());
-        staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
+        staged_groups_.push_back({&state, chunk, history->span(), kv->span(), stage_lag_});
     }
 
     [[nodiscard]] const float* active_slot_scores() const {
@@ -3028,7 +3067,7 @@ private:
                 refresh_directory |= !tape || entry.base != reinterpret_cast<std::uint64_t>(tape);
                 taped = std::min(taped, i);
             }
-            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, records});
+            mixed_windows_.push_back({lanes[i].slot, groups_[i].chunk.first_position, lanes[i].rows, records});
         }
         if (refresh_directory) publish_slot_directory();
         return taped;
@@ -3450,6 +3489,10 @@ private:
     std::vector<typename AppendState::StagedPrefix> mixed_prefixes_;
     std::vector<std::unique_ptr<device::native::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> mixed_kv_;
+    // Checkpoints of lagged windows (stage_resident_slot_rows(..., lag)); stage_lag_ marks the lagged stage.
+    std::vector<std::unique_ptr<device::native::Buffer<float>>> mixed_lag_history_;
+    std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> mixed_lag_kv_;
+    bool stage_lag_ = false;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&

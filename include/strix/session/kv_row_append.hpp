@@ -480,6 +480,7 @@ public:
         KvAppendChunk chunk;
         std::span<float> history_checkpoint;
         std::span<std::uint16_t> kv_checkpoint;
+        bool lag = false;  // stage on the lane's lag slot over its staged head (append(..., lag = true))
     };
 
     // Staged batch (the mixed verify pass of a cohort): ONE work over several lanes' windows, each lane left staged
@@ -503,7 +504,8 @@ public:
                     return prior.state == group.state;
                 }))
                 throw std::invalid_argument("invalid or duplicate resident staged lane");
-            group.state->require_append(group.chunk);
+            if (group.lag) group.state->require_lagged_append(group.chunk, group.history_checkpoint, group.kv_checkpoint);
+            else group.state->require_append(group.chunk);
             if (group.history_checkpoint.size() < group.state->history_.size())
                 throw std::invalid_argument("incomplete resident history checkpoint workspace");
             if (std::ranges::any_of(certain, [&](const AppendGroup& item) { return item.state == group.state; }))
@@ -551,7 +553,9 @@ public:
                     if (backup.saved.empty()) break;
                     backend.copy(std::span<const std::uint16_t>(backup.target), backup.saved);
                 }
-                taken.push_back({histories, backups, group.chunk.rows <= s.tape_rows_ && backups.front().saved.empty()});
+                // A lagged window never overwrites the tape of a taped head window.
+                taken.push_back({histories, backups, group.chunk.rows <= s.tape_rows_ && backups.front().saved.empty() &&
+                                                         !(group.lag && s.pending_->taped)});
             }
         } catch (...) {
             // Only scratch has been written: drain; no lane changed (a failed drain retires the lanes).
@@ -580,7 +584,7 @@ public:
             throw;
         }
         for (std::size_t i = 0; i < groups.size(); ++i)
-            groups[i].state->pending_.emplace(
+            (groups[i].lag ? groups[i].state->lagged_ : groups[i].state->pending_).emplace(
                 Pending{groups[i].chunk.rows, taken[i].history, taken[i].kv, false, taken[i].tape});
         for (const auto& item : certain) item.state->committed_ += item.chunk.rows;
     }
@@ -628,6 +632,8 @@ public:
         committed_ = rows;
     }
     bool staged() const { return pending_.has_value(); }
+    // Rows of the staged head window (0 when nothing is staged): a lagged window starts at committed() + this.
+    unsigned staged_rows() const { return pending_ ? pending_->rows : 0U; }
     bool poisoned() const { return poisoned_; }
     void poison() noexcept { poisoned_ = true; }
 

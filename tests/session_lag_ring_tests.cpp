@@ -64,6 +64,7 @@ struct Lane {
     State state{kPlan, {keys, values}, history};
     unsigned head_rows = 0, lag_rows = 0;
     unsigned head_slot = 0;  // checkpoint workspace of the head window; the lagged window takes the other one
+    bool use_stage_batch = false;  // stage windows through State::stage_batch (the mixed verify pass form)
     unsigned replays = 0;
 
     template <class T>
@@ -100,6 +101,13 @@ struct Lane {
 
     void append(unsigned rows, bool stage, unsigned slot = 0) {
         const auto first = state.committed();
+        if (stage && use_stage_batch) {
+            const typename State::StagedGroup group{&state, {first, rows}, history_backup[slot], kv_backup[slot]};
+            State::stage_batch(*this, std::span(&group, 1U), [&] { forward(first, rows); }, [] {});
+            head_rows = rows;
+            head_slot = slot;
+            return;
+        }
         state.append(*this, {first, rows}, history_backup[slot], kv_backup[slot], [&] { forward(first, rows); },
                      [] {}, nullptr, stage);
         if (stage) {
@@ -112,8 +120,15 @@ struct Lane {
         const auto first = state.committed() + head_rows;
         const unsigned slot = 1U - head_slot;
         try {
-            state.append(*this, {first, rows}, history_backup[slot], kv_backup[slot], [&] { forward(first, rows); },
-                         [] {}, nullptr, true, true);
+            if (use_stage_batch) {
+                // The mixed verify pass form: one staged batch whose group is flagged lag.
+                const typename State::StagedGroup group{&state, {first, rows}, history_backup[slot], kv_backup[slot],
+                                                        true};
+                State::stage_batch(*this, std::span(&group, 1U), [&] { forward(first, rows); }, [] {});
+            } else {
+                state.append(*this, {first, rows}, history_backup[slot], kv_backup[slot], [&] { forward(first, rows); },
+                             [] {}, nullptr, true, true);
+            }
         } catch (const std::invalid_argument&) {
             check(state.staged() && !state.poisoned(), "refused lagged window leaves the head");
             return false;
@@ -163,10 +178,11 @@ void require_equal(const Lane& ring, const Lane& sync, const char* what) {
     }
 }
 
-void random_sequences(unsigned seed, bool taped, bool batch_mode) {
+void random_sequences(unsigned seed, bool taped, bool batch_mode, bool staged_batch = false) {
     std::mt19937 rng(seed);
     const auto pick = [&](unsigned lo, unsigned hi) { return std::uniform_int_distribution<unsigned>(lo, hi)(rng); };
     Lane ring, sync;
+    ring.use_stage_batch = staged_batch;
     if (taped) {
         bind_tape(ring);
         bind_tape(sync);
@@ -278,6 +294,8 @@ int main() {
         random_sequences(seed, false, false);
         random_sequences(seed, true, false);
         random_sequences(seed, seed % 2U == 0U, true);
+        random_sequences(seed, false, seed % 2U == 0U, true);
+        random_sequences(seed, true, seed % 2U != 0U, true);
     }
     std::cout << "session lag ring tests passed\n";
     return 0;

@@ -5,9 +5,11 @@
 // logits that the replay of the kept rows leaves (STRIX_INKLING_SERVE_SLOT_TAPES=0). The slot tapes are bound when the
 // slots are allocated (bind_eager_slot_tapes), so one decoder runs the replay side on slots allocated with the setting
 // off, then allocates more slots with it on (every served slot then tapes) and repeats the same windows on fresh slots
-// with the same prompt. Both sides run the same pass geometry (one solo window, one two-lane mixed round per step).
-// A serial reference slot appends the solo lane's kept rows one decode row at a time: it names which side moved when
-// the two differ (the tape is the verify pass's own rows; the replay recomputes them in a pass of `keep` rows).
+// with the same prompt (one solo window, one two-lane mixed round per step). The solo window runs as a window program
+// only on a taped slot (taped_window_program_limit reads the slot's tape rows), eagerly on an untaped one, as in
+// serving. On each side a serial reference slot appends the solo lane's kept rows one decode row at a time: it names
+// which side moved when the two differ (the tape keeps the verify pass's own rows; the replay recomputes them in a
+// pass of `keep` rows), and the two serial slots must agree (slot and allocation invariance).
 
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #include "strix/session/staged_commit_counters.hpp"
@@ -53,8 +55,8 @@ inline unsigned slot_tape_commit(const char* checkpoint, profile::Name tier) {
     };
     std::vector<unsigned> prompt(prefix_rows);
     for (unsigned i = 0; i < prefix_rows; ++i) prompt[i] = token(0U, i);
-    // Slots: replay side solo 1, lanes 2 and 3, serial 4; taped side solo 5, lanes 6 and 7.
-    constexpr unsigned slots = 8U, mixed = 2U * width;
+    // Slots: replay side solo 1, lanes 2 and 3, serial 4; taped side solo 5, lanes 6 and 7, serial 8.
+    constexpr unsigned slots = 9U, mixed = 2U * width;
     set_slot_tape_setting(false);
     MiniResidentDecoder decoder(checkpoint, prefix_rows + stream_rows + 2U, prefill_chunk, true,
                                 MiniForwardBackend::resolve_step_graphs(), weight::kBf16WeightStorage, width, false,
@@ -137,7 +139,7 @@ inline unsigned slot_tape_commit(const char* checkpoint, profile::Name tier) {
     const auto replayed1 = counters.replayed.load(), taped1 = counters.taped.load();
     set_slot_tape_setting(true);
     decoder.allocate_slots(slots);  // every served slot tapes from here on
-    const auto taped = run_side(5U, 6U, 7U, 0U);
+    const auto taped = run_side(5U, 6U, 7U, 8U);
     const auto replayed2 = counters.replayed.load(), taped2 = counters.taped.load();
     std::cout << "INFO slot tape commit tier=" << tier_name << " replay side: replayed="
               << replayed1 - replayed0 << " taped=" << taped1 - taped0 << "; tape side: replayed="
@@ -161,14 +163,15 @@ inline unsigned slot_tape_commit(const char* checkpoint, profile::Name tier) {
         std::cout << '\n';
         return same;
     };
-    // Per step, images: replay side solo, serial, lane0, lane1; taped side solo, lane0, lane1.
+    // Per step, images on each side: solo, serial, lane0, lane1.
     for (unsigned step = 0; step < steps; ++step) {
         const auto& r = replay.images;
         const auto& t = taped.images;
-        mismatches += compare_image("solo tape/replay", step, t[3U * step], r[4U * step]) ? 0U : 1U;
-        mismatches += compare_image("lane0 tape/replay", step, t[3U * step + 1U], r[4U * step + 2U]) ? 0U : 1U;
-        mismatches += compare_image("lane1 tape/replay", step, t[3U * step + 2U], r[4U * step + 3U]) ? 0U : 1U;
-        (void)compare_image("solo tape/serial", step, t[3U * step], r[4U * step + 1U]);
+        mismatches += compare_image("solo tape/replay", step, t[4U * step], r[4U * step]) ? 0U : 1U;
+        mismatches += compare_image("lane0 tape/replay", step, t[4U * step + 2U], r[4U * step + 2U]) ? 0U : 1U;
+        mismatches += compare_image("lane1 tape/replay", step, t[4U * step + 3U], r[4U * step + 3U]) ? 0U : 1U;
+        mismatches += compare_image("serial/serial", step, t[4U * step + 1U], r[4U * step + 1U]) ? 0U : 1U;
+        (void)compare_image("solo tape/serial", step, t[4U * step], t[4U * step + 1U]);
         (void)compare_image("solo replay/serial", step, r[4U * step], r[4U * step + 1U]);
     }
     const bool tops_same = replay.tops == taped.tops;
@@ -183,9 +186,15 @@ inline unsigned slot_tape_commit(const char* checkpoint, profile::Name tier) {
                   << taped.next[lane] << '/' << replay.next[lane] << ")\n";
         mismatches += same ? 0U : 1U;
     }
-    const bool serial_same = std::memcmp(replay.logits[3].data(), taped.logits[0].data(),
-                                         replay.logits[3].size() * sizeof(float)) == 0;
-    std::cout << (serial_same ? "SAME" : "DIFF") << " solo next logits tape/serial\n";
+    const auto same_logits = [](const std::vector<float>& a, const std::vector<float>& b) {
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    std::cout << (same_logits(taped.logits[0], taped.logits[3]) ? "SAME" : "DIFF") << " solo next logits tape/serial\n";
+    std::cout << (same_logits(replay.logits[0], replay.logits[3]) ? "SAME" : "DIFF")
+              << " solo next logits replay/serial\n";
+    const bool serials = same_logits(replay.logits[3], taped.logits[3]);
+    std::cout << (serials ? "SAME" : "DIFF") << " serial next logits replay side/taped side\n";
+    mismatches += serials ? 0U : 1U;
     std::cout << (mismatches == 0U ? "PASS" : "FAIL") << " Inkling Mini slot tape commit tier="
               << tier_name << " mismatches=" << mismatches << '\n';
     return mismatches;

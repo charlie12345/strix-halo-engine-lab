@@ -1048,6 +1048,21 @@ public:
     bool lagged() const { return lagged_.has_value(); }
     bool overrun() const { return pending_ && pending_->overrun; }
 
+    // Device-positioned lag: round N+1 logically starts at committed + keep_N. When the head kept keep_N < rows, the
+    // overrun stub (its lagged window restored by settle_lag) is repaired by re-running the window at the committed
+    // frontier through the same staged append as a synchronous stage (chunk.first_position == committed()), so its KV
+    // rows, convolution history and tape are bitwise those of staging it there directly. The window keeps its shape.
+    // A failed re-run leaves nothing staged (and follows append's poison rules).
+    template <class Backend, class Work, class Validate>
+    void repair_overrun(Backend& backend, KvAppendChunk chunk, std::span<float> history_checkpoint,
+                        std::span<std::uint16_t> kv_checkpoint, Work work, Validate validate) {
+        if (poisoned_ || !pending_ || !pending_->overrun || lagged_ || chunk.first_position != committed_ ||
+            chunk.rows != pending_->rows)
+            throw std::invalid_argument("invalid resident lagged window repair");
+        pending_.reset();
+        append(backend, chunk, history_checkpoint, kv_checkpoint, std::move(work), std::move(validate), nullptr, true);
+    }
+
     template <class Backend>
     void abort_lagged(Backend& backend) {
         if (poisoned_ || !lagged_ || lagged_->overrun) throw std::invalid_argument("no resident lagged window");

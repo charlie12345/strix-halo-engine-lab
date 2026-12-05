@@ -2614,11 +2614,14 @@ void CohortDecoder::finish_lagged_round() {
             throw std::logic_error("cohort backend: one anchor pair per lagged group");
         r.commit.assign(n, 0U);
         for (std::size_t k = 0; k < n; ++k) {
-            if (r.usable[k] == 0U || r.usable[k] > r.groups[k].rows || r.keep[k] == 0U || r.keep[k] > r.usable[k])
+            if (r.usable[k] == 0U || r.usable[k] > r.groups[k].rows || r.keep[k] > r.usable[k])
                 throw std::logic_error("cohort backend: invalid resident proposal prefix");
             Lane* l = members[k];
-            if (l == nullptr) continue;  // ended since the round was enqueued: its window is cancelled (keep 0)
-            // The device read the lane's frontier from its own advanced state: it must be the committed one.
+            // Ended since the round was enqueued: its window is cancelled (keep 0); the device may have dropped it.
+            if (l == nullptr) continue;
+            if (r.keep[k] == 0U) throw std::logic_error("cohort backend: invalid resident proposal prefix");
+            // Device-positioned lag: the round started at the head's start + its device keep, which the host learned
+            // when it committed the head (l->position already moved by that keep). The anchor must name it.
             if (!anchors.empty() && (anchors[2U * k] != l->position || anchors[2U * k + 1U] != l->pending))
                 throw std::logic_error("lagged commit: the device anchor (" + std::to_string(anchors[2U * k]) + ", " +
                     std::to_string(anchors[2U * k + 1U]) + ") differs from the committed lane (" +

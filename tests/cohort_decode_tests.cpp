@@ -3625,6 +3625,13 @@ public:
             check(accept[g] == round.keep[g], "lagged commit: the host commits the device greedy prefix");
             auto& ctx = ctx_.at(lane);
             ctx.insert(ctx.end(), round.windows[g].begin(), round.windows[g].begin() + accept[g]);
+            if (accept[g] != round.rows[g]) {
+                // Partial keep: the device frontier moves to committed + keep, and a queued round is repaired there.
+                auto& device = device_.at(lane);
+                device.ctx = ctx;
+                device.pending = round.top[round.offsets[g] + accept[g] - 1U];
+                repair_next(lane, ctx, device.pending);
+            }
         }
         rounds_.pop_front();
         ++first_slot_;
@@ -3636,7 +3643,8 @@ public:
         for (auto& lane : device_) lane.valid = false;
     }
 
-    std::uint64_t lagged_submits = 0U, aborted_lanes = 0U, resident_rounds = 0U, steady_reads = 0U, steady_waits = 0U;
+    std::uint64_t lagged_submits = 0U, aborted_lanes = 0U, resident_rounds = 0U, steady_reads = 0U, steady_waits = 0U,
+                  repairs = 0U;
     std::uint64_t fail_submit_at = 0U, corrupt_anchor_at = 0U, discards = 0U;
     mutable std::uint64_t anchor_reads = 0U;
     [[nodiscard]] std::size_t unread() const noexcept { return rounds_.size(); }
@@ -3651,9 +3659,60 @@ private:
         std::vector<std::uint32_t> lanes, top, keep, usable;
         mutable std::vector<std::uint32_t> anchors;
         std::vector<std::vector<std::uint32_t>> windows;
+        std::vector<std::vector<std::uint32_t>> stops;
+        std::vector<std::uint32_t> offsets, rows;
         std::span<std::uint32_t> top_out, keep_out, usable_out;
         bool landed = false, read = false;
     };
+    // One lane's window on the device: the drafter proposes from (ctx, pending), the target scores, the greedy keep.
+    struct Pass {
+        std::vector<std::uint32_t> window, picks;
+        std::uint32_t keep = 0U;
+    };
+    Pass run_window(const std::vector<std::uint32_t>& base, std::uint32_t pending, std::uint32_t rows,
+                    std::span<const std::uint32_t> stop) const {
+        Pass p;
+        auto ctx = base;
+        p.window.push_back(pending);
+        ctx.push_back(pending);
+        for (std::uint32_t row = 1U; row < rows; ++row) {
+            const auto target = next_id(ctx, vocab_);
+            // A drafter that misses now and then: rejected rows must not reach the committed prefix.
+            const auto id = (ctx.size() % 5U == 3U) ? (target + 1U) % vocab_ : target;
+            p.window.push_back(id);
+            ctx.push_back(id);
+        }
+        p.picks.assign(rows, 0U);
+        std::vector<std::uint32_t> c = base;
+        for (std::uint32_t row = 0U; row < rows; ++row) {
+            c.push_back(p.window[row]);
+            p.picks[row] = next_id(c, vocab_);
+        }
+        p.keep = greedy_window_keep(p.window, p.picks, stop);
+        return p;
+    }
+    // CUDA ring contract: a lagged round is staged at its head's full-acceptance frontier. When the head commits a
+    // partial keep, the queued round of the lane is repaired on the device: re-run at the committed frontier with the
+    // pending id filled from the head's pick at keep - 1 (device-positioned lag), so its outputs, anchors and device
+    // advance equal staging it there directly.
+    void repair_next(std::uint32_t lane, const std::vector<std::uint32_t>& ctx, std::uint32_t pending) {
+        if (rounds_.size() < 2U) return;
+        auto& next = rounds_[1];
+        for (std::size_t g = 0; g < next.lanes.size(); ++g) {
+            if (next.lanes[g] != lane) continue;
+            auto p = run_window(ctx, pending, next.rows[g], next.stops[g]);
+            next.anchors[2U * g] = static_cast<std::uint32_t>(ctx.size());
+            next.anchors[2U * g + 1U] = pending;
+            std::ranges::copy(p.picks, next.top.begin() + static_cast<std::ptrdiff_t>(next.offsets[g]));
+            next.keep[g] = p.keep;
+            auto& device = device_.at(lane);
+            device.ctx = ctx;
+            device.ctx.insert(device.ctx.end(), p.window.begin(), p.window.begin() + p.keep);
+            device.pending = p.picks[p.keep - 1U];
+            next.windows[g] = std::move(p.window);
+            ++repairs;
+        }
+    }
 
     ResidentTicket enqueue(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                            std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
@@ -3680,30 +3739,19 @@ private:
             round.lanes.push_back(group.lane);
             round.anchors.push_back(static_cast<std::uint32_t>(device.ctx.size()));
             round.anchors.push_back(device.pending);
-            auto ctx = device.ctx;
-            std::vector<std::uint32_t> window{device.pending};
-            ctx.push_back(device.pending);
-            for (std::uint32_t row = 1U; row < group.rows; ++row) {
-                const auto target = next_id(ctx, vocab_);
-                // A drafter that misses now and then: rejected rows must not reach the committed prefix.
-                const auto id = (ctx.size() % 5U == 3U) ? (target + 1U) % vocab_ : target;
-                window.push_back(id);
-                ctx.push_back(id);
-            }
-            auto picks = std::span(round.top).subspan(offset, group.rows);
-            std::vector<std::uint32_t> c = device.ctx;
-            for (std::uint32_t row = 0U; row < group.rows; ++row) {
-                c.push_back(window[row]);
-                picks[row] = next_id(c, vocab_);
-            }
-            const auto kept = greedy_window_keep(window, picks, stops[g]);
-            round.keep.push_back(kept);
+            auto p = run_window(device.ctx, device.pending, group.rows, stops[g]);
+            std::ranges::copy(p.picks, round.top.begin() + static_cast<std::ptrdiff_t>(offset));
+            round.keep.push_back(p.keep);
             round.usable.push_back(group.rows);
-            // Device advance: the kept rows join the frontier and the last kept pick is the next anchor.
-            device.ctx.insert(device.ctx.end(), window.begin(), window.begin() + kept);
-            device.pending = picks[kept - 1U];
+            round.stops.emplace_back(stops[g].begin(), stops[g].end());
+            round.offsets.push_back(static_cast<std::uint32_t>(offset));
+            round.rows.push_back(group.rows);
+            // Device advance at the full-acceptance frontier (the ring stages the next round there); a partial keep
+            // is repaired when this round commits (repair_next).
+            device.ctx.insert(device.ctx.end(), p.window.begin(), p.window.end());
+            device.pending = p.picks.back();
             device.valid = true;
-            round.windows.push_back(std::move(window));
+            round.windows.push_back(std::move(p.window));
             offset += group.rows;
         }
         rounds_.push_back(std::move(round));
@@ -3720,7 +3768,7 @@ void test_lagged_commit() {
     struct Run {
         std::vector<std::vector<std::uint32_t>> ids;
         std::array<std::uint64_t, 2> reads{};
-        std::uint64_t lagged = 0U, aborted = 0U, rounds = 0U, steady_reads = 0U, steady_waits = 0U;
+        std::uint64_t lagged = 0U, aborted = 0U, rounds = 0U, steady_reads = 0U, steady_waits = 0U, repairs = 0U;
     };
     // lanes, requests, max tokens base: requests > lanes admit while others decode (membership flushes); short and
     // stopped requests end inside lagged windows (max-tokens bound, lagged stops); long ones reach the lag bound.
@@ -3759,6 +3807,7 @@ void test_lagged_commit() {
         out.rounds = backend.resident_rounds;
         out.steady_reads = backend.steady_reads;
         out.steady_waits = backend.steady_waits;
+        out.repairs = backend.repairs;
         return out;
     };
     if (!resident_round_inputs_enabled() || !dynamic_draft_depth_enabled()) return;
@@ -3780,7 +3829,10 @@ void test_lagged_commit() {
                   << "/" << sync.reads[0] << "; lag rounds " << lag.rounds << " lagged " << lag.lagged
                   << " fence waits " << lag.reads[1] << "/" << lag.reads[0] << " aborted windows " << lag.aborted
                   << "; steady C" << c.lanes << " fence waits " << lag.steady_waits << "/" << lag.steady_reads
-                  << " (sync " << sync.steady_waits << "/" << sync.steady_reads << ")\n";
+                  << " (sync " << sync.steady_waits << "/" << sync.steady_reads << ") repaired windows "
+                  << lag.repairs << "\n";
+        // Partial keeps are common (the drafter misses): the ring repairs the next window instead of dropping it.
+        check(lag.repairs != 0U, "lagged commit " + name + ": partial keeps repair the lagged window");
         if (name == "steady C8") {
             // Steady state (every lane decoding, none ended): the synchronous run waits on every read; the lagged run
             // only on its first read and once per lag bound (64 rounds).

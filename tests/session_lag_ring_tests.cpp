@@ -1,7 +1,8 @@
 // Depth-2 ring of staged windows in RowAppendState: a lagged window (round N+1) staged on top of an uncommitted head
 // (round N). Random windows and keeps: every commit of the head leaves the convolution histories, the frontier and the
 // visible KV cells bitwise equal to the sequential staged commit of the head alone; an overrun lagged window (head
-// kept partially) aborts to exactly that state; a fully kept head promotes the lagged window.
+// kept partially) aborts to exactly that state, or is repaired at committed + keep bitwise equal to the synchronous
+// stage there; a fully kept head promotes the lagged window.
 #include "strix/session/kv_row_append.hpp"
 
 #include <array>
@@ -29,6 +30,7 @@ constexpr unsigned kContext = 512;
 constexpr unsigned kHistoryRows = 3;
 constexpr unsigned kMaxChunk = 8;
 constexpr unsigned kWindow = 4;
+unsigned total_repairs = 0;
 
 // Visit 0: full cache, two streams (widths 3 and 2). Visit 1: sliding window (ring), one stream of width 5.
 struct Traits {
@@ -203,7 +205,7 @@ void random_sequences(unsigned seed, bool taped, bool batch_mode, bool staged_ba
             done += chunk;
         }
     ring.append(pick(1U, kMaxChunk), true);
-    unsigned lags = 0, overruns = 0, promotions = 0, aborts = 0;
+    unsigned lags = 0, overruns = 0, promotions = 0, aborts = 0, repairs = 0;
     for (unsigned round = 0; round < 60U && ring.state.committed() + 3U * kMaxChunk < kContext; ++round) {
         const unsigned head = ring.head_rows;
         bool lag = ring.stage_lag(pick(1U, kMaxChunk));
@@ -237,6 +239,26 @@ void random_sequences(unsigned seed, bool taped, bool batch_mode, bool staged_ba
                 refused = true;
             }
             check(refused && !ring.state.poisoned(), "an overrun window admits keep 0 only");
+            if (pick(0U, 1U) != 0U) {
+                // Device-positioned repair: the window re-runs at committed + keep and commits any prefix, bitwise
+                // equal to the synchronous stage of the same window there.
+                const auto first = ring.state.committed();
+                const unsigned rows = ring.lag_rows, slot = 1U - ring.head_slot;
+                ring.state.repair_overrun(ring, {first, rows}, ring.history_backup[slot], ring.kv_backup[slot],
+                                          [&] { ring.forward(first, rows); }, [] {});
+                check(ring.state.staged() && !ring.state.overrun(), "repaired window is a head");
+                ring.head_rows = rows;
+                ring.head_slot = slot;
+                const unsigned lag_keep = pick(0U, rows);
+                sync.append(rows, true);
+                sync.commit(lag_keep, batch, tokens);
+                ring.commit(lag_keep, batch, tokens);
+                require_equal(ring, sync, "repaired lagged window equals the synchronous stage at committed + keep");
+                ++repairs;
+                check(!ring.state.staged(), "ring drained");
+                ring.append(pick(1U, kMaxChunk), true, pick(0U, 1U));
+                continue;
+            }
             ring.head_rows = ring.lag_rows;
             ring.commit(0U, batch, tokens);
             require_equal(ring, sync, "overrun abort restores the state after the head's commit");
@@ -245,6 +267,7 @@ void random_sequences(unsigned seed, bool taped, bool batch_mode, bool staged_ba
         ring.append(pick(1U, kMaxChunk), true, pick(0U, 1U));
     }
     check(lags > 0U && promotions > 0U && overruns > 0U, "sequence covered promotion and overrun");
+    total_repairs += repairs;
     (void)aborts;
     // Both lanes continue identically.
     if (ring.state.staged()) {
@@ -346,6 +369,7 @@ int main() {
         random_sequences(seed, false, seed % 2U == 0U, true);
         random_sequences(seed, true, seed % 2U != 0U, true);
     }
-    std::cout << "session lag ring tests passed\n";
+    check(total_repairs > 0U, "repaired lagged windows were exercised");
+    std::cout << "session lag ring tests passed (repairs " << total_repairs << ")\n";
     return 0;
 }

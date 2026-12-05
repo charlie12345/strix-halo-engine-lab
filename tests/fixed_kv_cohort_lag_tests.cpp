@@ -44,7 +44,15 @@ struct RingDecoder {
     struct Slot {
         std::vector<std::uint32_t> history;
         std::optional<std::vector<std::uint32_t>> head, lag;
+        // Device-positioned mode: the head's device keep and top, and the lagged window's ids (the caller's buffer, as
+        // the device fills its placeholder there), top and keep, rewritten by a repair.
+        std::uint32_t head_keep = 0U;
+        std::vector<std::uint32_t> head_top, lag_top;
+        std::uint32_t lag_keep = 0U;
+        std::span<std::uint32_t> lag_ids;
     };
+    bool positioned = false;
+    std::uint32_t repairs = 0, drops = 0;
     std::vector<Slot> slots;
     std::uint32_t promotions = 0, restores = 0, aborts = 0;
     bool fail_lag = false;
@@ -94,6 +102,15 @@ struct RingDecoder {
             }
             keep[i] = accepted;
             usable[i] = lanes[i].rows;
+            const auto tops = top.subspan(at, lanes[i].rows);
+            if (lag) {
+                s.lag_top.assign(tops.begin(), tops.end());
+                s.lag_keep = accepted;
+                s.lag_ids = ids.subspan(at, lanes[i].rows);
+            } else {
+                s.head_top.assign(tops.begin(), tops.end());
+                s.head_keep = accepted;
+            }
             (lag ? s.lag : s.head).emplace(ids.begin() + static_cast<std::ptrdiff_t>(at),
                                           ids.begin() + static_cast<std::ptrdiff_t>(at + lanes[i].rows));
             at += lanes[i].rows;
@@ -123,7 +140,27 @@ struct RingDecoder {
                 if (keep[i] == lanes[i].rows) {
                     s.head = std::move(s.lag);
                     ++promotions;
+                } else if (positioned && keep[i] == s.head_keep && keep[i] != 0U) {
+                    // The device ran N+1 from its own keep: the window re-runs at committed + keep with the
+                    // placeholder id filled by the head's pick at keep - 1, bitwise its synchronous stage there.
+                    s.lag_ids[0] = s.head_top[keep[i] - 1U];
+                    const auto rows = static_cast<std::uint32_t>(s.lag_ids.size());
+                    auto h = s.history;
+                    std::uint32_t accepted = 1U;
+                    bool hit = true;
+                    for (std::uint32_t r = 0; r < rows; ++r) {
+                        h.push_back(s.lag_ids[r]);
+                        s.lag_top[r] = model(h);
+                        if (r + 1U < rows) {
+                            hit = hit && s.lag_ids[r + 1U] == s.lag_top[r];
+                            if (hit) ++accepted;
+                        }
+                    }
+                    s.lag_keep = accepted;
+                    s.head.emplace(s.lag_ids.begin(), s.lag_ids.end());
+                    ++repairs;
                 } else {
+                    if (positioned) ++drops;
                     ++restores;
                 }
                 s.lag.reset();
@@ -131,6 +168,7 @@ struct RingDecoder {
             at += lanes[i].rows;
         }
     }
+    [[nodiscard]] bool slot_lag_kept(std::uint32_t slot) const { return slots.at(slot).head.has_value(); }
     void abort_lagged_slot_rows(std::span<const SlotRows> lanes) {
         for (const auto& lane : lanes) {
             auto& s = slots.at(lane.slot);
@@ -177,8 +215,9 @@ Verified verify(Cohort& cohort, Round r) {
     return v;
 }
 
-std::unique_ptr<Cohort> make(RingDecoder*& raw) {
+std::unique_ptr<Cohort> make(RingDecoder*& raw, bool positioned = false) {
     auto decoder = std::make_unique<RingDecoder>();
+    decoder->positioned = positioned;
     raw = decoder.get();
     auto cohort = std::make_unique<Cohort>(std::move(decoder), 4096U, 16U, kLanes);
     for (std::uint32_t lane = 0; lane < kLanes; ++lane) {
@@ -270,6 +309,72 @@ void run(unsigned seed) {
     check(lag_raw->promotions != 0U && lag_raw->restores != 0U && lag_raw->aborts != 0U, tag + "every ring path ran");
 }
 
+// Device-positioned lag: N+1 logically starts at committed + device keep_N. A lane whose head keeps its device keep
+// (full or partial) has its lagged window repaired there and commits any prefix of it; the committed rows, the ids
+// and the lagged scores equal the synchronous order with the same window staged at committed + keep_N. Only a lane
+// cut by the host below its device keep (EOS, max tokens, an ended lane) drops its window (keep 0).
+void run_positioned(unsigned seed) {
+    Rng rng(seed);
+    RingDecoder* sync_raw = nullptr;
+    RingDecoder* lag_raw = nullptr;
+    auto sync = make(sync_raw);
+    auto lag = make(lag_raw, true);
+    const std::string tag = "positioned seed " + std::to_string(seed) + ": ";
+    for (int step = 0; step < 40; ++step) {
+        const auto n = make_round(rng);
+        auto next = make_round(rng);
+        const auto vs = verify(*sync, n);
+        const auto vl = verify(*lag, n);
+        check(vs.top == vl.top && vs.keep == vl.keep, tag + "round N scores");
+        (void)verify(*lag, next);
+        check(lag->lagged_round_staged(), tag + "round N+1 staged on the lag slot");
+        auto keep_n = vs.keep;  // the host commits the device keep; one in four lanes is cut by the host
+        for (auto& k : keep_n)
+            if (rng() % 4U == 0U) k = static_cast<std::uint32_t>(rng() % (k + 1U));
+        if (rng() % 8U == 0U) {
+            lag->abort_lagged();
+            lag->commit_or_abort(keep_n);
+            sync->commit_or_abort(keep_n);
+        } else {
+            lag->commit_or_abort(keep_n);
+            sync->commit_or_abort(keep_n);
+            std::size_t at = 0, at_n = 0;
+            std::vector<bool> kept(kLanes, false);
+            for (std::size_t i = 0; i < next.groups.size(); ++i) {
+                kept[i] = keep_n[i] == vs.keep[i] && keep_n[i] != 0U;
+                check(lag_raw->slot_lag_kept(next.groups[i].lane) == kept[i], tag + "window kept iff no host cut");
+                if (kept[i] && keep_n[i] != n.groups[i].rows) next.tokens[at] = vs.top[at_n + keep_n[i] - 1U];
+                at += next.groups[i].rows;
+                at_n += n.groups[i].rows;
+            }
+            const auto vs2 = verify(*sync, next);
+            auto keep_next = vs2.keep;
+            at = 0;
+            for (std::size_t i = 0; i < next.groups.size(); ++i) {
+                const auto& slot = lag_raw->slots[next.groups[i].lane];
+                if (kept[i]) {
+                    check(std::equal(slot.lag_top.begin(), slot.lag_top.end(), vs2.top.begin() +
+                                     static_cast<std::ptrdiff_t>(at)), tag + "repaired scores == synchronous");
+                    check(slot.lag_keep == vs2.keep[i], tag + "repaired device keep == synchronous");
+                    if (rng() % 3U == 0U) keep_next[i] = static_cast<std::uint32_t>(rng() % (keep_next[i] + 1U));
+                } else {
+                    keep_next[i] = 0U;
+                }
+                at += next.groups[i].rows;
+            }
+            lag->commit_or_abort(keep_next);
+            sync->commit_or_abort(keep_next);
+        }
+        for (std::uint32_t s = 0; s < kLanes; ++s) {
+            check(lag_raw->slots[s].history == sync_raw->slots[s].history, tag + "committed rows bitwise equal");
+            check(!lag_raw->slots[s].head && !lag_raw->slots[s].lag && !sync_raw->slots[s].head,
+                  tag + "nothing left staged");
+        }
+        if (failures != 0) return;
+    }
+    check(lag_raw->promotions != 0U && lag_raw->repairs != 0U && lag_raw->drops != 0U, tag + "every ring path ran");
+}
+
 // Round N+1 that does not match the pending round N (other lane order, a score reader) or whose lagged stage throws:
 // N stays pending and committable, no lag slot is left dirty, and the committed rows equal the synchronous order.
 void refused_lagged_rounds() {
@@ -314,6 +419,7 @@ int main() {
     setenv("STRIX_SPEC_LAGGED_COMMIT", "1", 1);
 #endif
     for (unsigned seed = 1; seed <= 64U && failures == 0; ++seed) run(seed);
+    for (unsigned seed = 1; seed <= 64U && failures == 0; ++seed) run_positioned(seed);
     if (failures == 0) refused_lagged_rounds();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);

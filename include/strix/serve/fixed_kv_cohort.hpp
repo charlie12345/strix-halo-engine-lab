@@ -1703,6 +1703,11 @@ private:
             decoder.stage_resident_slot_rows(lanes, ids, top, stops, keep, keep, bool{});
             decoder.abort_lagged_slot_rows(lanes);
         };
+    // Device-positioned lag: N+1 logically starts at committed + keep_N. The decoder repairs (re-runs at that
+    // frontier, bitwise equal to the synchronous stage there) the lagged window of a lane whose head keeps fewer rows
+    // than staged, and reports per slot whether a window is still staged after the head's commit.
+    static constexpr bool kPositionedLag = kLaggedStage &&
+        requires(const Decoder& decoder) { { decoder.slot_lag_kept(std::uint32_t{}) } -> std::convertible_to<bool>; };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
     static constexpr bool kStageWholeRound = kMixed && requires {
@@ -2280,8 +2285,9 @@ private:
         verify_pending_ = true;
     }
 
-    // Commits mixed_lanes_ with mixed_keep_. A lane whose lagged window was restored by its head's partial commit holds
-    // no staged rows any more: it is left out, and it may only keep zero rows.
+    // Commits mixed_lanes_ with mixed_keep_. A lane whose lagged window was dropped by its head's commit (restored
+    // under a partial keep, or under a host cut with device-positioned lag) holds no staged rows any more: it is left
+    // out, and it may only keep zero rows. A repaired window commits any prefix.
     void commit_mixed_lanes() {
         if (lag_dropped_.empty()) {
             decoder_->commit_slot_rows(std::span<const SlotRows>(mixed_lanes_),
@@ -2397,8 +2403,13 @@ private:
             // Lanes are in the same order in both rounds (stage_lagged_over_head).
             lag_dropped_.assign(mixed_lanes_.size(), 0U);
             bool any_dropped = false;
-            for (std::size_t i = 0; i < head.lanes.size(); ++i)
-                if (mixed_staged_ && head_keep[i] != head.lanes[i].rows) lag_dropped_[i] = any_dropped = true;
+            for (std::size_t i = 0; i < head.lanes.size(); ++i) {
+                bool dropped = head_keep[i] != head.lanes[i].rows;
+                // A decoder with device-positioned lag windows repairs a lane's window at committed + keep (it then
+                // commits any prefix); only the lanes it reports dropped (keep 0 under a host cut) keep zero rows.
+                if constexpr (kPositionedLag) dropped = !decoder_->slot_lag_kept(head.lanes[i].slot);
+                if (mixed_staged_ && dropped) lag_dropped_[i] = any_dropped = true;
+            }
             if (!any_dropped) lag_dropped_.clear();
             lag_head_.reset();
             if (!mixed_staged_) {  // the lagged stage never completed: nothing is staged now

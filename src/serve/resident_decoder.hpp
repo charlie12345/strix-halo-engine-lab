@@ -2656,7 +2656,7 @@ private:
                             Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
         } else {
 #if defined(__HIPCC__)
-            const unsigned bits = core::screened_head_plan::plane_bits(lanes);
+            const unsigned bits = core::screened_head_plan::plane_bits();
 #else
             const unsigned bits = 8U;  // the CUDA binding keeps the measured 8-bit plane
 #endif
@@ -2756,12 +2756,6 @@ private:
         const auto lanes = Model::screen_lanes(served_cli_route_ || explicit_packed_cohort_, served_head_wide_, group,
                                              cohort, capacity);
         if (lanes < 2U) return false;
-        // A one-lane screen built on the narrow plane is rebuilt at the multi-lane width (plane_bits) before it grows.
-        if (!uses_packed_screen_weights() && screen_->plane_bits() != core::screened_head_plan::plane_bits(lanes)) {
-            bind_screen(lanes);
-            if (!screen_->usable()) return false;
-            std::cerr << Model::log_name << " head screen rebuilt lanes " << lanes << " plane_bits " << screen_->plane_bits() << '\n';
-        }
         if (!screen_->reserve_lanes(lanes) &&
             (lanes <= kCohortPassRows || !screen_->reserve_lanes(kCohortPassRows)))
             return false;

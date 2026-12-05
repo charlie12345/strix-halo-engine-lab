@@ -193,14 +193,15 @@ inline PlaneView make_view(const ResidentPlan& plan, const void* data, const voi
 inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
 
 // Plane code width of the BF16 binding (EXACT at every width: the bound is rigorous, so a narrower plane only changes how
-// many rows the BF16 rescore keeps). One-lane screens default to 4 bits (pass 1 reads 1296 instead of 2448 B per row at
-// width 2304; the 16384-row candidate capacity keeps the full-head fallback); multi-lane screens keep 8 bits, whose
-// tighter bound keeps every lane's candidate list short. STRIX_SCREENED_HEAD_BITS=8|4|2 forces one width.
-inline unsigned plane_bits(unsigned lanes) {
-    static const std::size_t forced = env_choice("STRIX_SCREENED_HEAD_BITS", 3U, {"8", "4", "2"});
-    constexpr unsigned table[] = {8U, 4U, 2U};
-    if (forced < 3U) return table[forced];
-    return lanes <= 1U ? 4U : 8U;
+// many rows the BF16 rescore keeps). STRIX_SCREENED_HEAD_BITS=8 (default) | 4 | 2. Measured on gfx1151 (inkling2 C1 EXACT,
+// K 2304, 201024 rows): 4 bits reads 1296 instead of 2448 B per row, pass 1 2181 -> 1801 us, pass 2 5.7 -> 7.3 us, same
+// ids; the served route screens verify lanes (4-8) on this plane, which is not yet measured at 4 bits, so 8 stays default.
+inline unsigned plane_bits() {
+    static const unsigned bits = [] {
+        constexpr unsigned table[] = {8U, 4U, 2U};
+        return table[env_choice("STRIX_SCREENED_HEAD_BITS", 0U, {"8", "4", "2"})];
+    }();
+    return bits;
 }
 
 // ---- Lanes: several independent activation rows against the same head (cohort lanes, verify rows). ----

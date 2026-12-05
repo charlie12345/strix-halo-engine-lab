@@ -965,7 +965,7 @@ inline Device upload(const void* host, std::size_t bytes) {
 // (rows * plane row_bytes, 0.53 x the BF16 head at 8 bits) + 8 B per row of norms + scratch_layout(rows, capacity).
 // Plane width: screened_head_plan::plane_bits. On synthetic Gaussian rows the 4-bit bound keeps nearly every row (CPU
 // test: 1200 of 1200, peaked cos 0.15 1175 of 1500), but on the real inkling2 head (K 2304, 201024 rows, gfx1151) the
-// one-lane 4-bit pass 2 runs 7.3 us vs 5.7 us at 8 bits (no capacity fallback) while pass 1 drops 2181 -> 1801 us.
+// one-row 4-bit pass 2 runs 7.3 us vs 5.7 us at 8 bits (no capacity fallback) while pass 1 drops 2181 -> 1801 us.
 class ResidentScreen {
 public:
     static constexpr unsigned kCapacity = screened_head_plan::kCapacity;

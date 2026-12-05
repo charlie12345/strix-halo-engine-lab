@@ -771,12 +771,17 @@ public:
     // True when this image runs the TURBO register-B W6 kernel (receipts name only the bound tensors).
     [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
     // A row's bits are the same at every call height up to max_rows (grouped prefill concatenates member rows):
-    // the activation class does not change with the height, and the bound body is height-invariant. Only the HIP
-    // register-B W6 body is (q6p32_register_b.hpp: a row's bits never depend on the live height or the chunking;
-    // project() and project_group() take it at every height). Other bodies pick splits / operands by height.
+    // the activation class does not change with the height and every body a call can take keeps each output's full-K
+    // order. The tiled W6 image does: grouped calls take register-B (a row's bits never depend on the live height or
+    // chunking, q6p32_register_b.hpp); a lone image takes body::project_packed with one K split at every height
+    // (tensor_projection_live_splits), whose row / column tiling never reorders an output's K reduction, from FP32
+    // rows (fused, <= kTensorW6SmallRows) or the same BF16 rounding staged (prepare_activations).
     [[nodiscard]] bool rows_invariant(unsigned max_rows) const noexcept {
-        return register_b_ != nullptr &&
-            tensor_projection_activation_rows_invariant(wide_activation_, max_rows, native_fp8_attention_, activation_policy_);
+        if (!register_b_ || !tiled_w6_ || format_ != TensorWeight::w6_group32) return false;
+        for (unsigned rows = 1U; rows <= max_rows; ++rows)
+            if (splits(rows) != 1U) return false;
+        return tensor_projection_activation_rows_invariant(wide_activation_, max_rows, native_fp8_attention_,
+                                                           activation_policy_);
     }
 
 private:
@@ -935,16 +940,6 @@ template <std::size_t Max, class Find, class Exact>
             for (std::size_t j = begin; j < i; ++j) {
                 const auto& projection = projections[j];
                 auto* y = projection.output + std::size_t{first} * projection.outputs;
-#if defined(__HIPCC__)
-                // A register-B image outside a group (output projection, K/V beside a BF16 tap) keeps its bound body
-                // at every height: the height-chosen fallbacks below would make a row's bits depend on its call height.
-                if (images[j]->register_b_bound()) {
-                    prepared.reset();  // register-B stages its own rows in work.activations
-                    const auto status = images[j]->project(x, live, y, projection.outputs, epilogue, work, stream);
-                    if (status != success) return status;
-                    continue;
-                }
-#endif
                 if (images[j]->fuse_activation(x, y, projection.outputs, live) &&
                     images[j]->activation(rows) == TensorActivation::bf16) {
                     const auto status = images[j]->project_fused(x, live, y, projection.outputs,

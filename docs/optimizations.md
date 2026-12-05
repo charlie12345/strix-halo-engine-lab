@@ -1497,6 +1497,18 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 - **Measured gain:** plain decode, prose prompt, 256 tokens, ON vs all four switches off, interleaved ABAB on one node: 1K 43.95 -> 41.59 ms/step (-5.4 %), 32K 46.75 -> 43.92 ms/step (-6.1 %), 262K (explicit YaRN factor 2, default prefill, 128 tokens) 49.46 -> 45.91 ms/step (-7.2 %, 20.2 -> 21.8 tok/s); tokens identical in every pair
 - **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../src/hip_moe_q4k_a8_probe.hip)
 
+<a id="moe-r1-one-row-ahead"></a>
+### Shared R1 MoE: one-row tail chunk ahead
+
+**Engines:** every model on the shared microscaled R1 HIP decode (Inkling 2 Mini NVFP4 / MXFP8). **Control:** `STRIX_MOE_R1_ONE_ROW_AHEAD`. **Default:** 1.
+
+The one-row HIP gate_up and paired down_combine kernels loaded each wave's tail chunk only after the full chunks were decoded. The ahead forms issue it with the first full chunk and keep the incumbent NVFP4 per-row decode order, so every FMA, shuffle and combine is unchanged.
+
+- **Exactness evidence:** bitwise; the `microscaled_r1_hip` fixture compares the ahead gate_up with the incumbent kernel and the paired down with `down_combine` (digests and memcmp). Scratch 0, no spills.
+- **Off switch:** `STRIX_MOE_R1_ONE_ROW_AHEAD=0` (the previous kernels)
+- **Measured gain (kernel only):** gfx1151 `microscaled_r1_hip --bench-one-row` (2304/1152, top-8, uniform): NVFP4 gate+down 0.2095 / 0.2110 -> 0.2009 / 0.2018 ms per launch, down 0.0746 / 0.0780 -> 0.0722 / 0.0731 ms; MXFP8 flat. No served claim yet.
+- **Implementation:** [microscaled_r1.hpp](../src/moe_core/microscaled_r1.hpp)
+
 <a id="qwen27-hip-decode-step"></a>
 
 ### Qwen 27B HIP: decode launch fusion, one IU4 sweep for 16-row windows, EXACT 64-row prefill windows

@@ -67,7 +67,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     validate_prompt_tensor_contract(options,manifest,compiled,access);
     const auto make_plan = [&](std::uint32_t rows) {
         return compile_known_prefix_prefill(model, compiled, manifest, access,
-            {rows,true,true,true,true,KnownWindowOutputPolicy::terminal_row,
+            {rows,true,true,true,!options.teacher_prompt_route || options.known_prefix_expert_union,
+             options.teacher_prompt_route ? KnownWindowOutputPolicy::all_rows : KnownWindowOutputPolicy::terminal_row,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_workspace_budget,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_metadata_budget / 2U,
              true,true,true,true,true,false,compact_prompt_memory(options),true,score_ring_rows});
@@ -127,6 +128,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     result.metadata = add(add(plan.host_metadata_payload_bytes, map_bytes), add(plan.host_metadata_payload_bytes, map_bytes));
     result.runtime_payload = add(mul(mul(plan.logical_rows, compiled.execution.steps.size()), sizeof(std::uint32_t)),
         add(map_bytes, add(mul(plan.logit_row_indices.size(), sizeof(ExecutionBufferAddress)), mul(model.vocab_size, 2U * sizeof(float)))));
+    if (options.teacher_prompt_route)
+        result.runtime_payload = add(result.runtime_payload, mul(mul(plan.logical_rows, model.vocab_size), sizeof(float)));
     registered.temporary=result.runtime_payload;
     YarnPrefillOwnerGeometry geometry;
     geometry.compact_scores = plan.qsa_score_ring_workspace_bytes != 0;
@@ -153,7 +156,9 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         slot_metadata = add(slot_metadata, tail.host_metadata_payload_bytes);
         result.tails = add(result.tails, add(add(tail.arena.physical.total_bytes, 65552U),tail.qsa_score_ring_workspace_bytes));
         result.metadata = add(result.metadata, add(tail.host_metadata_payload_bytes, tail.host_metadata_payload_bytes));
-        if (options.known_prefix_prefill_rows == 16384U)
+        if (options.teacher_prompt_route)
+            result.runtime_payload = add(result.runtime_payload, mul(mul(rows, model.vocab_size), sizeof(float)));
+        if (options.teacher_prompt_route || options.known_prefix_prefill_rows == 16384U)
             result.metadata = add(result.metadata, static_cast<std::uint64_t>(tail.logit_row_indices.size()) * 2U * sizeof(std::uint32_t));
     }
     if (full_owners)

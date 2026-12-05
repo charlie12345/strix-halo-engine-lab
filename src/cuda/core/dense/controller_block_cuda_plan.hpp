@@ -14,9 +14,10 @@
 
 namespace strix::cuda_core {
 
-// The width of the tensor-core specialisation.
-inline constexpr unsigned kControllerWidth = 2304U;
-static_assert(core::controller_block::row_regs(kControllerWidth) == 9U);
+// The width of the tensor-core specialisation: the controller shape the shared plan is instantiated for.
+inline constexpr unsigned kControllerWidth = core::controller_block::InstantiatedShape::width;
+inline constexpr unsigned kControllerRegs = core::controller_block::row_regs(kControllerWidth);
+static_assert(kControllerRegs != 0U && kControllerRegs * core::controller_block::kThreads == kControllerWidth);
 // The readout is a separate launch on this backend.
 [[nodiscard]] inline bool controller_block_admits(const core::controller_block::Args& a) noexcept {
     return a.message != nullptr && a.bank0 == nullptr &&

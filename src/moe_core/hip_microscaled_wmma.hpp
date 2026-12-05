@@ -61,6 +61,17 @@ inline unsigned short_depth_switch() {
     return depth == 0U ? 1U : depth;
 }
 
+// STRIX_HIP_MOE_SHORT_STRAIGHT=1: one-stage short body with the four K16 steps of a K64 stage as straight-line
+// code (default off; bits unchanged: same K16 order and WMMA operands). Receipt once per process.
+inline bool short_straight_switch() {
+    static const bool enabled = [] {
+        const bool on = envcfg::flag("STRIX_HIP_MOE_SHORT_STRAIGHT", false, EnvFlagMatch::exact);
+        if (on) std::fprintf(stderr, "strix-hip-moe-short straight=1 identity=unchanged\n");
+        return on;
+    }();
+    return enabled;
+}
+
 // Persistent trait of the short schedule (default off): CTAs per CU walk the (expert tile, panel) items, and the
 // predecoded schedules may keep two K64 stages in flight. Work moves between CTAs only; every output keeps one wave
 // over ascending K, so the bits are those of the one-CTA-per-item grid at every setting (short_persistent_plan.hpp).
@@ -183,7 +194,7 @@ __device__ __forceinline__ void put_wide(const Tile& tile, unsigned batch, unsig
 // fragment, while the incumbent pairs corresponding columns across fragments.
 template <unsigned RowTiles, unsigned SparseWaves, bool Cached, bool Pretiled, bool Early,
           bool Interleaved, bool SharedA, unsigned StageRows = Interleaved ? 16U : kWavePanelRows, bool Fp16 = false,
-          unsigned Depth = 1U, class Tile>
+          unsigned Depth = 1U, bool Straight = false, class Tile>
 __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch, unsigned first_row,
                                                unsigned lane, unsigned wave, unsigned panel,
                                                std::type_identity_t<DecodeStage<StageRows>>* stages,
@@ -381,7 +392,13 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
                     acc1[m] = ops::mma<operand>(activation, weight1, acc1[m]);
                 }
             };
-            if constexpr (Fp16) {
+            if constexpr (Fp16 && Straight) {
+                // Straight-line policy: the four K16 steps of a stage as one block (no 3-trip loop with its
+                // per-trip branch and register rotation); same K16 order, same bits.
+                step(0U, true);
+#pragma unroll
+                for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
+            } else if constexpr (Fp16) {
                 step(0U, true);
 #pragma unroll 1
                 for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
@@ -390,6 +407,10 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
                 for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
                 if (stage_k + kRegisterDecodeStageK < shape.K)
                     ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            } else if constexpr (lookahead && Straight) {
+                step(0U, true);
+#pragma unroll
+                for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
             } else if constexpr (lookahead) {
                 // NVFP4 has half the code VGPRs of MXFP8 per K64. Only NVFP4
                 // keeps the next K64 run live for most of the current stage.
@@ -544,7 +565,8 @@ __device__ __forceinline__ const std::uint8_t* pretile_image(const Args& descrip
 
 template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
           bool Early = false, bool Short = false, bool SharedA = SparseWaves == 0U, unsigned PanelRows = 0U, bool Fp16 = false,
-          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U>
+          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U,
+          bool Straight = false>
 __global__ __launch_bounds__(SparseWaves != 0U ? SparseWaves * kWaveThreads
                             : PanelRows == 128U ? WideM128Layout<PanelColumns>::kThreads : kThreads,
                             Short ? 6 : PanelRows != 0U ? 2 : 1)
@@ -572,7 +594,7 @@ void kernel(typename Binding::Args descriptors) {
             const unsigned tile_index = item / n_tiles;
             if (!Binding::active(descriptors, tile_index)) return;  // the failure flag is uniform over the launch
             const auto tile = Binding::bind(descriptors, tile_index);
-            project_decode<1U, SparseWaves, false, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth>(
+            project_decode<1U, SparseWaves, false, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth, Straight>(
                 tile, tile_index, 0U, lane, wave, item % n_tiles, stages, nullptr,
                 pretile_image<Pretiled>(descriptors, tile_index), descriptors.pair_rows != nullptr);
             // The next item writes stage half 0 again: retire this item's readers first.
@@ -608,7 +630,7 @@ void kernel(typename Binding::Args descriptors) {
     } else if constexpr (SparseWaves != 0U) {
         if constexpr (Short && SharedA) {
             __shared__ DecodeStage<16U> stages[2];
-            project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth>(
+            project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth, Straight>(
                 tile, batch, 0U, lane, wave, panel, stages, cache, image, descriptors.pair_rows != nullptr);
         } else {
             project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA>(
@@ -634,7 +656,8 @@ void kernel(typename Binding::Args descriptors) {
 // One worker handles every live panel for its expert and column slice.
 template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
           bool Early = false, bool Short = false, bool SharedA = SparseWaves == 0U, unsigned PanelRows = 0U, bool Fp16 = false,
-          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U>
+          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U,
+          bool Straight = false>
 inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t stream, unsigned persistent_width = 0U) {
     constexpr unsigned columns = SparseWaves != 0U ? SparseWaves * kWaveThreads
                                  : PanelRows == 128U ? PanelColumns : gemm::kBN;
@@ -646,7 +669,7 @@ inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t 
                                                  : dim3(args.outputs / columns, 1U, args.count);
     STRIX_HIP_LAUNCH(Rdna3Layout,
         kernel<Binding, SparseWaves, Cached, Pretiled, Early, Short, SharedA, PanelRows, Fp16, PanelColumns, Persistent,
-               Depth>
+               Depth, Straight>
             <<<grid, threads, 0, stream>>>(args));
     return hipGetLastError();
 }
@@ -678,7 +701,7 @@ inline hipError_t launch_wide_pretile(const typename Binding::Args& args, hipStr
 // The predecoded short schedules (NVFP4 pretile, BF16 or FP16 arithmetic) under the persistent trait / stage depth.
 template <class Binding, bool Fp16>
 inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipStream_t stream, unsigned width,
-                                       unsigned depth) {
+                                       unsigned depth, bool straight) {
     constexpr unsigned waves = kSparseWorkgroupWaves;
     constexpr unsigned columns = core::microscaled_pretile::kWideColumns;
     // Depth 2 assumes K is a positive multiple of the K64 stage (project_decode's clamped tail loads).
@@ -691,6 +714,8 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
     }
     if (depth == 2U)
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);
+    if (straight)
+        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 1U, true>(args, stream);
     return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16>(args, stream);
 }
 
@@ -720,8 +745,9 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
             }();
             (void)receipt;
             const unsigned depth = short_persistent::resolve_depth(config.depth, args.max_tile_rows);
-            return fp16 ? launch_short_pretile<Binding, true>(args, stream, width, depth)
-                        : launch_short_pretile<Binding, false>(args, stream, width, depth);
+            const bool straight = short_straight_switch();
+            return fp16 ? launch_short_pretile<Binding, true>(args, stream, width, depth, straight)
+                        : launch_short_pretile<Binding, false>(args, stream, width, depth, straight);
         }
     }
     return launch_decode<Binding, waves, false, false, true, true, true>(args, stream);

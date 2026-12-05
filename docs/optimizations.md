@@ -1501,7 +1501,7 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 
 **Engines:** every model on the shared microscaled R1 HIP decode (Inkling 2 Mini NVFP4 / MXFP8). **Control:** `STRIX_MOE_R1_ONE_ROW_AHEAD`. **Default:** 1.
 
-The one-row HIP gate_up and paired down_combine kernels loaded each wave's tail chunk only after the full chunks were decoded. The ahead forms issue it with the first full chunk and keep the incumbent NVFP4 per-row decode order, so every FMA, shuffle and combine is unchanged.
+The one-row HIP gate_up and paired down_combine kernels loaded each wave's tail chunk only after the full chunks were decoded. The ahead forms issue it with the first full chunk and keep the incumbent NVFP4 per-row decode order, so every FMA, shuffle and combine is unchanged. The paired one-row down issues its weight loads before the tail staging (deferred staging: one staging barrier per wave, after the first loads).
 
 - **Exactness evidence:** bitwise; the `microscaled_r1_hip` fixture compares the ahead gate_up with the incumbent kernel and the paired down with `down_combine` (digests and memcmp). Scratch 0, no spills.
 - **Off switch:** `STRIX_MOE_R1_ONE_ROW_AHEAD=0` (the previous kernels)

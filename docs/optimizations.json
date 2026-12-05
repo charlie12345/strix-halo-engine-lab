@@ -1036,7 +1036,7 @@
     "default": "1",
     "exact": "Bitwise: microscaled_r1_hip fixture compares the ahead gate_up with the incumbent kernel and the paired down with down_combine (digests and memcmp).",
     "gain": "Kernel only, gfx1151 --bench-one-row (2304/1152, top-8): NVFP4 gate+down 0.2095/0.2110 -> 0.2009/0.2018 ms per launch, down 0.0746/0.0780 -> 0.0722/0.0731 ms; MXFP8 flat.",
-    "preconditions": "HIP shared microscaled R1 one-row decode (gate_up, paired down_combine).",
+    "preconditions": "HIP shared microscaled R1 one-row decode (gate_up, paired down_combine; the paired down stages its tail after issuing the weight loads, deferred staging).",
     "off_switch": "STRIX_MOE_R1_ONE_ROW_AHEAD=0",
     "shared_home": "src/moe_core/microscaled_r1.hpp",
     "doc_anchor": "docs/optimizations.md#moe-r1-one-row-ahead"

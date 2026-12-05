@@ -1164,6 +1164,8 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
         out[i] = 0.0F;
     }
 #if defined(__HIPCC__)
+    // A callable tail_input (deferred staging) is resolved only on the streamed path below: callers that pass one also
+    // pass staged == nullptr, otherwise the callable never runs and its staging barrier would hang the CTA.
     if (staged != nullptr) {
         stream_rows<TailAhead, Trim>(weights, row_of, rows, StagedInput<Operand::kLaneValues>{staged}, width, lane,
                                out);

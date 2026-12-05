@@ -1349,7 +1349,13 @@ public:
                                              std::span<const unsigned> usable,
                                              std::span<const std::span<const unsigned>> stops) {
         if (!draft_ring_ || !round_drafts_) return 0U;
-        device_ops::gpu::synchronize(stream_);
+        // A check, not a gate: it runs at the collect of round N and never waits for work queued after N (a round
+        // N+1 submitted ahead reads the device ring itself). A busy stream leaves the newest entry unchecked; the
+        // host view is then not reconciled and the next round is device-planned (serve::ApplyDraftRingRows).
+        if (!draft_stream_idle()) {
+            ++draft_ring_unchecked_;
+            return 0U;
+        }
         const auto head = draft_ring_head_->host()[0];
         if (head == draft_ring_seen_) return 0U;
         const bool fresh = head == draft_ring_seen_ + 1U;
@@ -1386,6 +1392,21 @@ public:
         return mismatches;
     }
     [[nodiscard]] std::uint64_t draft_ring_mismatches() const noexcept { return draft_ring_mismatches_; }
+    [[nodiscard]] std::uint64_t draft_ring_unchecked() const noexcept { return draft_ring_unchecked_; }
+
+    // Non-blocking: true when every operation queued on the drafter's stream has completed.
+    [[nodiscard]] bool draft_stream_idle() const {
+#if defined(__HIPCC__)
+        const auto status = hipStreamQuery(stream_);
+        if (status == hipErrorNotReady) return false;
+        device_ops::gpu::check(status, "query DFlash draft ring");
+#else
+        const auto status = cudaStreamQuery(stream_);
+        if (status == cudaErrorNotReady) return false;
+        device_ops::gpu::check(status, "query DFlash draft ring");
+#endif
+        return true;
+    }
 
     // Lagged round N+1 (STRIX_SPEC_LAGGED_COMMIT): the host view of the ring once its newest round was reconciled
     // (reconcile_resident_round_inputs ran for the current head); otherwise nullopt and the round stays synchronous.
@@ -3326,6 +3347,7 @@ private:
     std::optional<serve::SpeculativeRoundHostBuffer<DraftRingEntry>> draft_ring_;
     std::optional<serve::SpeculativeRoundHostBuffer<std::uint32_t>> draft_ring_head_;
     std::uint32_t draft_ring_seen_ = 0U;
+    std::uint64_t draft_ring_unchecked_ = 0U;
     std::vector<bool> draft_ring_checked_;
     std::vector<RoundFrontier> draft_ring_expected_;  // host successor frontier per slot at the last reconcile
     [[nodiscard]] static bool draft_window_start_mismatch(const DraftRingEntry& entry, std::uint32_t start) noexcept {

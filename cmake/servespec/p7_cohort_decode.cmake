@@ -59,6 +59,9 @@ strix_servespec_host_test(NAME strix-fixed-kv-cohort-lag-tests
 # Drafter input ring (STRIX_SPEC_LAGGED_COMMIT): device-ring inputs == the host's finish_resident_inputs, bitwise.
 strix_servespec_host_test(NAME strix-draft-input-ring-tests
     SOURCES tests/draft_input_ring_tests.cpp)
+# Device-planned lagged round (STRIX_SPEC_LAGGED_COMMIT): ApplyDraftRingRows' table == the host-built N+1 inputs.
+strix_servespec_host_test(NAME strix-draft-ring-apply-tests
+    SOURCES tests/draft_ring_apply_tests.cpp)
 # Shared slot-window contract of the FixedKvCohort decoders (DeepSeek, GLM, MiniMax): one copy of the checks.
 strix_servespec_host_test(NAME strix-slot-windows-tests
     SOURCES tests/slot_windows_tests.cpp)

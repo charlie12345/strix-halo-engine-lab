@@ -349,7 +349,8 @@ inline MiniServeCohort make_mini_device_cohort(
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
-                                            block_scaled_moe_decode);
+                                            block_scaled_moe_decode,
+                                            opt.tier == profile::Name::turbo && opt.block_scaled_moe_column);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);

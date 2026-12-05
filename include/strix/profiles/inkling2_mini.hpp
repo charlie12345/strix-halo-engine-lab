@@ -636,8 +636,10 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
      .value = {"", "", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "SM120 grouped NVFP4 and MXFP8 decode and verify. TURBO column provisional (main decision 2026-12-03, "
-               "kMiniBlockScaledTurboReceipt): CUDA SM120 binds it, HIP declines with a receipt, =0 turns it off; "
-               "FAST stays an explicit opt-in; gate v2 TURBO pending",
+               "kMiniBlockScaledTurboReceipt): CUDA SM120 binds it and, with it, the shared expert GEMM table's TURBO "
+               "tier selects the grouped NVFP4 W4A4 small-M / mid body (grouped-nvfp4-w4a4-f32-v1) for decode and verify; "
+               "HIP declines with a receipt, =0 turns it off; FAST stays an explicit opt-in; no speed or quality claim "
+               "for the NVFP4 expert body at TURBO: provisional pending the RTX TURBO quality + speed receipt",
      .provisional = {false, false, false, true}, .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
@@ -676,9 +678,11 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
                                                                    kMiniServePresetTurboHipMembers};
 // CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
 // block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
-// waits for gate v2). HIP keeps its own MoE. Pending, not bound: the small-M / mid block-scaled expert bodies
-// (STRIX_MOE_EXPERT_GEMM=w4a4, moe_core/expert_gemm_select.hpp) until their device test passes bitwise again (the
-// grouped MXFP8 small-M check fails on sm_120); set it explicitly to try it.
+// waits for gate v2). HIP keeps its own MoE. The small-M / mid block-scaled NVFP4 expert body of the shared table
+// (moe_core/expert_gemm_select.hpp, Tier::turbo) is the TURBO default wherever the image binds from the TURBO column
+// (provisional, no speed or quality claim until the RTX TURBO receipt); FAST keeps it opt-in
+// (STRIX_MOE_EXPERT_GEMM=w4a4) until gate v2, and the MXFP8 coda small-M body stays opt-in at every tier (its sm_120
+// device check fails bitwise).
 inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetCudaMembers{{
     {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1"},
 }};

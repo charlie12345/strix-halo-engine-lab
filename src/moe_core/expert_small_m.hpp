@@ -77,9 +77,10 @@ struct Workspace {
     lowprec::DeviceCaps caps{};
     const bool* layer_ready{};
     unsigned max_rows{};
+    bool turbo{};  // the launch runs the TURBO tier (expert_gemm::Tier::turbo); false: FAST
 };
 
-// Table selection for one launch (FAST block-scaled decode only; EXACT never reaches the block-scaled dispatch).
+// Table selection for one launch (FAST / TURBO block-scaled decode only; EXACT never reaches the block-scaled dispatch).
 [[nodiscard]] inline bool selected(const Workspace& w, weight::microscaled::MatrixFormat format, unsigned layer,
                                    unsigned rows) {
     namespace gemm = expert_gemm;
@@ -88,7 +89,8 @@ struct Workspace {
     using weight::microscaled::MatrixFormat;
     if (format != MatrixFormat::mxfp8 && format != MatrixFormat::nvfp4) return false;
     const auto weights = format == MatrixFormat::mxfp8 ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4;
-    return gemm::select(weights, w.caps, rows, true, gemm::override_from_env()) != gemm::Body::incumbent;
+    return gemm::select(weights, w.caps, rows, w.turbo ? gemm::Tier::turbo : gemm::Tier::fast,
+                        gemm::override_from_env()) != gemm::Body::incumbent;
 }
 
 }  // namespace strix::moe_core::expert_small_m

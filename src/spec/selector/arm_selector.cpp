@@ -107,6 +107,16 @@ BlockDrafter& ArmSelector::drafter(std::size_t arm) const {
     return *drafter;
 }
 
+void ArmSelector::bind_context_drafters(const AdaptiveDraftPolicy& policy, std::span<const ChainArm> offers) {
+    if (!policy.enabled()) return;
+    if (offers.size() != arms_.size()) throw std::logic_error("ArmSelector: drafter offers do not match registered arms");
+    for (std::size_t i = 0; i < offers.size(); ++i) {
+        if (offers[i].kind == DraftArmKind::block) context_block_ = i;
+        if (offers[i].kind == DraftArmKind::sidecar) context_sidecar_ = i;
+    }
+    if (context_block_ != kNone && context_sidecar_ != kNone) context_draft_ = policy;
+}
+
 void ArmSelector::set_row_rule(const RowRule& rule) {
     for (auto& a : arms_) if (a.drafter) a.drafter->set_row_rule(rule);
 }
@@ -191,7 +201,7 @@ bool ArmSelector::available(std::size_t arm, std::uint64_t context, std::uint32_
 }
 
 std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const StepParams& params) {
-    if (cfg_.steady_probe_tokens == 0U || arms_.empty() || (arms_.size() == 1U && !cfg_.steady_plain_floor) ||
+    if (context_draft_.enabled() || cfg_.steady_probe_tokens == 0U || arms_.empty() || (arms_.size() == 1U && !cfg_.steady_plain_floor) ||
         params.live_lanes != 1U || params.tree_rows != 0U ||
         std::ranges::any_of(arms_, [](const Arm& arm) {
             return !arm.drafter || arm.drafter->arbiter().config().fixed_verify_ms.empty();
@@ -311,6 +321,18 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     expire_arms(context);
     const auto room = [&](std::size_t j) { return available(j, context, rows); };
+    if (context_draft_.enabled()) {
+        const auto kind = context_draft_.arm(context, room(context_block_), room(context_sidecar_));
+        if (kind != DraftArmKind::other) {
+            const auto next = kind == DraftArmKind::block ? context_block_ : context_sidecar_;
+            if (next != active_) {
+                active_ = next;
+                ++switches_;
+                ++arms_[next].stats.wins;
+            }
+            return active_;
+        }
+    }
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
         set_probing(kNone);  // the episode ends without a decision (its arm ran out of room)
@@ -463,7 +485,7 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     const bool losing = base.ms > 0.0 && base.n > 0.0
         ? (warm_sample ? x.tok / x.ms : (pass_ms > 0.0 ? n / pass_ms : 0.0)) < base.tok / base.ms
         : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
-    const bool exit = enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
+    const bool exit = !context_draft_.enabled() && enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
                       (arm == probing_ || (arm != base_ && losing));
     const auto leave = [&](bool incomplete) {
         x.dry = 0;

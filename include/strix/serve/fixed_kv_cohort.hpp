@@ -141,6 +141,7 @@ public:
     virtual void report_round_draft_memory(std::string_view) const {}
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
+    [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
@@ -1431,6 +1432,9 @@ public:
         if (!lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
         before_work();
         lanes_binding_->admit_round_draft_lane(lane);
+    }
+    [[nodiscard]] bool wide_draft_eligible(std::uint64_t position) const override {
+        return !lanes_binding_ || lanes_binding_->wide_draft_eligible(position);
     }
     [[nodiscard]] bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
         return !lanes_binding_ || !lanes_binding_->proposes_in_round() || lanes_binding_->round_draft_ready(lane, position);

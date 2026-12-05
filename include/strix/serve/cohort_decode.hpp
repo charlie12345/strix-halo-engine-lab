@@ -470,6 +470,8 @@ public:
     // target remains usable when a draft KV slot or its committed taps are absent.
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
+    // Whether the greedy drafter at this frontier can use the wide verifier's proposal layout.
+    [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     // A backend can skip the whole round hook when every proposal is already
     // resolved and the hook would do no work or change either rank's state.
     [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
@@ -1047,6 +1049,7 @@ struct CohortConfig {
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
         spec::ArmSelectorConfig arm_selector{};  // policy between drafters of one request
+        spec::AdaptiveDraftPolicy adaptive_draft{};
         std::shared_ptr<const LaneDepthCosts> depth_costs{};  // explicit table or frozen work prior
         std::shared_ptr<const LaneDepthCalibration> startup_depth_calibration{};
         std::shared_ptr<const LaneDepthCosts> startup_depth_costs{};  // greedy singleton only

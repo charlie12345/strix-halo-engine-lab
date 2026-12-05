@@ -1574,7 +1574,7 @@ void test_measured_round_prices() {
     check(watch.captured(), "nested capture observation reaches the outer calibration");
 }
 
-void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
+void test_round_proposer(unsigned width, bool exact, bool expensive = false, bool adaptive = false) {
     SpecBackend engine(width, false, false);
     engine.native_drafts = true;
     engine.physical_rows = engine.mixed_rows = 16U;
@@ -1588,7 +1588,9 @@ void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
     config.lane_speculation.cost_policy = LaneCostPolicy::measured;
     config.lane_speculation.round_proposer = true;
     config.exact_schedule = exact;
-    config.trace_steps = width == 8U && !exact;
+    config.trace_steps = width == 8U && !exact && !adaptive;
+    if (adaptive)
+        config.lane_speculation.adaptive_draft = spec::resolve_adaptive_draft("auto", !exact, 8, 24, {7U, 1U});
     CohortDecoder decoder(engine, config);
     decoder.set_fake_clock(0.01);
     engine.measured_decoder = &decoder;
@@ -1623,6 +1625,12 @@ void test_round_proposer(unsigned width, bool exact, bool expensive = false) {
     check(engine.native_rounds.size() < engine.shared_rounds && engine.batch_keeps.size() > 1U &&
           engine.batch_keeps[1].front() == 1U && engine.batch_keeps[1].back() == 2U,
           label + ": plain probe and independent prefix commits");
+    if (adaptive) {
+        check(std::ranges::all_of(engine.native_rooms, [](const auto& rooms) {
+                  return std::ranges::all_of(rooms, [](auto room) { return room <= 1U; });
+              }), label + ": adaptive policy caps every proposal grant");
+        return;
+    }
     if (expensive) {
         check(engine.native_rounds.size() <= 4U, label + ": losing probes are bounded over 96 tokens");
         check(engine.group_rows.size() >= 16U &&
@@ -3653,6 +3661,8 @@ int main() {
     test_measured_round_prices();
     test_round_proposer(8U, false);
     test_round_proposer(8U, false, true);
+    test_round_proposer(8U, false, false, true);
+    test_round_proposer(8U, true, false, true);
     test_round_proposer(64U, false);
     test_round_proposer(64U, true);
     test_round_proposer_persistent_width_limit();

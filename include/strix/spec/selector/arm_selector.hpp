@@ -193,6 +193,8 @@ public:
                     bool wins_ties = false,
                     double probe_max_tokens = std::numeric_limits<double>::infinity());
     void set_row_rule(const RowRule& rule);
+    // Offers are in registration order. A bound pair selects at every committed frontier.
+    void bind_context_drafters(const AdaptiveDraftPolicy&, std::span<const ChainArm> offers);
     // Retirement hooks of an arm (index != 0): `retired` fires once when it is retired; `expired(context)` true = it can
     // never draft again in this request (retired at the next pass).
     using Retired = std::function<void()>;
@@ -288,6 +290,8 @@ private:
     void expire_arms(std::uint64_t context);
     [[nodiscard]] bool available(std::size_t arm, std::uint64_t context, std::uint32_t rows) const;
     ArmSelectorConfig cfg_;
+    AdaptiveDraftPolicy context_draft_;
+    std::size_t context_block_ = kNone, context_sidecar_ = kNone;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;
     std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;

@@ -109,17 +109,24 @@ public:
     std::vector<ChainArm> chain_arms(std::uint32_t, std::uint32_t) override {
         if (!offer_arms) return {};
         arm_a.id = arm_b.id = next_;
-        return {{&arm_a, "a", 0.0, false}, {&arm_b, "b", 0.0, true}};
+        using strix::spec::DraftArmKind;
+        return {{.chain = &arm_a, .name = "a", .kind = DraftArmKind::sidecar},
+                {.chain = &arm_b, .name = "b", .wins_ties = true, .kind = DraftArmKind::block}};
     }
     std::string verify_cost_device() const override { return cost_device; }
     void tune_speculation(strix::spec::BlockConfig& config) const override {
         ++tunes;
         config.arbiter.windows = {1, 2, 4, 8};  // engine windows: the width check reads the widest, not the count
+        if (offer_arms) {
+            config.copy = false;
+            config.fixed_chain_ms.assign(7U, 0.1);
+        }
         if (!cost_device.empty()) config.clock_ms = [] { return virtual_ms += 1.0; };
     }
     void seed_speculation(strix::spec::BlockDrafter& drafter) const override {
         ++seeds;
         for (const std::uint32_t row : {1U, 2U, 4U, 8U}) drafter.seed_verify_ms(row, 10.0 + double(row));
+        if (offer_arms) drafter.seed_chain_survival(std::array{1.0, 1.0, 1.0});
     }
     void verify(std::span<const std::uint32_t> tokens, std::vector<std::uint32_t>& greedy) override {
         check(tokens.size() <= rows_, "verifier width bounded by admission");
@@ -744,6 +751,16 @@ int main() try {
           "two drafters: the selector receipt names both arms");
     check(tunes == 2 && seeds == 2, "two drafters: one BlockDrafter per arm, each tuned and seeded by the engine");
     check(arm_a.accepted > 0 && arm_a.accepted == arm_b.accepted, "two drafters: every pass reaches both chains");
+    auto adaptive_family = family;
+    adaptive_family.adaptive_draft = strix::spec::resolve_adaptive_draft("auto", true, 4, 12, {3U, 1U});
+    arm_a.drafts = arm_b.drafts = 0;
+    offer_arms = true;
+    const auto adaptive = run({"1", "1", "1", "1", "1", "1", "1", "1", "--generate", "16",
+                               "--temperature", "0", "--speculation", "auto"}, adaptive_family);
+    offer_arms = false;
+    check(adaptive.code == 0 && adaptive.out.starts_with(plain.out.substr(0, generated_end)) &&
+          inputs == plain_inputs && arm_a.drafts > 0 && arm_b.drafts > 0,
+          "adaptive CLI switches drafters at the frontier and commits the target-only IDs");
     tunes = seeds = 0;
     const auto diagnostic = repeated("verify");
     check(diagnostic.code == 0 && diagnostic.out.starts_with(plain.out.substr(0, generated_end)) && tunes == 0 &&

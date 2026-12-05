@@ -506,6 +506,7 @@ struct CohortDecoder::Lane {
     std::uint32_t empty_lookups = 0;
     std::shared_ptr<TokenSampler> sampler;  // a sampled request's sampler (shared with the backend: bind_sampler)
     bool sampled_drafts = false;  // a sampled lane that takes device drafts (CohortConfig::sampled_drafts)
+    spec::DraftAcceptance adaptive_acceptance;
     spec::ResidentEscape resident_escape;  // FAST/TURBO resident vs chain route (STRIX_SERVE_RESIDENT_ESCAPE)
     bool pass_selects = false;    // the backend runs the lane's selection inside its forwards (bind_selection)
     // Lone-lane speculation (CohortConfig::lane_speculation): the lane's speculator, made at its first speculator step
@@ -3671,6 +3672,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto& lane = *lanes_[id];
         return !lane.sampler && !lane.request.selection;
     };
+    const auto wide_drafter = [&](const Lane& lane) {
+        return !lane_speculation.adaptive_draft.enabled() || lane.sampler || backend_.wide_draft_eligible(lane.position);
+    };
     const auto planned_wide_bucket = round.wide_verify.lane_bucket(static_cast<unsigned>(plan.decode_lanes.size()));
     const bool wide_score_storage = planned_wide_bucket != 0U && backend_.supports_final_logits() &&
         backend_.max_batch_verify_rows() >= planned_wide_bucket;
@@ -3680,7 +3684,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool planned_wide = planned_wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && !any_ride &&
         std::ranges::all_of(plan.decode_lanes, [&](std::uint32_t slot) {
             const auto& lane = *lanes_[slot];
-            return !lane.request.selection && (!lane.sampler || wide_score_storage);
+            return !lane.request.selection && (!lane.sampler || wide_score_storage) && wide_drafter(lane);
         });
     const bool pure_decode = prompt_rows == 0U && !any_ride && live_lanes == plan.decode_lanes.size() && live_lanes != 0U;
     const auto* schedule = [&]() -> const QualifiedCohortSchedule* {
@@ -3900,7 +3904,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             const std::uint64_t room_pos = backend_.max_positions() - l.position;
             const std::uint64_t window = std::max<std::uint32_t>(backend_.max_window(id), 1U);
             const auto available = use_native ? native_rows : std::min(lane_spec_rows_, spec_rows);
-            const auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
+            auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
+            if (!use_native && !l.request.selection)
+                room = lane_speculation.adaptive_draft.verify_rows(room, live_lanes, l.adaptive_acceptance);
             exec::ResidentDraftVerifyOutput native{};
             if (!use_native && try_resident && room > 1U) {
                 try {
@@ -3964,6 +3970,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 if (receipt_on)
                     for (std::uint32_t depth = 1; depth < record.rows; ++depth) receipt.add_draft_depth(depth);
                 l.result.steps += 1;
+                if (!l.request.selection && lane_speculation.adaptive_draft.enabled())
+                    l.adaptive_acceptance.observe(record.rows - 1U, record.accepted);
                 l.result.drafted += record.rows - 1U;
                 l.result.accepted += record.accepted;
                 const auto position = l.position;
@@ -4297,7 +4305,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool has_sampler = std::ranges::any_of(run, [](const Lane* lane) { return lane->sampler != nullptr; });
     const bool wide_scores = !has_sampler || wide_score_storage;
     const bool wide_eligible = wide_bucket != 0U && (prompt_rows == 0U || !co_forward) && riders.empty() && wide_scores &&
-        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; });
+        std::ranges::none_of(run, [](const Lane* lane) { return lane->request.selection != nullptr; }) &&
+        std::ranges::all_of(run, [&](const Lane* lane) { return wide_drafter(*lane); });
     // STRIX_SERVE_WIDE_ARBITER: an eligible round takes the wide route only while its realized yield is at least the
     // narrow route's at this key; startup trials keep the incumbent (wide whenever eligible).
     // Context class of the wide keys (mean lane position): the route arbiter and the wide live price share it.
@@ -4649,6 +4658,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool ready = lazy_round_binding || !round_proposer || !batch_speculate || draft_cap == 0U ||
             backend_.round_draft_ready(decode_ids[k], l.position);
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row || !ready});
+        if (!l.request.selection)
+            rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }
     const auto& work_prior = calibrated_round ? band->prior : config_.prior;
@@ -6091,6 +6102,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             if (!resident_drafts && delivered == 0U && !picked.drafts.empty())
                 observe(0U, picked.drafts[0] == emitted[0]);
         }
+        if (!l.request.selection && lane_speculation.adaptive_draft.enabled())
+            l.adaptive_acceptance.observe(delivered, hits);
         l.last_draft_depth = delivered;
         l.result.steps += 1;
         l.result.drafted += delivered;

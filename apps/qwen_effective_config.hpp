@@ -190,7 +190,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
             "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
-            "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
+            "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
             "STRIX_SESSION_CACHE", "STRIX_SESSION_DISK", "XDG_CACHE_HOME", "HOME",
             "STRIX_MTP_CONTROLLER", "STRIX_MTP_SERVE_WIDE",
             "STRIX_PREFIX_BATCH_CERT", "STRIX_BATCH_CACHE_SOLO", "STRIX_QWEN_YARN_MTP", "STRIX_QWEN_YARN_HOST_RESERVE", "STRIX_PLE_ROLLING_CAP_BYTES", "STRIX_PLE_ROLLING", "STRIX_PLE_ROLLING_POSITIONS", "STRIX_PREFIX_CACHE", "STRIX_PREFIX_CACHE_RETENTION",
@@ -589,6 +589,8 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     const bool exact_defaults = !request.options.baseline && !env_is(request.environment, "STRIX_BASELINE", "1") &&
         !(request.environment.contains("STRIX_QPF2K_DEFAULTS") && request.environment.at("STRIX_QPF2K_DEFAULTS").starts_with('0'));
     if (!exact_defaults) result.environment["STRIX_QPF2K_COMPACT_IMAGES"] = "0";
+    if (!exact_defaults && result.environment.contains("STRIX_QPF2K_COMPACT_INPUTS"))
+        result.environment["STRIX_QPF2K_COMPACT_INPUTS"] = "0";
     const auto enabled = [&](const char* name) {
         const auto it = request.environment.find(name);
         return it == request.environment.end() || !it->second.starts_with('0');
@@ -2697,6 +2699,9 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     }, o.baseline || env_is(config.environment, "STRIX_BASELINE", "1"), config.gsq_owner);
     out << ",\"compact_stage_images_requested\":" << (compact_stage_images_requested(config.environment.contains("STRIX_QPF2K_COMPACT_IMAGES") ?
         config.environment.at("STRIX_QPF2K_COMPACT_IMAGES").c_str() : nullptr) ? "true" : "false");
+    if (const auto it = config.environment.find("STRIX_QPF2K_COMPACT_INPUTS");
+        it != config.environment.end() && compact_qsa_inputs_requested(it->second.c_str()))
+        out << ",\"compact_qsa_inputs_requested\":true";
     out << ",\"qwen_router_bf16\":{\"enabled\":" << (o.qwen_router_bf16 ? "true" : "false")
         << ",\"source\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
             config.environment.contains("STRIX_QWEN_ROUTER_BF16") ? "explicit" : "default")

@@ -95,7 +95,7 @@ __global__ __launch_bounds__(W * 32U) void rows_kernel(QsaRowsInputViews<Rows> v
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.image(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
@@ -207,7 +207,7 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.image(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
@@ -331,7 +331,7 @@ __device__ __forceinline__ void rows_wmma_body(
         for (unsigned j = 0U; j < 2U; ++j)
 #pragma unroll
             for (unsigned e = 0U; e < 8U; ++e)
-                v.output[matrix][wm + i * 16U + 2U * e + lane / 16U]
+                v.image(matrix, wm + i * 16U + 2U * e + lane / 16U)
                     [column + wn + j * 16U + lane % 16U] = round_bf16(acc[i][j][e]);
 #else
     (void)groups;
@@ -358,6 +358,7 @@ template <unsigned Rows> struct NormGroupViews {
     float* values[3][Rows];
     const void* weights[3];
     std::uint32_t heads[3], dim[3], stride[3];
+    bool compact_qk = false;
     std::uint64_t position[Rows];
     float2* table; // [Rows][rotary_dim / 2] (cosine, sine)
 };
@@ -404,7 +405,7 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
     const bool active = feature < head_dim;
-    float* values = views.values[s][row];
+    const RoundedStageImage values{views.values[s][row], views.compact_qk && s != 0U};
     const auto index = static_cast<std::uint64_t>(head) * views.stride[s] + feature;
     const float input = active ? values[index] : 0.0F;
     if (active) { source[feature] = input; reduction[feature] = input * input; }

@@ -120,10 +120,19 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
     }
     // Only the full-T QSA owner may bind the smaller image. Closed windows,
     // decode, MTP, capture and optional-entry callers retain their FP32 ABI.
-    if (request.compact_stage_images && model.bytes_fp32==sizeof(float) && plan.external_qsa_score_bytes && serial.arena.alignment==256U && compact_stage_images_enabled()) {
-        const auto fp32 = build_indexed_attention_workspace_layout(model,256,false,1,true);
-        const auto compact = build_indexed_attention_workspace_layout(model,256,false,1,true,true);
-        plan.compact_qsa_output_savings = fp32.total_bytes - compact.total_bytes;
+    if (request.compact_stage_images && model.bytes_fp32 == sizeof(float) &&
+        plan.external_qsa_score_bytes && serial.arena.alignment == 256U) {
+        const bool compact_output = compact_stage_images_enabled();
+        const auto full = build_indexed_attention_workspace_layout(model, 256, false, 1, true);
+        const auto output = compact_output ? build_indexed_attention_workspace_layout(model, 256, false, 1, true, true) : full;
+        plan.compact_qsa_output_savings = full.total_bytes - output.total_bytes;
+        if (compact_qsa_inputs_enabled()) {
+            const auto compact = build_indexed_attention_workspace_layout(model, 256, false, 1, true, compact_output, true);
+            const auto output_only = compact_output ? output : build_indexed_attention_workspace_layout(model, 256, false, 1, true, true);
+            // The row allocation size encodes the physical layout. It must not alias an incumbent layout.
+            if (compact.total_bytes < output.total_bytes && compact.total_bytes != output_only.total_bytes)
+                plan.compact_qsa_input_savings = output.total_bytes - compact.total_bytes;
+        }
     }
     static const char* const dump=std::getenv("STRIX_QRTX_STEP_DUMP"); // R2-13: read once
     plan.terminal_logits_arena=request.exact_memory && !serial.device_graph_inputs &&
@@ -137,7 +146,8 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
         if(uniform>request.workspace_budget_bytes)
             workspace_budget_exceeded(request,plan.tile8.arena,uniform,0U,false,"eight-row tile scaled to T");
     }
-    plan.arena=build_known_prefill_arena(serial.arena,serial.arena.alignment,request.logical_rows,plan.external_qsa_score_bytes,plan.terminal_logits_arena,true,plan.compact_qsa_output_savings);
+    plan.arena=build_known_prefill_arena(serial.arena,serial.arena.alignment,request.logical_rows,
+        plan.external_qsa_score_bytes,plan.terminal_logits_arena,true,add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings));
     if(plan.arena.physical.total_bytes>request.workspace_budget_bytes)
         workspace_budget_exceeded(request,plan.arena,plan.arena.physical.total_bytes,plan.external_qsa_score_bytes,
             plan.terminal_logits_arena,"packed T-row arena");
@@ -168,8 +178,11 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         "known prefill terminal arena policy differs");
     require(!plan.compact_qsa_output_savings || (plan.external_qsa_score_bytes &&
         plan.compact_qsa_output_savings % serial.arena.alignment == 0), "compact QSA output admission differs");
+    require(!plan.compact_qsa_input_savings || (plan.external_qsa_score_bytes &&
+        plan.compact_qsa_input_savings % serial.arena.alignment == 0), "compact QSA input admission differs");
+    const auto image_savings=add(plan.compact_qsa_output_savings,plan.compact_qsa_input_savings);
     const auto expected=build_known_prefill_arena(serial.arena,serial.arena.alignment,plan.logical_rows,
-        plan.external_qsa_score_bytes,plan.terminal_logits_arena,false,plan.compact_qsa_output_savings);
+        plan.external_qsa_score_bytes,plan.terminal_logits_arena,false,image_savings);
     const auto same=[](const ExecutionArenaPlan& a,const ExecutionArenaPlan& b) {
         if(a.alignment!=b.alignment || a.total_bytes!=b.total_bytes || a.naive_nonaliased_bytes!=b.naive_nonaliased_bytes ||
             a.allocations.size()!=b.allocations.size()) return false;
@@ -188,7 +201,7 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         require(original!=nullptr,"known prefill lost source allocation");
         auto bytes=original->bytes;
         if(plan.external_qsa_score_bytes && a.use.buffer.buffer_class==ExecutionBufferClass::indexed_attention_workspace)
-            bytes-=(plan.external_qsa_score_bytes+serial.arena.alignment-1)/serial.arena.alignment*serial.arena.alignment + plan.compact_qsa_output_savings;
+            bytes-=(plan.external_qsa_score_bytes+serial.arena.alignment-1)/serial.arena.alignment*serial.arena.alignment + image_savings;
         row_bytes.push_back(bytes);
     }
     for(std::uint32_t r=0;r<plan.logical_rows;++r) {

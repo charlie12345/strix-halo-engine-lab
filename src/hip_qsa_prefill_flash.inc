@@ -597,7 +597,7 @@ __global__ __launch_bounds__(W * 32U) void index_rows_kernel(QsaRowsInputViews<R
         x = x + qsa_index::lane_down<4U>(x);
         x = x + qsa_index::lane_down<2U>(x);
         x = x + qsa_index::lane_down<1U>(x);
-        if (lane == 0U && g < outputs) views.output[m][r0 + r][mrow] = round_bf16(x);
+        if (lane == 0U && g < outputs) views.image(m, r0 + r)[mrow] = round_bf16(x);
     }
 }
 } // namespace qsa_flash

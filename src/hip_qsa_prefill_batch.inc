@@ -204,6 +204,8 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
     for (std::uint32_t g = 0; g < groups; ++g) {
         auto& n = norms[g]; auto& st = stores[g]; auto& sc = scores[g];
         n = prepare_qpf2k_norm_rows(tiles,g);
+        n.compact_qk = a.workspace.compact_qsa_inputs;
+        st.compact_kv = a.workspace.compact_qsa_inputs;
         bool skip_query = qsa_skip_index_q_enabled();
         for (unsigned r = 0; r < 64U; ++r) {
             const auto& tile = tiles[static_cast<std::size_t>(g) * 8U + r / 8U];
@@ -217,6 +219,7 @@ bool qpf2k_stage_batch_launch(const std::vector<QsaKnownRows<8U>>& tiles,
                 row.raw_state.bytes != a.raw_state.bytes || row.kv_state.bytes != a.kv_state.bytes ||
                 row.index_dim != a.index_dim || row.head_dim != a.head_dim || row.kv_width != a.kv_width ||
                 row.attention_heads != a.attention_heads || row.kv_heads != a.kv_heads ||
+                row.workspace.compact_qsa_inputs != a.workspace.compact_qsa_inputs ||
                 tile.journal != tiles[0].journal || sel.ratio != ratio || sel.block_topk != topk ||
                 reinterpret_cast<std::uintptr_t>(row.workspace.index_query) % 16U)
                 return decline();

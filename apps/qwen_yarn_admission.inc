@@ -154,6 +154,7 @@ inline constexpr std::array yarn_environment_rules{
     // Compact tiled-prefill memory controls choose where scores, maxima, rounded output images and terminal logits live; the score ring and
     // stage split reuse the same table-bound norm/RoPE, pool and scorer launches, so they add no rotary site.
     YarnEnvironmentRule{"STRIX_QPF2K_COMPACT_IMAGES", YarnEnvironmentClass::nonrotary, ""},
+    YarnEnvironmentRule{"STRIX_QPF2K_COMPACT_INPUTS", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_CTX_EXACT_MEMORY", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QSA_SCORE_RING", YarnEnvironmentClass::nonrotary, ""},
     YarnEnvironmentRule{"STRIX_QSA_SCORE_RING_ROWS", YarnEnvironmentClass::nonrotary, ""},

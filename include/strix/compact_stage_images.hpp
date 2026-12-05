@@ -19,6 +19,17 @@ inline bool compact_stage_images_enabled() {
     return enabled && !qpf2k::baseline;
 }
 
+// The input storage policy stays opt-in until the native QSA gates pass.
+constexpr bool compact_qsa_inputs_requested(const char* value) noexcept {
+    return value && std::string_view(value) == "1";
+}
+inline bool compact_qsa_inputs_enabled() {
+    static const bool enabled = compact_qsa_inputs_requested(std::getenv("STRIX_QPF2K_COMPACT_INPUTS")) &&
+        compact_stage_images_requested(std::getenv("STRIX_QPF2K_DEFAULTS")) &&
+        !(std::getenv("STRIX_BASELINE") && std::string_view(std::getenv("STRIX_BASELINE")) == "1");
+    return enabled && !qpf2k::baseline;
+}
+
 // Store the upper bits of an ALREADY rounded FP32 result. Do not use a hardware
 // BF16 cast or round again: neither may replace the producer's NaN payload rules.
 constexpr std::uint16_t compact_rounded_bits(std::uint32_t bits) noexcept {

@@ -2794,7 +2794,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
         for (const char* name : {"STRIX_QPF2K_T16K", "STRIX_QSA_DECODE_POOL", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_SELECT",
                 "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the audited serial decode pool controls");
-        for (const char* name : {"STRIX_QPF2K_COMPACT_IMAGES", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA"})
+        for (const char* name : {"STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA"})
             expect(yarn_environment_refusal({{name, "0"}}, 2).empty(), "YaRN accepts the compact-memory controls");
         for (const char* value : {"0", "1"})
             expect(yarn_environment_refusal({{"STRIX_QSA_CACHE_ONLY", value}}, 2).empty(), "YaRN accepts the cache-only QSA switch");
@@ -5372,6 +5372,8 @@ int main(int argc, char** arguments) {
             "complete fallback resolution equals the frozen historical resolver");
         Environment expected_env = input.environment;
         if (master_off) expected_env["STRIX_QPF2K_COMPACT_IMAGES"] = "0";
+        if (master_off && expected_env.contains("STRIX_QPF2K_COMPACT_INPUTS"))
+            expected_env["STRIX_QPF2K_COMPACT_INPUTS"] = "0";
         if (!master_off && input.options.eager_code_load && !env_is(input.environment,"STRIX_EAGER_CODE_LOAD","0") &&
             !expected_env.contains("HIP_ENABLE_DEFERRED_LOADING")) expected_env["HIP_ENABLE_DEFERRED_LOADING"] = "0";
         const bool baseline = input.options.baseline || env_is(input.environment,"STRIX_BASELINE","1");
@@ -5404,6 +5406,19 @@ int main(int argc, char** arguments) {
         } else historical_equal(off,config);
         expect(config.environment.at(entry.name) == "0" && config.sources.at(entry.name) == OptionSource::explicit_value,
             "every feature off switch preserves explicit zero");
+    }
+    {
+        auto compact = request;
+        compact.environment["STRIX_QPF2K_COMPACT_INPUTS"] = "1";
+        const auto enabled = resolve(compact, memory);
+        expect(enabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "1" &&
+            effective_config_json(enabled).find("\"compact_qsa_inputs_requested\":true") != std::string::npos,
+            "explicit QSA input storage reaches the shared resolver and receipt");
+        compact.environment["STRIX_QPF2K_DEFAULTS"] = "0";
+        const auto disabled = resolve(compact, memory);
+        expect(disabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "0" &&
+            effective_config_json(disabled).find("\"compact_qsa_inputs_requested\"") == std::string::npos,
+            "the exact organization master restores legacy QSA input storage and receipt fields");
     }
     for (const auto* flag : {"--known-prefix-window", "--known-prefix-full-rows", "--known-prefix-expert-union",
             "--known-window-router-rows", "--known-prefix-prefill-rows"}) {

@@ -19,6 +19,7 @@ template <unsigned Rows> struct QsaRowsStoreViews {
     const float* v[Rows];
     std::uint64_t position[Rows];
     std::uint16_t* journal; // optional [Rows][index_dim] raw keys for the tail commit
+    bool compact_kv = false;
 };
 template <unsigned Rows>
 __device__ __forceinline__ void qsa_store_raw_key(const float* key, std::uint16_t* raw_state,
@@ -46,8 +47,8 @@ __global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t*
     }
     if (feature < kv_width) {
         const auto row = attn::norm_rope_append::kv_row_offset(position, kv_width);
-        kv_state[row + feature] = float_to_bf16(views.k[r][feature]);
-        kv_state[row + kv_width + feature] = float_to_bf16(views.v[r][feature]);
+        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], views.compact_kv}[feature]);
+        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], views.compact_kv}[feature]);
     }
 }
 

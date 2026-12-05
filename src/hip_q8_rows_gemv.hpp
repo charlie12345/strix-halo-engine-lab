@@ -1887,9 +1887,12 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
         if (hip_dense_trellis_active() && hip_dense_trellis_permitted()) {
             Site remaining = site;
             remaining.segments = {}; remaining.outputs = 0U;
+            if constexpr (requires { site.compact_segments; }) remaining.compact_segments = 0U;
             bool replaced = false;
             for (unsigned m = 0; m < site.segments.count; ++m) {
                 HipDenseTrellisRows views{};
+                if constexpr (requires { site.compact_segments; })
+                    views.compact_output = (site.compact_segments & (1U << m)) != 0U;
                 for (unsigned r = 0; r < Site::rows; ++r) {
                     views.input[r] = static_cast<const std::uint16_t*>(site.input[r]);
                     views.output[r] = site.output[m][r];
@@ -1899,6 +1902,8 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
                     replaced = true;
                 } else {
                     const auto n = remaining.segments.count++;
+                    if constexpr (requires { site.compact_segments; })
+                        remaining.compact_segments |= static_cast<unsigned>(views.compact_output) << n;
                     remaining.segments.weights[n] = site.segments.weights[m];
                     remaining.segments.first[n + 1U] = remaining.segments.first[n] + outputs;
                     remaining.outputs += outputs;

@@ -4804,6 +4804,11 @@ if(BUILD_TESTING)
     set_tests_properties(strix-compiled-speculative-verify-gdn-q8-rows-tests PROPERTIES ENVIRONMENT "STRIX_PREFILL_GDN_Q8_ROWS=1")
     add_test(NAME strix-compiled-speculative-verify-compact-images-off-tests COMMAND strix-compiled-speculative-verify-tests)
     set_tests_properties(strix-compiled-speculative-verify-compact-images-off-tests PROPERTIES ENVIRONMENT "STRIX_QPF2K_COMPACT_IMAGES=0")
+    add_test(NAME strix-compiled-speculative-verify-compact-inputs-tests COMMAND strix-compiled-speculative-verify-tests)
+    set_tests_properties(strix-compiled-speculative-verify-compact-inputs-tests PROPERTIES ENVIRONMENT "STRIX_QPF2K_COMPACT_INPUTS=1")
+    add_test(NAME strix-compiled-speculative-verify-compact-inputs-only-tests COMMAND strix-compiled-speculative-verify-tests)
+    set_tests_properties(strix-compiled-speculative-verify-compact-inputs-only-tests PROPERTIES
+        ENVIRONMENT "STRIX_QPF2K_COMPACT_INPUTS=1;STRIX_QPF2K_COMPACT_IMAGES=0")
 
     add_executable(strix-hip-gdn-identity-tests tests/hip_gdn_identity_tests.cpp)
     target_link_libraries(strix-hip-gdn-identity-tests PRIVATE strix_core)

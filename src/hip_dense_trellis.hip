@@ -1,3 +1,4 @@
+#include "strix/attn/rounded_stage_image.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/hip_dense_trellis.hpp"
@@ -25,7 +26,7 @@ __device__ void store(const ContiguousRows& views, unsigned row, unsigned column
 }
 __device__ void store(const HipDenseTrellisRows& views, unsigned row, unsigned column, float value) {
     const auto bits = __float_as_uint(value);
-    views.output[row][column] = __uint_as_float((bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
+    RoundedStageImage{views.output[row], views.compact_output}[column] = __uint_as_float((bits + 0x7fffU + ((bits >> 16U) & 1U)) & 0xffff0000U);
 }
 __device__ float scale(std::uint16_t bits) { return __half2float(__ushort_as_half(bits)); }
 __device__ void transform(float (&v)[4]) {

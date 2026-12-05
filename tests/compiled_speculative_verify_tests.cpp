@@ -1677,17 +1677,22 @@ void known_window_qsa_tests(const strix::ModelContract& model) {
         const auto fp32_images=strix::compile_known_prefix_prefill(model,fixture.serial,fixture.manifest,fixture.access,request);
         request.compact_stage_images=true;
         expect(plan.compact_qsa_output_savings==(strix::compact_stage_images_enabled()?12288U:0U),"compact output follows its startup switch");
+        expect(plan.compact_qsa_input_savings==(strix::compact_qsa_inputs_enabled()?26624U:0U),
+            "compact inputs follow their explicit startup switch");
+        const auto savings = plan.compact_qsa_output_savings + plan.compact_qsa_input_savings;
         expect(plan.prefill_kernel_plan_identity==fp32_images.prefill_kernel_plan_identity,
             "compact storage does not change numerical identity");
-        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(plan.compact_qsa_output_savings!=0U),
+        expect((plan.prefill_execution_identity!=fp32_images.prefill_execution_identity)==(savings!=0U),
             "only the physical execution identity changes with compact storage");
         const auto qsa_extent=[](const auto& p) {
             for(const auto& a:p.arena.row_view[0].allocations)
                 if(a.use.buffer.buffer_class==strix::ExecutionBufferClass::indexed_attention_workspace) return a.bytes;
             throw std::runtime_error("missing QSA allocation");
         };
-        expect(qsa_extent(fp32_images)-qsa_extent(plan)==plan.compact_qsa_output_savings,
-            "compiled row extents remove exactly the compact output savings");
+        expect(qsa_extent(fp32_images)-qsa_extent(plan)==savings,
+            "compiled row extents remove exactly the compact image savings");
+        auto bad_inputs=plan;bad_inputs.compact_qsa_input_savings+=256U;
+        reject([&]{strix::validate_compiled_known_prefix_prefill(bad_inputs,fixture.serial);},"forged compact input geometry rejects");
         auto bad_image=plan;bad_image.compact_qsa_output_savings+=256U;
         reject([&]{strix::validate_compiled_known_prefix_prefill(bad_image,fixture.serial);},"forged compact image geometry rejects");
 

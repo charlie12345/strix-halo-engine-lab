@@ -27,7 +27,7 @@ struct KeepNormRows {
 
 struct AppendNormKv {
     std::uint16_t* cache;
-    const float* value;
+    ConstRoundedStageImage value;
     unsigned width;
 
     __device__ void operator()(unsigned set, std::uint64_t feature, float key) const {
@@ -44,7 +44,7 @@ __device__ __forceinline__ void norm_rope_wave(const qsa_index::NormGroupViews<R
     unsigned s = 0;
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
-    float* values = views.values[s][row];
+    const RoundedStageImage values{views.values[s][row], views.compact_qk && s != 0U};
     const auto base = static_cast<std::uint64_t>(head) * views.stride[s];
     const unsigned J = head_dim / 32U; // 1 .. 8 (head_dim a power of two, 32 .. 256; checked by the caller)
     float input[8];
@@ -105,6 +105,7 @@ template <unsigned Rows> struct NormAppendRows {
     const float* index_key[Rows];
     const float* v[Rows];
     std::uint16_t* journal;
+    bool compact_kv = false;
 };
 
 // One wave per (token, head). A block computes the native rotary coefficients once
@@ -139,5 +140,5 @@ __global__ __launch_bounds__(256) void norm_rope_append_kernel(qsa_index::NormGr
     const unsigned head = blockIdx.x * append::waves_per_block + tid / append::lanes;
     if (head < heads)
         norm_rope_wave<Kind>(views, row, head, tid % append::lanes, epsilon, rotary_dim, coefficients,
-            AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), store.v[row], kv_width});
+            AppendNormKv{kv_state + append::kv_row_offset(position, kv_width), {store.v[row], store.compact_kv}, kv_width});
 }

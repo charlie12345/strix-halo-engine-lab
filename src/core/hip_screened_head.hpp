@@ -299,6 +299,8 @@ __global__ void __launch_bounds__(128) pass2_pick_kernel(dense_linear::View w, c
 }
 
 // Default on (EXACT: the same reply bits by construction). STRIX_SCREENED_HEAD_PICK_FOLD=0 keeps the separate pick launch.
+// The folded pick runs on the pass-2 block (128 threads, the separate pick used 256): on the rare overflow path
+// (count > capacity, scan of all rows) it is slower, with the same bits.
 inline bool pick_fold_enabled() {
     static const bool enabled = env_flag_default_on("STRIX_SCREENED_HEAD_PICK_FOLD");
     return enabled;

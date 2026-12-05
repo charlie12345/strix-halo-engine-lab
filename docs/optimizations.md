@@ -25,6 +25,10 @@
 
 `STRIX_HIP_MOE_ROUTE_PLAN` (default on, exact): on the HIP grouped MoE decode, the sparse expert plan runs as the epilogue of the fused BF16 router/top-k launch (the last-arrival block builds the plan), so one launch replaces router + plan. `STRIX_HIP_MOE_ROUTE_PLAN=0` launches the plan separately as before. The fused router/top-k (`STRIX_HIP_MOE_ROUTE_TOPK`) is on by default on the grouped path (ids E/F equal); the ungrouped packed path keeps it off unless `STRIX_HIP_MOE_ROUTE_TOPK=1`. The fixture checks the fused bytes equal router + separate plan.
 
+### Inkling 2 Mini HIP one-launch folds (default on, exact)
+
+Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2) and `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram). `=0` restores the separate launch.
+
 ### FP8 attention tail guard
 
 The shared `live_tile_keys` guard bounds valid positions before reading an aligned E4M3 shadow tile. Its host oracle covers stale finite scales and nonfinite tail bytes. Device conformance and binding to the launched attention paths are pending.

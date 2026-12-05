@@ -327,6 +327,17 @@ template <unsigned Capacity>
 struct OuterScales {
     float value[Capacity];
 };
+// Activation rows of a group member. SharedInput: every member reads `a` (the incumbent launches). MemberInputs:
+// member i reads its own rows (rows x K floats at a[i]), so projections of different inputs share one launch. A CTA
+// covers one panel of one member, so the per-column K chain, and therefore every output bit, is the standalone one.
+struct SharedInput {
+    __device__ __forceinline__ const float* operator()(const float* a, unsigned) const { return a; }
+};
+template <unsigned Capacity>
+struct MemberInputs {
+    const float* a[Capacity];
+    __device__ __forceinline__ const float* operator()(const float*, unsigned index) const { return a[index]; }
+};
 struct Sp4ProjectionTile : ProjectionTile {
     float outer;
     __device__ __forceinline__ void store(unsigned r, unsigned column, float sum) const {
@@ -334,26 +345,26 @@ struct Sp4ProjectionTile : ProjectionTile {
     }
 };
 
-template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false>
+template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false, class Inputs = SharedInput>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
-                OuterScales<Capacity> outer) {
+                OuterScales<Capacity> outer, Inputs inputs = {}) {
     const unsigned panel = blockIdx.x;
     unsigned index = 0U;
     while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
     const auto& projection = group.projections[index];
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
-    const Sp4ProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, outer.value[index]};
+    const Sp4ProjectionTile tile{{inputs(a, index), rows, K, w_row_bytes, &projection}, outer.value[index]};
     run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
 }
 
 inline constexpr unsigned kSp4WavesPerPanel = kProjectionPanel / kWaveColumns;
 static_assert(kProjectionPanel % kWaveColumns == 0U);
 
-template <unsigned Capacity>
+template <unsigned Capacity, class Inputs = SharedInput>
 __global__ __launch_bounds__(32)
 void sp4_single_wave_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                            Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer) {
+                            Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer, Inputs inputs = {}) {
     const unsigned panel = blockIdx.x / kSp4WavesPerPanel;
     unsigned index = 0U;
     while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
@@ -361,7 +372,7 @@ void sp4_single_wave_kernel(const float* a, unsigned rows, unsigned K, std::size
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel +
                           blockIdx.x % kSp4WavesPerPanel * kWaveColumns;
     if (col0 >= projection.outputs) return;
-    const Sp4ProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, outer.value[index]};
+    const Sp4ProjectionTile tile{{inputs(a, index), rows, K, w_row_bytes, &projection}, outer.value[index]};
     run<Sp4Operand, 1U, false, true>(tile, 0U, col0);
 }
 
@@ -388,10 +399,10 @@ struct Sp4SplitProjectionTile {
     }
 };
 
-template <unsigned Capacity, bool LiveRowsOnly, unsigned Slices>
+template <unsigned Capacity, bool LiveRowsOnly, unsigned Slices, class Inputs = SharedInput>
 __global__ __launch_bounds__(128)
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                Q8ProjectionGroup<Capacity> group, float* partials) {
+                Q8ProjectionGroup<Capacity> group, float* partials, Inputs inputs = {}) {
     static_assert(Slices == 2U || Slices == 4U);
     static_assert(kProjectionPanel == kSp4SplitKPanel && Sp4Operand::kSuperK == kSp4SplitKStage &&
                   Schedule<1U>::kRows == kSp4SplitKMaxRows);
@@ -403,7 +414,7 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     const auto stages = ::strix::core::rows::split_range(K / kSp4SplitKStage, Slices, slice);
     const auto pitch = std::size_t{group.first_panel[group.count]} * kProjectionPanel;
     auto* partial = partials + std::size_t{slice} * rows * pitch + std::size_t{group.first_panel[index]} * kProjectionPanel;
-    const Sp4SplitProjectionTile tile{{a, rows, K, w_row_bytes, &projection}, rows,
+    const Sp4SplitProjectionTile tile{{inputs(a, index), rows, K, w_row_bytes, &projection}, rows,
                                       (stages.end - stages.begin) * kSp4SplitKStage, stages.begin, pitch, partial};
     run<Sp4Operand, 1U, LiveRowsOnly>(tile, 0U, col0);
 }
@@ -473,32 +484,37 @@ inline bool sp4_single_wave(unsigned rows, unsigned panels) {
            std::uint64_t{panels} <= 2U * std::uint64_t{units};
 }
 
-template <unsigned Capacity>
+template <unsigned Capacity, class Inputs = SharedInput>
 inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
-                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false) {
+                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
+                           Inputs inputs = {}) {
     static_assert(Capacity <= 32U);
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
     const auto panels = group.first_panel[group.count];
     if (sp4_single_wave(rows, panels)) {
         const dim3 grid(panels * kSp4WavesPerPanel);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity><<<grid, 32, 0, stream>>>(
-            a, rows, K, w_row_bytes, group, outer));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity, Inputs><<<grid, 32, 0, stream>>>(
+            a, rows, K, w_row_bytes, group, outer, inputs));
     } else if (sp4_stage_live_rows(rows)) {
         const dim3 grid(group.first_panel[group.count], 1U);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+                                                                                      inputs));
     } else if (wide_block) {
         const dim3 grid(group.first_panel[group.count], (rows + 31U) / 32U);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<2U, Capacity><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<2U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+                                                                                       inputs));
     } else {
         const dim3 grid(group.first_panel[group.count], (rows + 15U) / 16U);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+                                                                                       inputs));
     }
     return hipGetLastError();
 }
 
-template <unsigned Slices, unsigned Capacity>
+template <unsigned Slices, unsigned Capacity, class Inputs = SharedInput>
 inline hipError_t gemm_sp4_split(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
-                                 const OuterScales<Capacity>& outer, std::span<float> partials, hipStream_t stream) {
+                                 const OuterScales<Capacity>& outer, std::span<float> partials, hipStream_t stream,
+                                 Inputs inputs = {}) {
     static_assert(Capacity <= 32U && (Slices == 2U || Slices == 4U));
     const auto panels = group.first_panel[group.count];
     if (rows == 0U || rows > kSp4SplitKMaxRows || panels == 0U || K % kSp4SplitKStage != 0U ||
@@ -507,11 +523,11 @@ inline hipError_t gemm_sp4_split(const float* a, unsigned rows, unsigned K, cons
     const auto w_row_bytes = static_cast<std::size_t>(Sp4Operand::Storage::row_bytes(K));
     const dim3 compute(panels, 1U, Slices);
     if (sp4_stage_live_rows(rows))
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, true, Slices><<<compute, 128, 0, stream>>>(
-            a, rows, K, w_row_bytes, group, partials.data()));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, true, Slices, Inputs><<<compute, 128, 0, stream>>>(
+            a, rows, K, w_row_bytes, group, partials.data(), inputs));
     else
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, false, Slices><<<compute, 128, 0, stream>>>(
-            a, rows, K, w_row_bytes, group, partials.data()));
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<Capacity, false, Slices, Inputs><<<compute, 128, 0, stream>>>(
+            a, rows, K, w_row_bytes, group, partials.data(), inputs));
     if (const auto status = hipGetLastError(); status != hipSuccess) return status;
     const dim3 reduce(panels, rows);
     sp4_reduce_kernel<Capacity, Slices><<<reduce, kSp4SplitKPanel, 0, stream>>>(rows, group, outer, partials.data());

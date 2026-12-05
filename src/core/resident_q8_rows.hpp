@@ -81,6 +81,32 @@ row_transforms::Status launch_lowbit_rows(dense_linear::View weights, const floa
     else launch_q8_tight_rows<16, Format>(weights, input, output, rows, stream);
     return hipGetLastError();
 }
+// One small-M SP4 launch over admitted members, each scaled by its tensor's 2^base. Every output column runs the K
+// chain of the standalone SP4 entry (enqueue_resident_lowbit_rows), so each row has its bits; Inputs selects the
+// activation rows of each member (one shared input, or one per member). The split plan covers the whole group.
+template <unsigned Capacity, class Member, class Inputs>
+row_transforms::Status launch_resident_sp4_group(const float* input, unsigned width, unsigned rows, std::size_t count,
+                                                 const Member& member, Inputs inputs, row_transforms::Stream stream,
+                                                 Sp4SplitKWorkspace sp4_split_k) {
+    f16_tile_gemm::Q8ProjectionGroup<Capacity> group{};
+    f16_tile_gemm::small_m::OuterScales<Capacity> outer{};
+    for (std::size_t m = 0; m < count; ++m) {
+        const ResidentRowProjection projection = member(m);
+        const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
+        outer.value[group.count] = std::ldexp(1.0F, matrix.outer_exponent);
+        group.append({matrix.bytes.data(), projection.outputs, projection.output});
+    }
+    const auto panels = group.first_panel[group.count];
+    // Cohort targets use the same increasing-K chain in one-row,
+    // batched, padded and verifier passes.
+    const auto plan = plan_sp4_split_k(rows, panels, width, sp4_split_k.compute_units);
+    namespace small = f16_tile_gemm::small_m;
+    switch (plan.slices) {
+        case 4U: return small::gemm_sp4_split<4U>(input, rows, width, group, outer, sp4_split_k.partials, stream, inputs);
+        case 2U: return small::gemm_sp4_split<2U>(input, rows, width, group, outer, sp4_split_k.partials, stream, inputs);
+        default: return small::gemm_sp4(input, rows, width, group, outer, stream, sp4_wide_block(rows, panels), inputs);
+    }
+}
 }  // namespace detail
 #endif
 
@@ -257,29 +283,9 @@ inline row_transforms::Status enqueue_resident_q8_projections(
             sp4_launched = true;
             std::array<ResidentRowProjection, Capacity> sp4{};
             const auto group_members = end == projections.size() ? run : gather_resident_sp4(projections.subspan(first), sp4);
-            // One small-M launch, each projection scaled by its tensor's 2^base. Every output column runs
-            // the K chain of the standalone SP4 entry (enqueue_resident_lowbit_rows), so each row has its bits.
-            f16_tile_gemm::Q8ProjectionGroup<Capacity> group{};
-            f16_tile_gemm::small_m::OuterScales<Capacity> outer{};
-            for (const auto& projection : group_members) {
-                const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
-                outer.value[group.count] = std::ldexp(1.0F, matrix.outer_exponent);
-                group.append({matrix.bytes.data(), projection.outputs, projection.output});
-            }
-            const auto panels = group.first_panel[group.count];
-            // Cohort targets use the same increasing-K chain in one-row,
-            // batched, padded and verifier passes.
-            const auto plan = plan_sp4_split_k(rows, panels, width, sp4_split_k.compute_units);
-            namespace small = f16_tile_gemm::small_m;
-            hipError_t status;
-            switch (plan.slices) {
-                case 4U: status = small::gemm_sp4_split<4U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
-                case 2U: status = small::gemm_sp4_split<2U>(input, rows, width, group, outer, sp4_split_k.partials, stream); break;
-                default:
-                    status = small::gemm_sp4(input, rows, width, group, outer, stream,
-                        detail::sp4_wide_block(rows, panels));
-                    break;
-            }
+            const auto status = detail::launch_resident_sp4_group<Capacity>(
+                input, width, rows, group_members.size(), [&](std::size_t m) { return group_members[m]; },
+                f16_tile_gemm::small_m::SharedInput{}, stream, sp4_split_k);
             if (status != success) return status;
             continue;
         }
@@ -343,6 +349,34 @@ inline row_transforms::Status enqueue_resident_q8_projections(
     return cudaSuccess;
 #endif
 }
+
+#if defined(__HIPCC__)
+// SP4 projections whose members read different activation rows (for example query, key and value inputs of one
+// attention layer) in one small-M launch. Each member keeps the standalone K chain, so every output has the bits of
+// enqueue_resident_q8_projections on its own input. Admission: every member SP4, and the grouped contract of the
+// whole list against every member's input, all before the launch.
+template <unsigned Capacity>
+inline row_transforms::Status enqueue_resident_sp4_member_inputs(
+    unsigned width, unsigned rows, std::span<const InputRowProjection<ResidentRowProjection>> members,
+    row_transforms::Stream stream, LowBitArithmetic arithmetic = LowBitArithmetic::fp32_sweep,
+    Sp4SplitKWorkspace sp4_split_k = {}) {
+    if (members.empty() || members.size() > Capacity) return row_transforms::invalid;
+    std::array<ResidentRowProjection, Capacity> list{};
+    f16_tile_gemm::small_m::MemberInputs<Capacity> inputs{};
+    for (std::size_t m = 0; m < members.size(); ++m) {
+        if (!is_resident_sp4(members[m].projection)) return row_transforms::invalid;
+        list[m] = members[m].projection;
+        inputs.a[m] = members[m].input;
+    }
+    const auto projections = std::span<const ResidentRowProjection>(list).first(members.size());
+    for (const auto& member : members)
+        if (!resident_q8_projections_admitted<Capacity>(member.input, width, rows, projections, arithmetic, sp4_split_k))
+            return row_transforms::invalid;
+    return detail::launch_resident_sp4_group<Capacity>(
+        members.front().input, width, rows, projections.size(), [&](std::size_t m) { return projections[m]; }, inputs,
+        stream, sp4_split_k);
+}
+#endif
 
 inline row_transforms::Status enqueue_resident_q8_softcap_head(
     const weight::ResidentMatrixView& matrix, unsigned live_outputs, const float* input,

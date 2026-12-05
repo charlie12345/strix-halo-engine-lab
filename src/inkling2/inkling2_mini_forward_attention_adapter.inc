@@ -95,6 +95,7 @@ struct MiniResidentGqaBackend : Base {
     std::optional<Status> try_grouped_linear(
         unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
         if (integer_dense || tensor_layer || !Base::grouped_linear_enabled()) return std::nullopt;
+        if (auto status = try_member_input_sp4(width, members)) return status;
         std::array<core::InputRowProjection<MiniAttentionLinear>, core::dense_linear::kWideTightGroupMax> bf16{};
         if (members.size() > bf16.size()) return std::nullopt;
         for (std::size_t i = 0; i < members.size(); ++i) {
@@ -104,6 +105,43 @@ struct MiniResidentGqaBackend : Base {
             bf16[i] = {input, {*weights, projection.outputs, projection.output}};
         }
         return Base::try_grouped_linear(width, std::span(bf16).first(members.size()));
+    }
+
+    // One-row call (prepared_gqa grouped path). The SP4 members of different inputs (the query, key and value rows of
+    // a full-attention layer) share one small-M launch with the bits of their per-input launches; every other member
+    // then goes through linear() per input, in member order, as the per-input path does.
+    std::optional<Status> try_member_input_sp4(
+        unsigned width, std::span<const core::InputRowProjection<core::ResidentRowProjection>> members) const {
+        constexpr auto capacity = MiniProjectionWeights::role_count;
+        std::array<core::InputRowProjection<core::ResidentRowProjection>, capacity> sp4{};
+        std::size_t count = 0;
+        bool distinct = false;
+        if (members.size() > capacity) return std::nullopt;
+        for (const auto& member : members)
+            if (core::is_resident_sp4(member.projection)) {
+                distinct = distinct || (count != 0U && member.input != sp4[0].input);
+                sp4[count++] = member;
+            }
+        if (count < 2U || !distinct) return std::nullopt;
+        if (const auto status = core::enqueue_resident_sp4_member_inputs<capacity>(
+                width, 1U, std::span(sp4).first(count), this->stream, lowbit_arithmetic, sp4_split_k);
+            status != success) return status;
+        std::array<core::ResidentRowProjection, capacity> rest{};
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto input = members[i].input;
+            const auto other = [&](std::size_t j) {
+                return members[j].input == input && !core::is_resident_sp4(members[j].projection);
+            };
+            bool seen = !other(i);
+            for (std::size_t j = 0; j < i && !seen; ++j) seen = other(j);
+            if (seen) continue;
+            std::size_t n = 0;
+            for (std::size_t j = i; j < members.size(); ++j)
+                if (other(j)) rest[n++] = members[j].projection;
+            if (const auto status = linear(input, width, 1U, std::span<const core::ResidentRowProjection>(rest).first(n));
+                status != success) return status;
+        }
+        return success;
     }
 
 #endif

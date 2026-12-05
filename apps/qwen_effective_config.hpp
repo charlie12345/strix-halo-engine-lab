@@ -735,7 +735,7 @@ inline bool explicit_execution_control(const Environment& environment) {
 inline bool qualified_checkpoint_content(const ModelManifest& manifest, std::string_view verified_content) {
     return !qpf2k::has_gsq_gate(manifest) && verified_content == validated_model_content_identity;
 }
-// The capability prompt route (STRIX_QWEN_PROMPT_CAPABILITY=1, default off): a described Qwen contract other than the
+// The capability prompt route (STRIX_QWEN_PROMPT_CAPABILITY, default on, 0 = off): a described Qwen contract other than the
 // qualified content whose files the tiled rows families admit (qwen_lever::prompt_capability, the window planner's own
 // operand rules at the contract geometry). Before the decode profile resolves (single request): from the file.
 inline bool capability_prompt_candidate(const Options& o, const ModelContract& model, const gguf::FileInfo& info,

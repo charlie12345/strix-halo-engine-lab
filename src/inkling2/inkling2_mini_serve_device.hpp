@@ -300,7 +300,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 decoder->bind_fixed_decode_weight_image();
 #if defined(__HIPCC__)
             auto& forward = decoder->step_program_backend();
-            forward.bind_hip_attention_profile(opt.tier, arithmetic);
+            forward.bind_hip_attention_profile(opt.tier, arithmetic, opt.hip_decode_wmma_unset);
             decode_wmma_identity = forward.hip_decode_wmma_identity(kv_form);
 #endif
             decoder->set_wide_served_rows(wide_rows);
@@ -512,7 +512,11 @@ inline MiniServeCohort make_mini_device_cohort(
             co_forward_regime.backend = kServeHip ? "hip" : "cuda";
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
                                                               &std::cerr);
-            decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U);
+            // HIP: a calibrated pack co-forwards where each phase program reads one image (the decoder checks it:
+            // the SP4 head / attention+head images decode on SP4 at every width and prefill on BF16); a dual image
+            // whose decode image follows the cohort width, live experts and live-width routes still decline (decoder
+            // phase images / alternate experts, cohort live routes). CUDA calibrated packs keep the incumbent rule.
+            decoder->set_co_forward(co_forward && route && (!calibrated || kServeHip) && cold_layers == 0U);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
@@ -668,6 +672,13 @@ inline MiniServeCohort make_mini_device_cohort(
               << " prefill_chunk " << chunk_rows
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
               << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
+              << " co_forward_images "
+              << (!cohort->forward_prompt_rows().phase_programs ? "off"
+                  : cohort->forward_prompt_rows().decode_compact
+                      ? (cohort->forward_prompt_rows().prefill_compact ? "prefill=compact,decode=compact"
+                                                                      : "prefill=incumbent,decode=compact")
+                      : (cohort->forward_prompt_rows().prefill_compact ? "prefill=compact,decode=incumbent"
+                                                                      : "prefill=incumbent,decode=incumbent"))
               << " moe_decode " << mini_decode_form_name(packed_decode)
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")

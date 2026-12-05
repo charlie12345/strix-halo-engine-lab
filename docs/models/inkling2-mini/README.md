@@ -256,19 +256,28 @@ slot. Paged attention currently uses eager resident launches.
 - `STRIX_SERVE_PRESET=wide` (server and command line, FAST or TURBO, default
   off) turns on the wide served configuration as one switch set: paged K/V,
   the INT8 head, W8 attention and the INT8 drafter. With pages and no `--kv`
-  the K/V request is `nvfp4-recip` on CUDA (plain `nvfp4` on HIP); with `STRIX_INK_KV_PAGED=0` the backend default
-  stays. An explicit `--kv` or member switch wins. Members that this build does
+  the K/V request is `nvfp4-recip` on CUDA (plain `nvfp4` on HIP under TURBO); with `STRIX_INK_KV_PAGED=0` the
+  backend default stays. Under FAST on HIP the set names no K/V word: HIP NVFP4 K/V passes the TURBO gate only, so the
+  shared K/V resolver decides (native BF16, or the FAST-gated INT8 under resident memory pressure), and the decode
+  WMMA route reads it. An explicit `--kv` or member switch wins. Members that this build does
   not define are listed as `absent` in the `[serve-preset] wide` startup line.
   The server and the command line bind the set through one function
   (`bind_mini_serve_preset`); `strix-inkling-serve-preset-parity-tests` checks
   that both give the same members, K/V request, paging, writer and refusal.
+- Decode and verify attention on HIP gfx1151 under FAST (and plain TURBO, which nests it) uses the row-invariant
+  BQ16 WMMA window `attn.hip.decode-wmma-bq16-window@1` (`STRIX_HIP_DECODE_WMMA=window`): every row reduces as a
+  one-row tile, so its bits do not depend on the window, the pass width or its neighbours. Gate v2 FAST PASS (replay
+  and free-running, BF16 paged K/V, 36 held-out windows, 4,572 rows, every class final, no window failed). The
+  default is a startup ladder row (`kMiniStartupLadder`, hip/gfx1151): FAST wide `--kv native` C8 decode time
+  x1.18 over the lane flash (three AB/BA pairs, same binary), C1 39.5 -> 40.3 tok/s. `STRIX_HIP_DECODE_WMMA=0`
+  restores the lane flash; the turbo-wide preset keeps the legacy BQ32 window (`=1`), faster there. EXACT never
+  runs it.
 - `STRIX_SERVE_PRESET=turbo-wide` (HIP, TURBO; binds TURBO when no `--profile`
   is given) turns on the wide speculative TURBO configuration: block drafter
   at fixed depth 7 with W6 projections and head, split-KV window drafter
   attention, replayed round and step, decode fusions, window WMMA decode
   attention for the verify rows (`STRIX_HIP_DECODE_WMMA=1`; its BQ32 reduction
-  depends on the window, so FAST refuses it; `=window` is the row-invariant
-  BQ16 form `attn.hip.decode-wmma-bq16-window@1`, FAST-admissible, gate not run), FP16 MoE and
+  depends on the window, so FAST refuses it), FP16 MoE and
   TURBO prefill attention. It binds no K/V word: the shared K/V resolver
   keeps native BF16 (compact K/V is a capacity lever on HIP), and an explicit `--kv`
   selects any admitted form. One `strix-serve-preset/v1` startup line lists every

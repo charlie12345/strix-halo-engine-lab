@@ -8,7 +8,10 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced | --co-forward [--sp4-head]] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
+//
+// --sp4-head (HIP, with --co-forward): the phase-program parity on the served FAST decode-only SP4 head arm
+// (STRIX_INK_LOWBIT_HEAD=sp4t through the shared loader; BF16 prompt image, fixed SP4 decode image).
 //
 // Defaults: the served route's 8192-row chunk clamped to the context (4096), prompts 666,1885,40,10 (one pass of 2591
 // rows, the 10-row prompt alone). With --chunk 2048 the same prompts run as two passes (666 + ... never splitting a
@@ -18,9 +21,14 @@
 #include "inkling2/inkling2_mini_resident_cohort.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
 #include "inkling2/inkling2_mini_serve_options.hpp"
+#include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/resident_plan.hpp"
+#if defined(__HIPCC__)
+#include "inkling2/inkling2_mini_weight_device.hpp"
+#include "strix/serve/fixed_weight_image.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -175,9 +183,12 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 }
 
 inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder& decoder,
-                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps) {
+                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps, bool sp4_head) {
     decoder.set_co_forward(true);
-    if (!cohort.forward_prompt_rows().phase_programs) throw std::logic_error("phase programs refused");
+    const auto limits = cohort.forward_prompt_rows();
+    if (!limits.phase_programs) throw std::logic_error("phase programs refused");
+    if (sp4_head && (!limits.decode_compact || limits.prefill_compact))
+        throw std::logic_error("the SP4 head arm must prefill on the incumbent image and decode on the compact image");
     const auto members = static_cast<unsigned>(prompts.size());
     std::vector<std::uint64_t> cuts(members);
     for (unsigned i = 1U; i < members; ++i)
@@ -239,14 +250,15 @@ inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder&
             return 1;
         }
     }
-    std::cout << "phase programs: identical picks, logits, KV, histories and bound prompt taps\n";
+    std::cout << "phase programs: identical picks, logits, KV, histories and bound prompt taps"
+              << (sp4_head ? " (images prefill=incumbent decode=compact)" : "") << '\n';
     return 0;
 }
 
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
                          const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention,
-                         bool phase_programs, bool prefill_replay) {
+                         bool phase_programs, bool prefill_replay, bool sp4_head) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     if (prefill_replay && !serve::resident_prefill_graph())
@@ -261,15 +273,18 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     if (narrow && (!hip || sliced))
         throw std::invalid_argument("the narrow fixture needs HIP whole-prompt grouping");
     if (iu4_fallback && !narrow) throw std::invalid_argument("IU4 fallback requires --nvfp4 or --coda");
+    if (sp4_head && (!hip || !phase_programs || iu4_fallback || tensor_attention))
+        throw std::invalid_argument("--sp4-head requires HIP and --co-forward without IU4 or tensor attention");
     using enum weight::microscaled::Nvfp4ScaleSearch;
     const auto pack = expert_image == ExpertImage::coda ? mse_optimal21 : mse_radius2;
     const auto schedule = mini_prefill_schedule(hip, profile::Name::standard);
     const unsigned tail = mini_prefill_tail_capacity(chunk, schedule.tail_divisor, context);
     const unsigned lanes = 2U * n;  // solo arm on slots 0..n-1, group arm on slots n..2n-1
-    const auto load = [&](MiniTensorWeights formats) {
+    const auto load = [&](MiniTensorWeights formats, weight::RoleStorage roles = weight::kBf16WeightStorage,
+                          MiniResidentDecoder::LowBitRows lowbit = {}) {
         auto decoder_owner = std::make_unique<MiniResidentDecoder>(checkpoint, context, chunk, kMiniPackedDecodeDefault,
-            MiniForwardBackend::default_step_graphs, weight::kBf16WeightStorage, 0U, lane_taps || slot0_taps,
-            lanes, tail, narrow, false, true, MiniResidentDecoder::LowBitRows{}, 0U, false, false,
+            MiniForwardBackend::default_step_graphs, roles, 0U, lane_taps || slot0_taps,
+            lanes, tail, narrow, false, true, std::move(lowbit), 0U, false, false,
             kv::Form::bf16, 0U, false, 0U, 0U, paged, formats, pack);
         auto& decoder = *decoder_owner;
 #if defined(__HIPCC__)
@@ -297,8 +312,22 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 
     MiniTensorWeights formats;
     std::vector<MemberImage> bf16;
-    if (tensor_attention) {
-        if (hip) throw std::invalid_argument("--tensor-attention requires CUDA");
+    if (tensor_attention && hip) {
+        // HIP: the turbo-wide attention image (TURBO + the preset's W6 tiled / register-B members). Prefill runs the
+        // tensor projections too (tensor-all-phases), so there is no BF16 prefill to compare: the group arm below
+        // must give every member its solo bits (grouped calls are taller than the solo ones and cross the split height).
+        if (!narrow) throw std::invalid_argument("--tensor-attention on HIP is the narrow (--nvfp4/--coda) group");
+        profile::Inputs inputs;
+        inputs.profile = profile::Name::turbo;
+        inputs.env = [](const char* name) -> const char* {
+            for (const auto& member : mini_serve_preset::kTurboWideMembers)
+                if (member.env == name) return member.value.data();
+            return nullptr;
+        };
+        formats = mini_tensor_weights(profile::resolve(kMiniProfile, inputs), hip);
+        if (!formats.attention() || !formats.w6_tiled_attention || !formats.w6_register_b)
+            throw std::logic_error("the turbo-wide fixture requires the W6 tiled register-B attention image");
+    } else if (tensor_attention) {
         profile::Inputs inputs;
         inputs.profile = profile::Name::fast;
         inputs.env = [](const char* name) -> const char* {
@@ -316,7 +345,44 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         }
     }
 
-    auto owned = load(formats);
+    std::unique_ptr<MiniResidentDecoder> owned;
+#if defined(__HIPCC__)
+    if (sp4_head) {
+        // The served FAST decode-only SP4 head arm: the serve options' lever rule, the shared plan and loader, then the
+        // decode-only routes (and, head-only, the fixed decode image) the served decoder binds. The served lane extent
+        // and FAST attention profile are not reproduced: the check is the decoder's phase-program state.
+        constexpr auto tier = profile::Name::fast;
+        MiniWeightOptions options;
+        options.tier.profile = tier;
+        const auto resolution = profile::resolve(kMiniProfile, options.tier);
+        apply_mini_lowbit_head(options, resolution, true);
+        // sp4t: the head-only fixed image; sp4t-attn: SP4 attention + head (the turbo-wide image), decode-only routes.
+        const bool head_only = options.qualify == &kMiniSp4HeadPolicy;
+        if ((!head_only && options.qualify != &weight::kAttentionHeadSP4TPolicy) || !options.qualify_decode_only)
+            throw std::invalid_argument("--sp4-head requires STRIX_INK_LOWBIT_HEAD=sp4t or sp4t-attn");
+        options.require_decode_pack |= mini_lowbit_head_explicit(*resolution.find(kMiniLowBitHead));
+        const weight::WeightLoadExtent extent{context, lanes};
+        const auto scope = mini_weight_scope(checkpoint, tier, options, extent);
+        auto plan = resolve_mini_resident_weight_load(tier, options, scope.view(), extent);
+        owned = load_mini_weights(checkpoint, plan, tier, options, scope.view(), extent, "fixture",
+            [&](MiniResidentDecoder::LowBitRows lowbit) {
+                const bool fixed = serve::FixedWeightImagePack{true, lowbit.admitted != nullptr, lowbit.decode_only,
+                    plan.head_storage == weight::kSP4TWeightStorage, plan.storage == weight::kBf16WeightStorage,
+                    plan.gate_storage == weight::kBf16WeightStorage}.binds(serve::fixed_weight_image_requested());
+                if (lowbit.admitted == nullptr || !lowbit.decode_only || plan.head_storage != weight::kSP4TWeightStorage)
+                    throw std::invalid_argument("the loaded pack is not a decode-only SP4 head pack");
+                if (head_only && !fixed)
+                    throw std::invalid_argument("the head-only pack did not bind the fixed image "
+                                                "(STRIX_SERVE_SP4_HEAD_FIXED_IMAGE=0?)");
+                auto decoder_owner = load(formats, plan.roles(), std::move(lowbit));
+                if (head_only && !decoder_owner->bind_fixed_decode_weight_image())
+                    throw std::logic_error("the decoder refused the fixed SP4 decode image");
+                decoder_owner->bind_decode_only_weight_routes();
+                return decoder_owner;
+            });
+    }
+#endif
+    if (!owned) owned = load(formats);
     auto& decoder = *owned;
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
@@ -325,7 +391,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
             throw std::invalid_argument("phase programs need at least three prompts and optional lane taps");
         std::vector<std::vector<unsigned>> phase_prompts;
         for (unsigned i = 0U; i < n; ++i) phase_prompts.push_back(group_prompt(i, lengths[i]));
-        return phase_program_parity(cohort, decoder, phase_prompts, lane_taps);
+        return phase_program_parity(cohort, decoder, phase_prompts, lane_taps, sp4_head);
     }
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
@@ -366,7 +432,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     for (unsigned i = 0; i < n; ++i) {
         cohort.prefill(i, prompts[i], true);
         solo[i] = read_member(i);
-        if (tensor_attention) {
+        if (tensor_attention && !hip) {
             if (const auto why = difference(bf16[i], solo[i]); !why.empty())
                 throw std::runtime_error("E4M3 attention changed prefill rows " + std::to_string(lengths[i]) + ": " + why);
         }
@@ -387,7 +453,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         solo0 = copy_taps(decoder, decoder.committed_taps(), lengths.front());
     }
 
-    if (tensor_attention) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
+    if (tensor_attention && !hip) std::cout << "PASS BF16 prefill with E4M3 decode weights resident\n";
 
     // The scheduler's plan over the arrival-ordered prompts: the oldest candidate is the head; what it refuses runs alone.
     std::vector<serve::GroupCandidate> candidates;
@@ -566,11 +632,11 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced | --co-forward] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
+                                        " [--screened] [--sliced | --co-forward [--sp4-head]] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
                                         " [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
-        bool screened = false, sliced = false, tensor_attention = false, phase_programs = false;
+        bool screened = false, sliced = false, tensor_attention = false, phase_programs = false, sp4_head = false;
         bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false, prefill_replay = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
@@ -583,6 +649,7 @@ int main(int argc, char** argv) {
             else if (option == "--sliced") sliced = true;
             else if (option == "--tensor-attention") tensor_attention = true;
             else if (option == "--co-forward") phase_programs = true;
+            else if (option == "--sp4-head") sp4_head = true;
             else if (option == "--paged") paged = true;
             else if (option == "--nvfp4" || option == "--coda") {
                 if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
@@ -600,7 +667,7 @@ int main(int argc, char** argv) {
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
                                                   paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention,
-                                                  phase_programs, prefill_replay);
+                                                  phase_programs, prefill_replay, sp4_head);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

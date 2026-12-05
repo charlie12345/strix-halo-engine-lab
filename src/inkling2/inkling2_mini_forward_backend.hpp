@@ -328,8 +328,9 @@ public:
     }
 
 #if defined(__HIPCC__)
-    bool bind_hip_attention_profile(profile::Name tier, serve::ResidentArithmeticPolicy arithmetic = {}) {
-        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier, arithmetic);
+    bool bind_hip_attention_profile(profile::Name tier, serve::ResidentArithmeticPolicy arithmetic = {},
+                                    std::string_view unset = "0") {
+        hip_attention_wmma_ = attn_core::dense::packed_decode::resolve_hip_decode_wmma(tier, arithmetic, unset);
         return hip_attention_wmma_.enabled;
     }
     [[nodiscard]] std::string_view hip_decode_wmma_identity(kv::Form form) const {

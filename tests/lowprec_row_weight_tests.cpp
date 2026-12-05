@@ -222,6 +222,17 @@ void tensor_projection_capabilities() {
                 lp::tensor_projection_activation(i8, rows, false, lp::TensorActivationPolicy::fixed_bf16) == small,
                 "resident activation policies bind one operand type across all widths");
     }
+    // Grouped prefill: a by_rows class is group-safe only when it does not change with the call height.
+    const auto hip_w6 = lp::tensor_w8a8_activation(lp::TensorWeight::w6_group32, lp::capabilities(lp::Device::gfx1151), 2304U);
+    require(hip_w6 == small && lp::tensor_projection_activation_rows_invariant(hip_w6, lp::kTensorW8A8MaxRows) &&
+            lp::tensor_projection_activation_rows_invariant(small, lp::kTensorW8A8MaxRows) &&
+            lp::tensor_projection_activation_rows_invariant(f8, lp::kTensorW8A8MaxRows, true) &&
+            lp::tensor_projection_activation_rows_invariant(i8, lp::kTensorW8A8MaxRows, false,
+                                                           lp::TensorActivationPolicy::fixed_int8) &&
+            lp::tensor_projection_activation_rows_invariant(f8, 16U) &&
+            !lp::tensor_projection_activation_rows_invariant(f8, 17U) &&
+            !lp::tensor_projection_activation_rows_invariant(i8, 64U),
+            "HIP W6 and fixed classes are height-invariant; the CUDA W8A8 band is not past its threshold");
     require(lp::tensor_projection_splits(200058, 2304, 188, 32) == 1U &&
             lp::tensor_projection_splits(2304, 2304, 188, 32) == 8U &&
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");

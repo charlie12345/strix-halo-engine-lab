@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace sv = strix::serve;
 
@@ -84,6 +85,36 @@ void window_line() {
     for (auto* name : sv::step_family_names) CHECK(line.find(std::string(" ") + name + "_ms=") != std::string::npos);
 }
 
+// The cohort route's stamp order (round begin -> setup, verify inputs -> other, ..., target head, acceptance ->
+// sampler, successor draft -> drafter, its head projection -> drafter_head, top-k/selector -> drafter, round end ->
+// host): every interval lands in the family of the stamp that opened it, host stays out of device_ms, and every
+// family name is unique (the receipt keys).
+void cohort_round() {
+    std::array<std::uint64_t, sv::kFamilyStateWords> w{};
+    using F = sv::StepFamily;
+    const std::array<std::pair<F, std::uint64_t>, 9> order{{{F::setup, 100U}, {F::other, 103U}, {F::head, 110U},
+        {F::sampler, 120U}, {F::drafter, 124U}, {F::drafter_head, 140U}, {F::drafter, 146U}, {F::host, 150U},
+        {F::setup, 151U}}};
+    for (std::size_t i = 0; i < order.size(); ++i)
+        sv::step_family_fold(w.data(), f(order[i].first), order[i].second, 0U, 0U, order[i].first == F::host);
+    const auto t = sv::StepFamilyTotals::from_words(w.data());
+    CHECK(t.ticks[f(F::setup)] == 3U);
+    CHECK(t.ticks[f(F::other)] == 7U);
+    CHECK(t.ticks[f(F::head)] == 10U);
+    CHECK(t.ticks[f(F::sampler)] == 4U);
+    CHECK(t.ticks[f(F::drafter)] == 16U + 4U);
+    CHECK(t.ticks[f(F::drafter_head)] == 6U);
+    CHECK(t.ticks[f(F::host)] == 1U);
+    CHECK(t.stamps[f(F::drafter)] == 2U && t.rounds == 1U);
+    const auto line = sv::step_family_line(0, t, 1.0, 0);
+    CHECK(line.find(" round_ms=51.000 device_ms=50.000") != std::string::npos);
+    CHECK(line.find(" drafter_ms=20.000") != std::string::npos && line.find(" drafter_head_ms=6.000") != std::string::npos);
+    for (std::size_t i = 0; i < sv::kStepFamilies; ++i)
+        for (std::size_t j = i + 1U; j < sv::kStepFamilies; ++j)
+            CHECK(std::string(sv::step_family_names[i]) != sv::step_family_names[j]);
+    CHECK(sv::kStepFamilies < 255U);  // the packed family field is 8 bits holding family + 1
+}
+
 int window_reads = 0;
 void window_hooks() {
     static std::array<std::uint64_t, sv::kFamilyStateWords> device{};
@@ -125,6 +156,7 @@ int main() {
     partition();
     clock_edges();
     window_line();
+    cohort_round();
     window_hooks();
     // Unset switch: off (the hooks of the serving loop return at once).
     if (!strix::envcfg::lookup_unrecorded("STRIX_STEP_FAMILY_TIMER")) CHECK(sv::step_family_timer_level() == 0U);

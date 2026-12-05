@@ -374,6 +374,9 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     const bool cuda_wide_verify = !hip && serve::wide_mixed_graphs_enabled();
     config.speculation_floor = mini_served_speculation_floor(hip || cuda_wide_verify, windows, opt.tier);
     config.fixed_cohort_plan = !hip && !cuda_wide_verify;
+    // CUDA FAST/TURBO batched rounds: the fixed served depth inside the model's band, the price above it.
+    config.fixed_depth_rows = mini_served_fixed_depth_rows(hip, mixed_rounds && cuda_wide_verify, opt.tier);
+    if (mixed_rounds) std::cerr << serve::FixedServeDepth::band_receipt(config.fixed_depth_rows) << '\n';
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;

@@ -182,7 +182,7 @@ public:
                      bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
                      CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& draft_env = {},
-                     bool route_ksplit = false)
+                     bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0")
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -202,7 +202,9 @@ public:
                                                         : serve::ResidentArithmeticPolicy{});
         bind_cli_hip_grouped_moe(decoder_, grouped_moe, load.packed_decode);
 #if defined(__HIPCC__)
-        decoder_.step_program_backend().bind_hip_attention_profile(tier);
+        decoder_.step_program_backend().bind_hip_attention_profile(tier, {}, hip_decode_wmma_unset);
+#else
+        static_cast<void>(hip_decode_wmma_unset);
 #endif
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
@@ -492,6 +494,7 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
     if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
     if (wide && !engaged)
         if (const auto* grouped = resolved.find(kMiniWideGroupedMoe)) mini_record_decode_entry(options.tier, *grouped);
+    if (const auto* wmma = resolved.find(attn::HipDecodeWmma::identity)) mini_record_decode_entry(options.tier, *wmma);
 }
 
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
@@ -603,7 +606,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         grouped_request.step = options.decode_step.enabled;
         bind_cli_hip_grouped_moe(*decoder, grouped_request, options.generation.packed_decode);
 #if defined(__HIPCC__)
-        decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
+        decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile, {},
+                                                                   mini_hip_decode_wmma_unset(options.tier));
 #endif
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());
@@ -1128,7 +1132,8 @@ int main(int argc, char** argv) {
                             block_scaled_moe_decode, served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
-                                options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit);
+                                options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
+                            mini_hip_decode_wmma_unset(options.tier));
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

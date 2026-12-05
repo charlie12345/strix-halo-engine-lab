@@ -89,6 +89,18 @@ void table_shape() {
             }
         }
     }
+    // gate_admits: FAST takes fast+turbo only, TURBO also takes turbo; none / fail admit no tier.
+    using strix::profile::Name;
+    for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
+        check(!kf::gate_admits(kf::Gate::none, tier) && !kf::gate_admits(kf::Gate::fail, tier),
+              "gate none/fail admit nothing");
+        check(kf::gate_admits(kf::Gate::fast_turbo, tier), "gate fast+turbo admits every tier word");
+        check(kf::gate_admits(kf::Gate::turbo, tier) == (tier == Name::turbo), "gate turbo admits TURBO only");
+    }
+    // Inkling HIP NVFP4 K/V is TURBO-gated: the FAST wide preset must not name it (mini_serve_preset_kv_word).
+    const auto& ink = kf::row(kf::Engine::inkling, kf::Backend::hip).cell(kvp::Precision::nvfp4);
+    check(!kf::gate_admits(ink.gate, Name::fast) && kf::gate_admits(ink.gate, Name::turbo),
+          "inkling HIP nvfp4 TURBO only");
 }
 
 void drift_guard() {

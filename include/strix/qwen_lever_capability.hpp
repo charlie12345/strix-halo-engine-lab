@@ -84,10 +84,12 @@ struct Extensions {
 // levers bitwise equal to their off path; FAST takes the A8 routed set only once the contract holds a gate v2 PASS
 // (`fast_gate_v2`), else the EXACT set; TURBO takes the A8 routed set (lossy, TURBO's own warning and gate).
 enum class Tier : std::uint8_t { exact, quality, fast, turbo };
-// STRIX_QWEN_PROMPT_CAPABILITY: unset/empty/0 = off (default), 1 = on. Any other value is refused at startup.
+// STRIX_QWEN_PROMPT_CAPABILITY: unset/empty/1 = on (default), 0 = off. Any other value is refused at startup. On only
+// lets a contract whose rows families the capability admits take the tiled prompt route (capability_prompt_candidate);
+// every admitted rows family is bitwise its serial kernel, so the default keeps EXACT.
 [[nodiscard]] inline bool parse_prompt_switch(const char* value) {
-    if (!value || !*value || std::string_view(value) == "0") return false;
-    if (std::string_view(value) == "1") return true;
+    if (!value || !*value || std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_CAPABILITY must be 0 or 1");
 }
 

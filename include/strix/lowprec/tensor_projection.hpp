@@ -99,6 +99,17 @@ inline constexpr unsigned kTensorInt8DotMaxK =
         (rows != 0U && native_fp8_attention) ? wide : TensorActivation::bf16;
 }
 
+// Grouped prefill runs its members' rows as one call, so a by_rows class is selected from the group's height, not
+// each member's own. The class is group-safe only when every height up to max_rows selects the same class.
+[[nodiscard]] constexpr bool tensor_projection_activation_rows_invariant(
+    TensorActivation wide, unsigned max_rows, bool native_fp8_attention = false,
+    TensorActivationPolicy policy = TensorActivationPolicy::by_rows) noexcept {
+    const auto first = tensor_projection_activation(wide, 1U, native_fp8_attention, policy);
+    for (unsigned rows = 2U; rows <= max_rows; ++rows)
+        if (tensor_projection_activation(wide, rows, native_fp8_attention, policy) != first) return false;
+    return true;
+}
+
 struct TensorProjectionCapability {
     std::string_view identity;
     TensorWeight weight;

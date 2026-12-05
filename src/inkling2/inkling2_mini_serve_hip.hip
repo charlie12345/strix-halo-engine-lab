@@ -13,6 +13,7 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
     });
     // The startup ladder rows (grouped MoE FAST default, expert image) decide here, with the device named.
     const auto tier = mini_bind_hip_startup_device(opt, bound.visible.arch, std::cerr);
+    opt.hip_decode_wmma_unset = std::string(mini_hip_decode_wmma_unset(tier));
     const auto expert_image = mini_expert_nvfp4_policy(tier);
     opt.experts_nvfp4 = expert_image.has_value();
     if (expert_image) opt.expert_nvfp4_policy = *expert_image;

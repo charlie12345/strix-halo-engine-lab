@@ -151,6 +151,13 @@ moe_layers = 48
 [drafter.policy.probe_loss]
 cuda = 0.015
 
+# Fixed served depth band (serve::FixedServeDepth, CohortConfig::fixed_depth_rows), CUDA FAST/TURBO: a batched round
+# whose fixed shape (live lanes x 8 rows) fits these rows drafts the fixed depth 7 on every lane; wider rounds keep the
+# measured price. RTX PRO 6000, served cohort, 256 tokens, ids equal ON/OFF at C8 and C32: fixed vs priced C8 338.0 vs
+# 304.4 tok/s, C32 493.7 vs 464.9, C64 473.2 vs 546.2 (the price wins at 512 rows). STRIX_SERVE_FIXED_DEPTH=1/0 overrides.
+[drafter.policy.fixed_depth_rows]
+cuda = 256
+
 # The block drafter's arm under the shared per-regime selector (include/strix/spec/selector/arm_selector.hpp), per tier, HIP.
 # by_default: the selector over both drafters is the run's default when the directory is beside the checkpoint.
 # wins_ties: the block arm takes an inconclusive probe episode; declared from the tier's own device receipts (gfx1151

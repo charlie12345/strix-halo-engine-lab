@@ -4301,7 +4301,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // The adaptive policy reserves the anchors itself and buys depth within
     // the same spare rows, so it starts from the configured maximum.
     // STRIX_SERVE_FIXED_DEPTH: every live lane is offered K; only structural limits cap it (no live-width table).
-    const bool fixed_serve = FixedServeDepth::applies(FixedServeDepth::requested(), startup_trial != nullptr,
+    const bool fixed_serve = FixedServeDepth::applies(
+        FixedServeDepth::active(static_cast<std::uint32_t>(width), config_.fixed_depth_rows), startup_trial != nullptr,
         wide_round, adaptive, batch_speculate, static_cast<std::uint32_t>(width), config_.exact_schedule);
     auto draft_cap = std::min((adaptive && !full_round_price && !priced_depth) || model_round || fixed_serve
         ? config_.max_draft : max_draft_for_live(config_, live_lanes), spare);
@@ -5769,7 +5770,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (startup_cost && !wide_round && !fixed_serve && config_.learn_cost && !captured && !captured_draft && !window_step &&
         !unpriced_floor && std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
-        // fewer rows. Learn only already calibrated arms; no blind probes.
+        // fewer rows. Learn calibrated arms and full-width shapes priced at a
+        // covering quote (their first round records their own quote); no blind probes.
         const auto committed = std::accumulate(keep.begin(), keep.end(), 0.0);
         startup_cost->observe(measured_choice.shape, decode_ms, committed);
     }

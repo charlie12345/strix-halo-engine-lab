@@ -543,6 +543,29 @@ void test_wide_grouped_decode() {
             reg.admits(17U, nvfp4) && reg.admits(64U, mxfp8) && !reg.admits(0U, nvfp4) &&
             !reg.admits(64U, sp3) && !lp::hip_register_decode_capability("gfx1150").register_wmma,
             "register WMMA admits supported formats at target and verify widths on gfx1151");
+    // Decode WMMA window mode: FAST default through its startup row (HIP gfx1151), plain TURBO inherits it, EXACT and
+    // every other device keep the lane flash ("0"); an explicit switch value is what the resolution reports.
+    for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        auto args = inputs(name);
+        require(mini::mini_hip_decode_wmma_unset(profile::resolve(mini::kMiniProfile, args)) == "0",
+                "decode WMMA: before the device is bound the cell stays at the lane flash");
+        args.backend = "hip";
+        args.startup_device = "gfx1151";
+        const auto hip = profile::resolve(mini::kMiniProfile, args);
+        const std::string_view want = name == profile::Name::standard ? "0" : "window";
+        require(mini::mini_hip_decode_wmma_unset(hip) == want,
+                "decode WMMA: FAST window on gfx1151 (gate v2 + startup row), TURBO inherits, EXACT off");
+        args.startup_device = "gfx1150";
+        require(mini::mini_hip_decode_wmma_unset(profile::resolve(mini::kMiniProfile, args)) == "0",
+                "decode WMMA: another HIP device keeps the lane flash");
+        args.startup_device = "gfx1151";
+        args.env = [](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_HIP_DECODE_WMMA") == 0 ? "1" : nullptr;
+        };
+        if (name == profile::Name::turbo)
+            require(mini::mini_hip_decode_wmma_unset(profile::resolve(mini::kMiniProfile, args)) == "1",
+                    "decode WMMA: an explicit legacy 1 (turbo-wide preset member) wins over the inherited window");
+    }
     for (const auto name : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
         auto args = inputs(name);
         auto baseline = profile::resolve(mini::kMiniProfile, args);

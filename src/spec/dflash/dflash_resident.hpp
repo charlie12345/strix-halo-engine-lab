@@ -1261,6 +1261,7 @@ public:
     };
 
     void enqueue_round_drafts(bool capturing, bool resident) {
+        serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER: cohort route drafter
         auto& round = *round_drafts_;
         const auto physical = round.launch_lanes();
         device_ops::transform(physical.size(), PrepareRoundInput{round.next.data(), round.input.data(), !round.padded_lanes.empty(),
@@ -2504,6 +2505,9 @@ private:
     }
 
     void score_block_rows(const float* rows, unsigned k, bool fuse_tail = false) {
+        // STRIX_STEP_FAMILY_TIMER (static loads when off): the head projection, then back to the drafter's top-k and
+        // selector (a reused target head opens and closes its own head span inside).
+        serve::step_family(serve::StepFamily::drafter_head, stream_);
 #if defined(__HIPCC__)
         if (w6_head_.base) {
             const std::array head{device_ops::w6::Projection{w6_head_, logits_.data(), true}};
@@ -2513,6 +2517,7 @@ private:
         {
             target_.head(rows, k, logits_.data());
         }
+        serve::step_family(serve::StepFamily::drafter, stream_);
         top_k(k, fuse_tail);
         if (!c_.selector_rank) {
             // With one candidate the unary and edge rows have the same layout.
@@ -2914,6 +2919,9 @@ private:
     void draft_lane_pass(std::span<const LaneRequest> lanes, std::size_t first_lane, bool can_reuse_staging,
                          const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
                          ResidentBlockReplies* replies = nullptr) {
+        // STRIX_STEP_FAMILY_TIMER (a static load when off): every lane draft pass (cohort lanes, foreground round,
+        // batched proposals): context projection, layers, then drafter_head / drafter in score_block_rows.
+        serve::step_family(serve::StepFamily::drafter, stream_);
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;

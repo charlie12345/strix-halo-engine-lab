@@ -770,6 +770,19 @@ private:
 public:
     // True when this image runs the TURBO register-B W6 kernel (receipts name only the bound tensors).
     [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
+    // A row's bits are the same at every call height up to max_rows (grouped prefill concatenates member rows):
+    // the activation class does not change with the height and every body a call can take keeps each output's full-K
+    // order. The tiled W6 image does: grouped calls take register-B (a row's bits never depend on the live height or
+    // chunking, q6p32_register_b.hpp); a lone image takes body::project_packed with one K split at every height
+    // (tensor_projection_live_splits), whose row / column tiling never reorders an output's K reduction, from FP32
+    // rows (fused, <= kTensorW6SmallRows) or the same BF16 rounding staged (prepare_activations).
+    [[nodiscard]] bool rows_invariant(unsigned max_rows) const noexcept {
+        if (!register_b_ || !tiled_w6_ || format_ != TensorWeight::w6_group32) return false;
+        for (unsigned rows = 1U; rows <= max_rows; ++rows)
+            if (splits(rows) != 1U) return false;
+        return tensor_projection_activation_rows_invariant(wide_activation_, max_rows, native_fp8_attention_,
+                                                           activation_policy_);
+    }
 
 private:
     std::unique_ptr<hip_backend::w6_register_b::Binding> register_b_;
@@ -838,6 +851,11 @@ private:
     }
 
 #else
+public:
+    // The CUDA bodies choose split-K and the A8/A16 operand from the call height: no height-invariant body.
+    [[nodiscard]] bool rows_invariant(unsigned) const noexcept { return false; }
+
+private:
     body::RowWeightLaunch launch_;
     body::RowWeightLaunch fused_launch_;
     body::RowWeightLaunch local_group_launch_;

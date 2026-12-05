@@ -82,9 +82,9 @@ struct HipDecodeWmma {
 
 inline constexpr profile::Lever kHipDecodeWmmaLever{
     .name = HipDecodeWmma::identity, .env = "STRIX_HIP_DECODE_WMMA", .option = "",
-    .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
-    .runnable = {false, true, false, true}, .target = "row", .off = "0",
-    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Row mode uses an independent BQ16 tile per query. Window mode packs verify windows into BQ16 panels with row-invariant reduction. Legacy mode 1 is a width trial.",
+    .value = {"", "window", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
+    .ready = {false, true, false, false}, .runnable = {false, true, false, true}, .target = "window", .off = "0",
+    .source = "HIP gfx1151 prepared decode and verify, BF16 or token-scaled INT8 KV. Row mode uses an independent BQ16 tile per query. Window mode packs verify windows into BQ16 panels with row-invariant reduction. Legacy mode 1 is a width trial. FAST window (TURBO inherits it; the turbo-wide preset sets 1): Inkling HIP gfx1151 gate v2 FAST PASS replay + free, BF16 paged K/V, 36 held-out windows, 4,572 rows, every class final, 0 windows failed, route flips 1.27 x null; startup ladder row kMiniStartupLadder (hip/gfx1151).",
     .omit_builtin_fingerprint = true,
     .identity = {{{"0", "v1"}, {"1", HipDecodeWmma::identity}, {"row", HipDecodeWmma::row_identity},
                   {"window", HipDecodeWmma::window_identity}}}, .env_flag_match = EnvFlagMatch::exact,

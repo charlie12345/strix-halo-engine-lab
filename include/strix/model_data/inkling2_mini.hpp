@@ -59,6 +59,9 @@ inline constexpr bool fast = true;
 inline constexpr bool turbo = true;
 } // namespace block_wins_ties
 inline constexpr std::string_view drafter = "mtp.safetensors";
+namespace fixed_depth_rows {
+inline constexpr std::int64_t cuda = 256;
+} // namespace fixed_depth_rows
 inline constexpr bool lookup = true;
 inline constexpr std::int64_t max_draft_by_live[] = {7, 2};
 inline constexpr std::int64_t max_draft_by_live_taper[] = {7, 4};

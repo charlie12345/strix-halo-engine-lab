@@ -151,6 +151,11 @@ struct ForwardPromptRows {
     std::uint32_t unified_window_rows = 0;  // staged rows per decode lane in the mixed pass (0 = backend window limit)
     bool decode_first = false;              // resident packet puts verify before prompt chunks
     bool phase_programs = false;            // schedule whole pieces, with separate prefill and verify programs
+    // Phase programs: the weight image (head included) each phase reads, true = the low-bit compact copy. The
+    // prefill program serves every prompt piece on prefill_compact and the verify program every decode row on
+    // decode_compact, as the solo programs do; the two may differ (a low-bit decode head beside a BF16 prompt head).
+    bool prefill_compact = false;
+    bool decode_compact = false;
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
@@ -1031,6 +1036,10 @@ struct CohortConfig {
     // qualified-schedule table keeps one target row per lane at every width above one. Engine data, bound per
     // backend; STRIX_SERVE_FIXED_COHORT_PLAN=1/0 overrides it. Scheduling only: the ids do not depend on it.
     bool fixed_cohort_plan = false;
+    // FAST/TURBO fixed served depth band (FixedServeDepth, fixed_kv_cohort.hpp): a batched round whose fixed shape
+    // (live lanes x (K + 1) rows) fits these rows offers every lane the fixed depth, wider rounds keep the price.
+    // Engine data per backend, 0 = no band; STRIX_SERVE_FIXED_DEPTH=1/0 overrides it. Never EXACT. Scheduling only.
+    std::uint32_t fixed_depth_rows = 0U;
     // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
     // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
     // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and

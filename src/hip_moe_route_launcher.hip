@@ -2111,9 +2111,14 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
         const unsigned presplit_n = router_tune == 2U && experts % 128U == 0U && total >= 2048U ? 128U : 64U;
         if ((router_tune == 1U || router_tune == 2U) && config.hidden_size % router_fast::kK2 == 0U) {
             const std::size_t weights = static_cast<std::size_t>(experts) * config.hidden_size;
+            // A registered BF16 copy of BF16-exact F32 router weights is the h term itself and every m is +0: the one-term
+            // kernel reads the copy directly and the per-call split launch goes (same bits, hip_router_fast_prefill.inc OneTerm).
+            const auto* bf16_copy = q6p::find(reinterpret_cast<const void*>(f32));
+            const bool one_term = bf16_copy && bf16_copy->kind == q6p::Kind::bf16 && bf16_copy->rows == experts &&
+                bf16_copy->cols == config.hidden_size;
             static std::uint16_t* split = nullptr;
             static std::size_t split_capacity = 0;
-            if (split_capacity < weights) {
+            if (!one_term && split_capacity < weights) {
                 if (split) check_hip(hipFree(split), "router split weights release");
                 split = nullptr; split_capacity = 0;
                 check_hip(hipMalloc(&split, 2U * weights * sizeof(std::uint16_t)), "router split weights allocation");
@@ -2136,9 +2141,13 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::check_logits, dim3(total), dim3(256U), 0, stream, args, copy, mismatches, experts, total, 0U);
                 check_hip(hipGetLastError(), "router check copy launch");
             }
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::split_weights, dim3(static_cast<unsigned>(std::min<std::size_t>((weights + 255U) / 256U, 4096U))),
-                dim3(256U), 0, stream, f32, split, split + weights, static_cast<std::uint32_t>(weights));
-            check_hip(hipGetLastError(), "router weight split launch");
+            const std::uint16_t* wh = one_term ? reinterpret_cast<const std::uint16_t*>(bf16_copy->base) : split;
+            const std::uint16_t* wm = one_term ? nullptr : split + weights;
+            if (!one_term) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::split_weights, dim3(static_cast<unsigned>(std::min<std::size_t>((weights + 255U) / 256U, 4096U))),
+                    dim3(256U), 0, stream, f32, split, split + weights, static_cast<std::uint32_t>(weights));
+                check_hip(hipGetLastError(), "router weight split launch");
+            }
             static const bool fuse = strix::envcfg::flag("STRIX_PREFILL_ROUTER_FUSE", false);
             if (fuse && presplit_n == 128U && !router_check && experts <= kMaxExperts && config.top_k <= kRouterWave) {
                 static unsigned* counters = nullptr;
@@ -2151,16 +2160,27 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
                     counter_capacity = grid.x;
                 }
                 const RouterSelectTail tail{counters, experts, config.top_k, config.normalize_selected};
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, RouterSelectTail>), dim3(grid.x, experts / 128U),
-                    dim3(256U), 0, stream, args, split, split + weights, config.hidden_size, total, tail);
+                if (one_term)
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, RouterSelectTail, true>),
+                        dim3(grid.x, experts / 128U), dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, tail);
+                else
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, RouterSelectTail>),
+                        dim3(grid.x, experts / 128U), dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, tail);
                 check_hip(hipGetLastError(), "router prefill fused logits + select launch");
                 return;
             }
-            if (presplit_n == 128U)
+            using router_fast::NoTail;
+            if (presplit_n == 128U && one_term)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<128U, NoTail, true>), dim3(grid.x, experts / 128U),
+                    dim3(256U), 0, stream, args, wh, wm, config.hidden_size, total, NoTail{});
+            else if (presplit_n == 128U)
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::logits_presplit_kernel<128U>, dim3(grid.x, experts / 128U), dim3(256U), 0, stream, args,
-                    split, split + weights, config.hidden_size, total);
+                    wh, wm, config.hidden_size, total);
+            else if (one_term)
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(router_fast::logits_presplit_kernel<64U, NoTail, true>), grid, dim3(256U), 0, stream,
+                    args, wh, wm, config.hidden_size, total, NoTail{});
             else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::logits_presplit_kernel<64U>, grid, dim3(256U), 0, stream, args, split, split + weights,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_fast::logits_presplit_kernel<64U>, grid, dim3(256U), 0, stream, args, wh, wm,
                     config.hidden_size, total);
             check_hip(hipGetLastError(), "router prefill pre-split logits launch");
             if (router_check) {
@@ -2169,7 +2189,8 @@ void route_prefill(std::span<const ExecutionDispatchContext> rows, const HipMoeR
                 unsigned bad = 0;
                 check_hip(hipMemcpyAsync(&bad, mismatches, sizeof(bad), hipMemcpyDeviceToHost, stream), "router check read");
                 check_hip(hipStreamSynchronize(stream), "router check sync");
-                std::fprintf(stderr, "router-presplit-check rows=%u experts=%u mismatched_logits=%u\n", total, experts, bad);
+                std::fprintf(stderr, "router-presplit-check rows=%u experts=%u one_term=%u mismatched_logits=%u\n", total, experts,
+                    one_term ? 1U : 0U, bad);
             }
         } else original();
     } else if (tiles_per_lane > 1U && hidden_aligned) {

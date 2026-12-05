@@ -1044,12 +1044,20 @@ public:
             if (roles[i] != 0U) prompt_window_slots_.push_back(lanes[i].slot);
     }
 
+    // Phase programs (co_forward_limits) run the prompt pieces on the prefill program and the decode rows on the verify
+    // program, so each phase keeps the weight image (head included) its solo program reads. The phases may differ:
+    // a fixed low-bit decode head beside the BF16 prompt head is one identity per phase. Co-forward binds where each
+    // phase reads one image for every row count and cohort width it can carry, so the schedule (which pieces and
+    // which decode widths share an iteration) cannot move a row onto another image. A low-bit timing table needs no
+    // refusal: each phase pass selects its arithmetic from its own phase, live lanes and rows, as the solo pass does
+    // (the fused co-forward pass had one mixed shape).
     void set_co_forward(bool enabled) {
+        const auto images = co_forward_phase_images();
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
-            decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
-            !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
-            !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);
+            decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !backend_.integer_prefill() &&
+            images.has_value();
+        co_forward_images_ = images.value_or(CoForwardPhaseImages{});
     }
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
@@ -1057,7 +1065,33 @@ public:
         return {.rows = prefill_rows_ + tail_rows_, .lane_rows = prefill_rows_ + tail_rows_,
                 .prompt_rows = std::numeric_limits<unsigned>::max(),
                 .co_forward_rows = prefill_rows_ + tail_rows_ + std::max(decode_rows_, mixed_verify_rows_),
-                .members = decode_rows_, .decode_windows = true, .phase_programs = true};
+                .members = decode_rows_, .decode_windows = true, .phase_programs = true,
+                .prefill_compact = co_forward_images_.prefill, .decode_compact = co_forward_images_.decode};
+    }
+
+    // The per-phase image identity of the phase programs, or none when a phase's image depends on its row count or
+    // cohort width (a dual BF16 / low-bit image inside its narrow band: the schedule would pick the image).
+    struct CoForwardPhaseImages {
+        bool prefill = false;
+        bool decode = false;
+    };
+    [[nodiscard]] std::optional<CoForwardPhaseImages> co_forward_phase_images() const noexcept {
+        const auto compact = [this](ResidentAppendKind kind, unsigned rows, unsigned width = 0U) {
+            return backend_.lowbit_applies(kind, rows, width);
+        };
+        const CoForwardPhaseImages images{compact(ResidentAppendKind::prefill, prefill_rows_),
+                                          compact(ResidentAppendKind::decode, 1U)};
+        // Prompt pieces span 1 .. prefill + tail rows; decode rows span one row, a verify window and the cohort width.
+        // The compact pass admits a row interval from one, so its two ends decide every count between them. Under
+        // resident_compact_weight_pass only a dual image's cohort decode width can fail; the other ends guard
+        // backends whose own policy differs.
+        const bool prefill_fixed = compact(ResidentAppendKind::prefill, 1U) == images.prefill &&
+            compact(ResidentAppendKind::prefill, prefill_rows_ + tail_rows_) == images.prefill;
+        const bool decode_fixed = compact(ResidentAppendKind::verify, max_verify_rows()) == images.decode &&
+            compact(ResidentAppendKind::decode, 1U, decode_rows_) == images.decode &&
+            compact(ResidentAppendKind::verify, std::max(decode_rows_, mixed_verify_rows_)) == images.decode;
+        if (!prefill_fixed || !decode_fixed) return std::nullopt;
+        return images;
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
@@ -2471,6 +2505,10 @@ private:
     }
 
     [[nodiscard]] bool has_tensor_head() const noexcept { return tensor_weights_ && tensor_weights_->head; }
+    // No tensor images, or every bound image gives a row its bits at every call height up to rows.
+    [[nodiscard]] bool tensor_images_rows_invariant(unsigned rows) const noexcept {
+        return !tensor_weights_ || tensor_weights_->prompt_group_rows_invariant(rows);
+    }
 
     [[nodiscard]] const ResidentHeadPolicy& head_policy() const noexcept { return head_policy_; }
 
@@ -2919,6 +2957,7 @@ private:
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
+    CoForwardPhaseImages co_forward_images_{};
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     int group_taps_switch_ = group_taps_switch();
     bool group_taps_bound_ = false;     // unbound residents keep refusing draft taps
@@ -3310,7 +3349,11 @@ private:
         auto* const tail = draft_key != 0U ? speculative_round_draft_ : nullptr;
         const bool native_reply = speculative_round_graph_->native_reply();
         const bool sampled = sampled_inputs.picks != nullptr;
+        // STRIX_STEP_FAMILY_TIMER (a static load when off): other = verify inputs and target embedding up to the first
+        // layer stamp (closes `setup`), sampler = acceptance (greedy prefix, histories, reply, frontier advance),
+        // drafter = the successor draft.
         const auto enqueue_inputs = [&](auto* table) {
+            serve::step_family(serve::StepFamily::other, stream_.get());
             if (resident)
                 speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail->resident_inputs(),
                                                                  table, *mixed_greedy_prefix_, launch_lanes);
@@ -3322,6 +3365,7 @@ private:
         };
         const auto enqueue_draft = [&](bool capturing) {
             if (!tail || sampled) return;
+            serve::step_family(serve::StepFamily::drafter, stream_.get());
             tail->enqueue_draft(capturing, resident);
             if (resident) speculative_round_graph_->prepare_next_inputs(tail->resident_inputs());
         };
@@ -3375,6 +3419,7 @@ private:
                     enqueue_target(table);
                     output(table, true, false, wide);
                     mark(Phase::accept_begin);
+                    serve::step_family(serve::StepFamily::sampler, stream_.get());
                     mixed_greedy_prefix_->enqueue(launch_lanes, greedy_, stream_.get(), table);
                     repair_history(history_work);
                     speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
@@ -3474,6 +3519,7 @@ private:
         };
         const auto finish = [&](const auto* table, bool capturing, bool staged_history) {
             output(resident ? table : nullptr, native_reply);
+            serve::step_family(serve::StepFamily::sampler, stream_.get());
             if (repair_tapes) {
                 if (staged_history) {
                     speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);

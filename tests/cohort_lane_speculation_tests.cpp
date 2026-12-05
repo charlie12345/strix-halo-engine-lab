@@ -1499,6 +1499,29 @@ void test_measured_round_prices() {
     tie.observe(shallow, 30.0, 15.0);
     check(tie.choose(8U, candidates, false).shape.depth == 0U, "equal token cost keeps the plain route");
 
+    // Startup quotes uniform depths only. A full-width shape between them, or one trimmed by lane acceptance, takes
+    // the cheapest covering quote (no shallower, no fewer rows); a partial-width shape and an uncovered one do not.
+    Price startup;
+    constexpr Price::Shape d2{2U, 8U, 16U}, d4{4U, 8U, 32U}, d7{7U, 8U, 56U};
+    startup.observe({}, 23.0, 8.0);
+    startup.observe(d2, 45.4, 24.0);
+    startup.observe(d4, 48.4, 40.0);
+    startup.observe(d7, 54.3, 64.0);
+    constexpr Price::Shape d3{3U, 8U, 24U}, trimmed{7U, 8U, 30U}, partial{3U, 7U, 21U}, deeper{8U, 8U, 64U};
+    const std::array trimmed_offer{Price::Candidate{d2, 17.0}, Price::Candidate{trimmed, 30.0}};
+    const auto covered = startup.choose(8U, trimmed_offer, false);
+    check(covered.shape == trimmed && !covered.probe && covered.ms == 54.3,
+          "a trimmed full-width depth-7 prefix is priced at the depth-7 quote and beats the measured depth 2");
+    const std::array between{Price::Candidate{d3, 26.0}};
+    check(startup.choose(8U, between, false).ms == 48.4, "depth 3 takes the cheaper covering depth-4 quote");
+    const std::array partial_offer{Price::Candidate{partial, 26.0}}, deeper_offer{Price::Candidate{deeper, 40.0}};
+    check(startup.choose(8U, partial_offer, false).shape.depth == 0U &&
+              startup.choose(8U, deeper_offer, false).shape.depth == 0U,
+          "a partial-width or deeper-than-quoted shape still needs its own quote");
+    startup.observe(trimmed, 70.0, 20.0);
+    check(startup.choose(8U, trimmed_offer, false).shape == d2,
+          "the trimmed shape's own quote replaces the covering price once it has run");
+
     Price wide_price;
     constexpr Price::Shape first_layer{1U, 64U, 64U};
     constexpr std::array too_few_commits{Price::Candidate{wide, 112.64}};

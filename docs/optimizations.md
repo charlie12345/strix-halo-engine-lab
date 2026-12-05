@@ -7605,6 +7605,30 @@ grid dimension, so the groups read each plane row together; the screen is now si
 | Hy4 Flash | not bound: no served cohort screened head on HIP |
 | Nemotron 3.5 Bolt E4B | not bound: no served cohort screened head on HIP |
 
+<a id="inkling-cuda-co-forward"></a>
+## Inkling 2 Mini CUDA served co-forward chunked prefill (FAST / TURBO, provisional)
+
+**Engine:** `inkling2-mini`. **Control:** STRIX_INK_CO_FORWARD (lever `serve.chunked-prefill`). **Default:** provisional
+FAST / TURBO default on CUDA (main decision 2026-12-05); HIP declines it; EXACT never runs it.
+
+The served cohort decode stalled while one prompt at a time was prefilled in bounded slices: at C64 the prompts took
+11.1 s of a 40 s run with every decoding lane waiting. The existing shared co-forward schedule carries prompt rows inside
+the same forward as the decode rows under the step budget. Its FAST / TURBO columns are provisional and bind through a
+CUDA startup-scope ladder row (kMiniCoForwardLadder, receipt kMiniCoForwardCudaReceipt). A startup-scope row also admits
+its provisional column under the model preset that strix-serve resolves with (startup_admitted_column), so the server and
+the command line bind the same cell; HIP prints a strix-decline/v1 line and keeps the serial prompt service.
+The same rule binds the other provisional column with a startup-scope row, the CUDA TURBO block-scaled MoE decode
+(STRIX_INK_MOE_BLOCK_SCALED_DECODE, main decision 2026-12-03), on the TURBO server as on the command line.
+
+- **Shared home:** include/strix/profiles/inkling2_mini.hpp (mini_co_forward_requested, kMiniCoForwardLadder);
+  include/strix/engine_profile.hpp (startup_admitted_column); callers src/inkling2/inkling2_mini_serve.cpp and
+  src/inkling2/inkling2_mini_serve_device.hpp.
+- **Exactness:** bit-changing class (FAST / TURBO only) until the mixed-workload identity receipt. Served ids were equal
+  with and without it in every measured cell (C64 spec off 8d307dd9000f; spec on C8 / C32 / C64 equal per width).
+- **Measured:** RTX PRO 6000 sm_120, FAST, C64 x256, speculation off: 462.6 -> 552.9 tok/s, prompt time 11.1 s -> 0.56 s.
+  Speculation on, explicit =1 against unset: C32 +19 %, C64 +28 %. No integrated preset run yet; no speed claim beyond these cells.
+- **Off switch:** STRIX_INK_CO_FORWARD=0.
+
 <a id="inkling-hip-exact-drafter-selector"></a>
 ## Inkling 2 Mini HIP CLI: the MTP sidecar and DFlash 2 under the shared per-regime selector (every tier)
 

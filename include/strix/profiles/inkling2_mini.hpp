@@ -637,8 +637,10 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
      .value = {"", "", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "1", .off = "0",
      .source = "SM120 grouped NVFP4 and MXFP8 decode and verify. TURBO column provisional (main decision 2026-12-03, "
-               "kMiniBlockScaledTurboReceipt): CUDA SM120 binds it, HIP declines with a receipt, =0 turns it off; "
-               "FAST stays an explicit opt-in; gate v2 TURBO pending",
+               "kMiniBlockScaledTurboReceipt): CUDA SM120 binds it and, with it, the shared expert GEMM table's TURBO "
+               "tier selects the grouped NVFP4 W4A4 small-M / mid body (grouped-nvfp4-w4a4-f32-v1) for decode and verify; "
+               "HIP declines with a receipt, =0 turns it off; FAST stays an explicit opt-in; no speed or quality claim "
+               "for the NVFP4 expert body at TURBO: provisional pending the RTX TURBO quality + speed receipt",
      .provisional = {false, false, false, true}, .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
@@ -682,7 +684,9 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
 // block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
 // waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4,
 // moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
-// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE.
+// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE. Without this set, the NVFP4 small-M / mid body
+// of the shared table is the TURBO default (Tier::turbo, provisional) exactly where the block-scaled image binds from
+// its TURBO column: one decision, mini_expert_gemm_turbo, for the command line and the server.
 inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
     {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "cuda"},
     {"STRIX_MOE_EXPERT_GEMM", "w4a4", "cuda"},
@@ -883,22 +887,43 @@ inline constexpr profile::Engine kMiniProfileWithoutSerialGate = [] {
     engine.ladder = kMiniLadderWithoutSerialGate;
     return engine;
 }();
-// Phase programs use the bound prefill and decode identities. Keep the
-// scheduling trial explicit pending mixed-workload receipts.
+// Phase programs use the bound prefill and decode identities: prompt rows ride in the decode forward
+// (serve.chunked-prefill). FAST / TURBO columns are provisional startup cells on CUDA (kMiniCoForwardCudaReceipt);
+// HIP keeps the scheduling trial explicit pending mixed-workload receipts.
 inline constexpr std::string_view kMiniCoForward = "serve.chunked-prefill";
+inline constexpr std::string_view kMiniCoForwardIdentity = "phase-programs@2";
 inline constexpr std::array<profile::Lever, 1> kMiniCoForwardLevers{{
     {.name = kMiniCoForward, .env = "STRIX_INK_CO_FORWARD", .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "requires mixed-workload byte identity (receipt) and timing; bit_changing until then",
-     .identity = {{{"0", "alternating@1"}, {"1", "phase-programs@2"}}}},
+     .source = "FAST / TURBO columns provisional on CUDA (kMiniCoForwardCudaReceipt, startup ladder rows); HIP "
+               "declines the provisional column with a receipt (explicit =1 still runs); gate v2 mixed-workload "
+               "identity pending",
+     .provisional = {false, true, false, true},
+     .identity = {{{"0", "alternating@1"}, {"1", kMiniCoForwardIdentity}}}},
+}};
+inline constexpr std::string_view kMiniCoForwardCudaReceipt =
+    "PROVISIONAL (gate v2 mixed-workload identity pending). Served RTX PRO 6000 sm_120, FAST, speculation off, "
+    "--slots 64, C64 x256 T=0, STRIX_SERVE_RECEIPT=1 (2026-12-05): STRIX_INK_CO_FORWARD=1 vs unset, ids equal "
+    "(8d307dd9000f), prompt time 11.1 s -> 0.56 s, decode stalled outside cycles 13.2 s -> 0.84 s, 462.6 -> 552.9 tok/s.";
+inline constexpr std::array<profile::LadderRow, 2> kMiniCoForwardLadder{{
+    {.lever = kMiniCoForward, .value = "1", .tier = profile::Name::fast, .device = "",
+     .speedup = 1.195, .noise = 0.03, .receipt = kMiniCoForwardCudaReceipt,
+     .identity = kMiniCoForwardIdentity, .startup_backends = "cuda"},
+    {.lever = kMiniCoForward, .value = "1", .tier = profile::Name::turbo, .device = "",
+     .speedup = 1.195, .noise = 0.03, .receipt = kMiniCoForwardCudaReceipt,
+     .identity = kMiniCoForwardIdentity, .startup_backends = "cuda"},
 }};
 inline constexpr profile::Engine kMiniCoForwardProfile{
-    "inkling2-mini-serve", "", kMiniCoForwardLevers, false, "inkling2-mini-serve-turbo-v1",
+    "inkling2-mini-serve", "", kMiniCoForwardLevers, false, "inkling2-mini-serve-turbo-v1", {}, {},
+    kMiniCoForwardLadder,
 };
 
+// `regime.backend` names the serving backend: the provisional FAST / TURBO cell binds where its startup row matches
+// (CUDA). On another backend the unset cell declines with a strix-decline/v1 line on `decline` (when given); an explicit
+// STRIX_INK_CO_FORWARD=1 still runs, =0 turns it off, EXACT never runs it.
 inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup& env = {},
-                                      const profile::Regime& regime = {}) {
+                                      const profile::Regime& regime = {}, std::ostream* decline = nullptr) {
     // bit_changing until the mixed-workload byte-identity receipt: EXACT never runs it, even when set explicitly.
     if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
     profile::Inputs inputs;
@@ -910,6 +935,10 @@ inline bool mini_co_forward_requested(profile::Name tier, const profile::Lookup&
     };
     const auto resolved = profile::resolve(kMiniCoForwardProfile, inputs);
     const auto* entry = resolved.find(kMiniCoForward);
+    if (entry && entry->status == profile::Status::pending && decline && !regime.backend.empty())
+        (void)profile::record_decline({std::string(kMiniCoForward), "1", "0", profile::DeclineOrigin::backend, {},
+                                       "provisional column binds on CUDA only; set STRIX_INK_CO_FORWARD=1 to run"},
+                                      *decline);
     if (!entry || entry->value == "0") return false;
     if (entry->value != "1") throw std::invalid_argument("STRIX_INK_CO_FORWARD must be 0 or 1");
     return true;
@@ -961,6 +990,13 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
     return entry && entry->value == "1" &&
            (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
+}
+
+// The TURBO tier of the shared expert body table (moe_core/expert_gemm_select.hpp, Tier::turbo) follows the
+// block-scaled TURBO column: the one binding of the TURBO expert body, read by the command line and the server
+// (configure_mini_decoder also requires the image to have bound).
+[[nodiscard]] inline bool mini_expert_gemm_turbo(const profile::Resolution& tier) {
+    return tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier);
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

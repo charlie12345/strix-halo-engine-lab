@@ -68,10 +68,20 @@ constexpr unsigned decode_tile_rows(unsigned max_tile_rows) {
 
 // The down projection with few live rows exposes more CTAs using a
 // shorter output panel. A fused gate/up panel still has room for both halves.
-constexpr Tile narrow_decode_tile(unsigned max_tile_rows, bool gate_up) {
-    const auto rows = decode_tile_rows(max_tile_rows);
+// mean_tile_rows (ceil(assignments / experts), 0 = unknown): a routed mean of 1 .. 16 rows takes the 16-row CTA whatever
+// the host bound; the CTAs cover a longer descriptor as row slices (launch grid y), and every policy stores the same bits
+// per (row, output) (sm120/grouped_w4a4_layout.hpp TilePolicy). A 64-row CTA at mean 4 stages 16x the live activation
+// rows and fits fewer CTAs per SM, while the expert weight bytes it streams are the same.
+constexpr Tile narrow_decode_tile(unsigned max_tile_rows, bool gate_up, unsigned mean_tile_rows = 0U) {
+    const auto rows = mean_tile_rows != 0U && mean_tile_rows <= 16U ? 16U : decode_tile_rows(max_tile_rows);
     return {rows, !gate_up && rows == 16U ? 32U : 64U, 3U, 2U};
 }
+static_assert(narrow_decode_tile(64U, true, 4U) == Tile{16U, 64U, 3U, 2U} &&
+                  narrow_decode_tile(64U, false, 4U) == Tile{16U, 32U, 3U, 2U} &&
+                  narrow_decode_tile(64U, true) == Tile{64U, 64U, 3U, 2U} &&
+                  narrow_decode_tile(64U, true, 17U) == Tile{64U, 64U, 3U, 2U} &&
+                  narrow_decode_tile(8U, false, 0U) == Tile{16U, 32U, 3U, 2U},
+              "narrow decode tile: 16 rows at a routed mean <= 16 or a bound <= 16");
 
 constexpr unsigned decode_tile_stages(unsigned rows) {
     if (rows <= 32U) return 2U;

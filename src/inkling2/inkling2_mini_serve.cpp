@@ -175,7 +175,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     if (out.tier != requested_tier)
         (void)serve::FixedSpecRound::bind(out.tier, resolved.backend == "hip", &std::cerr, fixed_round_regime);
     const auto arithmetic = serve::ResidentArithmeticPolicy::from_env(out.tier, resolved.backend == "hip");
-    out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env);
+    {
+        profile::Regime co_forward_regime{};
+        co_forward_regime.backend = resolved.backend;
+        out.co_forward_requested = mini_co_forward_requested(out.tier, out.weight_options.tier.env, co_forward_regime);
+    }
     out.integer_projection = mini_integer_selection(resolution);
     if (out.conversation_cache_bytes != 0U && out.tier != profile::Name::standard)
         throw std::invalid_argument("Inkling conversation cache requires --profile exact");
@@ -209,6 +213,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     out.block_scaled_moe_column = out.block_scaled_moe_decode && mini_block_scaled_moe_from_column(resolution);
+    out.expert_gemm_turbo = out.block_scaled_moe_decode && mini_expert_gemm_turbo(resolution);
     if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");

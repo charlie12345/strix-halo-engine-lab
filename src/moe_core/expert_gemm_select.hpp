@@ -55,17 +55,23 @@ struct Row {
     Regime regime;
     Body body;
     bool default_on;  // FAST default; false = opt-in until the device gate (gate v2) passes (two-step landing)
+    bool turbo_on;    // TURBO default (provisional, selected ahead of the TURBO gate v2); false = opt-in at TURBO too
 };
 
+// Which arithmetic tier a launch runs: EXACT never selects a body, FAST honours default_on, TURBO honours default_on or
+// turbo_on. The adapter passes its profile's tier; the table owns the policy.
+enum class Tier : std::uint8_t { exact, fast, turbo };
+
 // The capability table. Prefill W4A4 is already the bound FAST class (set_moe_w4a4) wherever the class is selected;
-// small-M and mid stay opt-in until the moeport device ticket passes. MXFP8 banks (Inkling2 coda layers): small-M and mid
+// small-M and mid stay opt-in at FAST until the moeport device ticket passes. NVFP4 small-M / mid are the TURBO default
+// (provisional: no speed or quality claim here; pending the RTX TURBO quality + speed receipt). MXFP8 banks (Inkling2 coda layers): small-M and mid
 // rows on the m16n8k32 kind::mxf8f6f4 body, opt-in until the device gate; MXFP8 prefill keeps its incumbent (no row).
 inline constexpr Row kTable[] = {
-    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false},
-    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false},
-    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false},
-    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::small_m, Body::grouped_w4a4, false, true},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::mid, Body::grouped_w4a4, false, true},
+    {ExpertWeights::nvfp4, lowprec::Device::sm_120, Regime::prefill, Body::grouped_w4a4, true, true},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::small_m, Body::grouped_mxfp8, false, false},
+    {ExpertWeights::mxfp8, lowprec::Device::sm_120, Regime::mid, Body::grouped_mxfp8, false, false},
 };
 
 [[nodiscard]] constexpr const Row* find(ExpertWeights weights, lowprec::DeviceCaps caps, Regime regime) noexcept {
@@ -89,12 +95,17 @@ inline constexpr Row kTable[] = {
 }
 
 // fast = the launch runs a FAST-class arithmetic (EXACT callers pass false and always get the incumbent).
+[[nodiscard]] constexpr Body select(ExpertWeights weights, lowprec::DeviceCaps caps, unsigned rows, Tier tier,
+                                    Override over = Override::table) noexcept {
+    const Row* row = tier != Tier::exact ? find(weights, caps, regime_for(rows)) : nullptr;
+    if (row == nullptr || over == Override::incumbent) return Body::incumbent;
+    if (over == Override::w4a4 || row->default_on || (tier == Tier::turbo && row->turbo_on)) return row->body;
+    return Body::incumbent;
+}
+
 [[nodiscard]] constexpr Body select(ExpertWeights weights, lowprec::DeviceCaps caps, unsigned rows, bool fast,
                                     Override over = Override::table) noexcept {
-    const Row* row = fast ? find(weights, caps, regime_for(rows)) : nullptr;
-    if (row == nullptr || over == Override::incumbent) return Body::incumbent;
-    if (over == Override::w4a4 || row->default_on) return row->body;
-    return Body::incumbent;
+    return select(weights, caps, rows, fast ? Tier::fast : Tier::exact, over);
 }
 
 [[nodiscard]] constexpr std::string_view name(Body body) noexcept {

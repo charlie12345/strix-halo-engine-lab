@@ -39,7 +39,7 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 22> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
@@ -63,6 +63,11 @@ inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
     {"controller-fusion", "STRIX_RESIDUAL_CONTROLLER_FUSED", "1"},
     {"residual-fusion", "STRIX_HIP_DECODE_RESIDUAL_FUSION", "1"},
     {"decode-split-fill", "STRIX_HIP_DECODE_SPLIT_FILL", "1"},
+    // Verify windows: the K+1 rows of one request share K and V, so the window WMMA route (bq32) packs the rows x GQA
+    // group into one query tile and reads each key tile once per window; without it every verify row runs its own
+    // lane flash over the same keys (gfx1151 C8 depth 7: decode attention 31.4 -> 19.1 ms per 64-row round).
+    // "1" (window) on purpose, not the lever's one-row "row" mode: verify windows are multi-row by construction.
+    {"decode-wmma-window", "STRIX_HIP_DECODE_WMMA", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},

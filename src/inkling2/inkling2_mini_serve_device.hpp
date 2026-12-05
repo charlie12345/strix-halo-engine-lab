@@ -349,7 +349,8 @@ inline MiniServeCohort make_mini_device_cohort(
             levers = configure_mini_decoder(*decoder, opt.moe_w4a4, opt.combine_image, opt.prepared_round_fold,
                                             opt.attn_projected_bias, opt.screened_head, draft_verify_rows,
                                             opt.route_prune, opt.dense_a4w4, opt.fp8_attention,
-                                            block_scaled_moe_decode);
+                                            block_scaled_moe_decode,
+                                            opt.expert_gemm_turbo);
             // Admitted speculation: one-lane verify windows on any slot (per-slot tapes count in the slot's bytes). The
             // decoder declines windows on a calibrated low-bit target (mini_speculation_policy never requests both).
             windows = decoder->set_slot_windows(wants_windows);
@@ -507,8 +508,10 @@ inline MiniServeCohort make_mini_device_cohort(
                 serve::packed_paged_attention_split_candidate(opt.tier, opt.weight_options.tier.env),
                 serve::kPackedPagedAttentionSplit, std::cerr));
 #endif
-            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env,
-                {profile::Phase::prefill, opt.context, lanes, scope.device_class});
+            profile::Regime co_forward_regime{profile::Phase::prefill, opt.context, lanes, scope.device_class};
+            co_forward_regime.backend = kServeHip ? "hip" : "cuda";
+            const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
+                                                              &std::cerr);
             decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.

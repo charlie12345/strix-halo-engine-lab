@@ -469,8 +469,184 @@ def _ref_tools_checks(tmp, hf, tc, rf, lc, torch):
         pass
 
 
+def test_take_from(tmp):
+    """--take-from: the q8_0 pack + the q4_k pack's experts taken byte for byte (with their stored types) IS the q4_k
+    pack; refusals for a part listed twice, a shape mismatch and a pattern that matches nothing; k-quant sizes."""
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf)
+    q4 = os.path.join(tmp, "q4.gguf")
+    cv.convert(hf, q4, "q4_k")
+    out = os.path.join(tmp, "q8-take.gguf")
+    rec = cv.convert(hf, out, "q8_0", take=([q4], cv.re.escape("_exps.weight") + "$"))
+    tk = rec["main"]["taken"]
+    check(tk["tensors"] > 0 and set(tk["types"]) == {"Q4_K", "Q5_1"}, "taken experts keep their types %s" % tk["types"])
+    check(open(out, "rb").read() == open(q4, "rb").read(), "q8_0 + taken q4_k experts == the q4_k pack, byte for byte")
+    plain = os.path.join(tmp, "q8.gguf")
+    cv.convert(hf, plain, "q8_0")
+    check(cv.gguf_index(plain)["blk.0.ffn_gate_exps.weight"][0] == cv.GGML_Q8_0, "no --take-from: plan unchanged")
+    for take, what in ((([q4, q4], "_exps"), "appears in two parts"), (([q4], "^output\\.weight$|_exps"), None),
+                       (([q4], "no_such_tensor"), "matches no tensor")):
+        try:
+            cv.convert(hf, os.path.join(tmp, "x.gguf"), "q8_0", plan_only=True, take=take)
+            check(what is None, "refusal expected: %s" % what)
+        except cv.Refused as e:
+            check(what is not None and what in str(e), "refusal %s: %s" % (what, e))
+    check(cv.nbytes((4, 512), cv.GGML_Q6_K) == 4 * 2 * 210 and cv.nbytes((4, 512), cv.GGML_Q5_K) == 4 * 2 * 176 and
+          cv.nbytes((4, 32), cv.GGML_F16) == 256, "k-quant / f16 sizes")
+    # a shape mismatch is refused
+    p, _ = cv.plan_main(cv.base.SafeTensors(hf), cv.text_config(hf), "q8_0")
+    name = "blk.0.ffn_down_exps.weight"
+    i = [n for n, _, _, _ in p.items].index(name)
+    n0, sh, t0, pr = p.items[i]
+    p.items[i] = (n0, (sh[0], sh[1] * 2, sh[2] // 2), t0, pr)
+    try:
+        cv.take_from(p, [q4], cv.re.escape(name))
+        raise AssertionError("shape mismatch accepted")
+    except cv.Refused as e:
+        check("shape" in str(e), "shape refusal: %s" % e)
+
+
+def _k4(sc12, j):
+    if j < 4:
+        return sc12[j] & 63, sc12[j + 4] & 63
+    return (sc12[j + 4] & 0xF) | ((sc12[j - 4] >> 6) << 4), (sc12[j + 4] >> 4) | ((sc12[j] >> 6) << 4)
+
+
+def test_kquant_dequant(tmp):
+    """dequant_q5_k / dequant_q6_k / dequant_q8_0 against scalar ports of ggml dequantize_row_q5_K / _q6_K / _q8_0
+    on random blocks (finite f16 scales)."""
+    import numpy as np
+    q = cv.ggml_ref_quant
+    rng = np.random.default_rng(3)
+
+    def blocks(n, size, f16_at):
+        b = rng.integers(0, 256, size=(n, size), dtype=np.uint8)
+        for o in f16_at:
+            b[:, o:o + 2] = rng.uniform(-0.1, 0.1, n).astype(np.float16)[:, None].view(np.uint8)
+        return b
+    b = blocks(3, 176, (0, 2))
+    want = []
+    for blk in b:
+        d, m = float(blk[0:2].view(np.float16)[0]), float(blk[2:4].view(np.float16)[0])
+        sc, qh, ql = [int(x) for x in blk[4:16]], blk[16:48], blk[48:]
+        u1, u2, y = 1, 2, []
+        for j in range(4):
+            s1, m1 = _k4(sc, 2 * j)
+            s2, m2 = _k4(sc, 2 * j + 1)
+            c = ql[32 * j:32 * j + 32]
+            y += [d * s1 * ((c[l] & 0xF) + (16 if qh[l] & u1 else 0)) - m * m1 for l in range(32)]
+            y += [d * s2 * ((c[l] >> 4) + (16 if qh[l] & u2 else 0)) - m * m2 for l in range(32)]
+            u1, u2 = u1 << 2, u2 << 2
+        want += y
+    got = q.dequant_q5_k(b.tobytes(), 3, 256).reshape(-1)
+    check(np.allclose(got, np.float32(want), rtol=1e-5, atol=1e-6), "q5_k dequant == ggml scalar")
+    b = blocks(3, 210, (208,))
+    want = []
+    for blk in b:
+        d = float(blk[208:210].view(np.float16)[0])
+        sc = blk[192:208].view(np.int8).astype(int)
+        y = [0.0] * 256
+        for n in range(2):
+            ql, qh, s = blk[64 * n:64 * n + 64].astype(int), blk[128 + 32 * n:160 + 32 * n].astype(int), sc[8 * n:8 * n + 8]
+            for l in range(32):
+                i = l // 16
+                y[128 * n + l] = d * s[i] * (((ql[l] & 0xF) | ((qh[l] & 3) << 4)) - 32)
+                y[128 * n + l + 32] = d * s[i + 2] * (((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32)
+                y[128 * n + l + 64] = d * s[i + 4] * (((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32)
+                y[128 * n + l + 96] = d * s[i + 6] * (((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32)
+        want += y
+    got = q.dequant_q6_k(b.tobytes(), 3, 256).reshape(-1)
+    check(np.allclose(got, np.float32(want), rtol=1e-5, atol=1e-6), "q6_k dequant == ggml scalar")
+    b = blocks(2, 34, (0,))
+    want = [float(blk[0:2].view(np.float16)[0]) * int(v) for blk in b for v in blk[2:].view(np.int8)]
+    check(np.allclose(q.dequant_q8_0(b.tobytes(), 2, 32).reshape(-1), np.float32(want)), "q8_0 dequant == ggml scalar")
+
+
+def test_q8_expert_layers(tmp):
+    """--q8-expert-layers with --take-from: the raised block's experts are the q8_0 pack's bytes, every other tensor
+    the take pack's; expert_attr resumes bit-exactly and its pack reader agrees with the release on a Q8_0 pack."""
+    try:
+        import torch
+    except ImportError:
+        print("SKIP test_q8_expert_layers: torch is not installed")
+        return
+    hf = os.path.join(tmp, "hf")
+    cv.synthetic_hf(hf)
+    q4, q8 = os.path.join(tmp, "q4.gguf"), os.path.join(tmp, "q8.gguf")
+    cv.convert(hf, q4, "q4_k")
+    cv.convert(hf, q8, "q8_0")
+    out = os.path.join(tmp, "mix.gguf")
+    rec = cv.convert(hf, out, "q4_k", take=([q4], cv.re.escape("_exps.weight") + "$"), q8_expert_layers=(1,))
+    check(len(rec["main"]["q8_0_experts"]) == 3 and rec["main"]["taken"]["tensors"] == 9, "1 raised block, 3 taken")
+    im, i4, i8 = cv.gguf_index(out), cv.gguf_index(q4), cv.gguf_index(q8)
+    raw = lambda path, ix, n, t: open(path, "rb").read()[ix[n][2]:ix[n][2] + cv.nbytes(ix[n][1], t)]
+    for n in im:
+        src, ix = (q8, i8) if n.startswith("blk.1.ffn_") and n.endswith("_exps.weight") else (q4, i4)
+        check(im[n][0] == ix[n][0] and raw(out, im, n, im[n][0]) == raw(src, ix, n, ix[n][0]), "bytes of " + n)
+    try:
+        cv.convert(hf, out + "x", "q4_k", plan_only=True, q8_expert_layers=(9,))
+        check(False, "a block without experts must be refused")
+    except cv.Refused:
+        pass
+    import expert_attr as ea
+    from safetensors import safe_open
+    wmap = {}
+    for fn in sorted(f for f in os.listdir(hf) if f.endswith(".safetensors")):
+        with safe_open(os.path.join(hf, fn), framework="pt") as f:
+            wmap.update({k: fn for k in f.keys()})
+    with open(os.path.join(hf, "model.safetensors.index.json"), "w") as f:
+        json.dump({"weight_map": wmap}, f)
+    rf = ea.rf  # the synthetic table fixture of test_ref_tools
+    init0, gather0 = rf.Model.__init__, rf.Model.ple_gather
+
+    def init(self, *a, **k):
+        init0(self, *a, **k)
+        self.voc, self.off = [10] * 4, [0, 10, 20, 30]
+    rf.Model.__init__, rf.Model.ple_gather = init, lambda self, rows: torch.cat([gather0(self, rows)] * 2)
+    try:
+        _attr_checks(ea, hf, q8, torch)
+    finally:
+        rf.Model.__init__, rf.Model.ple_gather = init0, gather0
+
+
+def _attr_checks(ea, hf, q8, torch):
+    m = ea.Swap(hf)
+    m.pack = ea.PackExperts(q8)
+    ids = list(range(1, 12))
+    cache = {}
+    full = m.forward(ids, on_layer=lambda i, W: cache.__setitem__(i, W.clone()))
+    m.reset()
+    check(torch.equal(m.forward(ids, start=2, W=cache[2]), full), "resume at a block == full forward")
+    gu, dn = m.pack.expert(1, 0)
+    rgu, rdn = ea.rf.Model.expert_weights(m, ea.rf.LM + "layers.1.", 0)
+    check(gu.shape == rgu.shape and dn.shape == rdn.shape and float((gu - rgu).abs().max()) < 0.02 * float(rgu.abs().max()),
+          "pack Q8_0 expert ~ release expert")
+
+
+def test_pack_ref_q8_0(tmp):
+    """pack_ref.q8_0_round_trip (the pack-exact reference's Q8_0 matrices) equals dequant_q8_0(quant_q8_0(x)) bit for
+    bit, including zero blocks, exact .5 ties and the amax element."""
+    import numpy as np
+    try:
+        import torch
+    except ImportError:
+        print("SKIP test_pack_ref_q8_0: torch is not installed")
+        return
+    import pack_ref
+    rng = np.random.default_rng(11)
+    x = (rng.standard_normal((6, 128)) * rng.choice([1e-3, 1.0, 40.0], (6, 1))).astype(np.float32)
+    x[1, 32:64] = 0.0
+    x[2, :32] = np.arange(32, dtype=np.float32) - 15.5  # amax 15.5: many values on half steps of d
+    x[3, :2] = (-1e-4, 1e-4)  # codes 0 of both signs: +0 after dequantization, as ggml
+    x[3, 2:32] = 1.0
+    want = cv.ggml_ref_quant.dequant_q8_0(cv.base.quant_q8_0(x), 6, 128).astype(np.float32)
+    got = pack_ref.q8_0_round_trip(torch.from_numpy(x)).numpy()
+    assert np.array_equal(got.view(np.uint32), want.view(np.uint32)), "Q8_0 round trip differs from the ggml pair"
+    print("ok test_pack_ref_q8_0")
+
+
 def main():
-    for fn in (test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

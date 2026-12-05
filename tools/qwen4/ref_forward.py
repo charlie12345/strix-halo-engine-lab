@@ -100,6 +100,7 @@ class PackPle:
             fn = q.dequant_q5_1 if gtype == conv.GGML_Q5_1 else q.dequant_iq4_nl
             self.deq = lambda raw: torch.from_numpy(np.asarray(fn(raw, 1, self.dim), np.float32).reshape(-1).copy())
         self.type, self.off, self.f = conv.TYPE_NAMES[gtype], off, open(path, "rb")
+        self.path = os.path.abspath(path)
 
     def row(self, r):
         if not 0 <= r < self.rows:
@@ -304,6 +305,12 @@ class Model:
         """Router tap (tools/qwen4/gate_capture.py records / replays / nudges here); the reference itself: unchanged."""
         return ids, top
 
+    def expert_weights(self, pfx, e):
+        """Expert-swap hook: (gate_up [2 ff, H], down [H, ff]) of expert e in block pfx. The reference reads the
+        release BF16 values; tools/qwen4/expert_attr.py swaps in a pack's dequantized experts per layer."""
+        m = pfx + "mlp."
+        return self.w.expert(m + "experts.gate_up_proj", e), self.w.expert(m + "experts.down_proj", e)
+
     def moe(self, x, pfx):
         c = self.c
         m = pfx + "mlp."
@@ -316,8 +323,7 @@ class Model:
         out = torch.zeros_like(x)
         for e in torch.unique(ids).tolist():
             rows, slot = (ids == e).nonzero(as_tuple=True)
-            gu = self.w.expert(m + "experts.gate_up_proj", e)
-            dn = self.w.expert(m + "experts.down_proj", e)
+            gu, dn = self.expert_weights(pfx, e)
             h = x[rows] @ gu.T
             y = (silu(h[:, :ff]) * h[:, ff:]) @ dn.T
             out.index_add_(0, rows, y * top[rows, slot][:, None])
@@ -328,14 +334,21 @@ class Model:
         return out + sh
 
     # --- forward ----------------------------------------------------------------------------------------------------
-    def forward(self, ids):
-        """Appends ids, returns logits [T, vocab] of the new positions."""
+    def forward(self, ids, start=0, W=None, on_layer=None):
+        """Appends ids, returns logits [T, vocab] of the new positions. start/W: resume a fresh one-call forward at
+        block `start` from its input W (the state of the earlier blocks is not needed then); on_layer(i, W) sees
+        every block's input (expert attribution caches)."""
         pos0 = len(self.tokens)
         self.tokens.extend(ids)
-        emb = self.w.get(LM + "embed_tokens.weight")
-        x = emb[torch.tensor(ids)]
-        W = x[:, None, :].repeat(1, self.hc, 1)
+        if W is None:
+            emb = self.w.get(LM + "embed_tokens.weight")
+            x = emb[torch.tensor(ids)]
+            W = x[:, None, :].repeat(1, self.hc, 1)
         for i, kind in enumerate(self.kinds):
+            if i < start:
+                continue
+            if on_layer is not None:
+                on_layer(i, W)
             src = LM + "layers.%d." % i
             if i == self.ple_layer:
                 W = self.ple(W, pos0)

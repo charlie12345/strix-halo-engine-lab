@@ -905,8 +905,8 @@ void test_ladder() {
         require(prompt(profile::Name::fast, "sm_120", lo, "0", sealed_run(lo)) == A::bf16, "the off switch stands in the band");
     }
 
-    // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
-    // selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
+    // strix-serve resolves under a model preset, which admits only ready cells (and a provisional column its
+    // startup-scope row admits): the server selects what the CLI selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
     {
         const PresetEnv preset;
         for (const std::uint64_t tokens : {1148ULL, 2048ULL, 4307ULL, 8234ULL, 32758ULL})
@@ -990,7 +990,8 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
-    bool prune = false, block_scaled_decode = false;
+    bool prune = false, block_scaled_decode = false, expert_turbo = false;
+    void set_expert_gemm_turbo(bool turbo) { expert_turbo = turbo; }
     void enable_block_scaled_moe_decode() { block_scaled_decode = true; }
     void set_route_prune(bool selected) { prune = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
@@ -1852,6 +1853,8 @@ void test_block_scaled_moe_decode() {
             static_cast<void>(mini::configure_mini_decoder(decoder, on_cuda));
             require(decoder.block_scaled_decode == (std::string_view(mini::kMiniBuildBackend) == "cuda"),
                     "the TURBO column binds the decoder on the CUDA build only");
+            require(decoder.expert_turbo == decoder.block_scaled_decode,
+                    "the shared expert GEMM table sees the TURBO tier only where the column binds the image");
         }
         request.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "1" : nullptr;
@@ -1863,7 +1866,7 @@ void test_block_scaled_moe_decode() {
             FakeDecoder decoder;
             static_cast<void>(mini::configure_mini_decoder(decoder, candidate));
             require(decoder.block_scaled_decode &&
-                        decoder.w4a4 == strix::moe_core::grouped_w4a4::Activations::bf16 &&
+                        decoder.w4a4 == strix::moe_core::grouped_w4a4::Activations::bf16 && !decoder.expert_turbo &&
                         candidate.qualification().find(std::string(mini::kMiniBlockScaledMoeDecode)) != std::string::npos,
                     "decode binding leaves prefill alone and has pending qualification");
             bool hip_refused = false;

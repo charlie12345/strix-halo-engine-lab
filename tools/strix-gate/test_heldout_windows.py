@@ -44,6 +44,31 @@ def test_cut_prefix_manifest_and_classes(tmp_path):
                  "--out", str(out)])
 
 
+def test_cut_windows_per_doc(tmp_path):
+    spec = write_spec(tmp_path)
+    ids = tmp_path / "ids"
+    ids.mkdir()
+    (ids / "en-a.m.ids").write_text(",".join(str(i) for i in range(100, 150)), encoding="utf-8")
+    (ids / "code-a.m.ids").write_text(" ".join(str(i) for i in range(7, 40)), encoding="utf-8")
+    one, many = tmp_path / "w1", tmp_path / "w3"
+    base = ["cut", "--spec", str(spec), "--ids", str(ids), "--model", "m", "--band", "b8", "--tokens", "16"]
+    hw.main(base + ["--out", str(one)])
+    hw.main(base + ["--out", str(many), "--windows-per-doc", "3", "--windows-per-class", "code=2"])
+    man = gate_v2.read_manifest(many / "windows.tsv")
+    assert list(man) == ["en-a-16", "en-a-o1-16", "en-a-o2-16", "code-a-16", "code-a-o1-16"]
+    assert man["en-a-o1-16"].tolist() == list(range(116, 132))   # consecutive, no overlap
+    assert man["en-a-o2-16"].tolist() == list(range(132, 148))
+    assert man["code-a-o1-16"].tolist() == list(range(23, 39))
+    # window 0 is byte-identical to the one-window cut (old receipts stay valid)
+    for n in ("en-a-16", "code-a-16"):
+        assert (many / f"{n}.ids").read_bytes() == (one / f"{n}.ids").read_bytes()
+    assert json.loads((many / "classes.json").read_text())["en-a-o2-16"] == "prose-en"
+    with pytest.raises(SystemExit):  # 4 x 16 > 50 tokens: refused, never padded or overlapped
+        hw.main(base + ["--out", str(many), "--windows-per-doc", "4"])
+    with pytest.raises(SystemExit):
+        hw.main(base + ["--out", str(many), "--windows-per-class", "code=0"])
+
+
 def test_render_chat_template(tmp_path):
     spec = write_spec(tmp_path)
     (tmp_path / "chat-a.turns.json").write_text(json.dumps([["q1", "a1"], ["q2", "a2"]]), encoding="utf-8")

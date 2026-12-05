@@ -75,10 +75,11 @@ std::uint16_t bf16_bits(float v) { return strix::weight::scalar_float::bf16_enco
 
 // Schedules under test: the incumbent, the default resolution, explicit tall, and every instantiated form.
 // r16_pdl / r64_pdl: the same forms launched with a programmatic dependency (entry wait), run on created streams only.
+// r64_k64 / r16_k64: the deep-K forms (shapes with K % 64 != 0 or MXFP8 over the shared budget refuse; the arm is skipped).
 enum class Arm { staged, automatic, tall, r128_s4, r128_s3, r128_w16, r64, r128_n4, r128_direct, r256, r16, r16_pdl, r64_pdl,
-                 plan, plan_pdl };
+                 plan, plan_pdl, r64_k64, r16_k64 };
 constexpr Arm kArms[] = {Arm::staged, Arm::automatic, Arm::tall, Arm::r128_s4, Arm::r128_s3, Arm::r128_w16, Arm::r64,
-                         Arm::r128_n4, Arm::r128_direct, Arm::r16};
+                         Arm::r128_n4, Arm::r128_direct, Arm::r16, Arm::r64_k64, Arm::r16_k64};
 const char* arm_name(Arm a) {
     switch (a) {
     case Arm::staged: return "staged";
@@ -96,6 +97,8 @@ const char* arm_name(Arm a) {
     case Arm::r64_pdl: return "r64.k32.s4+pdl";
     case Arm::plan: return "plan64.auto";
     case Arm::plan_pdl: return "plan64.r64+pdl";
+    case Arm::r64_k64: return tall::name(tall::FormId::r64_k64_s4);
+    case Arm::r16_k64: return tall::name(tall::FormId::r16_k64_s8);
     }
     return "?";
 }
@@ -119,8 +122,21 @@ cudaError_t run(Arm arm, view::Args args, cudaStream_t stream) {
     // Plan tile (grouped_plan_tile.hpp): the caller passes the runs cut at 64 rows (max_tile_rows 64).
     case Arm::plan: args.schedule = view::Schedule::automatic; return tile::launch<F>(args, stream);
     case Arm::plan_pdl: return tile::detail::launch_tall_form<F, tall::FormId::r64_k32_s4, true>(args, stream);
+    case Arm::r64_k64: return tile::detail::launch_tall_form<F, tall::FormId::r64_k64_s4>(args, stream);
+    case Arm::r16_k64: return tile::detail::launch_tall_form<F, tall::FormId::r16_k64_s8>(args, stream);
     }
     return cudaErrorInvalidValue;
+}
+
+// A deep-K arm runs only where its form admits the launch (K % 64, the device's opt-in shared memory); the explicit form
+// launch does not check the shape, the selection does (tall::fits).
+template <Format F>
+bool arm_admits(Arm arm, const view::Args& args) {
+    if (arm != Arm::r64_k64 && arm != Arm::r16_k64) return true;
+    int optin = 0;
+    if (tile::detail::query_shared_budget(optin) != cudaSuccess || optin <= 0) return false;
+    const tall::FormId id = arm == Arm::r64_k64 ? tall::FormId::r64_k64_s4 : tall::FormId::r16_k64_s8;
+    return tall::fits(args, id, packed::PackedOperand<F>::kNvfp4, static_cast<std::size_t>(optin));
 }
 
 // A 64-row form takes a 128-row plan as two row slices; every arm sees the same tiles.
@@ -242,7 +258,7 @@ void fixture_case(const Case& c, view::Decode decode, std::mt19937& rng) {
         CK(cudaFree(tiles64));
     }
     for (const Arm arm : kArms) {
-        if (arm == Arm::staged) continue;
+        if (arm == Arm::staged || !arm_admits<F>(arm, args)) continue;
         fill(actual);
         bind(actual);
         CK(run<F>(arm, args, nullptr));
@@ -765,7 +781,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         view::Args wide_args{d_wide, count256, p.inputs, p.outputs, nullptr, nullptr, tall::kWideRows};
         wide_args.decode = decode;
         const auto args_of = [&](Arm a) {
-            if (a == Arm::plan || a == Arm::plan_pdl) return plan_args;
+            if (a == Arm::plan || a == Arm::plan_pdl || a == Arm::r64_k64) return plan_args;
             return a == Arm::r256 || (a == Arm::automatic && wide_cut) ? wide_args : arm_args;
         };
         CK(run<F>(Arm::staged, ref_args, nullptr));
@@ -777,6 +793,9 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
         timed.push_back(Arm::automatic);
         timed.push_back(Arm::plan);
         timed.push_back(Arm::plan_pdl);
+        timed.push_back(Arm::r16);
+        for (const Arm deep : {Arm::r64_k64, Arm::r16_k64})
+            if (arm_admits<F>(deep, deep == Arm::r64_k64 ? plan_args : arm_args)) timed.push_back(deep);
         const auto kArmsTimed = static_cast<unsigned>(timed.size());
         std::vector<std::vector<float>> ms(kArmsTimed);
         std::vector<unsigned long long> mismatch(kArmsTimed, 0ULL);
@@ -821,7 +840,7 @@ void bench_format(unsigned tokens, view::Decode decode, const std::vector<unsign
             std::printf("BENCH T=%u %s %s.%s rows %u mean %u tiles %u %-16s %.3f ms %6.1f TFLOPS x%.2f %s\n", tokens, p.name,
                         Operand::kNvfp4 ? "nvfp4" : "mxfp8", decode == view::Decode::shift ? "shift" : "ref", assignments,
                         mean_rows,
-                        timed[i] == Arm::plan || timed[i] == Arm::plan_pdl ? count64
+                        timed[i] == Arm::plan || timed[i] == Arm::plan_pdl || timed[i] == Arm::r64_k64 ? count64
                         : timed[i] == Arm::r256 || (timed[i] == Arm::automatic && wide_cut) ? count256 : count, name,
                         med, flops / med / 1e9, base / med,
                         mismatch[i] == 0 ? "bitwise EQUAL" : "BITS DIFFER");

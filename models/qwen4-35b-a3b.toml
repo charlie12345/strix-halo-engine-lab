@@ -120,6 +120,9 @@ levers = "exact"
 [presets.fast]
 levers = "fast"
 
+# TURBO-class 4-bit pack (USER 12-05): UD+5 (qwen4-35b-a3b-udplus-q5ple.gguf, qwen_packs::qwen4_udplus_pack). It is a
+# model file chosen explicitly, not a resident weights_pack; runs on it print the turbo: pack label. Unqualified: gate
+# v2 TURBO fails 1 of 52 windows (code8-a-o3 free KL 0.199 > 0.12, near tie). docs/optimizations.json has the entry.
 [presets.turbo]
 levers = "fast"
 

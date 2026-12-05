@@ -50,13 +50,21 @@ inline constexpr unsigned kChunkBytes = 16U; // activation copy chunk
 inline constexpr unsigned kShiftCodes = 128U;  // NVFP4 block-scale codes with a possible exponent-shift table (0x00 .. 0x7f)
 
 // Narrow launches (every tile holds at most kNarrowRows rows: one-request verify windows, C1/C2) take the 16-row form
-// r16_k32_s6 when the narrow policy is on (NarrowMode below); the default keeps the incumbent decode body there.
+// r16_k64_s8 (else r16_k32_s6) when the narrow policy is on (NarrowMode below); the default keeps the incumbent decode body there.
 inline constexpr unsigned kNarrowRows = 16U;
 
-// Instantiated forms. Selection (resolve()) uses r128_k32_s4, its direct-scale twin r128_k32_s4_direct and r64_k32_s4;
-// explicit wide descriptors select r256_k32_s3; the narrow policy selects r16_k32_s6 (select_narrow()).
+// Instantiated forms. Selection (resolve()) uses r128_k32_s4, its direct-scale twin r128_k32_s4_direct and r64_k64_s4
+// (shallow twin r64_k32_s4); explicit wide descriptors select r256_k32_s3; the narrow policy selects r16_k64_s8 (shallow twin
+// r16_k32_s6; resolve_narrow()).
+// Deep-K forms (k_slab 64): a stage reads 32 contiguous NVFP4 code bytes per weight row (a whole 32-byte sector; k32 reads
+// half of one) and the ring keeps stages - 2 slots of 4 KiB codes in flight per CTA (k32: 2 KiB). The K16 steps of a stage
+// run in ascending order exactly as two k32 stages do, and each decode job still covers 16 inputs of one block scale, so
+// every MMA receives the incumbent operands in the incumbent order (bits unchanged). A k128 slab does not fit: its two
+// decoded BF16 slabs alone take 2 x 128 x (256 + 16) = 69,632 B, and with the smallest ring (3 slots x 12,544 B) the CTA
+// exceeds the 101,376 B opt-in of sm_120.
 enum class FormId : std::uint8_t {
-    r128_k32_s4, r128_k32_s3, r128_w16_k32_s4, r64_k32_s4, r128_n4_k32_s4, r128_k32_s4_direct, r256_k32_s3, r16_k32_s6
+    r128_k32_s4, r128_k32_s3, r128_w16_k32_s4, r64_k32_s4, r128_n4_k32_s4, r128_k32_s4_direct, r256_k32_s3, r16_k32_s6,
+    r64_k64_s4, r16_k64_s8
 };
 
 struct Form {
@@ -104,6 +112,11 @@ STRIX_TALL_HD constexpr Form form(FormId id) {
     // (CUDA 13.0) encodes it as LDGSTS [R+UR] with uniform registers the function never writes (desc[UR1]), in the
     // exponent-shift instance only. The copies are the same bytes every proven form issues.
     case FormId::r16_k32_s6: return {16U, 32U, 6U, 1U, 8U, true, true, 2U};
+    // r64_k32_s4 with 64-input stages: 4 slots (2 x 4 KiB codes in flight), direct scale loads, 92,288 B NVFP4 shared memory.
+    case FormId::r64_k64_s4: return {64U, 64U, 4U, 2U, 4U, false};
+    // r16_k32_s6 with 64-input stages: 8 slots (6 x 4 KiB codes in flight), chunked scales, 99,456 B NVFP4 shared memory
+    // (one CTA per SM).
+    case FormId::r16_k64_s8: return {16U, 64U, 8U, 1U, 8U, true, true, 1U};
     }
     return {128U, 32U, 4U, 4U, 2U, true};
 }
@@ -118,6 +131,8 @@ STRIX_TALL_HD constexpr const char* name(FormId id) {
     case FormId::r128_k32_s4_direct: return "r128.k32.s4.direct";
     case FormId::r256_k32_s3: return "r256.k32.s3";
     case FormId::r16_k32_s6: return "r16.k32.s6";
+    case FormId::r64_k64_s4: return "r64.k64.s4";
+    case FormId::r16_k64_s8: return "r16.k64.s8";
     }
     return "?";
 }
@@ -196,16 +211,20 @@ STRIX_TALL_HD constexpr unsigned code_offset(const Layout& l, unsigned output, u
     return l.act_bytes + output * l.code_row + tile * l.code_tile;
 }
 
-// ---- decode plan: threads / 128 threads per output, each decodes `columns` consecutive inputs of the stage ----
+// ---- decode plan: threads / 128 threads per output, each decodes a span of consecutive inputs of the stage as decode_jobs()
+// jobs of `columns` inputs (16 per job where the span exceeds 16: a job never crosses a K16 tile or an NVFP4 block and reads
+// one scale byte) ----
 struct DecodeJob {
     unsigned output;
     unsigned column;   // first stage-local input
     unsigned columns;  // 8 or 16 (never crosses a K16 tile)
 };
-STRIX_TALL_HD constexpr unsigned decode_columns(Form f) { return f.k_slab / (f.threads() / kOutputs); }
-STRIX_TALL_HD constexpr DecodeJob decode_job(Form f, unsigned thread) {
+STRIX_TALL_HD constexpr unsigned decode_span(Form f) { return f.k_slab / (f.threads() / kOutputs); }
+STRIX_TALL_HD constexpr unsigned decode_columns(Form f) { return decode_span(f) < 16U ? decode_span(f) : 16U; }
+STRIX_TALL_HD constexpr unsigned decode_jobs(Form f) { return decode_span(f) / decode_columns(f); }
+STRIX_TALL_HD constexpr DecodeJob decode_job(Form f, unsigned thread, unsigned j = 0U) {
     const unsigned per_output = f.threads() / kOutputs;
-    return {thread / per_output, (thread % per_output) * decode_columns(f), decode_columns(f)};
+    return {thread / per_output, (thread % per_output) * decode_span(f) + j * decode_columns(f), decode_columns(f)};
 }
 // Raw code bytes the job reads (offset inside a slot) and the decoded slab bytes it writes.
 STRIX_TALL_HD constexpr unsigned decode_code_offset(const Layout& l, const DecodeJob& job) {
@@ -317,7 +336,7 @@ STRIX_TALL_HD constexpr bool valid(Form f, bool nvfp4) {
     return f.stages >= 3U && (!f.chunked_scales || f.staged_scales) && stages_fit_chunks(f) && f.k_slab % 32U == 0U && f.warps_m >= 1U && f.warps_n >= 1U &&
            f.rows % (16U * f.warps_m) == 0U && kOutputs % (8U * f.warps_n) == 0U && f.warp_n_blocks() % 2U == 0U &&
            f.threads() % kOutputs == 0U && per_output >= 1U && f.k_slab % per_output == 0U &&
-           (decode_columns(f) == 8U || decode_columns(f) == 16U) && (act_chunks_whole(f) || act_chunks(f) < f.threads()) &&
+           (decode_span(f) == 8U || decode_span(f) % 16U == 0U) && (act_chunks_whole(f) || act_chunks(f) < f.threads()) &&
            f.min_blocks >= 1U &&
            (l.act_pitch / 16U) % 2U == 1U && (l.slab_pitch / 16U) % 2U == 1U && l.act_pitch % 16U == 0U &&
            l.act_bytes % 16U == 0U && l.code_row % 16U == 0U && l.stage_bytes % 16U == 0U && l.slab_bytes % 16U == 0U &&
@@ -346,12 +365,17 @@ STRIX_TALL_HD constexpr unsigned tile_cut(unsigned mean_rows) { return mean_rows
 // CTAs when no tile can exceed 64 rows. Every form stores the same bits.
 STRIX_TALL_HD constexpr FormId select(unsigned max_tile_rows) {
     return max_tile_rows > kMaxRows ? FormId::r256_k32_s3
-           : max_tile_rows != 0U && max_tile_rows <= 64U ? FormId::r64_k32_s4 : FormId::r128_k32_s4;
+           : max_tile_rows != 0U && max_tile_rows <= 64U ? FormId::r64_k64_s4 : FormId::r128_k32_s4;
+}
+// The k32 form of a deep-K form (same rows, warps and scale source; bits unchanged): the fallback where the deep form's
+// shape (K % 64) or shared memory (MXFP8 codes are twice as wide) does not fit. A k32 form is its own twin.
+STRIX_TALL_HD constexpr FormId shallow_twin(FormId id) {
+    return id == FormId::r64_k64_s4 ? FormId::r64_k32_s4 : id == FormId::r16_k64_s8 ? FormId::r16_k32_s6 : id;
 }
 
 // Narrow policy (process switch STRIX_MOE_CUDA_NARROW, default narrow; every value stores the incumbent bits):
 //   off        launches whose tiles hold <= kNarrowRows rows keep the backend's decode body;
-//   narrow     they take r16_k32_s6 (when it fits), ordered launches;
+//   narrow     they take r16_k64_s8 (else r16_k32_s6, when it fits), ordered launches;
 //   narrow_pdl as narrow, and every tall projection launch waits on its predecessor with a programmatic dependency (entry
 //              wait before any global read; the launch overlaps the predecessor's tail, nothing else).
 enum class NarrowMode : std::uint8_t { off, narrow, narrow_pdl };
@@ -362,11 +386,35 @@ STRIX_TALL_HD constexpr const char* narrow_name(NarrowMode mode) {
     return mode == NarrowMode::narrow ? "narrow" : mode == NarrowMode::narrow_pdl ? "narrow+pdl" : "off";
 }
 STRIX_TALL_HD constexpr bool tall_pdl(NarrowMode mode) { return mode == NarrowMode::narrow_pdl; }
-// Whether a launch with this host row bound is narrow: a known bound of 1 .. kNarrowRows rows (0 = unknown: never narrow).
-STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_rows) {
-    return mode != NarrowMode::off && max_tile_rows != 0U && max_tile_rows <= kNarrowRows;
+// Routed-mean window of the narrow policy: a launch whose host row bound is at most kNarrowMeanBound (the 64-row plan
+// panel) but whose mean live rows per expert (ceil(assignments / experts)) is 1 .. kNarrowRows also takes the 16-row
+// form; its CTAs cover the panel as row slices (row_slices; a slice past a tile's live rows exits), so every live row is
+// stored with the incumbent bits. No-model bench (TICKET3, NVFP4 shift, 128 experts, top-8): T=64 (bound 64, mean 4)
+// gate-up r16.k64.s8 0.554 ms vs the r64.k64.s4 panel 0.636, down r16.k32.s6 0.267 vs 0.284; T=8 (mean 1) 0.268 vs
+// 0.293, 0.114 vs 0.129. A 64-row panel at mean 4 stages and multiplies 16x the live rows and holds 2 code slots in
+// flight per SM; the 16-row forms hold 5 or 6.
+inline constexpr unsigned kNarrowMeanBound = 64U;
+// Whether a launch is narrow: a known host row bound of 1 .. kNarrowRows rows, or a bound of at most kNarrowMeanBound
+// with a known mean of 1 .. kNarrowRows (0 = unknown: never narrow).
+STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_rows, unsigned mean_tile_rows = 0U) {
+    if (mode == NarrowMode::off || max_tile_rows == 0U) return false;
+    return max_tile_rows <= kNarrowRows ||
+           (max_tile_rows <= kNarrowMeanBound && mean_tile_rows != 0U && mean_tile_rows <= kNarrowRows);
 }
-STRIX_TALL_HD constexpr FormId select_narrow(unsigned) { return FormId::r16_k32_s6; }
+// Narrow form (bit-neutral choice, every form stores the incumbent bits). r16_k64_s8 keeps 6 code stages in flight at one
+// CTA per SM; r16_k32_s6 keeps 5 half-size stages at two CTAs per SM. With K <= kNarrowShallowK a deep CTA spends 7 of its
+// <= 18 stages filling the ring, which a second resident CTA hides only when the grid has more CTAs than SMs (several
+// waves). TICKET3 pairs (deep vs shallow, ms): T=1 down (144 CTAs, one wave) 0.030 vs 0.042; T=8 down 0.130 vs 0.114;
+// T=64 down 0.289 vs 0.267; gate-up (K 2304) deep at T=1/8/64 0.047/0.268/0.554 vs 0.076/0.278/0.629.
+inline constexpr unsigned kNarrowShallowK = 1152U;
+STRIX_TALL_HD constexpr FormId select_narrow(unsigned inputs = 0U, bool multi_wave = false) {
+    return multi_wave && inputs != 0U && inputs <= kNarrowShallowK ? FormId::r16_k32_s6 : FormId::r16_k64_s8;
+}
+// Whether a launch of `tiles` descriptors with `outputs` outputs has more CTAs per row slice than the device has SMs
+// (sms 0 = unknown: false).
+STRIX_TALL_HD constexpr bool multi_wave(unsigned tiles, unsigned outputs, unsigned sms) {
+    return sms != 0U && std::uint64_t{tiles} * (outputs / kOutputs) > sms;
+}
 // Process default of the narrow policy (measured: C1 decode +10.5 %, C8 tie, EXACT ids equal in every cell):
 // narrow, the env value 0 turns it off. One value for the CUDA launcher and the host fixture.
 inline constexpr int kNarrowDefault = 1;
@@ -389,16 +437,28 @@ STRIX_TALL_HD constexpr FormId direct_twin(FormId id) {
     return id == FormId::r128_k32_s4 ? FormId::r128_k32_s4_direct : id;
 }
 
-// Try the selected form, then a two-slice r128 fallback for r256. If r128 staging fails, try the same form
-// with direct scale loads (staging never removes a shape the direct form admits); false when neither fits (automatic
-// then keeps the staged tile schedule, an explicit tall request refuses).
+// Try the selected form, then its shallow twin (deep-K forms), then a two-slice r128 fallback for r256. If r128 staging
+// fails, try the same form with direct scale loads (staging never removes a shape the direct form admits); false when none
+// fits (automatic then keeps the staged tile schedule, an explicit tall request refuses).
 inline bool resolve(const grouped_microscaled::Args& args, bool nvfp4, std::size_t shared_budget, FormId& out) {
-    const FormId id = select(args.max_tile_rows);
-    if (fits(args, id, nvfp4, shared_budget)) { out = id; return true; }
+    const FormId selected = select(args.max_tile_rows);
+    if (fits(args, selected, nvfp4, shared_budget)) { out = selected; return true; }
+    const FormId id = shallow_twin(selected);
+    if (id != selected && fits(args, id, nvfp4, shared_budget)) { out = id; return true; }
     const FormId fallback = id == FormId::r256_k32_s3 ? FormId::r128_k32_s4 : id;
     if (fallback != id && fits(args, fallback, nvfp4, shared_budget)) { out = fallback; return true; }
     const FormId twin = direct_twin(fallback);
     if (twin != fallback && fits(args, twin, nvfp4, shared_budget)) { out = twin; return true; }
+    return false;
+}
+// Narrow launches: the narrow form, then its shallow twin; false when neither fits (the backend's decode body runs).
+// sms: the device's SM count (0 = unknown: the deep form).
+inline bool resolve_narrow(const grouped_microscaled::Args& args, bool nvfp4, std::size_t shared_budget, FormId& out,
+                           unsigned sms = 0U) {
+    const FormId id = select_narrow(args.inputs, multi_wave(args.count, args.outputs, sms));
+    if (fits(args, id, nvfp4, shared_budget)) { out = id; return true; }
+    const FormId twin = shallow_twin(id);
+    if (twin != id && fits(args, twin, nvfp4, shared_budget)) { out = twin; return true; }
     return false;
 }
 

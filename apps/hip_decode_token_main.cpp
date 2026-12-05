@@ -1508,6 +1508,10 @@ static int run_decode_entry(
         std::cerr << fused_rows.line() << "\n"
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
+    } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
+               pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
+        // Split-layout TURBO-class pack (UD+5): the same receipt line, so a run on lossy bits is always labelled.
+        std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
     strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;

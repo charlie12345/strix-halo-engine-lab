@@ -81,7 +81,8 @@ int main(int argc, char** argv) {
     check(strix::exec::cohort_widths_name(policy.widths) == widths, "packed cohort width policy changed");
     check(policy.decode_width(11U, 64U) == (cohort ? (widths == "exact" ? 11U : 16U) : 0U),
           "narrow cohort lost its replay or changed physical width");
-    check(policy.decode_width(33U, 64U) == (cohort ? (widths == "classes" ? 64U : 33U) : 0U),
+    check(policy.decode_width(33U, 64U) ==
+              (cohort ? (widths == "classes" ? 64U : widths == "auto" ? 40U : 33U) : 0U),
           "partial wide cohort lost its replay or changed physical width");
     check(policy.decode_width(64U, 64U) == (cohort ? 64U : 0U), "record C64 cohort lost its replay");
     check(policy.capture_output == output, "cohort output capture setting changed");

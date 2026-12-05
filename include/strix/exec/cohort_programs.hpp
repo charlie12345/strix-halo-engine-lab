@@ -115,11 +115,18 @@ struct CohortProgramPolicy {
         return serve::forward_graph_width(rows, capacity, false);
     }
 
-    // Narrow programs reuse a class as the live count changes. A partial wide table
-    // can waste up to 31 rows in the 64-row class during fill or drain, so use its live width.
+    // Row step of a partial wide table in automatic mode (fill or drain above kStepMaskRows rows).
+    static constexpr std::uint32_t kWidePaddingStep = 8U;
+
+    // Narrow programs reuse a class as the live count changes. A partial wide table would waste up to 31 rows in
+    // the 64-row class during fill or drain; its live width instead captures one program per live count on the
+    // serving thread. Automatic mode pads it to the next multiple of kWidePaddingStep (at most 7 padded rows, one
+    // program per step), never past its class.
     [[nodiscard]] constexpr std::uint32_t limit_padding(std::uint32_t rows, std::uint32_t width) const noexcept {
         const bool wide_padding = width > kStepMaskRows && width > rows;
-        return widths == CohortWidthMode::automatic && wide_padding ? rows : width;
+        if (widths != CohortWidthMode::automatic || !wide_padding) return width;
+        const auto stepped = (rows + kWidePaddingStep - 1U) / kWidePaddingStep * kWidePaddingStep;
+        return std::min(width, stepped);
     }
 
     [[nodiscard]] constexpr std::uint32_t decode_width(std::uint32_t lanes, std::uint32_t capacity) const noexcept {

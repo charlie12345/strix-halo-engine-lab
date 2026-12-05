@@ -5032,6 +5032,18 @@ bool qsa_window_grouped_requested() {
     static const bool on = strix::envcfg::flag("STRIX_QSA_WINDOW_GROUPED", false);
     return on;
 }
+// Query heads per wave / block of the KV-head-grouped score and output kernels. A requested value of
+// 0|2|3|4|6|8|12 is used as given (0 = the per-head kernels); unset (or not admitted), the group is the largest
+// admitted divisor of the query heads per KV head (12 at 24 / 2, 8 at 16 / 2), so every query head of a KV
+// head shares each K / V row load. The per-(row, head, slot) arithmetic does not depend on the group.
+unsigned qsa_head_group(int requested, unsigned per_kv) {
+    if (requested == 0 || requested == 2 || requested == 3 || requested == 4 || requested == 6 || requested == 8 ||
+        requested == 12)
+        return static_cast<unsigned>(requested);
+    for (const unsigned g : {12U, 8U, 6U, 4U, 3U, 2U})
+        if (per_kv && per_kv % g == 0U) return g;
+    return 0U;
+}
 unsigned qsa_score_slots_per_wave() {
     static const unsigned per_wave = [] {
         const char* v = std::getenv("STRIX_QSA_SCORE_SLOTS");
@@ -6721,16 +6733,12 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     const auto attend = [&]<bool Int8>() {
         const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
         // Prefill groups: KV-head-grouped score / output kernels. STRIX_QSA_PREFILL_GROUP=0 keeps the
-        // window kernels; =2|3|4|6|12 query heads per score wave (default 12) with
-        // STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16); STRIX_QSA_PREFILL_OUT_GROUP=
-        // 2|3|4|6|12 heads per output block (default 12). Measured at T = 256 (1032-token prompt).
-        const auto env_choice = [](const char* name, int fallback) {
-            const char* v = std::getenv(name);
-            const int n = v ? std::atoi(v) : fallback;
-            return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : static_cast<unsigned>(fallback);
-        };
-        static const unsigned head_group = env_choice("STRIX_QSA_PREFILL_GROUP", 12);
-        static const unsigned out_group = env_choice("STRIX_QSA_PREFILL_OUT_GROUP", 12);
+        // window kernels; =2|3|4|6|8|12 query heads per score wave (default: all query heads of a KV head,
+        // qsa_head_group) with STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16);
+        // STRIX_QSA_PREFILL_OUT_GROUP=2|3|4|6|8|12 heads per output block (same default). Measured at T = 256
+        // (1032-token prompt).
+        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
+        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", -1);
         static const unsigned group_slots = [] {
             const char* v = std::getenv("STRIX_QSA_PREFILL_SLOTS");
             const int n = v ? std::atoi(v) : 16;
@@ -6743,6 +6751,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
             fast = launch_qsa_fast_prefill<Rows, Int8>(prepared, a, maximum_selected, stream);
         bool grouped = false, grouped_score = false;
         const auto per_kv = a.kv_heads && a.attention_heads % a.kv_heads == 0U ? a.attention_heads / a.kv_heads : 0U;
+        const unsigned head_group = qsa_head_group(head_group_requested, per_kv);
+        const unsigned out_group = qsa_head_group(out_group_requested, per_kv);
         if constexpr (Rows > 8U) {
             grouped = head_group != 0U && out_group != 0U && a.head_dim <= kThreads && per_kv &&
                 per_kv % head_group == 0U && per_kv % out_group == 0U;
@@ -6771,7 +6781,10 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         // (2052 / 1031 slots): R8 G4 96.1 -> 95.3 / 49.5 -> 48.4 us, R4 82.6 -> 81.7 / 41.9 -> 41.6 us; R2 has no
         // faster exact form (more groups, feature splits or 2-4 features per thread are all slower). =0 keeps R8 G4
         // unsplit and R4 per-head.
-        static const unsigned window_out_group_choice = env_choice("STRIX_QSA_WINDOW_OUT_GROUP", 4);
+        static const unsigned window_out_group_choice = [] {
+            const int n = strix::envcfg::integer("STRIX_QSA_WINDOW_OUT_GROUP", 4);
+            return n == 0 || n == 2 || n == 3 || n == 4 || n == 6 || n == 12 ? static_cast<unsigned>(n) : 4U;
+        }();
         static const bool window_out_group_on = qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_GROUP", false);
         static const bool window_out_table = window_out_group_on && qpf2k::long_context_item_enabled("STRIX_QSA_WINDOW_OUT_TABLE", false);
         static const bool window_out_default = window_out_table && !std::getenv("STRIX_QSA_WINDOW_OUT_GROUP");
@@ -6812,6 +6825,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 case 2U: by_group.template operator()<2U>(); break;
                 case 3U: by_group.template operator()<3U>(); break;
                 case 4U: by_group.template operator()<4U>(); break;
+                case 8U: by_group.template operator()<8U>(); break;
                 case 12U: by_group.template operator()<12U>(); break;
                 default: by_group.template operator()<6U>(); break;
                 }
@@ -6879,6 +6893,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 case 2U: output.template operator()<2U>(); break;
                 case 3U: output.template operator()<3U>(); break;
                 case 4U: output.template operator()<4U>(); break;
+                case 8U: output.template operator()<8U>(); break;
                 case 12U: output.template operator()<12U>(); break;
                 default: output.template operator()<6U>(); break;
                 }

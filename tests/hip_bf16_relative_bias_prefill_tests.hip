@@ -166,8 +166,7 @@ int run_chunks(unsigned first, unsigned rows, unsigned window, unsigned seed, st
     CHECK_HIP(hipMemcpy(&fb, fail[1], 4, hipMemcpyDeviceToHost));
     const bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
     const bool ok = fa == 0U && fb == 0U && same;
-    std::printf("TURBO_PREFILL_CHUNKS first=%u rows=%u window=%u pieces=%zu: bits %s fail=%u/%u %s
-", first, rows,
+    std::printf("TURBO_PREFILL_CHUNKS first=%u rows=%u window=%u pieces=%zu: bits %s fail=%u/%u %s\n", first, rows,
                 window, cuts.size(), same ? "equal" : "DIFF", fa, fb, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

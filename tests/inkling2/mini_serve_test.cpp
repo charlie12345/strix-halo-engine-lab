@@ -1411,6 +1411,9 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         // TURBO only, as the command line does.
         require(loaded->block_scaled_moe_decode == (std::string_view(tier) == "turbo"),
                 "the preset server binds the provisional block-scaled TURBO column on CUDA TURBO only");
+        // One binding: the TURBO tier of the shared expert body table follows that column.
+        require(loaded->expert_gemm_turbo == (std::string_view(tier) == "turbo"),
+                "the expert body TURBO tier follows the block-scaled TURBO column");
     }
     selection.arguments.back() = "fast";
     set_env("STRIX_INK_CO_FORWARD", "0");
@@ -1424,8 +1427,8 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
             "the HIP preset server declines the CUDA-only provisional co-forward column");
     selection.arguments.back() = "turbo";
     loaded.reset();
-    require(factory->create(selection) && loaded && !loaded->block_scaled_moe_decode,
-            "the HIP preset server keeps the block-scaled TURBO column off");
+    require(factory->create(selection) && loaded && !loaded->block_scaled_moe_decode && !loaded->expert_gemm_turbo,
+            "the HIP preset server keeps the block-scaled TURBO column and the expert body TURBO tier off");
     selection.arguments.back() = "fast";
     selection.arguments[3] = "cuda";
     set_env(strix::profile::kPresetEnv, nullptr);

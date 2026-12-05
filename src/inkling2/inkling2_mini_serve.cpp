@@ -213,6 +213,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     out.block_scaled_moe_decode = mini_block_scaled_moe_decode(resolution, resolved.backend);
     out.block_scaled_moe_column = out.block_scaled_moe_decode && mini_block_scaled_moe_from_column(resolution);
+    out.expert_gemm_turbo = out.block_scaled_moe_decode && mini_expert_gemm_turbo(resolution);
     if (out.wide_grouped_moe && (out.grouped_decode_flag || out.route_prune ||
                                 out.integer_projection.decode_moe != MiniIntegerMode::off))
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed decode without route or MoE overrides");

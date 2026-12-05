@@ -1594,8 +1594,9 @@ inline typename Backend::Status enqueue_resident(
     plan.descriptor_rows = descriptor_rows;
     if (narrow_decode_tiles && block_scaled_decode && activations == grouped_w4a4::Activations::nvfp4) {
         const auto tile_rows = std::min(rows, descriptor_rows);
-        const auto gate = grouped_w4a4::narrow_decode_tile(tile_rows, true);
-        const auto down = grouped_w4a4::narrow_decode_tile(tile_rows, false);
+        const auto mean = static_cast<unsigned>((assignments + Config::experts - 1U) / Config::experts);
+        const auto gate = grouped_w4a4::narrow_decode_tile(tile_rows, true, mean);
+        const auto down = grouped_w4a4::narrow_decode_tile(tile_rows, false, mean);
         if ((2U * Config::intermediate) % gate.outputs == 0U && Config::hidden % down.outputs == 0U) {
             plan.gate_up_tile = gate;
             plan.down_tile = down;

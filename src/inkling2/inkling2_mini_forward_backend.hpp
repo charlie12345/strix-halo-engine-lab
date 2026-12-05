@@ -512,11 +512,11 @@ public:
     }
 
 #if !defined(__HIPCC__)
-    [[nodiscard]] static bool w4a4_decode_rows_selected(bool mxfp8_bank) {
+    [[nodiscard]] bool w4a4_decode_rows_selected(bool mxfp8_bank) const {
         namespace gemm = moe_core::expert_gemm;
         return gemm::select(mxfp8_bank ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4,
-                   mini_integer::device_caps(), moe_core::microscaled_r1::kMaxLaunchRows, true,
-                   gemm::override_from_env()) != gemm::Body::incumbent;
+                   mini_integer::device_caps(), moe_core::microscaled_r1::kMaxLaunchRows,
+                   expert_gemm_turbo_ ? gemm::Tier::turbo : gemm::Tier::fast, gemm::override_from_env()) != gemm::Body::incumbent;
     }
     [[nodiscard]] mini_grouped::BlockScaledDecodeRequest block_scaled_decode_request() const {
         return {lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available() &&
@@ -538,7 +538,7 @@ public:
     [[nodiscard]] moe_core::expert_small_m::Workspace small_m_workspace() const {
         if (!small_m_arena_) return {};
         return {small_m_arena_->span(), mini_integer::device_caps(), small_m_ready_.data(),
-                std::min(max_rows_, moe_core::expert_small_m::kMaxRows)};
+                std::min(max_rows_, moe_core::expert_small_m::kMaxRows), expert_gemm_turbo_};
     }
 #endif
 
@@ -757,6 +757,10 @@ public:
 #endif
         return receipt;
     }
+
+    // The profile tier of the shared expert GEMM table: true only for the TURBO column default of the block-scaled decode
+    // image (provisional). Set before enable_block_scaled_moe_decode / set_moe_w4a4; FAST and explicit settings keep false.
+    void set_expert_gemm_turbo(bool turbo) noexcept { expert_gemm_turbo_ = turbo; }
 
     void enable_block_scaled_moe_decode() {
 #if defined(__HIPCC__)
@@ -2013,6 +2017,7 @@ private:
     [[nodiscard]] bool host_taps_off() const noexcept { return !gate_route_tap_ && !gate_order_null_ && !calibration_; }
     unsigned tiles_;
     bool narrow_decode_expert_tiles_ = false;
+    bool expert_gemm_turbo_ = false;
     mini_gpu::Buffer<float> controller_, attention_;
 #if defined(__HIPCC__)
     mini_gpu::Buffer<float> attention_partials_;

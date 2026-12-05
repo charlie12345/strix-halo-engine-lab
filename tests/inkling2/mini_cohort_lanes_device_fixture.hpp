@@ -1047,7 +1047,10 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
                 lowprec::capabilities(lowprec::Device::sm_120), true);
             decoder.set_wide_grouped_decode(caps);
         }
-        if (mini_block_scaled_moe_decode(tier, "cuda")) decoder.enable_block_scaled_moe_decode();
+        if (mini_block_scaled_moe_decode(tier, "cuda")) {
+            decoder.set_expert_gemm_turbo(tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier));
+            decoder.enable_block_scaled_moe_decode();
+        }
     }
 #endif
     if (!decoder.set_slot_windows(true)) throw std::logic_error("mixed fixture declined windows");

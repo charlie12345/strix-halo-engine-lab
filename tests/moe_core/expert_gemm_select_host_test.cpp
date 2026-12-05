@@ -22,10 +22,22 @@ int main() {
     for (unsigned rows = 1U; rows <= 512U; ++rows) {
         const auto regime = g::regime_for(rows);
         check(regime == (rows <= 16U ? g::Regime::small_m : rows <= 64U ? g::Regime::mid : g::Regime::prefill), "regime", rows);
-        // NVFP4 on sm_120: body for every regime; small-M / mid opt-in, prefill default.
+        // NVFP4 on sm_120: body for every regime; small-M / mid opt-in at FAST, TURBO default, prefill default.
         const bool small = rows <= 64U;
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
               "nvfp4 sm120 table default", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::fast) == (small ? g::Body::incumbent : g::Body::grouped_w4a4),
+              "nvfp4 sm120 fast tier", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo) == g::Body::grouped_w4a4,
+              "nvfp4 sm120 turbo tier default", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::turbo, g::Override::incumbent) == g::Body::incumbent,
+              "nvfp4 turbo override incumbent", rows);
+        check(g::select(g::ExpertWeights::nvfp4, sm120, rows, g::Tier::exact, g::Override::w4a4) == g::Body::incumbent,
+              "nvfp4 exact tier", rows);
+        for (const auto caps : {sm90, rdna35})
+            check(g::select(g::ExpertWeights::nvfp4, caps, rows, g::Tier::turbo) == g::Body::incumbent, "turbo other backend", rows);
+        check(g::select(g::ExpertWeights::mxfp8, sm120, rows, g::Tier::turbo) == g::Body::incumbent,
+              "mxfp8 turbo stays opt-in (small-M device check pending)", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::w4a4) == g::Body::grouped_w4a4,
               "nvfp4 sm120 override w4a4", rows);
         check(g::select(g::ExpertWeights::nvfp4, sm120, rows, true, g::Override::incumbent) == g::Body::incumbent,
@@ -44,7 +56,7 @@ int main() {
                   (small ? g::Body::grouped_mxfp8 : g::Body::incumbent), "mxfp8 override", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm120, rows, false, g::Override::w4a4) == g::Body::incumbent, "mxfp8 exact", rows);
         check(g::select(g::ExpertWeights::mxfp8, sm90, rows, true, g::Override::w4a4) == g::Body::incumbent, "mxfp8 sm90", rows);
-        cases += 11U;
+        cases += 18U;
     }
     check(g::has_body(g::ExpertWeights::nvfp4, sm120), "has_body nvfp4", 0U);
     check(g::has_body(g::ExpertWeights::mxfp8, sm120), "has_body mxfp8", 0U);

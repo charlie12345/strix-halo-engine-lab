@@ -229,7 +229,7 @@ public:
         // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
         const auto phase = sv::co_forward_phase_program(p.options.profile.profile, {});
         backend_.set_phase_program(phase);
-        sv::print_co_forward_receipt(stderr, "gemma4", phase);
+        sv::print_co_forward_receipt(stderr, "gemma4", phase, backend_.forward_prompt_rows().phase_programs);
         if (!input.empty()) {
             std::cout << sv::run_token_cli(runtime(), queue_, input,
                 static_cast<std::uint32_t>(p.options.request.max_tokens), stops_).dump() << '\n';

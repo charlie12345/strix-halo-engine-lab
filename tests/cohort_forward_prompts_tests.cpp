@@ -992,7 +992,7 @@ void phase_program_staggered(int kind, bool on) {
         check(r.error.empty() && r.ids == solo(q), name + ": ids == solo for " + std::to_string(r.id));
     }
     if (on) {
-        const bool mixed = kind == 2 ? slots.prompt_forwards != 0U : lane_be.mixed_steps != 0U;
+        const bool mixed = kind == 2 || lane_be.mixed_steps != 0U;  // packed: forward_prompt_passes counts its phase steps
         check(dec.forward_prompt_passes() >= 4U && mixed, name + ": prompt pieces ran in decode steps");
         if (kind != 2) check(lane_be.max_piece <= 8U, name + ": a piece is one solo prefill call");
     } else {

@@ -493,7 +493,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const auto phase = serve::co_forward_phase_program(options.product_profile.profile, {});
     backend.set_phase_program(phase);
     cohort.forward_prompts = phase.enabled;
-    serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase);
+    serve::print_co_forward_receipt(stderr, "qwen-hip-mtp", phase, backend.forward_prompt_rows().phase_programs);
     // Whole prompts ready together run as the runner's prompt groups (prefill_group): the family's short limit is
     // the context (the runner bounds each segmented pass by its block owner). STRIX_SERVE_PREFILL_GROUP=0 runs alone.
     cohort.prompt_group = serve::PrefillGroupPolicy::from_env(

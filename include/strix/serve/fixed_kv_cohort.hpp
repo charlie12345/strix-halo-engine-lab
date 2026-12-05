@@ -704,7 +704,7 @@ public:
 
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         if (!emits_first_) return CohortBackend::prefill_top(lane);
-        if constexpr (kPhasePrograms)
+        if constexpr (kPhasePrograms || kGenericPhases)
             if (const auto* reply = phase_prompt_reply(lane)) return reply->top;
         if (const auto row = group_row(lane); row != kNoLane) return group_tops_[row];
         if (lane == kNoLane || lane != prefill_lane_)
@@ -1122,7 +1122,7 @@ public:
 
     std::span<const float> read_final_logits(std::uint32_t lane) override {
         if constexpr (kReadsLogits) {
-            if constexpr (kPhasePrograms)
+            if constexpr (kPhasePrograms || kGenericPhases)
                 if (const auto* reply = phase_prompt_reply(lane); reply && !reply->logits.empty()) return reply->logits;
             return read_row(final_row(lane));
         } else {
@@ -1350,7 +1350,7 @@ public:
         generations_.at(lane).live = false;
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
-        if constexpr (kPhasePrograms)
+        if constexpr (kPhasePrograms || kGenericPhases)
             std::erase_if(phase_prompt_replies_, [lane](const auto& reply) { return reply.lane == lane; });
         std::ranges::replace(window_, lane, kNoLane);
         for (auto& w : windows_)
@@ -2104,7 +2104,7 @@ private:
     void withdraw_prefill_reply() noexcept {
         prefill_lane_ = kNoLane;
         group_lanes_.clear();
-        if constexpr (kPhasePrograms) phase_prompt_replies_.clear();
+        if constexpr (kPhasePrograms || kGenericPhases) phase_prompt_replies_.clear();
     }
 
     void validate_decode_groups(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,

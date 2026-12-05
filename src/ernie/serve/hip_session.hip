@@ -67,7 +67,7 @@ SessionAssets load_local_service(const Options& options) {
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
     const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
     backend->set_phase_program(phase);
-    sv::print_co_forward_receipt(stderr, "ernie", phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase, backend->forward_prompt_rows().phase_programs);
     backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(
         *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
         options.lane_speculation ? rows - options.slots : 0U));
@@ -317,7 +317,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
     const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
     backend->set_phase_program(phase);
-    sv::print_co_forward_receipt(stderr, "ernie", phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase, backend->forward_prompt_rows().phase_programs);
     backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(
         *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
         options.lane_speculation ? rows - options.slots : 0U));

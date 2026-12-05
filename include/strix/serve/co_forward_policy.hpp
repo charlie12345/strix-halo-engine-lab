@@ -48,14 +48,16 @@ inline constexpr profile::Engine kCoForwardProfile{
     return bounds;
 }
 
-// One receipt line per bound engine: which programs a co-forward step runs.
-inline void print_co_forward_receipt(std::FILE* out, std::string_view engine, const PhaseProgram& program) {
+// One receipt line per requested engine: which programs a co-forward step runs, and whether the cohort bound them
+// (bound = its forward_prompt_rows().phase_programs; a cohort whose prefill does not emit the first id, or a one-lane
+// cohort, declines, and the line says so instead of labelling a run as co-forward).
+inline void print_co_forward_receipt(std::FILE* out, std::string_view engine, const PhaseProgram& program, bool bound) {
     if (!program.enabled) return;
-    std::fprintf(out, "%.*s engine=%.*s route=%.*s piece_rows=%u prompt_rows=%llu\n",
+    std::fprintf(out, "%.*s engine=%.*s route=%.*s bound=%d piece_rows=%u prompt_rows=%llu\n",
                  static_cast<int>(kCoForwardReceipt.size()), kCoForwardReceipt.data(),
                  static_cast<int>(engine.size()), engine.data(),
-                 static_cast<int>(kCoForwardIdentity.size()), kCoForwardIdentity.data(), program.piece_rows,
-                 static_cast<unsigned long long>(program.prompt_rows));
+                 static_cast<int>(kCoForwardIdentity.size()), kCoForwardIdentity.data(), bound ? 1 : 0,
+                 program.piece_rows, static_cast<unsigned long long>(program.prompt_rows));
 }
 
 }  // namespace strix::serve

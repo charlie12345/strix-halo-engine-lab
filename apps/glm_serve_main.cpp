@@ -1835,7 +1835,7 @@ int main(int argc, char** argv) {
             // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
             const auto phase = sv::co_forward_phase_program(tier, {});
             local->set_phase_program(phase);
-            sv::print_co_forward_receipt(stderr, "glm", phase);
+            sv::print_co_forward_receipt(stderr, "glm", phase, local->forward_prompt_rows().phase_programs);
             sv::ReplicaOptions replica;
             // commit is rank-local bookkeeping: its engine work (kept rows + drafter catch-up) is settled by the next
             // engine call, which both ranks make (rank 1 applies the commit record carried by that call's frame)

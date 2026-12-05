@@ -543,7 +543,7 @@ public:
             {  // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
                 const auto phase = strix::serve::co_forward_phase_program(strix::minimax::defaults::profile_resolution(lookup, settings.opt.rank).profile, {});
                 cohort_lead.backend->set_phase_program(phase);
-                strix::serve::print_co_forward_receipt(stderr, "minimax", phase);
+                strix::serve::print_co_forward_receipt(stderr, "minimax", phase, cohort_lead.backend->forward_prompt_rows().phase_programs);
             }
             cohort::DrafterPolicy drafter_policy;
             drafter_policy.mode = dspark_mode;

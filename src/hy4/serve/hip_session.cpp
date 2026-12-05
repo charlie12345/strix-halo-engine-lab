@@ -510,7 +510,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): after the prompt passes the HipCohortBackend set.
         const auto phase = sv::co_forward_phase_program(resolved->resolution.profile, {});
         slots->backend.cohort().set_phase_program(phase);
-        sv::print_co_forward_receipt(stderr, "hy4", phase);
+        sv::print_co_forward_receipt(stderr, "hy4", phase, slots->backend.cohort().forward_prompt_rows().phase_programs);
         SessionAssets assets;
         assets.tokenizer = std::move(tokenizer);
         assets.cohort = &slots->backend.cohort();

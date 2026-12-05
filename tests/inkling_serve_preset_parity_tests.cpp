@@ -7,6 +7,7 @@
 #include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
+#include "strix/serve/resident_kv.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -42,6 +43,7 @@ struct Outcome {
     std::string kv_word;
     std::string receipt;
     unsigned writer = 0U;
+    bool kv_declined = false;  // the resident decoder's startup admission (serve::resident_kv_backend_decline)
     std::string drafter;  // shared drafter lever draft.split-kv-window through the bound lookup
     bool operator==(const Outcome&) const = default;
 };
@@ -78,6 +80,9 @@ Outcome finish(bool on, const profile::Lookup& bound, const kvp::Request& reques
         const auto res = resolve_mini_kv(tier, kv, backend, o.paged);
         o.kv_word = std::string(kvp::word(res.precision)) + "@" + res.form;
         o.writer = static_cast<unsigned>(serve::resident_kv_writer(res));
+        o.kv_declined = serve::resident_kv_backend_decline(mini_kv_form(res), o.paged, backend == "cuda",
+                                                           serve::cuda_paged_quantized_kv_probe()) !=
+                        serve::ResidentKvDecline::none;
     } catch (const std::exception& e) {
         o.kv_word = std::string("error: ") + e.what();
     }
@@ -246,13 +251,18 @@ int main() {
                                   "explicit member wins " + tag);
                             const bool paged = pe ? std::string(pe) == "1" : true;
                             check(s.paged == paged, "paged " + tag);
-                            // Explicit --kv wins; otherwise NVFP4 only when K/V is paged (STRIX_INK_KV_PAGED=0 keeps
-                            // the backend default).
+                            // Explicit --kv wins; otherwise the preset word only when K/V is paged (STRIX_INK_KV_PAGED=0
+                            // keeps the backend default): NVFP4 on HIP, paged BF16 on CUDA while the backend declines
+                            // paged quantised K/V (ticket i30-e3_kvgate).
                             check(kv ? s.kv_spelling == "--kv"
-                                     : paged ? (s.kv_value == kvp::Precision::nvfp4 && s.kv_spelling == "STRIX_SERVE_PRESET" &&
-                                                (backend == "hip" || s.kv_word == "nvfp4@kv-nvfp4-g16-paged16-mae-v2"))
+                                     : paged ? (s.kv_spelling == "STRIX_SERVE_PRESET" &&
+                                                (backend == "hip" ? s.kv_value == kvp::Precision::nvfp4
+                                                                  : s.kv_value == kvp::Precision::bf16 &&
+                                                                        s.kv_word.rfind("bf16@", 0) == 0))
                                              : !s.kv_value.has_value(),
-                                  "kv request " + tag);
+                                  "kv request " + tag + ": " + s.kv_word);
+                            // Startup: the preset's own K/V choice is never declined by the backend admission.
+                            if (!kv) check(!s.kv_declined, "preset K/V admitted at startup " + tag + ": " + s.kv_word);
                             check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
                             check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH=1(bound)") != std::string::npos &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
@@ -370,6 +380,51 @@ int main() {
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM")) == "w4a4",
           "serve switches exported");
+    // Startup admission of every preset on every backend it claims, each tier it accepts, no explicit --kv: the
+    // command-line / server sequence (option stage, tier stage, paging + K/V, resolve) ends in the same admission
+    // the resident decoder calls before allocating (serve::admit_resident_kv_form), which must not decline.
+    {
+        unsigned startup = 0;
+        struct Claim {
+            const char* preset;
+            const char* backend;
+            profile::Name tier;
+        };
+        const Claim claims[] = {
+            {"wide", "cuda", profile::Name::fast}, {"wide", "cuda", profile::Name::turbo},
+            {"wide", "hip", profile::Name::fast},  {"wide", "hip", profile::Name::turbo},
+            {"turbo-wide", "hip", profile::Name::turbo},
+        };
+        for (const auto& claim : claims)
+            for (const bool explicit_tier : {true, false}) {
+                if (!explicit_tier && std::string_view(claim.preset) != "turbo-wide") continue;
+                const std::string tag = std::string(claim.preset) + "/" + claim.backend + "/" +
+                                        profile::name(claim.tier) + (explicit_tier ? "" : "/tier-from-preset");
+                profile::Lookup lookup = lookup_of(Env{{"STRIX_SERVE_PRESET", claim.preset}});
+                std::optional<profile::Name> tier;
+                if (explicit_tier) tier = claim.tier;
+                kvp::Request kv;
+                std::ostringstream receipt;
+                try {
+                    (void)bind_mini_serve_preset_options(claim.backend, tier, false, false, &receipt, lookup,
+                                                         [](const char*, const char*) { return true; }, &kv);
+                    if (!tier) tier = profile::parse(model_data::inkling2_mini::presets::default_);
+                    const bool wide = bind_mini_serve_preset(*tier, claim.backend, lookup, &receipt);
+                    check(*tier == claim.tier, "startup tier " + tag);
+                    const bool paged = mini_preset_kv_paged(wide, claim.backend, *tier, 0U, kv, false);
+                    const auto res = resolve_mini_kv(*tier, kv, claim.backend, paged);
+                    const auto form = mini_kv_form(res);
+                    check(serve::admit_resident_kv_form(form, paged, std::string_view(claim.backend) == "cuda") == form,
+                          "startup admits " + tag);
+                    ++startup;
+                } catch (const std::exception& e) {
+                    check(false, "startup refused " + tag + ": " + e.what());
+                }
+            }
+        check(startup == 6U, "every preset claim started");
+        std::cout << "inkling serve preset startup: " << startup << " claims admitted
+";
+    }
     std::cout << "inkling serve preset parity: " << cases << " cases, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

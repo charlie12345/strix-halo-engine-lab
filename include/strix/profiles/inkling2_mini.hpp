@@ -13,6 +13,7 @@
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_head_policy.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/serve/resident_kv_format.hpp"
 #include "strix/serve/resident_kv_regime.hpp"
 #include "strix/spec/block_draft_policy.hpp"
@@ -645,7 +646,8 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 
 // STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
 // profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
-// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2), INT8 head, W8 attention, INT8 drafter, and the serve switches that
+// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2, where the
+// backend qualifies it; paged BF16 on CUDA until ticket i30-e3_kvgate qualifies paged quantised K/V), INT8 head, W8 attention, INT8 drafter, and the serve switches that
 // the tree defines (fixed served depth, wide mixed graphs; strix/serve/serve_switches.hpp, which also exports the bound
 // serve switches to the process environment). CUDA members below: tensor-core MoE at every width.
 // Absent members are listed in the receipt so a ticket sets them explicitly.
@@ -724,13 +726,27 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
 }
 
 // The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP,
-// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). An
-// explicit --kv always wins.
-inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
+// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). The
+// word is admitted by the same backend qualification the resident decoder applies at startup
+// (serve::resident_kv_backend_decline, strix/serve/resident_kv.hpp): a form that backend still declines (CUDA paged
+// quantised K/V, ticket i30-e3_kvgate, unless its probe switch is on) is replaced by the qualified paged BF16 K/V, so
+// the preset always starts. An explicit --kv always wins (and meets the decline as requested).
+inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
+[[nodiscard]] inline std::string_view mini_serve_preset_kv_word(std::string_view backend, profile::Name tier) {
+    const std::string_view word = backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4");
+    session::kv_precision::Request candidate;
+    session::kv_precision::set(candidate, word, "STRIX_SERVE_PRESET");
+    const bool cuda = backend == "cuda";
+    const auto form = mini_kv_form(resolve_mini_kv(tier, candidate, backend, true));
+    const bool probe = cuda && serve::cuda_paged_quantized_kv_probe();
+    return serve::resident_kv_backend_decline(form, true, cuda, probe) == serve::ResidentKvDecline::none
+               ? word : kMiniServePresetQualifiedKv;
+}
+
+inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend, profile::Name tier,
                                  session::kv_precision::Request& kv_request) {
     if (!on || !paged || kv_request.given()) return;
-    session::kv_precision::set(kv_request, backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4"),
-                               "STRIX_SERVE_PRESET");
+    session::kv_precision::set(kv_request, mini_serve_preset_kv_word(backend, tier), "STRIX_SERVE_PRESET");
 }
 
 // Paging + K/V request of the command line and the server in one call: the set pages K/V by default, then its K/V
@@ -739,7 +755,7 @@ inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
                                                unsigned host_tail_rows, session::kv_precision::Request& kv_request,
                                                bool plan_default) {
     const bool paged = mini_kv_paged(backend, tier, host_tail_rows, kv_request, plan_default || preset);
-    mini_serve_preset_kv(preset, paged, backend, kv_request);
+    mini_serve_preset_kv(preset, paged, backend, tier, kv_request);
     return paged;
 }
 

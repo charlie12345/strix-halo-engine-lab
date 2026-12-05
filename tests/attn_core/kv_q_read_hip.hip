@@ -459,15 +459,24 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         // Window mode: every row of an 8-row window has the bits of that row alone and of a 3 + 5 split. The second
         // window crosses a 16-key tile (rows with other first tiles: merge rotation); a ring window also moves the
         // lower edge per row.
+        const auto same_bits = [&](unsigned at, const char* stage) {
+            if (*failure.get() == 0U && std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) == 0) return true;
+            unsigned row = 0U;
+            while (row < 8U && std::memcmp(a.get() + row * width, b.get() + row * width, width * sizeof(float)) == 0)
+                ++row;
+            std::fprintf(stderr, "window invariance FAIL %s form=%u wrapped=%u window=%u first=%u at=%u row=%u failure=%u\n",
+                         stage, static_cast<unsigned>(form), wrapped ? 1U : 0U, window, first, at, row, *failure.get());
+            return false;
+        };
         const auto invariant = [&](unsigned at) {
             append(image(at, 8U, 0U, a.get()), batch_pages, wmma);
             for (unsigned row = 0U; row < 8U; ++row) append(image(at + row, 1U, row, b.get()), batch_pages, wmma);
             Runtime::synchronize();
-            if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) != 0) return false;
+            if (!same_bits(at, "alone")) return false;
             append(image(at, 3U, 0U, b.get()), batch_pages, wmma);
             append(image(at + 3U, 5U, 3U, b.get()), batch_pages, wmma);
             Runtime::synchronize();
-            return *failure.get() == 0U && std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) == 0;
+            return same_bits(at, "3+5");
         };
         const unsigned crossing = first + 8U + (12U - (first + 8U) % 16U) % 16U;
         if (!invariant(first)) return false;

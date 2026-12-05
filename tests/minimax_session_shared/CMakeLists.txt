@@ -123,6 +123,7 @@ if(NOT MINIMAX_SESSION_BASELINE)
     target_link_libraries(minimax_replay_family PUBLIC strix_state_cache strix_session_owner strix_power strix_spec)
     target_sources(minimax_replay_family PRIVATE
         "${REPO_ROOT}/src/spec/lane/lane_speculation.cpp"
+        "${REPO_ROOT}/src/spec/cost/cost_table_cache.cpp"
         "${REPO_ROOT}/src/serve/api.cpp"
         "${REPO_ROOT}/src/serve/token_memo.cpp"
         "${REPO_ROOT}/src/serve/ollama.cpp"

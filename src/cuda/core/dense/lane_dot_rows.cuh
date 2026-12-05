@@ -264,12 +264,17 @@ __global__ __launch_bounds__(128) void lane_dot_bf16_tensor(Job job, unsigned ro
                 if (r < rows && o < job.count) job.out[std::size_t{r} * out_stride + o] = acc[mi][ni][i];
             }
 }
+// Geometry the tiled BF16 kernel needs (K=32 stages, 16-byte loads). Callers
+// check this and fall back to the ordered lane-dot when it does not hold.
+template <class Job>
+bool lane_dot_bf16_tensor_supported(const Job& job, unsigned rows) {
+    const unsigned stride = job.x_stride ? job.x_stride : job.width;
+    return rows && job.count && job.width && job.width % 32U == 0U && stride % 4U == 0U && job.weight && job.x && job.out &&
+           (reinterpret_cast<std::uintptr_t>(job.x) & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(job.weight) & 15U) == 0U;
+}
 template <class Job>
 cudaError_t launch_lane_dot_bf16_tensor(const Job& job, unsigned rows, cudaStream_t stream) {
-    const unsigned stride = job.x_stride ? job.x_stride : job.width;
-    if (!rows || !job.count || !job.width || job.width % 32U != 0U || stride % 4U != 0U || !job.weight || !job.x || !job.out ||
-        (reinterpret_cast<std::uintptr_t>(job.x) & 15U) != 0U || (reinterpret_cast<std::uintptr_t>(job.weight) & 15U) != 0U)
-        return cudaErrorInvalidValue;
+    if (!lane_dot_bf16_tensor_supported(job, rows)) return cudaErrorInvalidValue;
     const dim3 grid(1U + (rows - 1U) / 32U, 1U + (job.count - 1U) / 64U);
     if (grid.y > 65535U) return cudaErrorInvalidConfiguration;
     lane_dot_bf16_tensor<<<grid, 128, 0, stream>>>(job, rows);

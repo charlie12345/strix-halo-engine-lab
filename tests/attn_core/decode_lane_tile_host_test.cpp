@@ -366,6 +366,7 @@ void resolver() {
             const auto exact = strix::serve::resolve_resident_cuda_decode_attention(Name::quality, true, both);
             const auto fast = strix::serve::resolve_resident_cuda_decode_attention(Name::fast, true, both);
             const auto turbo = strix::serve::resolve_resident_cuda_decode_attention(Name::turbo, true, both);
+            // Gate v2 passed (ready), but no ladder timing row yet: only an explicit "1" binds it.
             const bool enabled = split && std::string_view(split) == "1";
             assert(!exact.row_split && exact.layout == PreparedDecodeLanes::legacy);
             assert(fast.row_split == enabled && turbo.row_split == enabled);
@@ -385,9 +386,37 @@ void resolver() {
     }
 }
 
+// Startup bind: the split is Gate v2 ready in FAST and TURBO, but the ladder rule lowers a lossy
+// cell without a measured timing row, so with no environment every tier keeps the ordered layout
+// and the route line says why; an explicit "1" binds the split identity in FAST and TURBO.
+void step_split_startup_default() {
+    using strix::profile::Name;
+    const strix::profile::Lookup none = [](const char*) -> const char* { return nullptr; };
+    const strix::profile::Lookup on = [](const char* key) -> const char* {
+        return std::string_view(key) == strix::attn_core::kDecodeStepSplitEnv ? "1" : nullptr;
+    };
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        assert(!strix::serve::step_attention_split_candidate(tier, none));
+        assert(!strix::serve::resolve_resident_cuda_decode_attention(tier, true, none).row_split);
+        strix::profile::Inputs inputs;
+        inputs.profile = tier;
+        inputs.env = [](const char*) -> const char* { return nullptr; };
+        const auto resolved = strix::profile::resolve(strix::serve::kStepAttentionSplitProfile, inputs);
+        const auto* entry = resolved.find(strix::serve::kStepAttentionSplit);
+        assert(entry && entry->value == "0" && !entry->ladder.empty());
+        const auto bound = strix::serve::resolve_resident_cuda_decode_attention(tier, true, on);
+        assert(bound.row_split && bound.identity() == strix::serve::kResidentRowSplitIdentity);
+    }
+    for (const auto tier : {Name::standard, Name::quality}) {
+        assert(!strix::serve::step_attention_split_candidate(tier, on));
+        assert(!strix::serve::resolve_resident_cuda_decode_attention(tier, true, on).row_split);
+    }
+}
+
 }  // namespace
 
 int main() {
+    step_split_startup_default();
     query_panels();
     sliding_split_rows();
     windows();

@@ -7677,6 +7677,26 @@ The shared decoder keeps a greedy and a scored entry per physical decode width. 
 greedy buckets within the resident slot budget. Set `STRIX_SERVE_COHORT_WARMUP=0` for lazy capture.
 The plan defaults off. Composite Gate v2 and first-wave and steady-wave timing are pending.
 
+<a id="cuda-step-attention-split"></a>
+## CUDA resident decode step: row-stable split attention (FAST / TURBO, Gate v2 ready, default pending timing)
+
+**Engine:** `inkling2-mini` (shared resolver `src/serve/resident_attention_layout.hpp`, used by the CLI and the
+service). **Control:** lever `attention.contiguous-step-split` (`STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=0|1`).
+**Default:** off. The row is Gate v2 ready in FAST and TURBO, but the ladder rule keeps the tier below until a
+measured timing row covers the regime; set `STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=1` to run it. STANDARD and QUALITY
+never run it. A KV layout that cannot run the split emits a decline and keeps the ordered four-row layout.
+
+The resident decode step splits each attention row over 64-key blocks with a fixed row recipe
+(`contiguous-row-block64-split-bf16@2`), so the reduction order does not depend on the batch width.
+On the RTX PRO 6000 C1 cell it cut the attention core from 5.26 to 1.89 ms per round. No end-to-end speed claim until the integrated preset run.
+
+- **Shared home:** src/serve/resident_attention_layout.hpp (lever row `kStepAttentionSplitLevers`), src/attn_core/decode_lane_tile.hpp
+- **Tier and regime:** FAST, TURBO (explicit until a ladder timing row exists); CUDA resident decode and verify steps on supported KV
+- **Exactness evidence:** bit-changing, never in EXACT. Gate v2 decode, 12 cells on the RTX PRO 6000, FAST and TURBO, strict and null-floor reducers, replay and free-running: all PASS, no FAIL window. FAST pooled replay 4572 rows: KL 0.00009, top-1 0.9967, dNLL -0.00017 (se 0.00023), route flips 0.02 of the null (limit 1.5); free-running KL 0.00138, top-1 0.9878, dNLL -0.00058 (se 0.00087). Every class (prose-en 1016, prose-es 1143, code 1524, chat 889 rows) passes. Tightest window: free-running code32-g-2048, top-1 0.9528 (pass >= 0.9300). REF-vs-REF2 72 files, 0 differ.
+- **Off switch:** `STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=0`
+- **Measured gain:** attention core 5.26 -> 1.89 ms per round (C1 cell); whole-workload timing pending
+- **Preconditions:** CUDA build with the resident decode step, FAST or TURBO, device-resident KV without a host tail
+
 ## Experimental shared attention and expert candidates
 
 Each switch below defaults to `0`. Restart the process when changing a

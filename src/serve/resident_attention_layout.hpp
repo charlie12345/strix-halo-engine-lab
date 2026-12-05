@@ -39,8 +39,10 @@ inline constexpr std::string_view kStepAttentionSplit = "attention.contiguous-st
 inline constexpr std::array<profile::Lever, 1> kStepAttentionSplitLevers{{
     {.name = kStepAttentionSplit, .env = attn_core::kDecodeStepSplitEnv, .option = "",
      .value = {"", "1", "", "1"}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
-     .source = "requires Gate v2 and timing for row-stable contiguous BF16 CUDA decode and verify",
+     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "Gate v2 decode PASS FAST and TURBO, strict and null-floor, replay and free-running "
+               "(RTX PRO 6000, 12 cells, 4572 rows: replay KL 0.00009 top-1 0.9967, free KL 0.00138 top-1 0.9878); "
+               "default awaits a ladder timing row",
      .identity = {{{"0", "ordered@1"}, {"1", kResidentRowSplitIdentity}}}},
 }};
 inline constexpr profile::Engine kStepAttentionSplitProfile{

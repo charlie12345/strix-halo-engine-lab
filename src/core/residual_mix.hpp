@@ -941,13 +941,22 @@ inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows
 // it to zero, so a captured graph replays the node unchanged. The caller admits the mix (tail_readout_admits) and
 // that no bank or query aliases a readout output (MixArgs contract) and that the producer's other outputs are not
 // read by the mix unless they are the stores of this launch (they are then complete when the last block reads).
-template <class Inner>
+//
+// `After` runs in the last block right after the readout, on the readout's stores (block barrier first), by every
+// thread of the block: NoReadoutAfter (nothing) or TransitionNormAfter (core/residual_transition_hip.hpp: the
+// transition's layer-input RMS of the readout row, so the launch also stores what launch_transition would).
+struct NoReadoutAfter {
+    __device__ void operator()(const MixArgs&) const {}
+};
+
+template <class Inner, class After = NoReadoutAfter>
 struct ReadoutTail {
     static constexpr unsigned kBlockThreads = detail::kPairedBankThreads;
     using Staged = typename Inner::Staged;
     Inner inner;
     MixArgs mix;
     unsigned* counter;
+    After after{};
 
     __device__ Staged stage(unsigned row, unsigned channel) const { return inner.stage(row, channel); }
     __device__ void finish(const Staged& staged, unsigned row, unsigned channel, float value) const {
@@ -964,6 +973,7 @@ struct ReadoutTail {
         if (threadIdx.x == 0U) *counter = 0U;
         if (mix.normalized) detail::readout_row_one_block<true>(mix);
         else detail::readout_row_one_block<false>(mix);
+        after(mix);
     }
 };
 #endif

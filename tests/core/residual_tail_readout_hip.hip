@@ -3,12 +3,15 @@
 // the readout bits of the incumbent residual_mix::launch_mix that would run next (one row, paired-bank register
 // schedule), with the current bank being the inner tail's store of the same launch. Cases: the bound decode shape
 // (width 2304, 2..8 banks, one query), several queries, odd widths, the register width limit, non-finite values, and
-// graph replays (the block counter returns to zero). No model. Prints "residual tail readout hip: PASS".
+// graph replays (the block counter returns to zero). Norm cases: the readout's consumer is the layer-input RMS
+// (TransitionNormAfter), compared with residual_mix::launch_transition (readout + norm in one launch), raw and
+// normalized images. No model. Prints "residual tail readout hip: PASS".
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunneeded-internal-declaration"
 #include "core/residual_mix.hpp"
+#include "core/residual_transition_hip.hpp"
 #pragma clang diagnostic pop
 #include "core/dense_linear.hpp"
 
@@ -61,6 +64,7 @@ struct Case {
     unsigned queries;
     bool specials;
     unsigned replays;  // 0: plain launches; n: n graph replays
+    bool norm = false;  // the readout's layer-input RMS in the same epilogue (one query)
 };
 
 std::size_t mismatches(const std::vector<float>& a, const std::vector<float>& b) {
@@ -102,7 +106,12 @@ bool run(const Case& test, std::mt19937& random) {
     float *proj_a{}, *proj_b{}, *cur_a{}, *cur_b{};
     std::vector<float*> out_a(test.queries), out_b(test.queries);
     unsigned* counter{};
-    bool good = ok(hipMalloc(&proj_a, width * sizeof(float))) && ok(hipMalloc(&proj_b, width * sizeof(float))) &&
+    float *norm_a{}, *norm_b{};
+    std::vector<std::uint16_t> gain(width);
+    for (auto& g : gain) g = bf16(1.0F + value(random) * 0.5F);
+    auto* d_gain = upload(gain);
+    bool good = d_gain && ok(hipMalloc(&norm_a, width * sizeof(float))) && ok(hipMalloc(&norm_b, width * sizeof(float))) &&
+                ok(hipMemset(norm_b, 0xFF, width * sizeof(float))) && ok(hipMalloc(&proj_a, width * sizeof(float))) && ok(hipMalloc(&proj_b, width * sizeof(float))) &&
                 ok(hipMalloc(&cur_a, width * sizeof(float))) && ok(hipMalloc(&cur_b, width * sizeof(float))) &&
                 ok(hipMalloc(&counter, sizeof(unsigned))) && ok(hipMemset(counter, 0, sizeof(unsigned)));
     for (unsigned q = 0; q < test.queries; ++q)
@@ -131,14 +140,18 @@ bool run(const Case& test, std::mt19937& random) {
     const auto incumbent = bind(cur_a, out_a);
     good = ok(dl::enqueue_tight_row_tail<strix::core::weight_decode::Format::bf16>(view, d_x, proj_a, AddTail{d_add, cur_a},
                                                                              nullptr)) &&
-           ok(mix::launch_mix(incumbent, nullptr)) && ok(hipDeviceSynchronize());
+           ok(test.norm ? mix::launch_transition(mix::TransitionArgs{incumbent, {}, {{d_gain, norm_a}}, 1e-5F}, nullptr)
+                        : mix::launch_mix(incumbent, nullptr)) &&
+           ok(hipDeviceSynchronize());
     // Fused: one launch.
     const auto fused_args = bind(cur_b, out_b);
-    if (!mix::tail_readout_admits(fused_args)) {
+    const mix::TransitionNormAfter after{{d_gain, norm_b}, 1e-5F};
+    if (!mix::tail_readout_admits(fused_args) || (test.norm && !mix::tail_readout_norm_admits(fused_args, after.norm))) {
         std::printf("residual tail readout hip %s: FAIL (not admitted)\n", test.name);
         return false;
     }
-    const mix::ReadoutTail<AddTail> tail{AddTail{d_add, cur_b}, fused_args, counter};
+    const mix::ReadoutTail<AddTail, mix::TransitionNormAfter> tail{AddTail{d_add, cur_b}, fused_args, counter,
+                                                                    test.norm ? after : mix::TransitionNormAfter{}};
     if (test.replays == 0U) {
         for (unsigned r = 0; r < 3U && good; ++r)
             good = ok(dl::enqueue_tight_row_tail<strix::core::weight_decode::Format::bf16>(view, d_x, proj_b, tail, nullptr));
@@ -164,10 +177,12 @@ bool run(const Case& test, std::mt19937& random) {
     std::size_t bad = mismatches(download(proj_a, width), download(proj_b, width)) +
                       mismatches(download(cur_a, width), download(cur_b, width));
     for (unsigned q = 0; q < test.queries; ++q) bad += mismatches(download(out_a[q], width), download(out_b[q], width));
+    if (test.norm) bad += mismatches(download(norm_a, width), download(norm_b, width));
     const auto count = download(counter, 1U).front();
     std::printf("residual tail readout hip %s: %s (mismatches %zu, counter %u)\n", test.name,
                 bad == 0U && count == 0U ? "ok" : "FAIL", bad, count);
-    for (auto* p : {proj_a, proj_b, cur_a, cur_b, d_x, d_add, d_q}) (void)hipFree(p);
+    for (auto* p : {proj_a, proj_b, cur_a, cur_b, d_x, d_add, d_q, norm_a, norm_b}) (void)hipFree(p);
+    (void)hipFree(d_gain);
     for (auto* p : d_prev) (void)hipFree(p);
     for (unsigned q = 0; q < test.queries; ++q) (void)hipFree(out_a[q]), (void)hipFree(out_b[q]);
     (void)hipFree(d_w);
@@ -188,6 +203,12 @@ int main() {
         {"regwidth-w4096-b6", 4096, 256, 6, 1, false, 0},
         {"specials-w2304-b4", 2304, 1024, 4, 1, true, 0},
         {"graph-w2304-b7-x5", 2304, 4096, 7, 1, false, 5},
+        {"norm-w2304-b2", 2304, 4096, 2, 1, false, 0, true},
+        {"norm-w2304-b6", 2304, 4096, 6, 1, false, 0, true},
+        {"norm-odd-w1001-b3", 1001, 512, 3, 1, false, 0, true},
+        {"norm-w4096-b4", 4096, 256, 4, 1, false, 0, true},
+        {"norm-specials-w2304-b4", 2304, 1024, 4, 1, true, 0, true},
+        {"norm-graph-w2304-b5-x5", 2304, 4096, 5, 1, false, 5, true},
     };
     bool pass = true;
     for (const auto& test : cases) pass = run(test, random) && pass;

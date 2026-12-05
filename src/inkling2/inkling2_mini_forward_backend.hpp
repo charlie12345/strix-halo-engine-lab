@@ -1404,19 +1404,24 @@ public:
     //
     // `readout` (optional, an add visit only): the residual readout residual_read(readout->blocks, conv_output,
     // readout->site, {readout->output}) would run right after, as the tail launch's last-block epilogue where the
-    // switch, the pass-0 read+norm fusion (which keeps its own launch) and residual_mix::tail_readout_admits allow it.
-    // readout->done is set when the readout ran; otherwise the caller reads as before.
+    // switch and residual_mix::tail_readout_admits allow it. On a pass-0 site the read+norm fusion admits, the same
+    // epilogue also stores the layer-input RMS of the readout into readout->normalized (the bits of the transition
+    // launch try_layer_read_norm would run; residual_mix::tail_readout_norm_admits); without `normalized` such a site
+    // keeps its transition launch. readout->done is set when the readout ran (readout->normed when the norm ran too);
+    // otherwise the caller reads as before.
     struct TailReadout {
         std::span<const MiniConstRows> blocks;
         std::string_view site;
         MiniMutableRows output;
+        MiniMutableRows normalized{};
         bool done = false;
+        bool normed = false;
     };
     bool attention_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
                         MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
                         MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend,
                         TailReadout* readout = nullptr) {
-        if (readout) readout->done = false;
+        if (readout) readout->done = readout->normed = false;
         const bool add = !addend.empty();
         if (!attention_tail_enabled() || rows_of(query) != 1U || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             output.size() != kHiddenWidth || conv_output.size() != kHiddenWidth ||
@@ -1440,8 +1445,9 @@ public:
             attention(visit, chunk, query, key, value, state, output);
             return false;
         }
-        std::optional<core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>> read_tail;
-        if (readout && add && tail_readout_switch_ && !(visit.pass == 0U && residual_read_norm_enabled(conv_output))) {
+        std::optional<core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>> read_tail;
+        const bool norm_site = visit.pass == 0U && residual_read_norm_enabled(conv_output);
+        if (readout && add && tail_readout_switch_ && (!norm_site || !readout->normalized.empty())) {
             core::residual_mix::MixArgs mix{};
             const std::array outputs{readout->output};
             const auto queries = weights_.f32(readout->site);
@@ -1458,8 +1464,29 @@ public:
             for (const auto& block : readout->blocks)
                 fused = fused && !moe_core::r1_tail::overlap(
                                      moe_core::r1_tail::range_of(block.data(), block.size(), sizeof(float)), read_out);
-            if (fused) read_tail.emplace(core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>{
-                tail, mix, tail_readout_counter_.data()});
+            core::residual_mix::TransitionNormAfter after{};
+            if (fused && norm_site) {
+                // The layer-input RMS of the MoE site (try_layer_read_norm's gain and epsilon), stored by the last block
+                // only: its image may share no byte with the launch's other images or the readout row.
+                after = {{weights_.bf16(mini_layer_parameter(visit.physical_layer,
+                                                             mini_input_norm_suffix(visit, MessagePath::moe))).data(),
+                          readout->normalized.data()},
+                         kMiniHipRmsEpsilon};
+                const auto norm_out = moe_core::r1_tail::range_of(readout->normalized.data(),
+                                                                  readout->normalized.size(), sizeof(float));
+                fused = readout->normalized.size() == kHiddenWidth &&
+                        core::residual_mix::tail_readout_norm_admits(mix, after.norm) &&
+                        !moe_core::r1_tail::overlap(norm_out, out) && !moe_core::r1_tail::overlap(norm_out, read_out) &&
+                        !moe_core::r1_tail::overlap(norm_out, moe_core::r1_tail::range_of(
+                                                                  queries.data(), queries.size(), sizeof(float)));
+                for (const auto& r : f.reads) fused = fused && !moe_core::r1_tail::overlap(r, norm_out);
+                for (const auto& w : f.writes) fused = fused && !moe_core::r1_tail::overlap(w, norm_out);
+                for (const auto& block : readout->blocks)
+                    fused = fused && !moe_core::r1_tail::overlap(
+                                         moe_core::r1_tail::range_of(block.data(), block.size(), sizeof(float)), norm_out);
+            }
+            if (fused) read_tail.emplace(core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>{
+                tail, mix, tail_readout_counter_.data(), after});
         }
         attention_tail_ = &tail;
         attention_readout_tail_ = read_tail ? &*read_tail : nullptr;
@@ -1473,7 +1500,14 @@ public:
         }
         attention_tail_ = nullptr;
         attention_readout_tail_ = nullptr;
-        if (readout && read_tail && attention_tail_ran_) readout->done = true;
+        if (readout && read_tail && attention_tail_ran_) {
+            readout->done = true;
+            readout->normed = read_tail->after.norm.output != nullptr;
+            if (readout->normed) {
+                exec::record_fusion_site(exec::FusionSite::read_norm);
+                exec::record_fusion_site(exec::FusionSite::read_norm_queries, 1U);
+            }
+        }
         return attention_tail_ran_;
     }
 #endif
@@ -1907,7 +1941,7 @@ private:
     // (gfx1151, sgap-fuseK1 turn). STRIX_HIP_TAIL_READOUT=0 keeps the separate residual_mix::mix launch.
     bool tail_readout_switch_ = env_flag_default_on("STRIX_HIP_TAIL_READOUT");
     mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
-    const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>* attention_readout_tail_{};
+    const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>* attention_readout_tail_{};
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};

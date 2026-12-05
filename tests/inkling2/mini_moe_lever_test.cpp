@@ -1096,7 +1096,8 @@ void test_dense_a4w4() {
 }
 
 // STRIX_HIP_MOE_ROUTE_KSPLIT (kMiniRouteKsplit): EXACT and FAST keep it off (default and =0, one identity) and refuse
-// =1; the TURBO column binds it (default == =1, =0 is a distinct identity) on HIP; CUDA declines it (no fused router).
+// =1; the TURBO column carries it (held by the ladder until a timing band; =1 selects it on HIP, =0 is off); CUDA
+// declines it (no fused router).
 void test_route_ksplit() {
     const auto resolve = [](profile::Name tier, const char* value) {
         mini::MiniWeightOptions options;
@@ -1120,18 +1121,19 @@ void test_route_ksplit() {
         }
         require(refused, "EXACT and FAST refuse the K-split router");
     }
-    const auto bound = resolve(profile::Name::turbo, nullptr);
+    // TURBO: the column value is 1, but the ladder holds an unmeasured lossy row at its default until a decode timing
+    // band is recorded (golden status s4), so the default stays off; =1 selects it on HIP, =0 is off.
+    const auto held = resolve(profile::Name::turbo, nullptr);
     const auto explicit_on = resolve(profile::Name::turbo, "1");
     const auto off = resolve(profile::Name::turbo, "0");
-    require(mini::mini_route_ksplit(bound, "hip") && mini::mini_route_ksplit(explicit_on, "hip") &&
+    require(!mini::mini_route_ksplit(held, "hip") && mini::mini_route_ksplit(explicit_on, "hip") &&
                 !mini::mini_route_ksplit(off, "hip"),
-            "the TURBO column binds the K-split router and =0 turns it off");
-    require(bound.fingerprint() == explicit_on.fingerprint() && bound.fingerprint() != off.fingerprint(),
-            "TURBO default == explicit on; off is a distinct identity");
-    require(!mini::mini_route_ksplit(bound, "cuda"), "CUDA declines the K-split router");
+            "TURBO holds the K-split router until its timing band; =1 selects it and =0 keeps it off");
+    require(explicit_on.fingerprint() != off.fingerprint(), "the K-split candidate has a distinct identity");
+    require(!mini::mini_route_ksplit(explicit_on, "cuda"), "CUDA declines the K-split router");
     FakeDecoder decoder;
-    (void)mini::configure_mini_decoder(decoder, bound);
-    require(decoder.ksplit == (mini::kMiniBuildBackend == "hip"), "the bound K-split router reaches the decoder only on HIP");
+    (void)mini::configure_mini_decoder(decoder, explicit_on);
+    require(decoder.ksplit == (mini::kMiniBuildBackend == "hip"), "the selected K-split router reaches the decoder only on HIP");
     std::puts("route ksplit PASS");
 }
 

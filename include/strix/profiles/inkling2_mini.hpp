@@ -1042,8 +1042,8 @@ inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::s
     return true;
 }
 
-// STRIX_HIP_MOE_ROUTE_KSPLIT: the TURBO column binds 1 (=0 turns it off); EXACT and FAST refuse 1 (FAST gate v2
-// failed). CUDA has no fused BF16 router and declines it.
+// STRIX_HIP_MOE_ROUTE_KSPLIT: the TURBO column carries 1 (the ladder holds it at 0 until a decode timing band is
+// recorded; =1 selects it); EXACT and FAST refuse 1 (FAST gate v2 failed). CUDA has no fused BF16 router and declines it.
 inline bool mini_route_ksplit(const profile::Resolution& tier, std::string_view backend) {
     const auto* entry = tier.find(kMiniRouteKsplit);
     if (entry == nullptr || entry->value == "0") return false;

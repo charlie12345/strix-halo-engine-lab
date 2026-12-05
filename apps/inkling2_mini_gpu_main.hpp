@@ -53,7 +53,7 @@ inline constexpr bool kMiniHipSchedule = false;
 struct CliGroupedMoeRequest {
     bool wide = false;          // tier row STRIX_INK_WIDE_GROUPED_MOE (FAST default on HIP RDNA3)
     bool register_arm = false;  // =wmma
-    bool fp16 = false;          // TURBO FP16 trait (STRIX_HIP_MOE_FP16=1)
+    lowprec::HipGroupedFp16 fp16 = lowprec::HipGroupedFp16::off;
     std::string_view device;
     // CUDA: the tier and its `all` request, for the shared rule (serve::ResidentArithmeticPolicy::bind_cuda_grouped_switch).
     profile::Name profile = profile::Name::standard;
@@ -63,7 +63,7 @@ struct CliGroupedMoeRequest {
     bool route_ok = true;       // no MoE route override (route prune, integer MoE decode)
 };
 
-inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, bool fp16, std::string_view device,
+inline CliGroupedMoeRequest cli_grouped_moe_request(const profile::Resolution& tier, lowprec::HipGroupedFp16 fp16, std::string_view device,
                                                     bool cuda_fixed_bound) {
     return {.wide = mini_wide_grouped_moe(tier), .register_arm = mini_hip_register_grouped_moe(tier), .fp16 = fp16,
             .device = device, .profile = tier.profile, .cuda_fixed = mini_cuda_fixed_grouped_moe(tier),
@@ -85,9 +85,9 @@ inline serve::ResidentArithmeticPolicy mini_cli_arithmetic(const profile::Resolu
 }
 
 inline lowprec::GroupedDecodeCapability bind_cli_hip_moe_fp16(lowprec::GroupedDecodeCapability grouped,
-        bool requested, std::string_view device) {
+        lowprec::HipGroupedFp16 requested, std::string_view device) {
 #if defined(__HIPCC__)
-    if (!requested) return grouped;
+    if (requested == lowprec::HipGroupedFp16::off) return grouped;
     const auto* bound = strix::device::hip_bound();
     return lowprec::bind_hip_grouped_fp16(grouped, requested, bound ? bound->visible.arch : device, std::cerr);
 #else
@@ -156,7 +156,7 @@ inline lowprec::GroupedDecodeCapability bind_cli_hip_grouped_moe(MiniResidentDec
     }
 #endif
     // TURBO FP16 trait (off by default): rebinds the bound grouped capability.
-    if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, request.fp16, request.device); fp16.hip_fp16) {
+    if (const auto fp16 = bind_cli_hip_moe_fp16(bound_grouped, request.fp16, request.device); fp16.uses_hip_fp16()) {
         const auto slot = decoder.slot_bytes();
         decoder.set_wide_grouped_decode(fp16, serve::hip_pretile_kv_reserve(slot, slot, 1U, 0U));
         return fp16;
@@ -501,7 +501,7 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
                      weight::WeightLoadExtent extent, weight::WeightLoadPlan& weights,
                      const weight::WeightLoadScope& scope, std::string_view device, std::string_view product,
-                     bool hip_moe_fp16
+                     lowprec::HipGroupedFp16 hip_moe_fp16
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
                      , bool step_program, bool epilogue_fusion, unsigned latency_forms
 #endif
@@ -907,7 +907,7 @@ int main(int argc, char** argv) {
 #else
         auto options = cli::parse(argc, argv, family, kMiniBuildBackend);
 #endif
-        const bool hip_moe_fp16 = strix::lowprec::request_hip_grouped_fp16(options.tier, kMiniBuildBackend, std::cerr);
+        const auto hip_moe_fp16 = strix::lowprec::request_hip_grouped_fp16(options.tier, kMiniBuildBackend, std::cerr);
         const auto emit_kv = [&options](const serve::ResidentKvMode& mode) {
             strix::session::kv_precision::emit_receipt(mode.precision);
             std::cerr << "kv_layout=" << serve::resident_kv_layout_name(mode.precision, mode.paged) << '\n';

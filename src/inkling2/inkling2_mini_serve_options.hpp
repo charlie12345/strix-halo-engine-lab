@@ -6,6 +6,7 @@
 #include "strix/exec/cohort_programs.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/lowprec/grouped_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -56,7 +57,7 @@ struct MiniServeOptions {
     bool cuda_fixed_grouped_moe = false;
     bool cuda_fixed_grouped_bound = false;  // the switch (1, or the regime) bound the fixed image: policy fact
     bool hip_register_moe = false;
-    bool hip_moe_fp16 = false;
+    lowprec::HipGroupedFp16 hip_moe_fp16 = lowprec::HipGroupedFp16::off;
     bool block_scaled_moe_decode = false;
     bool route_ksplit = false;  // kMiniRouteKsplit (HIP fused router K-split projection)
     bool block_scaled_moe_column = false;  // selected by the TURBO column (declines instead of refusing)

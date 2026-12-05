@@ -698,7 +698,7 @@ public:
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
                 banks, bank, kExperts,
-                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -1395,7 +1395,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
+        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }

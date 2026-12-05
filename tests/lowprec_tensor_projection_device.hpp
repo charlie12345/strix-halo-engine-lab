@@ -85,7 +85,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
         format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, policy, group_attention_rows, register_b);
+                                 std::nullopt, candidate, policy, group_attention_rows, false,
+                                 strix::weight::W6PostScale::off, register_b);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
     const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);

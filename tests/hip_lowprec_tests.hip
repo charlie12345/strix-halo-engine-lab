@@ -182,7 +182,7 @@ void w6_register_b_height_replay(hipStream_t stream) {
     const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
     const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
         false, lp::TensorSchedule::w6_tiled_attention, std::nullopt, false, lp::TensorActivationPolicy::by_rows, false,
-        true);
+        false, strix::weight::W6PostScale::off, true);
     if (!image->register_b_bound()) throw std::runtime_error("register-B did not bind");
     const auto input = values(tall, k, 29U);
     const DeviceBuffer<float> x{input}, y(std::size_t{tall} * n);
@@ -262,7 +262,8 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
         const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
         const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
             false, selected, std::nullopt, !head && override_schedule == incumbent, lp::TensorActivationPolicy::by_rows,
-            false, selected == lp::TensorSchedule::w6_tiled_attention && register_b_arm());
+            false, false, strix::weight::W6PostScale::off,
+            selected == lp::TensorSchedule::w6_tiled_attention && register_b_arm());
         const DeviceBuffer<std::uint16_t> bf16{weights};
         const auto input = values(max_rows, k, 17U);
         const DeviceBuffer<float> x{input}, y(std::size_t{max_rows} * n);

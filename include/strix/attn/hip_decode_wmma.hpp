@@ -36,7 +36,8 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr const char* active_identity() const {
-        return enabled ? (row_schedule ? row_identity : identity) : "off";
+        // The batch split planner runs on the non-WMMA lane launches: its fill shows in the identity there.
+        return enabled ? (row_schedule ? row_identity : identity) : split_fill_cus != 0U ? "off+split-fill" : "off";
     }
 
     // A verified row can reuse the same keys even in a short context.

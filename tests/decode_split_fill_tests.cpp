@@ -112,6 +112,7 @@ int main() {
     // Fixed identity on + fill requested: the planner is refused and every row keeps its own-row partition.
     check(dense::lane_split_fill_bound(10U, 0U) == 10U, "identity off keeps the fill");
     check(dense::lane_split_fill_bound(10U, dense::kKeySplitTargetKeys) == 0U, "fixed identity refuses the fill");
+    check(dense::lane_split_fill_bound(10U, 64U) == 0U, "fixed on + fill requested -> incumbent splits");
     for (unsigned position : {0U, 100U, 1023U, 4095U, 70000U}) {
         for (unsigned window : {0U, 1024U}) {
             const unsigned bound = dense::lane_split_fill_bound(10U, dense::kKeySplitTargetKeys);

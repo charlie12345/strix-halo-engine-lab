@@ -340,8 +340,17 @@ public:
             return hipGetLastError();
         };
         const unsigned s = slices_for(rows, inputs);
-        if (s == 4U) return run.template operator()<kSplitRows, 4U>();
-        if (s == 2U) return run.template operator()<kSplitRows, 2U>();
+        switch (s) {
+            case 8U: return run.template operator()<kSplitRows, 8U>();
+            case 7U: return run.template operator()<kSplitRows, 7U>();
+            case 6U: return run.template operator()<kSplitRows, 6U>();
+            case 5U: return run.template operator()<kSplitRows, 5U>();
+            case 4U: return run.template operator()<kSplitRows, 4U>();
+            case 3U: return run.template operator()<kSplitRows, 3U>();
+            case 2U: return run.template operator()<kSplitRows, 2U>();
+            default: break;
+        }
+        static_assert(kMaxSlices == 8U, "one split instantiation per slice count");
         if (rows <= 16U) return run.template operator()<16U, 1U>();
         if (rows <= 32U || rows > 48U) return run.template operator()<32U, 1U>();
         return run.template operator()<48U, 1U>();

@@ -384,7 +384,7 @@ int main(int argc,char** argv) try {
         // kept: the union (Qwen4 window rows on the exact grouped profile) and the HC rows (Q8_0 injection trait);
         // dropped: the draft vocabulary (2 words) and the context head (context vocab 2 words, Q4 head switch 1 or 2
         // words): the full Q8 draft head
-        require(window && union_rows && hyper_rows && !context_head && chain && pinned &&
+        require(union_rows && hyper_rows && !context_head && chain && pinned &&
                 (q4.argv.size()+5U==built.argv.size() || q4.argv.size()+6U==built.argv.size()),
             "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
         require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&

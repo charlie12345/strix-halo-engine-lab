@@ -225,7 +225,7 @@ public:
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
 #if defined(__HIPCC__)
-            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << core::screened_head_plan::plane_bits();
+            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
 #endif
             if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
@@ -2655,8 +2655,13 @@ private:
             screen_.emplace(packed_candidate_rows(image.matrix(), image.format()), Model::output_vocabulary,
                             Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
         } else {
+#if defined(__HIPCC__)
+            const unsigned bits = core::screened_head_plan::plane_bits(lanes);
+#else
+            const unsigned bits = 8U;  // the CUDA binding keeps the measured 8-bit plane
+#endif
             screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width,
-                            Model::logit_softcap, stream_.get(), core::screened_head_plan::plane_bits(), lanes);
+                            Model::logit_softcap, stream_.get(), bits, lanes);
         }
     }
 

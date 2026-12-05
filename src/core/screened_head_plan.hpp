@@ -27,7 +27,6 @@ namespace strix::core::screened_head_plan {
 
 inline constexpr unsigned kCompactThreads = 256U;
 inline constexpr unsigned kPass1Waves = 8U;      // waves / warps (rows in flight) per pass-1 block
-inline constexpr unsigned kPass1Prefetch = 12U;  // pass-1 units per lane loaded before the first FMA (width 3072 in one batch)
 inline constexpr unsigned kAllRows = 0xffffffffU;
 inline constexpr unsigned kMaxWidth = 8192U;     // x is staged in shared memory (width * 4 bytes <= 32 KiB)
 inline constexpr unsigned kCapacity = 16384U;    // candidate capacity of a resident screen
@@ -193,15 +192,15 @@ inline PlaneView make_view(const ResidentPlan& plan, const void* data, const voi
 // Off switch of every binding (EXACT: same token and status either way). STRIX_SCREENED_HEAD=0 restores the full head.
 inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
 
-// Plane code width of the BF16 binding (EXACT for every choice: the bound is rigorous at any width, so a narrower plane
-// only changes how many rows the BF16 rescore keeps). STRIX_SCREENED_HEAD_BITS=8 (default) | 4 | 2. Bytes per plane
-// row at width 2304: 2448 (8) / 1296 (4) / 720 (2).
-inline unsigned plane_bits() {
-    static const unsigned bits = [] {
-        constexpr unsigned table[] = {8U, 4U, 2U};
-        return table[env_choice("STRIX_SCREENED_HEAD_BITS", 0U, {"8", "4", "2"})];
-    }();
-    return bits;
+// Plane code width of the BF16 binding (EXACT at every width: the bound is rigorous, so a narrower plane only changes how
+// many rows the BF16 rescore keeps). One-lane screens default to 4 bits (pass 1 reads 1296 instead of 2448 B per row at
+// width 2304; the 16384-row candidate capacity keeps the full-head fallback); multi-lane screens keep 8 bits, whose
+// tighter bound keeps every lane's candidate list short. STRIX_SCREENED_HEAD_BITS=8|4|2 forces one width.
+inline unsigned plane_bits(unsigned lanes) {
+    static const std::size_t forced = env_choice("STRIX_SCREENED_HEAD_BITS", 3U, {"8", "4", "2"});
+    constexpr unsigned table[] = {8U, 4U, 2U};
+    if (forced < 3U) return table[forced];
+    return lanes <= 1U ? 4U : 8U;
 }
 
 // ---- Lanes: several independent activation rows against the same head (cohort lanes, verify rows). ----

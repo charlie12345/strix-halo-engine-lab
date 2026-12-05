@@ -7,6 +7,7 @@
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
 #include "strix/serve/spec_lagged_commit.hpp"
+#include "strix/serve/spec_reply_slots.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -438,6 +439,19 @@ public:
                 // Use the incumbent epilogue if optional reply storage is unavailable.
             }
         }
+        // STRIX_SPEC_LAGGED_COMMIT: a second reply slot (pinned reply + copy event + pinned table staging) lets
+        // round N+1 be submitted while round N's reply is outstanding. Off: one slot, the incumbent protocol.
+        if (native_reply_ && spec_lagged_commit_enabled()) {
+            try {
+                auto stage = std::make_unique<ReplyStage>(native_reply_->device.span().size());
+                auto table = std::make_unique<SpeculativeRoundHostBuffer<exec::CohortTableRow>>(capacity);
+                native_reply_->stages[1] = std::move(stage);
+                staging_alt_ = std::move(table);
+                slots_ = ReplySlotRing{2U};
+            } catch (const std::exception&) {
+                // One slot: the lagged path reads synchronously.
+            }
+        }
         if (native_reply_ && chain_candidate && spec::round_receipt_enabled()) {
             try {
                 auto phases = std::make_unique<PhaseEvents>();
@@ -462,6 +476,12 @@ public:
     }
     [[nodiscard]] const exec::CohortTableRow* device_table() const noexcept { return table_.data(); }
     [[nodiscard]] const PreparedRoundTokens* prepared_tokens() const noexcept { return native_reply_->prepared.data(); }
+
+    // Reply slots (native reply only). reply_slots() is 2 with STRIX_SPEC_LAGGED_COMMIT and 1 otherwise;
+    // last_reply_slot() is the slot the latest launched submission's reply went to.
+    [[nodiscard]] unsigned reply_slots() const noexcept { return slots_.count(); }
+    [[nodiscard]] unsigned last_reply_slot() const noexcept { return slots_.last_submitted(); }
+    [[nodiscard]] const ReplySlotRing& reply_ring() const noexcept { return slots_; }
 
     template <class Work>
     Submission submit(std::span<const exec::CohortTableRow> rows, const exec::CohortProgramKey& key,
@@ -745,26 +765,38 @@ public:
                               std::span<unsigned> usable, unsigned wide_bucket = 0U) const {
         const auto rows = wide_bucket == 0U ? top.size() : wide_bucket;
         const auto lanes = wide_bucket == 0U ? groups.size() : wide_bucket / WideVerifyPlan::lane_rows;
-        const auto prefix = native_reply_->host.host().subspan(1U + rows, 2U * lanes);
+        const auto prefix = reply_host(slots_.last_read()).subspan(1U + rows, 2U * lanes);
         std::ranges::copy(prefix.first(groups.size()), keep.begin());
         std::ranges::copy(prefix.subspan(lanes, groups.size()), usable.begin());
         core::CohortGreedyPrefix::restore_resident_inputs(groups, top, accepted, keep, usable);
     }
 
     void discard_reply() noexcept {
-        if (native_reply_) native_reply_->copy.drain();
+        if (!native_reply_) return;
+        for (auto& stage : native_reply_->stages)
+            if (stage) stage->copy.drain();
+        slots_.drop_all();
     }
 
     // STRIX_SPEC_LAGGED_COMMIT: the reply fence is queried first and the host blocks only when the copy has not
     // landed; each read is counted (spec_fence_waits_per_round). Off: the synchronous wait, as before.
+    // With two slots this reads the oldest outstanding reply and collects any slot read before it.
     [[nodiscard]] unsigned wait_reply() {
         const bool lagged = spec_lagged_commit_enabled();
         if (native_reply_) {
-            const bool landed = lagged && native_reply_->copy.poll();
-            if (!landed) native_reply_->copy.wait();
+            if (slots_.count() > 1U) {
+                slots_.collect_read();
+                const auto slot = slots_.oldest_pending();
+                if (slot == ReplySlotRing::kNone) throw std::logic_error("no speculative reply in flight");
+                return wait_reply(slot);
+            }
+            auto& stage = *native_reply_->stages[0];
+            const bool landed = lagged && stage.copy.poll();
+            if (!landed) stage.copy.wait();
+            if (slots_.state(0U) == ReplySlotRing::State::pending) (void)slots_.mark_read(0U, !landed);
             CohortHostTimingScope::note_spec_round(!landed);
             resident_reply_waits().note(!landed);
-            return native_reply_->host.host().front();
+            return stage.host.host().front();
         }
         const bool landed = lagged && reply_.ready();
         if (!landed) reply_.wait();
@@ -773,8 +805,40 @@ public:
         return host_status_.host().front();
     }
 
+    // Collect side of the lagged commit (native reply). Query first; block only when the copy has not landed.
+    // A slot is counted once, on its first read, as a fence wait only when the host blocked.
+    [[nodiscard]] unsigned wait_reply(unsigned slot) {
+        auto& stage = reply_stage(slot);
+        if (slots_.state(slot) == ReplySlotRing::State::pending) {
+            const bool landed = stage.copy.poll();
+            if (!landed) stage.copy.wait();
+            note_read(slot, !landed);
+        } else if (slots_.state(slot) != ReplySlotRing::State::read) {
+            throw std::logic_error("speculative reply slot not submitted");
+        }
+        return stage.host.host().front();
+    }
+
+    // Non-blocking: true when the slot's reply landed (then it is read, not a fence wait).
+    [[nodiscard]] bool reply_ready(unsigned slot) {
+        auto& stage = reply_stage(slot);
+        const auto state = slots_.state(slot);
+        if (state == ReplySlotRing::State::read) return true;
+        if (state != ReplySlotRing::State::pending || !stage.copy.poll()) return false;
+        note_read(slot, false);
+        return true;
+    }
+
+    // The host is done with the slot's picks and prefixes; the slot may take a later round.
+    void collect_reply(unsigned slot) { slots_.collect(slot); }
+
     [[nodiscard]] unsigned pick(unsigned row) const noexcept {
-        return native_reply_->host.host()[std::size_t{row} + 1U];
+        return reply_host(slots_.last_read())[std::size_t{row} + 1U];
+    }
+
+    [[nodiscard]] unsigned pick(unsigned row, unsigned slot) const {
+        if (slots_.state(slot) != ReplySlotRing::State::read) throw std::logic_error("speculative reply slot not read");
+        return reply_host(slot)[std::size_t{row} + 1U];
     }
 
 private:
@@ -811,33 +875,69 @@ private:
             if (reply_lanes != 0U && native_reply_->words > native_reply_->device.span().size())
                 throw std::invalid_argument("speculative reply exceeds capacity");
         }
-        std::ranges::copy(rows, staging_.host().begin());
-        device::native::copy(table_.data(), staging_.host().data(), rows.size_bytes(),
+        // The table staging of the slot this round's reply takes (free: its previous H2D copy has run).
+        auto& staging = native_reply_ && slots_.next() == 1U ? *staging_alt_ : staging_;
+        std::ranges::copy(rows, staging.host().begin());
+        device::native::copy(table_.data(), staging.host().data(), rows.size_bytes(),
                              device::native::host_to_device, stream_);
     }
+
+    // One reply slot: pinned host reply + its copy stream and event.
+    struct ReplyStage {
+        explicit ReplyStage(std::size_t words_capacity) : host(words_capacity) {}
+        SpeculativeRoundHostBuffer<unsigned> host;
+        SpeculativeReplyCopy copy;
+        std::size_t words = 0U;
+    };
 
     void submit_native_reply() {
         if (!native_reply_) return;
         auto& reply = *native_reply_;
         const auto words = reply.words;
-        reply.copy.submit(reply_, [&](auto transfer) {
-            device::native::copy(reply.host.host().data(), reply.device.data(),
-                                 words * sizeof(unsigned), device::native::device_to_host, transfer);
-        });
+        const unsigned slot = slots_.submit();
+        auto& stage = *reply.stages[slot];
+        stage.words = words;
+        try {
+            stage.copy.submit(reply_, [&](auto transfer) {
+                device::native::copy(stage.host.host().data(), reply.device.data(),
+                                     words * sizeof(unsigned), device::native::device_to_host, transfer);
+            });
+            // Two slots: the next round rewrites the shared device reply only after this copy read it.
+            if (slots_.count() > 1U) stage.copy.enqueue_ready_wait(stream_);
+        } catch (...) {
+            discard_reply();
+            throw;
+        }
+    }
+
+    [[nodiscard]] std::span<unsigned> reply_host(unsigned slot) const noexcept {
+        return native_reply_->stages[slot]->host.host();
+    }
+
+    ReplyStage& reply_stage(unsigned slot) {
+        if (!native_reply_ || slot >= slots_.count()) throw std::out_of_range("speculative reply slot");
+        return *native_reply_->stages[slot];
+    }
+
+    void note_read(unsigned slot, bool blocked) {
+        if (!slots_.mark_read(slot, blocked)) return;
+        CohortHostTimingScope::note_spec_round(blocked);
+        resident_reply_waits().note(blocked);
     }
 
     struct NativeReply {
         explicit NativeReply(std::size_t capacity, bool chained)
-            : device(reply_capacity(capacity, chained)), host(device.span().size()), prepared(capacity) {}
+            : device(reply_capacity(capacity, chained)), prepared(capacity) {
+            stages[0] = std::make_unique<ReplyStage>(device.span().size());
+        }
 
         [[nodiscard]] static std::size_t reply_capacity(std::size_t capacity, bool chained) noexcept {
             return 1U + capacity * (chained ? 3U : 1U);
         }
 
         device::native::Buffer<unsigned> device;
-        SpeculativeRoundHostBuffer<unsigned> host;
         device::native::Buffer<PreparedRoundTokens> prepared;
-        SpeculativeReplyCopy copy;
+        std::array<std::unique_ptr<ReplyStage>, ReplySlotRing::kMaxSlots> stages;
         std::size_t words = 0U;
     };
 
@@ -881,6 +981,8 @@ private:
     using PhaseEvents = std::array<SpeculativeReplyFence, static_cast<unsigned>(Phase::count)>;
     std::unique_ptr<PhaseEvents> phases_;
     std::unique_ptr<NativeReply> native_reply_;
+    std::unique_ptr<SpeculativeRoundHostBuffer<exec::CohortTableRow>> staging_alt_;
+    ReplySlotRing slots_{1U};
     std::vector<std::unique_ptr<Bucket>> buckets_;
 };
 

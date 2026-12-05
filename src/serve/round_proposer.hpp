@@ -408,6 +408,11 @@ private:
                             std::span<const unsigned> usable, std::span<const std::span<const unsigned>> stops) override {
         dflash_->observe_wide_reply(top, keep, usable, stops);
     }
+    unsigned reconcile_resident_inputs(std::span<const unsigned> top, std::span<const unsigned> keep,
+                                       std::span<const unsigned> usable,
+                                       std::span<const std::span<const unsigned>> stops) override {
+        return resident_sidecar_ || !dflash_ ? 0U : dflash_->reconcile_resident_round_inputs(top, keep, usable, stops);
+    }
     void finish_resident_inputs(std::span<const ::strix::session::SlotRows> windows,
                                 std::span<const std::uint32_t> usable, bool consumed) override {
         if (resident_sidecar_) dspark_->finish_resident_round_inputs(windows, usable, consumed);

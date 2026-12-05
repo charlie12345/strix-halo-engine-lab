@@ -2970,6 +2970,8 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             }
         }
         // A lagged round prepared no draft inputs: nothing to finish.
+        if (!stage_lag_ && speculative.launched && spec_lagged_commit_enabled())
+            (void)speculative_round_draft_->reconcile_resident_inputs(top, keep, usable, stops);
         if (!stage_lag_) speculative_round_draft_->finish_resident_inputs(lanes, usable, speculative.launched);
     } else if (prefix) {
         mixed_greedy_prefix_->read(keep);

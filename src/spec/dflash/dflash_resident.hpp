@@ -44,6 +44,8 @@
 #include "attn_core/prepared_gqa_attention.hpp"
 #include "strix/spec/block/block_parallel.hpp"
 #include "strix/spec/dflash/dflash_drafter.hpp"
+#include "strix/spec/draft_input_ring.hpp"
+#include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/spec/dflash/linears.hpp"
@@ -1023,6 +1025,10 @@ private:
         bool host_reply_enqueued = false;
         bool foreground = false;
         bool indirect = false;
+        // Device prefix of the round the lookahead advanced (the draft ring's window trait).
+        const core::GreedyPrefixPass* window_batch = nullptr;
+        const std::uint32_t* window_keeps = nullptr;
+        core::ResidentGreedy::DevicePicks window_picks{};
     };
 
     [[nodiscard]] bool covers_round_inputs(const RoundDrafts& round, std::span<const LaneRequest> lanes) const {
@@ -1141,6 +1147,12 @@ public:
             return 0U;
 
         if (!round_drafts_) round_drafts_.emplace(lane_slots_, std::max(lane_slots_, batch_lanes_));
+        if (resident && !draft_ring_ && serve::spec_lagged_commit_enabled()) {
+            draft_ring_.emplace(std::size_t{kDraftRingDepth} * lane_slots_);
+            draft_ring_head_.emplace(1U);
+            draft_ring_head_->host()[0] = 0U;
+            draft_ring_seen_ = 0U;
+        }
         auto& round = *round_drafts_;
         if (round.pending || (wide_lanes != 0U && (!wide_round_ || max_drafts() < serve::WideVerifyPlan::max_drafts ||
             wide_lanes < windows.size() || wide_lanes > batch_lanes_))) return 0U;
@@ -1219,6 +1231,9 @@ public:
             round.seeds.device(), prefix.device_keeps(), batch->stops, batch->stop_offsets,
             greedy.device_picks(), round.next.data(), vocab_out_, resident ? prefix.device_usable() : nullptr},
             stream_, "advance DFlash round frontiers");
+        round.window_batch = resident ? batch : nullptr;
+        round.window_keeps = prefix.device_keeps();
+        round.window_picks = greedy.device_picks();
     }
 
     // Class scope, not function-local: nvcc rejects a type local to a host function as a __global__ template argument.
@@ -1258,8 +1273,59 @@ public:
             forward_lane_blocks(lanes, depth, nullptr, false, round.input.data() + first, false, true, round.indirect);
             round.replies.enqueue(first, lanes.size(), depth, picks_.data(), confidence_.data(), failure_.data(), stream_);
         });
+        if (resident) enqueue_draft_ring(round);
         if (!resident) enqueue_round_readback(round, capturing);
     }
+
+    // STRIX_SPEC_LAGGED_COMMIT: the next round's drafter inputs (bonus, accepted taps, frontier, chained drafts) per
+    // slot in a device ring, written from the device greedy prefix and the drafts just enqueued.
+    void enqueue_draft_ring(const RoundDrafts& round) {
+        if (!draft_ring_ || !round.window_batch) return;
+        const auto lanes = round.launch_lanes().size();
+        using Window = serve::DraftWindowPicks<core::ResidentGreedy::DevicePicks, resident_block_detail::Pick>;
+        const Window window{round.window_picks, round.window_batch->rows, round.window_keeps,
+            round.replies.device_rows().data(), max_drafts(), vocab_out_};
+        device_ops::transform(lanes, WriteDraftRing<Window>{round.seeds.device(), round.next.data(), window,
+            draft_ring_view(true), vocab_out_, static_cast<unsigned>(lanes)}, stream_, "write DFlash draft ring");
+        device_ops::transform(1U, AdvanceDraftRingHead{draft_ring_head_->device()}, stream_,
+            "publish DFlash draft ring");
+    }
+
+    [[nodiscard]] DraftRingView draft_ring_view(bool device) const {
+        return {device ? draft_ring_->device() : draft_ring_->host().data(),
+                device ? draft_ring_head_->device() : draft_ring_head_->host().data(), lane_slots_};
+    }
+
+    // Host check of the newest ring entries against round N's reply (after finish_resident_round_inputs). A lane
+    // that does not match leaves the ring (not ready) and reads synchronously. Returns the mismatching lanes.
+    unsigned reconcile_resident_round_inputs(std::span<const unsigned> top, std::span<const unsigned> keep,
+                                             std::span<const unsigned> usable,
+                                             std::span<const std::span<const unsigned>> stops) {
+        if (!draft_ring_ || !round_drafts_) return 0U;
+        device_ops::gpu::synchronize(stream_);
+        const auto head = draft_ring_head_->host()[0];
+        if (head == draft_ring_seen_) return 0U;
+        const bool fresh = head == draft_ring_seen_ + 1U;
+        draft_ring_seen_ = head;
+        if (!fresh) return 0U;
+        const auto& round = *round_drafts_;
+        const auto ring = draft_ring_view(false);
+        unsigned mismatches = 0U;
+        for (const auto& seed : round.seeds.host().first(round.launch_lanes().size())) {
+            if (seed.width == 0U || seed.slot >= ring.slots || seed.window >= keep.size() ||
+                seed.window >= usable.size() || seed.window >= stops.size() || seed.row + seed.width > top.size())
+                continue;
+            auto& entry = ring.at(seed.slot, head - 1U);
+            const auto expected = expect_draft_ring_next(seed, top, keep, usable, stops[seed.window], vocab_out_);
+            if (!reconcile_draft_ring(entry, expected, keep[seed.window])) {
+                entry.next.frontier.ready = false;
+                ++mismatches;
+            }
+        }
+        draft_ring_mismatches_ += mismatches;
+        return mismatches;
+    }
+    [[nodiscard]] std::uint64_t draft_ring_mismatches() const noexcept { return draft_ring_mismatches_; }
 
     void round_drafts_submitted(bool resident) noexcept {
         round_drafts_->pending = !wide_round_ || !round_drafts_->padded_lanes.empty();
@@ -3106,6 +3172,10 @@ private:
     std::vector<LaneContext> lane_contexts_;
     std::vector<LaneRequest> last_round_lanes_;
     std::optional<RoundDrafts> round_drafts_;
+    std::optional<serve::SpeculativeRoundHostBuffer<DraftRingEntry>> draft_ring_;
+    std::optional<serve::SpeculativeRoundHostBuffer<std::uint32_t>> draft_ring_head_;
+    std::uint32_t draft_ring_seen_ = 0U;
+    std::uint64_t draft_ring_mismatches_ = 0U;
     std::optional<serve::SpeculativeRoundHostBuffer<RoundDraftTake>> sampled_round_takes_;
     std::vector<LaneRequest> sampled_round_lanes_;
     bool resident_inputs_declined_ = false;

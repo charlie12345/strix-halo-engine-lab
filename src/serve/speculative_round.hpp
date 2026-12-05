@@ -306,6 +306,12 @@ public:
                                     std::span<const unsigned>, std::span<const std::span<const unsigned>>) {}
     virtual void finish_resident_inputs(std::span<const session::SlotRows>, std::span<const std::uint32_t>,
                                         bool consumed) = 0;
+    // STRIX_SPEC_LAGGED_COMMIT: checks the drafter's device input ring against the reply read for this round
+    // (strix/spec/draft_input_ring.hpp); returns the lanes dropped from the ring. Drafters without a ring: 0.
+    virtual unsigned reconcile_resident_inputs(std::span<const unsigned>, std::span<const unsigned>,
+                                               std::span<const unsigned>, std::span<const std::span<const unsigned>>) {
+        return 0U;
+    }
 };
 
 struct CollectRoundStatus {

@@ -49,6 +49,29 @@ struct GreedyWindowPicks {
     __device__ unsigned draft(unsigned lane, unsigned row) const { return drafts[std::size_t{lane} * stride + row]; }
 };
 
+// The window trait over the device greedy prefix of a mixed round: target picks by row (any row picks functor, e.g.
+// core::ResidentGreedy::DevicePicks), the prefix pass's lane row starts and keeps, and the drafter's next proposals
+// (`stride` per drafter lane; a pick with a failure or an out-of-vocabulary token ends the lane's chain). It feeds the
+// drafter's input ring (spec::WriteDraftRing, strix/spec/draft_input_ring.hpp).
+template <class RowPicks, class Draft>
+struct DraftWindowPicks {
+    RowPicks picks;
+    const std::uint32_t* starts;
+    const std::uint32_t* keeps;
+    const Draft* drafts;
+    unsigned stride;
+    unsigned vocabulary;
+
+    __device__ unsigned operator()(unsigned row) const { return picks(row); }
+    __device__ unsigned window_start(unsigned lane) const { return starts[lane]; }
+    __device__ unsigned window_keep(unsigned lane) const { return keeps[lane]; }
+    __device__ unsigned draft(unsigned lane, unsigned i) const {
+        if (i >= stride) return vocabulary;
+        const auto& pick = drafts[std::size_t{lane} * stride + i];
+        return pick.failure != 0U ? vocabulary : pick.token;
+    }
+};
+
 // The source is from the current target's picks. An invalid pick will
 // fail current-round validation; use a valid embedding address meanwhile.
 // With window picks (WindowAdvancePicks) the index is a lane and active_rows counts lanes; only the table form exists.

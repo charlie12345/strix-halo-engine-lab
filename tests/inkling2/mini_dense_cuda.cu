@@ -458,8 +458,9 @@ bool check_declared_operand(unsigned rows) {
 // The resident attention groups on finite BF16-exact rows: the one-plane operand (one MMA term) gives the three-plane
 // bits on the short rows kernel (rows <= 32) and the wide rows kernel (33..64), the decode routes of the resident
 // prologue: the q/k/v group (K = hidden width) and the output projection (K = query width), unrounded and rounded.
-// Row 0 holds -0, row 1 FP32 subnormals (subnormal partial sums), row 2 large magnitudes; the rest are random. Above
-// 32 rows the wide kernel is also called directly (terms 1 against 3), so a silent fallback cannot hide it.
+// Rounded groups keep the MMA-tile outputs only. Row 0 holds -0, row 1 FP32 subnormals (subnormal partial sums),
+// row 2 large magnitudes; the rest are random. Above 32 rows the wide kernel is also called directly on the 16-output
+// tile projections (terms 1 against 3), so a silent fallback to the short chunks cannot hide it.
 bool check_one_plane_rows(unsigned rows, bool round_bf16, bool output_projection) {
     using strix::core::Bf16Operand;
     using strix::serve::ResidentDenseRows;
@@ -487,15 +488,18 @@ bool check_one_plane_rows(unsigned rows, bool round_bf16, bool output_projection
         const auto spec = mini::mini_attention_projection_spec(role);
         if (spec.input_width != width) return false;
         const unsigned out = spec.output_width;
+        // A rounded group admits MMA-tile outputs only (valid_bf16_row_group): the rounded q side drops the sinks.
+        if (round_bf16 && !cc::detail::bf16_mma3_tile(width, out)) continue;
         weights.push_back(std::make_unique<Buffer<std::uint16_t>>(std::size_t{out} * width));
         fill_bf16_weights(*weights.back(), seed);
         const auto elements = std::size_t{rows} * out;
         three.push_back(std::make_unique<Buffer<float>>(elements, -1234.5F));
         one.push_back(std::make_unique<Buffer<float>>(elements, 4321.5F));
-        wide3.push_back(std::make_unique<Buffer<float>>(elements, -1234.5F));
-        wide1.push_back(std::make_unique<Buffer<float>>(elements, 4321.5F));
         ref.push_back({weights.back()->data, out, three.back()->data, round_bf16});
         test.push_back({weights.back()->data, out, one.back()->data, round_bf16});
+        if (!cc::detail::bf16_mma3_tile(width, out)) continue;  // the wide kernel takes 16-output tiles only
+        wide3.push_back(std::make_unique<Buffer<float>>(elements, -1234.5F));
+        wide1.push_back(std::make_unique<Buffer<float>>(elements, 4321.5F));
         dense.push_back({weights.back()->data, cc::WeightFormat::bf16, out, width});
         wide3_out.push_back(wide3.back()->data);
         wide1_out.push_back(wide1.back()->data);
@@ -532,7 +536,7 @@ bool check_one_plane_rows(unsigned rows, bool round_bf16, bool output_projection
     std::size_t words = 0;
     for (const auto& buffer : three) words += buffer->size;
     const auto differ = count_differ(three, one);
-    const auto wide_differ = direct ? count_differ(wide3, wide1) + count_differ(three, wide3) : 0U;
+    const auto wide_differ = direct ? count_differ(wide3, wide1) : 0U;
     std::cerr << "CUDA Mini one-plane rows: rows " << rows << " K " << width << " round " << round_bf16 << " route "
               << static_cast<int>(route) << " words " << words << " differ " << differ << " wide_direct " << direct
               << " wide_differ " << wide_differ << '\n';

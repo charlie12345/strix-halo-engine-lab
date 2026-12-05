@@ -14,6 +14,7 @@
 #include "strix/hip_mtp_projection.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
+#include "strix/moe/exact_grouped_workspace.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/q51_slot_parallel_contract.hpp"
@@ -1153,9 +1154,7 @@ struct ExactAddr {
 #include "moe_core/hip_moe_exact_grouped.inc"
 
 std::uint64_t exact_grouped_workspace_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& c) {
-    const std::uint64_t pairs = static_cast<std::uint64_t>(rows) * c.top_k;
-    // status 4, counts E, cursor E, offsets E + 1, pairs P, slots P x 2I, dots P x H (enqueue_exact_grouped_moe).
-    return 4ULL * (3ULL * c.expert_count + 5ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
+    return moe_core::ExactGroupedGeometry{c.hidden_size, c.intermediate_size, c.expert_count, c.top_k}.bytes(rows);
 }
 
 // Count, scan and fill the per-expert (row, slot) lists of `count` rows; status must be cleared with counts.
@@ -1209,7 +1208,7 @@ void enqueue_exact_grouped_moe(const HipMoeExpertsLauncherConfig& c, std::uint32
     auto* status = static_cast<std::uint32_t*>(workspace);
     auto* counts = status + 4;           // E
     auto* cursor = counts + E;           // E
-    auto* offsets = cursor + E;          // E + 1 (+ 1 pad below)
+    auto* offsets = cursor + E;          // E + 1
     auto* pairs = offsets + E + 1U;      // P
     auto* slots = reinterpret_cast<float*>(pairs + P);   // P x [gate | up]
     auto* dots = slots + static_cast<std::uint64_t>(P) * 2U * I;  // P x H
@@ -3508,7 +3507,9 @@ ExactKnownRows prepare_exact_known_rows(std::span<const ExecutionDispatchContext
     const auto tmp = stripe([](const PreparedMoeExperts& x) { return x.temporary; }, 4U);
     // Block-GEMV chain: the grouped chain needs the owner's serial scratch for one chunk (a full-T step always).
     if (!out.wave && (serial.base || prefill)) {
-        if (!serial.base || serial.base % 256U || serial.bytes < moe_exact_serial_scratch_bytes(count, config) ||
+        if (!serial.base || serial.base % moe_core::exact_grouped_workspace_alignment || !serial.chunk_rows ||
+            serial.chunk_rows > moe_core::exact_grouped_max_chunk_rows ||
+            serial.bytes < exact_grouped_workspace_bytes(std::min(count, serial.chunk_rows), config) ||
             serial.bytes > std::numeric_limits<std::uintptr_t>::max() - serial.base)
             throw std::invalid_argument("known-window exact routed rows serial scratch is missing or too small");
         out.serial = serial;
@@ -3571,8 +3572,8 @@ void exact_serial_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const 
     check_hip(hipGetLastError(), "known-window exact routed rows summary");
     if (x.serial.base) {
         auto* scratch = reinterpret_cast<void*>(x.serial.base);
-        for (std::uint32_t first = 0; first < active; first += moe_exact_serial_chunk_rows)
-            enqueue_exact_grouped_moe<std::uint16_t>(config, std::min(moe_exact_serial_chunk_rows, active - first),
+        for (std::uint32_t first = 0; first < active; first += x.serial.chunk_rows)
+            enqueue_exact_grouped_moe<std::uint16_t>(config, std::min(x.serial.chunk_rows, active - first),
                 exact_rows_from(x.hidden, first), exact_rows_from(x.routes, first), exact_rows_from(x.weights, first),
                 exact_rows_from(x.output, first), x.gate_kind, x.gate, x.up_kind, x.up, false, x.down_kind, x.down,
                 scratch, x.serial.bytes, stream, first == 0U);
@@ -3647,10 +3648,6 @@ void exact_known_rows_enqueue(const HipMoeExpertsLauncherConfig& config, const E
 }
 } // namespace
 
-std::uint64_t moe_exact_serial_scratch_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& config) {
-    if (!rows) throw std::invalid_argument("exact serial scratch needs at least one row");
-    return exact_grouped_workspace_bytes(std::min(rows, moe_exact_serial_chunk_rows), config);
-}
 // prompt_kquant_wmma (fast component kFastPrefillMoeKQuant, FAST opt-in, unqualified): the same admitted full-T rows on
 // the K-quant FP16 WMMA envelope (known_rows::enqueue_kquant_prompt). The union workspace gets the exact chain's
 // completion Summary of the last min(count, 8) rows; the envelope's row statuses fold into its status word, published
@@ -3959,7 +3956,7 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     auto* grouped_out = static_cast<std::uint16_t*>(upload(nullptr, out_bytes));
     check_hip(hipMemset(serial_out, 0x5a, out_bytes), "self-test poison"); check_hip(hipMemset(grouped_out, 0xa5, out_bytes), "self-test poison");
     auto* serial_ws = static_cast<float*>(upload(nullptr, (2U * I + H) * 4U + 4U));
-    const auto ws_bytes = moe_exact_serial_scratch_bytes(rows, c);  // one chunk, as the full-T prompt step
+    const auto ws_bytes = exact_grouped_workspace_bytes(std::min(rows, moe_core::exact_grouped_max_chunk_rows), c);  // one chunk, as the full-T prompt step
     void* grouped_ws = upload(nullptr, ws_bytes);
     hipEvent_t ev[3];
     for (auto& e : ev) check_hip(hipEventCreate(&e), "self-test event");
@@ -3992,9 +3989,9 @@ std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32
     }
     check_hip(hipGetLastError(), "self-test serial");
     check_hip(hipEventRecord(ev[1], nullptr), "self-test event");
-    // Grouped: chunk after chunk of moe_exact_serial_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
-    for (std::uint32_t first = 0; first < rows; first += moe_exact_serial_chunk_rows)
-        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_exact_serial_chunk_rows, rows - first),
+    // Grouped: chunk after chunk of moe_core::exact_grouped_max_chunk_rows rows in one chunk's scratch (exact_serial_rows_enqueue).
+    for (std::uint32_t first = 0; first < rows; first += moe_core::exact_grouped_max_chunk_rows)
+        enqueue_exact_grouped_moe<std::uint16_t>(c, std::min(moe_core::exact_grouped_max_chunk_rows, rows - first),
             {din + static_cast<std::size_t>(first) * H, H, 0}, {droute + static_cast<std::size_t>(first) * K, K, 1},
             {dweight + static_cast<std::size_t>(first) * K, K, 1}, {grouped_out + static_cast<std::size_t>(first) * H, H, 0},
             WeightKind::q4_k, dg, WeightKind::q4_k, du, false, down_kind, dd, grouped_ws, ws_bytes, nullptr, first == 0U);

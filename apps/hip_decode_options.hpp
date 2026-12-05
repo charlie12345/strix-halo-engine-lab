@@ -1639,9 +1639,10 @@ inline void validate_resolved_known_prefix_window(const Options& options) {
         return;
     }
     if (options.prompt_lookup) throw std::invalid_argument("known prefix and prompt lookup are separate request routes");
-    // Without any A8 / Q5_1 arithmetic the union is the exact profile (moe_exact_window_rows_profile): D1 is all it needs.
-    const bool exact_prefix_union = !options.q4k_a8g32_gate_up && !options.grouped_exact_q51_down &&
-        !options.q51_slot_parallel_down && options.deferred_moe_status;
+    // The exact block-GEMV union is explicit and uses the tiled owner's budgeted scratch.
+    const bool exact_prefix_union = options.prompt_grouped_moe && options.known_prefix_prefill_rows &&
+        !options.q4k_a8g32_gate_up && !options.grouped_exact_q51_down && !options.q51_slot_parallel_down &&
+        options.deferred_moe_status;
     if (options.known_prefix_expert_union && !exact_prefix_union && (!options.q4k_a8g32_gate_up ||
         !options.grouped_exact_q51_down || !options.q51_slot_parallel_down || !options.deferred_moe_status))
         throw std::invalid_argument("known-prefix expert union requires resolved A8/grouped Q5_1/slot-parallel/D1");
@@ -4462,7 +4463,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         const auto tier = lever_tier(options.product_profile.profile);
         const bool requested_wmma = options.prompt_moe_wmma_request;
         const bool tier_admits_wmma = qwen_lever::prompt_moe_wmma(requested_wmma, true, tier);
-        options.prompt_grouped_moe = options.prompt_rows_admitted && !a8 && !a8_down &&
+        options.prompt_grouped_moe = options.prompt_rows_admitted && !options.moe_wave_rows && !a8 && !a8_down &&
             options.prompt_grouped_moe_request.value_or(true);
         options.prompt_moe_wmma = tier_admits_wmma && options.prompt_grouped_moe;
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);

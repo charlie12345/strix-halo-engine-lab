@@ -1543,6 +1543,10 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
     auto no_union=owners; no_union.known_prefix_expert_union=false;
     const auto no_csr=qwen_prefill_external_memory(no_union,model);
     expect(!no_csr.csr_fixed && !no_csr.csr_variants,"non-union owner has no CSR allocation");
+    auto grouped=owners; grouped.prompt_grouped_moe=true;
+    const auto grouped_external=qwen_prefill_external_memory(grouped,model);
+    expect(!grouped_external.csr_fixed && !grouped_external.csr_variants && grouped_external.host==no_csr.host,
+        "exact grouped MoE lists are charged in the physical arena only");
     auto small_owners=owners; small_owners.known_prefix_prefill_rows=4096;
     expect(qwen_prefill_external_memory(small_owners,model).host<with_tails.host,
         "smaller T reduces actual owner storage");
@@ -4714,6 +4718,16 @@ int main(int argc, char** arguments) {
                     automatic_owner.primary_rows==automatic_prompt.primary_rows &&
                     automatic_owner.t16k_policy_source==automatic_prompt.t16k_policy_source,
                     "automatic T16384 threshold is one rule for both callers");
+            }
+            for (const bool grouped : {false, true}) {
+                Options cli, server;
+                cli.lever_capability_applied = server.lever_capability_applied = true;
+                cli.prompt_grouped_moe = server.prompt_grouped_moe = grouped;
+                (void)resolve_prompt_route(cli, Environment{}, capabilities, PromptRouteShape{1024U});
+                (void)resolve_prompt_route(server, Environment{}, capabilities, PromptRouteShape{1024U, true});
+                expect(cli.known_prefix_expert_union == grouped && server.known_prefix_expert_union == grouped &&
+                    numerical_profile_pair(cli) == numerical_profile_pair(server),
+                    "capability prompt routes use the same explicit grouped MoE policy and arithmetic");
             }
             // CLI sizes the primary tile for this prompt. A server sizes its owner for its capacity.
             for (const auto& [rows, tile] : std::array<std::pair<std::uint32_t, std::uint32_t>, 5>{{

@@ -763,8 +763,10 @@ if(BUILD_TESTING)
     add_executable(strix-moe-exact-grouped-order-tests tests/moe_exact_grouped_order_tests.cpp)
     target_include_directories(strix-moe-exact-grouped-order-tests PRIVATE include)
     target_compile_features(strix-moe-exact-grouped-order-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-moe-exact-grouped-order-tests PRIVATE strix_model_description)
     strix_target_warnings(strix-moe-exact-grouped-order-tests)
-    add_test(NAME strix-moe-exact-grouped-order-tests COMMAND strix-moe-exact-grouped-order-tests)
+    add_test(NAME strix-moe-exact-grouped-order-tests COMMAND strix-moe-exact-grouped-order-tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/models")
     set_tests_properties(strix-moe-exact-grouped-order-tests PROPERTIES LABELS "cpu;moe")
 
     add_executable(strix-exact-reduce-contract-tests tests/exact_reduce_contract_tests.cpp)

@@ -3860,7 +3860,8 @@ static int run_decode_entry(
                  options.known_window_router_rows || options.known_prefix_full_rows,
                  options.known_prefix_full_rows, options.known_prefix_full_rows, options.known_prefix_full_rows,
                  options.teacher_forced_score && !options.teacher_prompt_route,
-                 strix::decode_cli::compact_prompt_memory(options), true}));
+                 strix::decode_cli::compact_prompt_memory(options), true, 0U,
+                 true, options.prompt_grouped_moe}));
             // --mtp-copy-wide-rows N[,M]: each listed size's tail owner also verifies wide copy cycles, so it computes
             // every row's head (all-rows policy; its prompt blocks that need no logits still run without heads).
             for (const auto tail_rows : options.known_prefix_tail_rows) {
@@ -3874,7 +3875,8 @@ static int run_decode_entry(
                      options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
                      true, true, true, true, true,
                      // and its multi-row head (eight-row packs, the one-row head's leaf and reduction tree per row)
-                     wide_tail, strix::decode_cli::compact_prompt_memory(options), true})));
+                     wide_tail, strix::decode_cli::compact_prompt_memory(options), true, 0U,
+                     true, options.prompt_grouped_moe})));
             }
             if (compiled_prefill)
                 for (const auto wide_rows : options.mtp.copy_wide_rows)
@@ -3883,7 +3885,7 @@ static int run_decode_entry(
                         {wide_rows, true, true, true, options.known_prefix_expert_union,
                          strix::KnownWindowOutputPolicy::all_rows,
                          options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
-                         true, true, true, true, true, true})));
+                         true, true, true, true, true, true, true, false, 0U, true, options.prompt_grouped_moe})));
             known_prefix_plan = known_prefill_plan->tile8; // selection ledger, never a relabelled T forward
         } else {
             const bool full = options.known_prefix_full_rows;
@@ -4170,7 +4172,7 @@ static int run_decode_entry(
                 compiled_prefill ? *compiled_prefill : compiled, manifest, tensor_access,
                 {static_cast<std::uint32_t>(group_rows), true, true, true, options.known_prefix_expert_union,
                  options.known_prefix_output_policy, options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
-                 true, true, true, true, true, false, false}));
+                 true, true, true, true, true, false, false, false, 0U, true, options.prompt_grouped_moe}));
             struct GroupRetained { std::shared_ptr<const void> original, ple, source, plan; };
             const auto retained = std::make_shared<GroupRetained>(GroupRetained{experiment_owner, prefill_ple_owner, retained_ple_source,
                 known_group_plan});
@@ -6939,8 +6941,11 @@ static int run_decode_entry(
                 std::cout << "  \"known_prefix_tiled_prefill\":true,\n"
                     << "  \"known_prefix_tiled_prefill_qualification\":\"not_assessed\",\n"
                     << "  \"known_prefix_source_ledger_scope\":\"closed-eight-row-selection-not-per-T-execution\",\n"
-                    << "  \"known_prefix_prefill_workspace_reserved_bytes\":" << known_prefill_plan->arena.physical.total_bytes << ",\n"
-                    << "  \"qsa_score_ring_rows\":" << known_prefill_plan->qsa_score_ring_rows << ",\n"
+                    << "  \"known_prefix_prefill_workspace_reserved_bytes\":" << known_prefill_plan->arena.physical.total_bytes << ",\n";
+                if (known_prefill_plan->exact_grouped_moe.chunk_rows)
+                    std::cout << "  \"exact_grouped_moe_chunk_rows\":" << known_prefill_plan->exact_grouped_moe.chunk_rows << ",\n"
+                              << "  \"exact_grouped_moe_scratch_bytes\":" << known_prefill_plan->exact_grouped_moe.bytes << ",\n";
+                std::cout << "  \"qsa_score_ring_rows\":" << known_prefill_plan->qsa_score_ring_rows << ",\n"
                     << "  \"qsa_score_ring_workspace_bytes\":" << known_prefill_plan->qsa_score_ring_workspace_bytes << ",\n"
                     << "  \"known_prefix_prefill_metadata_payload_copies\":2,\n"
                     << "  \"known_prefix_prefill_metadata_payload_bytes\":" << known_prefill_plan->host_metadata_payload_bytes * 2U << ",\n"

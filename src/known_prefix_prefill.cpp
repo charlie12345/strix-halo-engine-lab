@@ -44,6 +44,18 @@ std::uint64_t multiply(std::uint64_t a,std::uint64_t b) {
     for(std::size_t i=0;i<rows.size()&&i<3U;++i) message+=(i?", ":" ")+rows[i].second+" "+std::to_string(rows[i].first);
     throw KnownPrefillBudgetExceeded(message);
 }
+moe_core::ExactGroupedWorkspace grouped_moe_workspace(const CompiledKnownPrefixPrefill& plan,
+    const CompiledSerialExecution& serial, const ExecutionArenaPlan& base) {
+    if (!plan.tile8.exact_grouped_moe || !known_window_has_exact_routed_union(plan.tile8, serial) ||
+        base.total_bytes > plan.workspace_budget_bytes) return {};
+    const auto& g = plan.tile8.geometry;
+    return moe_core::ExactGroupedGeometry{g.hidden, g.moe_intermediate, g.experts, g.top_k}.fit(
+        plan.logical_rows, plan.workspace_budget_bytes - base.total_bytes, base.alignment);
+}
+void extend_prefill_arena(ExecutionArenaPlan& arena, const moe_core::ExactGroupedWorkspace& grouped) {
+    arena.total_bytes = add(arena.total_bytes, grouped.bytes);
+    arena.naive_nonaliased_bytes = add(arena.naive_nonaliased_bytes, grouped.bytes);
+}
 void hash(std::uint64_t& h,std::uint64_t value) {
     for(unsigned shift=0;shift<64;shift+=8) {h^=(value>>shift)&255U;h*=1099511628211ULL;}
 }
@@ -70,6 +82,7 @@ std::pair<std::uint64_t,std::uint64_t> identities(const CompiledKnownPrefixPrefi
     if (plan.qsa_score_ring_rows) {
         hash(execution,plan.qsa_score_ring_rows);hash(execution,plan.qsa_score_ring_workspace_bytes);
     }
+    if (plan.exact_grouped_moe.chunk_rows) hash(execution,plan.exact_grouped_moe.chunk_rows);
     for(auto stride:plan.arena.row_stride) hash(execution,stride);
     // Row r's view is row 0's plus r strides (validate_compiled_known_prefix_prefill checks every row before any
     // block runs), so physical arena, strides, T and row 0 determine all T views. Hashing each of the T views
@@ -105,6 +118,7 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
     require(!request.lm_head_rows||request.output_policy==KnownWindowOutputPolicy::all_rows,
         "known prefill multi-row LM head requires the all-rows output policy");
     tile.lm_head_rows=request.lm_head_rows;
+    tile.exact_grouped_moe=request.exact_grouped_moe;
     // Preserve complete tile admission even when this T request omits heads.
     plan.tile8=compile_known_prefix_window(model,serial,manifest,access,tile);
     require(known_window_has_promoted_steps(plan.tile8),"known prefill requires an actual admitted multi-row projection entry");
@@ -141,6 +155,11 @@ CompiledKnownPrefixPrefill compile_known_prefix_prefill(const ModelContract& mod
     if(plan.arena.physical.total_bytes>request.workspace_budget_bytes)
         workspace_budget_exceeded(request,plan.arena,plan.arena.physical.total_bytes,plan.external_qsa_score_bytes,
             plan.terminal_logits_arena,"packed T-row arena");
+    plan.exact_grouped_moe=grouped_moe_workspace(plan,serial,plan.arena.physical);
+    if (plan.tile8.exact_grouped_moe && !plan.exact_grouped_moe.chunk_rows &&
+        known_window_has_exact_routed_union(plan.tile8,serial))
+        throw KnownPrefillBudgetExceeded("known prefill workspace budget leaves no room for one exact grouped MoE row");
+    extend_prefill_arena(plan.arena.physical,plan.exact_grouped_moe);
     for(std::uint32_t row=0;row<request.logical_rows;++row)
         if(known_window_produces_logits(request.output_policy,row,request.logical_rows)) plan.logit_row_indices.push_back(row);
     const auto [execution,numerical]=identities(plan);plan.prefill_execution_identity=execution;plan.prefill_kernel_plan_identity=numerical;
@@ -170,6 +189,11 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         plan.compact_qsa_output_savings % serial.arena.alignment == 0), "compact QSA output admission differs");
     const auto expected=build_known_prefill_arena(serial.arena,serial.arena.alignment,plan.logical_rows,
         plan.external_qsa_score_bytes,plan.terminal_logits_arena,false,plan.compact_qsa_output_savings);
+    require(plan.exact_grouped_moe==grouped_moe_workspace(plan,serial,expected.physical) &&
+        (!plan.tile8.exact_grouped_moe || plan.exact_grouped_moe.chunk_rows ||
+         !known_window_has_exact_routed_union(plan.tile8,serial)), "known prefill grouped MoE workspace differs");
+    auto physical=expected.physical;
+    extend_prefill_arena(physical,plan.exact_grouped_moe);
     const auto same=[](const ExecutionArenaPlan& a,const ExecutionArenaPlan& b) {
         if(a.alignment!=b.alignment || a.total_bytes!=b.total_bytes || a.naive_nonaliased_bytes!=b.naive_nonaliased_bytes ||
             a.allocations.size()!=b.allocations.size()) return false;
@@ -179,7 +203,7 @@ void validate_compiled_known_prefix_prefill(const CompiledKnownPrefixPrefill& pl
         }
         return true;
     };
-    require(same(plan.arena.physical,expected.physical) && plan.arena.row_stride==expected.row_stride &&
+    require(same(plan.arena.physical,physical) && plan.arena.row_stride==expected.row_stride &&
         plan.arena.row_view.size()==plan.logical_rows,"known prefill physical arena or stripe differs");
     auto view=expected.physical;
     std::vector<std::uint64_t> row_bytes;

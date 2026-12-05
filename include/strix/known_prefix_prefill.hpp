@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/compiled_speculative_verify.hpp"
+#include "strix/moe/exact_grouped_workspace.hpp"
 #include "strix/speculative_verify_runtime.hpp"
 #include <stdexcept>
 
@@ -32,11 +33,13 @@ struct KnownPrefillRequest {
     std::uint32_t qsa_score_ring_rows=0;
     // Owner may preserve the complete legacy stage-image ABI.
     bool compact_stage_images=true;
+    bool exact_grouped_moe=false;
 };
 struct CompiledKnownPrefixPrefill {
     std::uint32_t logical_rows=0;
     std::uint64_t prefill_execution_identity=0,prefill_kernel_plan_identity=0;
     KnownWindowArena arena;
+    moe_core::ExactGroupedWorkspace exact_grouped_moe; // aligned suffix of the physical arena
     std::uint64_t external_qsa_score_bytes=0,qsa_score_ring_workspace_bytes=0;
     std::uint32_t qsa_score_ring_rows=0;
     bool terminal_logits_arena=false;

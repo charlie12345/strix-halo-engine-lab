@@ -71,7 +71,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
              options.teacher_prompt_route ? KnownWindowOutputPolicy::all_rows : KnownWindowOutputPolicy::terminal_row,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_workspace_budget,
              options.rotary.mode() == RotaryMode::yarn ? UINT64_MAX : options.known_prefill_metadata_budget / 2U,
-             true,true,true,true,true,false,compact_prompt_memory(options),true,score_ring_rows});
+             true,true,true,true,true,false,compact_prompt_memory(options),true,score_ring_rows,
+             true,options.prompt_grouped_moe && options.known_prefix_expert_union});
     };
     const auto plan = make_plan(options.known_prefix_prefill_rows);
     const auto add = prefill_checked_add;
@@ -216,6 +217,10 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         {"prefill_metadata_bytes",plan.host_metadata_payload_bytes},
         {"qsa_decode_pool_bytes",decode_pool},
         {"qsa_decode_pool_key_bytes",qsa_decode_pool_key_bytes(options, gsq)}});
+    if (plan.exact_grouped_moe.chunk_rows) {
+        result.organization.emplace("exact_grouped_moe_chunk_rows", plan.exact_grouped_moe.chunk_rows);
+        result.organization.emplace("exact_grouped_moe_scratch_bytes", plan.exact_grouped_moe.bytes);
+    }
     if(plan.compact_qsa_output_savings) result.organization.emplace("compact_qsa_output_savings_per_row",plan.compact_qsa_output_savings);
     if(plan.terminal_logits_arena) result.organization.emplace("terminal_logits_arena",1U);
     if(plan.qsa_score_ring_workspace_bytes) {

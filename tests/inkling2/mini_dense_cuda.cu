@@ -216,10 +216,14 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
 // The wide rows kernel shares each split activation fragment between two output tiles of one projection when every
 // projection of the group holds an even tile count. A third projection of one tile keeps the whole group on one tile per
 // CTA: the shared projections must be bitwise equal to that single-tile launch (rows on both sides of 48, both epilogues,
-// signed zero, subnormal and large activations, canaries past every output).
+// signed zero, subnormal and large activations, canaries past every output). Pairs apply only past one resident wave of
+// the single tile kernel (at most 2 CTAs per SM), so the first projection holds 4 tiles per SM.
 bool check_wide_tile_pair_bits(unsigned rows) {
     constexpr unsigned width = mini::kHiddenWidth;
-    constexpr std::array<unsigned, 3> outs{64U, 32U, 16U};
+    int device = 0, sms = 0;
+    require(cudaGetDevice(&device));
+    require(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    const std::array<unsigned, 3> outs{64U * static_cast<unsigned>(sms), 32U, 16U};
     std::uint32_t seed = 0x2468ACE1U ^ rows;
     const auto next = [&] {
         seed = 1664525U * seed + 1013904223U;

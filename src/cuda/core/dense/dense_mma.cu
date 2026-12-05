@@ -6,6 +6,7 @@
 // running sum as tot = tot + fl(d * part), blocks ascending per warp. Thread-level k permutation: thread q of a quad owns 8
 // consecutive k of the 32-block (same permutation for A and B, so the sum is unchanged).
 #include <algorithm>
+#include <atomic>
 #include "strix/device/decode_geometry.hpp"
 #include "dense_mma.hpp"
 #include "rows_bf16_narrow.cuh"
@@ -497,11 +498,40 @@ cudaError_t launch_bf16_k_chains(const MmaGroupArgs& args, unsigned row_count, u
 // Two tiles per CTA read and split the activation once for both, when every projection holds an even tile count (a CTA
 // never spans two projections). Bits are unchanged: each output keeps its warp, block and term order. Fewer row groups
 // keep one tile: their activation share is smaller and the second accumulator set would cut their resident CTAs.
+// The pair kernel holds 1 CTA per SM against 2 for the single tile kernel and halves the grid. A grid that is already
+// resident in one wave (every projection group of the attention prologue and the dense inputs) would lose half its SMs
+// and run twice the serial work per CTA, so pairs apply only when the single tile grid exceeds one resident wave.
+// Cached per device for each single tile instantiation (its own static).
+template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16>
+std::uint32_t resident_ctas() {
+    constexpr int kDevices = 16;
+    static std::atomic<std::uint32_t> cache[kDevices];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kDevices) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    std::uint32_t v = cache[dev].load(std::memory_order_relaxed);
+    if (v != 0) return v;
+    int sms = 0, per_sm = 0;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, mma_kernel<F, NT, TERMS, FUSED, RoundBf16>, 256, 0) !=
+            cudaSuccess || sms <= 0 || per_sm <= 0) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    v = static_cast<std::uint32_t>(sms) * static_cast<std::uint32_t>(per_sm);
+    cache[dev].store(v, std::memory_order_relaxed);
+    return v;
+}
+
 template <WeightFormat F, int NT, int TERMS, bool FUSED, bool RoundBf16 = false>
 cudaError_t go(const MmaCall& c, const MmaArgs& ma, std::uint32_t tiles, cudaStream_t s) {
     if constexpr (F == WeightFormat::bf16 && !FUSED && NT == 8) {
         constexpr std::uint32_t kPair = 2;
-        if (std::all_of(ma.tile_end, ma.tile_end + kMmaMaxMulti, [](std::uint32_t end) { return end % kPair == 0; })) {
+        const std::uint32_t wave = resident_ctas<F, NT, TERMS, FUSED, RoundBf16>();
+        if (wave != 0 && tiles > wave &&
+            std::all_of(ma.tile_end, ma.tile_end + kMmaMaxMulti, [](std::uint32_t end) { return end % kPair == 0; })) {
             const device::LaunchGeometry geometry = device::decode_geometry::dense_mma(tiles / kPair);
             return launch_pdl(mma_kernel<F, NT, TERMS, FUSED, RoundBf16, kPair>, geometry.grid<dim3>(), geometry.block<dim3>(), s,
                               ma, c.w1, c.x, c.residual, c.in, c.rows);

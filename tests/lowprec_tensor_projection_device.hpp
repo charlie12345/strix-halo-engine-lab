@@ -213,7 +213,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         return width_banded && rows <= lp::kTensorW8A16MaxRows ? 1U : 0U;
     };
     std::array<std::vector<float>, 2U> references;
-    for (const auto rows : {64U, 16U, 1U, 32U, 8U, 32U, 64U, 1U}) {
+    // Register-B serves every height in chunks of 64: a 65-row call must replay the same row bits (a served round's
+    // height depends on request timing, so a height-dependent operand makes two identical runs differ).
+    std::vector<unsigned> replay_rows{64U, 16U, 1U, 32U, 8U, 32U, 64U, 1U};
+    if (register_b && m >= 65U) replay_rows.insert(replay_rows.begin(), 65U);  // the reference holds all 65 rows
+    for (const auto rows : replay_rows) {
         gpu::check(image->project(x.data(), rows, y.data(), pitch, lp::TensorEpilogue::raw, work, stream),
                    "run attention projection width replay");
         gpu::copy(output.data(), y.data(), std::size_t{rows} * pitch * sizeof(float), gpu::device_to_host, stream);

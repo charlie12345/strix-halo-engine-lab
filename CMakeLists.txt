@@ -5292,6 +5292,12 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             add_test(NAME strix-hip-${_lp_case}-tests COMMAND strix-hip-${_lp_case}-tests)
             set_tests_properties(strix-hip-${_lp_case}-tests PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu;lowprec;exactness")
         endforeach()
+        # TURBO register-B W6 arm: row bits replay across heights 1..65 (determinism of served rounds).
+        if(TARGET strix-hip-lowprec-tests)
+            add_test(NAME strix-hip-lowprec-register-b-tests COMMAND strix-hip-lowprec-tests --w6-register-b)
+            set_tests_properties(strix-hip-lowprec-register-b-tests PROPERTIES SKIP_RETURN_CODE 77
+                ENVIRONMENT "STRIX_W6_REGISTER_B=1" LABELS "gpu;lowprec")
+        endif()
         # Keys-trait flash policy on the shared sparse flash core (FAST): layout bits vs the latent policy, window + pooled
         # rows vs FP64 with the sink; `bench`: 2048-token throughput.
         add_executable(strix-hip-attn-core-sparse-keys-tests tests/hip_attn_core_sparse_keys_tests.hip)

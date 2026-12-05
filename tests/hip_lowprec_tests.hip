@@ -342,6 +342,16 @@ int main(int argc, char** argv) try {
             strix::test::projection_bench(argv[2], stream.handle);
             return 0;
         }
+        if (mode == "--w6-register-b") {
+            // TURBO register-B arm (ctest sets STRIX_W6_REGISTER_B=1): value contract and row-bit replay across
+            // heights 1..65 and repeated calls (served-round height must not change a row's bits).
+            if (!register_b_arm()) throw std::runtime_error("--w6-register-b needs STRIX_W6_REGISTER_B=1");
+            for (const unsigned k : {1152U, 2304U})
+                strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
+                                                       lp::TensorSchedule::w6_tiled_attention, k);
+            std::cout << "TENSOR_PROJECTION W6 REGISTER-B HEIGHT REPLAY HIP PASS\n";
+            return 0;
+        }
         if (mode == "--w6-layout-identity") {
             w6_schedule_identity(stream.handle);
             return 0;

@@ -397,12 +397,12 @@ struct Fixture {
         }
     }
 
-    // --stamp-chain: phase stamps (wall_clock64, 100 MHz) of the fused router + selection + plan launch at the decode
+    // --stamp-chain: phase stamps (wall_clock64 at hipDeviceAttributeWallClockRate) of the fused router + selection + plan launch at the decode
     // shape (K 2304, 128 experts, top-8, rows 1): launch start (first CTA), projection end (last CTA), last-arrival
     // acquire, selection stored, plan done. Medians over back-to-back launches, per projection policy. Timing only.
     template <class Inner>
     struct StampAfter : Inner {
-        unsigned long long* t;  // this launch's [blocks][5]
+        unsigned long long* t;  // this launch's [blocks][7]: phases 0..4 and the selection sub-stamps 5, 6
         __device__ void put(unsigned phase) const {
             __builtin_amdgcn_s_waitcnt(0);
             if (threadIdx.x == 0U)
@@ -475,6 +475,9 @@ struct Fixture {
         }
         float ms = 0.0F;
         check(hipEventElapsedTime(&ms, e0, e1), "event elapsed");
+        int clock_khz = 0;
+        check(hipDeviceGetAttribute(&clock_khz, hipDeviceAttributeWallClockRate, 0), "wall clock rate");
+        const double ticks_per_us = clock_khz / 1000.0;
         const auto t = stamps.download(stamps.span().size());
         std::vector<double> ph[9];
         for (unsigned l = 0U; l < launches; ++l) {
@@ -488,10 +491,10 @@ struct Fixture {
             }
             require(last < blocks, "stamp chain last arrival", 1U, l);
             const auto* z = s + last * 7U;
-            const auto us = [](unsigned long long a, unsigned long long b) { return (double(b) - double(a)) / 100.0; };
+            const auto us = [&](unsigned long long a, unsigned long long b) { return (double(b) - double(a)) / ticks_per_us; };
             ph[0].push_back(us(t0, p_end));      // projection span: first CTA start -> last CTA projection end
             ph[1].push_back(us(z[1], z[2]));      // last CTA: its projection end -> acquire (arrival atomic)
-            ph[2].push_back(us(z[2], z[3]));      // selection (one wave)
+            ph[2].push_back(us(z[2], z[3]));      // selection (route_rank_body, 4 waves)
             ph[3].push_back(us(z[3], z[4]));      // plan (one CTA)
             ph[4].push_back(us(t0, z[4]));        // launch span
             ph[5].push_back(us(z[0], z[1]));      // last CTA's own projection

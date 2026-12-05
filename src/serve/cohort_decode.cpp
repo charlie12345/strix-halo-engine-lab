@@ -448,6 +448,10 @@ void CohortBackend::prefill_group(std::span<const CohortPrompt> members) {
     for (const auto& m : members) prefill(m.lane, m.tokens, m.first);
 }
 
+void CohortBackend::prefill_packed_prompts(std::span<const CohortPrompt>) {
+    throw std::logic_error("cohort backend: no packed prompt pass");
+}
+
 void CohortBackend::verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                         std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) {
     if (phase_program().enabled) {
@@ -1132,6 +1136,8 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
         envcfg::flag("STRIX_SERVE_RESIDENT_DRAFT_OVER_LOOKUP", true, EnvFlagMatch::exact);
     config_.device_greedy_prefix = envcfg::flag("STRIX_SERVE_DEVICE_GREEDY_PREFIX",
         config_.device_greedy_prefix || backend_.prefers_device_greedy_prefix());
+    config_.pack_prompt_chunks = envcfg::flag("STRIX_SERVE_PACK_PROMPT_CHUNKS", config_.pack_prompt_chunks,
+                                             EnvFlagMatch::exact);
     const bool live_weights = backend_.live_decode_weight_routes();
     const bool stable_prompt_kv = backend_.supports_decode_independent_prompt_kv();
     if (!config_.lane_home && envcfg::flag("STRIX_SERVE_KV_PREEMPTION", true, EnvFlagMatch::exact)) {
@@ -3207,10 +3213,59 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     std::uint64_t head_eligible_rows = 0U;
     const char* prefill_reason = decode_due ? "decode-due" : "no-prompt";
     auto& group = round.group;
+    auto& members = round.members;
     group.clear();
+    members.clear();
     bool burst_tail = false;
     bool burst_pass = false;  // this step's group is a one-pass burst (CohortConfig::burst_one_pass)
-    if (!plan.prompt.empty() && grouping) {
+    bool packed_chunks = false;
+    if (config_.pack_prompt_chunks && !lane_decoding && !plan.prompt.empty() && !windows_waiting &&
+        config_.lane_home == nullptr && !backend_.live_decode_weight_routes() && !startup_trial) {
+        const auto physical = capacity.single_pass();
+        const auto policy = config_.prompt_group.widened_for_burst(physical);
+        auto room = std::min<std::uint64_t>({physical.rows, policy.max_rows, prompt_room});
+        const auto slots = std::min(physical.members, std::uint64_t{policy.max_members});
+        const auto offer = [&](std::uint32_t slot) {
+            Lane& l = *lanes_[slot];
+            if (!l.whole || l.sampler || l.request.selection || l.pass_selects || l.prompt_start != 0U ||
+                l.needs_prefix_checkpoint()) return false;
+            // Pick the same next piece as standalone prefill; room decides admission, never its boundary.
+            const bool fixed = phase_programs && mixed_prompt_eligible(l);
+            if (!fixed && (l.riding || l.prompt_read < l.region_end)) return false;
+            const auto rows = fixed ? phase_piece(l)
+                : prompt_slice_rows(full_slice, full_slice, l.prompt_left(), backend_.prompt_tail_rows());
+            if (rows == 0U || rows > room || rows > physical.member_rows ||
+                (policy.explicit_short_rows && rows >= policy.short_rows) ||
+                (!fixed && backend_.prompt_call_chunk(rows) != rows)) return false;
+            members.push_back({slot, std::span(l.request.prompt).subspan(static_cast<std::size_t>(l.prompt_read),
+                                                                       static_cast<std::size_t>(rows)),
+                               l.prompt_read == 0U, l.result.weight_extent, rows == l.prompt_left(),
+                               l.request.prompt.size()});
+            room -= rows;
+            return true;
+        };
+        const auto head = plan.prompt.front().lane;
+        if (slots >= 2U && offer(head)) {
+            auto& others = round.others;
+            others.clear();
+            for (const auto& entry : step_lanes)
+                if (entry.prompt && entry.lane != head && in_burst(*lanes_[entry.lane])) others.push_back(entry.lane);
+            std::ranges::sort(others, {}, [&](std::uint32_t slot) { return lanes_[slot]->order; });
+            for (const auto slot : others)
+                if (members.size() >= slots || !offer(slot)) break;
+            if (members.size() > 1U) {
+                const auto count = backend_.packable_prompt_prefix(members);
+                if (count > members.size()) throw std::logic_error("cohort decoder: invalid packed prompt prefix");
+                if (count >= 2U) {
+                    members.resize(count);
+                    for (const auto& member : members) group.push_back(member.lane);
+                    packed_chunks = true;
+                }
+            }
+        }
+        if (!packed_chunks) members.clear();
+    }
+    if (!packed_chunks && !plan.prompt.empty() && grouping) {
         const std::uint32_t head = plan.prompt.front().lane;
         Lane& h = *lanes_[head];
         const auto whole_piece = [&](Lane& lane) {
@@ -3338,17 +3393,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         fail_lanes(failed, std::string("prefill: ") + ex.what(), retryable_failure(ex));
     };
     if (group.size() > 1) {
-        prefill_reason = rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena" : burst_pass ? "burst-one-pass"
-                                                                                                    : "group-slice";
-        auto& members = round.members;
-        members.clear();
-        for (const auto i : group) {
-            const Lane& m = *lanes_[static_cast<std::size_t>(i)];
-            members.push_back({static_cast<std::uint32_t>(i),
-                               std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
-                               m.result.weight_extent});
-            prompt_rows += m.prompt_left();
+        prefill_reason = packed_chunks ? "packed-chunks" : rolling_cold ? "rolling-cold" : rolling_wide ? "backlog-arena"
+                                              : burst_pass ? "burst-one-pass" : "group-slice";
+        if (!packed_chunks) {
+            for (const auto i : group) {
+                const Lane& m = *lanes_[static_cast<std::size_t>(i)];
+                members.push_back({static_cast<std::uint32_t>(i),
+                                   std::span<const std::uint32_t>(m.request.prompt.data(), m.prompt_left()), true,
+                                   m.result.weight_extent});
+            }
         }
+        for (const auto& member : members) prompt_rows += member.tokens.size();
         // The lever's activity receipt: one line per cold burst (one per idle -> busy transition).
         if (burst_pass)
             std::fprintf(stderr, "strix-burst-one-pass/v1 dispatch members=%zu rows=%llu waiting=%zu\n", group.size(),
@@ -3360,7 +3415,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         prompt_rows = 0;
         const double t0 = now_ms();
         try {
-            backend_.prefill_group(members);
+            if (packed_chunks) backend_.prefill_packed_prompts(members);
+            else backend_.prefill_group(members);
         } catch (const std::exception& ex) {
             if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) {
                 cleanup_keeping_contract_error([&] { fail_prompt(std::span<const std::uint64_t>(group), ex); });
@@ -3387,21 +3443,22 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         ++prefill_passes_;
         ++prompt_groups_;
         grouped_prompts_ += group.size();
-        for (const auto i : group) {
-            Lane& m = *lanes_[static_cast<std::size_t>(i)];
-            const std::uint64_t rows = m.prompt_left();
+        for (const auto& member : members) {
+            Lane& m = *lanes_[member.lane];
+            const std::uint64_t rows = member.tokens.size();
             if (kv_replay_ != KvReplay::none) m.prompt_replay.push_back({static_cast<std::size_t>(rows),
-                {m.request.prompt.size(), m.result.weight_extent, true}});
+                {m.request.prompt.size(), m.result.weight_extent, member.final}});
             prompt_rows += rows;
             prefill_rows_ += rows;
             timeline("prefill", m, rows, t0, prompt_ms);
             m.prompt_read += rows;
             m.position += rows;
             if (m.request.prefilled) m.request.prefilled(m.prompt_read);
-            home_boundary(static_cast<std::size_t>(i));
-            share_boundary(static_cast<std::size_t>(i));  // a group pass reads past any shared boundary
+            home_boundary(member.lane);
+            share_boundary(member.lane);
         }
-        for (const auto i : group) emit_first(static_cast<std::uint32_t>(i));
+        for (const auto& member : members)
+            if (member.final) emit_first(member.lane);
     }
     if (group.size() <= 1U && !plan.prompt.empty()) {
         Lane& l = *lanes_[plan.prompt.front().lane];

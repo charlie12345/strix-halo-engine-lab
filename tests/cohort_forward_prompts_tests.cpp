@@ -70,6 +70,22 @@ public:
 
     ForwardPromptRows forward_prompt_rows() const override { return limits_; }
     PromptPieceRule prompt_piece_rule() const override { return pieces; }
+    PrefillGroupCapacity prompt_group_capacity() const override { return packed_capacity; }
+    std::size_t packable_prompt_prefix(std::span<const CohortPrompt> members) const override {
+        return packs_prompts ? members.size() : 0U;
+    }
+    void prefill_packed_prompts(std::span<const CohortPrompt> members) override {
+        check(members.size() > 1U && members.size() <= packed_capacity.max_members_per_pass, "packed member budget");
+        std::size_t rows = 0U;
+        for (const auto& member : members) {
+            append(member.lane, member.tokens, member.first);
+            rows += member.tokens.size();
+        }
+        check(rows <= packed_capacity.max_rows_per_pass, "packed physical row budget");
+        if (reject_forward) throw std::runtime_error("injected packed prefill failure");
+        ++packed_passes;
+        packed_rows += rows;
+    }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         check(window_.empty(), "prefill with an open window");
         append(lane, tokens, first);
@@ -165,6 +181,9 @@ public:
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
     bool reject_forward = false, offer_drafts = false, reject_phase_verify = false;
+    bool packs_prompts = false;
+    PrefillGroupCapacity packed_capacity{};
+    std::size_t packed_passes = 0U, packed_rows = 0U;
     PromptPieceRule pieces{};
     std::size_t last_mixed_verify_rows = 0, last_mixed_decode_lanes = 0;
     std::size_t max_members = 0, max_mixed_rows = 0;
@@ -595,6 +614,58 @@ void phase_program_fixed_pieces() {
           "cold admission, anchor width and neighbour budget do not change per-prompt cuts");
     check(ample.first == std::vector<std::uint64_t>{96U, 145U} &&
           ample.second == std::vector<std::uint64_t>{64U, 112U}, "cuts stay 32-aligned and avoid a 16-row tail");
+}
+
+void cold_prompt_packing() {
+    const auto run = [](bool enabled, bool supported, std::uint32_t budget, bool fail = false) {
+        MixBackend be(8U, 8U, {}, true);
+        be.packs_prompts = supported;
+        be.packed_capacity = {.members = 8U, .rows = 256U, .member_rows = 32U,
+                              .max_rows_per_pass = 128U, .max_members_per_pass = 4U};
+        CohortConfig cfg;
+        cfg.pack_prompt_chunks = enabled;
+        cfg.forward_prompts = false;
+        cfg.prompt_slice = 32U;
+        cfg.max_num_batched_tokens = budget;
+        CohortDecoder dec(be, cfg);
+        std::array<std::vector<std::uint64_t>, 8> cuts;
+        std::vector<CohortRequest> requests;
+        for (std::uint32_t i = 0; i < cuts.size(); ++i) {
+            auto req = request(i, 70U + i, 5U, i + 1U);
+            req.prefilled = [&, i](std::uint64_t rows) { cuts[i].push_back(rows); };
+            requests.push_back(req);
+            dec.submit(std::move(req));
+        }
+        be.reject_forward = fail;
+        dec.step();
+        if (fail) {
+            const auto failed = dec.take_finished();
+            check(failed.size() == 3U && std::ranges::all_of(failed, [](const auto& r) {
+                return !r.error.empty() && r.ids.empty();
+            }), "packed failure retires only the participants before publishing IDs");
+            check(std::ranges::all_of(cuts, [](const auto& c) { return c.empty(); }), "failed rows are unpublished");
+            for (const auto& r : failed) dec.submit(requests.at(r.id));
+            be.reject_forward = false;
+        } else if (enabled && supported && budget >= 64U) {
+            const auto expected = std::min(budget / 32U, 4U);
+            check(be.packed_passes == 1U && be.packed_rows == expected * 32U && dec.prompt_groups() == 1U &&
+                  dec.grouped_prompts() == expected, "one cold pass uses the tighter row cap and publishes its receipt");
+            check(static_cast<std::size_t>(std::ranges::count_if(cuts, [](const auto& c) { return !c.empty(); })) == expected,
+                  "only packed lanes advance, with no first token yet");
+        } else {
+            check(be.packed_passes == 0U && dec.prefill_rows() == 32U, "single-piece fallback keeps making progress");
+        }
+        dec.run();
+        const auto results = dec.take_finished();
+        check(results.size() == requests.size(), "every concurrent request drains");
+        for (const auto& result : results)
+            check(result.error.empty() && result.ids == solo(requests.at(result.id)), "packed IDs equal solo");
+        return cuts;
+    };
+    const auto solo_cuts = run(false, true, 96U);
+    check(solo_cuts == run(true, true, 96U) && solo_cuts == run(true, true, 256U) &&
+          solo_cuts == run(true, false, 96U) && solo_cuts == run(true, true, 48U) &&
+          solo_cuts == run(true, true, 96U, true), "budget, support and retry preserve the solo piece boundaries");
 }
 
 void chunked_sampled_identity() {
@@ -1134,6 +1205,7 @@ int main() {
         for (const bool on : {true, false}) phase_program_staggered(kind, on);
     phase_program_identity_helper();
     co_forward_switch();
+    cold_prompt_packing();
     for (bool whole : {false, true}) {
         pressure_recomputes_committed_rows(whole);
         pressure_recomputes_committed_rows(whole, true);

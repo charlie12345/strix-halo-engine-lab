@@ -570,6 +570,10 @@ public:
         return prompt_route_class(rows);
     }
     virtual void prefill_group(std::span<const CohortPrompt> members);
+    // Length of the leading group that can use one physical packed prefill pass. A return below two
+    // declines packing. Each piece must have the state and terminal scores of its scoped solo prefill.
+    [[nodiscard]] virtual std::size_t packable_prompt_prefix(std::span<const CohortPrompt>) const { return 0U; }
+    virtual void prefill_packed_prompts(std::span<const CohortPrompt> members);
     // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
     // their own). verify_with_prompts runs both phases in one scheduler step and appends each member's tokens as
     // prefill(lane, tokens, first) would, plus verify(groups, tokens, top) (groups may be empty: a forward of prompt
@@ -991,6 +995,8 @@ struct CohortConfig {
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
     // decoding lane's verify rows) instead of passes of their own. A backend with no limits keeps its own passes.
     bool forward_prompts = true;
+    // Pack concurrent cold prefill pieces into a certified single pass (STRIX_SERVE_PACK_PROMPT_CHUNKS=0/1).
+    bool pack_prompt_chunks = false;
     // Off restores the previous prompt-first row grants and ignores the optional limits.
     bool unified_token_budget = true;
     // Zero lets the backend's admitted capacity set that limit.

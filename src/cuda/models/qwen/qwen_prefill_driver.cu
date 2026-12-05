@@ -1597,7 +1597,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
 #if STRIX_QWEN_EXP_SHAPE != 0
     {   // A described shape's build (cmake STRIX_QWEN_CUDA_SHAPES): opt-in admission + one startup receipt line.
         namespace qx = ::strix::cuda::qwen_exp;
-        if (!::strix::described_model_admitted(qx::kShape.name, std::getenv(::strix::kDescribedModelsSwitch)))
+        if (!::strix::described_model_admitted(qx::kShape.name, ::strix::envcfg::lookup_unrecorded(::strix::kDescribedModelsSwitch)))
             throw std::runtime_error("CUDA Qwen exp build " + std::string(qx::kShape.name) +
                 " is unqualified: opt in with " + ::strix::kDescribedModelsSwitch + "=" + std::string(qx::kShape.name));
         std::fprintf(stderr, "qwen cuda shape: %.*s arch %.*s hidden %u layers %u (gdn %u qsa %u) heads %u/%u gdn v %u "

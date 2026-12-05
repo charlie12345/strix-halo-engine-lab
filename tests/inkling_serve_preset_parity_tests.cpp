@@ -320,7 +320,8 @@ int main() {
     unsetenv("STRIX_INK_KV_PAGED");
     // turbo-wide all-low-bit members through the option stage, the command line's and the server's call shape (the
     // launcher's --kv request and the dispatcher's preset_gate): SP4 head (one format per role: W6 tiled attention keeps
-    // the attention roles) + NVFP4 experts bound, --kv fp8 from the preset unless --kv was given (explicit wins);
+    // the attention roles) + NVFP4 experts bound, no preset K/V word (the shared resolver keeps native BF16: compact KV is
+    // a capacity lever on this row); an explicit --kv wins;
     // preset_gate stays false (the preset binds no gate arm; an explicit gate arm keeps its own admission).
     {
         struct LowBit {
@@ -352,12 +353,11 @@ int main() {
         const Env lowbit{{"STRIX_SERVE_PRESET", "turbo-wide"}};
         const auto c = run(lowbit, std::nullopt), s = run(lowbit, std::nullopt);
         check(c == s, "turbo-wide low-bit CLI = server");
-        check(!c.refused && !c.preset_gate && c.kv == kvp::Precision::fp8 &&
-                  c.kv_spelling == "STRIX_SERVE_PRESET=turbo-wide" &&
+        check(!c.refused && !c.preset_gate && !c.kv.has_value() && c.kv_spelling.empty() &&
                   c.receipt.find(" STRIX_INK_LOWBIT_HEAD=sp4t(preset)") != std::string::npos &&
                   c.receipt.find(" STRIX_MOE_EXPERTS_NVFP4=optimal21(preset)") != std::string::npos &&
-                  c.receipt.find(" kv=fp8(preset)") != std::string::npos,
-              "turbo-wide binds SP4 head, NVFP4 experts and fp8 K/V: " + c.receipt);
+                  c.receipt.find(" kv=") == std::string::npos,
+              "turbo-wide binds SP4 head and NVFP4 experts, no K/V word: " + c.receipt);
         const auto ce = run(lowbit, std::string("bf16")), se = run(lowbit, std::string("bf16"));
         check(ce == se && ce.kv == kvp::Precision::bf16 && ce.kv_spelling == "--kv" &&
                   ce.receipt.find(" kv=bf16(explicit)") != std::string::npos,

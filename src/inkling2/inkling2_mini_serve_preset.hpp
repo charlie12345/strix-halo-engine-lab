@@ -76,8 +76,11 @@ inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).
 inline constexpr std::string_view kPresetGateArm = "sp4t-attn-gate";
-// The preset's KV word (an explicit --kv wins).
-inline constexpr std::string_view kTurboWideKv = "fp8";
+// The preset's KV word: none. The shared resolver (session::kv_form_matrix::resolve) keeps native BF16 on this row,
+// because compact KV is a capacity lever there (capacity_only: it pays only under resident memory pressure). A preset
+// word "fp8" would bypass that rule as an explicit request, and at 4K C8 on gfx1151 the FP8 arm measured slower than
+// native (same binary, --kv native vs fp8). An explicit --kv still selects any admitted form.
+inline constexpr std::string_view kTurboWideKv = {};
 
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
 inline constexpr std::array<std::string_view, 2> kTurboWidePending{{

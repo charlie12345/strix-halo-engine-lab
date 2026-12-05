@@ -423,6 +423,7 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
 }};
 
 inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "

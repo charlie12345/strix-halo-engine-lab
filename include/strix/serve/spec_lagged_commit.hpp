@@ -28,6 +28,7 @@ inline bool spec_lagged_commit_enabled() {
 }
 
 enum class LagBlock : unsigned { none, lag_bound, stop_window, max_tokens, membership, error, uncovered, band_edge };
+inline constexpr unsigned kLagBlockCount = static_cast<unsigned>(LagBlock::band_edge) + 1U;
 
 [[nodiscard]] constexpr const char* lag_block_name(LagBlock block) noexcept {
     switch (block) {

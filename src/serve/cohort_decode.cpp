@@ -2551,6 +2551,7 @@ void CohortDecoder::flush_lagged_round(std::uint64_t external_queued) {
     view.covered = backend_.lags_resident_greedy() && !config_.lane_speculation.enabled;
     view.membership_changes = !waiting_.empty() || external_queued != 0U;
     view.rollback = backend_.aborts_verify_lanes();
+    view.plan_by_band = backend_.plans_by_context_band();
     std::size_t members = 0U;
     for (const auto& group : r.groups) {
         const Lane* l = lagged_lane(group);
@@ -2567,6 +2568,8 @@ void CohortDecoder::flush_lagged_round(std::uint64_t external_queued) {
                                                   max_positions > at ? max_positions - at : 0U);
         view.min_tokens_left = std::min(view.min_tokens_left, static_cast<unsigned>(std::min<std::uint64_t>(left, ~0U)));
         view.window_rows = std::max(view.window_rows, backend_.max_window(group.lane));
+        view.plan_last_key = std::max(view.plan_last_key,
+                                      static_cast<unsigned>(std::min<std::uint64_t>(l->position, ~0U)));
     }
     // A live lane outside the unread round (a prompt, a restored first id) changes the next round's membership.
     if (members != live()) view.membership_changes = true;
@@ -5204,6 +5207,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             view.covered = true;
             view.membership_changes = !waiting_.empty() || external_queued != 0U;
             view.rollback = true;
+            view.plan_by_band = backend_.plans_by_context_band();
             for (std::size_t k = 0; k < n; ++k) {
                 const Lane& l = *run[k];
                 view.stop_tokens = view.stop_tokens || !l.request.stop.empty();
@@ -5221,6 +5225,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 view.min_tokens_left = std::min(view.min_tokens_left,
                                                 static_cast<unsigned>(std::min<std::uint64_t>(left, ~0U)));
                 view.window_rows = std::max(view.window_rows, groups[k].rows);
+                view.plan_last_key = std::max(view.plan_last_key,
+                    static_cast<unsigned>(std::min<std::uint64_t>(groups[k].position, ~0U)));
             }
             block = lag_gate_.decide(view);
         }
@@ -5289,12 +5295,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                         view.membership_changes = !waiting_.empty() || external_queued != 0U;
                         view.stop_tokens = std::ranges::any_of(run, [](const Lane* lane) { return !lane->request.stop.empty(); });
                         view.rollback = backend_.aborts_verify_lanes();
+                        view.plan_by_band = backend_.plans_by_context_band();
                         for (std::size_t k = 0; k < n; ++k) {
                             const auto emitted = run[k]->result.ids.size() + 1U;
                             const auto limit = token_limit(run[k]->request);
                             view.min_tokens_left = std::min(view.min_tokens_left,
                                 static_cast<unsigned>(std::min<std::size_t>(limit > emitted ? limit - emitted : 0U, ~0U)));
                             view.window_rows = std::max(view.window_rows, groups[k].rows);
+                view.plan_last_key = std::max(view.plan_last_key,
+                    static_cast<unsigned>(std::min<std::uint64_t>(groups[k].position, ~0U)));
                         }
                         const auto block = lag_gate_.decide(view);
                         if (++lag_blocks_[static_cast<unsigned>(block)] == 1U)

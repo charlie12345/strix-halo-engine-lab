@@ -385,6 +385,9 @@ public:
     }
     virtual void collect_resident_greedy(ResidentTicket& ticket) { ticket.collected = true; }
     [[nodiscard]] virtual bool lags_resident_greedy() const { return false; }
+    // True when the backend's attention plan or graph key reads the host context band of the round (the lagged
+    // commit gate then keeps a lag window inside one band, LagRoundView::plan_by_band).
+    [[nodiscard]] virtual bool plans_by_context_band() const { return false; }
     // A lagging backend (lags_resident_greedy) enqueues a round whose groups carry the host's last committed view: it
     // reads each lane's position and anchor token from its device-advanced state instead. After collect, two words per
     // group (position, anchor token) name what the device used; the cohort checks them against its committed lane at
@@ -1319,7 +1322,7 @@ private:
 
     CohortBackend& backend_;
     LaggedCommitGate lag_gate_{spec_lagged_commit_enabled()};
-    std::array<std::uint64_t, 7U> lag_blocks_{};
+    std::array<std::uint64_t, kLagBlockCount> lag_blocks_{};
     // Rounds enqueued under the lagged commit and not yet read (oldest first), each in its own reply slot. The spans
     // given to submit_resident_greedy point into the slot's storage, which lives until the round is committed.
     struct LaggedRound {

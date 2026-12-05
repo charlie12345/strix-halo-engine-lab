@@ -447,6 +447,13 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t rows_per_round() const override { return round_rows_; }
     bool aborts_verify_lanes() const override { return true; }
+    // The resident decoders plan attention from attn::DecodeRequestShape (context_band in the graph key): a decoder
+    // that does not say otherwise is treated as band-planned, which only narrows the lagged stretch.
+    [[nodiscard]] bool plans_by_context_band() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.plans_by_context_band(); })
+            return decoder_->plans_by_context_band();
+        return true;
+    }
     std::uint32_t max_positions() const override { return context_; }
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }

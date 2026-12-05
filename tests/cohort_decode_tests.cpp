@@ -3536,8 +3536,10 @@ public:
         : ProposalDepthFixture(lanes, 0U), lags_(lags), device_(lanes) {}
 
     [[nodiscard]] bool lags_resident_greedy() const override { return lags_; }
+    [[nodiscard]] bool plans_by_context_band() const override { return by_band; }
     [[nodiscard]] bool aborts_verify_lanes() const override { return true; }
     [[nodiscard]] std::uint32_t max_window(std::uint32_t) const override { return 4U; }
+    bool by_band = false;
 
     bool reserve_resident_round(std::span<CohortProposal> lanes, std::size_t) override {
         for (auto& lane : lanes) lane.room = std::min(lane.room, 3U);
@@ -3723,8 +3725,9 @@ void test_lagged_commit() {
     // lanes, requests, max tokens base: requests > lanes admit while others decode (membership flushes); short and
     // stopped requests end inside lagged windows (max-tokens bound, lagged stops); long ones reach the lag bound.
     const auto run = [](bool lagged, std::uint32_t lanes, std::uint32_t count, std::uint32_t max_base, bool stops,
-                        bool spread) {
+                        bool spread, bool by_band = false) {
         LaggedResidentFixture backend(lanes, lagged);
+        backend.by_band = by_band;
         CohortConfig cfg;
         cfg.context_draft = false;
         cfg.device_greedy_prefix = true;
@@ -3787,6 +3790,19 @@ void test_lagged_commit() {
                   "lagged commit steady C8: fence waits ~0 per round");
         }
         if (name == "EOS C4") check(lag.aborted != 0U, "lagged commit " + name + ": a lagged stop cancels its next window");
+    }
+    // A band-planned backend (plans_by_context_band): the gate reads the committed attention end, so a run that
+    // crosses the 512-key and 2,048-key bands reads synchronously at each edge and lags away from it; ids unchanged.
+    {
+        const auto free = run(true, 4U, 4U, 2200U, false, false, false);
+        const auto sync = run(false, 4U, 4U, 2200U, false, false, true);
+        const auto lag = run(true, 4U, 4U, 2200U, false, false, true);
+        check(sync.ids == lag.ids && lag.ids == free.ids, "lagged commit band edges: ids bitwise sync == lag");
+        check(lag.lagged != 0U && lag.reads[1] > free.reads[1],
+              "lagged commit band edges: the band edge reads synchronously, the rest lags");
+        check(lag.steady_waits * 16U <= lag.steady_reads, "lagged commit band edges: fence waits ~0 away from edges");
+        std::cout << "lagged commit band edges C4: fence waits " << lag.reads[1] << "/" << lag.reads[0]
+                  << " (unbanded " << free.reads[1] << "/" << free.reads[0] << ")\n";
     }
     // A submit failure with a round queued, and an anchor mismatch: every unread round is dropped (discard_verify)
     // and its lanes fail; nothing stays queued, no lane is released while in flight (release check above).

@@ -37,10 +37,14 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices: a function of the shape only.
+// Logical K slices: a function of the shape only. The most slices (<= 8) that divide the K64 stages and leave each
+// slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 8.
+inline constexpr unsigned kMaxSlices = 8U, kMinSliceStages = 4U;
 [[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
     const unsigned stages = inputs / kStageK;
-    return stages != 0U && stages % 4U == 0U ? 4U : stages != 0U && stages % 2U == 0U ? 2U : 1U;
+    for (unsigned slices = kMaxSlices; slices > 1U; --slices)
+        if (stages % slices == 0U && stages / slices >= kMinSliceStages) return slices;
+    return 1U;
 }
 // Physical slices (CTAs along K) of one launch: only split-height launches (rows <= 16) spread K over CTAs.
 [[nodiscard]] constexpr unsigned slices_for(unsigned rows, unsigned inputs) noexcept {
@@ -72,7 +76,10 @@ struct Job {
     Sink sink;
     unsigned first_cta;         // first CTA of this job in the launch grid
     float* partials;            // [slice][rows][64 x launch CTAs], split launches only
-    unsigned* tickets;          // one per 64-column tile; zero between launches (the last arriver resets it)
+    // One per 64-column tile; zero between launches (the last arriver resets it). Launches of one image must be
+    // stream-ordered (one resident stream per image, as every resident projection here): two launches of the same
+    // image in flight on different streams would share these counters.
+    unsigned* tickets;
 };
 
 inline constexpr unsigned kMaxJobs = 8U;
@@ -82,14 +89,23 @@ struct Batch {
     unsigned count;
 };
 
-// Exact BF16 of the 16 codes of one tiled K16 unit (code - 32 is an integer in [-32, 31]).
+// Exact BF16 of the 16 codes of one tiled K16 unit (code - 32 is an integer in [-32, 31]); the same values as
+// q6p::tile_code. Element e sits in byte e % 4 of: low0 low nibbles (e < 4), low0 high nibbles (e < 8), low1 low
+// (e < 12), low1 high; its two high bits in byte e % 4 of `high`, bit pair e / 4. Four whole codes per word, then one
+// byte-to-float conversion per element.
 __device__ __forceinline__ void unit_codes(std::uint32_t low0, std::uint32_t low1, std::uint32_t high,
                                            std::uint32_t (&out)[8]) {
+    constexpr std::uint32_t kNibbles = 0x0f0f0f0fU, kPairs = 0x03030303U;
+    const std::uint32_t words[4] = {
+        (low0 & kNibbles) | ((high & kPairs) << 4U),
+        ((low0 >> 4U) & kNibbles) | (((high >> 2U) & kPairs) << 4U),
+        (low1 & kNibbles) | (((high >> 4U) & kPairs) << 4U),
+        ((low1 >> 4U) & kNibbles) | (((high >> 6U) & kPairs) << 4U)};
 #pragma unroll
     for (unsigned i = 0U; i < 8U; ++i) {
-        const std::uint32_t low = i < 4U ? low0 : low1;
-        const auto a = static_cast<float>(q6p::tile_code(low, high, 2U * i));
-        const auto b = static_cast<float>(q6p::tile_code(low, high, 2U * i + 1U));
+        const std::uint32_t word = words[i / 2U], shift = 16U * (i % 2U);
+        const float a = static_cast<float>((word >> shift) & 0xffU) - 32.0F;
+        const float b = static_cast<float>((word >> (shift + 8U)) & 0xffU) - 32.0F;
         out[i] = (__builtin_bit_cast(std::uint32_t, a) >> 16U) | (__builtin_bit_cast(std::uint32_t, b) & 0xffff0000U);
     }
 }
@@ -154,10 +170,12 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     F32x8 acc[kFragments], total[kFragments];
 #pragma unroll
     for (unsigned f = 0U; f < kFragments; ++f) acc[f] = total[f] = F32x8{};
-    uint4 q_next;
-    uint2 h_next;
-    std::uint16_t d_next;
+    // Two stages of weight words in flight (stage + 1 and stage + 2).
+    uint4 q_next, q_after{};
+    uint2 h_next, h_after{};
+    std::uint16_t d_next, d_after{};
     fetch(first, q_next, h_next, d_next);
+    if (first + 1U < last) fetch(first + 1U, q_after, h_after, d_after);
     const unsigned stage_row = tid / 8U, stage_col = (tid % 8U) * 8U;
 
     for (unsigned stage = first; stage < last; ++stage) {
@@ -172,7 +190,10 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
         const uint4 q = q_next;
         const uint2 h = h_next;
         const std::uint32_t d_own = d_next;
-        if (stage + 1U < last) fetch(stage + 1U, q_next, h_next, d_next);
+        q_next = q_after;
+        h_next = h_after;
+        d_next = d_after;
+        if (stage + 2U < last) fetch(stage + 2U, q_after, h_after, d_after);
         // This half's block: units 0 and 1; the other half's block arrives by shuffle.
         std::uint32_t own0[8], own1[8], other0[8], other1[8];
         unit_codes(q.x, q.y, h.x, own0);

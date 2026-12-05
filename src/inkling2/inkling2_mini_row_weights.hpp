@@ -90,6 +90,7 @@ public:
                         formats.w6_head ? w6_decode : incumbent, formats.head_activation8(),
                         false, head_policy.activation, scratch.head);
         bool native_fp8_attention = false;
+        [[maybe_unused]] unsigned register_b_images = 0U;
 #if !defined(__HIPCC__)
         unsigned fused_attention_images = 0U;
 #endif
@@ -109,6 +110,9 @@ public:
                                        formats.attention_native_candidate(), formats.attention_activation_policy(),
                                        scratch.attention);
                     native_fp8_attention |= bindings[i]->activation(1U) == lowprec::TensorActivation::e4m3_row;
+#if defined(__HIPCC__)
+                    register_b_images += static_cast<unsigned>(bindings[i]->register_b_bound());
+#endif
 #if !defined(__HIPCC__)
                     fused_attention_images += static_cast<unsigned>(bindings[i]->fused_w8a16());
 #endif
@@ -135,6 +139,10 @@ public:
                       formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
                   << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
                   << " attention_kernel " << (register_b_images != 0U ? lowprec::w6::kRegisterBIdentity : "incumbent");
+                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
+        // Only tensors actually bound to the register-B kernel are named (count of bound attention images).
+        if (register_b_images != 0U)
+            std::cerr << " attention_kernel " << lowprec::w6::kRegisterBIdentity << " bound " << register_b_images;
 #if !defined(__HIPCC__)
         if (head_policy.banded_cuda()) {
             if (head_policy.retain_bf16())

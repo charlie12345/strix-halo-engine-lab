@@ -476,8 +476,9 @@ public:
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
         (void)logical_rows;
-        // TURBO register-B W6: one launch for every projection of the group (decode heights only).
-        if (rows <= hip_backend::w6_register_b::kMaxRows && images.size() <= hip_backend::w6_register_b::kernel::kMaxJobs &&
+        // TURBO register-B W6: one launch for every projection of the group (decode heights only). The group has no
+        // softcap argument, so a bf16_softcap request is refused here (and at the top of project_group).
+        if (epilogue != TensorEpilogue::bf16_softcap && rows <= hip_backend::w6_register_b::kMaxRows && images.size() <= hip_backend::w6_register_b::kernel::kMaxJobs &&
             std::all_of(images.begin(), images.end(), [&](const Image* image) {
                 return image && image->register_b_ && image->inputs_ == first_image.inputs_;
             })) {
@@ -499,6 +500,7 @@ public:
                 if (const auto status = register_b_launch(bound, input + std::size_t{base} * first_image.inputs_, live,
                         std::span<float* const>(outputs.data(), count), std::span<const unsigned>(pitches.data(), count),
                         epilogue, 0.0F, work, stream); status != success)  // softcap 0: project_group refuses bf16_softcap
+                        epilogue, 0.0F /* never bf16_softcap here */, work, stream); status != success)
                     return status;
                 base += live;
             }
@@ -768,6 +770,12 @@ private:
     }
 
     bool tiled_w6_{};
+
+public:
+    // True when this image runs the TURBO register-B W6 kernel (receipts name only the bound tensors).
+    [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
+
+private:
     std::unique_ptr<hip_backend::w6_register_b::Binding> register_b_;
 
     // Register-B (TURBO lever): decode heights read FP32 rows directly (BF16 rounding in the kernel's staging).

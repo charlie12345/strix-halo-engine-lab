@@ -189,6 +189,24 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
         hip_check(hipEventElapsedTime(&ms, start.handle, end.handle), "read projection timing");
         return ms / repeat;
     };
+    // Cold-weight arm: one call after overwriting a buffer larger than every GPU cache level (L2 + MALL), so the
+    // weights stream from DRAM as in a decode step that walks all layers; the flush is outside the timed range.
+    const DeviceBuffer<std::uint8_t> flush(std::size_t{256} << 20U);
+    const auto cold = [&](const auto& operation) {
+        constexpr unsigned repeat = 5U;
+        float total = 0.0F;
+        for (unsigned i = 0U; i < repeat; ++i) {
+            hip_check(hipMemsetAsync(flush.data(), static_cast<int>(i), flush.size(), stream), "flush caches");
+            hip_check(hipEventRecord(start.handle, stream), "start cold timing");
+            operation();
+            hip_check(hipEventRecord(end.handle, stream), "end cold timing");
+            hip_check(hipEventSynchronize(end.handle), "wait for cold timing");
+            float ms = 0.0F;
+            hip_check(hipEventElapsedTime(&ms, start.handle, end.handle), "read cold timing");
+            total += ms;
+        }
+        return total / repeat;
+    };
     constexpr unsigned max_rows = 64U;
     for (const auto& shape : shapes) {
         const auto [name, n, k, schedule] = shape;
@@ -244,10 +262,12 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
             }
             for (const auto bits : out) digest = (digest ^ bits) * 1099511628211ULL;
             const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
+            const float a_cold = cold(plain), b_cold = cold(packed);
             const auto layout = image->matrix().storage.name;
             std::cout << "W6_PROJECTION " << name << " rows=" << rows << " layout=" << layout
                       << " splits=" << image->splits(rows)
                       << " bf16_ms=" << a << ',' << a2 << " w6_ms=" << b << ',' << b2
+                      << " cold_bf16_ms=" << a_cold << " cold_w6_ms=" << b_cold
                       << " ratio=" << (b + b2) / (a + a2) << " digest=" << std::hex << digest << std::dec << '\n';
         }
     }

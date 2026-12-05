@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <chrono>
@@ -392,7 +393,26 @@ struct Fixture {
         return result;
     }
 };
+// First differing byte of each row view, so a failure names the stage (GDN temporaries: qkv, z, beta, gate, core).
+void report_difference(const char* name, const std::vector<unsigned char>& left, const std::vector<unsigned char>& right,
+    unsigned row) {
+    if (left == right) return;
+    std::size_t at = 0;
+    while (at < left.size() && at < right.size() && left[at] == right[at]) ++at;
+    std::uint32_t a = 0, b = 0;
+    const auto word = at / 4U * 4U;
+    if (word + 4U <= left.size() && word + 4U <= right.size()) {
+        std::memcpy(&a, left.data() + word, 4U); std::memcpy(&b, right.data() + word, 4U);
+    }
+    std::fprintf(stderr, "differ %s row %u byte %zu of %zu: %08x vs %08x\n", name, row, at, left.size(), a, b);
+}
 void same(const Result& left, const Result& right) {
+    for (unsigned row = 0; row < 2U; ++row) {
+        report_difference("output", left.output[row], right.output[row], row);
+        report_difference("temporary", left.temporary[row], right.temporary[row], row);
+    }
+    report_difference("matrix", left.matrix, right.matrix, 0U);
+    report_difference("convolution", left.convolution, right.convolution, 0U);
     require(left.output == right.output, "R2 output rows differ bitwise from two selected serial calls");
     require(left.temporary == right.temporary, "R2 complete row temporaries differ bitwise from selected serial calls");
     require(left.matrix == right.matrix, "R2 complete recurrent matrix differs from serial after two rows");

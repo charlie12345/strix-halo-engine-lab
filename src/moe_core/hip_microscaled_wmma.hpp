@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/f16_tile_gemm.hpp"
+#include "core/lds_barrier.hpp"
 #include "core/microscaled_pretile.hpp"
 #include "core/microscaled_f16_staging.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
@@ -12,7 +13,6 @@
 
 #include <cstdio>
 #include <limits>
-#include <type_traits>
 #include <type_traits>
 #include <utility>
 
@@ -245,6 +245,8 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         // ascending K and the K16 order of the depth-1 body: bits unchanged. The byte-array form carried the
         // run as one VGPR per code byte (ISA: 134 VGPRs, 10 waves/SIMD, waits right after issue).
         const unsigned stages_k = shape.K;
+        // The short path K is a positive multiple of the K64 stage (last_k and the clamps rely on it).
+        __builtin_assume(stages_k >= kRegisterDecodeStageK && stages_k % kRegisterDecodeStageK == 0U);
         // Global address space: a flat load also counts in lgkmcnt, so every LDS wait drained it (and the
         // weights behind it in vmcnt order).
         using GlobalU4 = const __attribute__((address_space(1))) gemm::U4;
@@ -274,9 +276,8 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         const auto stage = [&](unsigned stage_k, ShortWordRun& run) {
             const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
             if (0U < live_tiles) stages[half_stage][loader_row][loader_vector] = a_stage(a_next);
-            // LDS-only publish: __syncthreads() carries a workgroup fence that waits vmcnt(0), draining both
-            // in-flight weight runs at every stage (same form as hip_dense_f16_tiled.hpp lds_barrier).
-            __asm__ volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            // LDS-only publish: __syncthreads() waits vmcnt(0) and drained both in-flight weight runs.
+            core::lds_barrier();
             a_next = a_chunk(stage_k + kRegisterDecodeStageK);
             const ShortWordRun current = run;
             run = refill(stage_k + 2U * kRegisterDecodeStageK);
@@ -309,96 +310,97 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
             if (stage_k + kRegisterDecodeStageK < stages_k) stage(stage_k + kRegisterDecodeStageK, buffer[1]);
         }
     }
-    auto ready = weights.load_tile64(weight_column, 0U);
-    if constexpr (Depth == 1U)
-    for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
-        auto current = ready;
-        if constexpr (Fp16) {
-            // take_fragment advances the register window in physical order.
-            // Swap its middle code packets and take their scales by logical K16.
-            const auto second_codes = current.codes.second;
-            current.codes.second = current.codes.third;
-            current.codes.third = second_codes;
-        }
-        // The publish barrier also retires readers of the other half. The
-        // next iteration writes that half while this one is still in use.
-        const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
-        if constexpr (SharedA) {
-            auto& stage = stages[half_stage];
-#pragma unroll
-            for (unsigned m = 0; m < RowTiles; ++m) {
-                if (m >= live_tiles) continue;
-                auto chunk = input[m] ? input[m][stage_k / 8U] : gemm::U4{};
-                if constexpr (Fp16) chunk = fp16_activation_chunk(chunk);
-                stage[16U * m + loader_row][loader_vector] = chunk;
+    if constexpr (Depth == 1U) {
+        auto ready = weights.load_tile64(weight_column, 0U);
+        for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
+            auto current = ready;
+            if constexpr (Fp16) {
+                // take_fragment advances the register window in physical order.
+                // Swap its middle code packets and take their scales by logical K16.
+                const auto second_codes = current.codes.second;
+                current.codes.second = current.codes.third;
+                current.codes.third = second_codes;
             }
-            __syncthreads();
-        }
+            // The publish barrier also retires readers of the other half. The
+            // next iteration writes that half while this one is still in use.
+            const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
+            if constexpr (SharedA) {
+                auto& stage = stages[half_stage];
+#pragma unroll
+                for (unsigned m = 0; m < RowTiles; ++m) {
+                    if (m >= live_tiles) continue;
+                    auto chunk = input[m] ? input[m][stage_k / 8U] : gemm::U4{};
+                    if constexpr (Fp16) chunk = fp16_activation_chunk(chunk);
+                    stage[16U * m + loader_row][loader_vector] = chunk;
+                }
+                __syncthreads();
+            }
 
-        const auto step = [&](unsigned k, bool prefetch) {
-            // The instruction expects both halves of a wave to carry the
-            // same B. Generate one column on each half, then swap to form
-            // the two replicated fragments without a duplicate decode.
-            // Issue the A load before the next B tile so waiting for A at
-            // the current WMMA need not drain the new B reads.
-            gemm::Frag prefetched_a;
-            if constexpr (lookahead && !SharedA) prefetched_a = direct_fragment(input[0], stage_k + k);
-            // Start the next run before the first decode in the early
-            // schedule. Its shorter live range can also help the row image.
-            if constexpr (predecode) {
-                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
-                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-            }
-            const auto fragment = current.take_fragment(k / 16U);
-            const auto mine = [&] {
-                if constexpr (Fp16) return fp16_weight_fragment(fragment);
-                else return __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
-            }();
-            // Issue the next packed run while the current stage still has
-            // lane exchange and WMMA work to retire.
-            if constexpr ((!Interleaved || Early) && !predecode) {
-                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
-                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-            }
-            gemm::Frag peer;
+            const auto step = [&](unsigned k, bool prefetch) {
+                // The instruction expects both halves of a wave to carry the
+                // same B. Generate one column on each half, then swap to form
+                // the two replicated fragments without a duplicate decode.
+                // Issue the A load before the next B tile so waiting for A at
+                // the current WMMA need not drain the new B reads.
+                gemm::Frag prefetched_a;
+                if constexpr (lookahead && !SharedA) prefetched_a = direct_fragment(input[0], stage_k + k);
+                // Start the next run before the first decode in the early
+                // schedule. Its shorter live range can also help the row image.
+                if constexpr (predecode) {
+                    if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                        ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+                }
+                const auto fragment = current.take_fragment(k / 16U);
+                const auto mine = [&] {
+                    if constexpr (Fp16) return fp16_weight_fragment(fragment);
+                    else return __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
+                }();
+                // Issue the next packed run while the current stage still has
+                // lane exchange and WMMA work to retire.
+                if constexpr ((!Interleaved || Early) && !predecode) {
+                    if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                        ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+                }
+                gemm::Frag peer;
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i)
-                peer[i] = STRIX_HIP_EXCHANGE16(mine[i], mine[i], false, false);
-            const auto weight0 = __builtin_bit_cast(ops::Frag, upper ? peer : mine);
-            const auto weight1 = __builtin_bit_cast(ops::Frag, upper ? mine : peer);
+                for (unsigned i = 0; i < 8U; ++i)
+                    peer[i] = STRIX_HIP_EXCHANGE16(mine[i], mine[i], false, false);
+                const auto weight0 = __builtin_bit_cast(ops::Frag, upper ? peer : mine);
+                const auto weight1 = __builtin_bit_cast(ops::Frag, upper ? mine : peer);
 #pragma unroll
-            for (unsigned m = 0; m < RowTiles; ++m) {
-                if (m >= live_tiles) continue;
-                gemm::Frag a;
-                if constexpr (lookahead && !SharedA) a = prefetched_a;
-                else if constexpr (!SharedA) a = direct_fragment(input[m], stage_k + k);
-                else a = gemm::detail::fragment(reinterpret_cast<const std::uint32_t*>(
-                    &stages[half_stage][16U * m + (lane & 15U)][k / 8U]));
-                const auto activation = __builtin_bit_cast(ops::Frag, a);
-                constexpr auto operand = Fp16 ? ops::Operand::f16 : ops::Operand::bf16;
-                acc0[m] = ops::mma<operand>(activation, weight0, acc0[m]);
-                acc1[m] = ops::mma<operand>(activation, weight1, acc1[m]);
+                for (unsigned m = 0; m < RowTiles; ++m) {
+                    if (m >= live_tiles) continue;
+                    gemm::Frag a;
+                    if constexpr (lookahead && !SharedA) a = prefetched_a;
+                    else if constexpr (!SharedA) a = direct_fragment(input[m], stage_k + k);
+                    else a = gemm::detail::fragment(reinterpret_cast<const std::uint32_t*>(
+                        &stages[half_stage][16U * m + (lane & 15U)][k / 8U]));
+                    const auto activation = __builtin_bit_cast(ops::Frag, a);
+                    constexpr auto operand = Fp16 ? ops::Operand::f16 : ops::Operand::bf16;
+                    acc0[m] = ops::mma<operand>(activation, weight0, acc0[m]);
+                    acc1[m] = ops::mma<operand>(activation, weight1, acc1[m]);
+                }
+            };
+            if constexpr (Fp16) {
+                step(0U, true);
+#pragma unroll 1
+                for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
+            } else if constexpr (Interleaved && !Early) {
+#pragma unroll 1
+                for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
+                if (stage_k + kRegisterDecodeStageK < shape.K)
+                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            } else if constexpr (lookahead) {
+                // NVFP4 has half the code VGPRs of MXFP8 per K64. Only NVFP4
+                // keeps the next K64 run live for most of the current stage.
+                step(0U, true);
+#pragma unroll 1
+                for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
+            } else {
+#pragma unroll 1
+                for (unsigned k = 0U; k < kRegisterDecodeStageK - 16U; k += 16U) step(k, false);
+                step(kRegisterDecodeStageK - 16U, true);
             }
-        };
-        if constexpr (Fp16) {
-            step(0U, true);
-#pragma unroll 1
-            for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
-        } else if constexpr (Interleaved && !Early) {
-#pragma unroll 1
-            for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
-            if (stage_k + kRegisterDecodeStageK < shape.K)
-                ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-        } else if constexpr (lookahead) {
-            // NVFP4 has half the code VGPRs of MXFP8 per K64. Only NVFP4
-            // keeps the next K64 run live for most of the current stage.
-            step(0U, true);
-#pragma unroll 1
-            for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
-        } else {
-#pragma unroll 1
-            for (unsigned k = 0U; k < kRegisterDecodeStageK - 16U; k += 16U) step(k, false);
-            step(kRegisterDecodeStageK - 16U, true);
         }
     }
 
@@ -679,6 +681,9 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
                                        unsigned depth) {
     constexpr unsigned waves = kSparseWorkgroupWaves;
     constexpr unsigned columns = core::microscaled_pretile::kWideColumns;
+    // Depth 2 assumes K is a positive multiple of the K64 stage (project_decode's clamped tail loads).
+    if (depth == 2U && (args.inputs < kRegisterDecodeStageK || args.inputs % kRegisterDecodeStageK != 0U))
+        return hipErrorInvalidValue;
     if (width != 0U) {
         if (depth == 2U)
             return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);

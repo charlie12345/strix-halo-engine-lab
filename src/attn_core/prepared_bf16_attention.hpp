@@ -772,6 +772,9 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
     const dim3 grid(count, base.kv_heads, splits);
     constexpr bool can_pack = packed_decode::supported<Policy> &&
         requires(const Lanes& table) { table.continues_window(1U); };
+    // A policy with kPackedDecodeOnly never instantiates the flash_lanes fallback (it spills at its head dim): with
+    // packed decode off the launch is refused and the caller keeps its own route.
+    constexpr bool packed_only = can_pack && requires { requires Policy::kPackedDecodeOnly; };
     const bool packed = can_pack && packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
     bool used_wmma = false;
     auto status = hipSuccess;
@@ -796,8 +799,12 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         }
     }
     if (!packed) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
-                             0, stream, base, lanes, workspace, lane_ws);
+        if constexpr (packed_only) {
+            return hipErrorNotSupported;
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
+                                 0, stream, base, lanes, workspace, lane_ws);
+        }
     }
     if (!used_wmma) status = hipGetLastError();
     if constexpr (DensePagedPieces<Policy> && requires { Policy::kPairedPagedKv; }) {

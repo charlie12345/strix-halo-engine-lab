@@ -27,6 +27,9 @@ namespace strix::qwen35::decode_attn_core {
 template <unsigned Group>
 struct Policy : attn_core::dense::PreparedBf16Policy<kDim, Group, false, false> {
     static constexpr float kScaleLog2 = 0.0625F * 1.4426950408889634F;  // 1 / sqrt(256), log2 units
+    // The lane launcher never instantiates its flash_lanes fallback for this policy (or the paged one built on it):
+    // at Dim 256 that body spills (~1.1 KB scratch). available() keeps the route off when packed decode is off.
+    static constexpr bool kPackedDecodeOnly = true;
 };
 template <unsigned Group, unsigned BlockRows>
 using PagedPolicy = attn_core::dense::PreparedBf16PointerPagedPolicy<Policy<Group>, BlockRows>;

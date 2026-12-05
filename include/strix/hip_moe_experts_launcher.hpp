@@ -32,6 +32,7 @@ struct HipMoeExpertsLauncherConfig {
     // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
     // one launch. Kinds outside the wave set keep the incumbent launches.
     bool wave_rows = false;
+    bool decode_bf16_dot2 = false;  // FAST serial wave rows on gfx1151
     // STRIX_QWEN_MOE_WAVE_PAIR=1 (default off, read once by parse_options): with wave_rows, each wave owns two output
     // rows (one activation read per leaf, twice the weight bytes in flight); every row keeps its own chain and tree.
     bool wave_pair = false;

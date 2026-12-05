@@ -67,6 +67,83 @@ __device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const 
     }
 }
 
+// FAST arithmetic. Eight consecutive values in each lane share one affine
+// group. Pair exact integer codes with BF16 activations, then apply the group's
+// scale and offset once to that lane's dot and activation sum.
+template <WeightKind Kind, typename Input>
+__device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* weights, unsigned width,
+                                              std::uint64_t row, unsigned lane) {
+    using strix::moe_core::hip_bf16_dot2;
+    using strix::moe_core::pack_bf16_pair;
+    float partial = 0.0F;
+    for (unsigned first = 8U * lane; first < width; first += 256U) {
+        float scale;
+        [[maybe_unused]] float offset;
+        int codes[8];
+        if constexpr (Kind == WeightKind::q4_k || Kind == WeightKind::q5_k) {
+            using Block = std::conditional_t<Kind == WeightKind::q4_k, Q4KBlock, Q5KBlock>;
+            const auto& block = static_cast<const Block*>(weights)[row * (width / 256U) + first / 256U];
+            const unsigned group = (first % 256U) / 32U, start = first % 32U;
+            unsigned sc = 0U, mn = 0U;
+            k_group_factors(block.scales, group, sc, mn);
+            scale = __half2float(block.d) * static_cast<float>(sc);
+            offset = -__half2float(block.dmin) * static_cast<float>(mn);
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; ++j) {
+                const auto byte = block.qs[(group / 2U) * 32U + start + j];
+                unsigned code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+                if constexpr (Kind == WeightKind::q5_k)
+                    code |= ((block.qh[start + j] >> group) & 1U) << 4U;
+                codes[j] = static_cast<int>(code);
+            }
+        } else if constexpr (Kind == WeightKind::q5_1) {
+            const auto& block = static_cast<const Q51Block*>(weights)[row * (width / 32U) + first / 32U];
+            const unsigned start = first % 32U;
+            scale = __half2float(block.d);
+            offset = __half2float(block.m);
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; ++j) {
+                const unsigned k = start + j;
+                const auto byte = block.qs[k % 16U];
+                const unsigned lo = k < 16U ? byte & 15U : byte >> 4U;
+                const unsigned hi = (block.qh[k / 8U] >> (k % 8U)) & 1U;
+                codes[j] = static_cast<int>(lo | (hi << 4U));
+            }
+        } else {
+            static_assert(Kind == WeightKind::q8_0);
+            const auto& block = static_cast<const Q8Block*>(weights)[row * (width / 32U) + first / 32U];
+            scale = __half2float(block.scale);
+            offset = 0.0F;
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; ++j) codes[j] = block.values[first % 32U + j];
+        }
+        const auto activation = [&](unsigned index) -> std::uint16_t {
+            if constexpr (std::is_same_v<Input, std::uint16_t>) return input[index];
+            else return strix::moe_route_bf16_bits(__float_as_uint(input[index]));
+        };
+        const auto code_bf16 = [](int code) {
+            return static_cast<std::uint16_t>(__float_as_uint(static_cast<float>(code)) >> 16U);
+        };
+        float dot = 0.0F;
+        float sum = 0.0F;
+#pragma unroll
+        for (unsigned j = 0U; j < 8U; j += 2U) {
+            const auto a = pack_bf16_pair(activation(first + j), activation(first + j + 1U));
+            const auto q = pack_bf16_pair(code_bf16(codes[j]), code_bf16(codes[j + 1U]));
+            dot = hip_bf16_dot2(q, a, dot);
+            if constexpr (Kind != WeightKind::q8_0) sum = hip_bf16_dot2(0x3f803f80U, a, sum);
+        }
+        if constexpr (Kind == WeightKind::q8_0) partial = __fmaf_rn(scale, dot, partial);
+        else partial = __fmaf_rn(scale, dot, __fmaf_rn(offset, sum, partial));
+    }
+#pragma unroll
+    for (unsigned distance = 16U; distance != 0U; distance >>= 1U) {
+        const float other = strix::qwen_dpp::down_tree32(partial, distance);
+        if (lane < distance) partial += other;
+    }
+    return partial;
+}
+
 // moe-wave-rows (STRIX_QWEN_LEVER_EXT, default all; 0 = off): selected_projection_kernel with one wave per output row. Leaf
 // t = 8 * lane + j accumulates features t, t + 256, ... ascending from +0 with the incumbent's `sum += a * w` and the
 // same load_activation / load_weight<Kind>; virtual256_tree reproduces the block tree. Eight waves per 256-thread
@@ -74,7 +151,7 @@ __device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const 
 // into slots[slot][width, 2 width) (the batched_routed_activation_kernel layout, 2 width floats per slot).
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR=1, default off): each wave owns output rows 2 w and 2 w + 1 (an odd tail row
 // repeats the first row and is not stored); each row's chain, tree and store are the Rows = 1 ones.
-template <unsigned Rows, typename Input, WeightKind Kind>
+template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
     const void* gate, const void* up, std::uint32_t input_width, std::uint32_t output_width,
@@ -91,6 +168,12 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r)
         rows[r] = static_cast<std::uint64_t>(expert) * output_width + (out + r < output_width ? out + r : out);
+    if constexpr (Dot2) {
+        static_assert(Rows == 1U);
+        const float dot = wave_bf16_dot<Kind>(input, weights, input_width, rows[0], lane);
+        if (lane == 0U) slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out] = dot;
+        return;
+    }
     float partial[Rows][8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
         if constexpr (Kind == WeightKind::q4_k) {
@@ -122,7 +205,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
 // launch order. The incumbent chain o = o + dot_s * w_s from the cleared (+0) FP32 accumulation is kept in a register
 // (current starts at +0.0F) with the same leaves, tree and epilogue expression; one store at the end.
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR): two output rows per wave, one chain each, slots in the same order.
-template <unsigned Rows, WeightKind Kind>
+template <unsigned Rows, WeightKind Kind, bool Dot2 = false>
 __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
     const float* slots, const std::uint32_t* route_indices, const float* route_weights,
     std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size, std::uint32_t hidden_size,
@@ -142,6 +225,12 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         for (unsigned r = 0; r < Rows; ++r)
             rows[r] = static_cast<std::uint64_t>(expert) * hidden_size + (out + r < hidden_size ? out + r : out);
         const float* intermediate = slots + 2ULL * slot * intermediate_size;
+        if constexpr (Dot2) {
+            static_assert(Rows == 1U);
+            const float dot = wave_bf16_dot<Kind>(intermediate, weights, intermediate_size, rows[0], lane);
+            if (lane == 0U) current[0] = current[0] + dot * route_weights[slot];
+            continue;
+        }
         float partial[Rows][8] = {};
         for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
             if constexpr (Kind == WeightKind::q5_1) {

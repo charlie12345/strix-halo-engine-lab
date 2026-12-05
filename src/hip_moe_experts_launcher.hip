@@ -1,3 +1,4 @@
+#include "moe_core/hip_bf16_dot2.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
@@ -916,18 +917,28 @@ bool wave_rows_kinds(std::uint32_t gate, std::uint32_t up, std::uint32_t down) n
     return gate_up_ok && (down == 7U || down == 8U || down == 13U);
 }
 
+bool wave_rows_dot2(const HipMoeExpertsLauncherConfig& config, const RoutedTensors& tensors) noexcept {
+    if (!config.decode_bf16_dot2 || !config.wave_rows || tensors.fused_gate_up) return false;
+    const auto gate = tensors.gate.manifest->ggml_type, down = tensors.down.manifest->ggml_type;
+    return wave_rows_kinds(gate, tensors.up.manifest->ggml_type, down) &&
+        config.hidden_size % (gate == 8U ? 32U : 256U) == 0U &&
+        config.intermediate_size % (down == 13U ? 256U : 32U) == 0U;
+}
+
 template <typename Input>
 void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::uint32_t* routes, std::uint32_t top_k,
     const RuntimeTensorBinding& gate, const RuntimeTensorBinding& up, std::uint32_t input_width,
-    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair) {
-    const std::uint32_t rows_per_block = pair ? 16U : 8U;  // eight waves per block, one or two rows per wave
+    std::uint32_t output_width, std::uint32_t experts, float* slots, const std::uint32_t* status, bool pair, bool dot2 = false) {
+    const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;  // eight waves per block, one or two rows per wave
     const dim3 grid((output_width + rows_per_block - 1U) / rows_per_block, 2U * top_k);
-#define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+#define STRIX_WAVE_GATE_UP_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_gate_up_kernel<rows, Input, WeightKind::kind_name, dot2_value>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), input, routes, reinterpret_cast<const void*>(gate.address), \
         reinterpret_cast<const void*>(up.address), input_width, output_width, experts, slots, status)
 #define STRIX_WAVE_GATE_UP_CASE(kind_name) \
-    do { if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, kind_name); else STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name); } while (false)
+    do { if (dot2) STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name, true); \
+         else if (pair) STRIX_WAVE_GATE_UP_LAUNCH(2U, kind_name, false); \
+         else STRIX_WAVE_GATE_UP_LAUNCH(1U, kind_name, false); } while (false)
     switch (kind) {
     case WeightKind::q4_k: STRIX_WAVE_GATE_UP_CASE(q4_k); break;
     case WeightKind::q5_k: STRIX_WAVE_GATE_UP_CASE(q5_k); break;
@@ -942,15 +953,17 @@ void launch_wave_rows_gate_up(WeightKind kind, const Input* input, const std::ui
 void launch_wave_rows_down(WeightKind kind, const float* slots, const std::uint32_t* routes,
     const float* route_weights, std::uint32_t top_k, const RuntimeTensorBinding& weights,
     std::uint32_t intermediate_size, std::uint32_t hidden_size, std::uint32_t experts, float* output,
-    const std::uint32_t* status, bool pair) {
-    const std::uint32_t rows_per_block = pair ? 16U : 8U;
+    const std::uint32_t* status, bool pair, bool dot2 = false) {
+    const std::uint32_t rows_per_block = pair && !dot2 ? 16U : 8U;
     const dim3 grid((hidden_size + rows_per_block - 1U) / rows_per_block);
-#define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, \
-        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name>), grid, dim3(kThreads), 0, \
+#define STRIX_WAVE_DOWN_LAUNCH(rows, kind_name, dot2_value) STRIX_HIP_LAUNCH_GGL(Wave32, \
+        HIP_KERNEL_NAME(wave_rows_down_accumulate_kernel<rows, WeightKind::kind_name, dot2_value>), grid, dim3(kThreads), 0, \
         hip_execution_stream(), slots, routes, route_weights, top_k, reinterpret_cast<const void*>(weights.address), \
         intermediate_size, hidden_size, experts, output, status)
 #define STRIX_WAVE_DOWN_CASE(kind_name) \
-    do { if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, kind_name); else STRIX_WAVE_DOWN_LAUNCH(1U, kind_name); } while (false)
+    do { if (dot2) STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, true); \
+         else if (pair) STRIX_WAVE_DOWN_LAUNCH(2U, kind_name, false); \
+         else STRIX_WAVE_DOWN_LAUNCH(1U, kind_name, false); } while (false)
     switch (kind) {
     case WeightKind::q5_1: STRIX_WAVE_DOWN_CASE(q5_1); break;
     case WeightKind::q8_0: STRIX_WAVE_DOWN_CASE(q8_0); break;
@@ -1016,18 +1029,19 @@ void launch_typed(
     const bool wave_rows = config.wave_rows && !tensors.fused_gate_up &&
         wave_rows_kinds(tensors.gate.manifest->ggml_type, tensors.up.manifest->ggml_type, tensors.down.manifest->ggml_type);
     if (wave_rows) {
+        const bool dot2 = wave_rows_dot2(config, tensors);
         auto* slots = reinterpret_cast<float*>(temporary.address +
             wave_rows_slots_offset(config.intermediate_size, config.hidden_size));
         launch_wave_rows_gate_up(weight_kind(tensors.gate.manifest->ggml_type), input, routes, config.top_k,
             *tensors.gate.runtime, *tensors.up.runtime, config.hidden_size, config.intermediate_size,
-            config.expert_count, slots, status, config.wave_pair);
+            config.expert_count, slots, status, config.wave_pair, dot2);
         STRIX_HIP_LAUNCH_GGL(Wave32, batched_routed_activation_kernel,
             dim3((config.intermediate_size + kThreads - 1U) / kThreads, config.top_k), dim3(kThreads), 0,
             hip_execution_stream(), slots, config.intermediate_size, status);
         check_hip(hipGetLastError(), "HIP wave-row routed-expert activation launch");
         launch_wave_rows_down(weight_kind(tensors.down.manifest->ggml_type), slots, routes, weights, config.top_k,
             *tensors.down.runtime, config.intermediate_size, config.hidden_size, config.expert_count,
-            accumulation, status, config.wave_pair);
+            accumulation, status, config.wave_pair, dot2);
     }
     for (std::uint32_t slot = 0; !wave_rows &&
          slot < config.top_k;
@@ -1910,7 +1924,8 @@ PreparedMoeExperts prepare_moe_experts(
         if (tensors.fused_gate_up || tensors.gate.manifest->ggml_type != tensors.up.manifest->ggml_type ||
             (tensors.gate.manifest->ggml_type != 12 && tensors.gate.manifest->ggml_type != 13 && !q20))
             throw std::invalid_argument("Q4K A8 runtime requires separate paired Q4K or Q5K gate/up");
-        if (tensors.gate.manifest->ggml_type == 12 || config.q5k_a8g32_gate_up || q20)
+        if (!wave_rows_dot2(config, tensors) &&
+            (tensors.gate.manifest->ggml_type == 12 || config.q5k_a8g32_gate_up || q20))
             quantized = prepare_q4k_a8(config, hidden, route_indices, route_weights, output, temporary, tensors);
 #endif
     }
@@ -1937,7 +1952,7 @@ void launch_moe_experts(const ExecutionDispatchContext& context, void* user_data
                 prepared.route_weights, prepared.output, prepared.temporary, prepared.tensors, *prepared.quantized);
         return;
     }
-    if (config.q4k_a8g32_gate_up && config.q4k_a8_stats)
+    if (config.q4k_a8g32_gate_up && config.q4k_a8_stats && !wave_rows_dot2(config, prepared.tensors))
         config.q4k_a8_stats->legacy_q5k_submissions.fetch_add(1,std::memory_order_relaxed);
 #endif
     const auto invoke = [&]<typename Storage>() {
@@ -2002,6 +2017,7 @@ std::uint64_t implementation_identity(
             config.activation));
     if (config.wave_rows) hash_u64(hash,0x5741564552305731ULL);
     if (config.wave_rows && config.wave_pair) hash_u64(hash,0x5741564550414952ULL);
+    if (config.decode_bf16_dot2) hash_u64(hash,0x4246444f54320001ULL);
     if (config.q4k_a8g32_gate_up) hash_u64(hash,0x51344b4138473332ULL);
     if (config.grouped_exact_q51_down) hash_u64(hash,0x5135314752505631ULL);
     if (config.q51_slot_parallel_down) hash_u64(hash,0x5135315350415231ULL);

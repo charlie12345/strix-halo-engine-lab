@@ -585,7 +585,7 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         else return base;
     }();
     if (kv_written && ((form != kv::Form::int8_token && !paged_kv::hip_paged_4bit(form)) ||
-                       rows.count != 1U || dim != 128U)) return hipErrorInvalidValue;
+                       rows.count != 1U || !paged_kv::hip_packed_store(dim))) return hipErrorInvalidValue;
     const paged_kv::Append store{pages, rows.keys, rows.values, rows.first_position, rows.count,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;

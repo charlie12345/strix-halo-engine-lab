@@ -180,7 +180,7 @@ private:
         hooks.round_begin = [](void* self) {
             auto* clock = static_cast<StepFamilyClock*>(self);
             Stream stream{};
-            if (clock->last(stream)) clock->stamp(StepFamily::other, stream);
+            if (clock->last(stream)) clock->stamp(StepFamily::setup, stream);
         };
         hooks.round_end = [](void* self) {
             auto* clock = static_cast<StepFamilyClock*>(self);

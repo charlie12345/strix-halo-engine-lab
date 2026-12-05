@@ -15,9 +15,10 @@
 //   strix-step-family/v1 window=W rounds=R round_ms=T device_ms=D <family>_ms=X <family>_launches=L <family>_stamps=S ... skipped=K
 // <family>_ms is device wall time per round from that family's stamp to the next stamp (any family), so the families
 // partition the stamped device timeline: their sum equals round_ms; device_ms = round_ms - host_ms. host_ms is round end -> next round begin (host gap
-// plus any device work the host issues between rounds). <family>_launches is graph nodes captured between a stamp of
-// that family and the next stamp of the same capture, per round (kernels, copies and clears; stamps excluded); eager
-// launches are not counted (0). Work on a second stream is charged to the family of the newest stamp at the time.
+// plus any device work the host issues between rounds); setup_ms is round begin -> the first stamp of the round's
+// device work (host preparation before its graph launches, unstamped eager setup). <family>_launches is graph nodes
+// captured between a stamp of that family and the next stamp of the same capture, per round (kernels, copies and
+// clears; stamps excluded); eager launches are not counted (0). Work on a second stream is charged to the family of the newest stamp at the time.
 
 #include "strix/env_flags.hpp"
 
@@ -46,6 +47,7 @@ namespace strix::serve {
 
 enum class StepFamily : unsigned {
     host,           // round end -> next round begin
+    setup,          // round begin -> first stamped device work (host round preparation, unstamped eager setup)
     other,          // round begin, embeddings, verify preparation, anything not stamped
     controller,     // AttnRes reads, norms, residual reads, loop controllers
     dense_proj,     // per-layer dense input projections (query / key / value / MoE input)
@@ -59,15 +61,16 @@ enum class StepFamily : unsigned {
     head,           // final norm and LM head
     head_readout,   // after the LM head projection: greedy / argmax, status and score readback up to the next stamp
     sampler,        // sampling / greedy decision / acceptance
-    drafter,        // drafter forward (all its layers)
+    drafter,        // drafter forward (all its layers, top-k and selector)
+    drafter_head,   // the drafter's head projection (its own W6 head or the reused target head)
     copies,         // eager copies and clears (level 2)
     count
 };
 
 inline constexpr unsigned kStepFamilies = static_cast<unsigned>(StepFamily::count);
 inline constexpr std::array<const char*, kStepFamilies> step_family_names{
-    "host", "other", "controller", "dense_proj", "attn_prologue", "attn_core", "attn_out", "conv_residual",
-    "moe_route", "moe_plan", "moe_experts", "head", "head_readout", "sampler", "drafter", "copies"};
+    "host", "setup", "other", "controller", "dense_proj", "attn_prologue", "attn_core", "attn_out", "conv_residual",
+    "moe_route", "moe_plan", "moe_experts", "head", "head_readout", "sampler", "drafter", "drafter_head", "copies"};
 
 // Device state, 64-bit words: [0] last stamp packed, then ticks, launches and stamps per family, then rounds.
 inline constexpr unsigned kFamilyTicksAt = 1U, kFamilyLaunchesAt = kFamilyTicksAt + kStepFamilies,

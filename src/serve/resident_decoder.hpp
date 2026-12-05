@@ -3314,7 +3314,11 @@ private:
         auto* const tail = draft_key != 0U ? speculative_round_draft_ : nullptr;
         const bool native_reply = speculative_round_graph_->native_reply();
         const bool sampled = sampled_inputs.picks != nullptr;
+        // STRIX_STEP_FAMILY_TIMER (a static load when off): other = verify inputs and target embedding up to the first
+        // layer stamp (closes `setup`), sampler = acceptance (greedy prefix, histories, reply, frontier advance),
+        // drafter = the successor draft.
         const auto enqueue_inputs = [&](auto* table) {
+            serve::step_family(serve::StepFamily::other, stream_.get());
             if (resident)
                 speculative_round_graph_->enqueue_resident_inputs(sampled ? sampled_inputs : tail->resident_inputs(),
                                                                  table, *mixed_greedy_prefix_, launch_lanes);
@@ -3326,6 +3330,7 @@ private:
         };
         const auto enqueue_draft = [&](bool capturing) {
             if (!tail || sampled) return;
+            serve::step_family(serve::StepFamily::drafter, stream_.get());
             tail->enqueue_draft(capturing, resident);
             if (resident) speculative_round_graph_->prepare_next_inputs(tail->resident_inputs());
         };
@@ -3379,6 +3384,7 @@ private:
                     enqueue_target(table);
                     output(table, true, false, wide);
                     mark(Phase::accept_begin);
+                    serve::step_family(serve::StepFamily::sampler, stream_.get());
                     mixed_greedy_prefix_->enqueue(launch_lanes, greedy_, stream_.get(), table);
                     repair_history(history_work);
                     speculative_round_graph_->enqueue_reply(backend_.resident_verify_flags(), capturing,
@@ -3478,6 +3484,7 @@ private:
         };
         const auto finish = [&](const auto* table, bool capturing, bool staged_history) {
             output(resident ? table : nullptr, native_reply);
+            serve::step_family(serve::StepFamily::sampler, stream_.get());
             if (repair_tapes) {
                 if (staged_history) {
                     speculative_round_graph_->enqueue_history(*mixed_greedy_prefix_, lanes.size(), history_work);

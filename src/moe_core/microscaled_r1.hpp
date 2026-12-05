@@ -1530,18 +1530,14 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[m
         const auto* input = args.activation + std::size_t{slot} * args.intermediate;
         float projected[DownColumns];
 #if defined(__HIPCC__)
-        if constexpr (Paired) {
-            dot_rows_with<Format, DownColumns, TailAhead, Trim>(
-                args.matrices[expert].down, col + offset, 0U, live - offset, input, args.intermediate, lane, projected,
-                nullptr, staged_input, args.stream_weights);
         if constexpr (kDeferred) {
             dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col + offset, 0U,
                                                                 live - offset, input, args.intermediate, lane,
                                                                 projected, nullptr, stage_now, args.stream_weights);
         } else if constexpr (Paired) {
-            dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col + offset, 0U, live - offset,
-                                                          input, args.intermediate, lane, projected, nullptr,
-                                                          staged_input, args.stream_weights);
+            dot_rows_with<Format, DownColumns, TailAhead, Trim>(
+                args.matrices[expert].down, col + offset, 0U, live - offset, input, args.intermediate, lane, projected,
+                nullptr, staged_input, args.stream_weights);
         } else {
             dot_rows_with<Format, DownColumns, TailAhead, Trim>(
                 args.matrices[expert].down, col, 0U, live, input, args.intermediate, lane, projected, nullptr, nullptr,

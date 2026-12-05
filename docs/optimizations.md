@@ -6604,7 +6604,7 @@ two applied at the store), dispatched by `enqueue_resident_q8_rows` (`src/core/r
   (-3.1 %) and 35.28 ms with the q4_g64 head. Those timings compared small-M SP4 to q4_g64 on the large tile with no
   bound `lowbit_rows`. Served decode not measured: the arm is command line only.
 - **Why no TURBO row yet:** the TURBO row carries q4 attention and a q4 head under a served receipt; replacing its head
-  needs the combined arm gated, the SP4 arm served and a served receipt at widths 1, 8 and 16.
+  needs the combined arm gated, the SP4 arm served and a served receipt (widths 1, 8 and 16 at the time; the fixed SP4T image now serves every decode and verify width).
 - **Off switch:** leave `STRIX_INK_LOWBIT_HEAD` unset.
 
 | model | SP4 head |
@@ -6651,7 +6651,7 @@ it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src
   candidates for the integrated measurement. The CLI measured 1.04–1.20× at the new points, including 64.06 to
   74.13 tok/s at 8,320 positions. The pack's held-out gate scored 8K, 32K and 64K. Shorter contexts use that quality
   evidence provisionally.
-- **Step widths:** every cohort width from 1 to the band (16) reads the low-bit image. With only widths 1, 8 and 16 a
+- **Step widths:** every decode and verify width reads the low-bit image (the fixed SP4T image; earlier: 1 to 16). With only widths 1, 8 and 16 a
   lane switched between the low-bit and the BF16 image while the cohort grew and shrank, so its ids followed the
   arrival timing (lane 0 of eight requests differed from its lone run, two identical eight-request runs differed).
   Served on gfx1151 (8 slots, context 4096, 128 tokens): lane 0 of eight requests equals its lone run and two runs

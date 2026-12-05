@@ -669,7 +669,9 @@ inline constexpr profile::LadderRow kMiniSp4GateDecodeBand{
         "partitioned by 2K / 8K prompt band. FG replay KL 0.00362, top-1 0.9815, dNLL +0.00570. "
         "Greedy already uses the BF16 screened head; v2 rescoring of materialized scores awaits the FAST rerun."},
 };
-// FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03 22:51).
+// History: FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03
+// 22:51). That ladder row is gone (FAST = sp4t-attn); the gate and receipt text stay as the evidence record and no
+// ladder row references kMiniSp4HeadDecodeReceipt.
 inline constexpr std::string_view kMiniSp4HeadGate =
     "Gate v2 decode 2026-12-03 (36 held-out windows w8+w2, pack 008a79f5 calibrated, head rescore k 256, "
     "policy weights.head.sp4t@1): FAST PASS strict and null-floor, replay KL 0.00135, top-1 0.9913, dNLL +0.00069; "

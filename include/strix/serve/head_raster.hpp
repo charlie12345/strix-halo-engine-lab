@@ -39,6 +39,7 @@ inline constexpr std::string_view kHeadRasterIdentity = "dense-bf16-fp32-softcap
     out += " identity=";
     out += kHeadRasterIdentity;
     out += " rows_per_tile=" + std::to_string(rows_per_tile) + " min_rows=" + std::to_string(min_rows);
+    out += head_pitched_rows_enabled() ? " pitched=on" : " pitched=off";
     out += " outputs_per_warp=2|1 order=output-major cache=default bits=identical";
     return out;
 }

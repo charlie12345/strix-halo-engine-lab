@@ -946,6 +946,9 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The pitched-rows check must compare the one-read pitched kernel with per-row launches: force the switch on
+    // before its first read, so an inherited STRIX_CUDA_HEAD_PITCHED_ROWS=0 cannot make it compare tile-4 with tile-4.
+    ::setenv("STRIX_CUDA_HEAD_PITCHED_ROWS", "1", 1);
     if (argc == 2 && std::strcmp(argv[1], "--pdl-witness") == 0) return screened_pdl_witness();
     bool want_bench = false, want_raster_bench = false;
     for (int i = 1; i < argc; ++i) {

@@ -1080,7 +1080,9 @@ public:
         const CoForwardPhaseImages images{compact(ResidentAppendKind::prefill, prefill_rows_),
                                           compact(ResidentAppendKind::decode, 1U)};
         // Prompt pieces span 1 .. prefill + tail rows; decode rows span one row, a verify window and the cohort width.
-        // The compact pass admits a row interval from one, so its two ends decide every count between them.
+        // The compact pass admits a row interval from one, so its two ends decide every count between them. Under
+        // resident_compact_weight_pass only a dual image's cohort decode width can fail; the other ends guard
+        // backends whose own policy differs.
         const bool prefill_fixed = compact(ResidentAppendKind::prefill, 1U) == images.prefill &&
             compact(ResidentAppendKind::prefill, prefill_rows_ + tail_rows_) == images.prefill;
         const bool decode_fixed = compact(ResidentAppendKind::verify, max_verify_rows()) == images.decode &&

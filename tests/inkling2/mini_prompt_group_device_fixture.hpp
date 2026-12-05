@@ -349,14 +349,17 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 #if defined(__HIPCC__)
     if (sp4_head) {
         // The served FAST decode-only SP4 head arm: the serve options' lever rule, the shared plan and loader, then the
-        // fixed decode image and its decode-only routes, as the served load binds them.
+        // decode-only routes (and, head-only, the fixed decode image) the served decoder binds. The served lane extent
+        // and FAST attention profile are not reproduced: the check is the decoder's phase-program state.
         constexpr auto tier = profile::Name::fast;
         MiniWeightOptions options;
         options.tier.profile = tier;
         const auto resolution = profile::resolve(kMiniProfile, options.tier);
         apply_mini_lowbit_head(options, resolution, true);
-        if (options.qualify != &kMiniSp4HeadPolicy || !options.qualify_decode_only)
-            throw std::invalid_argument("--sp4-head requires STRIX_INK_LOWBIT_HEAD=sp4t");
+        // sp4t: the head-only fixed image; sp4t-attn: SP4 attention + head (the turbo-wide image), decode-only routes.
+        const bool head_only = options.qualify == &kMiniSp4HeadPolicy;
+        if ((!head_only && options.qualify != &weight::kAttentionHeadSP4TPolicy) || !options.qualify_decode_only)
+            throw std::invalid_argument("--sp4-head requires STRIX_INK_LOWBIT_HEAD=sp4t or sp4t-attn");
         options.require_decode_pack |= mini_lowbit_head_explicit(*resolution.find(kMiniLowBitHead));
         const weight::WeightLoadExtent extent{context, lanes};
         const auto scope = mini_weight_scope(checkpoint, tier, options, extent);
@@ -366,9 +369,13 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
                 const bool fixed = serve::FixedWeightImagePack{true, lowbit.admitted != nullptr, lowbit.decode_only,
                     plan.head_storage == weight::kSP4TWeightStorage, plan.storage == weight::kBf16WeightStorage,
                     plan.gate_storage == weight::kBf16WeightStorage}.binds(serve::fixed_weight_image_requested());
-                if (!fixed) throw std::invalid_argument("the loaded pack is not the fixed SP4 head decode image");
+                if (lowbit.admitted == nullptr || !lowbit.decode_only || plan.head_storage != weight::kSP4TWeightStorage)
+                    throw std::invalid_argument("the loaded pack is not a decode-only SP4 head pack");
+                if (head_only && !fixed)
+                    throw std::invalid_argument("the head-only pack did not bind the fixed image "
+                                                "(STRIX_SERVE_SP4_HEAD_FIXED_IMAGE=0?)");
                 auto decoder_owner = load(formats, plan.roles(), std::move(lowbit));
-                if (!decoder_owner->bind_fixed_decode_weight_image())
+                if (head_only && !decoder_owner->bind_fixed_decode_weight_image())
                     throw std::logic_error("the decoder refused the fixed SP4 decode image");
                 decoder_owner->bind_decode_only_weight_routes();
                 return decoder_owner;

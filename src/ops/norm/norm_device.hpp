@@ -89,12 +89,20 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, floa
             a = square_step<square_form_of<Traits>()>(a, v[k]);
         }
     }
+    // Every lane loads its weights (index clamped into the row) and then selects: a load under the per-lane i < n
+    // branch waits for its own round trip before the next one is issued; these issue together.
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) {
-        const unsigned i = threadIdx.x + k * L;
-        wv[k] = 1.0F;
-        if constexpr (weighted) {
-            if (w && i < n) wv[k] = Traits::load(w, wt, i);
+    for (unsigned k = 0; k < Regs; ++k) wv[k] = 1.0F;
+    if constexpr (weighted) {
+        if (w != nullptr && n != 0U) {
+            float x[Regs];
+#pragma unroll
+            for (unsigned k = 0; k < Regs; ++k) {
+                const unsigned i = threadIdx.x + k * L;
+                x[k] = Traits::load(w, wt, i < n ? i : n - 1U);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < Regs; ++k) wv[k] = threadIdx.x + k * L < n ? x[k] : 1.0F;
         }
     }
     const float ss = Traits::template reduce<L>(s, a);

@@ -84,11 +84,15 @@ static __global__ void __launch_bounds__(kPairedBankThreads * kMaxBanks) transit
             if (norm_lane && i < width)
                 squares = ops::norm::square_step<ops::norm::square_form_of<Traits>()>(squares, v[k]);
         }
+        // Branch-free gain loads (index clamped into the row, then a select; without a gain the raw row's bytes are
+        // read and dropped): a load under a condition waits for its own round trip before the next is issued.
+        const bool has_gain = norm.gain != nullptr;
+        const auto* const gain = has_gain ? norm.gain : reinterpret_cast<const std::uint16_t*>(raw);
 #pragma unroll
         for (unsigned k = 0; k < kTransitionNormRegs; ++k) {
             const unsigned i = lane + k * kTransitionNormLanes;
-            weight[k] = 1.0F;
-            if (norm.gain && norm_lane && i < width) weight[k] = Traits::load(norm.gain, 0, i);
+            const float x = Traits::load(gain, 0, i < width ? i : width - 1U);
+            weight[k] = has_gain && norm_lane && i < width ? x : 1.0F;
         }
         const float sum = ops::norm::lds_halving_sum_lanes<kTransitionNormLanes>(scratch, squares, lane);
         const float factor = Traits::inv_sqrt(sum / static_cast<float>(width) + args.norm_epsilon);

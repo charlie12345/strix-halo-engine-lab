@@ -935,6 +935,15 @@ template <std::size_t Max, class Find, class Exact>
             for (std::size_t j = begin; j < i; ++j) {
                 const auto& projection = projections[j];
                 auto* y = projection.output + std::size_t{first} * projection.outputs;
+#if defined(__HIPCC__)
+                // A register-B image outside a group (output projection, K/V beside a BF16 tap) keeps its bound body
+                // at every height: the height-chosen fallbacks below would make a row's bits depend on its call height.
+                if (images[j]->register_b_bound()) {
+                    const auto status = images[j]->project(x, live, y, projection.outputs, epilogue, work, stream);
+                    if (status != success) return status;
+                    continue;
+                }
+#endif
                 if (images[j]->fuse_activation(x, y, projection.outputs, live) &&
                     images[j]->activation(rows) == TensorActivation::bf16) {
                     const auto status = images[j]->project_fused(x, live, y, projection.outputs,

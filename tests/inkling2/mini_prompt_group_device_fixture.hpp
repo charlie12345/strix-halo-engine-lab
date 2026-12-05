@@ -301,7 +301,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     if (tensor_attention && hip) {
         // HIP: the turbo-wide attention image (TURBO + the preset's W6 tiled / register-B members). Prefill runs the
         // tensor projections too (tensor-all-phases), so there is no BF16 prefill to compare: the group arm below
-        // must give every member, including one shorter than the W6 split height, its solo bits.
+        // must give every member its solo bits (grouped calls are taller than the solo ones and cross the split height).
         if (!narrow) throw std::invalid_argument("--tensor-attention on HIP is the narrow (--nvfp4/--coda) group");
         profile::Inputs inputs;
         inputs.profile = profile::Name::turbo;

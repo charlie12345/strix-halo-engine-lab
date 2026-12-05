@@ -140,7 +140,6 @@ public:
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false,
         [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off,
         [[maybe_unused]] bool w6_register_b = false) {
-        [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool w6_register_b = false) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);

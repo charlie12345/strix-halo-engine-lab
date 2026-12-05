@@ -184,7 +184,8 @@ public:
                      CliGroupedMoeRequest grouped_moe = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
-                   false, false, kv_form,
+                   load.verify_rows > kMiniMaxVerifyRows &&
+                       mini_verify_limit(load.packed_decode) == kMiniWideVerifyRows, false, kv_form,
                    kv_host_tail_rows, sp3_experts, 0U, 0U, kv_paged, tensor_formats,
                    narrow_policy, affine_dir, false, false, expert_width_route),
           projected_bias_(attn_projected_bias), block_wins_ties_(block_wins_ties),

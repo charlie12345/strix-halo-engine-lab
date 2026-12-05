@@ -246,7 +246,7 @@ inline std::string window_ids(const std::vector<std::uint32_t>& ids) {
 }
 
 inline int window_program_identity(const char* checkpoint, const WindowFixtureOptions& options) {
-    const bool wide = false;
+    const bool wide = mini_verify_limit(true) == kMiniWideVerifyRows;
     if (options.hybrid && (options.paged || options.tier != profile::Name::standard))
         throw std::invalid_argument("--hybrid requires the exact linear-KV fixture");
     auto eager_owner = window_decoder(checkpoint, false, wide, options);

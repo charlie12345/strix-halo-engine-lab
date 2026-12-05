@@ -229,14 +229,14 @@ inline MiniServeCohort make_mini_device_cohort(
             // and every partial commit replayed its kept rows: served code 100.9 tok/s vs 180.6 on the command line.
 #if defined(__HIPCC__)
             const unsigned tape_rows = resident_draft || (wide_verify.rows != 0U && wants_windows && kv_windows)
-                ? kMiniMaxVerifyRows : 0U;
+                ? mini_verify_limit(packed_decode) : 0U;
 #else
             const unsigned tape_rows = wants_windows && envcfg::flag("STRIX_INKLING_SERVE_TAPES", true)
-                ? kMiniMaxVerifyRows : 0U;
+                ? mini_verify_limit(packed_decode) : 0U;
 #endif
             const auto mixed_verify_rows = wants_windows
                 ? wide_verify.reserve(row_plan.mixed_rows(chunk, spec_limit, kMiniMaxVerifyRows),
-                                      spec_limit, kMiniMaxVerifyRows) : 0U;
+                                      spec_limit, mini_verify_limit(packed_decode)) : 0U;
             const MiniPromptExecution tensor_run{scope.cost_device, opt.context, chunk, kMiniBuildBackend, &promotion};
             auto tensor_formats = mini_tensor_weights(opt.weight_options, kServeHip, scope.device_class,
                                                       extent, tensor_run);
@@ -252,7 +252,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 packed_decode, step_graphs,
                 weights.roles(), tape_rows, draft_taps, rows, route ? opt.prefill_tail : 0U,
                 opt.experts_nvfp4, opt.controller_one_plane, route, lowbit, slot_cap,
-                false,
+                wants_windows && mini_verify_limit(packed_decode) == kMiniWideVerifyRows,
                 kServeHip && packed_decode, kv_form, opt.kv_host_tail_rows, opt.experts_sp3,
                 cold_layers, mixed_verify_rows, mode.paged, tensor_formats, opt.expert_nvfp4_policy,
                 opt.expert_affine4_dir, resident_draft, wide, live_experts,

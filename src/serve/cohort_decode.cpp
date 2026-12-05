@@ -5041,8 +5041,36 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                 round.resident_usable.assign(n, 1U);
                 if (resident_sampled)
                     backend_.verify_resident_sampled(groups, tokens, top, round.stops, round.resident_usable);
-                else
-                    backend_.verify_resident_greedy(groups, tokens, top, round.stops, round.greedy_keep, round.resident_usable);
+                else {
+                    // STRIX_SPEC_LAGGED_COMMIT: the gate names why this round is read before the next one is enqueued.
+                    // Every blocking case reads it now (the synchronous round); the lagged stretch needs a backend
+                    // that enqueues from device-resident inputs before the host commit (lags_resident_greedy).
+                    if (lag_gate_.enabled()) {
+                        LagRoundView view;
+                        view.covered = backend_.lags_resident_greedy();
+                        view.membership_changes = !waiting_.empty() || external_queued != 0U;
+                        view.stop_tokens = std::ranges::any_of(run, [](const Lane* lane) { return !lane->request.stop.empty(); });
+                        view.rollback = backend_.aborts_verify_lanes();
+                        for (std::size_t k = 0; k < n; ++k) {
+                            const auto emitted = run[k]->result.ids.size() + 1U;
+                            const auto limit = token_limit(run[k]->request);
+                            view.min_tokens_left = std::min(view.min_tokens_left,
+                                static_cast<unsigned>(std::min<std::size_t>(limit > emitted ? limit - emitted : 0U, ~0U)));
+                            view.window_rows = std::max(view.window_rows, groups[k].rows);
+                        }
+                        const auto block = lag_gate_.decide(view);
+                        if (++lag_blocks_[static_cast<unsigned>(block)] == 1U)
+                            std::fprintf(stderr, "strix-spec-lagged-commit/v1 block=%s lanes=%zu read=sync\n",
+                                         lag_block_name(block), n);
+                    }
+                    auto ticket = backend_.submit_resident_greedy(groups, tokens, top, round.stops, round.greedy_keep,
+                                                                  round.resident_usable);
+                    backend_.collect_resident_greedy(ticket);
+                    if (lag_gate_.enabled()) {
+                        (void)lag_gate_.enqueued();
+                        (void)lag_gate_.consumed(true);
+                    }
+                }
                 if (std::ranges::any_of(std::views::iota(std::size_t{0}, n), [&](std::size_t k) {
                         return round.resident_usable[k] == 0U || round.resident_usable[k] > groups[k].rows ||
                             (!resident_sampled &&

@@ -14,6 +14,7 @@
 #include "strix/serve/prompt_piece.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/serve/short_first.hpp"
+#include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/serve/step_planner.hpp"
 #include "strix/spec/arm_selector.hpp"
 #include "strix/spec/chain_arm.hpp"
@@ -362,6 +363,25 @@ public:
         std::span<std::uint32_t>) {
         throw std::logic_error("cohort backend does not stage resident proposals");
     }
+    // Split resident greedy round (STRIX_SPEC_LAGGED_COMMIT). submit_resident_greedy enqueues the round and returns
+    // its reply slot; collect_resident_greedy waits for that reply and leaves picks, keeps and usable rows in the
+    // spans given to submit. The defaults are the synchronous round: submit runs verify_resident_greedy whole (the
+    // reply is read inside it) and collect has nothing left to read, so the ids are those of the unsplit call.
+    // lags_resident_greedy() is true only for a backend that can enqueue round N+1 from device-resident inputs
+    // while round N is uncommitted; a backend that keeps false is always collected before its next submission.
+    struct ResidentTicket {
+        unsigned slot = 0U;
+        bool collected = false;
+    };
+    virtual ResidentTicket submit_resident_greedy(std::span<const CohortGroup> groups,
+        std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
+        std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
+        std::span<std::uint32_t> usable) {
+        verify_resident_greedy(groups, tokens, top, stops, keep, usable);
+        return {0U, true};
+    }
+    virtual void collect_resident_greedy(ResidentTicket& ticket) { ticket.collected = true; }
+    [[nodiscard]] virtual bool lags_resident_greedy() const { return false; }
     [[nodiscard]] virtual bool supports_resident_sampled() const { return false; }
     // A scored resident round writes its actual proposal IDs back in place.
     // Only the leading usable rows of each physical group may be sampled or committed.
@@ -1282,6 +1302,8 @@ private:
     void observe_cost(std::uint32_t rows, std::uint32_t lanes, double ms);
 
     CohortBackend& backend_;
+    LaggedCommitGate lag_gate_{spec_lagged_commit_enabled()};
+    std::array<std::uint64_t, 7U> lag_blocks_{};
     CohortConfig config_;
     struct ScheduleReceipt {
         const QualifiedCohortSchedule* plan = nullptr;

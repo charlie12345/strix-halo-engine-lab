@@ -260,8 +260,14 @@ __global__ __launch_bounds__(128) void bf16_route_topk_hip(
 
 }  // namespace detail
 
+// Grouped route (the sparse plan's carrier): fused router/top-k on by default, ids E/F checked equal on that path.
 inline bool hip_bf16_route_topk_enabled() {
     static const bool enabled = ::strix::env_flag_default_on("STRIX_HIP_MOE_ROUTE_TOPK");
+    return enabled;
+}
+// Ungrouped route (packed MoE): keeps the earlier default off until its own ids check covers it; "1" opts in.
+inline bool hip_bf16_route_topk_ungrouped_enabled() {
+    static const bool enabled = ::strix::env_flag_default_off("STRIX_HIP_MOE_ROUTE_TOPK");
     return enabled;
 }
 

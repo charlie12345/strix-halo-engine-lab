@@ -24,7 +24,8 @@
         // The per-visit failure word was cleared with the chunk flags.
         const auto fused = moe_core::try_enqueue_bf16_route_topk<MiniRoutePolicy, detail::MiniMoeMath, Traits>(
             rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(), route.ids.data(),
-            route.weights.data(), failure, stream_, dense_policy_.hip_fused_router());
+            route.weights.data(), failure, stream_, dense_policy_.hip_fused_router(),
+            moe_core::hip_bf16_route_topk_ungrouped_enabled());
         if (fused) {
             check(*fused);
         } else {

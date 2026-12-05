@@ -70,12 +70,15 @@ inline bool short_straight_switch() {
     return short_straight_override >= 0 ? short_straight_override != 0 : enabled;
 }
 
-// STRIX_HIP_MOE_SHORT_LDS_PAD=<bytes>: dynamic LDS reserved per short-schedule CTA (default 0). It only caps CTAs per
-// WGP (occupancy) at run time; the kernel never touches it, so bits are unchanged. Receipt once per process.
+// Occupancy of the short schedule: dynamic LDS reserved per CTA that the kernel never touches (bits unchanged).
+// The default 11776 B (+ 4608 B static = 16 KiB per CTA) caps a gfx1151 WGP (128 KiB LDS) at 8 CTAs = 8 waves per
+// SIMD, the rate optimum for this body (c1_h1e, rocprofv3 r8 W13+W2: 886 us at the 16-wave cap -> 790-816 us;
+// r4 586 -> 499-514 us; r1/r2 tie). STRIX_HIP_MOE_SHORT_LDS_PAD=<bytes> overrides (0 = no cap).
+inline constexpr unsigned kShortOccupancyLdsPad = 11776U;
 inline unsigned short_occupancy_lds() {
     static const unsigned bytes = [] {
-        const unsigned value = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_LDS_PAD", 0U, 0U, 60U * 1024U);
-        if (value != 0U) std::fprintf(stderr, "strix-hip-moe-short lds_pad=%u identity=unchanged\n", value);
+        const unsigned value = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_LDS_PAD", kShortOccupancyLdsPad, 0U, 60U * 1024U);
+        if (value != kShortOccupancyLdsPad) std::fprintf(stderr, "strix-hip-moe-short lds_pad=%u identity=unchanged\n", value);
         return value;
     }();
     return bytes;
@@ -679,7 +682,7 @@ inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t 
     STRIX_HIP_LAUNCH(Rdna3Layout,
         kernel<Binding, SparseWaves, Cached, Pretiled, Early, Short, SharedA, PanelRows, Fp16, PanelColumns, Persistent,
                Depth, Straight>
-            <<<grid, threads, Short ? short_occupancy_lds() : 0U, stream>>>(args));
+            <<<grid, threads, Short && Pretiled && !Persistent ? short_occupancy_lds() : 0U, stream>>>(args));
     return hipGetLastError();
 }
 

@@ -6,6 +6,7 @@
 #include "hy4/hip/hy4_hip_rows.hpp"
 #include "hy4/hy4_speculation.hpp"
 #include "strix/profiles/hy4.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/hy4/profile_options.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/pair/link.hpp"
@@ -506,6 +507,10 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
         const auto grouping = sv::PrefillGroupPolicy::from_process_env();
         auto slots = std::make_shared<SlotService>(std::move(native), options.slots, prefill_rows, grouping.groups());
         slots->backend.set_drafting(enabled);
+        // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): after the prompt passes the HipCohortBackend set.
+        const auto phase = sv::co_forward_phase_program(resolved->resolution.profile, {});
+        slots->backend.cohort().set_phase_program(phase);
+        sv::print_co_forward_receipt(stderr, "hy4", phase);
         SessionAssets assets;
         assets.tokenizer = std::move(tokenizer);
         assets.cohort = &slots->backend.cohort();

@@ -98,6 +98,10 @@ public:
     }
 
     [[nodiscard]] bool prefill_emits_first() const override { return true; }
+    // Phase-program co-forward (serve::PhaseProgram): a prompt runs as its lone tiled run (prefill_scoped) and the
+    // decode rows as verify, in one scheduler step; the first id stays in the lane's pending state (prefill_top).
+    void set_phase_program(serve::PhaseProgram program) { phase_ = program; }
+    [[nodiscard]] serve::PhaseProgram phase_program() const override { return phase_; }
     void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
         const auto held = first ? 0U : state_.at(lane).prompt.size();
         prefill_scoped(lane, tokens, first, held + tokens.size());
@@ -732,6 +736,7 @@ private:
     bool step_ = false;                                         // a verify waits for its commit
     PackedSlots packed_slots_{*this};
     std::optional<serve::PackedSlotCohort<PackedSlots>> packed_;
+    serve::PhaseProgram phase_{};
     bool packed_pending_ = false;
     bool packed_receipt_ = false;
 };

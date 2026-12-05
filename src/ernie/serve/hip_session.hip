@@ -6,6 +6,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/pair/lane_overlap.hpp"
 #include "strix/pair/link.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -63,6 +64,10 @@ SessionAssets load_local_service(const Options& options) {
     using Backend = sv::FixedKvCohort<LocalResident>;
     const auto rows = pair::serve_verify_rows(options.slots);
     auto backend = std::make_unique<Backend>(std::move(slots), context, rows, options.slots);
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+    const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
+    backend->set_phase_program(phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase);
     backend->bind_lanes(std::make_unique<pair::PairDraft<LocalResident>>(
         *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
         options.lane_speculation ? rows - options.slots : 0U));
@@ -309,6 +314,10 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
     const auto rows = options.lane_speculation ? pair::serve_verify_rows(options.slots) : pair::kVerifyRows;
     auto backend = std::make_unique<sv::FixedKvCohort<ResidentSlots>>(std::move(slot), context, rows,
         options.slots, sv::FixedKvCohort<ResidentSlots>::PrefillPolicy{}, std::max(rows, options.slots));
+    // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+    const auto phase = sv::co_forward_phase_program(options.pair.product.profile, {});
+    backend->set_phase_program(phase);
+    sv::print_co_forward_receipt(stderr, "ernie", phase);
     backend->bind_lanes(std::make_unique<pair::PairDraft<ResidentSlots>>(
         *resident, resident->mode(), options.lane_speculation ? options.slots : 1U,
         options.lane_speculation ? rows - options.slots : 0U));

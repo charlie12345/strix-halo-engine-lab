@@ -16,6 +16,7 @@
 #include "strix/minimax/session_startup.hpp"
 #include "strix/serve/cohort_pair_hello.hpp"
 #include "strix/serve/startup_phases.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_session_cli.hpp"
 #include <csignal>
 #include <cstring>
@@ -539,6 +540,11 @@ public:
         if (cohort_route) {
             cohort_native = std::make_unique<CohortNative>(run, slot_draft);
             cohort_lead = cohort::make_lead(*cohort_native, eng, eng.slots(), cohort_options);
+            {  // Co-forward (STRIX_SERVE_CO_FORWARD=1, FAST / TURBO): a later prompt rides the step where the lanes verify.
+                const auto phase = strix::serve::co_forward_phase_program(strix::minimax::defaults::profile_resolution(lookup, settings.opt.rank).profile, {});
+                cohort_lead.backend->set_phase_program(phase);
+                strix::serve::print_co_forward_receipt(stderr, "minimax", phase);
+            }
             cohort::DrafterPolicy drafter_policy;
             drafter_policy.mode = dspark_mode;
             drafter_policy.prior = dspark_prior;

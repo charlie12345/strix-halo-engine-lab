@@ -212,14 +212,9 @@ __global__ __launch_bounds__(RouteWaveGrid::threads_per_block) void route_wave_g
 
 // Projection policy of the fused BF16 router/top-k launch. wave_per_expert: the dense tight-row body, one expert per
 // wave (experts / 4 CTAs); the EXACT bits. cta_per_expert: one CTA per expert with K split over its 4 waves (experts
-// CTAs, every wave's loads issued together); another FP32 summation order, so a bit-changing FAST/TURBO lever
-// (STRIX_HIP_MOE_ROUTE_KSPLIT). Selection, ordering, weights and the After hook are the same code in both.
+// CTAs, every wave's loads issued together); another FP32 summation order, so a bit-changing FAST/TURBO lever that
+// the model's profile resolves (never EXACT). Selection, ordering, weights and the After hook are the same code in both.
 enum class RouteProjection : std::uint8_t { wave_per_expert, cta_per_expert };
-
-inline bool hip_route_ksplit_enabled() {
-    static const bool on = envcfg::flag("STRIX_HIP_MOE_ROUTE_KSPLIT", false, EnvFlagMatch::exact);
-    return on;
-}
 
 namespace detail {
 

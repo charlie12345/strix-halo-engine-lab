@@ -1689,6 +1689,7 @@ public:
     // runs (admitted on the qualified HIP target; declined elsewhere, CUDA included).
     bool set_prepared_round_fold(bool selected) { return backend_.set_prepared_round_fold(selected); }
     void set_route_prune(bool selected) { backend_.set_route_prune(selected); }
+    void set_route_ksplit(bool selected) { backend_.set_route_ksplit(selected); }
     // Resolved operand class of the FAST W4A4 expert lever (BF16 disables it); set once after
     // construction. No bool form: a bool would drop the class and run nearest@1 for mse / mse-gate-up.
     void set_moe_w4a4(moe_core::grouped_w4a4::Activations activations) { backend_.set_moe_w4a4(activations); }

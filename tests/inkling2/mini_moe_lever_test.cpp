@@ -994,6 +994,8 @@ struct FakeDecoder {
     void set_expert_gemm_turbo(bool turbo) { expert_turbo = turbo; }
     void enable_block_scaled_moe_decode() { block_scaled_decode = true; }
     void set_route_prune(bool selected) { prune = selected; }
+    bool ksplit = false;
+    void set_route_ksplit(bool selected) { ksplit = selected; }
     void set_attention_projected_bias(bool enabled) { projected = enabled; }
     bool set_prepared_round_fold(bool selected) { fold = selected; return selected && folds; }
     bool fp8_attention = false;
@@ -1091,6 +1093,42 @@ void test_dense_a4w4() {
     static_cast<void>(mini::configure_mini_decoder(decoder, resolved));
     require(decoder.dense == (mini::kMiniDenseQuery | mini::kMiniDenseGate | mini::kMiniDenseOutput),
             "the explicit dense value reaches the decoder");
+}
+
+// STRIX_HIP_MOE_ROUTE_KSPLIT (kMiniRouteKsplit): off by default with the incumbent identity, refused under EXACT,
+// admitted under FAST and TURBO on HIP with a distinct identity, declined (off) on CUDA, which has no fused router.
+void test_route_ksplit() {
+    const auto resolve = [](profile::Name tier, const char* value) {
+        mini::MiniWeightOptions options;
+        options.tier = inputs(tier);
+        options.tier.env = [value](const char* key) -> const char* {
+            return std::strcmp(key, "STRIX_HIP_MOE_ROUTE_KSPLIT") == 0 ? value : nullptr;
+        };
+        return mini::resolve_mini_profile(options, true);
+    };
+    for (const auto tier : {profile::Name::standard, profile::Name::fast, profile::Name::turbo}) {
+        const auto incumbent = resolve(tier, nullptr);
+        const auto disabled = resolve(tier, "0");
+        require(!mini::mini_route_ksplit(incumbent, "hip") && !mini::mini_route_ksplit(disabled, "hip") &&
+                    incumbent.fingerprint() == disabled.fingerprint(),
+                "K-split router is off by default and explicit off retains the identity");
+        bool hip = false, refused = false;
+        try {
+            const auto candidate = resolve(tier, "1");
+            hip = mini::mini_route_ksplit(candidate, "hip");
+            require(!mini::mini_route_ksplit(candidate, "cuda"), "CUDA declines the K-split router");
+            FakeDecoder decoder;
+            (void)mini::configure_mini_decoder(decoder, candidate);
+            require(decoder.ksplit == (mini::kMiniBuildBackend == "hip" && hip),
+                    "the resolved K-split router reaches the decoder only on HIP");
+            require(candidate.fingerprint() != incumbent.fingerprint(), "the K-split candidate has a distinct identity");
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        require(refused == (tier == profile::Name::standard) && hip == (tier != profile::Name::standard),
+                "EXACT refuses the K-split router; FAST and TURBO admit it on HIP");
+    }
+    std::puts("route ksplit PASS");
 }
 
 void test_route_prune() {
@@ -2216,6 +2254,7 @@ int main() {
         test_controller_planes();
         test_configure();
         test_route_prune();
+        test_route_ksplit();
         test_round_fold_admission();
         test_projected_bias();
         test_verify_rows();

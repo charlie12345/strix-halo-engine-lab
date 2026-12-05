@@ -742,9 +742,12 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
                                          bool combine_image, bool prepared_round_fold, bool attn_projected_bias,
                                          bool screened_head, unsigned verify_rows, bool route_prune,
                                          unsigned dense_a4w4 = 0U, bool fp8_attention = false,
-                                         bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false) {
+                                         bool block_scaled_moe_decode = false, bool expert_gemm_turbo = false,
+                                         bool route_ksplit = false) {
     decoder.set_route_prune(route_prune);
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
+    if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
+    else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
     if (block_scaled_moe_decode) decoder.enable_block_scaled_moe_decode();
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_prompt_fp8_attention(fp8_attention);
@@ -769,7 +772,7 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, const profile::Resolu
                                   mini_screened_head(tier), mini_verify_rows(tier), mini_route_prune(tier),
                                   mini_dense_a4w4(tier), mini_prompt_fp8_attention(tier),
                                   mini_block_scaled_moe_decode(tier, kMiniBuildBackend),
-                                  mini_expert_gemm_turbo(tier));
+                                  mini_expert_gemm_turbo(tier), mini_route_ksplit(tier, kMiniBuildBackend));
 }
 
 // The expert operand class a run on `backend` ("hip", "cuda") executes. The NVFP4 W4A4 classes run on the CUDA backend only

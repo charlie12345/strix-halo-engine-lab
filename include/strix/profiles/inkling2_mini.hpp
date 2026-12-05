@@ -348,6 +348,9 @@ inline constexpr std::string_view kMiniPromptFp8 = "inkling2-mini-prompt-fp8@1";
 inline constexpr std::string_view kMiniPromptBatch = "inkling2-mini-prompt-batch@1";
 // Packed decode and verify tail cap from the model's logical visit schedule.
 inline constexpr std::string_view kMiniRoutePrune = "inkling2-mini-route-prune@1";
+// HIP fused router/top-k with the K-split projection (moe_core::RouteProjection::cta_per_expert): another FP32 summation
+// order of the router logits, so expert picks may change. Explicit FAST/TURBO opt-in until its gate v2 receipt.
+inline constexpr std::string_view kMiniRouteKsplit = "moe.route.ksplit-cta@1";
 inline constexpr std::string_view kMiniIntegerPrefillDense = "integer.prefill.dense@1";
 inline constexpr std::string_view kMiniIntegerPrefillMoe = "integer.prefill.moe@1";
 inline constexpr std::string_view kMiniIntegerDecodeDense = "integer.decode.dense@1";
@@ -424,7 +427,7 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -569,6 +572,11 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
      .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
      .source = "pending a dedicated Gate v2 decode receipt and FAST-vs-TURBO timing in the packed decode/verify regime",
+     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
+    {.name = kMiniRouteKsplit, .env = "STRIX_HIP_MOE_ROUTE_KSPLIT", .option = "",
+     .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {}, .runnable = {false, true, false, true}, .target = "1", .off = "0",
+     .source = "HIP K-split router projection; pending gate v2 (free-running route flips) and the per-call router trace",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .omit_builtin_ladder = true},
     {.name = kMiniCudaSp4, .env = "STRIX_INK_CUDA_SP4", .option = "",
      .value = {"", "mma1", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
@@ -1024,6 +1032,21 @@ inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::s
                 &std::cerr);
             return false;
         }
+    }
+    return true;
+}
+
+// STRIX_HIP_MOE_ROUTE_KSPLIT=1: FAST/TURBO only (EXACT refuses); CUDA has no fused BF16 router and declines it.
+inline bool mini_route_ksplit(const profile::Resolution& tier, std::string_view backend) {
+    const auto* entry = tier.find(kMiniRouteKsplit);
+    if (entry == nullptr || entry->value == "0") return false;
+    if (entry->value != "1") throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT must be 0 or 1");
+    if (tier.profile != profile::Name::fast && tier.profile != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT=1 requires --profile fast or turbo");
+    if (backend != "hip") {
+        profile::process_declines().record({std::string(kMiniRouteKsplit), "1", "0", profile::DeclineOrigin::backend,
+            "", "the K-split router projection is a HIP fused-router policy"}, &std::cerr);
+        return false;
     }
     return true;
 }

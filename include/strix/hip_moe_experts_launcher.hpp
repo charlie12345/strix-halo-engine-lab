@@ -45,6 +45,9 @@ struct HipMoeExpertsLauncherConfig {
     // WMMA (known_rows::enqueue_prefill form 3). Serial and window rows are unaffected.
     bool prefill_f16wmma = false;
     bool prefill_moe_route_bf16 = false;
+    // kFastPrefillMoeKQuant (FAST opt-in, unqualified): the full-T exact prefill rows step runs the K-quant FP16 WMMA
+    // envelope (known_rows::enqueue_kquant_prompt) on the same rows, admission and status publication.
+    bool prompt_kquant_wmma = false;
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
 };

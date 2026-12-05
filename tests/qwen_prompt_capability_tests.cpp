@@ -9,6 +9,7 @@
 //    routed-expert union off and applies only the admitted EXACT organization; the qualified route is unchanged.
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
 #include "../apps/qwen_prompt_organization.hpp"
+#include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/shared_serving_geometry.hpp"
 
@@ -149,6 +150,13 @@ int main() try {
         bool refused = false;
         try { (void)qwen_lever::parse_grouped_moe_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_PROMPT_GROUPED_MOE refuses other values");
+        using qwen_lever::Tier;
+        expect(qwen_lever::prompt_moe_wmma(true, true, Tier::fast) && qwen_lever::prompt_moe_wmma(true, true, Tier::turbo) &&
+            !qwen_lever::prompt_moe_wmma(true, true, Tier::exact) && !qwen_lever::prompt_moe_wmma(true, true, Tier::quality) &&
+            !qwen_lever::prompt_moe_wmma(false, true, Tier::fast) && !qwen_lever::prompt_moe_wmma(true, false, Tier::turbo),
+            "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
+        expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
+            "the prompt MoE WMMA component has no --prefill-fast-components spelling");
         // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
         const auto wrong = prompt_manifest(q4, 48U);
         const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());

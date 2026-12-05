@@ -100,6 +100,11 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     if (std::string_view(value) == "0") return false;
     throw std::invalid_argument("STRIX_QWEN_PROMPT_GROUPED_MOE must be 0 or 1");
 }
+// STRIX_QWEN_PROMPT_MOE_WMMA=1 (opt-in, unqualified, lossy vs the serial row loop): the grouped prompt MoE runs on the
+// K-quant FP16 WMMA envelope. FAST and TURBO tiers only; EXACT and quality keep the grouped exact chain.
+[[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
+    return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
+}
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
     switch (tier) {

@@ -402,6 +402,9 @@ struct Options {
     // profile (no A8 arithmetic): the prompt route plans the routed experts as the exact known-window union.
     bool prompt_grouped_moe_request = true;
     bool prompt_grouped_moe = false;
+    // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
+    // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
+    bool prompt_moe_wmma = false;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -1002,8 +1005,9 @@ inline void validate_numerical_profile_cli(const Options& options) {
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
     const auto prefill = options.prefill_numerical_profile.value_or(options.numerical_profile);
     return {prefill, options.numerical_profile,
-        strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
-            (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U};
+        (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
+            (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
+        (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U)};
 }
 
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
@@ -4410,6 +4414,12 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.prompt_rows_admitted = prompt.admitted();
         options.prompt_grouped_moe = options.prompt_rows_admitted && options.prompt_grouped_moe_request && !a8 && !a8_down;
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
+        const auto tier = lever_tier(options.product_profile.profile);
+        const bool wmma_switch = strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
+        options.prompt_moe_wmma = qwen_lever::prompt_moe_wmma(wmma_switch, options.prompt_grouped_moe, tier);
+        if (wmma_switch)
+            result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
+                options.prompt_grouped_moe ? " moe_wmma=declined-tier" : " moe_wmma=declined-no-grouped-moe";
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";

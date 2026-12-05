@@ -3638,6 +3638,39 @@ std::uint64_t moe_exact_serial_scratch_bytes(std::uint32_t rows, const HipMoeExp
     if (!rows) throw std::invalid_argument("exact serial scratch needs at least one row");
     return exact_grouped_workspace_bytes(std::min(rows, moe_exact_serial_chunk_rows), config);
 }
+// prompt_kquant_wmma (fast component kFastPrefillMoeKQuant, FAST opt-in, unqualified): the same admitted full-T rows on
+// the K-quant FP16 WMMA envelope (known_rows::enqueue_kquant_prompt). The union workspace gets the exact chain's
+// completion Summary of the last min(count, 8) rows; the envelope's row statuses fold into its status word, published
+// as the exact chain publishes it (nonzero fails closed).
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+static moe_q4k_a8::known_rows::KQuantPromptRows kquant_prompt_rows(const HipMoeExpertsLauncherConfig& config,
+    const ExactKnownRows& x, std::uint32_t count) {
+    const auto& t = x.rows.front().tensors;
+    moe_q4k_a8::known_rows::KQuantPromptRows p;
+    p.rows = count; p.hidden = config.hidden_size; p.intermediate = config.intermediate_size;
+    p.experts = config.expert_count; p.top_k = config.top_k;
+    p.gate_type = t.gate.manifest->ggml_type; p.up_type = t.up.manifest->ggml_type; p.down_type = t.down.manifest->ggml_type;
+    p.gate = static_cast<const unsigned char*>(x.gate); p.up = static_cast<const unsigned char*>(x.up);
+    p.down = static_cast<const unsigned char*>(x.down);
+    p.input = {x.hidden.base, x.hidden.row * sizeof(std::uint16_t)};
+    p.routes = {x.routes.base, x.routes.row * sizeof(std::uint32_t)};
+    p.route_weights = {x.weights.base, x.weights.row * sizeof(float)};
+    p.output = {x.output.base, x.output.row * sizeof(std::uint16_t)};
+    return p;
+}
+// One decision for preflight and launch: the envelope runs only when its contract, the reservation made at window setup
+// and the route plan (no route prune) admit the step; otherwise the step keeps the exact chain (witness once).
+static bool kquant_prompt_selected(const HipMoeExpertsLauncherConfig& config, const moe_q4k_a8::known_rows::KQuantPromptRows& p) {
+    const char* why = !moe_q4k_a8::known_rows::kquant_prompt_supported(p) ? "weights/geometry/rows outside the envelope" :
+        !moe_q4k_a8::known_rows::kquant_prompt_ready(p) ? "not reserved at setup" :
+        config.prefill_moe_route_prune.active() ? "route prune" : nullptr;
+    if (why) {
+        static const bool noted = [&] { std::fprintf(stderr, "prompt MoE WMMA declined for a step: %s (exact chain)\n", why); return true; }();
+        (void)noted;
+    }
+    return !why;
+}
+#endif
 void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
     (void)prepare_exact_known_rows(rows, config, window, serial, true);
@@ -3645,7 +3678,29 @@ void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDis
 void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial) {
     const auto count = static_cast<std::uint32_t>(rows.size());
-    exact_known_rows_enqueue(config, prepare_exact_known_rows(rows, config, window, serial, true), count, 0U);
+    const auto x = prepare_exact_known_rows(rows, config, window, serial, true);
+#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
+    auto p = kquant_prompt_rows(config, x, count);
+    if (!config.prompt_kquant_wmma || !kquant_prompt_selected(config, p)) { exact_known_rows_enqueue(config, x, count, 0U); return; }
+    const auto stream = hip_execution_stream();
+    check_hip(hipPeekAtLastError(), "prompt MoE WMMA stale error");
+    const std::uint32_t E = config.expert_count, K = config.top_k;
+    const auto at = [&](std::uint64_t offset) { return reinterpret_cast<std::uint32_t*>(x.arena + offset); };
+    auto* status = at(x.layout.status);
+    auto* counts = at(x.layout.counts);
+    const std::uint32_t summary_first = count > 8U ? count - 8U : 0U, summary_rows = count - summary_first;
+    check_hip(hipMemsetAsync(at(0), 0, x.layout.offsets, stream), "prompt MoE WMMA union clear");
+    exact_grouped_lists(summary_rows, K, E, exact_rows_from(x.routes, summary_first), exact_rows_from(x.weights, summary_first),
+        status, counts, counts, at(x.layout.offsets), at(x.layout.pairs), stream);
+    STRIX_HIP_LAUNCH_GGL(Wave32, exact_rows_summary_kernel, dim3(1), dim3(32), 0, stream, at(x.layout.offsets), at(x.layout.pairs),
+        E, K, summary_rows, summary_rows, status, reinterpret_cast<q51_known_rows::Summary*>(x.arena), counts);
+    check_hip(hipGetLastError(), "prompt MoE WMMA summary");
+    p.status_or = status;
+    moe_q4k_a8::known_rows::enqueue_kquant_prompt(p, stream);
+    enqueue_deferred_moe_status(status, DeferredMoeDomain::legacy);
+#else
+    exact_known_rows_enqueue(config, x, count, 0U);
+#endif
 }
 void moe_experts_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& workspace, MoeExactSerialScratch serial) {

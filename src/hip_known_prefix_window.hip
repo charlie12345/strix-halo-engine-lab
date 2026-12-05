@@ -1454,6 +1454,15 @@ struct HipKnownPrefixWindow::Impl {
         // fast-prefill-f16wmma-v1 moe component: T-row prefill blocks run the routed MoE in FP16 WMMA.
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
+        routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
+#if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
+        // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
+        if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
+           moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
+               routed_config.expert_count,routed_config.top_k}))
+            guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
+                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
+#endif
         routed_config.prefill_moe_route_prune=prefill_route_prune_active();
         routed_config.q4k_a8_stats=config.q4k_a8_stats;
         routed_config.q4k_a8_quiescence=std::make_shared<HipSetupQuiescenceGuard>();

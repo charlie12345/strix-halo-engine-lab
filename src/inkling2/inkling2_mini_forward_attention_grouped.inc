@@ -260,6 +260,7 @@
         const auto prepare_with = [&](const auto& body) {
             if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
+                    // No K-split scratch: Bf16RowsSplit and the split_k fixture serve force_multirow only.
                     {native, rows, *rows_profile_, std::span<float>{}}, adapter.null_applications};
                 return body(batch);
             }

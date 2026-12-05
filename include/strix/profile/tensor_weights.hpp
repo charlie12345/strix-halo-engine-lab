@@ -156,8 +156,10 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
         out.activation8 = false;
     }
     out.cuda_head_activation8 = !hip && out.head == int8_row && out.head_activation == by_rows;
+    // FAST/TURBO: the row-banded INT8 head serves every row count (no FP32-reduction BF16 head above 32 rows, the
+    // wide verify passes of C8..C64 speculation); STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0 restores the band.
     out.cuda_head_all_rows = out.cuda_head_activation8 &&
-        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", false, EnvFlagMatch::exact);
+        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", lossy, EnvFlagMatch::exact);
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
     // One read for the CLI and the server: the padded MMA head for narrow widths (pad columns are never picked).
     out.pad_narrow_head = lossy && !hip &&

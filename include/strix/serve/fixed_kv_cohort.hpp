@@ -164,8 +164,10 @@ public:
     if (!envcfg::flag(control, prefer_single || require_single, match)) return MixedVerifyPass::split;
     return require_single || env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
-// STRIX_SERVE_FIXED_DEPTH (exact "1", default OFF; a FAST default waits for gate v2): the reference rule (vLLM V1
-// DFlash2 speculator: K drafts for every request every step, no cost gate). Every live lane of a batched served
+// STRIX_SERVE_FIXED_DEPTH: the reference rule (K drafts for every request every step, no cost gate). Unset, the
+// engine's band decides (CohortConfig::fixed_depth_rows, model data: a batched round whose fixed shape, width x (K + 1)
+// rows, fits the band runs fixed; 0 = no band); "1" forces it at every width, "0" keeps the incumbent policy everywhere.
+// Every live lane of a batched served
 // round (two or more lanes, not a wide round) is offered depth min(max_draft, K) capped only by the structural
 // limits (verify budget, physical rows, the lane's window/positions/tokens); the measured lane-cost policy, the
 // startup price table, the round depth chooser, the speculation floor and the acceptance trim are bypassed. Off,
@@ -177,6 +179,23 @@ struct FixedServeDepth {
     [[nodiscard]] static bool requested() {
         static const bool on = envcfg::flag(control, false, EnvFlagMatch::exact);
         return on;
+    }
+    // The explicit setting: unset -> the band decides; "1" -> on at every width; any other value -> off.
+    [[nodiscard]] static bool overridden() {
+        static const bool set = envcfg::text(control) != nullptr;
+        return set;
+    }
+    // Whether a round of `width` live lanes runs the fixed depth: the explicit setting, else the engine's band.
+    [[nodiscard]] static constexpr bool in_band(std::uint32_t width, std::uint32_t band_rows) noexcept {
+        return band_rows != 0U && static_cast<std::uint64_t>(width) * (depth + 1U) <= band_rows;
+    }
+    [[nodiscard]] static bool active(std::uint32_t width, std::uint32_t band_rows) {
+        return overridden() ? requested() : in_band(width, band_rows);
+    }
+    [[nodiscard]] static std::string band_receipt(std::uint32_t band_rows) {
+        return std::string("strix-fixed-depth-band/v1 depth=") + std::to_string(depth) + " band_rows=" +
+               std::to_string(band_rows) + " max_width=" + std::to_string(band_rows / (depth + 1U)) + " source=" +
+               (overridden() ? (requested() ? "env-on" : "env-off") : band_rows != 0U ? "engine" : "none");
     }
     // The depth a fixed round offers: the configured maximum, capped by K and by the structural round limit.
     [[nodiscard]] static constexpr std::uint32_t offer(std::uint32_t max_draft, std::uint32_t structural) noexcept {

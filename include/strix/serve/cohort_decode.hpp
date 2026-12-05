@@ -1031,6 +1031,10 @@ struct CohortConfig {
     // qualified-schedule table keeps one target row per lane at every width above one. Engine data, bound per
     // backend; STRIX_SERVE_FIXED_COHORT_PLAN=1/0 overrides it. Scheduling only: the ids do not depend on it.
     bool fixed_cohort_plan = false;
+    // FAST/TURBO fixed served depth band (FixedServeDepth, fixed_kv_cohort.hpp): a batched round whose fixed shape
+    // (live lanes x (K + 1) rows) fits these rows offers every lane the fixed depth, wider rounds keep the price.
+    // Engine data per backend, 0 = no band; STRIX_SERVE_FIXED_DEPTH=1/0 overrides it. Never EXACT. Scheduling only.
+    std::uint32_t fixed_depth_rows = 0U;
     // EXACT tier (every engine, every backend): the schedule is a function of the requests, never of measured wall
     // time. The decoder clears lane_speculation.select_by_live, adaptive_draft_depth and price_mixed_rows after
     // reading the A/B switches, so experimental overrides cannot select them, and disables learned costs and

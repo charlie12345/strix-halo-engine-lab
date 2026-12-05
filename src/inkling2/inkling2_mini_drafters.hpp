@@ -79,6 +79,14 @@ namespace strix::inkling2 {
 [[nodiscard]] constexpr bool mini_served_speculation_floor(bool wide_verify, bool windows, profile::Name tier) noexcept {
     return wide_verify && windows && (tier == profile::Name::fast || tier == profile::Name::turbo);
 }
+// Fixed served depth band (serve::CohortConfig::fixed_depth_rows), models/inkling2-mini.toml
+// [drafter.policy.fixed_depth_rows]: CUDA FAST/TURBO batched rounds with the wide verify graphs (a fixed C8 round is 64
+// rows, above the verify rows). HIP keeps the price (the fixed depth lost C8 in its wide leave-one-out); EXACT never.
+[[nodiscard]] constexpr std::uint32_t mini_served_fixed_depth_rows(bool hip, bool batched_wide_verify,
+                                                                   profile::Name tier) noexcept {
+    return !hip && batched_wide_verify && (tier == profile::Name::fast || tier == profile::Name::turbo)
+        ? static_cast<std::uint32_t>(model_data::inkling2_mini::drafter::policy::fixed_depth_rows::cuda) : 0U;
+}
 
 using MiniDrafterRequest = spec::dflash::DrafterPairRequest;
 using MiniDrafters = spec::dflash::DrafterPair;

@@ -44,8 +44,20 @@ int main() {
     require(!FixedServeDepth::applies(true, false, false, true, false, 64U), "no batched drafter");
     require(!FixedServeDepth::applies(true, false, false, true, true, 1U), "C1 keeps the singleton route");
     require(!FixedServeDepth::applies(true, false, false, true, true, 64U, true), "EXACT keeps its round shape");
+    // Band (env unset: the engine's rows decide): a fixed round of width x 8 rows inside the band runs fixed.
+    require(!FixedServeDepth::overridden(), "test environment leaves the switch unset");
+    require(FixedServeDepth::active(8U, 256U), "C8 inside a 256-row band");
+    require(FixedServeDepth::active(32U, 256U), "C32 fills a 256-row band");
+    require(!FixedServeDepth::active(33U, 256U), "C33 above a 256-row band");
+    require(!FixedServeDepth::active(64U, 256U), "C64 keeps the price");
+    require(!FixedServeDepth::active(8U, 0U), "no band keeps the incumbent policy");
+    require(!FixedServeDepth::in_band(0xFFFFFFFFU, 0xFFFFFFFFU), "band product does not wrap");
+    require(FixedServeDepth::band_receipt(256U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=256 max_width=32 source=engine", "band receipt");
+    require(FixedServeDepth::band_receipt(0U) ==
+                "strix-fixed-depth-band/v1 depth=7 band_rows=0 max_width=0 source=none", "band receipt none");
     // Receipt.
-    const auto on = FixedServeDepth::receipt(true, true, true);
+    const auto on =FixedServeDepth::receipt(true, true, true);
     require(on == "strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=1 "
                   "round_proposer=1", "receipt on");
     const auto off = FixedServeDepth::receipt(false, false, true);

@@ -450,7 +450,6 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     namespace dense = attn_core::dense;
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
         0U, window, 0U, true, {}, {}, 0U};
-        0U, window, 0U, true, {}, {}};
     // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
     namespace skw = attn_core::split_kv_window;
     if (!window_workspace.empty() && skw::admits(rows, window, kGroup)) {

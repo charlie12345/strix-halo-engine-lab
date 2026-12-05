@@ -54,6 +54,7 @@ inkling2_mini_test(resident-forward mini_resident_forward_test.cpp)
 inkling2_mini_test(verify-route mini_verify_route_test.cpp)
 inkling2_mini_test(logit-rows mini_logit_rows_test.cpp)
 inkling2_mini_test(moe-lever mini_moe_lever_test.cpp)
+inkling2_mini_test(serve-preset mini_serve_preset_test.cpp)
 inkling2_mini_test(integer-projection mini_integer_projection_test.cpp)
 inkling2_mini_test(prefill-rows mini_prefill_rows_test.cpp)
 # The native device runtime header against the host CUDA runtime stub (injected device-memory refusals).

@@ -1,6 +1,7 @@
 #include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
+#include "inkling2_mini_serve_preset.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
@@ -134,6 +135,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
     out.weight_options.tier.backend = resolved.backend;
+    // STRIX_SERVE_PRESET: the shared binder (same call as the command line), before anything reads its switches.
+    (void)bind_mini_serve_preset(resolved.backend, out.weight_options.tier.profile, out.dflash_off,
+        no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr);
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.

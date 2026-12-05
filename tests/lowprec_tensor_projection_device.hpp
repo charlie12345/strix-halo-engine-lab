@@ -119,7 +119,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         if (!weight::subslice(slice, {0U, std::size_t{narrow_outputs} * k * 2U}, narrow_source))
             throw std::runtime_error("could not slice the tiled W6 panel tail fixture");
         narrow_image = rp::Image::load(format, device, narrow_source, narrow_outputs, k, stream, false, schedule,
-                                       std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, register_b);
+                                       std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, false,
+                                       strix::weight::W6PostScale::off, register_b);
         other_image = narrow_image.get();
     }
     const std::array<const rp::Image*, 2U> images{image.get(), other_image};

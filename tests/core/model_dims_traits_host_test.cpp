@@ -40,12 +40,12 @@ static_assert(kFlashNext == hc::kernel && hc::kernel_admits(kFlashNext));
 // Q4: W8192, 32768 norm bytes, 81 mixers; its tile shape is not the kernel's, so both HC paths decline it.
 static_assert(kQ4.width() == 8192U && kQ4.normalized_bytes() == 32768U && kQ4.mixers() == 81U);
 static_assert(!hc::kernel_admits(kQ4));
-// Same flattened width with another split (H5120 C2) and another rank are declined; the layer count is not a tile
-// dimension (it sets the mixer coverage only).
+// Same flattened width with another split (H5120 C2), another rank and another layer count are declined (the
+// launcher registers the prefetch variant for the kernel's layer count only).
 static_assert(!hc::kernel_admits({5120U, 2U, 320U, 48U}));
 static_assert(!hc::kernel_admits({2560U, 4U, 256U, 48U}));
 static_assert(!hc::kernel_admits({2560U, 4U, 320U, 0U}));
-static_assert(hc::kernel_admits({2560U, 4U, 320U, 40U}) && hc::Geometry{2560U, 4U, 320U, 40U}.mixers() == 81U);
+static_assert(!hc::kernel_admits({2560U, 4U, 320U, 40U}) && hc::Geometry{2560U, 4U, 320U, 40U}.mixers() == 81U);
 
 // Controller: the shape the HIP and CUDA bodies were written with (H2304 -> 9 values per thread, rank 64).
 static_assert(cb::InstantiatedShape::width == 2304U && cb::InstantiatedShape::rank == 64U &&

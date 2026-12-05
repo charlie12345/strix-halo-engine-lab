@@ -53,11 +53,11 @@ inline constexpr Geometry kernel{static_cast<std::uint64_t>(detail::described::d
                                  static_cast<std::uint64_t>(detail::described::dims::layers)};
 static_assert(kernel.width() % 32U == 0U && kernel.rank % 32U == 0U);
 
-// The kernels take the per-mixer tile shape (hidden, streams, rank) of `kernel`; the layer count only sets the number
-// of mixers the plan covers, which derives from the model.
+// The kernels take the per-mixer tile shape (hidden, streams, rank) of `kernel`, and the HIP next-tile prefetch
+// variant is registered for the kernel's layer count only (hip_hyper_mix_launcher.hip kHcPrefetchLayers); every
+// other geometry is declined here, so the catalog, the planner and the launcher admit the same models.
 [[nodiscard]] constexpr bool kernel_admits(const Geometry& g) noexcept {
-    return g.hidden == kernel.hidden && g.streams == kernel.streams && g.rank == kernel.rank && g.layers != 0U &&
-           g.layers <= (0xffffffffULL - 1U) / 2U;
+    return g.hidden == kernel.hidden && g.streams == kernel.streams && g.rank == kernel.rank && g.layers == kernel.layers;
 }
 
 }  // namespace strix::hc_tile

@@ -1591,7 +1591,7 @@ struct GdnWindowBinder {
     using Gate = GdnGate;
     using Control = GdnWindowControl;
     static constexpr std::uint32_t max_rows = kGdnWindowRows, taps = kGdnWindowKernel;
-    static constexpr std::uint32_t key_head_dim = GdnHeadDims::key_head_dim, value_head_dim = GdnHeadDims::value_head_dim;
+    static constexpr std::uint32_t key_head_dim = GdnHeadDims::key_head_dim;  // = value_head_dim (static_assert above)
 };
 namespace gwin = ops::recur::window;
 template <unsigned Rows> using GdnWindowRows = gwin::RowSet<Rows>;
@@ -4225,7 +4225,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         const bool fits = witness_ok || four || dispatch
                         || (lean ? (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U>(blocks))
                                  : (vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value>(blocks)));
-        if ((qpf2k & 4U) && !fused_a8 && count % 8U == 0U && count >= 8U && first.head_dim == 128U && fits) {
+        if ((qpf2k & 4U) && !fused_a8 && count % 8U == 0U && count >= 8U && first.head_dim == GdnHeadDims::value_head_dim && fits) {
             // Check the actual FP16 variants in both launch modes before replacing any FP32 stores.
             const auto fits16 = [&]<unsigned Cc, unsigned Nan>() {
                 return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true>(blocks)

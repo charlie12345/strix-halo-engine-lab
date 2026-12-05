@@ -49,8 +49,8 @@ STRIX_NVFP4_TILE_HD std::uint32_t rows_padded(std::uint32_t rows) { return (rows
 inline constexpr std::uint32_t kNormQuantMaxIn = 8192;
 STRIX_NVFP4_TILE_HD bool norm_quantize_fits(std::uint32_t in) { return in != 0 && in % kK == 0 && in <= kNormQuantMaxIn; }
 // The gated (GDN) RMSNorm + pack contract, a trait of the GDN value-head width (descriptor gdn.value_head_dim). fits() is
-// the binding check: the runtime head width must equal the compiled one (else decline), rows hold whole heads and fit
-// the fused quantiser.
+// the check a caller binding this route applies: the runtime head width must equal the compiled one (else decline),
+// rows hold whole heads and fit the fused quantiser.
 template <std::uint32_t Head>
 struct GatedNormHead {
     static_assert(Head != 0 && kK % Head == 0, "norm_quantize_fits(in) implies whole gated-norm heads");

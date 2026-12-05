@@ -115,6 +115,10 @@ constexpr std::uint32_t kHcTiles = HcwSplit::tiles, kHcTile = HcwSplit::tile, kH
                         kHcPartBlocks = HcwSplit::part_blocks;
 // Layers of the model whose next-tile HC prefetch plan this TU registers (hc_projection_prefetch: 2 L + 1 sites).
 constexpr std::uint32_t kHcPrefetchLayers = ::strix::model::narrow<std::uint32_t>(hc_flash::dims::layers);
+// The catalog/planner admission (hc_tile::kernel_admits) and these launcher traits must describe one tile shape.
+static_assert(::strix::hc_tile::kernel.hidden == kHcHidden && ::strix::hc_tile::kernel.streams == kHcStreams &&
+                  ::strix::hc_tile::kernel.rank == kHcRank && ::strix::hc_tile::kernel.layers == kHcPrefetchLayers,
+              "the HC prefetch admission geometry is the launcher's fast-path geometry");
 constexpr std::uint32_t kStagedThreads = 128;
 constexpr std::uint32_t kStagedOutputs = 8;
 constexpr std::uint32_t kStagedPitch = kStagedThreads + 1;

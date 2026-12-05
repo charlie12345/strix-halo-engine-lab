@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/residual_image_pool.hpp"
 #include "exec/hip_decode_small_ops.hpp"
 
 #include "inkling2_mini_calibration.hpp"
@@ -283,6 +284,9 @@ private:
             for (auto& input : attention_input_) input = take();
             operator_output_ = take();
             residual_ = take();
+            pool_images_[0] = hidden_;
+            pool_images_[1] = entry_hidden_;
+            for (std::size_t b = 0; b < block_storage_.size(); ++b) pool_images_[2U + b] = block_storage_[b];
         }
 
         // Visits [first, last) (default: the whole walk). first > 0: the seam images of mini_seam_layout(first) are
@@ -301,6 +305,13 @@ private:
                     backend_.prepare_paged_attention(groups_);
             } else if constexpr (requires { backend_.prepare_paged_attention(*session_, chunk_); }) {
                 backend_.prepare_paged_attention(*session_, chunk_);
+            }
+            // Copy fold (core/residual_image_pool.hpp): whole walks only; a pipeline seam keeps the fixed arena layout of
+            // mini_seam_layout.
+            fold_ = core::copy_fold_enabled() && first == 0U && last == kLogicalVisits;
+            if (fold_) {
+                block_images_.fill(Pool::none);
+                hidden_image_ = pool_.hold(0U);
             }
             if (first == 0U) {
                 backend_.copy(embeddings, hidden_);
@@ -324,8 +335,15 @@ private:
         }
 
         void save_core_entry() {
-            backend_.copy(MiniConstRows(hidden_), entry_hidden_);
             entry_blocks_ = block_count_;
+            if (fold_) {
+                // The loop entry visit starts a residual block (static_assert below): hidden is only read until its
+                // block hand-over, so the entry pins the hidden image instead of copying it.
+                entry_image_ = pool_.hold(hidden_image_);
+                entry_hidden_ = pool_images_[entry_image_];
+                return;
+            }
+            backend_.copy(MiniConstRows(hidden_), entry_hidden_);
         }
 
         void capture_previous_pass(unsigned) {
@@ -336,6 +354,15 @@ private:
         }
 
         void restore_core_entry() {
+            if (fold_) {
+                for (unsigned b = entry_blocks_; b < block_count_; ++b)
+                    pool_.release(std::exchange(block_images_[b], Pool::none));
+                pool_.release(hidden_image_);
+                hidden_image_ = pool_.hold(entry_image_);
+                hidden_ = pool_images_[hidden_image_];
+                block_count_ = entry_blocks_;
+                return;
+            }
             backend_.copy(MiniConstRows(entry_hidden_), hidden_);
             // Those prefix block images were never overwritten by the pass.
             block_count_ = entry_blocks_;
@@ -435,9 +462,18 @@ private:
             stage(serve::StepStage::convolution);
             if (block_start) {
                 if (!tailed) convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
-                const auto block = block_storage_[block_count_];
-                backend_.copy(MiniConstRows(hidden_), block);
-                blocks_[block_count_++] = block;
+                if (fold_) {
+                    // Block hand-over: the committed block is the hidden image itself (read-only from here); hidden
+                    // continues in a free arena image, first written by this visit's MoE sum.
+                    pool_.release(std::exchange(block_images_[block_count_], hidden_image_));
+                    blocks_[block_count_++] = hidden_;
+                    hidden_image_ = pool_.acquire();
+                    hidden_ = pool_images_[hidden_image_];
+                } else {
+                    const auto block = block_storage_[block_count_];
+                    backend_.copy(MiniConstRows(hidden_), block);
+                    blocks_[block_count_++] = block;
+                }
             } else if (!tailed) {
                 convolve_add(visit, MiniConvolutionStream::attention, operator_output_, residual_, hidden_,
                              residual_, true, false);
@@ -613,6 +649,15 @@ private:
         std::array<MiniConstRows, kPhysicalLayers / kResidualBlockLayers> blocks_{};
         unsigned block_count_ = 0;
         unsigned entry_blocks_ = 0;
+        // Copy fold state: hidden, entry and the block images as indices of the arena images they reference.
+        static constexpr std::size_t kFoldImages = 2U + kPhysicalLayers / kResidualBlockLayers;
+        using Pool = core::ResidualImagePool<kFoldImages>;
+        static_assert(kCoreFirst % kResidualBlockLayers == 0U, "copy fold: the loop entry must start a residual block");
+        std::array<MiniMutableRows, kFoldImages> pool_images_{};
+        Pool pool_{};
+        std::array<unsigned, kPhysicalLayers / kResidualBlockLayers> block_images_{};
+        unsigned hidden_image_ = Pool::none, entry_image_ = Pool::none;
+        bool fold_ = false;
     };
 
     Backend& backend_;

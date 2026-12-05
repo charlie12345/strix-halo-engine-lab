@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/pointwise.hpp"
+#include "core/residual_image_pool.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/serve/async_decode.hpp"
@@ -138,6 +139,24 @@ struct SnapshotDecodePicks {
 
     __device__ void operator()(std::size_t row) const {
         destination[row] = picks(static_cast<unsigned>(row));
+    }
+};
+
+// The decode reply of one step as one launch (STRIX_SERVE_COPY_FOLD): element r < rows is the pick of row r, then the
+// status words, then the auxiliary word, at the reply offsets the two separate device copies wrote (same words).
+template <class Picks>
+struct SnapshotDecodeReply {
+    Picks picks;
+    std::uint32_t* destination;
+    const unsigned* status;
+    const unsigned* auxiliary;
+    std::size_t rows;
+    std::size_t status_words;
+
+    __device__ void operator()(std::size_t element) const {
+        if (element < rows) destination[element] = picks(static_cast<unsigned>(element));
+        else if (element < rows + status_words) destination[element] = status[element - rows];
+        else destination[element] = *auxiliary;
     }
 };
 
@@ -340,6 +359,13 @@ private:
     template <class Picks>
     static void snapshot(Stream stream, std::span<unsigned> tokens, Picks picks, unsigned* flags,
                          std::span<const unsigned> status, const unsigned* auxiliary) {
+        if (core::copy_fold_enabled() && flags == tokens.data() + tokens.size()) {
+            const std::size_t words = tokens.size() + status.size() + (auxiliary ? 1U : 0U);
+            device::native::check(core::pointwise::elements(words,
+                SnapshotDecodeReply<Picks>{picks, tokens.data(), status.data(), auxiliary, tokens.size(), status.size()},
+                stream), "snapshot decode reply");
+            return;
+        }
         device::native::check(core::pointwise::elements(tokens.size(),
             SnapshotDecodePicks<Picks>{picks, tokens.data()}, stream), "snapshot decode picks");
         if (!status.empty())

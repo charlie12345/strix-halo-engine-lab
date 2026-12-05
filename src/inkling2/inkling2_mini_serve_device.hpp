@@ -512,7 +512,9 @@ inline MiniServeCohort make_mini_device_cohort(
             co_forward_regime.backend = kServeHip ? "hip" : "cuda";
             const bool co_forward = mini_co_forward_requested(opt.tier, opt.weight_options.tier.env, co_forward_regime,
                                                               &std::cerr);
-            decoder->set_co_forward(co_forward && route && !calibrated && cold_layers == 0U);
+            // A calibrated pack co-forwards on its fixed decode image only: each phase program then reads one image
+            // (the decoder checks it); a width-selected pack would let the schedule pick the decode image.
+            decoder->set_co_forward(co_forward && route && (!calibrated || fixed_decode_image) && cold_layers == 0U);
             // HIP packed decode splits a wide round over the resident pass limit. The slot count still
             // sizes the decoder's logical row images. A lone verify window has its own forward budget.
             const auto forward_rows = std::max({row_plan.decode_pass, windows ? decoder->max_slot_window() : 1U,
@@ -668,6 +670,13 @@ inline MiniServeCohort make_mini_device_cohort(
               << " prefill_chunk " << chunk_rows
               << " co_forward_requested " << ((opt.co_forward_requested || cohort->forward_prompt_rows().enabled()) ? "on" : "off")
               << " co_forward_tokens " << cohort->forward_prompt_rows().co_forward_rows
+              << " co_forward_images "
+              << (!cohort->forward_prompt_rows().phase_programs ? "off"
+                  : cohort->forward_prompt_rows().decode_compact
+                      ? (cohort->forward_prompt_rows().prefill_compact ? "prefill=compact,decode=compact"
+                                                                      : "prefill=incumbent,decode=compact")
+                      : (cohort->forward_prompt_rows().prefill_compact ? "prefill=compact,decode=incumbent"
+                                                                      : "prefill=incumbent,decode=incumbent"))
               << " moe_decode " << mini_decode_form_name(packed_decode)
               << " wide_dense_gemm " << (dense_policy.cuda_candidate()
                     ? serve::ResidentDensePolicy::cuda_candidate_identity : "off")

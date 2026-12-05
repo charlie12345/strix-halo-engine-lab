@@ -151,6 +151,11 @@ struct ForwardPromptRows {
     std::uint32_t unified_window_rows = 0;  // staged rows per decode lane in the mixed pass (0 = backend window limit)
     bool decode_first = false;              // resident packet puts verify before prompt chunks
     bool phase_programs = false;            // schedule whole pieces, with separate prefill and verify programs
+    // Phase programs: the weight image (head included) each phase reads, true = the low-bit compact copy. The
+    // prefill program serves every prompt piece on prefill_compact and the verify program every decode row on
+    // decode_compact, as the solo programs do; the two may differ (a low-bit decode head beside a BF16 prompt head).
+    bool prefill_compact = false;
+    bool decode_compact = false;
     [[nodiscard]] constexpr bool enabled() const noexcept { return rows != 0U && prompt_rows != 0U; }
     [[nodiscard]] constexpr std::uint32_t piece(bool first) const noexcept {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;

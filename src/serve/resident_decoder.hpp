@@ -1044,12 +1044,18 @@ public:
             if (roles[i] != 0U) prompt_window_slots_.push_back(lanes[i].slot);
     }
 
+    // Phase programs (co_forward_limits) run the prompt pieces on the prefill program and the decode rows on the verify
+    // program, so each phase keeps the weight image (head included) its solo program reads. The phases may differ:
+    // a fixed low-bit decode head beside the BF16 prompt head is one identity per phase. Co-forward binds where each
+    // phase reads one image for every row count and cohort width it can carry, so the schedule (which pieces and
+    // which decode widths share an iteration) cannot move a row onto another image.
     void set_co_forward(bool enabled) {
+        const auto images = co_forward_phase_images();
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
             decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
-            !backend_.lowbit_applies(ResidentAppendKind::decode, 1U) &&
-            !backend_.lowbit_applies(ResidentAppendKind::prefill, prefill_rows_);
+            images.has_value();
+        co_forward_images_ = images.value_or(CoForwardPhaseImages{});
     }
 
     [[nodiscard]] serve::ForwardPromptRows co_forward_limits() const noexcept {
@@ -1057,7 +1063,31 @@ public:
         return {.rows = prefill_rows_ + tail_rows_, .lane_rows = prefill_rows_ + tail_rows_,
                 .prompt_rows = std::numeric_limits<unsigned>::max(),
                 .co_forward_rows = prefill_rows_ + tail_rows_ + std::max(decode_rows_, mixed_verify_rows_),
-                .members = decode_rows_, .decode_windows = true, .phase_programs = true};
+                .members = decode_rows_, .decode_windows = true, .phase_programs = true,
+                .prefill_compact = co_forward_images_.prefill, .decode_compact = co_forward_images_.decode};
+    }
+
+    // The per-phase image identity of the phase programs, or none when a phase's image depends on its row count or
+    // cohort width (a dual BF16 / low-bit image inside its narrow band: the schedule would pick the image).
+    struct CoForwardPhaseImages {
+        bool prefill = false;
+        bool decode = false;
+    };
+    [[nodiscard]] std::optional<CoForwardPhaseImages> co_forward_phase_images() const noexcept {
+        const auto compact = [this](ResidentAppendKind kind, unsigned rows, unsigned width = 0U) {
+            return backend_.lowbit_applies(kind, rows, width);
+        };
+        const CoForwardPhaseImages images{compact(ResidentAppendKind::prefill, prefill_rows_),
+                                          compact(ResidentAppendKind::decode, 1U)};
+        // Prompt pieces span 1 .. prefill + tail rows; decode rows span one row, a verify window and the cohort width.
+        // The compact pass admits a row interval from one, so its two ends decide every count between them.
+        const bool prefill_fixed = compact(ResidentAppendKind::prefill, 1U) == images.prefill &&
+            compact(ResidentAppendKind::prefill, prefill_rows_ + tail_rows_) == images.prefill;
+        const bool decode_fixed = compact(ResidentAppendKind::verify, max_verify_rows()) == images.decode &&
+            compact(ResidentAppendKind::decode, 1U, decode_rows_) == images.decode &&
+            compact(ResidentAppendKind::verify, std::max(decode_rows_, mixed_verify_rows_)) == images.decode;
+        if (!prefill_fixed || !decode_fixed) return std::nullopt;
+        return images;
     }
 
     [[nodiscard]] bool co_forward_prompt_eligible(const serve::CohortPrefillScope& scope) const {
@@ -2923,6 +2953,7 @@ private:
     std::vector<unsigned> pass_ids_;    // decode_slots input snapshot
     std::vector<unsigned> pass_picks_;  // decode_slots picks, published after the last pass
     bool co_forward_enabled_ = false;
+    CoForwardPhaseImages co_forward_images_{};
     std::optional<device::native::Buffer<float>> group_heads_;  // the last row of each member of the last prompt group
     int group_taps_switch_ = group_taps_switch();
     bool group_taps_bound_ = false;     // unbound residents keep refusing draft taps

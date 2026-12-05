@@ -37,7 +37,7 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices: a function of the shape only. The most slices (<= 8) that divide the K64 stages and leave each
+// Logical K slices: a function of the shape only. The most slices (<= kMaxSlices = 6) that divide the K64 stages and leave each
 // slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 6. Eight slices at
 // K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
 inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U;

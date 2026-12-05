@@ -277,11 +277,6 @@ public:
     [[nodiscard]] unsigned outputs() const noexcept { return outputs_; }
     [[nodiscard]] TensorWeight format() const noexcept { return format_; }
     [[nodiscard]] std::size_t bytes() const noexcept { return storage_bytes_; }
-#if defined(__HIPCC__)
-    [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
-#else
-    [[nodiscard]] static constexpr bool register_b_bound() noexcept { return false; }
-#endif
     [[nodiscard]] unsigned splits(unsigned rows = 1U) const noexcept {
         return tensor_projection_live_splits(schedule_, rows, inputs_, splits_, attention_candidate_);
     }

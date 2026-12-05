@@ -468,6 +468,21 @@ def reuse_from(p, path):
     return reused
 
 
+def expert_q8_0(p, layers):
+    """Store the routed experts of blocks `layers` as Q8_0 quantized from the release (a quality raise of the few
+    blocks a gate window attributes its loss to, tools/qwen4/expert_attr.py). Returns the changed names."""
+    names = []
+    for i, (name, shape, gtype, prod) in enumerate(p.items):
+        mt = re.match(r"blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$", name)
+        if mt and int(mt.group(1)) in layers:
+            p.items[i] = (name, shape, GGML_Q8_0, prod)
+            names.append(name)
+    missing = set(layers) - {int(n.split(".")[1]) for n in names}
+    if missing:
+        raise Refused("--q8-expert-layers: no routed experts in block(s) %s" % sorted(missing))
+    return names
+
+
 def take_from(p, paths, pattern):
     """Plan items whose name matches `pattern` are copied byte for byte from the (possibly multi-part) GGUF `paths`
     with THAT file's stored type (e.g. a published pack's imatrix experts next to our Q8_0 dense tensors). Every match
@@ -679,7 +694,7 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
-            take=None):
+            take=None, q8_expert_layers=()):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
@@ -691,9 +706,12 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     stray = [k for k in skipped if not k.startswith("model.visual.") and not (k.startswith("mtp.") and not mtp_out)]
     if stray:
         raise Refused("release tensors with no engine tensor: " + ", ".join(stray[:8]))
+    hi = expert_q8_0(p, q8_expert_layers)
     taken = []
     if take:
         paths, pattern = take
+        if hi:  # the raised blocks keep their plan (Q8_0 from the release); every other block is taken
+            pattern = r"^(?!blk\.(%s)\.)(?:.*?%s)" % ("|".join(str(i) for i in sorted(q8_expert_layers)), pattern)
         if any(os.path.abspath(x) == os.path.abspath(out) for x in paths):
             raise Refused("--take-from must name other files than OUT")
         taken = take_from(p, paths, pattern)
@@ -703,6 +721,8 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
            "main": {"path": out, "blocks": tc["num_hidden_layers"], "tensors": len(p.items),
                     "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
+    if hi:
+        rec["main"]["q8_0_experts"] = hi
     if taken:
         types = {}
         for _, t, _ in taken:
@@ -897,6 +917,8 @@ def main(argv=None):
                     "stored type, from this pack (all its parts, comma separated); e.g. a published pack's experts")
     ap.add_argument("--take", metavar="REGEX", default=r"\.ffn_(gate|up|down)_exps\.weight$",
                     help="tensor-name regex for --take-from (default: the routed experts)")
+    ap.add_argument("--q8-expert-layers", metavar="L[,L2]", default="", help="store these blocks' routed experts "
+                    "Q8_0 from the release (with --take-from: every other block's experts are still taken)")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
@@ -928,7 +950,8 @@ def main(argv=None):
         if not a.hf_dir or not a.out:
             ap.error("HF_DIR and OUT are required")
         take = (a.take_from.split(","), a.take) if a.take_from else None
-        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take)
+        rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
+                      tuple(int(x) for x in a.q8_expert_layers.split(",") if x))
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

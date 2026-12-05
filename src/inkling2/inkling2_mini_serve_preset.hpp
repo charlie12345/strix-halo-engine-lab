@@ -8,13 +8,16 @@
 // fixed depth K = 7 for every live width, its W6 projections and W6 shared head, the replayed speculative round and
 // decode step, and the HIP decode / prefill levers of this configuration. HIP gfx1151 only.
 //
-// turbo-wide is also the all-low-bit image: SP4 (strix.sp4t) for every dense decode matrix (attention q/k/v/o, the
-// attention output gate and the head: STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate, the governed gate pack), NVFP4 experts on
+// turbo-wide is also the low-bit image, one format per role: the attention projections are W6 tiled images
+// (STRIX_INK_W6_TILED_ATTENTION, read by STRIX_INK_W6_REGISTER_B), so SP4 (strix.sp4t) takes only the head
+// (STRIX_INK_LOWBIT_HEAD=sp4t; an SP4 attention arm would bind a second format to the attention roles, which
+// profile::resolve_resident_weight_roles refuses at startup), NVFP4 experts on
 // every layer (STRIX_MOE_EXPERTS_NVFP4=optimal21: the checkpoint's MXFP8 layers are transcoded at load by the shared
 // NVFP4 codec, weight/formats/microscaled_encode.hpp) and the FP8 KV cache (--kv fp8: the HIP gate v2 FAST + TURBO
-// PASS row of session/kv_form_matrix.hpp; the wide set keeps nvfp4). The gate arm bound by the preset keeps its
-// measured band (kMiniSp4GateDecodeBand, checked at load by mini_preset_gate_admission): outside it the instance
-// runs sp4t-attn with a strix-decline line; inside it a missing gate pack refuses the start (no silent fallback).
+// PASS row of session/kv_form_matrix.hpp; the wide set keeps nvfp4). A preset that binds the SP4 gate arm
+// (kPresetGateArm; turbo-wide does not) keeps its measured band (kMiniSp4GateDecodeBand, checked at load by
+// mini_preset_gate_admission): outside it the instance runs sp4t-attn with a strix-decline line; inside it a missing
+// gate pack refuses the start (no silent fallback).
 #include "strix/profile/serve_preset.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/serve_switches.hpp"
@@ -65,12 +68,14 @@ inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
     {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
-    // All-low-bit image: SP4 attention q/k/v/o + output gate + head (governed pack inkling2-mini-sp4t-attn-gate) ...
-    {"sp4-dense", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    // Low-bit image: SP4 head only (the attention roles are the W6 tiled images above: one format per role) ...
+    {"sp4-head", "STRIX_INK_LOWBIT_HEAD", "sp4t"},
     // ... and NVFP4 experts on every layer (MXFP8 layers transcoded at load, optimal21 scale search).
     {"experts-nvfp4", "STRIX_MOE_EXPERTS_NVFP4", "optimal21"},
 }};
-inline constexpr std::string_view kTurboWideLowBitHead = "sp4t-attn-gate";
+inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
+// The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).
+inline constexpr std::string_view kPresetGateArm = "sp4t-attn-gate";
 // The preset's KV word (an explicit --kv wins).
 inline constexpr std::string_view kTurboWideKv = "fp8";
 
@@ -144,8 +149,8 @@ inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_vi
 //   tier stage (after the decode step plan):   bind_mini_serve_preset          -> wide binds here.
 // Each stage ignores the other's value; both go through mini_serve_preset_requested(), so an unknown value throws once, at the
 // option stage.
-// The option stage's result: which sub-binder owns the value, and whether the SP4 gate arm came from the preset (not
-// from an explicit STRIX_INK_LOWBIT_HEAD): the launcher copies it into MiniWeightOptions::preset_gate, which makes the
+// The option stage's result: which sub-binder owns the value, and whether the SP4 gate arm came from a preset (not
+// from an explicit STRIX_INK_LOWBIT_HEAD; turbo-wide binds the head-only arm, so it is false there): the launcher copies it into MiniWeightOptions::preset_gate, which makes the
 // load check the gate's measured band and require its pack (mini_preset_gate_admission).
 struct MiniServePresetOptions {
     MiniServePreset kind = MiniServePreset::none;
@@ -160,7 +165,7 @@ inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view ba
     const auto binding = bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put, kv);
     for (const auto& b : binding.levers)
         out.preset_gate |= b.source == profile::serve_preset::Source::preset && b.member.env == "STRIX_INK_LOWBIT_HEAD" &&
-                           b.value == mini_serve_preset::kTurboWideLowBitHead;
+                           b.value == mini_serve_preset::kPresetGateArm;
     return out;
 }
 

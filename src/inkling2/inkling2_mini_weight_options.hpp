@@ -80,7 +80,8 @@ struct MiniWeightOptions {
     // Automatic SP4 head arm (the FAST column, sp4t): the head copy of the same governed pack beside the model, one
     // load-time instance image (no live-width routing).
     bool governed_head{};
-    // The SP4 gate arm (sp4t-attn-gate) was bound by STRIX_SERVE_PRESET=turbo-wide, not set explicitly: the load checks
+    // The SP4 gate arm (sp4t-attn-gate) was bound by a serve preset, not set explicitly (turbo-wide binds sp4t, so
+    // never there): the load checks
     // its measured band and requires its pack (mini_preset_gate_admission).
     bool preset_gate{};
 };
@@ -1219,7 +1220,7 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return selected;
 }
 
-// The SP4 gate arm bound by STRIX_SERVE_PRESET=turbo-wide (options.preset_gate) keeps the measured band of its ladder
+// The SP4 gate arm bound by a serve preset (options.preset_gate; turbo-wide binds the head-only sp4t) keeps the measured band of its ladder
 // row (kMiniSp4GateDecodeBand: device, decode context, lanes), which the profile never checks for an env-bound value.
 // The command line (prompt + generated positions, one lane) and the server (configured context, configured slots,
 // before the compact one-lane leg) call this one rule on the instance's extent after mini_decode_lowbit_head.
@@ -1410,8 +1411,10 @@ inline weight::CalibratedPackSource mini_lowbit_pack_source(const std::string& m
     if (options.qualify_decode_only)
         if (const auto* binding = mini_governed_sp4_pack(options.qualify))
             return binding->source(model, supplied, options.governed_sp4);
-    // The FAST head arm (sp4t, head alone) reads the head copy of the same governed SP4 pack.
-    if (options.qualify_decode_only && options.governed_head) return kMiniSp4AttnPack.source(model, supplied, true);
+    // The head arm (sp4t, head alone: the FAST column or STRIX_SERVE_PRESET=turbo-wide) reads the head copy of the same
+    // governed SP4 pack beside the model; an explicit setting keeps STRIX_LOWBIT_PACK as its override.
+    if (options.qualify_decode_only && options.qualify == &kMiniSp4HeadPolicy)
+        return kMiniSp4AttnPack.source(model, supplied, options.governed_head);
     return weight::CalibratedPackBinding{}.source(model, supplied);
 }
 

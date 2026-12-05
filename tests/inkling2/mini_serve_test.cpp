@@ -2487,8 +2487,8 @@ void cuda_served_route_incumbent() {
 
 } // namespace
 
-// STRIX_SERVE_PRESET=turbo-wide binds the SP4 gate arm; the load keeps its measured band (kMiniSp4GateDecodeBand:
-// gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
+// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds the head-only sp4t) keeps its
+// measured band (kMiniSp4GateDecodeBand: gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
 // arm lowers to sp4t-attn, the cell states it, and the pack is not required.
 void preset_gate_band() {
     struct Case {

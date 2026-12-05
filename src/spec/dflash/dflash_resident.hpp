@@ -1853,7 +1853,6 @@ private:
     }
 
     void enqueue_foreground_round(RoundDrafts& round, std::span<const LaneRequest> lanes) {
-        serve::step_family(serve::StepFamily::drafter, stream_);  // STRIX_STEP_FAMILY_TIMER: foreground cohort draft
         resident_draft_transaction([&] {
             lane_contexts_.resize(lane_slots_);
             device_ops::transform(lane_slots_, SeedRoundForeground{round.takes->device(), wide_round_ ? nullptr : round.next.data(), round.input.data()},
@@ -2920,6 +2919,9 @@ private:
     void draft_lane_pass(std::span<const LaneRequest> lanes, std::size_t first_lane, bool can_reuse_staging,
                          const device_ops::LaneInput* inputs = nullptr, bool sampled = false,
                          ResidentBlockReplies* replies = nullptr) {
+        // STRIX_STEP_FAMILY_TIMER (a static load when off): every lane draft pass (cohort lanes, foreground round,
+        // batched proposals): context projection, layers, then drafter_head / drafter in score_block_rows.
+        serve::step_family(serve::StepFamily::drafter, stream_);
         device_ops::gpu::clear(failure_.data(), sizeof(unsigned), stream_);
 #if !defined(__HIPCC__)
         projection_binding_frozen_ = true;

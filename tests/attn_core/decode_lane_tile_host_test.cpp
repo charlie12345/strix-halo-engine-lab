@@ -366,8 +366,8 @@ void resolver() {
             const auto exact = strix::serve::resolve_resident_cuda_decode_attention(Name::quality, true, both);
             const auto fast = strix::serve::resolve_resident_cuda_decode_attention(Name::fast, true, both);
             const auto turbo = strix::serve::resolve_resident_cuda_decode_attention(Name::turbo, true, both);
-            // Gate v2 passed (ready), but no ladder timing row yet: only an explicit "1" binds it.
-            const bool enabled = split && std::string_view(split) == "1";
+            // Gate v2 passed and the CUDA startup ladder row admits the default: on unless "0" turns it off.
+            const bool enabled = !split || std::string_view(split) == "1";
             assert(!exact.row_split && exact.layout == PreparedDecodeLanes::legacy);
             assert(fast.row_split == enabled && turbo.row_split == enabled);
             assert(fast.layout == (enabled ? candidate : PreparedDecodeLanes::four_rows) && turbo.layout == candidate);
@@ -386,24 +386,34 @@ void resolver() {
     }
 }
 
-// Startup bind: the split is Gate v2 ready in FAST and TURBO, but the ladder rule lowers a lossy
-// cell without a measured timing row, so with no environment every tier keeps the ordered layout
-// and the route line says why; an explicit "1" binds the split identity in FAST and TURBO.
+// Startup bind: the split is Gate v2 ready in FAST and TURBO and the CUDA startup ladder row (FAST; TURBO inherits the
+// FAST cell) makes it the default of the resident CUDA step. Outside that scope (no backend) the ladder rule still
+// lowers it as unmeasured; "0" turns it off; STANDARD and QUALITY never run it.
 void step_split_startup_default() {
     using strix::profile::Name;
     const strix::profile::Lookup none = [](const char*) -> const char* { return nullptr; };
     const strix::profile::Lookup on = [](const char* key) -> const char* {
         return std::string_view(key) == strix::attn_core::kDecodeStepSplitEnv ? "1" : nullptr;
     };
+    const strix::profile::Lookup off = [](const char* key) -> const char* {
+        return std::string_view(key) == strix::attn_core::kDecodeStepSplitEnv ? "0" : nullptr;
+    };
     for (const auto tier : {Name::fast, Name::turbo}) {
-        assert(!strix::serve::step_attention_split_candidate(tier, none));
-        assert(!strix::serve::resolve_resident_cuda_decode_attention(tier, true, none).row_split);
+        assert(strix::serve::step_attention_split_candidate(tier, none));
+        const auto defaulted = strix::serve::resolve_resident_cuda_decode_attention(tier, true, none);
+        assert(defaulted.row_split && defaulted.identity() == strix::serve::kResidentRowSplitIdentity);
+        assert(!strix::serve::step_attention_split_candidate(tier, off));
+        assert(!strix::serve::resolve_resident_cuda_decode_attention(tier, true, off).row_split);
         strix::profile::Inputs inputs;
         inputs.profile = tier;
         inputs.env = [](const char*) -> const char* { return nullptr; };
-        const auto resolved = strix::profile::resolve(strix::serve::kStepAttentionSplitProfile, inputs);
-        const auto* entry = resolved.find(strix::serve::kStepAttentionSplit);
+        const auto unscoped = strix::profile::resolve(strix::serve::kStepAttentionSplitProfile, inputs);
+        const auto* entry = unscoped.find(strix::serve::kStepAttentionSplit);
         assert(entry && entry->value == "0" && entry->ladder.find("unmeasured") != std::string::npos);
+        inputs.backend = "cuda";
+        const auto scoped = strix::profile::resolve(strix::serve::kStepAttentionSplitProfile, inputs);
+        entry = scoped.find(strix::serve::kStepAttentionSplit);
+        assert(entry && entry->value == "1" && entry->ladder.find("startup cuda") != std::string::npos);
         const auto bound = strix::serve::resolve_resident_cuda_decode_attention(tier, true, on);
         assert(bound.row_split && bound.identity() == strix::serve::kResidentRowSplitIdentity);
     }

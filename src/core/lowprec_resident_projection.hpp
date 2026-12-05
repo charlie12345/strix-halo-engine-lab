@@ -494,7 +494,6 @@ public:
                     outputs[i] = projections[i].output + std::size_t{first + base} * projections[i].outputs;
                 if (const auto status = register_b_launch(bound, input + std::size_t{base} * first_image.inputs_, live,
                         std::span<float* const>(outputs.data(), count), std::span<const unsigned>(pitches.data(), count),
-                        epilogue, 0.0F, work, stream); status != success)  // softcap 0: project_group refuses bf16_softcap
                         epilogue, 0.0F /* never bf16_softcap here */, work, stream); status != success)
                     return status;
                 base += live;

@@ -235,6 +235,8 @@ struct HipKnownPrefixWindow::Impl {
     HipElementwiseLauncherConfig elementwise_config;
     q51_known_rows::Workspace routed_workspace;
     q51_known_rows::Workspace prefill_routed_workspace; // all T rows of a prefill step (STRIX_PREFILL_FULL_MOE)
+    std::shared_ptr<void> exact_serial_owner;          // q4pf-moe block-GEMV chain scratch (exact profile)
+    MoeExactSerialScratch exact_serial{};
     // Segmented prefill blocks of fewer than T rows: the CSR of their full union per row count (allocated at admission).
     std::map<std::uint32_t, q51_known_rows::Workspace> prefill_union_workspace;
     std::uint32_t prefill_union_rows = 0; // rows of the last full prefill union (0: T)
@@ -1316,6 +1318,19 @@ struct HipKnownPrefixWindow::Impl {
                     moe_experts_known_prefill_rows_launch(rows,self.routed_for_prefill(rows),self.routed_workspace,self.prefill_union(count));
                     self.prefill_union_rows=count==self.prefill->logical_rows?0U:count;
                 }});
+        } else if(moe && window.routed_expert_union_steps && exact_serial.base) {
+            // q4pf-moe: exact profile on the block-GEMV chain: all T rows of a routed step through the q4pf-P1
+            // grouped chain (one launch set per chunk of moe_exact_serial_chunk_rows rows), bitwise the serial rows;
+            // the 8-row union workspace keeps the last tile's completion Summary.
+            prefill_entries.push_back({KnownWindowR2Variant::routed_q51_union_rows8_v1,this,
+                [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                    const auto& self=*static_cast<Impl*>(object);
+                    moe_experts_known_prefill_exact_rows_preflight(rows,self.routed_config,self.routed_workspace,self.exact_serial);
+                },
+                [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                    const auto& self=*static_cast<Impl*>(object);
+                    moe_experts_known_prefill_exact_rows_launch(rows,self.routed_config,self.routed_workspace,self.exact_serial);
+                }});
         }
         if(!gdn) return;
         prefill_entries.push_back({KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1,this,
@@ -1424,6 +1439,18 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
         routed_config.wave_rows=config.moe_wave_rows;
+        // q4pf-moe: block-GEMV chain layers of the exact profile (no moe-wave-rows) run the q4pf-P1 grouped chain in an
+        // owned serial scratch sized for one chunk of the window's (or the full-T step's) rows.
+        if(exact && !routed_config.wave_rows) {
+            const auto bytes=moe_exact_serial_scratch_bytes(prefill?prefill->logical_rows:window.logical_rows,routed_config);
+            void* memory=nullptr;
+            guard.run([&] { hip_check(hipMalloc(&memory,bytes),"allocate known-window exact routed serial scratch"); });
+            exact_serial_owner=std::shared_ptr<void>(memory,[](void* p){ if(p) (void)hipFree(p); });
+            const auto base=reinterpret_cast<std::uintptr_t>(memory);
+            if(base%256U) throw std::runtime_error("known-window exact routed serial scratch is not 256-byte aligned");
+            status_disjoint(base,bytes);
+            exact_serial={base,bytes};
+        }
         // fast-prefill-f16wmma-v1 moe component: T-row prefill blocks run the routed MoE in FP16 WMMA.
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
@@ -1441,11 +1468,11 @@ struct HipKnownPrefixWindow::Impl {
         rows_entries.push_back({variant,this,
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 const auto& self=*static_cast<Impl*>(object);
-                moe_experts_known_window_rows_preflight(rows,self.routed_config,self.routed_workspace);
+                moe_experts_known_window_rows_preflight(rows,self.routed_config,self.routed_workspace,self.exact_serial);
             },
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 const auto& self=*static_cast<Impl*>(object);
-                moe_experts_known_window_rows_launch(rows,self.routed_config,self.routed_workspace,self.active_rows);
+                moe_experts_known_window_rows_launch(rows,self.routed_config,self.routed_workspace,self.active_rows,self.exact_serial);
             }});
     }
     const HipHyperMixLauncherConfig& hyper_for(std::span<const ExecutionDispatchContext> rows) const {
@@ -2236,7 +2263,7 @@ struct HipKnownPrefixWindow::Impl {
             break;
         }
         case KnownWindowStepMode::routed_expert_union:
-            moe_experts_known_window_rows_launch(rows, routed_config, routed_workspace); break;
+            moe_experts_known_window_rows_launch(rows, routed_config, routed_workspace, 0U, exact_serial); break;
         case KnownWindowStepMode::hyper_mix_rows:
             hyper_mix_known_window_rows_launch(rows, hyper_for(rows)); break;
         case KnownWindowStepMode::moe_route_rows:

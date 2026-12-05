@@ -49,13 +49,21 @@ struct HipMoeExpertsLauncherConfig {
     moe_core::RoutePrune prefill_moe_route_prune{};
 };
 
-// q4mtp-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*): EXACT grouped gate/up
-// over the window's (row, slot) pairs plus the per-row moe-wave-rows down, bitwise the serial moe-wave-rows chain of
-// every row. Selected when no A8 arithmetic is configured; the A8 / Q5_1 union profiles keep their kernels.
+// q4mtp-moe / q4pf-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*), bitwise the
+// serial chain of every row. A layer on the moe-wave-rows chain (wave_rows and its kind set) runs EXACT grouped gate/up
+// over the window's (row, slot) pairs plus the per-row moe-wave-rows down; a layer on the block-GEMV chain runs the
+// q4pf-P1 grouped chain (gate/up, activation, down and the slot-ordered merge grouped by expert) in the owner's serial
+// scratch (MoeExactSerialScratch), or its serial launches row by row without one. Selected when no A8 arithmetic is
+// configured; the A8 / Q5_1 union profiles keep their kernels.
 [[nodiscard]] inline bool moe_exact_window_rows_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
     return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
-        !c.q51_slot_parallel_down && c.wave_rows && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+        !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
 }
+// Block-GEMV chain scratch of the exact profile, owned by the window: status, per-expert lists, the pairs' [gate | up]
+// slots and down dots of one chunk of at most moe_exact_serial_chunk_rows rows (a full-T step runs chunk after chunk).
+inline constexpr std::uint32_t moe_exact_serial_chunk_rows = 1024U;
+struct MoeExactSerialScratch { std::uintptr_t base = 0; std::uint64_t bytes = 0; };
+[[nodiscard]] std::uint64_t moe_exact_serial_scratch_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& config);
 
 void register_hip_moe_experts_kernel_variant(
     const ModelContract& model,
@@ -91,14 +99,24 @@ void enqueue_q4k_a8_serial_tail_for_test(bool fused, const float* rawdots, const
 void moe_experts_known_window_rows_preflight(
     std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config,
-    const q51_known_rows::Workspace& workspace);
+    const q51_known_rows::Workspace& workspace,
+    MoeExactSerialScratch serial = {});
 // active_rows (0 = every row): rows from active_rows on are left out of the expert union and get a zero
 // routed output (their MoE output is the shared expert only); the caller must never accept them.
 void moe_experts_known_window_rows_launch(
     std::span<const ExecutionDispatchContext> rows,
     const HipMoeExpertsLauncherConfig& config,
     const q51_known_rows::Workspace& workspace,
-    std::uint32_t active_rows = 0);
+    std::uint32_t active_rows = 0,
+    MoeExactSerialScratch serial = {});
+// Known-prompt prefill, exact profile on the block-GEMV chain (q4pf-moe): all T rows (multiple of 8, >= 16) of one
+// routed step through the q4pf-P1 grouped chain in `serial` (moe_exact_serial_chunk_rows rows per launch set), bitwise
+// the serial launches of every row. The window's 8-row union workspace receives the completion Summary of the last
+// 8 rows (the 8-row tile path's record). Same scope, ownership and alias admission as the window rows.
+void moe_experts_known_prefill_exact_rows_preflight(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
+void moe_experts_known_prefill_exact_rows_launch(std::span<const ExecutionDispatchContext> rows,
+    const HipMoeExpertsLauncherConfig& config, const q51_known_rows::Workspace& window, MoeExactSerialScratch serial);
 // The routed rows step with the MoE-combine rows step that follows it folded into the commit
 // (STRIX_WINDOW_COMMIT_COMBINE=1): `combine_*` are the combine step's admitted views (shared, routed, output),
 // `before_commit` runs on the host just before the commit is enqueued (the window joins the shared-expert

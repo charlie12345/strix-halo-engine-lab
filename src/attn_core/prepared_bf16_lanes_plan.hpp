@@ -43,10 +43,16 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
 // above binds only the host-table routes. When the step runs the packed WMMA kernel, one launch serves every lane
 // whose private Split-K region fits: a C8 depth-7 round (64 rows) is one store, one flash and one combine per visit
 // instead of four serial 16-lane sets of about 100 active work-groups each. Every row still takes its own
-// decode_key_partition(position) on the device and its own workspace region, so the launch size changes only the
-// launch count; tiles keep their rows whenever launch boundaries fall on window boundaries (as at 16 and 64 rows of
-// equal-depth windows).
+// decode_key_partition(position) on the device and its own workspace region, and a launch wider than the 16-lane
+// set keeps that set's query tiles (step_lane_tile_period), so the launch size changes only the launch count.
 inline constexpr unsigned kStepLaneLaunchRows = 64U;
+
+// Tile period of a step launch of `per_launch` lanes: a launch wider than kMaxPreparedBf16Lanes starts a WMMA query
+// tile at every multiple of kMaxPreparedBf16Lanes, exactly where the incumbent's 16-lane sets started one (a window
+// that straddled a set boundary keeps its two tiles), so every row keeps its bits. 0 = launch boundaries only.
+constexpr unsigned step_lane_tile_period(unsigned per_launch) {
+    return per_launch > kMaxPreparedBf16Lanes ? kMaxPreparedBf16Lanes : 0U;
+}
 
 // Split-K floats of a decoder that runs step lanes: the incumbent min(rows, 16)-row workspace, or one lane region per
 // row up to kStepLaneLaunchRows rows (64 x 16 chunks x heads x (dim + 2) floats: 12.8 MB at 24 heads x 128).
@@ -65,7 +71,21 @@ constexpr unsigned step_lanes_per_launch(unsigned count, unsigned splits, std::s
     if (splits <= 1U) return count;
     const std::size_t per = lane_workspace_floats(heads, dim);
     const std::size_t fit = per == 0U ? 0U : workspace / per;
-    return fit < count ? static_cast<unsigned>(fit) : count;
+    if (fit >= count) return count;
+    // A launch that leaves lanes for the next one ends on a 16-lane set boundary (step_lane_tile_period).
+    const auto lanes = static_cast<unsigned>(fit);
+    return lanes > kMaxPreparedBf16Lanes ? lanes - lanes % kMaxPreparedBf16Lanes : lanes;
+}
+
+// Lanes of the step launch that starts at `begin`. A trailing lone lane of a 16-lane set (total % 16 == 1) was a
+// one-row set of its own whose route can differ (HipDecodeWmma::for_window(1, ...) leaves WMMA for short spans):
+// with `split_singleton_set` the wide launch leaves that lane to a launch of its own, as before.
+constexpr unsigned step_lane_launch_count(unsigned total, unsigned begin, unsigned per_launch, bool split_singleton_set) {
+    unsigned n = per_launch < total - begin ? per_launch : total - begin;
+    if (split_singleton_set && per_launch > kMaxPreparedBf16Lanes && n > 1U && begin + n == total &&
+        n % kMaxPreparedBf16Lanes == 1U)
+        --n;
+    return n;
 }
 
 // The fixed identity (attention-partition-fixed/v2) owns the generated-row partition: a row's split count must not

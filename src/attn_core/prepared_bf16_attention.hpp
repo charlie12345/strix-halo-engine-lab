@@ -651,6 +651,13 @@ struct PreparedBf16LaneTable {
     __device__ bool continues_window(unsigned l) const { return shares_window(lane[l - 1U], lane[l]); }
 };
 
+// Window continuation of a device-descriptor step lane. A launch of more than kMaxPreparedBf16Lanes lanes keeps the
+// query tiles of the 16-lane sets it replaces: with tile_period 16 a lane at a multiple of 16 starts a tile (as lane 0
+// of each set did), so tile anchors, tile rows and the short-row tail test, hence every output bit, are unchanged.
+__device__ inline bool step_lane_continues_window(const state::LaneView& view, unsigned lane, unsigned tile_period) {
+    return (tile_period == 0U || lane % tile_period != 0U) && state::lane_continues_window(view, lane);
+}
+
 // Captured K/V planes are offsets in a stable slot directory. The descriptor
 // supplies both the slot and the position on every execution.
 struct PreparedBf16StepLanes {
@@ -659,10 +666,11 @@ struct PreparedBf16StepLanes {
     unsigned cache_slots;
     bool wrapped;
     unsigned first_lane = 0U;
+    unsigned tile_period = 0U;  // step_lane_tile_period: a WMMA query tile never crosses a multiple of it
 
     __device__ bool writes(unsigned l) const { return state::lane_writes(view, l + first_lane); }
     __device__ bool continues_window(unsigned l) const {
-        return state::lane_continues_window(view, first_lane + l);
+        return step_lane_continues_window(view, first_lane + l, tile_period);
     }
     __device__ PreparedBf16Lane operator[](unsigned l) const {
         l += first_lane;
@@ -715,11 +723,12 @@ struct PreparedPagedStepLanes {
     unsigned cache_slots;
     bool wrapped;
     unsigned first_lane = 0U;
+    unsigned tile_period = 0U;  // as PreparedBf16StepLanes::tile_period
 
     __device__ bool writes(unsigned index) const { return state::lane_writes(view, first_lane + index); }
     __device__ bool reads(unsigned index) const { return writes(index); }
     __device__ bool continues_window(unsigned index) const {
-        return state::lane_continues_window(view, first_lane + index);
+        return step_lane_continues_window(view, first_lane + index, tile_period);
     }
     __device__ attn::kv_grouped_rows::Lane operator[](unsigned index) const {
         return attn::PagedStepLanes{view, table, geometry, first_lane, 0U}[index];
@@ -1020,7 +1029,8 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     if constexpr (packed_decode::wmma_supported<Policy>) {
         // Device descriptors have no inline lane array: one grid covers every row (independent queries or verify
         // windows) whose private split region fits (step_lanes_per_launch).
-        packed_wmma = wmma.admits(packed_decode::wmma_kv_form<Policy>) &&
+        // The launch route must run WMMA: the packed non-WMMA flash tiles rows in fixed segments of the launch.
+        packed_wmma = wmma.for_window(image.count, visible).admits(packed_decode::wmma_kv_form<Policy>) &&
                       packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
     }
     const auto per_launch = step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
@@ -1048,8 +1058,10 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             }
         }
     }
-    for (unsigned begin = 0; begin < image.count; begin += per_launch) {
-        const unsigned count = std::min(per_launch, image.count - begin);
+    lanes.tile_period = step_lane_tile_period(per_launch);
+    const bool split_singleton_set = packed_wmma && !wmma.for_window(1U, visible).enabled;
+    for (unsigned begin = 0, count = 0; begin < image.count; begin += count) {
+        count = step_lane_launch_count(image.count, begin, per_launch, split_singleton_set);
         lanes.first_lane = begin;
         const auto row = std::size_t{begin};
         const PreparedBf16Args base{.queries = image.queries + row * heads * dim, .output = image.output + row * heads * dim,

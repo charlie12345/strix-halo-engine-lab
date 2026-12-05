@@ -87,7 +87,7 @@ inline Mode process_mode() {
         const Mode m = mode_of(envcfg::choice("STRIX_MOE_CUDA_PLAN_TILE", {"0", "1", "2"}, kPlanDefault));
         if (m != Mode::off)
             std::fprintf(stderr, "strix-moe-plan-tile/v1 mode=%s tile=%u when mean<=%u floor=%u form=%s pdl=%s bits=incumbent\n",
-                         name(m), kPlanRows, kPlanRows, kPlanRows, grouped_tall::name(grouped_tall::FormId::r64_k32_s4),
+                         name(m), kPlanRows, kPlanRows, kPlanRows, grouped_tall::name(grouped_tall::select(kPlanRows)),
                          pdl(m) ? "tall-projections" : "off");
         return m;
     }();
@@ -109,9 +109,11 @@ inline void bind_receipt(unsigned rows, unsigned top_k, unsigned experts, unsign
     static bool printed = false;
     if (printed || descriptor == incumbent) return;
     printed = true;
-    std::fprintf(stderr, "strix-moe-plan-tile-bind/v1 rows=%u mean=%u descriptor_rows=%u incumbent=%u form=%s\n", rows,
-                 mean_rows(rows, top_k, experts), descriptor, incumbent,
-                 grouped_tall::name(grouped_tall::select(descriptor)));
+    // form = the selected form; where it does not fit (MXFP8 codes, K % 64) the launch runs its k32 twin (twin=).
+    std::fprintf(stderr, "strix-moe-plan-tile-bind/v1 rows=%u mean=%u descriptor_rows=%u incumbent=%u form=%s twin=%s\n",
+                 rows, mean_rows(rows, top_k, experts), descriptor, incumbent,
+                 grouped_tall::name(grouped_tall::select(descriptor)),
+                 grouped_tall::name(grouped_tall::shallow_twin(grouped_tall::select(descriptor))));
 }
 
 }  // namespace strix::moe_core::grouped_plan_tile

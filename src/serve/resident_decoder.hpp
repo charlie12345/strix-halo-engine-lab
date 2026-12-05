@@ -1581,6 +1581,12 @@ public:
         backend_.set_wide_grouped_decode(caps, kv_reserve_bytes, resident_device_budget_);
     }
     [[nodiscard]] auto hip_moe_receipt() const { return backend_.hip_moe_receipt(); }
+    // Profile tier of the shared expert GEMM table (TURBO column of the block-scaled decode image); set before the image.
+    void set_expert_gemm_turbo(bool turbo)
+        requires requires(Backend& backend) { backend.set_expert_gemm_turbo(turbo); }
+    {
+        backend_.set_expert_gemm_turbo(turbo);
+    }
     void enable_block_scaled_moe_decode()
         requires requires(Backend& backend) { backend.enable_block_scaled_moe_decode(); }
     {

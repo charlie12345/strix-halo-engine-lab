@@ -981,8 +981,11 @@ inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args&
 inline tall::NarrowMode narrow_mode() {
     static const tall::NarrowMode mode = [] {
         const auto m = tall::narrow_mode(envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, tall::kNarrowDefault));
-        std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s rows<=%u pdl=%s bits=incumbent" "\n",
-                     tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)), tall::kNarrowRows,
+        // form = the narrow form, twin = the k32 form a launch takes where it does not fit (MXFP8, K % 64); the bind
+        // receipt below names the form that actually ran.
+        std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s twin=%s rows<=%u pdl=%s bits=incumbent" "\n",
+                     tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)),
+                     tall::name(tall::shallow_twin(tall::select_narrow(tall::kNarrowRows))), tall::kNarrowRows,
                      tall::tall_pdl(m) ? "tall-projections" : "off");
         return m;
     }();

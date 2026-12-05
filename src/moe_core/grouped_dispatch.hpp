@@ -162,6 +162,14 @@ struct CudaBackend {
 };
 #endif
 
+// Early-release instances of the gather and the expert activation (grouped_rows / expert_activation release_dependents):
+// only on a backend whose tall body launches with a programmatic dependency in this process (grouped_plan_tile).
+template<class Backend>
+inline bool release_tall_pdl() {
+    if constexpr (requires { Backend::tall_plan_tile; }) return grouped_plan_tile::tall_pdl_process();
+    else return false;
+}
+
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 // Preserve FP32 router projection accumulation and row order.
 template<class Config>
@@ -1253,7 +1261,9 @@ inline typename Backend::Status enqueue_visit(
             if (status != Backend::success) return status_at("NVFP4 gate-up projection", status);
             if (!gate_args.store_bf16_activation) {
                 status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
-                                                    Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+                                                    Config::intermediate, gate_width, Config::intermediate, plan.failure,
+                                                    expert_activation::Form::softcapped_swiglu,
+                                                    release_tall_pdl<Backend>()}, stream);
                 if (status != Backend::success) return status_at("BF16 expert activation", status);
             }
             if (!grouped_w4a4::w4a4_down(plan.activations)) {
@@ -1297,7 +1307,8 @@ inline typename Backend::Status enqueue_visit(
                                  workspace.bf16.data(), Config::hidden, plan.failure}, stream);
     } else {
         status = Backend::gather({input.data(), Config::hidden, plan.assignment_rows.data(), assignments,
-                                  Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure}, stream);
+                                  Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure,
+                                  release_tall_pdl<Backend>()}, stream);
     }
     if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -1375,7 +1386,9 @@ inline typename Backend::Status enqueue_visit(
         else status = project_rows(gate_up);
         if (status != Backend::success) return status;
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
-                                            Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+                                            Config::intermediate, gate_width, Config::intermediate, plan.failure,
+                                            expert_activation::Form::softcapped_swiglu, release_tall_pdl<Backend>()},
+                                           stream);
         if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
         capture_down(workspace.bf16.data());

@@ -38,6 +38,8 @@ struct Args {
     std::size_t output_row{};
     const unsigned* failure{};
     Form form = Form::softcapped_swiglu;
+    // CUDA: launch the early-release instance (the successor is a PDL tall projection: grouped_plan_tile::tall_pdl_process).
+    bool release_dependents = false;
 };
 
 inline device::LaunchGeometry launch_geometry(std::size_t width, std::size_t rows) {
@@ -107,16 +109,16 @@ __device__ __forceinline__ std::uint16_t activate_bf16(const moe::SoftcappedSwig
     return weight::scalar_float::bf16_encode(activation(round_linear(gate), round_linear(up)));
 }
 
-template <Form Activation>
+template <Form Activation, bool Release = false>
 static __global__ void activate(const Args args, float gate_cap, float up_cap) {
 #if defined(__clang__)
 #pragma clang fp contract(off) reassociate(off)
 #endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // Early PDL release (cuda/core/common.cuh pdl_trigger): a successor launched with a programmatic dependency (the tall
-    // expert projection under STRIX_MOE_CUDA_PLAN_TILE=2 / STRIX_MOE_CUDA_NARROW=2) may become resident while this grid
-    // runs; it waits for this grid's completion before any read. No effect on an ordered successor; bits unchanged.
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // Early PDL release (cuda/core/common.cuh pdl_trigger), only in the instance the launcher picks when the successor is a
+    // PDL tall expert projection (STRIX_MOE_CUDA_PLAN_TILE=2 / STRIX_MOE_CUDA_NARROW=2): that successor waits for this
+    // grid's completion before any read. Bits unchanged.
+    if constexpr (Release) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     if (args.failure && *args.failure != 0U) return;
     const auto first = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
@@ -147,6 +149,15 @@ inline cudaError_t launch(const Args& args, float gate_cap, float up_cap, cudaSt
     const auto geometry = launch_geometry(args.width, args.rows);
     const auto grid = geometry.grid<dim3>();
     const auto block = geometry.block<dim3>();
+#if !defined(__HIPCC__)
+    if (args.release_dependents) {
+        if (args.form == Form::gelu_tanh)
+            detail::activate<Form::gelu_tanh, true><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
+        else
+            detail::activate<Form::softcapped_swiglu, true><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
+        return cudaGetLastError();
+    }
+#endif
     if (args.form == Form::gelu_tanh)
         detail::activate<Form::gelu_tanh><<<grid, block, 0, stream>>>(args, gate_cap, up_cap);
     else

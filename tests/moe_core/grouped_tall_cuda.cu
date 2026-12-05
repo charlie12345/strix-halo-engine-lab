@@ -13,6 +13,9 @@
 #include "core/residual_mix.hpp"
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/grouped_tall_plan.hpp"
+#include "moe_core/expert_activation.hpp"
+#include "moe_core/grouped_rows.hpp"
+#include "../cuda_core/pdl_harness.cuh"
 
 #include <cuda_runtime.h>
 
@@ -1092,6 +1095,99 @@ void post_convolution_case(unsigned rows, bool convolution_first, bool round_sum
 
 }  // namespace
 
+// Early-release PDL case (--pdl-release): the gather (grouped_rows::gather) and the expert activation
+// (expert_activation::launch) with release_dependents, each followed by a PDL reader that stamps its entry, waits
+// (griddepcontrol.wait), stamps again and copies the producer's BF16 rows. The producer output is poisoned before every
+// repetition. Every arm (release off/on x attribute off/on x stream/graph) must equal the serial arm bit for bit; with
+// release on and the attribute on (graph form) the reader must be seen resident before the producer finished (entry stamp
+// more than 1 us before the wait returns) in at least one repetition, else the release is not proven to act.
+__global__ void release_reader(const std::uint16_t* src, std::uint16_t* dst, std::size_t n, unsigned long long* ts) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) ts[0] = pdlh::now();
+    pdlh::wait();
+    if (blockIdx.x == 0 && threadIdx.x == 0) ts[1] = pdlh::now();
+    for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x; i < n; i += std::size_t{gridDim.x} * blockDim.x)
+        dst[i] = src[i];
+}
+
+void pdl_release_case(bool activation) {
+    namespace gr = strix::moe_core::grouped_rows;
+    namespace ea = strix::moe_core::expert_activation;
+    constexpr unsigned kTokens = 512U, kRows = 4096U, kWidth = 2048U;
+    constexpr int kReps = 8;
+    std::mt19937 rng(activation ? 77U : 76U);
+    std::uniform_real_distribution<float> ud(-4.F, 4.F);
+    const std::size_t in_n = activation ? std::size_t{kRows} * 2U * kWidth : std::size_t{kTokens} * kWidth;
+    const std::size_t out_n = std::size_t{kRows} * kWidth;
+    std::vector<float> h_in(in_n);
+    for (auto& v : h_in) v = ud(rng);
+    std::vector<std::uint32_t> h_rows(kRows);
+    for (auto& r : h_rows) r = rng() % kTokens;
+    float* d_in = device_buffer<float>(in_n);
+    std::uint32_t* d_rows = device_buffer<std::uint32_t>(kRows);
+    std::uint16_t* d_mid = device_buffer<std::uint16_t>(out_n);
+    std::uint16_t* d_out = device_buffer<std::uint16_t>(out_n);
+    unsigned long long* d_ts = device_buffer<unsigned long long>(2);
+    CK(cudaMemcpy(d_in, h_in.data(), in_n * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_rows, h_rows.data(), kRows * sizeof(std::uint32_t), cudaMemcpyHostToDevice));
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    const auto enqueue = [&](bool release, bool pdl) {
+        CK(cudaMemsetAsync(d_mid, 0xFF, out_n * sizeof(std::uint16_t), s));
+        CK(cudaMemsetAsync(d_out, 0xFF, out_n * sizeof(std::uint16_t), s));
+        CK(cudaMemsetAsync(d_ts, 0, 2 * sizeof(unsigned long long), s));
+        if (activation) {
+            ea::Args a{d_in, d_mid, kRows, kWidth, 2U * kWidth, kWidth, nullptr, ea::Form::softcapped_swiglu, release};
+            CK(ea::launch(a, 30.F, 30.F, s));
+        } else {
+            gr::GatherArgs g{d_in, kWidth, d_rows, kRows, kWidth, d_mid, kWidth, nullptr, release};
+            CK(gr::gather(g, s));
+        }
+        CK(pdlh::launch(pdl, dim3(1), dim3(256), s, release_reader, static_cast<const std::uint16_t*>(d_mid), d_out, out_n,
+                        d_ts));
+    };
+    std::vector<std::uint16_t> ref(out_n), got(out_n);
+    enqueue(false, false);
+    CK(cudaStreamSynchronize(s));
+    CK(cudaMemcpy(ref.data(), d_out, out_n * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+    const char* name = activation ? "activate" : "gather";
+    for (const bool graph : {false, true})
+        for (const bool release : {false, true})
+            for (const bool pdl : {false, true}) {
+                cudaGraphExec_t ge = nullptr;
+                if (graph) {
+                    cudaGraph_t g;
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                    enqueue(release, pdl);
+                    CK(cudaStreamEndCapture(s, &g));
+                    CK(cudaGraphInstantiate(&ge, g, 0));
+                    CK(cudaGraphDestroy(g));
+                }
+                int same = 0, early = 0;
+                for (int r = 0; r < kReps; ++r) {
+                    if (graph) CK(cudaGraphLaunch(ge, s));
+                    else enqueue(release, pdl);
+                    CK(cudaStreamSynchronize(s));
+                    unsigned long long ts[2];
+                    CK(cudaMemcpy(ts, d_ts, sizeof(ts), cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(got.data(), d_out, out_n * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+                    same += std::memcmp(got.data(), ref.data(), out_n * sizeof(std::uint16_t)) == 0 ? 1 : 0;
+                    early += ts[1] > ts[0] + 1000ULL ? 1 : 0;
+                }
+                if (ge) CK(cudaGraphExecDestroy(ge));
+                const bool want_early = release && pdl && graph;
+                const bool ok = same == kReps && (!want_early || early > 0);
+                if (!ok) ++failures;
+                std::printf("pdl-release %-8s %-6s release=%d attr=%d bits=%d/%d reader-early=%d/%d %s\n", name,
+                            graph ? "graph" : "stream", release, pdl, same, kReps, early, kReps, ok ? "PASS" : "FAIL");
+            }
+    CK(cudaStreamDestroy(s));
+    CK(cudaFree(d_in));
+    CK(cudaFree(d_rows));
+    CK(cudaFree(d_mid));
+    CK(cudaFree(d_out));
+    CK(cudaFree(d_ts));
+}
+
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);  // a crash keeps every line already printed
     if (argc > 1 && std::strcmp(argv[1], "--host-cache") == 0) {
@@ -1101,6 +1197,12 @@ int main(int argc, char** argv) {
     int device = 0, optin = 0;
     CK(cudaGetDevice(&device));
     CK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    if (argc > 1 && std::strcmp(argv[1], "--pdl-release") == 0) {
+        pdl_release_case(false);
+        pdl_release_case(true);
+        std::printf("grouped_tall_cuda --pdl-release: %s (%d)\n", failures == 0 ? "PASS" : "FAIL", failures);
+        return failures != 0 ? 1 : 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "--prefill-csr") == 0) {
         for (const unsigned rows : {127U, 128U, 129U, 400U, 900U, 2048U, 4096U})
             for (const bool skew : {false, true}) csr_case(rows, skew, argc > 2 && std::strcmp(argv[2], "--bench") == 0);

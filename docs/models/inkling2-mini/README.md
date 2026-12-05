@@ -201,6 +201,8 @@ The TURBO IU4 prefill band applies on gfx1151 and uses the BF16 tile outside the
 in every tier. Native NVFP4 expert compute and calibrated TURBO decode remain explicit.
 On CUDA, decode and verify expert projections of 1 to 16 rows use the narrow r16 tile with chunked scales in
 every tier; it gives the same bits as the decode body. `STRIX_MOE_CUDA_NARROW=0` restores the decode body.
+On CUDA, BF16 expert chunks of 65 to 1024 rows (mean of at most 64 routed rows per expert) run 64-row tall
+panels in every tier; the bits are those of the 128-row panel. `STRIX_MOE_CUDA_PLAN_TILE=0` restores the 128-row panel.
 On CUDA TURBO, block-scaled NVFP4/MXFP8 expert decode is the default; `STRIX_INK_MOE_BLOCK_SCALED_DECODE=0`
 disables it.
 The HIP controller fuses eligible decode, verify and cohort calls of 1–16 rows in every tier.

@@ -29,6 +29,8 @@ struct GatherArgs {
     std::uint16_t* grouped;              // Expert-major activation rows, BF16.
     std::size_t grouped_stride;          // Elements.
     const unsigned* failure = nullptr;  // Optional device plan failure word.
+    // CUDA: launch the early-release instance (the successor is a PDL tall projection: grouped_plan_tile::tall_pdl_process).
+    bool release_dependents = false;
 };
 
 struct CombineArgs {
@@ -102,12 +104,13 @@ __device__ __forceinline__ float weighted_bf16(float weight, float projection) {
     return __fmul_rn(weight, rounded_bf16<PreserveNaN>(projection));
 }
 
+template <bool Release>
 static __global__ __launch_bounds__(kThreads) void gather_kernel(GatherArgs args) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // Early PDL release (cuda/core/common.cuh pdl_trigger): a successor launched with a programmatic dependency (the tall
-    // expert projection under STRIX_MOE_CUDA_PLAN_TILE=2 / STRIX_MOE_CUDA_NARROW=2) may become resident while this grid
-    // runs; it waits for this grid's completion before any read. No effect on an ordered successor; bits unchanged.
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // Early PDL release (cuda/core/common.cuh pdl_trigger), only in the instance the launcher picks when the successor is a
+    // PDL tall expert projection (STRIX_MOE_CUDA_PLAN_TILE=2 / STRIX_MOE_CUDA_NARROW=2): that successor waits for this
+    // grid's completion before any read. Bits unchanged.
+    if constexpr (Release) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     if (args.failure && *args.failure != 0U) return;
     const auto column = std::size_t(blockIdx.x) * kThreads + threadIdx.x;
@@ -197,7 +200,13 @@ inline detail::Error gather(const GatherArgs& args, detail::Stream stream) {
         args.assignments > max_elements / args.input_stride ||
         args.assignments > max_elements / args.grouped_stride) return detail::invalid;
     const auto shape = row_launch(args.width, args.assignments);
-    detail::gather_kernel<<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if (args.release_dependents) {
+        detail::gather_kernel<true><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
+        return detail::launch_error();
+    }
+#endif
+    detail::gather_kernel<false><<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(args);
     return detail::launch_error();
 }
 

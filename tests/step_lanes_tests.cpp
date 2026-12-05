@@ -380,7 +380,10 @@ void wide_decode_table() {
     CHECK(policy.limit_padding(37U, 37U) == 37U);  // a live-width class is never padded
     CHECK(policy.decode_width(1025U, 1025U) == 0U);
     CHECK(policy.limit_padding(23U, 32U) == 32U);
-    CHECK(policy.limit_padding(37U, 48U) == 37U);
+    // No class fits a 63-row capacity above 32 rows: the live width, never padded.
+    CHECK(policy.decode_width(37U, 63U) == 37U);
+    CHECK(policy.decode_width(50U, 63U) == 50U);
+    CHECK(policy.decode_width(70U, 96U) == 72U);  // class 96: padded to the step
     CHECK(policy.limit_padding(33U, 0U) == 0U);
     policy.enabled = false;
     CHECK(policy.decode_width(64U, 512U) == 0U);

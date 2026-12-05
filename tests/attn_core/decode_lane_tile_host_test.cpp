@@ -403,7 +403,7 @@ void step_split_startup_default() {
         inputs.env = [](const char*) -> const char* { return nullptr; };
         const auto resolved = strix::profile::resolve(strix::serve::kStepAttentionSplitProfile, inputs);
         const auto* entry = resolved.find(strix::serve::kStepAttentionSplit);
-        assert(entry && entry->value == "0" && !entry->ladder.empty());
+        assert(entry && entry->value == "0" && entry->ladder.find("unmeasured") != std::string::npos);
         const auto bound = strix::serve::resolve_resident_cuda_decode_attention(tier, true, on);
         assert(bound.row_split && bound.identity() == strix::serve::kResidentRowSplitIdentity);
     }

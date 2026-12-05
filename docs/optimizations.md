@@ -7683,8 +7683,10 @@ The plan defaults off. Composite Gate v2 and first-wave and steady-wave timing a
 **Engine:** `inkling2-mini` (shared resolver `src/serve/resident_attention_layout.hpp`, used by the CLI and the
 service). **Control:** lever `attention.contiguous-step-split` (`STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=0|1`).
 **Default:** off. The row is Gate v2 ready in FAST and TURBO, but the ladder rule keeps the tier below until a
-measured timing row covers the regime; set `STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=1` to run it. STANDARD and QUALITY
-never run it. A KV layout that cannot run the split emits a decline and keeps the ordered four-row layout.
+measured timing row covers the regime. `STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=1` runs it on contiguous BF16 KV, and
+`STRIX_RESIDENT_DECODE_STEP=1` (or a fixed round that implies the step) binds it too. EXACT (and the quality alias)
+never runs it. Under the resident decode step an unsupported KV layout emits a decline and keeps the ordered
+four-row layout; otherwise an explicit `1` on paged or host-tail KV is ignored without a decline.
 
 The resident decode step splits each attention row over 64-key blocks with a fixed row recipe
 (`contiguous-row-block64-split-bf16@2`), so the reduction order does not depend on the batch width.

@@ -6,6 +6,7 @@
 // call the shared binder (no private copy of the set binding).
 #include "strix/profiles/inkling2_mini.hpp"
 
+#include <array>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -122,7 +123,7 @@ int main() {
     for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
         Env explicit_off = base_on;
         explicit_off["STRIX_INK_W6_REGISTER_B"] = "0";
-        for (const Env* env : {&base_on, &explicit_off}) {
+        for (const Env* env : std::array<const Env*, 2>{&base_on, &explicit_off}) {
             profile::Lookup lookup = lookup_of(*env);
             std::ostringstream receipt;
             static_cast<void>(bind_mini_serve_preset(tier, lookup, &receipt));

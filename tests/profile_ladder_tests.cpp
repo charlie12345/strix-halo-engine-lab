@@ -369,7 +369,8 @@ std::string shipped_row_defect(const p::Engine& engine, const p::LadderRow& row)
         const auto recorded = p::ladder_reference_execution(row.over);
         const auto at = row.over.find(recorded);
         const auto expected = std::string(row.over.substr(0, at)) + corner + std::string(row.over.substr(at + recorded.size()));
-        if (entry->promotion_reference != expected)
+        // A sealed key may carry retired off entries (kRetiredExecutionEntries); the execution is unchanged.
+        if (!p::remainder_matches(expected, entry->promotion_reference))
             return "promotion key " + entry->promotion_reference + ", not the row's key at its corner";
     } else if (!row.over.empty() && entry->ladder_reference != row.over)
         return "judged over " + entry->ladder_reference + ", not the row's reference";

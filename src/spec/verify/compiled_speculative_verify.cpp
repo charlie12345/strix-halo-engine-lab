@@ -584,9 +584,9 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
         // Exact profile: gate == up in the grouped projection's wave set (Q4_K, Q5_K, Q8_0), down in the per-row
-        // wave-rows set (Q4_K, Q5_K, Q5_1, Q8_0).
+        // wave-rows set (Q5_K, Q5_1, Q8_0; a Q4_K down layer keeps the serial row loop).
         const bool admitted=profile.exact ?
-            (down ? (type==12U || type==13U || type==7U || type==8U) : ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type))) :
+            (down ? (type==13U || type==7U || type==8U) : ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type))) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}

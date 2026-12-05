@@ -28,9 +28,9 @@
 #include <mutex>
 #include <string>
 
-// A device compiler (nvcc, or clang in HIP mode). A host test that only defines __HIPCC__ over a runtime stub
-// (tests/stubs/hip_archguard) gets the host half and the no-op hooks.
-#if defined(__CUDACC__) || (defined(__HIPCC__) && defined(__HIP__))
+// A device compiler (nvcc / clang CUDA, or clang in HIP mode). A host test that only defines __CUDACC__ or
+// __HIPCC__ over a runtime stub (tests/stubs/*) gets the host half and the no-op hooks.
+#if (defined(__CUDACC__) && (defined(__NVCC__) || defined(__CUDA__))) || (defined(__HIPCC__) && defined(__HIP__))
 #define STRIX_FAMILY_DEVICE 1
 #else
 #define STRIX_FAMILY_DEVICE 0

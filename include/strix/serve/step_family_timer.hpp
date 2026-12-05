@@ -48,7 +48,7 @@ namespace strix::serve {
 enum class StepFamily : unsigned {
     host,           // round end -> next round begin
     setup,          // round begin -> first stamped device work (host round preparation, unstamped eager setup)
-    other,          // round begin, embeddings, verify preparation, anything not stamped
+    other,          // verify inputs, embeddings, verify preparation, anything not stamped
     controller,     // AttnRes reads, norms, residual reads, loop controllers
     dense_proj,     // per-layer dense input projections (query / key / value / MoE input)
     attn_prologue,  // fused attention prologue (q/k/v projection, rope, KV append)

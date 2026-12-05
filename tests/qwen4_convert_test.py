@@ -565,7 +565,11 @@ def test_kquant_dequant(tmp):
 def test_q8_expert_layers(tmp):
     """--q8-expert-layers with --take-from: the raised block's experts are the q8_0 pack's bytes, every other tensor
     the take pack's; expert_attr resumes bit-exactly and its pack reader agrees with the release on a Q8_0 pack."""
-    import torch
+    try:
+        import torch
+    except ImportError:
+        print("SKIP test_q8_expert_layers: torch is not installed")
+        return
     hf = os.path.join(tmp, "hf")
     cv.synthetic_hf(hf)
     q4, q8 = os.path.join(tmp, "q4.gguf"), os.path.join(tmp, "q8.gguf")

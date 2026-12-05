@@ -1,6 +1,7 @@
 #include "strix/attn/rounded_stage_image.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
+#include "strix/dense_trellis_geometry.hpp"
 #include "strix/hip_dense_trellis.hpp"
 
 #include <hip/hip_fp16.h>
@@ -14,6 +15,13 @@ namespace strix {
 namespace {
 #pragma clang fp contract(off)
 constexpr unsigned splits = 4U;
+static_assert(splits == DenseTrellisPackGeometry::splits);
+// The staged projection's compiled input width (descriptor-derived, strix/dense_trellis_geometry.hpp): each of the
+// splits partitions stages staged_features activations (staged_tiles 16-feature tiles) per row.
+constexpr unsigned staged_inputs = kDenseTrellisStagedInputs;
+constexpr unsigned staged_features = staged_inputs / splits;
+constexpr unsigned staged_tiles = staged_features / 16U;
+static_assert(staged_inputs % (splits * 32U) == 0U, "staged partitions hold whole tile pairs");
 struct ContiguousRows {
     const std::uint16_t* input;
     float* output;
@@ -178,14 +186,14 @@ __global__ void core(HipDenseTrellisWeights weights, const float* input, float* 
 }
 template <unsigned Bits, unsigned Rows, bool CompleteRows, unsigned Waves = 8U>
 __global__ void core_staged(HipDenseTrellisWeights weights, const float* input, float* partial, unsigned rows) {
-    // Exactly forty 16-feature tiles in each of four partitions of I=2560.
+    // Exactly staged_tiles 16-feature tiles in each of the splits partitions of I = staged_inputs.
     // Every wave in the CTA reuses this activation slice for different outputs.
-    __shared__ float2 stage[Rows][320U];
+    __shared__ float2 stage[Rows][staged_features / 2U];
     const unsigned first_row = blockIdx.z * Rows;
-    const unsigned begin = 40U * blockIdx.y, end = begin + 40U;
-    for (unsigned i = threadIdx.x; i < Rows * 640U; i += blockDim.x) {
-        const unsigned r = i / 640U, feature = i % 640U;
-        reinterpret_cast<float*>(stage[r])[feature] = (CompleteRows || first_row + r < rows) ? input[static_cast<std::uint64_t>(first_row + r) * 2560U + begin * 16U + feature] : 0.0F;
+    const unsigned begin = staged_tiles * blockIdx.y, end = begin + staged_tiles;
+    for (unsigned i = threadIdx.x; i < Rows * staged_features; i += blockDim.x) {
+        const unsigned r = i / staged_features, feature = i % staged_features;
+        reinterpret_cast<float*>(stage[r])[feature] = (CompleteRows || first_row + r < rows) ? input[static_cast<std::uint64_t>(first_row + r) * staged_inputs + begin * 16U + feature] : 0.0F;
     }
     __syncthreads();
     const unsigned tile_n = blockIdx.x * Waves + threadIdx.x / 32U;
@@ -254,7 +262,7 @@ __global__ void output_transform(HipDenseTrellisWeights weights, const float* pa
 template <unsigned Bits> void project(HipDenseTrellisWeights weights, const float* input,
     float* partial, unsigned rows, hipStream_t stream, bool optimized) {
     const auto run = [&]<unsigned R>() {
-        if (optimized && weights.inputs == 2560U) {
+        if (optimized && dense_trellis_staged_member(weights.inputs)) {
             // The host proves all row tiles complete for R1/2/4/8 and multiples
             // of eight. Elide row predicates without changing partial writers.
             const auto staged = [&]<bool Complete>() {

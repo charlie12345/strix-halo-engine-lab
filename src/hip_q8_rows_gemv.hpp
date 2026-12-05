@@ -43,6 +43,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/decode_projection_group.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/projection_role_policy.hpp"
 #include "core/gemv_rows.hpp"
 #include "core/lowprec_hip/q8_a8_geometry.hpp"
 
@@ -1508,10 +1509,10 @@ template <class Site> unsigned stepped_span(const Site& site) {
     for (unsigned r = 0; r < Site::rows; ++r)
         if (reinterpret_cast<std::uintptr_t>(site.input[r]) % 16U) return 0U;
     if (stepped_policy() == 1) return Span;
-    // Measured admission (cold weights, the decode regime, gfx1151): FP32 rows of the
-    // 6144 -> 2560 output projections at 3, 6 and 7 rows (4 and 8 keep the VOPD kernels;
-    // 5 rows and BF16 rows measured no gain).
-    return sizeof(typename Site::Input) == 4U && site.width == 6144U && site.outputs == 2560U &&
+    // Measured admission (cold weights, the decode regime, gfx1151): FP32 rows of the output
+    // projection roles it was measured on (strix/projection_role_policy.hpp kQ8SteppedMeasured)
+    // at 3, 6 and 7 rows (4 and 8 keep the VOPD kernels; 5 rows and BF16 rows measured no gain).
+    return sizeof(typename Site::Input) == 4U && strix::projection_role::q8_stepped_measured(site.width, site.outputs) &&
         (Site::rows == 3U || Site::rows == 6U || Site::rows == 7U) ? Span : 0U;
 }
 inline unsigned narrow_vopd() { static const unsigned vopd = strix::env_number<unsigned>("STRIX_Q8_ROWS_VOPD", 1U); return vopd; }

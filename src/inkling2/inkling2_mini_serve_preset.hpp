@@ -66,6 +66,7 @@ inline constexpr std::array<sp::Member, 22> kTurboWideMembers{{
     // Verify windows: the K+1 rows of one request share K and V, so the window WMMA route (bq32) packs the rows x GQA
     // group into one query tile and reads each key tile once per window; without it every verify row runs its own
     // lane flash over the same keys (gfx1151 C8 depth 7: decode attention 31.4 -> 19.1 ms per 64-row round).
+    // "1" (window) on purpose, not the lever's one-row "row" mode: verify windows are multi-row by construction.
     {"decode-wmma-window", "STRIX_HIP_DECODE_WMMA", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
     // Prefill: TURBO attention.

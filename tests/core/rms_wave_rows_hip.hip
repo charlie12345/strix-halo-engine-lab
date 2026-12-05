@@ -6,6 +6,9 @@
 // Rounded numerator (enqueue_rms_bf16_rows_rounded_numerator): the serial form equals the host B((B(x) * r) * w) with r
 // from the FP32 row bit for bit, the parallel form is within 1 BF16 ulp, and on BF16-valued rows both forms equal the
 // plain entry's bits.
+// Set (enqueue_rms_bf16_rows_set): three members of one shape (own input, scale, output; one in place) in one launch
+// equal three enqueue_rms_bf16_rows calls byte for byte (widths 257 / 2304, rows 1 / 3); a narrow width or overlapping
+// members return hipErrorNotSupported.
 // Exit 1 on a failed check.
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_intrinsics.hpp"
@@ -14,6 +17,7 @@
 #include "ops/norm/rms_bf16_rows.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -127,6 +131,59 @@ bool rounded_numerator_case() {
     return ok;
 }
 
+bool set_case(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    bool ok = true;
+    for (const unsigned width : {257U, 2304U}) {
+        for (const unsigned rows : {1U, 3U}) {
+            const std::size_t n = std::size_t{rows} * width;
+            std::vector<float> host(3U * n);
+            for (auto& v : host) v = nd(rng);
+            host[1] = -0.0F;
+            std::vector<std::uint16_t> scale(3U * width);
+            for (auto& s : scale) s = bf16(1.0F + 0.1F * nd(rng));
+            auto* in = device<float>(3U * n);
+            auto* out = device<float>(3U * n);
+            auto* sc = device<std::uint16_t>(3U * width);
+            require(hipMemcpy(sc, scale.data(), scale.size() * 2U, hipMemcpyHostToDevice), "scale");
+            const auto run = [&](bool set) {
+                require(hipMemcpy(in, host.data(), host.size() * 4U, hipMemcpyHostToDevice), "in");
+                require(hipMemset(out, 0xFF, host.size() * 4U), "seed");
+                std::array<norm::Bf16RmsRows, 3> m{};
+                for (unsigned k = 0; k < 3U; ++k)  // member 2 in place
+                    m[k] = {in + k * n, sc + k * width, k == 2U ? in + k * n : out + k * n, rows, width, width, width};
+                if (set) require(norm::enqueue_rms_bf16_rows_set(m, kEpsilon, nullptr), "set");
+                else
+                    for (const auto& a : m)
+                        require(norm::enqueue_rms_bf16_rows(a, kEpsilon, norm::RmsRowsReduction::parallel, nullptr), "rms");
+                require(hipDeviceSynchronize(), "sync");
+                std::vector<float> h(2U * n + n);
+                require(hipMemcpy(h.data(), out, 2U * n * 4U, hipMemcpyDeviceToHost), "d2h");
+                require(hipMemcpy(h.data() + 2U * n, in + 2U * n, n * 4U, hipMemcpyDeviceToHost), "d2h");
+                return h;
+            };
+            const auto a = run(false), b = run(true);
+            const bool same = std::memcmp(a.data(), b.data(), a.size() * 4U) == 0;
+            std::cout << "rms set width " << width << " rows " << rows << ": " << (same ? "bitwise" : "DIFFERS") << '\n';
+            ok = ok && same;
+            // Refusals: a narrow width, member 1's output on member 0's input.
+            std::array<norm::Bf16RmsRows, 2> narrow{};
+            narrow[0] = {in, sc, out, 1U, 256U, 256U, 256U};
+            narrow[1] = {in + n, sc, out + n, 1U, 256U, 256U, 256U};
+            std::array<norm::Bf16RmsRows, 2> alias{};
+            alias[0] = {in, sc, out, rows, width, width, width};
+            alias[1] = {in + n, sc, in, rows, width, width, width};
+            const bool refused = norm::enqueue_rms_bf16_rows_set(narrow, kEpsilon, nullptr) == hipErrorNotSupported &&
+                                 norm::enqueue_rms_bf16_rows_set(alias, kEpsilon, nullptr) == hipErrorNotSupported;
+            ok = ok && refused;
+            if (!refused) std::cout << "rms set refusal FAIL\n";
+            for (auto* p : {in, out}) require(hipFree(p), "free");
+            require(hipFree(sc), "free");
+        }
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -215,5 +272,6 @@ int main(int argc, char** argv) {
         require(hipFree(v), "free");
     }
     ok = rounded_numerator_case() && ok;
+    ok = set_case(rng) && ok;
     return ok ? 0 : 1;
 }

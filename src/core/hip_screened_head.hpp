@@ -44,6 +44,7 @@ using screened_head_plan::kAllRows;
 using screened_head_plan::kCompactThreads;
 using screened_head_plan::kMaxWidth;
 using screened_head_plan::kPass1Waves;
+using screened_head_plan::kPass1Prefetch;
 using screened_head_plan::PlaneView;
 using screened_head_plan::ScratchLayout;
 using screened_head_plan::scratch_layout;
@@ -151,28 +152,51 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         const std::uint8_t* base = plane.data + std::size_t{row} * plane.row_bytes;
         const std::uint16_t* scales = reinterpret_cast<const std::uint16_t*>(base + plane.scales_offset);
         float acc = 0.0F;
-        for (unsigned u = lane; u < units; u += 32U) {
-            float inner = 0.0F;
-            const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
-            const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);
-            const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-            if constexpr (Bits < 8U) {
-                using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
-                const unsigned word = *reinterpret_cast<const Word*>(base + sizeof(Word) * u);
+        // Load policy (kPass1Prefetch): each lane issues the code words and scales of up to kPass1Prefetch of its units
+        // before the first FMA, so a wave keeps a whole row in flight instead of one 8-byte load per dependent trip.
+        // The FMA chain (inner per unit, then acc over u in lane order) is the one-unit loop's: results are bitwise.
+        for (unsigned u0 = lane; u0 < units; u0 += 32U * kPass1Prefetch) {
+            uint2 words[kPass1Prefetch];
+            std::uint16_t sc[kPass1Prefetch];
 #pragma unroll
-                for (unsigned j = 0; j < 8U; ++j)
-                    inner = __fmaf_rn(static_cast<float>(screened_head::offset_binary_code(word, Bits, j)), xv[j], inner);
-            } else {
-                const uint2 word = *reinterpret_cast<const uint2*>(base + 8U * u);
-#pragma unroll
-                for (unsigned j = 0; j < 8U; ++j) {
-                    const unsigned w32 = j < 4U ? word.x : word.y;
-                    const int q = static_cast<int>(static_cast<std::int8_t>((w32 >> (8U * (j % 4U))) & 255U));
-                    inner = __fmaf_rn(static_cast<float>(q), xv[j], inner);
+            for (unsigned k = 0; k < kPass1Prefetch; ++k) {
+                const unsigned u = u0 + 32U * k;
+                if (u < units) {
+                    if constexpr (Bits < 8U) {
+                        using Word = std::conditional_t<Bits == 2U, std::uint16_t, unsigned>;
+                        words[k] = make_uint2(*reinterpret_cast<const Word*>(base + sizeof(Word) * u), 0U);
+                    } else {
+                        words[k] = *reinterpret_cast<const uint2*>(base + 8U * u);
+                    }
+                    sc[k] = scales[u / 4U];
                 }
             }
-            const float s = __uint_as_float(static_cast<unsigned>(scales[u / 4U]) << 16U);
-            acc = __fmaf_rn(s, inner, acc);
+#pragma unroll
+            for (unsigned k = 0; k < kPass1Prefetch; ++k) {
+                const unsigned u = u0 + 32U * k;
+                if (u >= units) break;
+                float inner = 0.0F;
+                const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
+                const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);
+                const float xv[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                if constexpr (Bits < 8U) {
+                    const unsigned word = words[k].x;
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j)
+                        inner = __fmaf_rn(static_cast<float>(screened_head::offset_binary_code(word, Bits, j)), xv[j],
+                                          inner);
+                } else {
+                    const uint2 word = words[k];
+#pragma unroll
+                    for (unsigned j = 0; j < 8U; ++j) {
+                        const unsigned w32 = j < 4U ? word.x : word.y;
+                        const int q = static_cast<int>(static_cast<std::int8_t>((w32 >> (8U * (j % 4U))) & 255U));
+                        inner = __fmaf_rn(static_cast<float>(q), xv[j], inner);
+                    }
+                }
+                const float s = __uint_as_float(static_cast<unsigned>(sc[k]) << 16U);
+                acc = __fmaf_rn(s, inner, acc);
+            }
         }
         const float yhat = dense_linear::wave_sum32(acc);
         const float e = __fadd_rn(

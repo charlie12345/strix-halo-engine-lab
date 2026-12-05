@@ -27,6 +27,7 @@ namespace strix::core::screened_head_plan {
 
 inline constexpr unsigned kCompactThreads = 256U;
 inline constexpr unsigned kPass1Waves = 8U;      // waves / warps (rows in flight) per pass-1 block
+inline constexpr unsigned kPass1Prefetch = 12U;  // pass-1 units per lane loaded before the first FMA (width 3072 in one batch)
 inline constexpr unsigned kAllRows = 0xffffffffU;
 inline constexpr unsigned kMaxWidth = 8192U;     // x is staged in shared memory (width * 4 bytes <= 32 KiB)
 inline constexpr unsigned kCapacity = 16384U;    // candidate capacity of a resident screen

@@ -172,14 +172,24 @@ struct Inputs {
     std::optional<::strix::profile::Regime> decode_q4_regime{};
 };
 // CUDA engine (sm_120): onfly 4-bit = NVFP4 images of the dense Q8_0 roles (src/cuda/qwen_prefill_driver.cu
-// convert_onfly, shared core strix/cuda/core/nvfp4_a8.hpp); converted packs need the owner's OK (pending).
+// convert_onfly, shared core strix/cuda/core/nvfp4_a8.hpp); converted = the same images read from a pack written by
+// strix-cuda-qwen-logits --turbo-save-pack (strix/weight/formats/nvfp4_a8_pack.hpp).
+// The converted (nvfp4-a8 pack) column is runnable only in a described-shape build (Qwen4-35B-A3B); the Flash Next
+// build keeps its main-line capabilities (no converted pack).
+#if defined(STRIX_QWEN_EXP_SHAPE) && STRIX_QWEN_EXP_SHAPE != 0
+inline constexpr bool kCudaConvertedPack = true;
+#else
+inline constexpr bool kCudaConvertedPack = false;
+#endif
 inline constexpr ::strix::profile::turbo::WeightCaps kCudaWeightCaps{
-    {true, true, false},
+    {true, true, kCudaConvertedPack},
     {false, false, false, false, true, false, false, false, false},
     "rtn-g16",
     "nvfp",
     "onfly low-bit load is not implemented in this build",
-    "converted low-bit pack loader is not implemented in this build (needs the owner's OK)"};
+    "converted low-bit pack loader is not implemented in this build",
+    false,   // the preset pack is the HIP INT4 pack: CUDA reads only an explicit --turbo-weights-pack (nvfp4-a8)
+    "nvfp"};
 using ::strix::profile::environment;
 // Export provenance survives a future re-exec. A changed inherited value
 // is explicit again; matching profile exports retain their original status.
@@ -217,6 +227,7 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
                                             : shared::Regime{};
     const auto decode_q4 = inputs.decode_q4_regime ? shared::measured_receipt_regime(*inputs.decode_q4_regime, inputs.env)
                                                   : shared::Regime{};
+    const shared::Regime* const decode_q4_ptr = &decode_q4;
     out.entries = shared::resolve_switches(rows, profile, regime, allow_pending, inputs.ladder, registered,
         admit_of, [&](const Lever& lever) -> std::optional<shared::SwitchSetting> {
             if (const auto* cli = shared::last_setting(inputs.cli, lever.name))
@@ -227,7 +238,7 @@ inline Resolution resolve(Name profile, const Inputs& inputs = {}, std::span<con
         }, {.omit_unselected = true, .keep_cli_provenance = true, .refuse_unrunnable_explicit = true,
             .admit_builtin_column = true},
         [&](const Lever& lever, const shared::Regime& fallback) -> const shared::Regime& {
-            if (inputs.decode_q4_regime && lever.name == "decode_q4") return decode_q4;
+            if (inputs.decode_q4_regime && lever.name == "decode_q4") return *decode_q4_ptr;   // outer local (nvcc 836)
             return inputs.decode_regime && lever.name == "decode_q6p" ? decode : fallback;
         });
     return out;

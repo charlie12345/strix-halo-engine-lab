@@ -398,13 +398,14 @@ void route_logits(const std::uint16_t* hidden, const float* gate_inp, std::uint3
 }
 void route_select(const float* logits, std::uint32_t rows, std::uint32_t top_k, bool normalize, const am::Tables& tables,
     std::uint32_t* ids, float* weights, cudaStream_t stream) {
-    static_assert(kExperts == moe::kGfx1151RouteExperts && kTopK <= moe::kGfx1151RouteMaxTopK);
+    static_assert(kExperts % moe::kGfx1151RouteLanes == 0U && kTopK <= moe::kGfx1151RouteMaxTopK);  // 512 (Flash Next) or 256 (Qwen4)
+    static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kExperts == moe::kGfx1151RouteExperts, "Flash Next: the 512-expert route instance");
     if (top_k == 0U || top_k > moe::kGfx1151RouteMaxTopK)
         throw std::invalid_argument("qwen_hc route_select: top_k must be 1.." + std::to_string(moe::kGfx1151RouteMaxTopK));
     const moe::RoutePolicy policy{.score = moe::RouteScore::softmax, .experts = kExperts, .top_k = top_k,
                                   .renormalize = normalize, .renorm_eps = 0.0F, .math = moe::RouteMath::gfx1151_v1};
     // The MoE consumer reports invalid_route from sentinel IDs and nonfinite weights.
-    check(core::launch_gfx1151_softmax_route(policy, logits, ids, weights, nullptr, rows, tables, stream),
+    check(core::launch_gfx1151_softmax_route<kExperts>(policy, logits, ids, weights, nullptr, rows, tables, stream),
           "route select launch");
 }
 void lm_head(const std::uint16_t* hidden, const void* output_q8, std::uint32_t vocab, float* logits, cudaStream_t stream) {

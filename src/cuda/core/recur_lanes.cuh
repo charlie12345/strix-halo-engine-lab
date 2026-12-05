@@ -19,7 +19,14 @@ namespace am = strix::cuda::amdmath;
 namespace rstate = strix::attn_core::rstate;
 inline constexpr unsigned kFull = 0xffffffffU;
 // Preserve the incumbent lane binding while callers migrate to explicit layouts.
-using DefaultLayout = ops::recur::GdnDecodeLayout<ops::recur::shape::gdn_2560_16x48x128>;
+// The geometry follows the build: STRIX_QWEN_EXP_SHAPE=1 (Qwen4-35B-A3B, passed by the per-shape strix_qwen_cuda targets)
+// selects the 2048 / 16x32x128 layout; every other TU (macro undefined or 0) keeps the Flash Next 2560 / 16x48x128 one.
+#if defined(STRIX_QWEN_EXP_SHAPE) && STRIX_QWEN_EXP_SHAPE == 1
+inline constexpr ops::recur::GdnDecodeShape kDefaultShape = ops::recur::shape::gdn_2048_16x32x128;
+#else
+inline constexpr ops::recur::GdnDecodeShape kDefaultShape = ops::recur::shape::gdn_2560_16x48x128;
+#endif
+using DefaultLayout = ops::recur::GdnDecodeLayout<kDefaultShape>;
 inline constexpr auto kKeyHeads = DefaultLayout::key_heads, kValueHeads = DefaultLayout::value_heads;
 inline constexpr auto kHeadDim = DefaultLayout::head_dim, kKeyWidth = DefaultLayout::key_width;
 

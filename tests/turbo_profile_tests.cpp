@@ -194,7 +194,15 @@ void weights_toggle() {
     w = t::resolve_weights(true, {std::string("onfly"), std::string("3"), {}}, env0, pq::kCudaWeightCaps);
     require(!w.honoured() && w.reason.find("incompatible: 3-bit") != std::string::npos, "CUDA onfly is 4-bit only");
     w = t::resolve_weights(true, {std::string("converted"), {}, std::string("/packs/x")}, env0, pq::kCudaWeightCaps);
-    require(!w.honoured() && w.reason.find("owner") != std::string::npos, "CUDA converted stays pending (owner's OK)");
+    if constexpr (pq::kCudaConvertedPack) {   // described-shape build (Qwen4-35B-A3B)
+        require(w.honoured() && w.identity() == "converted-nvfp4" && w.pack == "/packs/x",
+                "CUDA converted reads the nvfp4-a8 pack (identity names the nvfp element)");
+        w = t::resolve_weights(true, {std::string("converted"), {}, {}}, env0, pq::kCudaWeightCaps);
+        require(!w.honoured() && w.reason.find("--turbo-weights-pack") != std::string::npos, "CUDA converted needs its pack");
+    } else {                                   // Flash Next build: unchanged from main
+        require(!w.honoured() && w.reason.find("not implemented") != std::string::npos,
+                "Flash Next CUDA has no converted pack loader");
+    }
     pq::Inputs cuda_inputs;
     cuda_inputs.weights.source = "onfly";
     cuda_inputs.caps = &pq::kCudaWeightCaps;

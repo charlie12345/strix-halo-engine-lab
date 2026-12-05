@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstddef>
+#include "strix/cuda/qwen_exp_shape.hpp"
 #include <cstdint>
 #include <stdexcept>
 
@@ -21,9 +22,9 @@ namespace strix::cuda::amdmath { struct Tables; }
 
 namespace strix::cuda::qwen_hc {
 
-constexpr unsigned kHidden = 2560U, kStreams = 4U, kWide = 10240U, kRank = 320U;
+constexpr unsigned kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kStreams = ::strix::cuda::qwen_exp::kShape.hc_streams, kWide = ::strix::cuda::qwen_exp::kShape.expanded(), kRank = ::strix::cuda::qwen_exp::kShape.hc_rank;
 constexpr unsigned kNormalizedPitch = kWide + kRank;  // floats per normalized-workspace row
-constexpr unsigned kExperts = 512U, kTopK = 10U, kVocab = 248320U;
+constexpr unsigned kExperts = ::strix::cuda::qwen_exp::kShape.experts, kTopK = ::strix::cuda::qwen_exp::kShape.top_k, kVocab = ::strix::cuda::qwen_exp::kShape.vocab;
 
 // Per-call (or per-load) repack of one mix's Q8_0 down [320][10240] and up [10240][320] weights into coalesced
 // layouts. Pure data movement: the values are the same FP16 scales (widened exactly) and int8 codes.

@@ -19,17 +19,42 @@
 #include <cuda_runtime.h>
 
 #include "strix/cuda/amd_math.cuh"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_plemtp {
 
 // ---------------------------------------------------------------------------------------------------------------
 // PLE geometry (pinned by the HIP launcher, hip_ple_launcher.hip validate_config)
-constexpr std::uint32_t kPleHeads = 16, kPleHeadDim = 160, kPleWidth = 2560;   // gathered row = 16 x 160 BF16
-constexpr std::uint32_t kHidden = 2560, kHc = 4, kExpanded = kHidden * kHc;     // 10240 channels
+constexpr std::uint32_t kPleHeads = ::strix::cuda::qwen_exp::kShape.ple_heads, kPleHeadDim = ::strix::cuda::qwen_exp::kShape.ple_head_dim(), kPleWidth = ::strix::cuda::qwen_exp::kShape.hidden;   // gathered row = 16 x 160 BF16
+constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kHc = ::strix::cuda::qwen_exp::kShape.hc_streams, kExpanded = kHidden * kHc;     // 10240 channels
 constexpr std::uint32_t kConvKernel = 4, kNgram = 3, kConvHistory = (kConvKernel - 1U) * kNgram;  // 9
 constexpr std::uint32_t kPleEos = 248044;
-constexpr std::uint64_t kPleTableRows = 320001536ULL;   // per_layer_token_embd rows (IQ4_NL, 160 elements, 90 B)
-constexpr std::uint32_t kIq4RowBytes = 90U;
+namespace ple_detail {
+constexpr bool is_prime_ce(std::uint64_t v) {
+    if (v < 2) return false;
+    if (v % 2ULL == 0ULL) return v == 2;
+    for (std::uint64_t d = 3; d <= v / d; d += 2) if (v % d == 0ULL) return false;
+    return true;
+}
+// Sum of the kPleHeads primes following base - 1 (ple_hash_contract in qwen_plemtp.cu walks the same chain).
+constexpr std::uint64_t table_rows_ce(std::uint64_t base, std::uint32_t heads) {
+    std::uint64_t prime = base - 1ULL, sum = 0;
+    for (std::uint32_t h = 0; h < heads; ++h) {
+        ++prime;
+        while (!is_prime_ce(prime)) ++prime;
+        sum += prime;
+    }
+    return sum;
+}
+}  // namespace ple_detail
+// Minimum per_layer_token_embd rows: the rows the n-gram hash can address (sum of the kPleHeads head primes); upload_ple
+// refuses a table with fewer rows. Flash Next: 320001446 addressed rows; its file holds 320001536 (the old pinned
+// constant, the same sum rounded up to 512 rows), so the shipped table is admitted as before.
+constexpr std::uint64_t kPleTableRows = ple_detail::table_rows_ce(::strix::cuda::qwen_exp::kShape.ple_hash_base, kPleHeads);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kPleTableRows == 320001446ULL && (kPleTableRows + 511U) / 512U * 512U == 320001536ULL),
+              "Flash Next: PLE hash rows 320001446, file rows 320001536");
+constexpr std::uint32_t kIq4RowBytes = kPleHeadDim / 32U * 18U;   // IQ4_NL: 18 B per 32 elements
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kIq4RowBytes == 90U);
 
 struct PleHashContract {
     std::uint64_t multipliers[kNgram]{};
@@ -95,7 +120,7 @@ void launch_ple_conv_rollback(const std::uint16_t* before, const float* keys, st
 // Writes kv[p_i * 1024 + 0..511] = K, [512..1023] = V (BF16) and raw_index[p_i * 128 + 0..127] (BF16). The held wide row
 // h_{N-1} (the "MTP draft state", BF16 4 x 2560) is the caller's last tap row and needs no kernel.
 // CUDA batches all rows of a call; each row keeps the HIP per-row arithmetic.
-constexpr std::uint32_t kMtpKvWidth = 512, kMtpHeadDim = 256, kMtpKvHeads = 2, kMtpIndexDim = 128, kMtpRank = 320;
+constexpr std::uint32_t kMtpKvWidth = 512, kMtpHeadDim = 256, kMtpKvHeads = 2, kMtpIndexDim = 128, kMtpRank = ::strix::cuda::qwen_exp::kShape.hc_rank;
 constexpr std::uint32_t kMtpRotary = 64;
 constexpr std::uint32_t kMtpEhRowQ8 = 2U * kHidden / 32U * 34U, kMtpEhRowQ4 = 2U * kHidden / 32U * 18U;
 

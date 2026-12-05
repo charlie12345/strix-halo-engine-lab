@@ -259,7 +259,8 @@ Command resolve(const Request& req, const std::vector<model_registry::Entry>& en
         // A packaged binary alone does not qualify a GPU architecture.
         // Unknown architecture must fail closed, just as doctor() does.
         const auto architectures = probes.architectures(route.backend);
-        auto executable = bin / route.binary;
+        // A row of a non-default compiled shape names its CUDA build by suffix (models/registry.toml cuda_binary_suffix).
+        auto executable = bin / (std::string(route.binary) + (route.backend == "cuda" ? entry.cuda_binary_suffix : std::string()));
 #if defined(_WIN32)
         executable += ".exe";
 #endif

@@ -8,6 +8,8 @@
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace qp = strix::cuda::qwen_prefill;
@@ -28,7 +30,7 @@ template<class T> static void put(std::ofstream& f, T value) {
 int main(int argc, char** argv) {
     try {
         strix::device::bind_cuda_main(argc, argv);
-        if (argc < 9) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] [--profile TIER] (text uint IDs/positions; positions predict IDS[p+1])");
+        if (argc < 9) throw std::invalid_argument("usage: strix-cuda-qwen-logits MODEL TABLES ROPE IDS POSITIONS CAP OUT BLOCK_ROWS [STEP_ROWS=1] [--profile TIER] [--turbo-save-pack PATH] (text uint IDs/positions; positions predict IDS[p+1])");
         const auto input = ids(argv[4]);
         std::ifstream pf(argv[5]);
         std::vector<std::uint64_t> positions;
@@ -58,13 +60,29 @@ int main(int argc, char** argv) {
         config.max_positions = static_cast<std::uint32_t>(cap);
         config.block_schedule = {static_cast<std::uint32_t>(block)};
         config.decode = true; config.export_state = false; config.release_by_layer = false;
+        // --turbo-save-pack PATH: write the nvfp4-a8 images of this TURBO onfly load as a converted pack, then exit
+        // (strix/weight/formats/nvfp4_a8_pack.hpp; read back by --turbo-weights converted --turbo-weights-pack PATH).
+        std::string save_pack;
         if (first_option < argc) {
-            for (int i = first_option; i < argc; ++i)
+            for (int i = first_option; i < argc; ++i) {
+                if (std::string_view(argv[i]) == "--turbo-save-pack") {
+                    if (i + 1 >= argc) throw std::invalid_argument("--turbo-save-pack needs a PATH");
+                    save_pack = argv[++i];
+                    continue;
+                }
                 if (!options::take(argc, argv, i, request))
                     throw std::invalid_argument("unknown teacher option: " + std::string(argv[i]));
+            }
             config = options::resolve(request, options::Entry::cli).config;
         }
+        if (!save_pack.empty() && std::filesystem::exists(save_pack))
+            throw std::invalid_argument("--turbo-save-pack: " + save_pack + " already exists");
+        config.turbo_save_pack = save_pack;
         qp::Prefill engine(config);
+        if (!save_pack.empty()) {
+            std::cerr << "teacher engine: " << engine.describe() << "\nturbo pack saved to " << save_pack << '\n';
+            return 0;
+        }
         std::cerr << "teacher engine: " << engine.describe() << '\n';
         const auto identity = engine.numerical_identity();
         std::cerr << "teacher route: prefill=" << identity.prefill << " decode=" << identity.decode

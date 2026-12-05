@@ -18,10 +18,12 @@
 
 #include "strix/cuda/amd_math.cuh"
 #include "strix/recurrent_state_type.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_gdn {
 
-constexpr std::uint32_t kHidden = 2560, kKeyHeads = 16, kValueHeads = 48, kHeadDim = 128, kConvKernel = 4;
+constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kKeyHeads = ::strix::cuda::qwen_exp::kShape.gdn_key_heads, kValueHeads = ::strix::cuda::qwen_exp::kShape.gdn_value_heads,
+                        kHeadDim = ::strix::cuda::qwen_exp::kShape.gdn_head_dim, kConvKernel = ::strix::cuda::qwen_exp::kShape.conv_kernel;
 constexpr std::uint32_t kKeyWidth = kKeyHeads * kHeadDim;                          // 2048
 constexpr std::uint32_t kConvWidth = 2U * kKeyWidth + kValueHeads * kHeadDim;      // 10240
 constexpr std::uint32_t kValueWidth = kValueHeads * kHeadDim;                      // 6144

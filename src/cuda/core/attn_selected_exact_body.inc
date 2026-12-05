@@ -66,7 +66,9 @@ __global__ __launch_bounds__(256) void attention_score_kernel(const float* __res
 // (scatter over 16 lanes, 8 values) the strides 8..1: the identical 256-feature tree (strides 128..1), now with 15 SHFL
 // per (2 slots x 6 heads). Block = 4 warps = (2 head halves) x (2 slot pairs) of one (row, KV head, 32-slot run); both
 // head halves read the same K rows (L1).
-constexpr unsigned kHalfHeads = 6, kRun = 32;
+constexpr unsigned kHalfHeads = kG / 2U, kRun = 32;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kHalfHeads == 6U, "flash next: 6 heads per half-warp");
+static_assert(kG % 4U == 0U && kHalfHeads <= 8U, "half-warp score form: kG a multiple of 4, <= 8 heads per half");
 template <unsigned P, unsigned Step = 1U> __device__ __forceinline__ void scatter16(float (&v)[P], unsigned lane) {
     // steps D = 8, 4, 2, 1 of scatter (Step 1..4); P <= 8 values over the 16 lanes of a half-warp
     if constexpr (Step < 5U) {
@@ -249,10 +251,19 @@ __device__ __forceinline__ void attention_output_kernel_body(const float* __rest
             for (unsigned b = 0; b < B; ++b) {
                 const float v0 = core::decode_kv16_pair<Fp16, false>(raw[b]), v1 = core::decode_kv16_pair<Fp16, true>(raw[b]);
                 const float4* wp = reinterpret_cast<const float4*>(ws + (i + b) * kG);
-                const float4 a = wp[0], bq = wp[1], cq = wp[2];
-                const float w[kG] = {a.x, a.y, a.z, a.w, bq.x, bq.y, bq.z, bq.w, cq.x, cq.y, cq.z, cq.w};
+                static_assert(kG == 12U || kG == 8U, "qsa output: weights staged as 2 or 3 float4 per slot");
+                // One branch per group size, each the Flash Next statement form (a copy loop changes the 12-head code).
+                if constexpr (kG == 12U) {
+                    const float4 a = wp[0], bq = wp[1], cq = wp[2];
+                    const float w[12] = {a.x, a.y, a.z, a.w, bq.x, bq.y, bq.z, bq.w, cq.x, cq.y, cq.z, cq.w};
 #pragma unroll
-                for (unsigned h = 0; h < kG; ++h) { s0[h] = __fmaf_rn(w[h], v0, s0[h]); s1[h] = __fmaf_rn(w[h], v1, s1[h]); }
+                    for (unsigned h = 0; h < 12U; ++h) { s0[h] = __fmaf_rn(w[h], v0, s0[h]); s1[h] = __fmaf_rn(w[h], v1, s1[h]); }
+                } else {
+                    const float4 a = wp[0], bq = wp[1];
+                    const float w[8] = {a.x, a.y, a.z, a.w, bq.x, bq.y, bq.z, bq.w};
+#pragma unroll
+                    for (unsigned h = 0; h < 8U; ++h) { s0[h] = __fmaf_rn(w[h], v0, s0[h]); s1[h] = __fmaf_rn(w[h], v1, s1[h]); }
+                }
             }
         }
         for (; i < n; ++i) {
@@ -447,7 +458,7 @@ bool idx_wide_enabled() {
 //  3. output: thread = (4-head group t / 128, features 2 (t % 128), +1): chains fmaf(w, v, s) over slots ascending from 0
 //     (each (head, feature) chain equals attention_output_kernel's), V rows from a two-buffer register prefetch of 8
 //     slots, then the shared gate epilogue.
-constexpr unsigned kFusedWarps = 12, kFusedThreads = kFusedWarps * 32U, kFusedGroup = 4, kFusedStep = kFusedWarps, kFusedVB = 8;
+constexpr unsigned kFusedWarps = kG, kFusedThreads = kFusedWarps * 32U, kFusedGroup = 4, kFusedStep = kFusedWarps, kFusedVB = 8;
 static_assert(kG == kFusedWarps && kG == 2U * kHalfHeads, "fused softmax: warp w owns head w of the KV head");
 static_assert(kFusedThreads == (kG / kFusedGroup) * (kHeadDim / 2U), "fused output: one (4-head group, feature pair) per thread");
 constexpr std::size_t fused_smem_bytes(std::uint32_t slots) { return std::size_t{slots} * kG * sizeof(float); }

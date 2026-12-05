@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/cuda/qwen_exp_shape.hpp"
 #include "strix/moe_route_bf16.hpp"
 
 #include <cstdint>
@@ -13,8 +14,10 @@
 
 namespace strix::cuda::qwen_route {
 // Experimental storage boundary only. No READY entry or production default.
-inline constexpr std::uint64_t elements_per_row = 10ULL * 2560ULL;
-inline constexpr std::uint32_t max_csr_rows = (65535U * 32U) / 10U;
+inline constexpr std::uint64_t elements_per_row =
+    std::uint64_t{::strix::cuda::qwen_exp::kShape.top_k} * ::strix::cuda::qwen_exp::kShape.hidden;
+inline constexpr std::uint32_t max_csr_rows = (65535U * 32U) / ::strix::cuda::qwen_exp::kShape.top_k;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (elements_per_row == 10ULL * 2560ULL && max_csr_rows == (65535U * 32U) / 10U));
 
 struct Policy {
     bool requested = false;

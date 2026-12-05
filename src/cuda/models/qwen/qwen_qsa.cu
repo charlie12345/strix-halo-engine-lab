@@ -103,7 +103,9 @@ void enqueue_block_scores(selection::SegmentRows<Map> input, selection::SegmentS
 // group = KV head, 16-slot run). Lane l holds q features l+32j (j=0..7) of the 12 heads; per slot k from the KV row;
 // p_j = q*k; p[j] += p[j+4] (j<4); p0 += p2; p1 += p3; partial = p0 + p1; scatter<16> (heads 12..15 zero); lane with
 // head h (lane & 1 == 0) writes partial / sqrtf(256) (= /16, exact). = the 256-feature tree strides 128..1.
-constexpr unsigned kG = 12, kSlots = 16;
+constexpr unsigned kG = ::strix::cuda::qwen_exp::kShape.qsa_group(), kSlots = 16;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kG == 12U, "flash next: GQA group 12");
+static_assert(kG == kHeads / kKvHeads && kG <= kSlots, "qsa score scatter<16> holds the heads of one KV group");
 #include "cuda/core/attn_selected_exact_body.inc"
 
 // ------------------------------------------------------------------------------------------------------------------

@@ -143,7 +143,7 @@ __global__ __launch_bounds__(256, 1) void hc_projection_kernel(const float* x_ro
 #pragma unroll
         for (unsigned m = 0; m < 2U; ++m) {
             const unsigned e = threadIdx.x + 256U * m, r = e / 32U, k = e % 32U;
-            next[m] = row0 + r < rows ? load_x4<Compact>(x_rows, xin, xnorm, row0 + r, (chunk / 5U) * 640U + (chunk % 5U) * 128U + k * 4U)
+            next[m] = row0 + r < rows ? load_x4<Compact>(x_rows, xin, xnorm, row0 + r, (chunk / hcs::kSub) * hcs::kTileW + (chunk % hcs::kSub) * 128U + k * 4U)
                                       : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         }
     };
@@ -159,7 +159,7 @@ __global__ __launch_bounds__(256, 1) void hc_projection_kernel(const float* x_ro
     // blocks, the 8 code words then the 8 scales (bits); for the injection block, the 4 x 4 FP32 weights.
     std::uint32_t raw[16];
     const auto load_raw = [&](unsigned chunk) {
-        const unsigned feature = (chunk / 5U) * 640U + (chunk % 5U) * 128U + lane * 4U;
+        const unsigned feature = (chunk / hcs::kSub) * hcs::kTileW + (chunk % hcs::kSub) * 128U + lane * 4U;
         if (is_inject) {
 #pragma unroll
             for (unsigned p = 0; p < 4U; ++p) {
@@ -216,7 +216,7 @@ __global__ __launch_bounds__(256, 1) void hc_projection_kernel(const float* x_ro
                         for (unsigned p = 0; p < kStreams; ++p)
                             acc[rr * kStreams + p] = __fmaf_rn(in[j], c[p][j], acc[rr * kStreams + p]);
                 }
-                if (chunk % 5U == 4U) {
+                if (chunk % hcs::kSub == hcs::kSub - 1U) {
                     // Tile fold: xor butterfly, distances 16, 8, 4, 2, 1 -- per item the same pairs as the transpose-reduce form.
 #pragma unroll
                     for (unsigned i = 0; i < kProjInjItems; ++i) {
@@ -237,7 +237,7 @@ __global__ __launch_bounds__(256, 1) void hc_projection_kernel(const float* x_ro
 #pragma unroll
                     for (unsigned p = 0; p < kProjOutputs; ++p) acc[r * kProjOutputs + p] = __fmaf_rn(in[j], c[p][j], acc[r * kProjOutputs + p]);
             }
-            if (chunk % 5U == 4U) {
+            if (chunk % hcs::kSub == hcs::kSub - 1U) {
                 // Tile fold: xor butterfly, distances 16, 8, 4, 2, 1 (transpose-reduce form, see above).
                 fold_level<0>(acc, lane); fold_level<1>(acc, lane); fold_level<2>(acc, lane); fold_level<3>(acc, lane);
                 fold_level<4>(acc, lane);
@@ -463,9 +463,15 @@ constexpr unsigned kMmaOutRows = 64U;                  // rows per CTA of the ou
 
 // MT m16 tiles (16 * MT rows) x (NW * 40) low outputs per CTA; NW warps of 5 n8 tiles each. gridDim.y = 8 / NW splits of the
 // 320 outputs (x is read once per split). Warps also own the inject n tile (4 outputs) of the m tiles w, w + NW, ... (split 0).
+// n8 tiles per warp: 8 warps x kMmaNPW x 8 = kRank low outputs per split set (5 for rank 320, 4 for rank 256).
+constexpr unsigned kMmaNPW = kRank / 64U;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kMmaNPW == 5U, "Flash Next: 5 n8 tiles per warp");
+static_assert(kMmaNPW * 64U == kRank, "mma projection: 8 warps x n8 tiles cover the low outputs");
+
 template <unsigned MT, unsigned NW>
 struct ProjCfg {
-    static constexpr unsigned kRowsCta = 16U * MT, kThreads = NW * 32U, kOutCta = NW * 40U;
+    static constexpr unsigned kRowsCta = 16U * MT, kThreads = NW * 32U, kOutCta = NW * 8U * kMmaNPW;  // NW * 40 for Flash Next
+    static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kOutCta == NW * 40U, "Flash Next: NW * 40 outputs per CTA");
     static constexpr unsigned kSmem = 2U * kRowsCta * kMmaPitch * 2U + 2U * kOutCta * kMmaCodePitch + 2U * kOutCta * 8U;
 };
 
@@ -524,12 +530,12 @@ __global__ __launch_bounds__(NW * 32U, 1) void hc_projection_mma_kernel(const fl
         cp::cp_async_commit();
     };
 
-    float acc[5][MT][4];  // [n tile][m tile][frag]
+    float acc[kMmaNPW][MT][4];  // [n tile][m tile][frag]
     float ai[kIK][4];
 #pragma unroll
     for (unsigned m = 0; m < MT; ++m)
 #pragma unroll
-        for (unsigned n = 0; n < 5U; ++n)
+        for (unsigned n = 0; n < kMmaNPW; ++n)
 #pragma unroll
             for (unsigned i = 0; i < 4U; ++i) acc[n][m][i] = 0.0F;
 #pragma unroll
@@ -576,8 +582,8 @@ __global__ __launch_bounds__(NW * 32U, 1) void hc_projection_mma_kernel(const fl
                 for (unsigned j = 0; j < 2U; ++j)
                     cm::ldsm_a(a[m][j], a_s + (stage * kBM + m * 16U) * kMmaPitch + b * 32U + j * 16U, kMmaPitch, lane);
 #pragma unroll
-            for (unsigned n = 0; n < 5U; ++n) {
-                const unsigned nt = warp * 5U + n;
+            for (unsigned n = 0; n < kMmaNPW; ++n) {
+                const unsigned nt = warp * kMmaNPW + n;
                 unsigned w[2];
                 const uint2 raw = *reinterpret_cast<const uint2*>(c_s + stage * kNR * kMmaCodePitch +
                     (nt * 8U + g) * kMmaCodePitch + b * 32U + 8U * t);
@@ -637,8 +643,8 @@ __global__ __launch_bounds__(NW * 32U, 1) void hc_projection_mma_kernel(const fl
 #pragma unroll
     for (unsigned m = 0; m < MT; ++m)
 #pragma unroll
-        for (unsigned n = 0; n < 5U; ++n) {
-            const unsigned o = nbase + (warp * 5U + n) * 8U + 2U * t;
+        for (unsigned n = 0; n < kMmaNPW; ++n) {
+            const unsigned o = nbase + (warp * kMmaNPW + n) * 8U + 2U * t;
             finish(acc[n][m][0], acc[n][m][1], row0 + m * 16U + g, o, false);
             finish(acc[n][m][2], acc[n][m][3], row0 + m * 16U + g + 8U, o, false);
         }
@@ -672,6 +678,7 @@ void launch_projection_mma(const HcMixArgs& a, const am::Tables& tables, cudaStr
     if (compact) launch_projection_mma_c<MT, NW, true>(a, tables, stream);
     else launch_projection_mma_c<MT, NW, false>(a, tables, stream);
 }
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kMmaNPW * 8U == 40U && hcs::kTileW == 640U), "Flash Next: autotune cost terms 40 / 640");
 // Tile shape per row count: fill the 188 SMs (one wave, no tail) while keeping the weight re-reads (per row tile) low.
 void projection_mma(const HcMixArgs& a, const am::Tables& tables, cudaStream_t stream, bool compact) {
     struct Opt { unsigned mt, nw; };
@@ -682,7 +689,9 @@ void projection_mma(const HcMixArgs& a, const am::Tables& tables, cudaStream_t s
         const double res = opts[i].nw == 8U ? 1.0 : 2.0;  // resident CTAs per SM (smem)
         const double waves = std::ceil(tiles / (188.0 * res));
         // time ~ waves x CTA work; CTA work ~ (rows per CTA) x (outputs per CTA) / throughput (+ weight stream per row tile)
-        const double work = (16.0 * opts[i].mt) * (opts[i].nw * 40.0) + 640.0 * (opts[i].nw * 40.0) / 8.0 / opts[i].mt;
+        // outputs per CTA = nw warps x kMmaNPW n8 tiles x 8; weight stream per row tile ~ one kTileW feature tile.
+        const double outs = opts[i].nw * 8.0 * kMmaNPW;
+        const double work = (16.0 * opts[i].mt) * outs + static_cast<double>(hcs::kTileW) * outs / 8.0 / opts[i].mt;
         const double cost = waves * work / res;
         if (cost < best_cost) { best_cost = cost; best = i; }
     }
@@ -698,7 +707,9 @@ void projection_mma(const HcMixArgs& a, const am::Tables& tables, cudaStream_t s
 
 // [O] up-projection + mix. CTA = 4 warps x (8 features x 4 streams) per pass, kMmaOutPasses passes over features; A = the
 // CTA's 64 rows of low (K = 320) staged once as FP16.
-constexpr unsigned kMmaOutPasses = 5U, kMmaOutPitch = kRank + cm::kPadHalves;
+constexpr unsigned kMmaOutPasses = kHidden / 512U, kMmaOutPitch = kRank + cm::kPadHalves;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kMmaOutPasses == 5U, "Flash Next: 5 output passes");
+static_assert(kHidden % (32U * kMmaOutPasses) == 0U && kHidden % 512U == 0U, "output grid covers the features exactly");
 constexpr unsigned kMmaOutSmem = kMmaOutRows * kMmaOutPitch * 2U;
 
 template <bool Compact = false>
@@ -826,8 +837,8 @@ __global__ __launch_bounds__(512) void hc_projection_rows_kernel(const float* x_
 #pragma unroll
         for (unsigned r = 0; r < RG; ++r) acc[o][r] = 0.0F;
 #pragma unroll
-    for (unsigned sub = 0; sub < 5U; ++sub) {
-        const unsigned f = 640U * warp + 128U * sub + 4U * lane;
+    for (unsigned sub = 0; sub < hcs::kSub; ++sub) {
+        const unsigned f = hcs::kTileW * warp + 128U * sub + 4U * lane;
         float x[RG][4];
 #pragma unroll
         for (unsigned r = 0; r < RG; ++r) {

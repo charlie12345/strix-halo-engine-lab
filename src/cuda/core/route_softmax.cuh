@@ -7,9 +7,12 @@
 namespace strix::cuda::core {
 namespace detail {
 
+// Experts = 512 (default, two per lane: the original instance) or 256 (one per lane).
+template <unsigned Experts = moe::kGfx1151RouteExperts>
 struct Gfx1151RoutePick {
     static constexpr unsigned wave = 32U;
-    static constexpr unsigned candidates = moe::kGfx1151RouteExperts / wave;
+    static constexpr unsigned candidates = Experts / wave;
+    static_assert(Experts != moe::kGfx1151RouteExperts || candidates == 16U);
     unsigned lane;
     std::uint32_t* ids;
     float* scores;
@@ -31,14 +34,17 @@ struct Gfx1151RoutePick {
 
 // One 256-thread CTA per row. The warp exchange changes the schedule while
 // preserving every pair and operand order of the 128-to-1 halving sum.
-template <moe::RouteMath Math>
+template <moe::RouteMath Math, unsigned Experts = moe::kGfx1151RouteExperts>
 __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
     const float* logits, unsigned top_k, bool normalize, std::uint32_t* ids, float* weights,
     moe::RouteStatus* status, numeric::gfx1151::Tables tables) {
     static_assert(Math == moe::RouteMath::gfx1151_v1);
     constexpr unsigned lanes = moe::kGfx1151RouteLanes;
-    constexpr unsigned experts = moe::kGfx1151RouteExperts;
-    constexpr unsigned wave = Gfx1151RoutePick::wave;
+    constexpr unsigned experts = Experts;
+    constexpr unsigned per_lane = moe::Gfx1151RouteShape<Experts>::per_lane;  // 2 for the 512-expert instance
+    static_assert(Experts != moe::kGfx1151RouteExperts || per_lane == 2U);
+    using Pick = Gfx1151RoutePick<Experts>;
+    constexpr unsigned wave = Pick::wave;
     const unsigned row = blockIdx.x, tid = threadIdx.x, lane = tid % wave, warp = tid / wave;
     __shared__ float partial[lanes];
     __shared__ float probabilities[experts];
@@ -48,8 +54,15 @@ __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
     __shared__ std::uint32_t best_ids[moe::kGfx1151RouteMaxTopK];
 
     const auto* input = logits + std::size_t{row} * experts;
-    const float x0 = input[tid], x1 = input[tid + lanes];
-    float maximum = fmaxf(fmaxf(moe_core::kRouteNegativeInfinity, x0), x1);
+    float x0, x1 = 0.0F;
+    float maximum;
+    if constexpr (per_lane == 2U) {
+        x0 = input[tid]; x1 = input[tid + lanes];
+        maximum = fmaxf(fmaxf(moe_core::kRouteNegativeInfinity, x0), x1);
+    } else {
+        x0 = input[tid];
+        maximum = fmaxf(moe_core::kRouteNegativeInfinity, x0);
+    }
 #pragma unroll
     for (int mask = 16; mask > 0; mask >>= 1)
         maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffU, maximum, mask));
@@ -59,8 +72,13 @@ __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
 #pragma unroll
     for (unsigned w = 1; w < lanes / wave; ++w) maximum = fmaxf(maximum, warp_max[w]);
     const float p0 = numeric::gfx1151::amd_expf(tables, __fsub_rn(x0, maximum));
-    const float p1 = numeric::gfx1151::amd_expf(tables, __fsub_rn(x1, maximum));
-    partial[tid] = __fadd_rn(__fadd_rn(0.0F, p0), p1);
+    float p1 = 0.0F;
+    if constexpr (per_lane == 2U) {
+        p1 = numeric::gfx1151::amd_expf(tables, __fsub_rn(x1, maximum));
+        partial[tid] = __fadd_rn(__fadd_rn(0.0F, p0), p1);
+    } else {
+        partial[tid] = __fadd_rn(0.0F, p0);
+    }
     __syncthreads();
 
     if (warp == 0U) {
@@ -80,19 +98,19 @@ __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
     }
     __syncthreads();
     probabilities[tid] = __fdiv_rn(p0, denominator);
-    probabilities[tid + lanes] = __fdiv_rn(p1, denominator);
+    if constexpr (per_lane == 2U) probabilities[tid + lanes] = __fdiv_rn(p1, denominator);
     __syncthreads();
     if (warp != 0U) return;
 
-    float values[Gfx1151RoutePick::candidates];
+    float values[Pick::candidates];
     unsigned available = 0U;
 #pragma unroll
-    for (unsigned i = 0; i < Gfx1151RoutePick::candidates; ++i) {
+    for (unsigned i = 0; i < Pick::candidates; ++i) {
         values[i] = probabilities[lane + wave * i];
         if (!isnan(values[i])) available |= 1U << i;
     }
     moe_core::route_wave_topk(values, available, experts, top_k, lane,
-                              Gfx1151RoutePick{lane, best_ids, best_scores});
+                              Pick{lane, best_ids, best_scores});
     __syncwarp();
     if (lane != 0U) return;
 
@@ -111,13 +129,15 @@ __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
 
 // Buffers are token-major: logits [rows][512], ids and weights [rows][top_k],
 // and optional status [rows]. The caller keeps the gfx1151 tables live.
+// Experts = policy.experts, 512 (default) or 256: the instance is a template argument (logits [rows][Experts]).
+template <unsigned Experts = moe::kGfx1151RouteExperts>
 inline cudaError_t launch_gfx1151_softmax_route(const moe::RoutePolicy& policy, const float* logits,
                                               std::uint32_t* ids, float* weights, moe::RouteStatus* status,
                                               unsigned rows, numeric::gfx1151::Tables tables, cudaStream_t stream) {
-    if (policy.math != moe::RouteMath::gfx1151_v1 || moe::validate(policy)) return cudaErrorInvalidValue;
+    if (policy.math != moe::RouteMath::gfx1151_v1 || moe::validate(policy, Experts)) return cudaErrorInvalidValue;
     if (rows == 0U) return cudaSuccess;
     if (!logits || !ids || !weights || rows > 0x7fffffffU) return cudaErrorInvalidValue;
-    detail::route_softmax_kernel<moe::RouteMath::gfx1151_v1><<<rows, moe::kGfx1151RouteLanes, 0, stream>>>(
+    detail::route_softmax_kernel<moe::RouteMath::gfx1151_v1, Experts><<<rows, moe::kGfx1151RouteLanes, 0, stream>>>(
         logits, policy.top_k, policy.renormalize, ids, weights, status, tables);
     return cudaGetLastError();
 }

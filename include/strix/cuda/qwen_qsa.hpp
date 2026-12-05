@@ -13,22 +13,23 @@
 #include <cuda_runtime.h>
 
 #include "strix/cuda/amd_math.cuh"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_qsa {
 
 // Model geometry (include/strix/model_contract.hpp defaults; the engine uses these, not GGUF metadata).
-inline constexpr std::uint32_t kHidden = 2560;
-inline constexpr std::uint32_t kHeads = 24, kKvHeads = 2, kHeadDim = 256;
+inline constexpr std::uint32_t kHidden = ::strix::cuda::qwen_exp::kShape.hidden;
+inline constexpr std::uint32_t kHeads = ::strix::cuda::qwen_exp::kShape.qsa_heads, kKvHeads = ::strix::cuda::qwen_exp::kShape.qsa_kv_heads, kHeadDim = ::strix::cuda::qwen_exp::kShape.qsa_head_dim;
 inline constexpr std::uint32_t kQGateWidth = kHeads * kHeadDim * 2U;   // 12288: per head [256 q | 256 gate]
 inline constexpr std::uint32_t kKvWidth = kKvHeads * kHeadDim;         // 512
 inline constexpr std::uint32_t kAttnWidth = kHeads * kHeadDim;         // 6144
-inline constexpr std::uint32_t kIndexHeads = 4, kIndexDim = 128;
+inline constexpr std::uint32_t kIndexHeads = ::strix::cuda::qwen_exp::kShape.index_heads, kIndexDim = ::strix::cuda::qwen_exp::kShape.index_head_dim;
 inline constexpr std::uint32_t kIndexQWidth = kIndexHeads * kIndexDim; // 512
 inline constexpr std::uint32_t kRotaryDim = 64;                        // 256 * partial_rotary_factor 0.25, all 4 sites
 inline constexpr std::uint32_t kRotaryPairs = kRotaryDim / 2U;         // 32
-inline constexpr std::uint32_t kRatio = 4;                             // indexer_compress_ratio
-inline constexpr std::uint32_t kTopK = 512;                            // indexer_budget 2048 / ratio
-inline constexpr std::uint32_t kMaxSelected = 2048U + kRatio - 1U;     // 2051 = maximum_selected_tokens (score row stride)
+inline constexpr std::uint32_t kRatio = ::strix::cuda::qwen_exp::kShape.compress_ratio;                             // indexer_compress_ratio
+inline constexpr std::uint32_t kTopK = ::strix::cuda::qwen_exp::kShape.index_top_k();                            // indexer_budget 2048 / ratio
+inline constexpr std::uint32_t kMaxSelected = ::strix::cuda::qwen_exp::kShape.index_budget + kRatio - 1U;     // 2051 = maximum_selected_tokens (score row stride)
 inline constexpr float kEpsilon = 1e-6F;                               // rms_norm_epsilon
 // theta = 1e7 (rope_theta) only enters through the cos/sin table.
 

@@ -71,8 +71,9 @@ inline core::screened_head_candidates::View packed_candidate_rows(const weight::
     return {};
 }
 
-enum class ResidentHeadPath { screened, bf16, wide_bf16, compact, tensor, per_row };
-inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "wide-bf16-mma3", "compact", "tensor", "per-row"};
+enum class ResidentHeadPath { screened, bf16, wide_bf16, compact, tensor, per_row, narrow_bf16 };
+inline constexpr std::array kResidentHeadPaths{"screened", "bf16", "wide-bf16-mma3", "compact", "tensor", "per-row",
+                                               "narrow-bf16-mma3-padded"};
 
 inline bool resident_head_receipt_enabled() {
     static const bool enabled = envcfg::flag("STRIX_RESIDENT_HEAD_RECEIPT", false, EnvFlagMatch::exact);

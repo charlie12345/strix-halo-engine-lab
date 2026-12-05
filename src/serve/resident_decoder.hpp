@@ -2383,10 +2383,15 @@ private:
         return tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows && padded_bf16_head(rows);
     }
 
-    // STRIX_HEAD_PAD_NARROW: the same padded MMA head for 2..kResidentWideHeadRows rows.
+    // STRIX_HEAD_PAD_NARROW: the same padded MMA head for 2..kResidentWideHeadRows rows (one row stays FP32).
     [[nodiscard]] bool narrow_padded_head(unsigned rows) const noexcept {
-        return tensor_formats_.pad_narrow_head && rows != 0U && rows <= kResidentWideHeadRows &&
+        return tensor_formats_.pad_narrow_head && rows >= 2U && rows <= kResidentWideHeadRows &&
             padded_bf16_head(rows);
+    }
+
+    // Either padded MMA head (wide lever or pad-narrow switch) serves these rows.
+    [[nodiscard]] bool padded_mma_head(unsigned rows) const noexcept {
+        return wide_bf16_head(rows) || narrow_padded_head(rows);
     }
 
     [[nodiscard]] bool padded_bf16_head(unsigned rows) const noexcept {
@@ -2417,7 +2422,8 @@ private:
             backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
                 {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
                 pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide, narrow));
-            note_resident_head(wide || narrow ? ResidentHeadPath::wide_bf16 : ResidentHeadPath::bf16, rows, 1U);
+            note_resident_head(wide ? ResidentHeadPath::wide_bf16 :
+                               narrow ? ResidentHeadPath::narrow_bf16 : ResidentHeadPath::bf16, rows, 1U);
         }
 #endif
         return true;

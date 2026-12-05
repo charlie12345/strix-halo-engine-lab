@@ -61,8 +61,10 @@ void route_and_identity() {
     using strix::serve::kResidentWideHeadRows;
     require(!resident_padded_head_rows(0U, true, true), "no rows, no head");
     require(!resident_padded_head_rows(kResidentWideHeadRows, true, false), "narrow rows stay off by default");
-    require(resident_padded_head_rows(1U, false, true) && resident_padded_head_rows(kResidentWideHeadRows, false, true),
-            "the narrow switch covers every width up to the wide band");
+    require(!resident_padded_head_rows(1U, false, true) && !resident_padded_head_rows(1U, true, true),
+            "one row keeps the FP32 single-row head");
+    require(resident_padded_head_rows(2U, false, true) && resident_padded_head_rows(kResidentWideHeadRows, false, true),
+            "the narrow switch covers widths 2 up to the wide band");
     require(!resident_padded_head_rows(kResidentWideHeadRows + 1U, false, true) &&
             resident_padded_head_rows(kResidentWideHeadRows + 1U, true, false), "wide rows keep the wide lever");
     require(strix::serve::resident_bf16_head_identity(false, true) == "resident-cuda-bf16-head-mma3-padded-narrow@1" &&

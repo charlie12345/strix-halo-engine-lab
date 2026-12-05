@@ -1851,12 +1851,13 @@ void ResidentDecoder<Binding>::prefill_gate_rows(std::span<const unsigned> promp
     const auto start = state.committed();
     const auto first_tail_row = prompt.size() - rows;
     const auto score_rows = static_cast<unsigned>(std::min<std::size_t>(prefill_rows_, rows));
-    // Capture the candidate's wide arithmetic on held-out teacher-forced rows.
+    // Capture the candidate's padded MMA arithmetic (wide lever or STRIX_HEAD_PAD_NARROW) on held-out
+    // teacher-forced rows.
     const auto tensor_rows = head_policy().retain_bf16()
         ? std::min(score_rows, head_policy().workspace_rows(score_rows)) : score_rows;
     const auto scratch_rows = std::max(
         (head_policy().fixed_int8() || tensor_head_w8a8(tensor_rows)) ? tensor_rows : 0U,
-                                      wide_bf16_head(score_rows) ? score_rows : 0U);
+                                      padded_mma_head(score_rows) ? score_rows : 0U);
     device::native::Buffer<float> wide_scores(std::size_t{scratch_rows} * kLogitPitch);
     (void)state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool /*last*/) {
         const auto first = std::size_t{state.committed() - start};
@@ -1975,11 +1976,12 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     // screened-head lever built its plane (cuda/core/head_screened.cuh: lane l is bitwise the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the cohort instead of the full BF16 head
     // once per lane. The score rows stay deferred (pending_scores_) and are projected from hidden_ only on a
-    // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
+    // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head;
+    // a padded MMA head (wide or pad-narrow) projects the cohort instead.
     const bool compact_head = weights_.compact_head_bound() &&
         (backend_.cuda_sp4_decode_bound() || backend_.lowbit_chunk());
     const bool lanes_screened = resident_screened_rows(
-        screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows) &&
+        screen_ && head_.reason == HeadReason::lever && !compact_head && !padded_mma_head(rows) &&
             head_policy().screen_matches(rows) &&
             !(resident_batched_head_enabled() && head_policy().prefers_batched_bf16(rows)),
         reads_scores, rows, exec::kCohortTableMaxRows);
@@ -2479,7 +2481,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 if (!gate_head_scores.empty() &&
                     (((head_policy().fixed_int8() || tensor_head_w8a8(head_rows)) && project_tensor_head(tail.data(), head_rows, gate_head_scores,
                                                                     static_cast<unsigned>(kLogitPitch), true)) ||
-                     (wide_bf16_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
+                     (padded_mma_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
                     for (std::size_t row = 0U; row < head_rows; ++row)
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary,
                             gate_head_scores.data() + row * kLogitPitch, Model::output_vocabulary * sizeof(float),

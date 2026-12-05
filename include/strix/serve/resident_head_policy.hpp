@@ -126,9 +126,10 @@ struct ResidentHeadScreenPolicy {
     return pad <= stored - live ? live + pad : 0U;
 }
 
-// The padded MMA head runs wide rows under the wide lever and narrow rows under the pad-narrow lever.
+// The padded MMA head runs wide rows under the wide lever and 2..kResidentWideHeadRows rows under the pad-narrow
+// lever; one row keeps the FP32 chain of the single-row head.
 [[nodiscard]] constexpr bool resident_padded_head_rows(unsigned rows, bool wide, bool narrow) noexcept {
-    return rows != 0U && (rows > kResidentWideHeadRows ? wide : narrow);
+    return rows > kResidentWideHeadRows ? wide : narrow && rows >= 2U;
 }
 
 [[nodiscard]] constexpr std::string_view resident_bf16_head_identity(bool wide, bool narrow) noexcept {

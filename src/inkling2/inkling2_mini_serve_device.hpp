@@ -242,6 +242,9 @@ inline MiniServeCohort make_mini_device_cohort(
                                                       extent, tensor_run);
             tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
                                                                                    kMiniWideBf16Head, std::cerr);
+            tensor_formats.pad_narrow_head = arithmetic.allow_width_dependent_trial(tensor_formats.pad_narrow_head,
+                                                                                    serve::kResidentPadNarrowHeadEnv,
+                                                                                    std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             const bool decode_only_weights = kServeHip &&

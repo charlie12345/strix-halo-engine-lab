@@ -1823,8 +1823,9 @@ private:
     const moe_core::r1_tail::ConvResidualTail<kConvTaps>* attention_tail_{};
     bool attention_tail_ran_ = false;
     // attention_tail() with a readout request: the residual readout of the next site as the tail launch's last-block
-    // epilogue (core::residual_mix::ReadoutTail). STRIX_HIP_TAIL_READOUT=0 keeps the separate residual_mix::mix launch.
-    bool tail_readout_switch_ = env_flag_default_off("STRIX_HIP_TAIL_READOUT");
+    // epilogue (core::residual_mix::ReadoutTail). Default on: plain C1 E/F ids equal to main, -40 nodes/token
+    // (gfx1151, sgap-fuseK1 turn). STRIX_HIP_TAIL_READOUT=0 keeps the separate residual_mix::mix launch.
+    bool tail_readout_switch_ = env_flag_default_on("STRIX_HIP_TAIL_READOUT");
     mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
     const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>* attention_readout_tail_{};
 #endif

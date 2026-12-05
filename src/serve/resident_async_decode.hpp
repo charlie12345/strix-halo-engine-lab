@@ -8,6 +8,7 @@
 #include "strix/session/step_replay.hpp"
 
 #include <algorithm>
+#include <concepts>
 #include <limits>
 #include <memory>
 #include <span>
@@ -21,8 +22,35 @@ namespace strix::serve {
 // (extended_decode_advance_enabled, strix/serve/async_decode.hpp). The
 // original linear single-pass path still follows the scheduler's default.
 
+// Window trait (STRIX_SPEC_LAGGED_COMMIT): picks that also describe the verify window each lane ran. The advance then
+// runs once per lane over the cohort table: every row of the lane moves by the lane's device greedy prefix (keep), the
+// first row takes the bonus pick (the target pick at the last kept row) and the following rows the next drafts. The
+// table then holds round N+1's rows without a host round trip.
+template <class Picks>
+concept WindowAdvancePicks = requires(const Picks& picks, unsigned lane) {
+    { picks.window_start(lane) } -> std::convertible_to<unsigned>;
+    { picks.window_keep(lane) } -> std::convertible_to<unsigned>;
+    { picks.draft(lane, lane) } -> std::convertible_to<unsigned>;
+};
+
+// Device buffers of a resident greedy round for the window trait: target picks per row, the lane row starts
+// (starts[lanes] = rows), the device greedy prefixes and the next drafts (`stride` per lane).
+struct GreedyWindowPicks {
+    const unsigned* picks;
+    const unsigned* starts;
+    const unsigned* keeps;
+    const unsigned* drafts;
+    unsigned stride;
+
+    __device__ unsigned operator()(unsigned row) const { return picks[row]; }
+    __device__ unsigned window_start(unsigned lane) const { return starts[lane]; }
+    __device__ unsigned window_keep(unsigned lane) const { return keeps[lane]; }
+    __device__ unsigned draft(unsigned lane, unsigned row) const { return drafts[std::size_t{lane} * stride + row]; }
+};
+
 // The source is from the current target's picks. An invalid pick will
 // fail current-round validation; use a valid embedding address meanwhile.
+// With window picks (WindowAdvancePicks) the index is a lane and active_rows counts lanes; only the table form exists.
 template <class Picks>
 struct AdvanceDecodeRows {
     Picks picks;
@@ -33,6 +61,10 @@ struct AdvanceDecodeRows {
     unsigned active_rows = 1U;
 
     __device__ void operator()(std::size_t row) const {
+        if constexpr (WindowAdvancePicks<Picks>) {
+            advance_window(static_cast<unsigned>(row));
+            return;
+        }
         const bool padding = row >= active_rows;
         // The table pads with token 0. Step blocks repeat the first token.
         const auto token = padding && table ? 0U : picks(padding ? 0U : static_cast<unsigned>(row));
@@ -46,6 +78,21 @@ struct AdvanceDecodeRows {
         } else {
             step->token = safe;
             ++step->position;
+        }
+    }
+
+private:
+    __device__ void advance_window(unsigned lane) const {
+        if (lane >= active_rows || !table) return;
+        const auto start = picks.window_start(lane);
+        const auto end = picks.window_start(lane + 1U);
+        const auto keep = picks.window_keep(lane);
+        // A lane without a kept row (cancelled, keep 0) or a malformed window keeps its rows: the host reads it.
+        if (keep == 0U || end <= start || keep > end - start) return;
+        for (unsigned row = start; row < end; ++row) {
+            const auto token = row == start ? picks(start + keep - 1U) : picks.draft(lane, row - start - 1U);
+            table[row].token = token < vocabulary ? token : 0U;
+            table[row].position += keep;
         }
     }
 };

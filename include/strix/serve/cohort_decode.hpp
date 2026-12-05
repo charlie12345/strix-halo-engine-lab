@@ -369,9 +369,11 @@ public:
     // reply is read inside it) and collect has nothing left to read, so the ids are those of the unsplit call.
     // lags_resident_greedy() is true only for a backend that can enqueue round N+1 from device-resident inputs
     // while round N is uncommitted; a backend that keeps false is always collected before its next submission.
+    // waited: the host blocked on the round's reply fence when it was collected (spec_fence_waits_per_round).
     struct ResidentTicket {
         unsigned slot = 0U;
         bool collected = false;
+        bool waited = true;
     };
     virtual ResidentTicket submit_resident_greedy(std::span<const CohortGroup> groups,
         std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
@@ -382,6 +384,11 @@ public:
     }
     virtual void collect_resident_greedy(ResidentTicket& ticket) { ticket.collected = true; }
     [[nodiscard]] virtual bool lags_resident_greedy() const { return false; }
+    // A lagging backend (lags_resident_greedy) enqueues a round whose groups carry the host's last committed view: it
+    // reads each lane's position and anchor token from its device-advanced state instead. After collect, two words per
+    // group (position, anchor token) name what the device used; the cohort checks them against its committed lane at
+    // commit time. Empty = not reported.
+    [[nodiscard]] virtual std::span<const std::uint32_t> resident_round_anchors(const ResidentTicket&) const { return {}; }
     [[nodiscard]] virtual bool supports_resident_sampled() const { return false; }
     // A scored resident round writes its actual proposal IDs back in place.
     // Only the leading usable rows of each physical group may be sampled or committed.
@@ -1037,6 +1044,10 @@ struct CohortConfig {
     // Let a mixed greedy verify decide each lane's prefix on the device.
     // STRIX_SERVE_DEVICE_GREEDY_PREFIX=0/1 overrides the engine's setting.
     bool device_greedy_prefix = false;
+    // Lagged speculative commit (STRIX_SPEC_LAGGED_COMMIT, EXACT): with a backend that lags_resident_greedy, the step
+    // enqueues resident greedy round N+1 before it reads, decides and commits round N. Off: every round is read in
+    // its own step (the synchronous path).
+    bool lagged_commit = spec_lagged_commit_enabled();
     bool group_sampled_prompts = true; // group must expose each member's final scores and bootstrap state
     bool bind_verify_live_lanes = false;  // send admission width to width-sensitive standalone verify policies
     // Price each lane's proposal before asking its model drafter for work.
@@ -1249,6 +1260,10 @@ public:
     // samples its keys took per route, [narrow, wide].
     [[nodiscard]] bool wide_route_arbiter() const noexcept { return config_.wide_route_arbiter; }
     [[nodiscard]] std::array<std::uint64_t, 2> wide_route_samples() const;
+    // Lagged commit (CohortConfig::lagged_commit): resident greedy replies read, and the reads that waited on the fence.
+    [[nodiscard]] std::array<std::uint64_t, 2> lagged_commit_reads() const noexcept {
+        return {lag_gate_.rounds(), lag_gate_.fence_waits()};
+    }
 
 private:
     struct Lane;
@@ -1304,6 +1319,27 @@ private:
     CohortBackend& backend_;
     LaggedCommitGate lag_gate_{spec_lagged_commit_enabled()};
     std::array<std::uint64_t, 7U> lag_blocks_{};
+    // Rounds enqueued under the lagged commit and not yet read (oldest first), each in its own reply slot. The spans
+    // given to submit_resident_greedy point into the slot's storage, which lives until the round is committed.
+    struct LaggedRound {
+        std::vector<CohortGroup> groups;
+        std::vector<std::uint32_t> tokens, top, keep, usable, commit;
+        std::vector<std::vector<std::uint32_t>> stop_ids;
+        std::vector<std::span<const std::uint32_t>> stops;
+        CohortBackend::ResidentTicket ticket;
+    };
+    std::array<LaggedRound, LaggedCommitGate::kSlots> lag_rounds_;
+    std::array<unsigned, LaggedCommitGate::kSlots> lag_queue_{};
+    unsigned lag_queued_ = 0U;
+    // The lane a lagged group was enqueued for, or null when it ended (or its slot was reused) since.
+    [[nodiscard]] Lane* lagged_lane(const CohortGroup& group) const;
+    // Before the step admits or plans: reads the in-flight round now when the gate blocks the next one.
+    void flush_lagged_round(std::uint64_t external_queued);
+    // Reads, decides and commits the oldest lagged round; a lane that ended since gets keep 0 (commit_or_abort).
+    void finish_lagged_round();
+    // Appends a lane's emitted ids through max_tokens / stop and publishes them; true = the request ends here.
+    // `before` = ids before the call, `published` = ids handed to the publisher.
+    bool emit_ids(Lane& l, std::span<const std::uint32_t> emitted, std::size_t& before, std::size_t& published);
     CohortConfig config_;
     struct ScheduleReceipt {
         const QualifiedCohortSchedule* plan = nullptr;

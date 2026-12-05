@@ -95,6 +95,12 @@ public:
         return slot;
     }
 
+    // A failed submission or read dropped every unread round.
+    void drop_unread() noexcept {
+        unread_ = 0U;
+        streak_ = 0U;
+    }
+
     [[nodiscard]] unsigned unread() const noexcept { return unread_; }
     [[nodiscard]] bool enabled() const noexcept { return enabled_; }
     [[nodiscard]] std::uint64_t rounds() const noexcept { return rounds_; }

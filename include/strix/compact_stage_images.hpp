@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include <bit>
 #include <cstdint>
@@ -24,9 +25,12 @@ constexpr bool compact_qsa_inputs_requested(const char* value) noexcept {
     return value && std::string_view(value) == "1";
 }
 inline bool compact_qsa_inputs_enabled() {
-    static const bool enabled = compact_qsa_inputs_requested(std::getenv("STRIX_QPF2K_COMPACT_INPUTS")) &&
-        compact_stage_images_requested(std::getenv("STRIX_QPF2K_DEFAULTS")) &&
-        !(std::getenv("STRIX_BASELINE") && std::string_view(std::getenv("STRIX_BASELINE")) == "1");
+    static const bool enabled = [] {
+        const char* const baseline = envcfg::lookup_unrecorded("STRIX_BASELINE");
+        return compact_qsa_inputs_requested(envcfg::lookup_unrecorded("STRIX_QPF2K_COMPACT_INPUTS")) &&
+            compact_stage_images_requested(envcfg::lookup_unrecorded("STRIX_QPF2K_DEFAULTS")) &&
+            !(baseline && std::string_view(baseline) == "1");
+    }();
     return enabled && !qpf2k::baseline;
 }
 

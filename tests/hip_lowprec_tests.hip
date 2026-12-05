@@ -261,6 +261,11 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
                 }
             }
             for (const auto bits : out) digest = (digest ^ bits) * 1099511628211ULL;
+            // Warm both paths at this height first (clock ramp after the previous shape's cold arm and image load).
+            for (unsigned i = 0U; i < 20U; ++i) {
+                plain();
+                packed();
+            }
             const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
             const float a_cold = cold(plain), b_cold = cold(packed);
             const auto layout = image->matrix().storage.name;

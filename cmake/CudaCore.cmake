@@ -369,13 +369,12 @@ if(BUILD_TESTING)
     target_include_directories(strix-cuda-q4-kv-prelude-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-q4-kv-prelude-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode w6-post-scale)
     # KV writer variants: device reciprocal-scale NVFP4 / unit-E4M3 writers == host codecs (tests/attn_core/kv_pack_variants_cuda.cu).
     add_executable(strix-cuda-kv-pack-variants-test ${_cc_root}/tests/attn_core/kv_pack_variants_cuda.cu)
     target_include_directories(strix-cuda-kv-pack-variants-test PRIVATE ${_cc_root}/include ${_cc_root}/src)
     target_compile_options(strix-cuda-kv-pack-variants-test PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false;--prec-div=true;--prec-sqrt=true;--ftz=false>)
-    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode)
+    foreach(_lp_case lowprec-gemm kv-q-read kv-q-resident row-weight kv-nvfp4-decode w6-post-scale)
         if(_lp_case STREQUAL "lowprec-gemm")
             set(_lp_src ${_cc_root}/tests/cuda_lowprec_tests.cu)
         elseif(_lp_case STREQUAL "kv-q-read")

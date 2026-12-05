@@ -138,9 +138,9 @@ inline void apply(const Binding& binding, const Export& put = export_environment
 // exports, binds the tier when none was requested and prints the receipt line. Inactive (no preset): no effect.
 inline Binding bind(std::span<const Preset> presets, const Request& request, std::optional<Name>& tier,
                     std::ostream* log, const Lookup& env = {}, const Export& put = export_environment) {
-    auto binding = resolve(presets, request, env);
+    auto binding = serve_preset::resolve(presets, request, env);
     if (!binding.active()) return binding;
-    apply(binding, put);
+    serve_preset::apply(binding, put);
     if (!tier) tier = binding.tier;
     if (log) *log << binding.receipt() << '\n';
     return binding;

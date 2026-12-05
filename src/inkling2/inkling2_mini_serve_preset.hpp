@@ -21,12 +21,13 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 15> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 17> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
     {"draft-w6-split-k", "STRIX_INK_W6_DRAFT_SPLIT_K4", "1"},
     {"w6-tiled-split-k", "STRIX_HIP_Q6P32_TILED", "1"},
+    {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "1"},
     {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
     // Depth: K = 7 every round (chain route) and for every live lane (cohort, overrides the depth-by-live table).
     {"fixed-depth-chain", "STRIX_SPEC_FIXED_DEPTH", "7"},
@@ -39,6 +40,7 @@ inline constexpr std::array<sp::Member, 15> kTurboWideMembers{{
     {"gqa-prologue", "STRIX_SERVE_PREPARED_GQA_PROLOGUE", "1"},
     {"controller-fusion", "STRIX_RESIDUAL_CONTROLLER_FUSED", "1"},
     {"residual-fusion", "STRIX_HIP_DECODE_RESIDUAL_FUSION", "1"},
+    {"decode-split-fill", "STRIX_HIP_DECODE_SPLIT_FILL", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
@@ -47,9 +49,8 @@ inline constexpr std::array<sp::Member, 15> kTurboWideMembers{{
 }};
 
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
-inline constexpr std::array<std::string_view, 4> kTurboWidePending{{
-    "STRIX_DRAFT_SPLITKV_WINDOW", "STRIX_HIP_PREFILL_MOE_WIDE", "STRIX_HIP_DECODE_SPLIT_FILL",
-    "STRIX_HIP_DECODE_PANEL_PAIRS",
+inline constexpr std::array<std::string_view, 3> kTurboWidePending{{
+    "STRIX_DRAFT_SPLITKV_WINDOW", "STRIX_HIP_PREFILL_MOE_WIDE", "STRIX_HIP_DECODE_PANEL_PAIRS",
 }};
 
 inline constexpr std::array<sp::Preset, 1> kPresets{{

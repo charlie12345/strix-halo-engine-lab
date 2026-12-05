@@ -2616,3 +2616,7 @@ int main(int argc, char** argv) try {
     std::fprintf(stderr, "FAIL: %s\n", error.what());
     return 1;
 }
+
+// A sealed receipt keeps the off entry of a retired lever in its recorded key; the live key no longer has it.
+static_assert(strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},b{v1};t"));
+static_assert(!strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},c{v1};t"));

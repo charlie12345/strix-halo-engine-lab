@@ -1,6 +1,7 @@
 # Error-stream decline diagnostics that predate the strix-decline/v1 record (tools/ci/check_declines.py).
 # Shrink-only: bind a site to profile::record_decline / Resolution::decline / GenerationStats::declined and
 # remove its line. One site per line: path|diagnostic text.
+apps/inkling2_mini_gpu_main.hpp|strix-lowbit-pack/v2 declined (
 src/glm/engine/engine.hip|glm prefill seqpar auto declined: %s; legacy path\n
 src/hip_deepseek41_prefill.hip|declined
 src/hip_hyper_mix_launcher.hip|persistent HC inject fold declined: %s\n

@@ -755,10 +755,12 @@ public:
     using ProposalStorage = ResidentBlockProposalStorage;
     using ResidentProposals = ResidentBlockProposals;
 
+    // env: the entry point's preset-bound switch lookup (empty: the process environment), so a switch set such as
+    // STRIX_SERVE_PRESET binds the shared drafter levers the same way for the command line and the server.
     Resident(Target target, const std::filesystem::path& dir, profile::Name tier = profile::Name::standard,
              BlockSplitQualification split = {}, unsigned lane_slots = 1U, unsigned cohort_rows = 0U,
-             unsigned wide_lanes = 0U)
-        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes) {}
+             unsigned wide_lanes = 0U, const profile::Lookup& env = {})
+        : Resident(std::move(target), open_asset(dir), tier, split, lane_slots, cohort_rows, wide_lanes, env) {}
 
 private:
     using Rings = std::vector<std::unique_ptr<device_ops::KvRing>>;
@@ -777,7 +779,7 @@ private:
     };
 
     Resident(Target target, Asset asset, profile::Name tier, BlockSplitQualification split, unsigned lane_slots,
-             unsigned cohort_rows, unsigned wide_lanes)
+             unsigned cohort_rows, unsigned wide_lanes, const profile::Lookup& env)
         : target_(std::move(target)), stream_(target_.stream()), vocab_out_(target_.vocab_out()),
           // Retain the measured anchored path by default. The query-relative path uses the host mask.
           plan_(asset.config, vocab_out_, target_.max_rows(), device_ops::kMaxTopK,
@@ -808,7 +810,7 @@ private:
           gate_(block_rows() * c_.intermediate), up_(gate_.span().size()),
           delta_(block_rows() * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
           split_workspace_(split_workspace_size(c_, split)),
-          window_workspace_(window_workspace_size(c_, tier, block_rows())),
+          window_workspace_(window_workspace_size(c_, tier, block_rows(), env)),
           wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
           ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(proposal_rows() * vocab_out_),
@@ -1850,14 +1852,15 @@ private:
 
     // TURBO only, default off (shared drafter lever, strix/profile/drafter.hpp): records of the split-KV window
     // attention (attn_core/split_kv_window_decode.hpp) for every block row of the solo and lane paths.
-    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier, std::size_t rows) {
+    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier, std::size_t rows,
+                                                             const profile::Lookup& env) {
 #if defined(__HIPCC__)
         constexpr bool hip_drafter = true;
 #else
         constexpr bool hip_drafter = false;
 #endif
         // Refuses an explicit 1 outside TURBO or on a non-HIP drafter (shared resolver).
-        const bool on = profile::drafter::split_kv_window(tier, hip_drafter);
+        const bool on = profile::drafter::split_kv_window(tier, hip_drafter, env);
 #if defined(__HIPCC__)
         namespace skw = attn_core::split_kv_window;
         if (!on) return 0U;

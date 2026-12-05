@@ -37,7 +37,8 @@ public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     RoundProposer(Decoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
-                         bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward)
+                         bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward,
+                         const profile::Lookup& draft_env = {})
         : decoder_(decoder), positions_(positions), resident_lanes_(lane_slots), admitted_(cohort_forward ? lane_slots : 0U),
           block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
           price_round_drafts_(serve::cohort_schedule_calibration_enabled(tier == profile::Name::standard) &&
@@ -52,7 +53,7 @@ public:
             ? plan.reserve(0U, lane_slots, WideVerifyPlan::lane_rows) / WideVerifyPlan::lane_rows : 0U;
         if (!dflash.empty())
             dflash_.emplace(DFlashTarget{decoder}, dflash, tier, typename Binding::BlockSplit{},
-                            mixed_dflash ? lane_slots : 1U, cohort_rows, wide_lanes);
+                            mixed_dflash ? lane_slots : 1U, cohort_rows, wide_lanes, draft_env);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
         const bool block_round = mixed_dflash_ && dflash_ && dflash_->batches_lane_drafts();
         if (block_round && wide_lanes != 0U)

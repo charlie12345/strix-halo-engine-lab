@@ -133,7 +133,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
     // STRIX_SERVE_PRESET=wide: the same shared binder as the server (members, paged default, K/V request, receipt).
     const bool serve_preset = !generation.tokenize_file &&
         bind_mini_serve_preset(options.weights.tier.profile.value_or(profile::Name::standard),
-                               options.weights.tier.env, &std::cerr);
+                               options.weights.tier.env, &std::cerr, backend);
     options.tier = resolve_mini_profile(options.weights, native && !generation.tokenize_file);
     options.kv_paged = !generation.tokenize_file && mini_preset_kv_paged(serve_preset, backend, options.tier.profile,
         options.kv_host_tail_rows, kv_request, options.decode_step.paged_default(kv_request));

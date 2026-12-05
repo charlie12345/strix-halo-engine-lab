@@ -384,7 +384,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 binding = serve::measure_startup("drafter_load", [&] {
                     return std::make_unique<MiniServeLaneBinding>(*decoder, opt.context, drafter.path, drafters.block.path,
                         block_arm.wins_ties, opt.tier, slot_cap, mixed_dspark, mixed_dflash, served_block && resident_draft,
-                        lane_policy.round_proposer && model_round);
+                        lane_policy.round_proposer && model_round, opt.weight_options.tier.env);
                 });
             if (spec_blocked && opt.speculation) windows_declined = "split round uses one row per lane";
             cohort_window_program = lane_policy.round_proposer && (mixed_dflash || mixed_dspark) &&

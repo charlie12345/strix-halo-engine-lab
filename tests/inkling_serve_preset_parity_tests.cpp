@@ -5,6 +5,7 @@
 // CUDA/HIP) and checks identical members, K/V request, paged flag, K/V resolution and refusal; and that both sources
 // call the shared binder (no private copy of the set binding).
 #include "strix/profiles/inkling2_mini.hpp"
+#include "strix/profile/drafter.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -40,6 +41,7 @@ struct Outcome {
     std::string kv_word;
     std::string receipt;
     unsigned writer = 0U;
+    std::string drafter;  // shared drafter lever draft.split-kv-window through the bound lookup
     bool operator==(const Outcome&) const = default;
 };
 
@@ -58,6 +60,12 @@ Outcome finish(bool on, const profile::Lookup& bound, const kvp::Request& reques
     o.baseline = on;
     for (const auto& m : kMiniServePresetMembers)
         if (const char* v = profile::environment(bound, m.env)) o.members[std::string(m.env)] = v;
+    // The drafter reads its lever through the same bound lookup (dflash Resident's env argument).
+    try {
+        o.drafter = profile::drafter::split_kv_window(tier, backend == "hip", bound) ? "1" : "0";
+    } catch (const std::invalid_argument& e) {
+        o.drafter = std::string("refused: ") + e.what();
+    }
     kvp::Request kv = request;
     o.paged = mini_preset_kv_paged(on, backend, tier, 0U, kv, false);
     o.kv_value = kv.value;
@@ -81,7 +89,7 @@ Outcome server(const Env& env, std::optional<std::string> kv, std::string_view b
     if (kv) kvp::set(request, *kv);
     std::ostringstream receipt;
     try {
-        const bool on = bind_mini_serve_preset(tier, lookup, &receipt);
+        const bool on = bind_mini_serve_preset(tier, lookup, &receipt, backend);
         return finish(on, lookup, request, backend, tier, receipt);
     } catch (const std::invalid_argument&) {
         Outcome o;
@@ -98,7 +106,7 @@ Outcome cli(const Env& env, std::optional<std::string> kv, std::string_view back
     std::ostringstream receipt;
     const auto requested = tier.value_or(profile::Name::standard);
     try {
-        const bool on = bind_mini_serve_preset(requested, lookup, &receipt);
+        const bool on = bind_mini_serve_preset(requested, lookup, &receipt, backend);
         return finish(on, lookup, request, backend, requested, receipt);
     } catch (const std::invalid_argument&) {
         Outcome o;
@@ -186,6 +194,21 @@ int main() {
                         }
                     }
     }
+    // The preset binds the drafter's split-KV window attention on HIP TURBO only (CUDA never; FAST never); an explicit
+    // member value wins; CLI == server through the bound lookup.
+    for (const auto backend : backends)
+        for (const auto tier : {profile::Name::fast, profile::Name::turbo})
+            for (const char* member : {static_cast<const char*>(nullptr), "0"}) {
+                Env env = base_on;
+                if (member) env[std::string(profile::drafter::kSplitKvWindowEnv)] = member;
+                const auto s = server(env, std::nullopt, backend, tier);
+                const auto c = cli(env, std::nullopt, backend, tier);
+                const std::string tag = std::string(backend) + " tier=" + profile::name(tier) +
+                                        " member=" + (member ? member : "-");
+                check(s.drafter == c.drafter, "drafter cli != server " + tag);
+                const bool want = backend == "hip" && tier == profile::Name::turbo && !member;
+                check(s.drafter == (want ? "1" : "0"), "preset binds the drafter split-KV window " + tag + ": " + s.drafter);
+            }
     // An unset CLI --profile is the default (EXACT) column: the set refuses the same way the server's exact does.
     check(cli(base_on, std::nullopt, "cuda", std::nullopt).refused, "cli unset profile refuses");
     // Both entry points call the shared binder; neither binds the set privately.

@@ -265,7 +265,7 @@ void lane_case(unsigned rows_n, unsigned kv_heads, unsigned window, unsigned slo
         ? lanes::DeviceLanePositions{reinterpret_cast<const unsigned char*>(positions), sizeof(unsigned), 0U}
         : lanes::DeviceLanePositions{};
     const strix::attn_core::dense::PreparedBf16Args image{q, out, nullptr, nullptr, zero, failure, rows_n, kv_heads,
-        0U, window, 0U, true, {}, {}};
+        0U, window, 0U, true, {}, {}, 0U};
     const auto status = skw::launch_lanes<P, RowWindow>(image, lane_list, std::span<float>(ws, per * n), nullptr,
                                                          device_positions);
     expect(status == hipSuccess, "lanes launch", rows_n, n);

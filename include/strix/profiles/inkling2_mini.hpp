@@ -7,6 +7,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/profile/tensor_w6.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/profile/switch_set.hpp"
 #include "strix/serve/serve_switches.hpp"
 #include "strix/profile/tensor_weights.hpp"
@@ -665,11 +666,20 @@ inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurb
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
+// TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
+// strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
+inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
+    {profile::drafter::kSplitKvWindowEnv, "1"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_PRESET", "wide",
+                                                                   "serve-preset-turbo-hip",
+                                                                   kMiniServePresetTurboHipMembers};
 
 // A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
 // switch the tree defines (serve::kServeSwitches).
 [[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
-    if (env == "STRIX_INK_KV_PAGED" || serve::serve_switch_defined(env)) return true;
+    if (env == "STRIX_INK_KV_PAGED" || env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
+        return true;
     for (const auto& lever : kMiniLevers)
         if (lever.env == env) return true;
     return false;
@@ -679,14 +689,18 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRE
 // set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
 // Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
 // STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
+// `backend` ("hip", "cuda"): the HIP-only TURBO members bind only for "hip".
 [[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, profile::Lookup& env,
-                                                 std::ostream* receipt = nullptr) {
+                                                 std::ostream* receipt = nullptr, std::string_view backend = {}) {
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
     env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
     if (on && requested_tier == profile::Name::turbo)
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present, receipt);
+    if (on && requested_tier == profile::Name::turbo && backend == "hip")
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
+                                        receipt);
     return on;
 }
 

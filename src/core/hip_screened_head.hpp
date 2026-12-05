@@ -156,8 +156,8 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
         // before the first FMA, so a wave keeps a whole row in flight instead of one 8-byte load per dependent trip.
         // The FMA chain (inner per unit, then acc over u in lane order) is the one-unit loop's: results are bitwise.
         for (unsigned u0 = lane; u0 < units; u0 += 32U * kPass1Prefetch) {
-            uint2 words[kPass1Prefetch];
-            std::uint16_t sc[kPass1Prefetch];
+            uint2 words[kPass1Prefetch] = {};
+            unsigned sc[kPass1Prefetch] = {};
 #pragma unroll
             for (unsigned k = 0; k < kPass1Prefetch; ++k) {
                 const unsigned u = u0 + 32U * k;
@@ -174,7 +174,7 @@ __device__ __forceinline__ void pass1_body(PlaneView plane, const float* x, scre
 #pragma unroll
             for (unsigned k = 0; k < kPass1Prefetch; ++k) {
                 const unsigned u = u0 + 32U * k;
-                if (u >= units) break;
+                if (u >= units) continue;  // lanes past the row end only skip (keeps the loop fully unrolled)
                 float inner = 0.0F;
                 const float4 x0 = *reinterpret_cast<const float4*>(xs + 8U * u);
                 const float4 x1 = *reinterpret_cast<const float4*>(xs + 8U * u + 4U);

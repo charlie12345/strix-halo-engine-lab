@@ -91,6 +91,33 @@ void workspace_regions_are_disjoint_and_complete() {
     check(dense::lanes_per_launch(per - 1U, kHeads, kDim) == 0U, "a short workspace holds no lane");
 }
 
+// Device-descriptor step lanes on the packed WMMA kernel: a C8 depth-7 round (64 rows) is one launch set per visit
+// when the decoder sizes its workspace with step_lane_workspace_floats; the non-WMMA route keeps 16-lane sets.
+void step_lanes_cover_the_round_in_one_launch() {
+    const std::size_t per = dense::lane_workspace_floats(kHeads, kDim);
+    for (unsigned rows = 1; rows <= 600U; rows += rows < 80U ? 1U : 37U) {
+        const auto ws = dense::step_lane_workspace_floats(rows, kHeads, kDim);
+        check(ws >= dense::key_split_workspace_floats(rows, kHeads, kDim), "step workspace holds the incumbent one");
+        const unsigned cap = rows < dense::kStepLaneLaunchRows ? rows : dense::kStepLaneLaunchRows;
+        check(ws / per >= cap, "step workspace holds one region per launch row");
+        for (unsigned splits : {1U, 2U, 8U, 16U}) {
+            const unsigned wmma = dense::step_lanes_per_launch(rows, splits, ws, kHeads, kDim, true);
+            check(wmma == (splits <= 1U ? rows : cap), "WMMA step: one launch up to the launch rows");
+            check(std::size_t{wmma} * (splits > 1U ? per : 0U) <= ws, "every launched lane owns a region");
+            const unsigned flash = dense::step_lanes_per_launch(rows, splits, ws, kHeads, kDim, false);
+            const unsigned incumbent = splits > 1U ? dense::lanes_per_launch(ws, kHeads, kDim)
+                                                   : dense::kMaxPreparedBf16Lanes;
+            check(flash == incumbent, "non-WMMA step keeps the incumbent 16-lane sets");
+        }
+    }
+    // The C8 round: 4 launch sets of 16 rows before, 1 of 64 now; an incumbent-sized workspace still gives 16.
+    const auto c8 = dense::step_lane_workspace_floats(64U, kHeads, kDim);
+    check(dense::step_lanes_per_launch(64U, 8U, c8, kHeads, kDim, true) == 64U, "C8 round: one launch");
+    check(dense::step_lanes_per_launch(64U, 8U, dense::key_split_workspace_floats(64U, kHeads, kDim), kHeads, kDim, true)
+              == 16U, "incumbent workspace: 16-lane launches");
+    check(dense::step_lanes_per_launch(64U, 8U, per - 1U, kHeads, kDim, true) == 0U, "a short workspace holds no lane");
+}
+
 void lane_arguments_address_their_own_rows() {
     std::vector<float> queries(4U * kHeads * kDim), output(queries.size());
     std::vector<float> bias(4U * kHeads * kExtent), sinks(4U * kHeads);
@@ -283,6 +310,7 @@ void paged_bf16_matches_contiguous_rows() {
 int main() {
     splits_follow_the_lane_position();
     workspace_regions_are_disjoint_and_complete();
+    step_lanes_cover_the_round_in_one_launch();
     lane_arguments_address_their_own_rows();
     lanes_write_distinct_caches();
     one_sequence_lanes_share_a_ring_that_holds_them();

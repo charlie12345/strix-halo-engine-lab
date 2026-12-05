@@ -621,6 +621,17 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         request.workspace_budget_bytes=UINT64_MAX;request.host_metadata_payload_budget_bytes=UINT64_MAX;
         const auto prefill=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,request);
         strix::validate_compiled_known_prefix_prefill(prefill,f.source.serial);
+        if(!mixed && rows==16U && policy==P::all_rows && !partial && !early) {
+            // All-Q8 GDN: the owner's wide-entry promise selects the all-Q8 rows8 entry for every GDN step;
+            // without it the R2 pair tiles stay.
+            auto wide=request;wide.r2_gdn_f32_gates=true;
+            const auto q8=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,wide);
+            strix::validate_compiled_known_prefix_prefill(q8,f.source.serial);
+            const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
+            expect(count(prefill,V::gdn_q8_virtual256_r2_v1)>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0 &&
+                count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==count(prefill,V::gdn_q8_virtual256_r2_v1) &&
+                count(q8,V::gdn_q8_virtual256_r2_v1)==0,"all-Q8 GDN prefill selects the rows8 Q8-gates entry only on the wide promise");
+        }
         std::vector<std::uint32_t> tokens(rows);for(std::uint32_t r=0;r<rows;++r) tokens[r]=7U+r*3U;
         std::vector<std::uint64_t> expected_heads;
         for(auto token:tokens) expected_heads.push_back(f.serial_token(token));

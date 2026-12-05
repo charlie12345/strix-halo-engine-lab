@@ -804,10 +804,12 @@ std::pair<std::uint64_t, std::uint64_t> known_window_identities(
         } else if (mode == KnownWindowStepMode::gdn_rows) {
             window_require(step.op==SerialOp::gated_delta_net && binding.kernel_id && known_gdn_id(g,*binding.kernel_id) &&
                 ((window.logical_rows==4U && variant==KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1) ||
-                 (window.logical_rows==8U && variant==KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1)),
+                 (window.logical_rows==8U && (variant==KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1 ||
+                                              variant==KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1))),
                 "known window GDN rows variant/source ID mismatch");
-            ++gdn_rows; avoided+=g.gdn_q8_large_projection_bytes()*(window.logical_rows-1U);
-            launches+=3U*(window.logical_rows-1U);
+            const bool q8_gates=variant==KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1;
+            ++gdn_rows; avoided+=(q8_gates ? g.gdn_projection_bytes() : g.gdn_q8_large_projection_bytes())*(window.logical_rows-1U);
+            launches+=(q8_gates ? 5U : 3U)*(window.logical_rows-1U);
         } else if (mode==KnownWindowStepMode::routed_expert_union) {
             const auto profile=binding.kernel_id?routed_union_profile(g,*binding.kernel_id):std::nullopt;
             window_require(step.op==SerialOp::moe_experts && profile &&
@@ -980,9 +982,10 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             const auto format = window_gdn_format(g,manifest, tensor_access, step, request.r2_gdn_f32_gates);
             if (format != WindowGdnFormat::unsupported) {
                 const bool mixed = format == WindowGdnFormat::q8_large_f32_gates;
-                const bool wide = mixed && output.logical_rows!=2U;
+                const bool q8_rows = format == WindowGdnFormat::all_q8 && request.r2_gdn_q8_gate_rows && output.logical_rows==8U;
+                const bool wide = (mixed && output.logical_rows!=2U) || q8_rows;
                 output.mode[i] = wide ? KnownWindowStepMode::gdn_rows : KnownWindowStepMode::r2_gdn_staged;
-                output.r2_variant[i] = wide ? (output.logical_rows==4U ?
+                output.r2_variant[i] = q8_rows ? KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1 : wide ? (output.logical_rows==4U ?
                     KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1 : KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1) :
                     mixed ? KnownWindowR2Variant::gdn_q8_rows2_f32_gates_r1_v1 : KnownWindowR2Variant::gdn_q8_virtual256_r2_v1;
                 const auto saved_copies = wide ? output.logical_rows-1U : output.logical_rows/2U;
@@ -1010,7 +1013,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
             if(output.mode[i]==KnownWindowStepMode::r2_gdn_staged || output.mode[i]==KnownWindowStepMode::gdn_rows) {
                 // Replace the checkpointed wide GDN entry and its claimed savings.
                 const bool mixed=window_gdn_format(g,manifest,tensor_access,step,request.r2_gdn_f32_gates)==WindowGdnFormat::q8_large_f32_gates;
-                const bool wide=mixed && output.logical_rows!=2U;
+                const bool wide=output.mode[i]==KnownWindowStepMode::gdn_rows;
                 const auto saved=wide ? output.logical_rows-1U : output.logical_rows/2U;
                 for(const auto suffix:{"attn_qkv.weight","attn_gate.weight","ssm_beta.weight","ssm_alpha.weight","ssm_out.weight"}) {
                     if(mixed && (std::string_view(suffix)=="ssm_beta.weight" || std::string_view(suffix)=="ssm_alpha.weight")) continue;
@@ -1208,6 +1211,7 @@ std::string known_window_arithmetic_witness(const CompiledKnownPrefixWindow& win
         "routed_a8_union_rows2_v1",
         "routed_a8_union_rows4_v1",
         "routed_a8_union_rows8_v1",
+        "gdn_q8_rows8_q8_gates_r1_v1",
     };
     std::array<std::uint32_t, known_window_r2_variant_slots> counts{};
     std::uint32_t unknown=0;

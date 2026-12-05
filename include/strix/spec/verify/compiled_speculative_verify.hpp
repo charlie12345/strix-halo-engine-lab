@@ -83,8 +83,10 @@ enum class KnownWindowR2Variant : std::uint32_t {
     routed_a8_union_rows2_v1 = 30,
     routed_a8_union_rows4_v1 = 31,
     routed_a8_union_rows8_v1 = 32,
+    // Known prefill tile: all-Q8 GDN (Q8 beta/alpha in the input rows site), R1 math per row.
+    gdn_q8_rows8_q8_gates_r1_v1 = 33,
 };
-inline constexpr std::uint32_t known_window_r2_variant_slots = 33;
+inline constexpr std::uint32_t known_window_r2_variant_slots = 34;
 
 struct KnownWindowRequest {
     bool r2_shared_expert = false;
@@ -112,6 +114,9 @@ struct KnownWindowRequest {
     bool combine_inject_rows = false;
     // Verify against the serial target; unmatched promotions retain serial rows.
     bool require_serial_rows = false;
+    // All-Q8 GDN rows8 entry (known prefill tiles only; other windows keep the R2 pair tiles). Last member:
+    // positional initializers of this request stay valid.
+    bool r2_gdn_q8_gate_rows = false;
 };
 
 struct CompiledKnownPrefixWindow {

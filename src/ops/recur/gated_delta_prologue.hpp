@@ -79,6 +79,17 @@ __global__ void gated_delta_gate_rows_kernel(float* beta, float* gate, const voi
     const auto off = static_cast<std::uint64_t>(blockIdx.y) * heads;
     gated_delta_gate_body<Gate, Round, Load>(beta + off, gate + off, dt, dt_kind, a, a_kind, head);
 }
+
+// Strided rows form: grid.y = row, row r at beta/gate + r * row_stride floats (the serial body per row).
+template <class Gate, class Round, class Load>
+__global__ void gated_delta_gate_strided_rows_kernel(float* beta, float* gate, std::uint64_t row_stride, const void* dt,
+                                                     typename Load::Kind dt_kind, const void* a,
+                                                     typename Load::Kind a_kind, std::uint32_t heads) {
+    const auto head = static_cast<std::uint32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (head >= heads) return;
+    const auto off = static_cast<std::uint64_t>(blockIdx.y) * row_stride;
+    gated_delta_gate_body<Gate, Round, Load>(beta + off, gate + off, dt, dt_kind, a, a_kind, head);
+}
 #endif
 
 }  // namespace strix::ops::recur

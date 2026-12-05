@@ -1340,6 +1340,13 @@ struct HipKnownPrefixWindow::Impl {
             [](std::span<const ExecutionDispatchContext> rows,void* object) {
                 gdn_known_prefill_rows_launch(rows,static_cast<Impl*>(object)->gdn_for_prefill(rows));
             }});
+        prefill_entries.push_back({KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1,this,
+            [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                gdn_known_prefill_rows_preflight(rows,static_cast<Impl*>(object)->gdn_for_prefill(rows),true);
+            },
+            [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                gdn_known_prefill_rows_launch(rows,static_cast<Impl*>(object)->gdn_for_prefill(rows),true);
+            }});
     }
     void setup_rows() {
         rows_entries.resize(4);
@@ -1363,6 +1370,13 @@ struct HipKnownPrefixWindow::Impl {
                     gdn_known_window_rows_launch(rows,static_cast<Impl*>(object)->gdn_config);
                 }};
         }
+        rows_entries.push_back({KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1,this,
+            [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                gdn_known_window_rows_preflight(rows,static_cast<Impl*>(object)->gdn_config,true);
+            },
+            [](std::span<const ExecutionDispatchContext> rows,void* object) {
+                gdn_known_window_rows_launch(rows,static_cast<Impl*>(object)->gdn_config,true);
+            }});
         if(!window.qsa_rows_steps) return;
         qsa_config.model=model; qsa_config.activation=config.activation;
         qsa_config.prefetch_q8_input=config.prefetch_q8_qsa_input;
@@ -1861,6 +1875,7 @@ struct HipKnownPrefixWindow::Impl {
         case KnownWindowR2Variant::shared_q8_virtual256_r8_v1: recipe="hip-shared-known-wide-q8virtual256-3proj-f32scalar-r1act-v1";break;
         case KnownWindowR2Variant::gdn_q8_rows4_f32_gates_r1_v1:
         case KnownWindowR2Variant::gdn_q8_rows8_f32_gates_r1_v1: recipe="hip-gdn-known-wide-3q8-smallf32-r1-ordered-core-v1";break;
+        case KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1: recipe="hip-gdn-known-wide-5q8-r1-ordered-core-v1";break;
         case KnownWindowR2Variant::routed_q51_union_rows2_v1:
         case KnownWindowR2Variant::routed_q51_union_rows4_v1:
         case KnownWindowR2Variant::routed_q51_union_rows8_v1: recipe="hip-routed-known-q4ka8-q51-union-dot-orderedslot-v1";break;

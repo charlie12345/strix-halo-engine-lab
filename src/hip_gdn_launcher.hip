@@ -1058,6 +1058,8 @@ using GdnGate = ops::recur::SoftplusGate;
 using ops::recur::gate_prologue::softplus;
 constexpr auto conv_update_kernel = &core::causal_conv::ring_update_kernel<GdnBf16, GdnSmallLoad>;
 constexpr auto transform_beta_gate_kernel = &ops::recur::gated_delta_gate_kernel<GdnGate, GdnBf16, GdnSmallLoad>;
+constexpr auto transform_beta_gate_strided_rows_kernel =
+    &ops::recur::gated_delta_gate_strided_rows_kernel<GdnGate, GdnBf16, GdnSmallLoad>;
 
 __device__ __forceinline__ void normalize_qk_body(
     float* qkv, std::uint32_t key_heads, std::uint32_t head_dim,
@@ -3655,14 +3657,15 @@ void enqueue_gdn_known_window_completion(const std::array<GdnKnownWindowRow, 2>&
 
 template <unsigned Rows>
 std::array<GdnKnownWindowRow, Rows> prepare_gdn_wide_rows(
-    std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config) {
+    std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config,
+    Format format = Format::q8_large_f32_gates) {
     static_assert(Rows == 4U || Rows == 8U);
     if (rows.size() != Rows) throw std::invalid_argument("GDN wide-window row count differs");
     std::array<GdnKnownWindowRow, Rows> result{};
     // Reuse every incumbent deep row/format/state check, without enqueueing.
     for (unsigned r = 0; r < Rows; r += 2U) {
         const auto pair = prepare_gdn_known_window_rows(
-            std::span<const ExecutionDispatchContext, 2>(rows.data() + r, 2), config, Format::q8_large_f32_gates);
+            std::span<const ExecutionDispatchContext, 2>(rows.data() + r, 2), config, format);
         result[r] = pair[0]; result[r + 1U] = pair[1];
     }
     const auto& first = rows[0];
@@ -3722,22 +3725,30 @@ std::array<GdnKnownWindowRow, Rows> prepare_gdn_wide_rows(
 
 template <unsigned Rows>
 void enqueue_gdn_wide_rows(const std::array<GdnKnownWindowRow, Rows>& prepared,
-    const HipGdnLauncherConfig& config) {
+    const HipGdnLauncherConfig& config, bool q8_gates = false) {
     const auto& first = prepared[0];
-    // qkv and z share one launch; the output projection reads every row's core.
+    // qkv and z (all-Q8: also beta/alpha, the R2 pair site's segments) share one launch; the output projection
+    // reads every row's core.
     GdnInputRowsSite<Rows> in{};
-    in.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.qkv.runtime->address), first.conv_width},
-        {reinterpret_cast<const void*>(first.tensors.z.runtime->address), first.value_width}});
-    in.segments.types[0] = q8_rows::segment_type(first.tensors.qkv.manifest->ggml_type);  // GSQ-RCO typed (0 = Q8_0)
-    in.segments.types[1] = q8_rows::segment_type(first.tensors.z.manifest->ggml_type);
-    in.width = first.hidden; in.outputs = first.conv_width + first.value_width;
+    const auto weights = [](const TensorPair& tensor) { return reinterpret_cast<const void*>(tensor.runtime->address); };
+    in.segments = q8_gates ? q8_rows::segments({{weights(first.tensors.qkv), first.conv_width},
+        {weights(first.tensors.z), first.value_width}, {weights(first.tensors.beta), first.value_heads},
+        {weights(first.tensors.alpha), first.value_heads}}) :
+        q8_rows::segments({{weights(first.tensors.qkv), first.conv_width}, {weights(first.tensors.z), first.value_width}});
+    if (!q8_gates) {
+        in.segments.types[0] = q8_rows::segment_type(first.tensors.qkv.manifest->ggml_type);  // GSQ-RCO typed (0 = Q8_0)
+        in.segments.types[1] = q8_rows::segment_type(first.tensors.z.manifest->ggml_type);
+    }
+    in.width = first.hidden; in.outputs = in.segments.first[in.segments.count];
     for (unsigned r = 0; r < Rows; ++r) {
         in.input[r] = reinterpret_cast<const void*>(prepared[r].input.address);
         in.output[0][r] = prepared[r].workspace.qkv; in.output[1][r] = prepared[r].workspace.z;
+        in.output[2][r] = prepared[r].workspace.beta; in.output[3][r] = prepared[r].workspace.gate;
     }
     q8_rows::launch(in, config.dense_a8_projections, hip_execution_stream());
     check_hip(hipGetLastError(), "GDN wide-window Q8 input projection launch");
     for (const auto& row : prepared) {
+        if (q8_gates) break;
         const auto* input = reinterpret_cast<const std::uint16_t*>(row.input.address);
         launch_projection_by_kind(weight_kind(row.tensors.beta.manifest->ggml_type), input,
             *row.tensors.beta.runtime, row.hidden, row.value_heads, row.workspace.beta,
@@ -3763,18 +3774,20 @@ void enqueue_gdn_wide_rows(const std::array<GdnKnownWindowRow, Rows>& prepared,
 }  // namespace
 
 void gdn_known_window_rows_preflight(std::span<const ExecutionDispatchContext> rows,
-    const HipGdnLauncherConfig& config) {
-    if (rows.size() == 4U) static_cast<void>(prepare_gdn_wide_rows<4U>(rows, config));
-    else if (rows.size() == 8U) static_cast<void>(prepare_gdn_wide_rows<8U>(rows, config));
+    const HipGdnLauncherConfig& config, bool q8_gates) {
+    const auto format = q8_gates ? Format::all_q8 : Format::q8_large_f32_gates;
+    if (rows.size() == 4U) static_cast<void>(prepare_gdn_wide_rows<4U>(rows, config, format));
+    else if (rows.size() == 8U) static_cast<void>(prepare_gdn_wide_rows<8U>(rows, config, format));
     else throw std::invalid_argument("GDN wide-window requires exactly four or eight rows");
 }
 void gdn_known_window_rows_launch(std::span<const ExecutionDispatchContext> rows,
-    const HipGdnLauncherConfig& config) {
+    const HipGdnLauncherConfig& config, bool q8_gates) {
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     HipDenseTrellisScope arithmetic(config.dense_trellis_projections);
 #endif
-    if (rows.size() == 4U) enqueue_gdn_wide_rows<4U>(prepare_gdn_wide_rows<4U>(rows, config), config);
-    else if (rows.size() == 8U) enqueue_gdn_wide_rows<8U>(prepare_gdn_wide_rows<8U>(rows, config), config);
+    const auto format = q8_gates ? Format::all_q8 : Format::q8_large_f32_gates;
+    if (rows.size() == 4U) enqueue_gdn_wide_rows<4U>(prepare_gdn_wide_rows<4U>(rows, config, format), config, q8_gates);
+    else if (rows.size() == 8U) enqueue_gdn_wide_rows<8U>(prepare_gdn_wide_rows<8U>(rows, config, format), config, q8_gates);
     else throw std::invalid_argument("GDN wide-window requires exactly four or eight rows");
 }
 
@@ -3782,16 +3795,19 @@ namespace {
 // T rows (a multiple of eight) of one GDN layer: the 8-row tiles keep the admitted wide projections and
 // F32 gates, and the causal part (conv/norm prepare, recurrence, gated norm) runs once over all T rows.
 std::vector<std::array<GdnKnownWindowRow, 8U>> prepare_gdn_prefill_rows(std::span<const ExecutionDispatchContext> rows,
-    const HipGdnLauncherConfig& config, GdnPrefillRows& strided) {
+    const HipGdnLauncherConfig& config, GdnPrefillRows& strided, bool q8_gates = false) {
     if (rows.size() < 16U || rows.size() % 8U)
         throw std::invalid_argument("GDN prefill rows require a multiple of eight, at least sixteen");
     std::vector<std::array<GdnKnownWindowRow, 8U>> tiles;
     tiles.reserve(rows.size() / 8U);
-    for (std::size_t t = 0; t < rows.size(); t += 8U) tiles.push_back(prepare_gdn_wide_rows<8U>(rows.subspan(t, 8U), config));
+    for (std::size_t t = 0; t < rows.size(); t += 8U)
+        tiles.push_back(prepare_gdn_wide_rows<8U>(rows.subspan(t, 8U), config, q8_gates ? Format::all_q8 : Format::q8_large_f32_gates));
     const auto& first = tiles[0][0];
-    if (first.kernel != kGdnWindowKernel || first.tensors.beta.manifest->ggml_type != 0U ||
-        first.tensors.alpha.manifest->ggml_type != 0U || !config.wave8_q8_input_projections || !config.wave8_q8_output_projection)
-        throw std::invalid_argument("GDN prefill rows require conv kernel 4, F32 beta/alpha and wave8 Q8 projections");
+    // The gate step of the core (enqueue_gdn_prefill_gates) is selected by this type: 0 = F32 gates, 8 = all-Q8.
+    const unsigned gate_type = q8_gates ? 8U : 0U;
+    if (first.kernel != kGdnWindowKernel || first.tensors.beta.manifest->ggml_type != gate_type ||
+        first.tensors.alpha.manifest->ggml_type != gate_type || !config.wave8_q8_input_projections || !config.wave8_q8_output_projection)
+        throw std::invalid_argument("GDN prefill rows require conv kernel 4, F32 (or all-Q8) beta/alpha and wave8 Q8 projections");
     const auto stride = static_cast<std::uint64_t>(tiles[0][1].workspace.qkv - first.workspace.qkv);
     if (!stride) throw std::invalid_argument("GDN prefill rows share one workspace");
     for (std::size_t r = 0; r < rows.size(); ++r) {
@@ -3823,13 +3839,50 @@ bool gdn_prefill_rows_shape(const GdnKnownWindowRow& first, const GdnPrefillRows
         first.conv_width == (first.key_heads * 2U + first.value_heads) * 128U && first.value_width == first.value_heads * 128U &&
         strided.stride % 4U == 0U && reinterpret_cast<std::uintptr_t>(strided.qkv) % 16U == 0U && count % 8U == 0U;
 }
+// All-Q8 gate step of every row: beta/alpha from the Q8 input rows site (segments and launch of the all-Q8 R2 pair
+// site, 64/32/16/8 rows per launch; per-row dot order independent of the row count), then the serial transform body
+// (transform_beta_gate_kernel) once per row in one launch.
+bool gdn_prefill_q8_gates(const GdnKnownWindowRow& first) { return first.tensors.beta.manifest->ggml_type == 8U; }
+void enqueue_gdn_prefill_q8_gates(const std::vector<std::array<GdnKnownWindowRow, 8U>>& tiles,
+    const GdnPrefillRows& strided, const HipGdnLauncherConfig& config, hipStream_t stream) {
+    const auto& first = tiles[0][0];
+    const auto project = [&]<unsigned W>(std::size_t t) {
+        GdnInputRowsSite<W> in{};
+        in.segments = q8_rows::segments({{reinterpret_cast<const void*>(first.tensors.beta.runtime->address), first.value_heads},
+            {reinterpret_cast<const void*>(first.tensors.alpha.runtime->address), first.value_heads}});
+        in.width = first.hidden; in.outputs = in.segments.first[in.segments.count];
+        for (unsigned r = 0; r < W; ++r) {
+            const auto& row = tiles[t + r / 8U][r % 8U];
+            in.input[r] = reinterpret_cast<const void*>(row.input.address);
+            in.output[0][r] = row.workspace.beta; in.output[1][r] = row.workspace.gate;
+        }
+        q8_rows::launch(in, config.dense_a8_projections, stream);
+        check_hip(hipGetLastError(), "GDN prefill Q8 gate projection launch");
+    };
+    for (std::size_t t = 0; t < tiles.size();) {
+        const auto left = (tiles.size() - t) * 8U;
+        if (left >= 64U) { project.template operator()<64U>(t); t += 8U; }
+        else if (left >= 32U) { project.template operator()<32U>(t); t += 4U; }
+        else if (left >= 16U) { project.template operator()<16U>(t); t += 2U; }
+        else { project.template operator()<8U>(t); t += 1U; }
+    }
+    const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, transform_beta_gate_strided_rows_kernel,
+        dim3((first.value_heads + kProjectionThreads - 1U) / kProjectionThreads, count), dim3(kProjectionThreads), 0, stream,
+        strided.beta, strided.gate, strided.stride,
+        reinterpret_cast<const void*>(first.tensors.dt.runtime->address), small_weight_kind(first.tensors.dt.manifest->ggml_type),
+        reinterpret_cast<const void*>(first.tensors.a.runtime->address), small_weight_kind(first.tensors.a.manifest->ggml_type),
+        first.value_heads);
+    check_hip(hipGetLastError(), "GDN prefill Q8 gate transform launch");
+}
 void enqueue_gdn_prefill_core_tiles(const std::vector<std::array<GdnKnownWindowRow, 8U>>& tiles,
     const GdnPrefillRows& strided, const HipGdnLauncherConfig& config) {
     refuse_non_f32_state(config, "gdn_prefill_recurrent_kernel (tile prefill)");
     const auto stream = hip_execution_stream();
     const auto& first = tiles[0][0];
     const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
-    for (const auto& tile : tiles) {
+    if (gdn_prefill_q8_gates(first)) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream);
+    else for (const auto& tile : tiles) {
         GdnWidePointers<8U> x{};
         GdnWindowRows<8U> gates{};
         for (unsigned r = 0; r < 8U; ++r) {
@@ -4115,11 +4168,12 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     // tiles share their staged inputs and the weights of 16 outputs).
     static const bool gates_rows = strix::envcfg::flag("STRIX_GDN_GATES_ROWS", false);
     constexpr unsigned GatesRB = 16U, GatesO = 4U, GatesS = 4U, GatesC = 8U;
-    const bool rows_fit = gates_rows && count >= 256U && count % GatesRB == 0U && first.hidden % gdn_gates::kChains == 0U &&
+    const bool q8_gates = gdn_prefill_q8_gates(first);
+    const bool rows_fit = !q8_gates && gates_rows && count >= 256U && count % GatesRB == 0U && first.hidden % gdn_gates::kChains == 0U &&
         (first.value_heads * 2U) % (GatesO * GatesS) == 0U && input_stride % 8U == 0U &&
         reinterpret_cast<std::uintptr_t>(first.input.address) % 16U == 0U;
     constexpr unsigned QGatesO = 1U, QGatesW = 8U, QGatesRC = 4U, QGatesRB = 64U;
-    const bool qpf2k_gates = (qpf2k & 2U) && first.hidden == 2560U && count % QGatesRB == 0U &&
+    const bool qpf2k_gates = !q8_gates && (qpf2k & 2U) && first.hidden == 2560U && count % QGatesRB == 0U &&
         (first.value_heads * 2U) % (QGatesO * QGatesW) == 0U && input_stride % 8U == 0U &&
         reinterpret_cast<std::uintptr_t>(first.input.address) % 16U == 0U;
     // STRIX_QPF2K_GDN_GATES_BATCH=1: the same kernel with Sched bit 4 (dt/a preloaded, transforms across lanes).
@@ -4128,7 +4182,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
     // FAST gdn_gates_f16 (STRIX_PREFILL_GDN_GATES_F16=1, default OFF): only inside the FAST gdn_fp16_chunk route; the gates
     // product on the shared dense FP16 core with the incumbent epilogue (qpf2k_gdn::gates_f16). Changes logits (gatef16).
     static const bool gates_f16_on = strix::prefill_option_enabled(strix::PrefillOption::gdn_gates_f16);
-    const bool gates_f16 = gates_f16_on && fp16_chunk &&
+    const bool gates_f16 = !q8_gates && gates_f16_on && fp16_chunk &&
         qpf2k_gdn::gates_f16::supported(first.hidden, first.value_heads, count, input_stride, reinterpret_cast<const void*>(first.input.address));
     if (gates_f16)
         qpf2k_gdn::gates_f16::launch(
@@ -4159,6 +4213,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             first.value_heads);
     if (gates_f16) qpf2k_gdn_witness("gates f16_dense_tall (FAST gdn_gates_f16)", count);
     else if (qpf2k_gates) qpf2k_gdn_witness(gates_batch ? "gates gdn_qpf2k_gates_kernel<1,8,4,64,batch>" : "gates gdn_qpf2k_gates_kernel<1,8,4,64>", count);
+    else if (q8_gates) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream);
     else if (rows_fit)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_gates::gdn_gates_rows_kernel<GatesRB, GatesO, GatesS, GatesC>),
             dim3(first.value_heads * 2U / (GatesO * GatesS), count / GatesRB), dim3(GatesS * 256U), 0, stream,
@@ -4835,16 +4890,18 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
 }
 }  // namespace
 
-void gdn_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config) {
+void gdn_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config,
+    bool q8_gates) {
     GdnPrefillRows strided{};
-    static_cast<void>(prepare_gdn_prefill_rows(rows, config, strided));
+    static_cast<void>(prepare_gdn_prefill_rows(rows, config, strided, q8_gates));
 }
-void gdn_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config) {
+void gdn_known_prefill_rows_launch(std::span<const ExecutionDispatchContext> rows, const HipGdnLauncherConfig& config,
+    bool q8_gates) {
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     HipDenseTrellisScope arithmetic(config.dense_trellis_projections);
 #endif
     GdnPrefillRows strided{};
-    const auto tiles = prepare_gdn_prefill_rows(rows, config, strided);
+    const auto tiles = prepare_gdn_prefill_rows(rows, config, strided, q8_gates);
     enqueue_gdn_prefill_rows(tiles, strided, config);
 }
 

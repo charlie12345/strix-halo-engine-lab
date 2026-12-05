@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -401,6 +402,52 @@ void interleaved_operands() {
 
 } // namespace
 
+void set_head_all_rows(const char* value) {
+#if defined(_WIN32)
+    (void)_putenv_s("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", value ? value : "");
+#else
+    if (value) (void)setenv("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", value, 1);
+    else (void)unsetenv("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS");
+#endif
+}
+
+// STRIX_CUDA_TENSOR_HEAD_ALL_ROWS: TURBO default; FAST takes the switch (row band instead of the fixed A16 head).
+void cuda_head_all_rows_switch() {
+    namespace profile = strix::profile;
+    using Choice = strix::serve::ResidentHeadChoice;
+    constexpr profile::TensorWeights formats{.head = lp::TensorWeight::int8_row};
+    constexpr profile::TensorWeightLevers levers{"head", "attention", "drafter", "a8"};
+    constexpr auto lever = profile::tensor_weight_lever("head", "TEST_HEAD", lp::kTensorCudaW8AttentionIdentity, {});
+    const auto resolve = [&](profile::Name name, bool hip) {
+        profile::Resolution tier;
+        tier.profile = name;
+        auto& head = tier.entries.emplace_back();
+        head.lever = &lever;
+        head.value = "1";
+        return profile::resolve_tensor_weights(tier, levers, formats, hip);
+    };
+    set_head_all_rows(nullptr);
+    const auto fast = resolve(profile::Name::fast, false);
+    require(fast.head_activation == lp::TensorActivationPolicy::fixed_bf16 && !fast.cuda_head_all_rows,
+            "FAST CUDA default keeps the fixed A16 head");
+    const auto turbo = resolve(profile::Name::turbo, false);
+    require(turbo.head_activation == lp::TensorActivationPolicy::by_rows && turbo.cuda_head_all_rows,
+            "TURBO CUDA default binds the all-rows head");
+    set_head_all_rows("1");
+    const auto fast_on = resolve(profile::Name::fast, false);
+    require(fast_on.head_activation == lp::TensorActivationPolicy::by_rows && fast_on.cuda_head_activation8 &&
+            fast_on.cuda_head_all_rows, "FAST CUDA takes the all-rows switch");
+    for (unsigned rows = 1U; rows <= 512U; ++rows)
+        require(fast_on.head_policy().choose(rows) == (rows > lp::kTensorW8A16MaxRows ? Choice::w8a8 : Choice::w8a16),
+                "FAST all-rows head: W8A16 up to 16 rows, per-row W8A8 above");
+    const auto hip_on = resolve(profile::Name::fast, true);
+    require(!hip_on.cuda_head_all_rows && !hip_on.cuda_head_activation8, "the switch is CUDA only");
+    set_head_all_rows("0");
+    const auto turbo_off = resolve(profile::Name::turbo, false);
+    require(!turbo_off.cuda_head_all_rows, "TURBO takes =0");
+    set_head_all_rows(nullptr);
+}
+
 int main() try {
     pack_cases();
     e4m3_scaled_midpoints();
@@ -410,6 +457,7 @@ int main() try {
     tensor_projection_capabilities();
     cuda_head_width_bands();
     cuda_attention_projection_phases();
+    cuda_head_all_rows_switch();
     resident_projection_workspaces();
     nvfp4_outer_pitches();
     interleaved_operands();

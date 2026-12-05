@@ -6,6 +6,7 @@
 #include "spec/lane/resident_block_replies.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
+#include "strix/serve/spec_lagged_commit.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/exec/width_graph_lru.hpp"
 #include "strix/serve/forward_graphs.hpp"
@@ -748,12 +749,19 @@ public:
         if (native_reply_) native_reply_->copy.drain();
     }
 
+    // STRIX_SPEC_LAGGED_COMMIT: the reply fence is queried first and the host blocks only when the copy has not
+    // landed; each read is counted (spec_fence_waits_per_round). Off: the synchronous wait, as before.
     [[nodiscard]] unsigned wait_reply() {
+        const bool lagged = spec_lagged_commit_enabled();
         if (native_reply_) {
-            native_reply_->copy.wait();
+            const bool landed = lagged && native_reply_->copy.poll();
+            if (!landed) native_reply_->copy.wait();
+            CohortHostTimingScope::note_spec_round(!landed);
             return native_reply_->host.host().front();
         }
-        reply_.wait();
+        const bool landed = lagged && reply_.ready();
+        if (!landed) reply_.wait();
+        CohortHostTimingScope::note_spec_round(!landed);
         return host_status_.host().front();
     }
 

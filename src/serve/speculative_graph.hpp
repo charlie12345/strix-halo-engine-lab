@@ -88,6 +88,20 @@ public:
 #endif
     }
 
+    // Non-blocking: true when the recorded work has completed.
+    [[nodiscard]] bool ready() const {
+#if defined(__HIPCC__)
+        const auto status = hipEventQuery(event_);
+        if (status == hipErrorNotReady) return false;
+        device::native::check(status, "query speculative reply");
+#else
+        const auto status = cudaEventQuery(event_);
+        if (status == cudaErrorNotReady) return false;
+        device::native::check(status, "query speculative reply");
+#endif
+        return true;
+    }
+
     void wait() const {
         const CohortHostTimingScope::ReplyWait timing;
 #if defined(__HIPCC__)
@@ -139,6 +153,13 @@ public:
     void wait() {
         ready_.wait();
         pending_ = false;
+    }
+
+    // True when the copy already landed (no blocking wait); then the reply is consumed as by wait().
+    [[nodiscard]] bool poll() {
+        if (!pending_ || !ready_.ready()) return false;
+        pending_ = false;
+        return true;
     }
 
     void drain() noexcept {

@@ -100,14 +100,16 @@ struct CohortSession::HostTiming {
                 "verify_end_ns=%lld decision_end_ns=%lld commit_end_ns=%lld output_start_ns=%lld "
                 "output_end_ns=%lld step_end_ns=%lld turn_end_ns=%lld readback_ns=%lld waits=%u mailbox_waits=%u "
                 "draft_jobs=%zu prepared=%u reused=%zu advance_allowed=%u published=%zu output_calls=%zu "
-                "passes=%u replays=%u captures=%u h2d_bytes=%llu d2h_bytes=%llu pipeline=%u\n",
+                "passes=%u replays=%u captures=%u h2d_bytes=%llu d2h_bytes=%llu pipeline=%u "
+                "spec_rounds=%u spec_fence_waits_per_round=%.3f\n",
                 count(r.step), r.lanes, r.rows, r.score_lanes, r.native_lanes, count(r.prompt_rows), r.admitted, r.finished,
                 ns(r.turn_start), ns(r.step_start), ns(r.admission_end), ns(r.proposal_start), ns(r.proposal_end),
                 ns(r.plan_end), ns(r.verify_start), ns(r.first_submit), ns(r.verify_end), ns(r.decision_end),
                 ns(r.commit_end), ns(r.output_start), ns(r.output_end), ns(r.step_end), ns(r.turn_end),
                 ns(r.readback_ns), r.waits, r.mailbox_waits, r.draft_jobs, unsigned{r.prepared}, r.reused,
                 unsigned{r.advance_allowed}, r.published, r.output_calls, r.passes, r.replays, r.captures, count(r.h2d_bytes), count(r.d2h_bytes),
-                unsigned{host_pipeline_enabled()});
+                unsigned{host_pipeline_enabled()}, r.spec_rounds,
+                r.spec_rounds ? static_cast<double>(r.spec_fence_waits) / static_cast<double>(r.spec_rounds) : 0.0);
         }
         if (dropped) std::fprintf(stderr, "strix-cohort-host/v1 dropped=%zu\n", dropped);
         used = dropped = 0;

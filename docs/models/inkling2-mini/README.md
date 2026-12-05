@@ -268,7 +268,7 @@ slot. Paged attention currently uses eager resident launches.
   attention, replayed round and step, decode fusions, FP16 MoE and TURBO
   prefill attention. It binds no K/V word: the shared K/V resolver keeps native
   BF16 (compact K/V is a capacity lever on HIP), and an explicit `--kv`
-  selects a compact form. One `strix-serve-preset/v1` startup line lists every
+  selects any admitted form. One `strix-serve-preset/v1` startup line lists every
   member and its source. One dispatcher reads `STRIX_SERVE_PRESET` for both
   values (`wide` binds at the tier stage, `turbo-wide` at the option stage);
   an unknown value is refused once.

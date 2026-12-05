@@ -360,8 +360,8 @@ int main() {
               "turbo-wide binds SP4 head and NVFP4 experts, no K/V word: " + c.receipt);
         const auto ce = run(lowbit, std::string("bf16")), se = run(lowbit, std::string("bf16"));
         check(ce == se && ce.kv == kvp::Precision::bf16 && ce.kv_spelling == "--kv" &&
-                  ce.receipt.find(" kv=bf16(explicit)") != std::string::npos,
-              "explicit --kv wins over the preset word");
+                  ce.receipt.find(" kv=") == std::string::npos,
+              "explicit --kv is the request (the preset line names no K/V word)");
         Env own = lowbit;
         own["STRIX_INK_LOWBIT_HEAD"] = "sp4t-attn-gate";
         const auto co = run(own, std::nullopt), so = run(own, std::nullopt);

@@ -13,8 +13,8 @@
 // (STRIX_INK_LOWBIT_HEAD=sp4t; an SP4 attention arm would bind a second format to the attention roles, which
 // profile::resolve_resident_weight_roles refuses at startup), NVFP4 experts on
 // every layer (STRIX_MOE_EXPERTS_NVFP4=optimal21: the checkpoint's MXFP8 layers are transcoded at load by the shared
-// NVFP4 codec, weight/formats/microscaled_encode.hpp) and the FP8 KV cache (--kv fp8: the HIP gate v2 FAST + TURBO
-// PASS row of session/kv_form_matrix.hpp; the wide set keeps nvfp4). A preset that binds the SP4 gate arm
+// NVFP4 codec, weight/formats/microscaled_encode.hpp); K/V stays with the shared resolver (no preset word, see
+// kTurboWideKv; the wide set keeps nvfp4). A preset that binds the SP4 gate arm
 // (kPresetGateArm; turbo-wide does not) keeps its measured band (kMiniSp4GateDecodeBand, checked at load by
 // mini_preset_gate_admission): outside it the instance runs sp4t-attn with a strix-decline line; inside it a missing
 // gate pack refuses the start (no silent fallback).

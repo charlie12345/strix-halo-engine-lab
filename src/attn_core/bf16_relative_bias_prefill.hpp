@@ -437,6 +437,8 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
         (!pages && (!cache.keys || !cache.values)))
         return hipErrorInvalidValue;
     const unsigned heads = kv_heads * group;
+    // The kernel addresses the bias rows of a tile with a 32-bit offset.
+    if (relative_extent && std::uint64_t{kBlockQ} * heads * relative_extent > 0xFFFFFFFFULL) return hipErrorInvalidValue;
     if (!kv_written) {
         hipError_t status = hipSuccess;
         if (pages) {

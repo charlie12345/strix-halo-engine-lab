@@ -7509,7 +7509,7 @@ The GLM FAST prefill band ([glm-pf-wmma-x](#glm-pf-wmma-x)) is admitted per meas
 <a id="moe-r1-union-hip-plan"></a>
 ## HIP microscaled R1 plan: one weight read per routed expert for 8+ cohort rows
 
-**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** The HIP per-row path batches the one-row kernels for NVFP4 and MXFP8. It declines the alternate multi-row schedules when `STRIX_MOE_R1_WHOLE_EXPERT=0`. CUDA takes the shared union plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
+**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** The HIP per-row path batches the one-row kernels for NVFP4 and MXFP8. It declines the alternate multi-row schedules when `STRIX_MOE_R1_WHOLE_EXPERT=0`. With `STRIX_MOE_R1_WHOLE_EXPERT=1`, launch() takes the whole-expert tile only for a verify window of 2..7 rows; cohort row chunks keep the per-row kernels. CUDA takes the shared union plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
 
 A served cohort pass routes R rows x 8 slots; at C8 the 64 assignments fall on about 44 distinct experts. The rows kernels read and decode an expert once per assignment and round each input per wave. The plan's gate_up union reads and decodes each chunk of an expert's weights once for all rows routed to it (up to 4 rows per pass: 8 inputs of accumulators spill on gfx1151), with the pass rows rounded once to BF16 codes in LDS (4 codes of padding per chunk: one bank pair per lane). The down projection keeps the rows kernel in nvfp4 (the union down is slower there) and runs the union in mxfp8.
 

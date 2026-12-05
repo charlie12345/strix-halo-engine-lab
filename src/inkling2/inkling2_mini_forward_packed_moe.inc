@@ -121,7 +121,9 @@
                 matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_, rows); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(
+                args, stream_, rows, decode::expert_union_selected(), false,
+                integer_kind_ == MiniAppendKind::verify); }));
             return;
         }
 #endif

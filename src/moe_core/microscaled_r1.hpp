@@ -227,6 +227,13 @@ inline constexpr unsigned hip_whole_expert_capacity(bool selected, unsigned rows
     return rows <= 4U ? 4U : rows <= 8U ? 8U : kMaxLaunchRows;
 }
 
+// launch() admits the whole-expert HIP tile only for a narrow verify window: the same rows < kUnionMinRows bound as
+// grouped_decode::admit_hip_whole_expert_verify (kWidePackedMinRows). Cohort row chunks (launch_rows) keep the
+// per-row kernels, so a 9-row C64 chunk never takes the verify tile.
+inline constexpr unsigned hip_whole_expert_launch_capacity(bool selected, unsigned rows, bool verify_window) {
+    return verify_window && rows < kUnionMinRows ? hip_whole_expert_capacity(selected, rows) : 0U;
+}
+
 // A row can have several slots for one expert. Preserve their original
 // slot order even when the assignment mask crosses a word boundary.
 template <unsigned TopK, unsigned Words>
@@ -2613,10 +2620,10 @@ inline hipError_t enqueue_hip_whole_expert(const Args& args, unsigned rows, hipS
 
 template <packed::MatrixFormat Format, unsigned TopK>
 inline std::optional<hipError_t> try_launch_hip_whole_expert(const Args& args, unsigned rows, hipStream_t stream,
-                                                          bool selected) {
+                                                          bool selected, bool verify_window = true) {
     if constexpr (TopK <= 256U / kMaxLaunchRows &&
                   (Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8)) {
-        const unsigned capacity = hip_whole_expert_capacity(selected, rows);
+        const unsigned capacity = verify_window ? hip_whole_expert_capacity(selected, rows) : 0U;
         if (capacity != 0U && fits_union<Format, TopK, kMaxLaunchRows>(
                 args, rows, kHipGridLimits, Grids::both, Geometry{1U, 1U})) {
             if (capacity == 4U) return enqueue_hip_whole_expert<Format, TopK, 4U>(args, rows, stream);
@@ -2729,13 +2736,15 @@ inline VerifyUnionError launch_verify_union(const Args& args, VerifyUnionStream 
 template <packed::MatrixFormat Format, unsigned TopK>
 #if defined(__HIPCC__)
 inline hipError_t launch(const Args& source, hipStream_t stream, unsigned rows = 1U,
-                         bool expert_union = expert_union_selected(), bool wide_rows = false) {
+                         bool expert_union = expert_union_selected(), bool wide_rows = false,
+                         [[maybe_unused]] bool verify_window = false) {
     Args args = source;
     [[maybe_unused]] constexpr auto success = hipSuccess;
     constexpr auto invalid = hipErrorInvalidValue;
 #else
 inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows = 1U,
-                          bool expert_union = expert_union_selected(), bool wide_rows = false) {
+                          bool expert_union = expert_union_selected(), bool wide_rows = false,
+                          [[maybe_unused]] bool verify_window = false) {
     Args args = source;
     constexpr auto success = cudaSuccess;
     constexpr auto invalid = cudaErrorInvalidValue;
@@ -2747,7 +2756,9 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
     if constexpr (detail::kHipReferenceRows<Format>) {
         const bool whole_expert = detail::hip_whole_expert_selected();
         if constexpr (TopK <= 256U / kMaxLaunchRows) {
-            if (const auto status = try_launch_hip_whole_expert<Format, TopK>(args, rows, stream, whole_expert))
+            // Only a narrow verify window takes the whole-expert tile (hip_whole_expert_launch_capacity).
+            if (const auto status = try_launch_hip_whole_expert<Format, TopK>(
+                    args, rows, stream, whole_expert, verify_window && rows < kUnionMinRows))
                 return *status;
         }
         if (rows > 1U && !whole_expert) detail::record_hip_rows_decline();

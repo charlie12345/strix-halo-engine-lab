@@ -57,8 +57,7 @@ inline MiniServeCohort make_mini_device_cohort(
     // Wide mixed verify graphs follow the tier (FAST/TURBO on) before any width, budget or prewarm read.
     serve::bind_wide_mixed_graphs_default(opt.tier);
     std::cerr << "strix-wide-mixed-graph-default/v1 tier_default=" << (profile::includes_fast(opt.tier) ? 1 : 0)
-              << " enabled=" << (serve::wide_mixed_graphs_enabled() ? 1 : 0) << '
-';
+              << " enabled=" << (serve::wide_mixed_graphs_enabled() ? 1 : 0) << '\n';
     const auto arithmetic = serve::ResidentArithmeticPolicy::bound(opt.tier, kServeHip, opt.cuda_fixed_grouped_bound);
     if (!kServeHip)
         wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);

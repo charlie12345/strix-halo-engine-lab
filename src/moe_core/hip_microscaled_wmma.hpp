@@ -736,7 +736,9 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
     if (depth == 2U && (args.inputs < kRegisterDecodeStageK || args.inputs % kRegisterDecodeStageK != 0U))
         return hipErrorInvalidValue;
     // A per-panel finish counts one CTA per (tile, panel): launch_short never asks it for the persistent grid.
-    constexpr bool has_finish = requires { Binding::template finish<waves * kWaveThreads>(args); };
+    // Host side: a binding with a device finish declares kPanelFinish (a host requires-expression cannot see the call).
+    constexpr bool has_finish = requires { Binding::kPanelFinish; } ||
+                                requires { Binding::template finish<waves * kWaveThreads>(args); };
     if (width != 0U) {
         if constexpr (has_finish) {
             return hipErrorInvalidValue;
@@ -768,7 +770,8 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
         const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
         if (fp16 || args.nvfp4_pretile) {
             const auto config = short_persistent_config();
-            constexpr bool has_finish = requires { Binding::template finish<waves * kWaveThreads>(args); };
+            constexpr bool has_finish = requires { Binding::kPanelFinish; } ||
+                                        requires { Binding::template finish<waves * kWaveThreads>(args); };
             const unsigned width = has_finish || !config.persistent() ? 0U
                 : short_persistent::launch_width(panels * args.count,
                                                  hip::arch::detail::current_device_caps().compute_units,

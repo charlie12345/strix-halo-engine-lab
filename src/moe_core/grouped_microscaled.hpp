@@ -171,6 +171,7 @@ struct DownImageCombineArgs : DownImageArgs {
 template <packed::MatrixFormat Format, bool Weighted>
 struct ImageCombineBinding : ImageTileBinding<Format> {
     using Args = DownImageCombineArgs;
+    static constexpr bool kPanelFinish = true;  // one CTA per (tile, panel): never the persistent short grid
 
     template <unsigned Columns>
     __device__ static __forceinline__ void finish(const Args& args) {

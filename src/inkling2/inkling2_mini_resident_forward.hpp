@@ -399,13 +399,19 @@ private:
             const bool block_start = starts_residual_block(visit);
             // One decode row with no convolution tape: the backend may run the output projection, its round, the
             // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
-            bool tailed = false, attended = false;
+            bool tailed = false, attended = false, mlp_read = false;
+            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
             if constexpr (!Batched && requires { backend_.attention_tail_enabled(); }) {
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
                 if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.attention_tail_enabled()) {
+                    // An add visit may also run the MoE-site readout below in the tail launch (readout.done).
+                    typename std::remove_cvref_t<decltype(backend_)>::TailReadout readout{blocks(), mlp_site,
+                                                                                          readout_[0]};
                     tailed = backend_.attention_tail(visit, chunk_, query, key, value, visit_state_, operator_output_,
                                                      visit_state_.history[path], residual_,
-                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_));
+                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_),
+                                                     block_start ? nullptr : &readout);
+                    mlp_read = readout.done;
                     attended = true;
                 }
             }
@@ -426,8 +432,9 @@ private:
 
             stage(serve::StepStage::controller);
             // Attention has retired its reads before these scratch images are reused.
-            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
-            if (!try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
+            if (mlp_read) {
+                backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
+            } else if (!try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
                 residual_read(residual_, mlp_site, 1U);
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
             }

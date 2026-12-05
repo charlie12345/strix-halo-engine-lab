@@ -508,7 +508,12 @@
             // attention_tail(): the output stage, its round, the post convolution and the residual add as one launch
             // where enqueue_prepared_gqa_output_tail admits the call; otherwise the incumbent stage below.
             std::optional<hipError_t> tailed;
-            if (attention_tail_ && single && rows == 1U && !tensor_layer)
+            // With a readout request admitted, the same launch also runs the next residual readout (ReadoutTail).
+            if (attention_readout_tail_ && single && rows == 1U && !tensor_layer)
+                tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
+                    adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
+                    gated, output.data(), weights.output_row_bytes, *attention_readout_tail_);
+            else if (attention_tail_ && single && rows == 1U && !tensor_layer)
                 tailed = attn_core::enqueue_prepared_gqa_output_tail<MiniPreparedGqaShape>(
                     adapter, rows, weights.projection(MiniAttentionProjection::output), attended, prep.gate_logits,
                     gated, output.data(), weights.output_row_bytes, *attention_tail_);

@@ -630,6 +630,18 @@ __device__ __forceinline__ void emit_registers(const Args& args, std::size_t off
     }
 }
 
+// The softmax over the bank scores of one query (one thread), in place.
+__device__ __forceinline__ void softmax_banks(float* probs, unsigned bank_count) {
+    float maximum = probs[0];
+    for (unsigned bank = 1; bank < bank_count; ++bank) maximum = fmaxf(maximum, probs[bank]);
+    float denominator = 0.0F;
+    for (unsigned bank = 0; bank < bank_count; ++bank) {
+        probs[bank] = expf(probs[bank] - maximum);
+        denominator += probs[bank];
+    }
+    for (unsigned bank = 0; bank < bank_count; ++bank) probs[bank] /= denominator;
+}
+
 // Work on one token at a time. Cache the bank RMS once and use it for all
 // queries, then mix directly into the destination without writing a temporary
 // normalized bank. Captured cross-pass banks reuse their existing RMS rows.
@@ -691,17 +703,7 @@ __device__ __forceinline__ void mix_rows(Args args, unsigned first, unsigned ste
             }
         }
         __syncthreads();
-        if (output_lane < Jobs::queries(args)) {
-            auto* probs = probability[output_lane];
-            float maximum = probs[0];
-            for (unsigned bank = 1; bank < args.bank_count; ++bank) maximum = fmaxf(maximum, probs[bank]);
-            float denominator = 0.0F;
-            for (unsigned bank = 0; bank < args.bank_count; ++bank) {
-                probs[bank] = expf(probs[bank] - maximum);
-                denominator += probs[bank];
-            }
-            for (unsigned bank = 0; bank < args.bank_count; ++bank) probs[bank] /= denominator;
-        }
+        if (output_lane < Jobs::queries(args)) softmax_banks(probability[output_lane], args.bank_count);
         __syncthreads();
         if constexpr ((ParallelBanks || SerialRegisters) && kMixRegisterForm) {
             if (registers) {
@@ -733,6 +735,28 @@ static __global__ void mix(Args args) {
     __shared__ float inverse[kMaxBanks];
     __shared__ float probability[kMaxQueries][kMaxBanks];
     mix_rows<Normalized, ParallelBanks, SerialRegisters>(args, blockIdx.x, gridDim.x, scratch, inverse, probability);
+}
+
+
+// The paired-bank register schedule of mix<Normalized, true> (one row, bank_count > 1, width <= kMixRegisterWidth) run
+// by ONE block of kPairedBankThreads threads along x: the banks are scored one after another instead of one blockDim.y
+// slice each. Every bank's chains and kPairedBankThreads halving tree are score_bank_registers' (lane = threadIdx.x,
+// the slice's lane), the softmax is softmax_banks and each output element is emit_registers' bank-ordered FMA chain,
+// so every stored bit equals the incumbent launch (only which thread stores an element differs). Used as the
+// last-block epilogue of a producer kernel (ReadoutTail): the producer's block is kPairedBankThreads threads.
+template <bool Normalized>
+__device__ __forceinline__ void readout_row_one_block(const MixArgs& args) {
+    __shared__ float scratch[kPairedBankThreads];
+    __shared__ float inverse[kMaxBanks];
+    __shared__ float probability[kMaxQueries][kMaxBanks];
+    const unsigned lane = threadIdx.x;
+    const float score_scale = 1.0F / pool::sqrt_rn(static_cast<float>(args.width));
+    for (unsigned bank = 0; bank < args.bank_count; ++bank)
+        score_bank_registers<Normalized>(args, 0U, bank, lane, scratch, inverse, probability, score_scale);
+    __syncthreads();
+    if (lane < args.query_count) softmax_banks(probability[lane], args.bank_count);
+    __syncthreads();
+    emit_registers<Normalized>(args, 0U, lane, kPairedBankThreads, inverse, probability);
 }
 
 #endif
@@ -890,6 +914,48 @@ inline Error launch_residual_read(std::span<const ConstRows> previous, ConstRows
     if (!bind_residual_read(mix, previous, current, queries, outputs, width, max_rows, epsilon)) return invalid_value;
     return launch_mix(mix, stream);
 }
+
+// The readouts a producer kernel may run as its last-block epilogue (ReadoutTail): the shapes launch_mix sends to the
+// paired-bank register schedule (one row, more than one bank, register width), whose bits readout_row_one_block keeps.
+[[nodiscard]] inline bool tail_readout_admits(const MixArgs& args) {
+    return args.rows == 1U && args.bank_count > 1U && args.width <= detail::kMixRegisterWidth && fits(args);
+}
+
+#if defined(__HIPCC__)
+// A per-channel store tail (the moe_core::r1_tail stage / finish contract) followed, in the same launch, by the
+// residual readout launch_mix(mix) would run next: every block forwards stage / finish to `inner`, then
+// block_epilogue() (called by the producer after its last store, by every thread of a kBlockThreads-thread block)
+// releases the block's stores and counts the block in; the last block acquires every other block's stores and runs
+// readout_row_one_block, the incumbent launch's bits. `counter` is zero before the launch and the last block returns
+// it to zero, so a captured graph replays the node unchanged. The caller admits the mix (tail_readout_admits) and
+// that no bank or query aliases a readout output (MixArgs contract) and that the producer's other outputs are not
+// read by the mix unless they are the stores of this launch (they are then complete when the last block reads).
+template <class Inner>
+struct ReadoutTail {
+    static constexpr unsigned kBlockThreads = detail::kPairedBankThreads;
+    using Staged = typename Inner::Staged;
+    Inner inner;
+    MixArgs mix;
+    unsigned* counter;
+
+    __device__ Staged stage(unsigned row, unsigned channel) const { return inner.stage(row, channel); }
+    __device__ void finish(const Staged& staged, unsigned row, unsigned channel, float value) const {
+        inner.finish(staged, row, channel, value);
+    }
+    __device__ void block_epilogue() const {
+        __shared__ unsigned last;
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0U) last = atomicAdd(counter, 1U) == gridDim.x * gridDim.y * gridDim.z - 1U ? 1U : 0U;
+        __syncthreads();
+        if (last == 0U) return;
+        __threadfence();
+        if (threadIdx.x == 0U) *counter = 0U;
+        if (mix.normalized) detail::readout_row_one_block<true>(mix);
+        else detail::readout_row_one_block<false>(mix);
+    }
+};
+#endif
 
 inline Error launch_capture_message_bank(std::span<const ConstRows> inputs, std::span<const MutableRows> normalized,
                                          unsigned width, unsigned max_rows, float epsilon, Stream stream) {

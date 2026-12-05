@@ -195,6 +195,10 @@ public:
                 "Inkling 2 Mini: reserve CUDA dense rows");
         }
 #endif
+#if defined(__HIPCC__)
+        // ReadoutTail's block counter starts at zero; every launch returns it to zero.
+        check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
+#endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
                 const auto matrices = weights_.experts(layer);
@@ -1317,9 +1321,22 @@ public:
     // Returns false when the stage was not admitted: attention ran unchanged and the caller convolves and adds.
     // STRIX_ATTN_TAIL=0 keeps the separate round, convolution and add.
     [[nodiscard]] bool attention_tail_enabled() const noexcept { return attention_tail_switch_ && chunk_rows_ == 1U; }
+    //
+    // `readout` (optional, an add visit only): the residual readout residual_read(readout->blocks, conv_output,
+    // readout->site, {readout->output}) would run right after, as the tail launch's last-block epilogue where the
+    // switch, the pass-0 read+norm fusion (which keeps its own launch) and residual_mix::tail_readout_admits allow it.
+    // readout->done is set when the readout ran; otherwise the caller reads as before.
+    struct TailReadout {
+        std::span<const MiniConstRows> blocks;
+        std::string_view site;
+        MiniMutableRows output;
+        bool done = false;
+    };
     bool attention_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
                         MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
-                        MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend) {
+                        MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend,
+                        TailReadout* readout = nullptr) {
+        if (readout) readout->done = false;
         const bool add = !addend.empty();
         if (!attention_tail_enabled() || rows_of(query) != 1U || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             output.size() != kHiddenWidth || conv_output.size() != kHiddenWidth ||
@@ -1343,15 +1360,40 @@ public:
             attention(visit, chunk, query, key, value, state, output);
             return false;
         }
+        std::optional<core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>> read_tail;
+        if (readout && add && tail_readout_switch_ && !(visit.pass == 0U && residual_read_norm_enabled(conv_output))) {
+            core::residual_mix::MixArgs mix{};
+            const std::array outputs{readout->output};
+            const auto queries = weights_.f32(readout->site);
+            // The readout output is written by the last block only: no other byte of the launch may share it.
+            const auto read_out =
+                moe_core::r1_tail::range_of(readout->output.data(), readout->output.size(), sizeof(float));
+            bool fused = core::residual_mix::bind_residual_read(mix, readout->blocks, conv_output, queries,
+                                                                std::span<const MiniMutableRows>(outputs),
+                                                                kHiddenWidth, kMaxContext, 1e-6F) &&
+                         core::residual_mix::tail_readout_admits(mix) &&
+                         !moe_core::r1_tail::overlap(read_out, out);
+            for (const auto& r : f.reads) fused = fused && !moe_core::r1_tail::overlap(r, read_out);
+            for (const auto& w : f.writes) fused = fused && !moe_core::r1_tail::overlap(w, read_out);
+            for (const auto& block : readout->blocks)
+                fused = fused && !moe_core::r1_tail::overlap(
+                                     moe_core::r1_tail::range_of(block.data(), block.size(), sizeof(float)), read_out);
+            if (fused) read_tail.emplace(core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>{
+                tail, mix, tail_readout_counter_.data()});
+        }
         attention_tail_ = &tail;
+        attention_readout_tail_ = read_tail ? &*read_tail : nullptr;
         attention_tail_ran_ = false;
         try {
             attention(visit, chunk, query, key, value, state, output);
         } catch (...) {
             attention_tail_ = nullptr;
+            attention_readout_tail_ = nullptr;
             throw;
         }
         attention_tail_ = nullptr;
+        attention_readout_tail_ = nullptr;
+        if (readout && read_tail && attention_tail_ran_) readout->done = true;
         return attention_tail_ran_;
     }
 #endif
@@ -1780,6 +1822,11 @@ private:
     bool attention_tail_switch_ = env_flag_default_on("STRIX_ATTN_TAIL");
     const moe_core::r1_tail::ConvResidualTail<kConvTaps>* attention_tail_{};
     bool attention_tail_ran_ = false;
+    // attention_tail() with a readout request: the residual readout of the next site as the tail launch's last-block
+    // epilogue (core::residual_mix::ReadoutTail). STRIX_HIP_TAIL_READOUT=0 keeps the separate residual_mix::mix launch.
+    bool tail_readout_switch_ = env_flag_default_off("STRIX_HIP_TAIL_READOUT");
+    mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
+    const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>>* attention_readout_tail_{};
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};

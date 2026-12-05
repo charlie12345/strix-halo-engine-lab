@@ -230,8 +230,11 @@ inline constexpr unsigned hip_whole_expert_capacity(bool selected, unsigned rows
 // launch() admits the whole-expert HIP tile only for a narrow verify window: the same rows < kUnionMinRows bound as
 // grouped_decode::admit_hip_whole_expert_verify (kWidePackedMinRows). Cohort row chunks (launch_rows) keep the
 // per-row kernels, so a 9-row C64 chunk never takes the verify tile.
+inline constexpr bool hip_whole_expert_verify_admitted(unsigned rows, bool verify_window) {
+    return verify_window && rows < kUnionMinRows;
+}
 inline constexpr unsigned hip_whole_expert_launch_capacity(bool selected, unsigned rows, bool verify_window) {
-    return verify_window && rows < kUnionMinRows ? hip_whole_expert_capacity(selected, rows) : 0U;
+    return hip_whole_expert_verify_admitted(rows, verify_window) ? hip_whole_expert_capacity(selected, rows) : 0U;
 }
 
 // A row can have several slots for one expert. Preserve their original
@@ -2758,7 +2761,7 @@ inline cudaError_t launch(const Args& source, cudaStream_t stream, unsigned rows
         if constexpr (TopK <= 256U / kMaxLaunchRows) {
             // Only a narrow verify window takes the whole-expert tile (hip_whole_expert_launch_capacity).
             if (const auto status = try_launch_hip_whole_expert<Format, TopK>(
-                    args, rows, stream, whole_expert, verify_window && rows < kUnionMinRows))
+                    args, rows, stream, whole_expert, hip_whole_expert_verify_admitted(rows, verify_window)))
                 return *status;
         }
         if (rows > 1U && !whole_expert) detail::record_hip_rows_decline();

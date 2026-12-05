@@ -135,14 +135,29 @@ __device__ __forceinline__ Bf16x16 lds_fragment(const std::uint16_t* row) {
     return out;
 }
 
-// Eight activations of one row as BF16 words (FP32 rows rounded as the BF16 row copy rounds them).
-__device__ __forceinline__ uint4 stage_words(const std::uint16_t* row) { return *reinterpret_cast<const uint4*>(row); }
-__device__ __forceinline__ uint4 stage_words(const float* row) {
-    const float4 a = *reinterpret_cast<const float4*>(row), b = *reinterpret_cast<const float4*>(row + 4);
-    const auto pack = [](float lo, float hi) {
-        return std::uint32_t{attn::cache_rows::encode(lo)} | (std::uint32_t{attn::cache_rows::encode(hi)} << 16U);
-    };
-    return make_uint4(pack(a.x, a.y), pack(a.z, a.w), pack(b.x, b.y), pack(b.z, b.w));
+// Eight activations of one row, loaded raw (the load stays in flight) and packed as BF16 words when staged (FP32 rows
+// are rounded as the BF16 row copy rounds them).
+struct RawRow {
+    uint4 lo, hi;
+};
+__device__ __forceinline__ RawRow load_row(const std::uint16_t* row) {
+    return {*reinterpret_cast<const uint4*>(row), {}};
+}
+__device__ __forceinline__ RawRow load_row(const float* row) {
+    return {*reinterpret_cast<const uint4*>(row), *reinterpret_cast<const uint4*>(row + 4)};
+}
+template <class Activation>
+__device__ __forceinline__ uint4 stage_words(const RawRow& raw) {
+    if constexpr (sizeof(Activation) == sizeof(std::uint16_t)) {
+        return raw.lo;
+    } else {
+        const auto pack = [](std::uint32_t lo, std::uint32_t hi) {
+            return std::uint32_t{attn::cache_rows::encode(__builtin_bit_cast(float, lo))} |
+                   (std::uint32_t{attn::cache_rows::encode(__builtin_bit_cast(float, hi))} << 16U);
+        };
+        return make_uint4(pack(raw.lo.x, raw.lo.y), pack(raw.lo.z, raw.lo.w), pack(raw.hi.x, raw.hi.y),
+                          pack(raw.hi.z, raw.hi.w));
+    }
 }
 
 // All jobs read the same activation rows; grid x = concatenated 64-column CTAs of the jobs, z = physical slices.
@@ -187,18 +202,26 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     fetch(first, q_next, h_next, d_next);
     if (first + 1U < last) fetch(first + 1U, q_after, h_after, d_after);
     const unsigned stage_row = tid / 8U, stage_col = (tid % 8U) * 8U;
+    // Activation words of the next stage are loaded one stage ahead (issued before the weight prefetch), so the stage
+    // barrier waits only for the LDS store, not for a global load issued right before it.
+    RawRow x_next[kFragments];
+    const auto load_x = [&](unsigned stage) {
+#pragma unroll
+        for (unsigned f = 0U; f < kFragments; ++f) {
+            const unsigned row = row0 + 16U * f + stage_row;
+            x_next[f] = row < rows ? load_row(x + std::size_t{row} * inputs + stage * kStageK + stage_col) : RawRow{};
+        }
+    };
+    load_x(first);
 
     // Outer loop: logical slices of this CTA's K range; inner loop: their K64 stages (no per-stage slice test).
     for (unsigned slice_end = first + per_logical; slice_end <= last; slice_end += per_logical) {
         for (unsigned stage = slice_end - per_logical; stage < slice_end; ++stage) {
 #pragma unroll
-            for (unsigned f = 0U; f < kFragments; ++f) {
-                const unsigned row = row0 + 16U * f + stage_row;
-                const uint4 v = row < rows ? stage_words(x + std::size_t{row} * inputs + stage * kStageK + stage_col)
-                                           : make_uint4(0U, 0U, 0U, 0U);
-                *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = v;
-            }
+            for (unsigned f = 0U; f < kFragments; ++f)
+                *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = stage_words<Activation>(x_next[f]);
             __syncthreads();
+            if (stage + 1U < last) load_x(stage + 1U);
             const uint4 q = q_next;
             const uint2 h = h_next;
             const std::uint32_t d_own = d_next;

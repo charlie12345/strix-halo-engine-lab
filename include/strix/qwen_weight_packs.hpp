@@ -102,6 +102,36 @@ inline weight_pack::Admission admit_qwen4_ud(const gguf::FileInfo& info) {
     return weight_pack::admit(std::span<const weight_pack::Decl>(&qwen4_ud_pack, 1), v, paired);
 }
 
+// Qwen4-35B-A3B UD+5 (tools/qwen4/convert.py --take-from): our Q8_0 dense / embedding / head, the published UD routed
+// experts byte for byte, a Q5_1 PLE table (39.86 GB). The Qwen4 TURBO-class 4-bit pack (USER 12-05): the HIP generic
+// families run it bit-exact on its bits; the quality class of the bits against the BF16 release is TURBO, unqualified:
+// gate v2 fails 1 of 52 windows (code8-a-o3 free-running KL 0.199 > 0.12, a near tie at rows 50-51; replay passes).
+// Explicit-only like UD (never in `family`), so no existing file changes pack or label.
+inline constexpr std::array<std::uint32_t, 1> udplus_ple{t::q5_1}, udplus_q8{t::q8_0};
+inline constexpr std::array<std::uint32_t, 3> udplus_dense{t::q8_0, t::f32, t::bf16};
+inline constexpr std::array<weight_pack::Rule, 9> qwen4_udplus_rules{{
+    {"routed gate/up", "_gate_exps", ud_routed_gate}, {"routed gate/up", "_up_exps", ud_routed_gate},
+    {"routed down", "_down_exps", ud_routed_down}, {"PLE table", "per_layer_token_embd", udplus_ple},
+    {"embedding", "token_embd", udplus_q8}, {"indexer", ".indexer.", indexer},
+    {"dense", "attn_output", udplus_dense}, {"lm head", "output.weight", udplus_q8},
+    {"dense", "", udplus_dense}}};
+inline constexpr std::string_view qwen4_turbo_pack_id = "qwen4-udplus-q5ple-v1";
+inline constexpr weight_pack::Decl qwen4_udplus_pack{
+    qwen4_turbo_pack_id, "turbo:qwen4-udplus-native-v1",
+    "Q8_0 dense/embedding/head + UD routed experts + Q5_1 PLE; HIP generic families (unqualified TURBO: 1/52 gate windows)",
+    qwen4_udplus_rules};
+// The explicit Qwen4 4-bit packs (disjoint: UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 Q8_0 for both).
+inline constexpr std::array<weight_pack::Decl, 2> qwen4_explicit{{qwen4_ud_pack, qwen4_udplus_pack}};
+inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
+    std::vector<weight_pack::Tensor> v;
+    v.reserve(info.tensors.size());
+    for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
+    static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
+    return weight_pack::admit(qwen4_explicit, v, paired);
+}
+// A TURBO-class pack (arithmetic "turbo:...") carries lossy bits: a run on it is labelled TURBO whatever the profile.
+inline constexpr bool turbo_class(const weight_pack::Decl& decl) { return decl.arithmetic.starts_with("turbo:"); }
+
 inline constexpr std::array<weight_pack::Decl, 3> family{{
     {"qwen38-ud-q4kxl-a8-v1", "exact", "A8 dense + A8 MoE kernels (cuda-qwen-a8-*)", product_all},
     {"qwen38-gsq-rco-iq3s-v1", "fast:gsq-iq-q8transcode-v1",

@@ -234,6 +234,32 @@ int main() {
         for (auto& t : head.info.tensors)
             if (t.name == "output.weight") t.ggml_type = q8_0;
         check(!strix::qwen_packs::admit_qwen4_ud(head.info).pack, "lm head rule is the head only (attn_output is dense)");
+        // The explicit Qwen4 list keeps UD as UD (exact arithmetic label, not TURBO class).
+        const auto ud_again = strix::qwen_packs::admit_qwen4_pack(ud.info);
+        check(ud_again.pack == &strix::qwen_packs::qwen4_explicit[0] && !strix::qwen_packs::turbo_class(*ud_again.pack),
+              "explicit Qwen4 list: UD stays the exact-labelled UD pack");
+        // UD+5: the same experts, Q8_0 embedding / head, Q5_1 PLE -> the TURBO-class pack.
+        auto udp = ud;
+        for (auto& t : udp.info.tensors) {
+            const bool expert = t.name.find("_exps") != std::string::npos;
+            if (t.name == "token_embd.weight" || t.name == "output.weight" || (!expert && t.ggml_type == q5_k))
+                t.ggml_type = q8_0;  // our dense is Q8_0 everywhere (UD has Q5_K dense in the last block)
+            if (t.ggml_type == f16) t.ggml_type = f32;  // our converter stores the PLE conv as F32
+            if (t.name == "per_layer_token_embd.weight") t.ggml_type = q5_1;
+        }
+        const auto turbo = strix::qwen_packs::admit_qwen4_pack(udp.info);
+        check(turbo.pack && turbo.pack->id == strix::qwen_packs::qwen4_turbo_pack_id &&
+                  turbo.pack->arithmetic == "turbo:qwen4-udplus-native-v1" && strix::qwen_packs::turbo_class(*turbo.pack),
+              "UD+5 inventory admitted as the Qwen4 TURBO-class pack");
+        check(!strix::qwen_packs::admit_qwen4_ud(udp.info).pack, "UD+5 is not the UD pack (Q8_0 embedding/head)");
+        auto exact = udp;  // our Q8_0 EXACT pack: Q8_0 routed experts -> neither explicit pack
+        for (auto& t : exact.info.tensors)
+            if (t.name.find("_exps") != std::string::npos) t.ggml_type = q8_0;
+        check(!strix::qwen_packs::admit_qwen4_pack(exact.info).pack, "Q8_0 experts: no TURBO-class label");
+        auto ple = udp;  // an IQ4_NL PLE table with Q8_0 embedding/head is neither UD nor UD+5
+        for (auto& t : ple.info.tensors)
+            if (t.name == "per_layer_token_embd.weight") t.ggml_type = iq4_nl;
+        check(!strix::qwen_packs::admit_qwen4_pack(ple.info).pack, "UD+5 requires the Q5_1 PLE table");
     }
     if (failures != 0) {
         std::fprintf(stderr, "gguf fused rows tests: %d failure(s)\n", failures);

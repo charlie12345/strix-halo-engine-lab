@@ -376,6 +376,8 @@ def main(argv=None):
     r.add_argument("--chunk-like", help="engine free arm whose route file gives the router call sequence (e.g. Q4F)")
     r.add_argument("--ple-pack", metavar="GGUF", help="pack (or pack part) whose PLE table the --ple-arms read")
     r.add_argument("--ple-arms", default="", help="REPLAY,FREE: two arm names that read the --ple-pack PLE rows")
+    r.add_argument("--pack", metavar="GGUF", help="run the reference on this pack's stored weights (tools/qwen4/"
+                   "pack_ref.py: experts, Q8_0 matrices; with --ple-pack PACK --ple-arms R,F for its PLE table too)")
     e = sub.add_parser("engine")
     e.add_argument("--bin", required=True)
     e.add_argument("--model", required=True)
@@ -408,7 +410,12 @@ def main(argv=None):
     import ref_forward
     if a.threads:
         torch.set_num_threads(a.threads)
-    model = tapped(ref_forward.Model)(a.hf_dir)
+    if a.pack:
+        import pack_ref
+        model = tapped(pack_ref.PackModel)(a.hf_dir, a.pack)
+        print(f"q4_gate ref: weights from pack {model.pack_path} ({len(model.w.q8)} Q8_0 release matrices)", flush=True)
+    else:
+        model = tapped(ref_forward.Model)(a.hf_dir)
     ple_arms = tuple(x for x in a.ple_arms.split(",") if x)
     if ple_arms and (len(ple_arms) != 2 or not a.ple_pack):
         raise SystemExit("--ple-arms takes two names (replay, free) and needs --ple-pack")

@@ -619,8 +619,30 @@ def _attr_checks(ea, hf, q8, torch):
           "pack Q8_0 expert ~ release expert")
 
 
+def test_pack_ref_q8_0(tmp):
+    """pack_ref.q8_0_round_trip (the pack-exact reference's Q8_0 matrices) equals dequant_q8_0(quant_q8_0(x)) bit for
+    bit, including zero blocks, exact .5 ties and the amax element."""
+    import numpy as np
+    try:
+        import torch
+    except ImportError:
+        print("SKIP test_pack_ref_q8_0: torch is not installed")
+        return
+    import pack_ref
+    rng = np.random.default_rng(11)
+    x = (rng.standard_normal((6, 128)) * rng.choice([1e-3, 1.0, 40.0], (6, 1))).astype(np.float32)
+    x[1, 32:64] = 0.0
+    x[2, :32] = np.arange(32, dtype=np.float32) - 15.5  # amax 16.5 -> .5 ties on the integer grid of d
+    x[3, :2] = (-1e-4, 1e-4)  # codes 0 of both signs: +0 after dequantization, as ggml
+    x[3, 2:32] = 1.0
+    want = cv.ggml_ref_quant.dequant_q8_0(cv.base.quant_q8_0(x), 6, 128).astype(np.float32)
+    got = pack_ref.q8_0_round_trip(torch.from_numpy(x)).numpy()
+    assert np.array_equal(got.view(np.uint32), want.view(np.uint32)), "Q8_0 round trip differs from the ggml pair"
+    print("ok test_pack_ref_q8_0")
+
+
 def main():
-    for fn in (test_kquant_dequant, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

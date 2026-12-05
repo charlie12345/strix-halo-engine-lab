@@ -5328,6 +5328,9 @@ if(STRIX_ENABLE_HIP_RUNTIME)
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         add_test(NAME strix-hip-grouped-schedule-test COMMAND strix-hip-grouped-schedule-test)
         set_tests_properties(strix-hip-grouped-schedule-test PROPERTIES LABELS "hip;moe")
+        # TURBO FP16 pretile arithmetic: identity gates plus closeness to the BF16 control at decode and prefill heights.
+        add_test(NAME strix-hip-grouped-schedule-fp16-test COMMAND strix-hip-grouped-schedule-test --bench-pretile-fp16)
+        set_tests_properties(strix-hip-grouped-schedule-fp16-test PROPERTIES LABELS "hip;moe")
         # Resident route, CSR and BF16 expert outputs across batch widths and arrival orders.
         add_executable(strix-hip-grouped-bf16-decode-test tests/moe_core/grouped_bf16_decode_hip.hip)
         target_link_libraries(strix-hip-grouped-bf16-decode-test PRIVATE strix_tiled_core)

@@ -36,7 +36,7 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 20> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
@@ -60,7 +60,7 @@ inline constexpr std::array<sp::Member, 20> kTurboWideMembers{{
     {"controller-fusion", "STRIX_RESIDUAL_CONTROLLER_FUSED", "1"},
     {"residual-fusion", "STRIX_HIP_DECODE_RESIDUAL_FUSION", "1"},
     {"decode-split-fill", "STRIX_HIP_DECODE_SPLIT_FILL", "1"},
-    // STRIX_HIP_MOE_FP16 is opt-in until its output fault is fixed (it corrupted output from the first token).
+    {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).

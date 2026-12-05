@@ -682,6 +682,27 @@ bool wave_panel_coverage() {
     return true;
 }
 
+// The TURBO FP16 pretile scale: the FP16 bits of every normal E4M3 block scale are its exact value (a rebias of 7
+// instead of 8 halved every NVFP4 expert block scale and broke the turbo-wide output from the first token).
+bool fp16_block_scale_bits() {
+    namespace gm = moe::grouped_microscaled;
+    const auto half = [](std::uint16_t h) {
+        const unsigned e = (h >> 10U) & 0x1FU, m = h & 0x3FFU;
+        const float v = e == 0U ? std::ldexp(static_cast<float>(m), -24)
+                                : std::ldexp(1.0F + static_cast<float>(m) / 1024.0F, static_cast<int>(e) - 15);
+        return (h & 0x8000U) != 0U ? -v : v;
+    };
+    for (unsigned byte = 8U; byte < 127U; ++byte) {
+        const float want = strix::weight::scalar_float::e4m3(static_cast<std::uint8_t>(byte));
+        const float got = half(gm::fp16_bits_of_normal_e4m3(byte));
+        if (got != want) {
+            std::cerr << "FP16 block scale of E4M3 code " << byte << " is " << got << ", want " << want << '\n';
+            return false;
+        }
+    }
+    return true;
+}
+
 bool pretile_panel_coverage() {
     namespace gm = moe::grouped_microscaled;
     namespace csr = moe::device_grouped;
@@ -829,6 +850,8 @@ int main() {
         return 1;
     }
     std::cout << "WMMA expert row panel coverage: PASS\n";
+    if (!fp16_block_scale_bits()) return 1;
+    std::cout << "FP16 pretile E4M3 block scales: exact for every normal code\n";
     if (!m128_layout<128U>() || !m128_layout<256U>()) {
         std::cerr << "pretile_m128 N128/N256 layout coverage failed\n";
         return 1;

@@ -625,6 +625,24 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             require_hip(submit(n, schedule, bf16), "BF16 pretile control");
             const auto control = host_copy(output.data(), output_elements);
             differed |= actual != control;
+            {
+                // Closeness gate: FP16 arithmetic is lossy versus the BF16 control but must stay near it (gfx1151:
+                // rel_l2 ~0.0077 at every height; a wrong block-scale rebias gave 0.567 and garbage tokens).
+                double err = 0.0, ref = 0.0;
+                for (std::size_t i = 0U; i < output_elements; ++i) {
+                    const double e = double(actual[i]) - double(control[i]);
+                    err += e * e;
+                    ref += double(control[i]) * double(control[i]);
+                }
+                const double rel = ref > 0.0 ? std::sqrt(err / ref) : std::sqrt(err);
+                std::cout << "fp16 vs bf16 rows=" << n << " rel_l2=" << rel << '\n';
+                if (!(rel < 2e-2)) {
+                    std::cerr << "FP16 pretile output far from the BF16 control at " << n << " rows (rel_l2 " << rel
+                              << ")\n";
+                    ok = false;
+                    break;
+                }
+            }
             if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(control)) {
                 std::cerr << "BF16 control failed at " << n << " rows\n";
                 ok = false;

@@ -789,7 +789,7 @@ void round_reply_storage_tests() {
         check(without(field).find("declin") == std::string::npos, "wide round: neutral sub-condition text");
 }
 
-// Served slot tapes: the wide plan adds tapes; without it the incumbent rule is unchanged bit for bit.
+// Served slot tapes: on CUDA served windows tape every slot with slot 0's rows; HIP keeps the incumbent rule.
 void served_slot_tape_tests() {
     using strix::serve::ServedSlotTapes;
     using strix::serve::WideVerifyPlan;
@@ -800,9 +800,10 @@ void served_slot_tape_tests() {
                 for (const bool limit : {false, true})
                     for (const unsigned slot0 : {0U, 8U, 16U}) {
                         const bool incumbent = windows && model && (rows || (limit && slot0 != 0U));
+                        const bool cuda = incumbent || (windows && model && slot0 == 8U);
                         check(served_slot_tapes(ServedSlotTapes{windows, model, rows, limit, false, slot0, 8U, true}) ==
-                                  incumbent,
-                              "slot tapes: no wide plan keeps the incumbent rule");
+                                  cuda,
+                              "slot tapes: CUDA served windows tape every slot with slot 0's rows");
                         if (incumbent)
                             check(served_slot_tapes(ServedSlotTapes{windows, model, rows, limit, true, slot0, 8U, true}),
                                   "slot tapes: a wide plan never removes a tape");
@@ -812,8 +813,9 @@ void served_slot_tape_tests() {
                                       incumbent,
                                   "slot tapes: HIP keeps the incumbent rule with or without a wide plan");
                     }
-    // The T1 receipt shape: CUDA, verify rows declined, limit 8, slot 0 taped with 8 rows, wide plan admitted.
-    static_assert(!served_slot_tapes(ServedSlotTapes{true, true, false, false, false, 8U, 8U, true}));
+    // The T1 / fixed-depth receipt shape: CUDA, verify rows declined, limit 8, slot 0 taped with 8 rows. Every slot
+    // tapes with or without a wide plan (untaped slots replayed each partial lane serially on the host).
+    static_assert(served_slot_tapes(ServedSlotTapes{true, true, false, false, false, 8U, 8U, true}));
     static_assert(served_slot_tapes(ServedSlotTapes{true, true, false, false, true, 8U, 8U, true}));
     static_assert(WideVerifyPlan::lane_rows == 8U);
     // The same T1 shape on HIP binds no slot tapes.
@@ -822,7 +824,8 @@ void served_slot_tape_tests() {
     static_assert(!served_slot_tapes(ServedSlotTapes{false, true, false, false, true, 8U, 8U, true}));
     static_assert(!served_slot_tapes(ServedSlotTapes{true, false, false, false, true, 8U, 8U, true}));
     static_assert(!served_slot_tapes(ServedSlotTapes{true, true, false, false, true, 0U, 8U, true}));
-    static_assert(!served_slot_tapes(ServedSlotTapes{true, true, false, false, true, 4U, 4U, true}));
+    static_assert(served_slot_tapes(ServedSlotTapes{true, true, false, false, true, 4U, 4U, true}));
+    static_assert(!served_slot_tapes(ServedSlotTapes{true, true, false, false, false, 1U, 1U, true}));
     static_assert(!served_slot_tapes(ServedSlotTapes{true, true, false, false, true, 16U, 8U, true}));
 }
 }  // namespace

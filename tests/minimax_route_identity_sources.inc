@@ -44,7 +44,7 @@
 {"include/strix/serve/cohort_host_timing.hpp", 0x3e7673655c3191cfULL},
 {"include/strix/serve/cohort_lane_store.hpp", 0x043d99019dc17f0aULL},
 {"include/strix/serve/cohort_pair_hello.hpp", 0xe36300ad93f7b747ULL},
-{"include/strix/serve/cohort_pass_limits.hpp", 0xad760caacb0ecb03ULL},
+{"include/strix/serve/cohort_pass_limits.hpp", 0xd4859b1497e0afa9ULL},
 {"include/strix/serve/cohort_passes.hpp", 0x88b037a367341c47ULL},
 {"include/strix/serve/cohort_session.hpp", 0x37040ea90cd5e308ULL},
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},

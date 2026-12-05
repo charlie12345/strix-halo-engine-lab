@@ -52,9 +52,9 @@ inline constexpr unsigned kStepLaneLaunchRows = 64U;
 // row up to kStepLaneLaunchRows rows (64 x 16 chunks x heads x (dim + 2) floats: 12.8 MB at 24 heads x 128).
 constexpr std::size_t step_lane_workspace_floats(unsigned max_rows, unsigned heads, unsigned dim) {
     const std::size_t incumbent = key_split_workspace_floats(max_rows, heads, dim);
-    const std::size_t lanes = std::size_t{max_rows < kStepLaneLaunchRows ? max_rows : kStepLaneLaunchRows} *
-                              lane_workspace_floats(heads, dim);
-    return lanes > incumbent ? lanes : incumbent;
+    const std::size_t regions = std::size_t{max_rows < kStepLaneLaunchRows ? max_rows : kStepLaneLaunchRows} *
+                                lane_workspace_floats(heads, dim);
+    return regions > incumbent ? regions : incumbent;
 }
 
 // Lanes per launch of a device-descriptor step; `packed_wmma`: the step runs the packed WMMA kernel. One split needs

@@ -1,6 +1,7 @@
 #pragma once
 
 #if defined(__HIPCC__)
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #else
 #include "strix/cuda/token_sampling_device.hpp"
@@ -2522,8 +2523,19 @@ private:
     }
 
     // A pick-only verify and a mixed cohort use the same device head output.
+    // STRIX_STEP_FAMILY_TIMER: every LM head projection (all paths: cohort scores, verify head, single row, screened
+    // rows) opens `head` and closes into `head_readout`, so head = projection kernels only and head_readout_stamps
+    // per round = head projections per round (launch counts cover captured nodes only; eager launches count 0).
+    template <class S>
+    struct HeadFamilySpan {
+        S stream;
+        explicit HeadFamilySpan(S s) noexcept : stream(s) { serve::step_family(serve::StepFamily::head, s); }
+        ~HeadFamilySpan() { serve::step_family(serve::StepFamily::head_readout, stream); }
+    };
+
     void enqueue_screened_rows(const float* input, unsigned rows, core::ResidentGreedy& greedy,
                               bool readback = true) {
+        const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
 #if defined(__HIPCC__)
         greedy.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
             return screen_->enqueue_lanes(input, rows, Model::hidden_width, replies, stream_.get(),

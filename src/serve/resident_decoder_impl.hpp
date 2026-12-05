@@ -2244,6 +2244,7 @@ void ResidentDecoder<Binding>::splice_rows(const session::EmbedSplice& splice, M
 #if defined(__HIPCC__)
 template <class Binding>
 void ResidentDecoder<Binding>::project_head_rows(const float* input, unsigned rows, std::span<float> scores) {
+    const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     if (rows == 0U || scores.size() / kLogitPitch < rows)
         throw std::invalid_argument("resident decoder: head rows exceed the score rows");
     if (project_tensor_head(input, rows, scores, static_cast<unsigned>(kLogitPitch), true)) return;
@@ -2295,6 +2296,7 @@ void ResidentDecoder<Binding>::prepare_banded_head() {
 template <class Binding>
 void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, unsigned rows, std::span<float> logits,
                                                          bool tensor_batch) {
+    const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     if (try_project_batched_head(input, rows, logits)) return;
     const bool packed_head = tensor_head_preferred(rows);
     if (packed_head && (head_policy().fixed_int8() || tensor_batch || tensor_head_w8a8(rows) ||
@@ -2322,6 +2324,7 @@ void ResidentDecoder<Binding>::project_cuda_cohort_scores(const float* input, un
 #if !defined(__HIPCC__)
 template <class Binding>
 void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, unsigned rows, std::span<float> scores) {
+    const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     if (try_project_batched_head(input, rows, scores)) return;
     static const bool batch = envcfg::flag("STRIX_RESIDENT_VERIFY_HEAD_ROWS", false, EnvFlagMatch::exact);
     if (tensor_head_preferred(rows) && (head_policy().fixed_int8() || decode_step_.head || batch ||
@@ -2348,6 +2351,7 @@ void ResidentDecoder<Binding>::project_resident_verify_head(const float* input, 
 
 template <class Binding>
 void ResidentDecoder<Binding>::project_head(const float* input, std::span<float> row_scores, bool softcap, unsigned rows) {
+    const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
     const auto stream = stream_.get();
     if (rows == 0U || (softcap && rows != 1U) || row_scores.size() / Model::output_vocabulary < rows)
         throw std::invalid_argument("invalid head projection rows");
@@ -2880,7 +2884,6 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
 #else
             project_cuda_cohort_scores(head_input, head_rows, head_scores, true);
 #endif
-            serve::step_family(serve::StepFamily::head_readout, stream_.get());  // head span ends: projection only
             greedy_.enqueue_rows(head_scores, head_rows, kLogitPitch, stream_.get(), !device_only);
         }
         if (prefix && decide_prefix && !resident_sampled)

@@ -35,10 +35,11 @@ struct Layout {
         mx_experts{}, fp32{}, bf16{}, image{}, token_image{}, bytes{};
 };
 
-// rows: the launch rows (tokens). Tile = expert_tile_plan::tile_rows(rows): an expert takes at most one assignment per token.
+// rows: the launch rows (tokens). Tile = expert_tile_plan::routed_tile_rows: 16 rows at a routed mean of <= 16 per expert,
+// else tile_rows(rows) (an expert takes at most one assignment per token).
 constexpr Layout layout(unsigned rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate) {
     Layout l{};
-    l.plan = expert_tile_plan::plan_for(rows, top_k, experts, expert_tile_plan::tile_rows(rows));
+    l.plan = expert_tile_plan::plan_for(rows, top_k, experts, expert_tile_plan::routed_tile_rows(rows, top_k, experts));
     const std::size_t padded = l.plan.rows, assignments = std::size_t{rows} * top_k;
     const std::size_t widest = 2U * intermediate > hidden ? 2U * intermediate : hidden;
     std::size_t at = 0U;
@@ -67,7 +68,13 @@ constexpr Layout layout(unsigned rows, unsigned top_k, unsigned experts, unsigne
 // Caller reservation (bytes, 256-byte aligned base) for launches of up to min(max_rows, kMaxRows) rows.
 constexpr std::size_t bytes(unsigned max_rows, unsigned top_k, unsigned experts, unsigned hidden, unsigned intermediate) {
     const unsigned rows = max_rows < kMaxRows ? max_rows : kMaxRows;
-    return rows == 0U ? 0U : layout(rows, top_k, experts, hidden, intermediate).bytes;
+    if (rows == 0U) return 0U;
+    const std::size_t top = layout(rows, top_k, experts, hidden, intermediate).bytes;
+    // Largest launch on the 16-row routed tile (routed_tile_rows): a shorter launch than `rows` may take more, shorter tiles.
+    const unsigned long long fit16 = top_k == 0U ? 0ULL : 16ULL * experts / top_k;
+    const unsigned r16 = fit16 < rows ? static_cast<unsigned>(fit16) : rows;
+    const std::size_t routed = r16 == 0U ? 0U : layout(r16, top_k, experts, hidden, intermediate).bytes;
+    return top > routed ? top : routed;
 }
 
 // Workspace member of the dispatch. Empty arena: the path is off. layer_ready[layer] (host memory, Layers entries): the

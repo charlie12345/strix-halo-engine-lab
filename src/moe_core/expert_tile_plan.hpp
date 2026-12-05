@@ -110,6 +110,17 @@ STRIX_ETP_HD constexpr unsigned tile_rows(unsigned assignments_per_expert_max) {
     return assignments_per_expert_max <= 16u ? 16u : (assignments_per_expert_max <= 64u ? 64u : 128u);
 }
 
+// Plan tile of a launch of `rows` tokens: the 16-row tile once the routed mean per expert (ceil(rows top_k / experts)) is
+// at most 16, whatever the per-expert bound, else tile_rows(rows). An expert holding more rows takes several 16-row tiles
+// (plan_for bounds them); the tile only groups rows, every row keeps its bits. The bound alone (an expert takes at most
+// one assignment per token) gives 64-row tiles at 64 tokens, where 128 experts x top-8 hold 4 rows on average.
+STRIX_ETP_HD constexpr unsigned routed_tile_rows(unsigned rows, unsigned top_k, unsigned experts) {
+    if (experts != 0u && top_k != 0u && rows != 0u &&
+        (static_cast<unsigned long long>(rows) * top_k + experts - 1u) / experts <= 16u)
+        return 16u;
+    return tile_rows(rows);
+}
+
 // Upper bound on tiles: sum_e ceil(c_e / tile) <= floor(A / tile) + min(E, A).
 STRIX_ETP_HD constexpr Plan plan_for(unsigned rows, unsigned top_k, unsigned experts, unsigned tile) {
     const unsigned assignments = rows * top_k;

@@ -839,6 +839,39 @@ void narrow() {
             check(ok, "Inkling R8 gate-up / down: r16 when narrow, decode body when off", id, nvfp4);
         }
     }
+    // Routed-mean window: a bound of <= 64 rows at a mean of 1..16 is narrow; the form follows K and the wave count.
+    ok = true;
+    for (const auto mode : {tall::NarrowMode::off, tall::NarrowMode::narrow})
+        for (unsigned rows = 0; rows <= 300U; ++rows)
+            for (unsigned mean = 0; mean <= 20U; ++mean)
+                ok = ok && tall::narrow_takes(mode, rows, mean) ==
+                               (mode != tall::NarrowMode::off && rows >= 1U &&
+                                (rows <= 16U || (rows <= 64U && mean >= 1U && mean <= 16U)));
+    ok = ok && tall::select_narrow() == tall::FormId::r16_k64_s8 && tall::select_narrow(2304U, true) == tall::FormId::r16_k64_s8 &&
+         tall::select_narrow(1152U, false) == tall::FormId::r16_k64_s8 && tall::select_narrow(1152U, true) == tall::FormId::r16_k32_s6 &&
+         tall::select_narrow(0U, true) == tall::FormId::r16_k64_s8 && !tall::multi_wave(8U, 2304U, 188U) &&
+         tall::multi_wave(55U, 2304U, 188U) && !tall::multi_wave(55U, 2304U, 0U);
+    check(ok, "narrow policy: routed-mean window, form by K and waves", id, true);
+    {
+        // T=64 shape (64 tokens, 128 experts, top-8: bound 64, mean 4, 126 descriptors) on a 188-SM device.
+        view::Args t64 = args;
+        t64.max_tile_rows = 64U;
+        t64.mean_tile_rows = 4U;
+        t64.count = 126U;
+        for (const unsigned inputs : {2304U, 1152U}) {
+            t64.inputs = inputs;
+            const auto on = mma::microscaled::choose_projection(t64, true, budget, tall::NarrowMode::narrow, 188U);
+            const auto want = inputs == 1152U ? tall::FormId::r16_k32_s6 : tall::FormId::r16_k64_s8;
+            ok = on.kind == mma::microscaled::ProjectionKind::tall && on.tall_id == want && on.geometry.blocks[1] == 4U &&
+                 on.geometry.blocks[2] == 126U && mma::microscaled::needs_tall_budget(t64, tall::NarrowMode::narrow);
+            check(ok, "T=64 routed mean 4: 16-row form, 4 row slices", want, true);
+        }
+        t64.mean_tile_rows = 17U;  // mean above the window: the 64-row panel as before
+        t64.inputs = 2304U;
+        ok = mma::microscaled::choose_projection(t64, true, budget, tall::NarrowMode::narrow, 188U).tall_id ==
+             tall::FormId::r64_k64_s4;
+        check(ok, "mean 17: the 64-row panel", tall::FormId::r64_k64_s4, true);
+    }
     // Rows above 16 keep the incumbent selection; an explicit staged schedule or no shared budget keeps the decode body.
     args.inputs = 2304U;
     args.max_tile_rows = 17U;

@@ -366,17 +366,18 @@ struct ProjectionChoice {
 constexpr bool needs_tall_budget(const view::Args& args, tall::NarrowMode narrow = tall::NarrowMode::off) {
     return args.schedule == view::Schedule::tall || (args.schedule == view::Schedule::automatic &&
         (args.max_tile_rows > kRowsPerTile || output_tile(args.outputs, args.max_tile_rows) == kTileOutputs ||
-         tall::narrow_takes(narrow, args.max_tile_rows)));
+         tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows)));
 }
 
-// Narrow policy (tall::NarrowMode; bits unchanged in every mode): an automatic launch whose tiles hold 1 .. 16 rows takes the
-// 16-row tall form where it fits, else the decode body as before.
+// Narrow policy (tall::NarrowMode; bits unchanged in every mode): an automatic launch whose tiles hold 1 .. 16 rows, or whose
+// panel holds at most 64 rows at a routed mean of 1 .. 16 rows (tall::narrow_takes), takes a 16-row tall form where it fits
+// (tall::select_narrow by K and wave count; sms = the device's SM count, 0 = unknown), else the decode body as before.
 template<class SharedBudget>
 inline ProjectionChoice choose_projection(const view::Args& args, bool nvfp4, SharedBudget shared_budget,
-                                          tall::NarrowMode narrow = tall::NarrowMode::off) {
-    if (args.schedule == view::Schedule::automatic && tall::narrow_takes(narrow, args.max_tile_rows)) {
+                                          tall::NarrowMode narrow = tall::NarrowMode::off, unsigned sms = 0U) {
+    if (args.schedule == view::Schedule::automatic && tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows)) {
         tall::FormId id{};
-        if (tall::resolve_narrow(args, nvfp4, shared_budget(), id))
+        if (tall::resolve_narrow(args, nvfp4, shared_budget(), id, sms))
             return {ProjectionKind::tall, tall_projection_launch(args, nvfp4, id), id};
     }
     const bool tile = output_tile(args.outputs, args.max_tile_rows) == kTileOutputs;
@@ -850,6 +851,7 @@ inline cudaError_t query_shared_budget(int& bytes) {
 struct SharedBudget {
     launch_smem::Context context;
     int bytes = 0;
+    int sms = 0;  // SM count of the current device (narrow form choice, tall::multi_wave); 0 = unknown
 
     // The projected shapes use the same device limit in every model visit.
     void load() {
@@ -860,6 +862,12 @@ struct SharedBudget {
             context.reset();
             bytes = 0;
         }
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            sms = 0;
+        }
     }
 };
 
@@ -869,6 +877,8 @@ struct ProjectionPlanKey {
     view::Schedule schedule;
     bool nvfp4;
     tall::NarrowMode narrow;
+    bool narrow_takes;  // the narrow policy takes the launch (row bound and routed mean)
+    bool multi_wave;    // the narrow form choice (tall::multi_wave of the descriptor count)
 
     bool operator==(const ProjectionPlanKey&) const = default;
 };
@@ -877,9 +887,10 @@ struct ProjectionPlanKey {
 // The live descriptor bound is a launch parameter, independent of the form.
 inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, SharedBudget budget,
                                            tall::NarrowMode narrow = tall::NarrowMode::off) {
+    const unsigned sms = budget.sms > 0 ? static_cast<unsigned>(budget.sms) : 0U;
     const auto resolve = [&] {
         return choose_projection(args, nvfp4, [&] { return budget.bytes > 0 ? static_cast<std::size_t>(budget.bytes) : 0U; },
-                                 narrow);
+                                 narrow, sms);
     };
     if (!budget.context || budget.bytes <= 0) return resolve();
     struct Entry {
@@ -888,7 +899,9 @@ inline ProjectionChoice resolve_projection(const view::Args& args, bool nvfp4, S
     };
     thread_local std::array<Entry, 8U> plans{};
     thread_local std::size_t next = 0;
-    const ProjectionPlanKey key{budget.context, args.inputs, args.outputs, args.max_tile_rows, args.schedule, nvfp4, narrow};
+    const ProjectionPlanKey key{budget.context, args.inputs, args.outputs, args.max_tile_rows, args.schedule, nvfp4, narrow,
+                                tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows),
+                                tall::multi_wave(args.count, args.outputs, sms)};
     for (const auto& entry : plans) {
         if (entry.key == key) {
             auto choice = entry.choice;
@@ -981,26 +994,31 @@ inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args&
 inline tall::NarrowMode narrow_mode() {
     static const tall::NarrowMode mode = [] {
         const auto m = tall::narrow_mode(envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, tall::kNarrowDefault));
-        // form = the narrow form, twin = the k32 form a launch takes where it does not fit (MXFP8, K % 64); the bind
-        // receipt below names the form that actually ran.
-        std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s twin=%s rows<=%u pdl=%s bits=incumbent" "\n",
-                     tall::narrow_name(m), tall::name(tall::select_narrow(tall::kNarrowRows)),
-                     tall::name(tall::shallow_twin(tall::select_narrow(tall::kNarrowRows))), tall::kNarrowRows,
-                     tall::tall_pdl(m) ? "tall-projections" : "off");
+        // form = the narrow form, short_k = the form of a multi-wave launch with K <= kNarrowShallowK, twin = the k32 form
+        // a launch takes where the deep form does not fit (MXFP8, K % 64); the bind receipt below names each form that ran.
+        std::fprintf(stderr, "strix-moe-narrow/v1 mode=%s form=%s short_k=%s@K<=%u twin=%s rows<=%u mean<=%u@rows<=%u pdl=%s "
+                     "bits=incumbent" "\n",
+                     tall::narrow_name(m), tall::name(tall::select_narrow()),
+                     tall::name(tall::select_narrow(tall::kNarrowShallowK, true)), tall::kNarrowShallowK,
+                     tall::name(tall::shallow_twin(tall::select_narrow())), tall::kNarrowRows, tall::kNarrowRows,
+                     tall::kNarrowMeanBound, tall::tall_pdl(m) ? "tall-projections" : "off");
         return m;
     }();
     return mode;
 }
 
 // Receipt of the real narrow bind (the policy line above prints on the first launch of any shape, prefill included): the
-// first launch the policy takes (tiles of 1 .. kNarrowRows rows) prints its row bound, shape and resolved form once
-// ("decode" = the form did not fit the device's shared budget and the incumbent body ran).
+// first launch the policy takes per resolved form (or the decode body) prints its row bound, routed mean, shape and form
+// once ("decode" = the form did not fit the device's shared budget and the incumbent body ran).
 inline void narrow_bind_receipt(const view::Args& args, bool nvfp4, tall::NarrowMode narrow, const ProjectionChoice& choice) {
-    if (args.schedule != view::Schedule::automatic || !tall::narrow_takes(narrow, args.max_tile_rows)) return;
-    static std::atomic<bool> printed{false};
-    if (printed.exchange(true, std::memory_order_relaxed)) return;
-    std::fprintf(stderr, "strix-moe-narrow-bind/v1 rows<=%u format=%s K=%u N=%u experts=%u form=%s smem=%u" "\n",
-                 args.max_tile_rows, nvfp4 ? "nvfp4" : "mxfp8", args.inputs, args.outputs, args.count,
+    if (args.schedule != view::Schedule::automatic ||
+        !tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows))
+        return;
+    static std::atomic<unsigned> printed{0U};
+    const unsigned bit = choice.kind == ProjectionKind::tall ? 1U << (static_cast<unsigned>(choice.tall_id) % 31U) : 1U << 31U;
+    if (printed.fetch_or(bit, std::memory_order_relaxed) & bit) return;
+    std::fprintf(stderr, "strix-moe-narrow-bind/v1 rows<=%u mean=%u format=%s K=%u N=%u experts=%u form=%s smem=%u" "\n",
+                 args.max_tile_rows, args.mean_tile_rows, nvfp4 ? "nvfp4" : "mxfp8", args.inputs, args.outputs, args.count,
                  choice.kind == ProjectionKind::tall ? tall::name(choice.tall_id) : "decode", choice.geometry.shared_bytes);
 }
 

@@ -386,11 +386,35 @@ STRIX_TALL_HD constexpr const char* narrow_name(NarrowMode mode) {
     return mode == NarrowMode::narrow ? "narrow" : mode == NarrowMode::narrow_pdl ? "narrow+pdl" : "off";
 }
 STRIX_TALL_HD constexpr bool tall_pdl(NarrowMode mode) { return mode == NarrowMode::narrow_pdl; }
-// Whether a launch with this host row bound is narrow: a known bound of 1 .. kNarrowRows rows (0 = unknown: never narrow).
-STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_rows) {
-    return mode != NarrowMode::off && max_tile_rows != 0U && max_tile_rows <= kNarrowRows;
+// Routed-mean window of the narrow policy: a launch whose host row bound is at most kNarrowMeanBound (the 64-row plan
+// panel) but whose mean live rows per expert (ceil(assignments / experts)) is 1 .. kNarrowRows also takes the 16-row
+// form; its CTAs cover the panel as row slices (row_slices; a slice past a tile's live rows exits), so every live row is
+// stored with the incumbent bits. No-model bench (TICKET3, NVFP4 shift, 128 experts, top-8): T=64 (bound 64, mean 4)
+// gate-up r16.k64.s8 0.554 ms vs the r64.k64.s4 panel 0.636, down r16.k32.s6 0.267 vs 0.284; T=8 (mean 1) 0.268 vs
+// 0.293, 0.114 vs 0.129. A 64-row panel at mean 4 stages and multiplies 16x the live rows and holds 2 code slots in
+// flight per SM; the 16-row forms hold 5 or 6.
+inline constexpr unsigned kNarrowMeanBound = 64U;
+// Whether a launch is narrow: a known host row bound of 1 .. kNarrowRows rows, or a bound of at most kNarrowMeanBound
+// with a known mean of 1 .. kNarrowRows (0 = unknown: never narrow).
+STRIX_TALL_HD constexpr bool narrow_takes(NarrowMode mode, unsigned max_tile_rows, unsigned mean_tile_rows = 0U) {
+    if (mode == NarrowMode::off || max_tile_rows == 0U) return false;
+    return max_tile_rows <= kNarrowRows ||
+           (max_tile_rows <= kNarrowMeanBound && mean_tile_rows != 0U && mean_tile_rows <= kNarrowRows);
 }
-STRIX_TALL_HD constexpr FormId select_narrow(unsigned) { return FormId::r16_k64_s8; }
+// Narrow form (bit-neutral choice, every form stores the incumbent bits). r16_k64_s8 keeps 6 code stages in flight at one
+// CTA per SM; r16_k32_s6 keeps 5 half-size stages at two CTAs per SM. With K <= kNarrowShallowK a deep CTA spends 7 of its
+// <= 18 stages filling the ring, which a second resident CTA hides only when the grid has more CTAs than SMs (several
+// waves). TICKET3 pairs (deep vs shallow, ms): T=1 down (144 CTAs, one wave) 0.030 vs 0.042; T=8 down 0.130 vs 0.114;
+// T=64 down 0.289 vs 0.267; gate-up (K 2304) deep at T=1/8/64 0.047/0.268/0.554 vs 0.076/0.278/0.629.
+inline constexpr unsigned kNarrowShallowK = 1152U;
+STRIX_TALL_HD constexpr FormId select_narrow(unsigned inputs = 0U, bool multi_wave = false) {
+    return multi_wave && inputs != 0U && inputs <= kNarrowShallowK ? FormId::r16_k32_s6 : FormId::r16_k64_s8;
+}
+// Whether a launch of `tiles` descriptors with `outputs` outputs has more CTAs per row slice than the device has SMs
+// (sms 0 = unknown: false).
+STRIX_TALL_HD constexpr bool multi_wave(unsigned tiles, unsigned outputs, unsigned sms) {
+    return sms != 0U && std::uint64_t{tiles} * (outputs / kOutputs) > sms;
+}
 // Process default of the narrow policy (measured: C1 decode +10.5 %, C8 tie, EXACT ids equal in every cell):
 // narrow, the env value 0 turns it off. One value for the CUDA launcher and the host fixture.
 inline constexpr int kNarrowDefault = 1;
@@ -428,8 +452,10 @@ inline bool resolve(const grouped_microscaled::Args& args, bool nvfp4, std::size
     return false;
 }
 // Narrow launches: the narrow form, then its shallow twin; false when neither fits (the backend's decode body runs).
-inline bool resolve_narrow(const grouped_microscaled::Args& args, bool nvfp4, std::size_t shared_budget, FormId& out) {
-    const FormId id = select_narrow(args.max_tile_rows);
+// sms: the device's SM count (0 = unknown: the deep form).
+inline bool resolve_narrow(const grouped_microscaled::Args& args, bool nvfp4, std::size_t shared_budget, FormId& out,
+                           unsigned sms = 0U) {
+    const FormId id = select_narrow(args.inputs, multi_wave(args.count, args.outputs, sms));
     if (fits(args, id, nvfp4, shared_budget)) { out = id; return true; }
     const FormId twin = shallow_twin(id);
     if (twin != id && fits(args, twin, nvfp4, shared_budget)) { out = twin; return true; }

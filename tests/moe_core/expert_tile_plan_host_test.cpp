@@ -2,9 +2,11 @@
 // Docs: wave4/merge/moeport-SPEC.md
 
 #include "moe_core/expert_tile_plan.hpp"
+#include "moe_core/expert_small_m.hpp"
 
 #include <cstdio>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace etp = strix::moe_core::expert_tile_plan;
@@ -100,6 +102,27 @@ int main() {
     static_assert(etp::tile_rows(1u) == 16u && etp::tile_rows(16u) == 16u && etp::tile_rows(17u) == 64u &&
                       etp::tile_rows(64u) == 64u && etp::tile_rows(65u) == 128u,
                   "tile table");
+    static_assert(etp::routed_tile_rows(64u, 8u, 128u) == 16u && etp::routed_tile_rows(1u, 8u, 128u) == 16u &&
+                      etp::routed_tile_rows(64u, 2u, 4u) == 64u && etp::routed_tile_rows(32u, 2u, 4u) == 16u &&
+                      etp::routed_tile_rows(200u, 8u, 16u) == 128u,
+                  "routed tile: 16 rows at a routed mean <= 16, else the bound table");
+    // The small-M reservation covers every launch of up to max_rows rows (a shorter launch may take more 16-row tiles).
+    namespace sm = strix::moe_core::expert_small_m;
+    for (const auto& [k, e] :
+         {std::pair{8u, 128u}, std::pair{2u, 4u}, std::pair{8u, 32u}, std::pair{4u, 16u}, std::pair{1u, 1u}}) {
+        for (unsigned max_rows = 1u; max_rows <= 64u; ++max_rows) {
+            const auto reserved = sm::bytes(max_rows, k, e, 2304u, 1152u);
+            for (unsigned r = 1u; r <= max_rows; ++r) {
+                ++cases;
+                if (sm::layout(r, k, e, 2304u, 1152u).bytes > reserved) {
+                    if (failures < 8)
+                        std::printf("FAIL small-m reservation top_k=%u experts=%u max=%u rows=%u\n", k, e,
+                                    max_rows, r);
+                    ++failures;
+                }
+            }
+        }
+    }
     std::printf("expert_tile_plan: %d cases, %d failures\n", cases, failures);
     return failures == 0 ? 0 : 1;
 }

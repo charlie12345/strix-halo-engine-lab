@@ -249,7 +249,8 @@ constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemor
 // R1 grouped projection grid: the incumbent decode body (32 outputs, 128 threads), or the 16-row tall form when the
 // narrow policy takes the launch and the form fits (catalog bind() resolves like grouped_mma::launch).
 exec::Grid r1_projection_grid(const grouped_view::Args& args, bool nvfp4) {
-    if (args.schedule == grouped_view::Schedule::automatic && tall::narrow_takes(fixture_narrow(), args.max_tile_rows)) {
+    if (args.schedule == grouped_view::Schedule::automatic &&
+        tall::narrow_takes(fixture_narrow(), args.max_tile_rows, args.mean_tile_rows)) {
         tall::FormId id{};
         if (tall::resolve_narrow(args, nvfp4, kSm120OptinShared, id)) {
             const auto f = tall::form(id);

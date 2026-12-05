@@ -629,9 +629,12 @@ inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedul
         unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
         lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
     using namespace grouped_microscaled;
-    if (caps.hip_fp16 && rows != 0U && (prefill || rows <= kPretileDecodeRows) &&
-        format == weight::microscaled::MatrixFormat::nvfp4) {
-        const auto candidate = pretile_schedule(rows, prefill);
+    // FP16 serves every height. A row's FP16 bits do not depend on the pass height (each schedule runs the same
+    // K16 chain), but FP16 and BF16 differ, so a height cliff made a row's bits depend on which rows shared its
+    // pass: a served verify pass is lanes x (1 + depth) plus admitted rows, which crosses 64 with request timing.
+    // Decode passes above kPretileDecodeRows take the prefill geometry, which pretile_tile_capacity provisions.
+    if (caps.hip_fp16 && rows != 0U && format == weight::microscaled::MatrixFormat::nvfp4) {
+        const auto candidate = pretile_schedule(rows, prefill || rows > kPretileDecodeRows);
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
         if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);

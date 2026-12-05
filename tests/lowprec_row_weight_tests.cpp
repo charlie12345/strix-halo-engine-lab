@@ -227,6 +227,37 @@ void tensor_projection_capabilities() {
             lp::tensor_projection_splits(2304, 1152, 20, 128) == 4U, "long head and narrow split-K shapes");
 }
 
+// A split-free tiled W6 image takes up to kTensorW6TiledMaxRows rows in one launch (an 80-row served round is one
+// launch, not 64 + 16); any image with a split K at some height, any untiled image and the A8 formats keep the shared
+// chunk, and the workspace bound still caps the staged rows.
+void tiled_w6_chunk_rows() {
+    using enum lp::TensorSchedule;
+    using lp::TensorActivation;
+    constexpr auto bf16 = TensorActivation::bf16;
+    static_assert(lp::kTensorW6TiledMaxRows == 128U && lp::kTensorW6TiledMaxRows % lp::kTensorW6HipTile == 0U);
+    require(lp::tensor_projection_image_chunk_rows(bf16, true, w6_tiled_attention, 3072U, 8U, false) == 128U &&
+            lp::tensor_projection_image_chunk_rows(bf16, true, w6_tiled_attention, 2304U, 8U, true) == 128U,
+            "tiled W6 without split K takes 128 rows");
+    require(lp::tensor_projection_image_chunk_rows(bf16, false, w6_tiled_attention, 3072U, 8U, false) == 64U &&
+            lp::tensor_projection_image_chunk_rows(bf16, true, w6_draft_split_k4, 3072U, 8U, false) == 64U &&
+            lp::tensor_projection_image_chunk_rows(bf16, true, w6_attention_output, 3072U, 8U, false) == 64U &&
+            lp::tensor_projection_image_chunk_rows(bf16, true, incumbent, 3072U, 8U, false) == 64U &&
+            lp::tensor_projection_image_chunk_rows(TensorActivation::int8_row, true, w6_tiled_attention, 3072U, 8U,
+                                                   false) == lp::kTensorW8A8MaxRows,
+            "split K at some height, untiled or A8: shared chunk");
+    // Split-free at every height (K not a multiple of 128): the output schedule may take the tall chunk too.
+    require(lp::tensor_projection_image_chunk_rows(bf16, true, w6_attention_output, 1184U, 8U, false) == 128U &&
+            lp::tensor_projection_image_chunk_rows(bf16, true, incumbent, 3072U, 1U, false) == 128U,
+            "split-free schedules take the tall chunk");
+    namespace rp = lp::resident_projection;
+    rp::WorkspaceShape shape;
+    shape.activations = std::size_t{128U} * 3072U;
+    require(shape.chunk_rows(bf16, 3072U) == 64U && shape.chunk_rows(bf16, 3072U, 128U) == 128U &&
+            shape.chunk_rows(bf16, 3072U, 200U) == 128U, "image chunk bounded by the staged rows");
+    shape.activations = std::size_t{64U} * 3072U;
+    require(shape.chunk_rows(bf16, 3072U, 128U) == 64U, "64-row workspace keeps 64-row launches");
+}
+
 void cuda_head_width_bands() {
     using enum lp::CudaRowWeightRoute;
     using enum lp::CudaRowWeightRole;
@@ -455,6 +486,7 @@ int main() try {
     stage_large_image();
     plans_and_resolution();
     tensor_projection_capabilities();
+    tiled_w6_chunk_rows();
     cuda_head_width_bands();
     cuda_attention_projection_phases();
     cuda_head_all_rows_switch();

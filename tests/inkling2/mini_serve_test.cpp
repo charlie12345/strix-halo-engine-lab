@@ -1,3 +1,4 @@
+#include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
@@ -2538,7 +2539,37 @@ void preset_gate_band() {
     require(own_cell.value == "sp4t-attn-gate" && !own.require_decode_pack, "an explicit gate arm keeps its own admission");
 }
 
+// Every preset member's prerequisites are bound too: the turbo-wide image (all members, as the option stage binds
+// them) goes through the real profile resolution and the resident tensor-weight admission of the command line and the
+// server (resolve_mini_profile + mini_tensor_weights), which refuse a member whose prerequisite lever is missing
+// (e.g. W6 register-B without the tiled W6 attention). Generic: no member list is repeated here.
+void preset_members_admitted() {
+    std::optional<strix::profile::Name> tier;
+    strix::profile::Lookup env = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_SERVE_PRESET" ? "turbo-wide" : nullptr;
+    };
+    (void)mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, env,
+                                               [](const char*, const char*) { return true; });
+    require(tier == strix::profile::Name::turbo, "turbo-wide binds TURBO");
+    for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
+        const char* v = strix::profile::environment(env, std::string(member.env).c_str());
+        require(v != nullptr && std::string_view(v) == member.value, "every member is in the bound lookup");
+    }
+    mini::MiniWeightOptions options;
+    options.tier.profile = tier;
+    options.tier.backend = "hip";
+    options.tier.env = env;
+    try {
+        const auto resolution = mini::resolve_mini_profile(options, true);
+        (void)mini::mini_tensor_weights(resolution, true);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "turbo-wide member refused: " << error.what() << '\n';
+        require(false, "every turbo-wide member's prerequisites are bound (resolution + tensor weights admit the set)");
+    }
+}
+
 int main(int argc, char** argv) try {
+    preset_members_admitted();
     preset_gate_band();
     test_resident_screen_identity();
     test_packed_head_role_arbitration();

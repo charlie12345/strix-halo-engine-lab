@@ -36,12 +36,14 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 20> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 21> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
     {"draft-w6-split-k", "STRIX_INK_W6_DRAFT_SPLIT_K4", "1"},
     {"w6-tiled-split-k", "STRIX_HIP_Q6P32_TILED", "1"},
+    // Register-B reads the tiled W6 attention images (profile/tensor_w6.hpp refuses it without them).
+    {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "1"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "1"},
     {"draft-topk-onepass", "STRIX_DFLASH_TOPK_ONEPASS", "1"},
     // Drafter attention: split-KV window block attention (shared drafter lever; HIP TURBO only).

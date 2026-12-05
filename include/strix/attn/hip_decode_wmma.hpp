@@ -38,6 +38,14 @@ struct HipDecodeWmma {
         return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests};
     }
 
+    // The step's live request count, stamped by the shared step binder of any engine that resolves this route
+    // (resolve_hip_decode_wmma): one call per step, before the attention launches of that step.
+    [[nodiscard]] constexpr HipDecodeWmma for_step(unsigned requests) const {
+        auto result = *this;
+        result.live_requests = requests;
+        return result;
+    }
+
     [[nodiscard]] constexpr const char* active_identity() const {
         // The batch split planner runs on the non-WMMA lane launches: its fill shows in the identity there.
         return enabled ? (row_schedule ? row_identity : identity) : split_fill_cus != 0U ? "off+split-fill" : "off";

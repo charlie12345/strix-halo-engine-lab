@@ -88,14 +88,15 @@
         // no packed WMMA decode (its crossover and panels follow the neighbouring rows). The shared-KV and paged cohort
         // launchers run that same packed kernel, so they stay bound while packed decode is on (the default).
         const bool fixed_packed = fixed_chunk == 0U || dense::packed_hip_decode_attention_enabled();
-        const auto attention_wmma = [&] {
-            auto bound = fixed_chunk != 0U
-                ? decltype(hip_attention_wmma_.for_decode(false, false)){}
-                : hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill, cohort && cohort->independent_queries);
-            // One live request per visit group: the sequence-route split planner binds only for a single request.
-            bound.live_requests = static_cast<unsigned>(visits.size());
-            return bound;
-        }();
+        // One live request per visit group: the sequence-route split planner binds only for a single request.
+        // Prompt chunks: the planner's sequence route admits at most kKeySplitMaxRows (16) rows, the same bound below
+        // which a chunk takes the decode policy (mini_hip_prefill_rows); a prompt chunk of 1..16 rows of one request
+        // (a remainder) therefore takes the fill in FAST/TURBO, longer chunks keep the prefill policy and never see
+        // it. A change of kKeySplitMaxRows moves both bounds together.
+        const auto attention_wmma = (fixed_chunk != 0U
+            ? decltype(hip_attention_wmma_.for_decode(false, false)){}
+            : hip_attention_wmma_.for_decode(chunk_kind_ != MiniAppendKind::prefill, cohort && cohort->independent_queries))
+            .for_step(static_cast<unsigned>(visits.size()));
         const auto& front_kv = visits.front().state.kv;
         const bool cohort_capture = programs_.cohort_capturing();
         const bool paged_bf16 = front_kv.pages && front_kv.form == kv::Form::bf16;

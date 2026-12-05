@@ -89,7 +89,7 @@
 {"include/strix/session/kv_page_plan.hpp", 0xe10cac12e436c6e1ULL},
 {"include/strix/session/kv_pages.hpp", 0x89f84970e7f03a77ULL},
 {"include/strix/session/kv_precision.hpp", 0x7e6b5259425c0a28ULL},
-{"include/strix/session/kv_row_append.hpp", 0xd6583462a3256e13ULL},
+{"include/strix/session/kv_row_append.hpp", 0x8aa7df3ab733a9d9ULL},
 {"include/strix/session/kv_row_codec.hpp", 0x3d426674d87994d6ULL},
 {"include/strix/session/mark_plan.hpp", 0x63d75c627ff466c0ULL},
 {"include/strix/session/paired_disk_quota.hpp", 0xb21adf7b35b54318ULL},

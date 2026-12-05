@@ -4742,6 +4742,12 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-session-lag-ring-tests)
     add_test(NAME strix-session-lag-ring-tests COMMAND strix-session-lag-ring-tests)
 
+    add_executable(strix-session-device-commit-tests tests/session_device_commit_tests.cpp)
+    target_link_libraries(strix-session-device-commit-tests PRIVATE strix_core)
+    target_include_directories(strix-session-device-commit-tests PRIVATE src)
+    strix_target_warnings(strix-session-device-commit-tests)
+    add_test(NAME strix-session-device-commit-tests COMMAND strix-session-device-commit-tests)
+
     add_executable(strix-session-state-memory-tests tests/session_state_memory_tests.cpp)
     target_link_libraries(strix-session-state-memory-tests PRIVATE strix_core)
     strix_target_warnings(strix-session-state-memory-tests)

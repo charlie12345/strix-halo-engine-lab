@@ -1675,12 +1675,11 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     if (!capabilities.a8_runtime)
         return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
             "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
-    if (content != validated_model_content_identity)
+    if (content != validated_model_content_identity && !capability_prompt_resolved(o))
         return notice("route not admitted: model content identity " + std::string(content.empty() ? "<unavailable>" : content) +
             " does not match validated identity " + std::string(validated_model_content_identity) +
             "; explicit tiled configuration required");
     if (!capabilities.target_qualified ||
-    if ((content != validated_model_content_identity && !capability_prompt_resolved(o)) || !capabilities.target_qualified ||
         (numerical_profile_pair(o).fast_components & kFastPrefillDense8) ||
         o.rotary.mode() != RotaryMode::native || o.prompt_lookup || o.known_prefix_rows_explicit ||
         o.teacher_forced_score || o.execution.mode != DecodeExecutionMode::eager ||

@@ -4308,14 +4308,12 @@ inline Options parse_options(
         if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
         options.moe_wave_pair_request = v == "1";
     }
-    options.lever_capability = qwen_lever::parse_switch(std::getenv("STRIX_QWEN_LEVER_CAPABILITY"));
-    options.prompt_capability = qwen_lever::parse_prompt_switch(std::getenv("STRIX_QWEN_PROMPT_CAPABILITY"));
-    options.lever_ext = qwen_lever::parse_extensions(std::getenv("STRIX_QWEN_LEVER_EXT"));
+    options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
     // The drafter bundle runs only on the automatic tiled prompt route (its verify window is that route's window): a
     // bound native bundle turns the capability prompt route on unless STRIX_QWEN_PROMPT_CAPABILITY says otherwise. The
     // resolver still admits it only for a contract whose rows families qualify (capability_prompt_candidate).
     {
-        const char* prompt_switch = std::getenv("STRIX_QWEN_PROMPT_CAPABILITY");
+        const char* prompt_switch = strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY");
         options.prompt_capability = prompt_switch && *prompt_switch ? qwen_lever::parse_prompt_switch(prompt_switch)
                                                                     : options.mtp_native_bundle;
     }

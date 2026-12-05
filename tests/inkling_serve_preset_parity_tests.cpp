@@ -118,6 +118,20 @@ std::string source(const char* rel) {
 int main() {
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
+    // TURBO adds the W6 register-B member; FAST does not; an explicit value wins.
+    for (const auto tier : {profile::Name::fast, profile::Name::turbo}) {
+        Env explicit_off = base_on;
+        explicit_off["STRIX_INK_W6_REGISTER_B"] = "0";
+        for (const Env* env : {&base_on, &explicit_off}) {
+            profile::Lookup lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(tier, lookup, &receipt));
+            const char* v = profile::environment(lookup, "STRIX_INK_W6_REGISTER_B");
+            const bool want_on = tier == profile::Name::turbo && env == &base_on;
+            check(want_on ? (v && std::string_view(v) == "1") : (!v || std::string_view(v) != "1"),
+                  "preset W6 register-B member follows the tier");
+        }
+    }
     Env base_override = base_on;
     base_override["STRIX_INK_TENSOR_HEAD"] = "0";
     base_override["STRIX_INK_TENSOR_DRAFT"] = "0";

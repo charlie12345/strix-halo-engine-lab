@@ -256,6 +256,8 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
 }  // namespace kernel
 
 // Per projection state of the lever: the tiled image it reads and its ticket counters (no weight copy).
+// Single-stream invariant: the tickets here and the partials of the Workspace are not shared safely between streams;
+// one Image (and its Binding) is run by one stream at a time.
 class Binding {
 public:
     [[nodiscard]] static std::unique_ptr<Binding> bind(const std::uint8_t* tiled, unsigned outputs, unsigned inputs,

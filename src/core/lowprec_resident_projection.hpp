@@ -138,7 +138,8 @@ public:
         TensorSchedule schedule = TensorSchedule::incumbent, const std::optional<weight::Slice>& packed_w6 = std::nullopt,
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false,
-        [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off) {
+        [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off,
+        [[maybe_unused]] bool w6_register_b = false) {
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool w6_register_b = false) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
@@ -277,6 +278,11 @@ public:
     [[nodiscard]] unsigned outputs() const noexcept { return outputs_; }
     [[nodiscard]] TensorWeight format() const noexcept { return format_; }
     [[nodiscard]] std::size_t bytes() const noexcept { return storage_bytes_; }
+#if defined(__HIPCC__)
+    [[nodiscard]] bool register_b_bound() const noexcept { return register_b_ != nullptr; }
+#else
+    [[nodiscard]] static constexpr bool register_b_bound() noexcept { return false; }
+#endif
     [[nodiscard]] unsigned splits(unsigned rows = 1U) const noexcept {
         return tensor_projection_live_splits(schedule_, rows, inputs_, splits_, attention_candidate_);
     }
@@ -493,7 +499,7 @@ public:
                     outputs[i] = projections[i].output + std::size_t{first + base} * projections[i].outputs;
                 if (const auto status = register_b_launch(bound, input + std::size_t{base} * first_image.inputs_, live,
                         std::span<float* const>(outputs.data(), count), std::span<const unsigned>(pitches.data(), count),
-                        epilogue, 0.0F, work, stream); status != success)
+                        epilogue, 0.0F, work, stream); status != success)  // softcap 0: project_group refuses bf16_softcap
                     return status;
                 base += live;
             }

@@ -422,8 +422,7 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
 }};
 
-inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
-inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
+inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
     {kMiniMoeW4a4, "STRIX_INK_MOE_W4A4", "", {"", "r2", "", ""}, "0", profile::Kind::bit_changing,
      {false, true, false, true}, {false, true, false, true}, "r2", "0",
      "FAST r2 (CUDA sm_120, prompt prefill) in the regimes of its sealed promotion band (kMiniLadder); elsewhere the tier "
@@ -660,6 +659,12 @@ inline constexpr std::array<profile::switch_set::Member, 7> kMiniServePresetMemb
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
+// TURBO members of the same set (bound only under --profile turbo): W6 register-B K64 decode projection.
+inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboMembers{{
+    {"STRIX_INK_W6_REGISTER_B", "1"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
+                                                                kMiniServePresetTurboMembers};
 
 // A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
 // switch the tree defines (serve::kServeSwitches).
@@ -680,6 +685,8 @@ inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
     env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
+    if (on && requested_tier == profile::Name::turbo)
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present, receipt);
     return on;
 }
 

@@ -608,7 +608,7 @@ void test_wide_grouped_decode() {
 
 void test_row() {
     require(mini::kMiniProfile.table.size() == mini::kMiniLevers.size(), "Inkling lever table bound to the engine");
-    require(mini::kMiniProfile.table.size() == 47U, "Inkling profile includes the W6 draft head, the HIP FP16 trial and the CUDA W6 post-scale row");
+    require(mini::kMiniProfile.table.size() == 48U, "Inkling profile rows incl. CUDA W6 post-scale and register-B W6");
     require(mini::kMiniLevers[10].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
     require(mini::kMiniLevers[11].name == strix::spec::kBlockDraftLever.name &&
                 mini::kMiniLevers[12].name == strix::weight::kAttentionHeadSP4Lever.name &&
@@ -616,14 +616,6 @@ void test_row() {
                 mini::kMiniLevers[14].name == strix::weight::kAttentionHeadSP2Lever.name &&
                 mini::kMiniLevers[15].name == strix::weight::kLowBitFoldedScaleLever.name &&
                 mini::kMiniLevers[16].name == strix::weight::kLowBitRowsSelectLever.name,
-    require(mini::kMiniProfile.table.size() == 49U, "Inkling profile: W6 draft head, HIP FP16 trial, register-B W6");
-    require(mini::kMiniLevers[11].name == mini::kMiniVisionRecipe, "image recipe sits before the block-candidate row");
-    require(mini::kMiniLevers[12].name == strix::spec::kBlockDraftLever.name &&
-                mini::kMiniLevers[13].name == strix::weight::kAttentionHeadSP4Lever.name &&
-                mini::kMiniLevers[14].name == strix::weight::kAttentionHeadSP3Lever.name &&
-                mini::kMiniLevers[15].name == strix::weight::kAttentionHeadSP2Lever.name &&
-                mini::kMiniLevers[16].name == strix::weight::kLowBitFoldedScaleLever.name &&
-                mini::kMiniLevers[17].name == strix::weight::kLowBitRowsSelectLever.name,
             "existing block row retains its slot and StrixPack and both low-bit candidates are bound");
     require(mini::kMiniLevers[17].name == strix::weight::kCudaW6PostScaleLever.name &&
                 mini::kMiniLevers[18].name == mini::kMiniLowBitHead,

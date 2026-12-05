@@ -66,6 +66,8 @@ Outcome finish(bool on, const profile::Lookup& bound, const kvp::Request& reques
     } catch (const std::invalid_argument& e) {
         o.drafter = std::string("refused: ") + e.what();
     }
+    for (const auto& m : kMiniServePresetCudaMembers)
+        if (const char* v = profile::environment(bound, m.env)) o.members[std::string(m.env)] = v;
     kvp::Request kv = request;
     o.paged = mini_preset_kv_paged(on, backend, tier, 0U, kv, false);
     o.kv_value = kv.value;
@@ -89,7 +91,7 @@ Outcome server(const Env& env, std::optional<std::string> kv, std::string_view b
     if (kv) kvp::set(request, *kv);
     std::ostringstream receipt;
     try {
-        const bool on = bind_mini_serve_preset(tier, lookup, &receipt, backend);
+        const bool on = bind_mini_serve_preset(tier, backend, lookup, &receipt);
         return finish(on, lookup, request, backend, tier, receipt);
     } catch (const std::invalid_argument&) {
         Outcome o;
@@ -106,7 +108,7 @@ Outcome cli(const Env& env, std::optional<std::string> kv, std::string_view back
     std::ostringstream receipt;
     const auto requested = tier.value_or(profile::Name::standard);
     try {
-        const bool on = bind_mini_serve_preset(requested, lookup, &receipt, backend);
+        const bool on = bind_mini_serve_preset(requested, backend, lookup, &receipt);
         return finish(on, lookup, request, backend, requested, receipt);
     } catch (const std::invalid_argument&) {
         Outcome o;
@@ -134,7 +136,7 @@ int main() {
         for (const Env* env : std::array<const Env*, 2>{&base_on, &explicit_off}) {
             profile::Lookup lookup = lookup_of(*env);
             std::ostringstream receipt;
-            static_cast<void>(bind_mini_serve_preset(tier, lookup, &receipt));
+            static_cast<void>(bind_mini_serve_preset(tier, "cuda", lookup, &receipt));
             const char* v = profile::environment(lookup, "STRIX_INK_W6_REGISTER_B");
             const bool want_on = tier == profile::Name::turbo && env == &base_on;
             check(want_on ? (v && std::string_view(v) == "1") : (!v || std::string_view(v) != "1"),
@@ -189,8 +191,16 @@ int main() {
                                              : !s.kv_value.has_value(),
                                   "kv request " + tag);
                             check(s.receipt.find("[serve-preset] wide members:") == 0, "receipt " + tag);
-                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH=1(absent)") != std::string::npos,
-                                  "serve switch absent until defined " + tag);
+                            check(s.receipt.find("STRIX_SERVE_FIXED_DEPTH=1(bound)") != std::string::npos &&
+                                      s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
+                                  "serve switches bound " + tag);
+                            check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);
+                            const bool cuda_set = s.receipt.find("[serve-preset-cuda] wide members:") != std::string::npos;
+                            check(backend == "cuda" ? cuda_set &&
+                                          s.receipt.find("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1(bound)") != std::string::npos &&
+                                          s.receipt.find("STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
+                                                    : !cuda_set,
+                                  "CUDA tensor-core MoE members " + tag);
                         }
                     }
     }
@@ -227,6 +237,14 @@ int main() {
     unsetenv("STRIX_INK_KV_PAGED");
     // A value other than the preset's is refused on both paths; "0" is off.
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
+    // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
+    check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") != nullptr &&
+              std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH")) == "1" &&
+              envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
+              std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
+              envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&
+              std::string_view(envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM")) == "w4a4",
+          "serve switches exported");
     std::cout << "inkling serve preset parity: " << cases << " cases, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

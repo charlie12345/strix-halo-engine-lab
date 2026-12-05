@@ -646,16 +646,16 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 // STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
 // profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
 // the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2), INT8 head, W8 attention, INT8 drafter, and the serve switches that
-// bind once the tree defines them (fixed served depth, wide mixed graphs, W4A4 MoE decode; strix/serve/serve_switches.hpp).
+// the tree defines (fixed served depth, wide mixed graphs; strix/serve/serve_switches.hpp, which also exports the bound
+// serve switches to the process environment). CUDA members below: tensor-core MoE at every width.
 // Absent members are listed in the receipt so a ticket sets them explicitly.
-inline constexpr std::array<profile::switch_set::Member, 7> kMiniServePresetMembers{{
+inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetMembers{{
     {"STRIX_INK_KV_PAGED", "1"},
     {"STRIX_INK_TENSOR_HEAD", "1"},
     {"STRIX_INK_TENSOR_ATTENTION", "1"},
     {"STRIX_INK_TENSOR_DRAFT", "1"},
     {"STRIX_SERVE_FIXED_DEPTH", "1"},
     {"STRIX_SERVE_WIDE_MIXED_GRAPHS", "1"},
-    {"STRIX_INK_MOE_W4A4_DECODE", "1"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
@@ -674,6 +674,16 @@ inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurb
 inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_PRESET", "wide",
                                                                    "serve-preset-turbo-hip",
                                                                    kMiniServePresetTurboHipMembers};
+// CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
+// block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
+// waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4, moe_core/
+// expert_gemm_select.hpp), so speculative rounds of 2..16 lanes leave the scalar packed path. HIP keeps its own MoE.
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
+    {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1"},
+    {"STRIX_MOE_EXPERT_GEMM", "w4a4"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
+                                                               kMiniServePresetCudaMembers};
 
 // A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
 // switch the tree defines (serve::kServeSwitches).
@@ -689,9 +699,8 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
 // set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
 // Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
 // STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
-// `backend` ("hip", "cuda"): the HIP-only TURBO members bind only for "hip".
-[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, profile::Lookup& env,
-                                                 std::ostream* receipt = nullptr, std::string_view backend = {}) {
+[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, std::string_view backend,
+                                                 profile::Lookup& env, std::ostream* receipt = nullptr) {
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
@@ -701,6 +710,10 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
     if (on && requested_tier == profile::Name::turbo && backend == "hip")
         env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
                                         receipt);
+    if (on && backend == "cuda")
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present, receipt);
+    // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
+    if (on) (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); });
     return on;
 }
 

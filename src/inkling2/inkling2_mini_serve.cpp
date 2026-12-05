@@ -160,8 +160,7 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
         kMiniDecodeStepSettings, &std::cerr);
     // STRIX_SERVE_PRESET=wide: the wide served configuration as one switch set (FAST or TURBO; explicit values win).
-    const bool serve_preset = bind_mini_serve_preset(requested_tier, out.weight_options.tier.env, &std::cerr,
-                                                     resolved.backend);
+    const bool serve_preset = bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;

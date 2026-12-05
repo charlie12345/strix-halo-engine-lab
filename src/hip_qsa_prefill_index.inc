@@ -361,6 +361,14 @@ template <unsigned Rows> struct NormGroupViews {
     std::uint64_t position[Rows];
     float2* table; // [Rows][rotary_dim / 2] (cosine, sine)
 };
+__device__ __forceinline__ float2 native_rope_coefficients(std::uint64_t position, unsigned pair, unsigned rotary_dim, float theta) {
+    const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
+    const float angle = static_cast<float>(position) * powf(theta, -exponent);
+    const float cosine = cosf(angle);
+    const float sine = sinf(angle);
+    return make_float2(cosine, sine);
+}
+
 template <unsigned Rows, bool Batch = false, class... Source>
 __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> single, std::uint32_t rotary_dim, float theta, const NormGroupViews<Rows>* groups = nullptr, Source... rotary_source) {
     const auto& views = [&]() -> const NormGroupViews<Rows>& {
@@ -372,11 +380,8 @@ __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> sin
     const auto half = rotary_dim / 2U;
     if (pair >= half) return;
     if constexpr (sizeof...(Source) == 0) {
-        const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
-        const float angle = static_cast<float>(views.position[row]) * powf(theta, -exponent);
-        const float cosine = cosf(angle);
-        const float sine = sinf(angle);
-        views.table[static_cast<std::uint64_t>(row) * half + pair] = make_float2(cosine, sine);
+        views.table[static_cast<std::uint64_t>(row) * half + pair] =
+            native_rope_coefficients(views.position[row], pair, rotary_dim, theta);
     } else {
         const float2 cs = (rotary_source.cs[views.position[row] * 32ULL + pair], ...);
         const float cosine = cs.x;

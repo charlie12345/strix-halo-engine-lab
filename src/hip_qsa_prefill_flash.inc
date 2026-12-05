@@ -530,79 +530,8 @@ __global__ __launch_bounds__(256) void trace_kernel(TraceViews<Rows> views, std:
     if (t == 0U) atomicAdd(&acc[kind], static_cast<unsigned long long>(mix64(partial[0] ^ mix64(views.position[r] * 0x100000001b3ULL ^
         (static_cast<std::uint64_t>(call) << 40U) ^ kind) ^ views.count[r])));
 }
-// STRIX_QPF2K_QSA bit 2: qsa_index::norm_rope_group_kernel with one wave per (row, head) and no workgroup barriers.
-// Lane l holds features l + 32j (j < dim / 32). The LDS tree reduction[f] += reduction[f + stride] (stride dim / 2 .. 1)
-// is, for strides >= 32, the in-lane pairs (j, j + stride / 32) and, for 16 .. 1, lane l plus lane l + stride
-// (__shfl_down): the same pairs in the same order (own + upper). mean, inv_rms, the weighted BF16 rounding and the
-// rotation (partner feature f + half or f - half, half = rotary_dim / 2 = 32 a multiple of 32: the same lane) are
-// norm_rope_group_kernel's statements. grid (ceil(waves / 8)), block 256; waves = Rows x (heads[0] + heads[1] + heads[2]).
-// The squares are rounded before the tree (production stores them to LDS): no contraction here. Every lane gets the sum.
-__device__ __forceinline__ float wave_square_sum(const float (&input)[8], unsigned J) {
-#pragma clang fp contract(off)
-    float sq[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) sq[j] = input[j] * input[j];
-    // strides head_dim / 2 .. 32 in lane
-#pragma unroll
-    for (unsigned d = 4U; d > 0U; d >>= 1U)
-        if (d < J)
-#pragma unroll
-            for (unsigned j = 0; j < d; ++j) sq[j] += sq[j + d];
-    float x = sq[0];
-#pragma unroll
-    for (unsigned d = 16U; d > 0U; d >>= 1U) x += __shfl_down(x, d, 32);
-    return __shfl(x, 0, 32);
-}
-template <SmallWeightKind Kind, unsigned Rows, bool Batch = false>
-__global__ __launch_bounds__(256) void norm_rope_wave_kernel(qsa_index::NormGroupViews<Rows> single, float epsilon, std::uint32_t rotary_dim,
-    const qsa_index::NormGroupViews<Rows>* groups = nullptr) {
-    const auto& views = [&]() -> const qsa_index::NormGroupViews<Rows>& {
-        if constexpr (Batch) return groups[blockIdx.y];
-        else return single;
-    }();
-    const unsigned lane = threadIdx.x % 32U;
-    const unsigned heads_total = views.heads[0] + views.heads[1] + views.heads[2];
-    const unsigned wave = blockIdx.x * 8U + threadIdx.x / 32U;
-    if (wave >= Rows * heads_total) return;
-    const unsigned row = wave / heads_total;
-    unsigned head = wave % heads_total;
-    unsigned s = 0;
-    while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
-    const auto head_dim = views.dim[s];
-    float* values = views.values[s][row];
-    const auto base = static_cast<std::uint64_t>(head) * views.stride[s];
-    const unsigned J = head_dim / 32U; // 1 .. 8 (head_dim a power of two, 32 .. 256; checked by the caller)
-    float input[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) input[j] = j < J ? values[base + lane + 32U * j] : 0.0F;
-    const float total = wave_square_sum(input, J);
-    const float mean = total / static_cast<float>(head_dim) + epsilon;
-    const float inv_rms = rsqrtf(mean);
-    float src[8];
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) src[j] = j < J ? round_bf16(input[j] * inv_rms * load_small_weight<Kind>(views.weights[s], lane + 32U * j)) : 0.0F;
-    const auto half = rotary_dim / 2U;
-#pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) {
-        if (j >= J) continue;
-        const unsigned feature = lane + 32U * j;
-        float result = src[j];
-        if (feature < rotary_dim) {
-            const auto pair = feature % half;
-            const float2 cs = views.table[static_cast<std::uint64_t>(row) * half + pair];
-            const float cosine = cs.x;
-            const float sine = cs.y;
-            const unsigned hj = half / 32U;
-            const auto at = [&](unsigned k) { float v = 0.0F;
-#pragma unroll
-                for (unsigned i = 0; i < 8U; ++i) if (i == k) v = src[i];
-                return v; };
-            if (feature < half) result = src[j] * cosine - at(j + hj) * sine;
-            else result = src[j] * cosine + at(j - hj) * sine;
-        }
-        values[base + feature] = round_bf16(result);
-    }
-}
+#include "attn_core/qsa_norm_rope_wave_hip.inc"
+
 // STRIX_QPF2K_QSA bit 3: qsa_index::rows_kernel (indexer q/k projections of a prefill group, BF16 weights) with RB = 16
 // rows per workgroup instead of 4, so each weight read from L2 serves 4x more rows. The rows are staged in LDS in slices
 // of 512 features (2 x 256: the chain step), one output per wave; lane l owns chains l + 32j (j < 8) of every row, each

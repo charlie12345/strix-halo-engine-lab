@@ -4,6 +4,7 @@
 #include "core/gemv_tree.hpp"
 #include "strix/hip_mtp_prime_rows.hpp"
 #include "strix/attn/kv_int8_token.hpp"
+#include "strix/attn/norm_rope_append.hpp"
 #include "strix/attn/staged_value_chain.hpp"
 #include <type_traits>
 #include "strix/env_flags.hpp"
@@ -5602,6 +5603,13 @@ bool qsa_norm_group_enabled() {
     static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_GROUP", false);
     return !qpf2k::suppressed(qpf2k::Item::norm_group) && enabled;
 }
+// Scheduling-only prefill candidate. Both launchers use the same startup setting
+// and retain the existing schedule until the device identity and timing gates pass.
+bool qsa_norm_append_enabled(const ModelContract& model) {
+    static const bool enabled = strix::envcfg::flag("STRIX_QSA_NORM_APPEND", false);
+    return enabled && model.attention_kv_storage == AttentionKvStorage::bf16 &&
+        !model.qwen_rotary_table && model.rotary_identity().descriptor().mode() == RotaryMode::native;
+}
 // Known-window rows (Rows <= 8): one norm/RoPE launch for the index-q, q and k heads and, with int8 KV storage, one
 // append launch (same values). STRIX_QSA_WINDOW_FUSED=0 restores the separate launches.
 bool qsa_window_fused_enabled() {
@@ -6255,6 +6263,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         check_hip(hipGetLastError(), "QSA known-window norm/rope launch");
     };
     bool norm_grouped = false;
+    bool norm_appended = false;
     if constexpr (Rows >= 64U) if ((subparts & 1U) && qsa_norm_group_enabled()) {
         const std::array<const TensorPair*, 3> norm_tensors{&tensors.index_q_norm, &tensors.q_norm, &tensors.k_norm};
         const std::array<float* WorkspacePointers::*, 3> norm_targets{&WorkspacePointers::index_query, &WorkspacePointers::q_gate,
@@ -6269,7 +6278,6 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
         for (unsigned s = 0; s < 3U; ++s) fits = fits && norm_tensors[s]->manifest->ggml_type == type && norm_dims[s] <= 256U && norm_dims[s] >= 2U &&
             (norm_dims[s] & (norm_dims[s] - 1U)) == 0U;
         if (fits) {
-            float2* const rope_table = qsa_group_rope_table();
             static_assert(Rows <= 1024U);
             qsa_index::NormGroupViews<Rows> norm_views{};
             for (unsigned s = 0; s < 3U; ++s) {
@@ -6278,17 +6286,36 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
                 norm_views.heads[s] = norm_heads[s]; norm_views.dim[s] = norm_dims[s]; norm_views.stride[s] = norm_strides[s];
             }
             for (unsigned r = 0; r < Rows; ++r) norm_views.position[r] = prepared.position[r];
-            norm_views.table = rope_table;
-            with_qwen_rotary(model, stream, [&](auto... rotary_source) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
-                    model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
-            });
             // STRIX_QPF2K_QSA bit 2: one wave per (row, head) (qsa_flash::norm_rope_wave_kernel, the same values); needs every
             // head dim >= 32 and the rotation partner in the same lane (rotary_dim / 2 a multiple of 32).
             bool wave_norm = !cohort_slot && (qpf2k_qsa_mask() & 4U) && (rotary / 2U) % 32U == 0U;
             for (unsigned s = 0; s < 3U; ++s) wave_norm = wave_norm && (norm_heads[s] == 0U || norm_dims[s] >= 32U);
+            norm_appended = wave_norm && (subparts & 2U) && qsa_norm_append_enabled(model) &&
+                attn::norm_rope_append::fits(rotary, norm_heads[2], norm_dims[2], norm_strides[2], a.kv_width);
+            if (!norm_appended) {
+                norm_views.table = qsa_group_rope_table();
+                with_qwen_rotary(model, stream, [&](auto... rotary_source) {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_index::rope_table_kernel<Rows, false, decltype(rotary_source)...>), dim3(Rows), dim3(64), 0, stream, norm_views, rotary,
+                        model.rope_theta, static_cast<const qsa_index::NormGroupViews<Rows>*>(nullptr), rotary_source...);
+                });
+            }
             dispatch_small_kind(type, [&](auto kind) {
-                if (wave_norm) {
+                if (norm_appended) {
+                    qsa_flash::NormAppendRows<Rows> store{};
+                    for (unsigned r = 0; r < Rows; ++r) {
+                        const auto& w = prepared.row[r].workspace;
+                        store.index_key[r] = w.current_index_key;
+                        store.v[r] = w.current_v;
+                    }
+                    store.journal = prepared.journal;
+                    const unsigned heads = norm_heads[0] + norm_heads[1] + norm_heads[2];
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_append_kernel<decltype(kind)::value, Rows>),
+                        dim3(attn::norm_rope_append::head_blocks(heads), Rows), dim3(256), 0, stream,
+                        norm_views, store, model.rms_norm_epsilon, rotary, model.rope_theta,
+                        reinterpret_cast<std::uint16_t*>(a.raw_state.address), reinterpret_cast<std::uint16_t*>(a.kv_state.address),
+                        a.index_dim, a.kv_width);
+                    qpf2k_launch_norm_wave.fetch_add(1U, std::memory_order_relaxed);
+                } else if (wave_norm) {
                     const unsigned waves = Rows * (norm_heads[0] + norm_heads[1] + norm_heads[2]);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qsa_flash::norm_rope_wave_kernel<decltype(kind)::value, Rows>), dim3((waves + 7U) / 8U), dim3(256), 0,
                         stream, norm_views, model.rms_norm_epsilon, rotary);
@@ -6349,7 +6376,7 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     store.journal = prepared.journal;
     const bool kv_int8 = model.attention_kv_storage == AttentionKvStorage::int8_token;
     const auto bf16_kv_width = kv_int8 ? 0U : a.kv_width; // 0: store_rows_kernel writes only the raw index keys
-    bool stored = false;
+    bool stored = norm_appended;
     if constexpr (Rows <= 8U) if ((subparts & 2U) && kv_int8 && qsa_window_fused_enabled()) {
         const auto index_blocks = (a.index_dim + kThreads - 1U) / kThreads;
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(store_rows_index_kv_int8_kernel<Rows>), dim3(index_blocks + 2U * a.kv_heads, Rows),

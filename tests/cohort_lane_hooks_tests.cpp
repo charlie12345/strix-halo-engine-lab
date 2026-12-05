@@ -341,7 +341,10 @@ class CalibratedChain final : public strix::spec::ChainDrafter {
 public:
     explicit CalibratedChain(std::span<const std::uint32_t> stream, double* clock = nullptr, double wall = 0.0,
                              std::uint32_t hits = std::numeric_limits<std::uint32_t>::max())
-        : stream_(stream.begin(), stream.end()), clock_(clock), wall_(wall), hits_(hits) {}
+        : clock_(clock), wall_(wall), hits_(hits) {
+        // GCC 15 -Wnonnull: an empty span ranges a null pointer into memcpy; copy only when non-empty.
+        if (!stream.empty()) stream_.assign(stream.begin(), stream.end());
+    }
 
     void draft(std::span<const std::uint32_t> prefix, std::uint32_t k, std::vector<std::uint32_t>& out) override {
         check(prefix.empty(), "calibrated draft is priced from the anchor");

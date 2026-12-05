@@ -351,7 +351,7 @@ void check_grouped(std::mt19937& rng) {
                                                          single[p]->data, nullptr, core::LowBitArithmetic::f16_group_scale),
                           "sp4 standalone own input");
             compare("grouped", rows);
-            // An aliased output (member 1 writes over member 0's input) is refused before anything is enqueued.
+            // An aliased output (member 1 writes over member 0's input) is refused by the admission status.
             auto aliased = members;
             aliased[1].projection.output = inputs[0]->data;
             if (core::enqueue_resident_sp4_member_inputs<capacity>(k, rows, aliased, nullptr,

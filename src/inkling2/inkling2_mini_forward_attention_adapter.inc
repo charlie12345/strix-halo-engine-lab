@@ -122,7 +122,20 @@ struct MiniResidentGqaBackend : Base {
                 distinct = distinct || (count != 0U && member.input != sp4[0].input);
                 sp4[count++] = member;
             }
-        if (count < 2U || !distinct) return std::nullopt;
+        // The split-K plan depends on the launch's panel count, so a grouped plan would change the one-row bits
+        // against the per-input batched and verifier passes: the opt-in split keeps the per-input launches.
+        if (count < 2U || !distinct || sp4_split_k.compute_units != 0U) return std::nullopt;
+        // Whole-list contract before any launch, as the per-input path checked each input's list: no output aliases
+        // any member's input, another output or any weights; and the SP4 members are admitted on every input.
+        std::array<core::ResidentRowProjection, capacity> all{};
+        for (std::size_t i = 0; i < members.size(); ++i) all[i] = members[i].projection;
+        std::array<core::ResidentRowProjection, capacity> sp4_list{};
+        for (std::size_t i = 0; i < count; ++i) sp4_list[i] = sp4[i].projection;
+        for (const auto& member : members)
+            if (!core::resident_list_ranges_disjoint(member.input, width, 1U, std::span(all).first(members.size())) ||
+                !core::resident_q8_projections_admitted<capacity>(member.input, width, 1U,
+                    std::span<const core::ResidentRowProjection>(sp4_list).first(count), lowbit_arithmetic, sp4_split_k))
+                return std::nullopt;
         if (const auto status = core::enqueue_resident_sp4_member_inputs<capacity>(
                 width, 1U, std::span(sp4).first(count), this->stream, lowbit_arithmetic, sp4_split_k);
             status != success) return status;

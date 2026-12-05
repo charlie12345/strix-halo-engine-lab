@@ -254,6 +254,12 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         if (!profile.target.window_expert_union && key.starts_with("--mtp-window-expert-union")) continue;
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
             (key=="--mtp-draft-context-vocab" || key=="--mtp-draft-q4")) continue;
+        if (const auto depth = profile.target.default_draft_depth) {
+            // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
+            const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
+            if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}
+            if (key=="--mtp-target-window-rows" || key=="--mtp-target-window-rows-set") {put(key,std::to_string(rows));continue;}
+        }
         if (key=="--mtp-draft-vocab") {
             if (!in.vocabulary_dir.empty()) put(key,"auto:"+in.vocabulary_dir.string());
             continue;

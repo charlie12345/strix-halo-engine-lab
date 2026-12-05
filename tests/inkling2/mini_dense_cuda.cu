@@ -1,6 +1,7 @@
 #include "inkling2/inkling2_mini_attention_prepare_cuda.hpp"
 #include "mini_dense_cuda_support.hpp"
 #include "serve/resident_head.hpp"
+#include "strix/cuda_core/dense.hpp"
 #include "strix/attn/group_indexer.hpp"
 #include "strix/device/runtime.hpp"
 
@@ -205,6 +206,68 @@ bool check_tall_attention_projection_bits(unsigned rows, bool wide_short = false
                              [](float value) { return value == -1234.5F; })) {
                 std::cerr << "CUDA resident GEMM candidate routing failed for role " << static_cast<unsigned>(role)
                           << ", rows " << rows << '\n';
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The wide rows kernel shares each split activation fragment between two output tiles of one projection when every
+// projection of the group holds an even tile count. A third projection of one tile keeps the whole group on one tile per
+// CTA: the shared projections must be bitwise equal to that single-tile launch (rows on both sides of 48, both epilogues,
+// signed zero, subnormal and large activations, canaries past every output).
+bool check_wide_tile_pair_bits(unsigned rows) {
+    constexpr unsigned width = mini::kHiddenWidth;
+    constexpr std::array<unsigned, 3> outs{64U, 32U, 16U};
+    std::uint32_t seed = 0x2468ACE1U ^ rows;
+    const auto next = [&] {
+        seed = 1664525U * seed + 1013904223U;
+        return seed;
+    };
+    Buffer<float> input(std::size_t{rows} * width);
+    for (std::size_t i = 0; i < input.size; ++i)
+        input.data[i] = static_cast<float>(static_cast<int>(next() >> 8U) - 8388608) * 0x1p-23F;
+    input.data[0] = -0.0F;
+    input.data[1] = 0x1p-130F;
+    input.data[2] = 0x1p100F;
+    input.data[std::size_t{rows - 1U} * width + 5U] = -0x1p-140F;
+    std::vector<std::unique_ptr<Buffer<std::uint16_t>>> weights;
+    std::array<cc::DenseWeight, 3> matrices{};
+    for (std::size_t j = 0; j < outs.size(); ++j) {
+        weights.push_back(std::make_unique<Buffer<std::uint16_t>>(std::size_t{outs[j]} * width));
+        for (std::size_t i = 0; i < weights.back()->size; ++i) {
+            const auto bits = next();
+            weights.back()->data[i] = static_cast<std::uint16_t>(0x3C00U | ((bits >> 16U) & 0x8000U) |
+                                                                 ((bits >> 12U) & 0x01FFU));
+        }
+        matrices[j] = cc::DenseWeight{weights.back()->data, cc::WeightFormat::bf16, outs[j], width};
+    }
+    const strix::device::native::StreamOwner stream;
+    constexpr float canary = -1234.5F;
+    for (const bool round_bf16 : {false, true}) {
+        std::vector<std::unique_ptr<Buffer<float>>> paired, single;
+        std::array<float*, 3> paired_ys{}, single_ys{};
+        for (std::size_t j = 0; j < outs.size(); ++j) {
+            paired.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * outs[j] + 4U, canary));
+            single.push_back(std::make_unique<Buffer<float>>(std::size_t{rows} * outs[j] + 4U, canary));
+            paired_ys[j] = paired.back()->data;
+            single_ys[j] = single.back()->data;
+        }
+        require(cc::dense_bf16_mma3_rows_wide(matrices.data(), paired_ys.data(), 2, input.data, rows, round_bf16,
+                                              stream.get()));
+        require(cc::dense_bf16_mma3_rows_wide(matrices.data(), single_ys.data(), 3, input.data, rows, round_bf16,
+                                              stream.get()));
+        require(cudaStreamSynchronize(stream.get()));
+        for (std::size_t j = 0; j < 2U; ++j) {
+            const std::size_t count = std::size_t{rows} * outs[j];
+            const float* a = paired_ys[j];
+            const float* b = single_ys[j];
+            const bool written = std::none_of(a, a + count, [](float v) { return v == canary; });
+            const bool fenced = std::all_of(a + count, a + count + 4U, [](float v) { return v == canary; });
+            if (std::memcmp(a, b, count * sizeof(float)) != 0 || !written || !fenced) {
+                std::cerr << "CUDA Mini wide tile pair differs: rows " << rows << ", projection " << j
+                          << ", BF16 round " << round_bf16 << ", written " << written << ", fenced " << fenced << '\n';
                 return false;
             }
         }
@@ -740,6 +803,9 @@ int main(int argc, char** argv) {
         {"resident projection bits, 32 rows", [] { return check_tall_attention_projection_bits(32U, true); }},
         {"wide short projection bits, 33 rows", [] { return check_tall_attention_projection_bits(33U, true); }},
         {"wide short projection bits, 64 rows", [] { return check_tall_attention_projection_bits(64U, true); }},
+        {"wide tile pair bits, 33 rows", [] { return check_wide_tile_pair_bits(33U); }},
+        {"wide tile pair bits, 47 rows", [] { return check_wide_tile_pair_bits(47U); }},
+        {"wide tile pair bits, 64 rows", [] { return check_wide_tile_pair_bits(64U); }},
         {"fused resident group and SIMT sibling, 32 rows", [] { return check_fused_resident_group(32U, false); }},
         {"fused resident group and SIMT sibling, 33 rows", [] { return check_fused_resident_group(33U, false); }},
         {"fused resident group BF16 operand, 64 rows", [] { return check_fused_resident_group(64U, true); }},

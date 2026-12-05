@@ -454,6 +454,16 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         append(image(first, 8U, 0U, a.get()), batch_pages, wmma);
         Runtime::synchronize();
         if (!same_output(8U)) return false;
+        if (wmma.invariant_window) {
+            // Window mode: every row of the 8-row window has the bits of that row alone and of a 3 + 5 split.
+            for (unsigned row = 0U; row < 8U; ++row) append(image(first + row, 1U, row, b.get()), batch_pages, wmma);
+            Runtime::synchronize();
+            if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) != 0) return false;
+            append(image(first, 3U, 0U, b.get()), batch_pages, wmma);
+            append(image(first + 3U, 5U, 3U, b.get()), batch_pages, wmma);
+            Runtime::synchronize();
+            if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) != 0) return false;
+        }
     }
     if (wmma.enabled && !wrapped && form == strix::kv::Form::bf16) {
         constexpr unsigned rows = 8U;
@@ -646,6 +656,14 @@ int main(int argc, char** argv) {
             !wmma_cohort_permutation<strix::kv::Form::int8_token>(wmma)) return 1;
         std::printf("WMMA C64 %s permuted cohort bits PASS (linear/paged BF16, paged INT8, eager/replay)\n",
                     wmma.active_identity());
+        if (!row) {
+            constexpr auto window = strix::attn::HipDecodeWmma::resolve(strix::profile::Name::fast, "gfx1151", true,
+                                                                         false, true);
+            if (!wmma_cohort_permutation<strix::kv::Form::bf16, false>(window) ||
+                !wmma_cohort_permutation<strix::kv::Form::bf16>(window) ||
+                !wmma_cohort_permutation<strix::kv::Form::int8_token>(window)) return 1;
+            std::printf("WMMA C64 %s permuted cohort bits PASS\n", window.active_identity());
+        }
         return 0;
     }
     if (argc == 2 && (std::strcmp(argv[1], "--wmma-fixture") == 0 ||
@@ -661,6 +679,17 @@ int main(int argc, char** argv) {
                                 !prepared_row_pages<WmmaPolicy>(form, false, 512U, 257U, wmma)))) return 1;
         }
         std::printf("prepared WMMA BF16/INT8 fixture PASS enabled=%u\n", wmma.enabled ? 1U : 0U);
+        if (!bench_wmma) {
+            constexpr auto window = strix::attn::HipDecodeWmma::resolve(strix::profile::Name::fast, "gfx1151", true,
+                                                                         false, true);
+            for (auto form : {strix::kv::Form::bf16, strix::kv::Form::int8_token}) {
+                if (!prepared_row_pages<WmmaPolicy>(form, false, 4160U, 0U, window) ||
+                    !prepared_row_pages<WmmaPolicy>(form, false, 128U, 0U, window) ||
+                    !prepared_row_pages<WmmaPolicy>(form, false, 512U, 257U, window)) return 1;
+            }
+            std::printf("prepared WMMA %s window-invariant bits PASS (row alone, 3 + 5 split)\n",
+                        window.active_identity());
+        }
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--bench-prepared-int8-4k") == 0) {

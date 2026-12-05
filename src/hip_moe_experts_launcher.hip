@@ -8,6 +8,7 @@
 #include "strix/moe_route_bf16.hpp"
 #include "strix/prefill_moe_policy.hpp"
 #include "strix/profile/all_on_engaged.hpp"
+#include "strix/profile/decline.hpp"
 #include <iostream>
 #include "strix/hip_mtp_fast_draft.hpp"
 #include "strix/hip_mtp_projection.hpp"
@@ -3665,8 +3666,10 @@ static bool kquant_prompt_selected(const HipMoeExpertsLauncherConfig& config, co
         !moe_q4k_a8::known_rows::kquant_prompt_ready(p) ? "not reserved at setup" :
         config.prefill_moe_route_prune.active() ? "route prune" : nullptr;
     if (why) {
-        static const bool noted = [&] { std::fprintf(stderr, "prompt MoE WMMA declined for a step: %s (exact chain)\n", why); return true; }();
-        (void)noted;
+        // The process decline log keeps one row per distinct reason (strix-decline/v1).
+        profile::record_decline({"STRIX_QWEN_PROMPT_MOE_WMMA", "1", "exact chain", profile::DeclineOrigin::backend, "",
+                                 std::string("phase=prefill ") + why},
+                                std::cerr);
     }
     return !why;
 }

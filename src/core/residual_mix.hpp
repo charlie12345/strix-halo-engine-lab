@@ -630,7 +630,8 @@ __device__ __forceinline__ void emit_registers(const Args& args, std::size_t off
     }
 }
 
-// The softmax over the bank scores of one query (one thread), in place.
+// The softmax over the bank scores of one query (one thread), in place: mix_rows' softmax block, the same expressions
+// in the same order (mix_rows keeps its inline copy so the incumbent kernels' machine code does not move).
 __device__ __forceinline__ void softmax_banks(float* probs, unsigned bank_count) {
     float maximum = probs[0];
     for (unsigned bank = 1; bank < bank_count; ++bank) maximum = fmaxf(maximum, probs[bank]);
@@ -703,7 +704,17 @@ __device__ __forceinline__ void mix_rows(Args args, unsigned first, unsigned ste
             }
         }
         __syncthreads();
-        if (output_lane < Jobs::queries(args)) softmax_banks(probability[output_lane], args.bank_count);
+        if (output_lane < Jobs::queries(args)) {
+            auto* probs = probability[output_lane];
+            float maximum = probs[0];
+            for (unsigned bank = 1; bank < args.bank_count; ++bank) maximum = fmaxf(maximum, probs[bank]);
+            float denominator = 0.0F;
+            for (unsigned bank = 0; bank < args.bank_count; ++bank) {
+                probs[bank] = expf(probs[bank] - maximum);
+                denominator += probs[bank];
+            }
+            for (unsigned bank = 0; bank < args.bank_count; ++bank) probs[bank] /= denominator;
+        }
         __syncthreads();
         if constexpr ((ParallelBanks || SerialRegisters) && kMixRegisterForm) {
             if (registers) {

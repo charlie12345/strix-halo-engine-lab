@@ -223,6 +223,7 @@ std::uint64_t build_execution_identity(
     if (buffer_request.parallel_moe_router) hash_u64(hash, 0x524f555445525057ULL);
     if (buffer_request.q4k_a8g32_gate_up) hash_u64(hash, 0x51344b4138473332ULL);
     if (buffer_request.grouped_exact_q51_down) hash_u64(hash, 0x5135314752505631ULL);
+    if (buffer_request.moe_wave_rows) hash_u64(hash, 0x5741564552305731ULL);
     if (buffer_request.q51_slot_parallel_down) hash_u64(hash, 0x5135315350415231ULL);
     if (buffer_request.a8_down_q51) hash_u64(hash, 0x5135314138444e31ULL);
     if (buffer_request.a8_down_q80) hash_u64(hash, 0x5138304138444e31ULL);

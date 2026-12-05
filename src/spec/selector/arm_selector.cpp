@@ -213,6 +213,14 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
     const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, params.context);
     BlockDrafter::Plan plain;
     plain.block.decision.expected_ms = plain_ms;
+    const double plain_allowance_ms = plain_ms * cfg_.steady_plain_floor_allowance_tokens;
+    if (steady_plain_floor_reached_ && !plain_floor_holds(params.context)) {
+        // Reopen with the allowance and a bounded share of the plain wait.
+        const auto waited = static_cast<double>(params.context - steady_plain_floor_context_);
+        steady_plain_floor_reached_ = false;
+        steady_plain_savings_ms_ = std::max(steady_plain_savings_ms_, -plain_allowance_ms) +
+            plain_ms * waited * ArmSelectorConfig::steady_plain_floor_recheck_share;
+    }
     if (steady_plain_floor_reached_) {
         steady_context_ = params.context;
         steady_offer_ = plain.block.decision;
@@ -257,7 +265,8 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         const auto& offer = steady_plans_[index].block.decision;
         // A scheduled recheck may only spend savings already earned against
         // plain. Budget for an immediate rejection, which emits one token.
-        if (cfg_.steady_plain_floor && offer.expected_ms - plain_ms > steady_plain_savings_ms_) continue;
+        if (cfg_.steady_plain_floor && offer.expected_ms - plain_ms > steady_plain_savings_ms_ + plain_allowance_ms)
+            continue;
         const auto elapsed = age(arm);
         auto interval = arm.empty_retry_tokens == 0U ? cfg_.steady_probe_tokens : arm.empty_retry_tokens;
         double debit = 0.0;
@@ -291,7 +300,7 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
     // A real K=0 decision hands control back to ordinary decode. Merely
     // reaching the last legal token is not evidence against drafting.
     if (cfg_.steady_plain_floor && best == kNone && probe == kNone && room > 1U)
-        steady_plain_floor_reached_ = true;
+        close_plain_floor(params.context);
     const auto selected = probe == kNone ? incumbent : probe;
     auto plan = best == kNone && probe == kNone ? std::move(plain) : std::move(steady_plans_[selected]);
     steady_context_ = params.context;
@@ -405,8 +414,9 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
                 // unpaid round, and plain never replenishes its balance.
                 const auto paid_ms = modeled_ms > 0.0 ? modeled_ms : steady_offer_->expected_ms;
                 steady_plain_savings_ms_ += plain_ms * n - paid_ms;
-                if (steady_plain_savings_ms_ < -plain_ms * 1e-9) {
-                    steady_plain_floor_reached_ = true;
+                const double allowance_ms = plain_ms * cfg_.steady_plain_floor_allowance_tokens;
+                if (steady_plain_savings_ms_ < -allowance_ms - plain_ms * 1e-9) {
+                    close_plain_floor(steady_context_ + emitted);
                     if (active_ != base_) {
                         active_ = base_;
                         ++switches_;

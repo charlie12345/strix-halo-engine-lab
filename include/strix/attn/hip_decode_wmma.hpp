@@ -17,6 +17,12 @@ struct HipDecodeWmma {
     unsigned max_window_rows = 0U;  // Zero when the launch only knows its total row count.
 
     bool row_schedule = false;
+    // STRIX_HIP_DECODE_SPLIT_FILL (FAST/TURBO, strix/attn/decode_split_fill.hpp): compute units the batch split
+    // planner fills; 0 keeps the incumbent per-position split rule. Lane launches that run the WMMA kernels ignore it.
+    unsigned split_fill_cus = 0U;
+    // Live requests of the step (set by the forward that owns the cohort; 0 = unknown). The sequence and paged-row
+    // routes take the split planner only for one live request (split_fill::sequence_route_admits).
+    unsigned live_requests = 0U;
 
     [[nodiscard]] static constexpr HipDecodeWmma resolve(profile::Name tier, std::string_view arch, bool trial,
                                                           bool row_schedule = false) {
@@ -29,11 +35,20 @@ struct HipDecodeWmma {
     }
 
     [[nodiscard]] constexpr HipDecodeWmma for_decode(bool decoding, bool independent = false) const {
-        return {enabled && decoding, independent || row_schedule, 0U, row_schedule};
+        return {enabled && decoding, independent || row_schedule, 0U, row_schedule, split_fill_cus, live_requests};
+    }
+
+    // The step's live request count, stamped by the shared step binder of any engine that resolves this route
+    // (resolve_hip_decode_wmma): one call per step, before the attention launches of that step.
+    [[nodiscard]] constexpr HipDecodeWmma for_step(unsigned requests) const {
+        auto result = *this;
+        result.live_requests = requests;
+        return result;
     }
 
     [[nodiscard]] constexpr const char* active_identity() const {
-        return enabled ? (row_schedule ? row_identity : identity) : "off";
+        // The batch split planner runs on the non-WMMA lane launches: its fill shows in the identity there.
+        return enabled ? (row_schedule ? row_identity : identity) : split_fill_cus != 0U ? "off+split-fill" : "off";
     }
 
     // A verified row can reuse the same keys even in a short context.

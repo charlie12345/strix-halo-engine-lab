@@ -1393,8 +1393,16 @@ struct HipKnownPrefixWindow::Impl {
                 throw std::invalid_argument("unused known-window routed union workspace");
             return;
         }
-        if(!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
-            !config.q51_slot_parallel_down || !config.deferred_moe_status || !routed_workspace.owner ||
+        // Either the A8 / Q5_1 union profile or the exact grouped profile without A8 (moe_exact_window_rows_profile:
+        // moe-wave-rows D1 serial chain, no A8 arithmetic configured).
+        HipMoeExpertsLauncherConfig probe{};
+        probe.activation=config.activation; probe.q4k_a8g32_gate_up=config.q4k_a8g32_gate_up;
+        probe.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up; probe.a8_down_q51=config.a8_down_q51; probe.a8_down_q80=config.a8_down_q80;
+        probe.grouped_exact_q51_down=config.grouped_exact_q51_down; probe.q51_slot_parallel_down=config.q51_slot_parallel_down;
+        probe.wave_rows=config.moe_wave_rows; probe.deferred_moe_status=config.deferred_moe_status;
+        const bool exact=moe_exact_window_rows_profile(probe);
+        if((!exact && (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
+            !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
             workspace.execution_identity!=execution_identity() ||
             !workspace.arena_base || workspace.arena_base%256U || !workspace.allocation_generation ||
             workspace.arena_bytes!=q51_known_rows::required_scratch_bytes(window.logical_rows,
@@ -1415,6 +1423,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q51=config.a8_down_q51;
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
+        routed_config.wave_rows=config.moe_wave_rows;
         // fast-prefill-f16wmma-v1 moe component: T-row prefill blocks run the routed MoE in FP16 WMMA.
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
@@ -1453,6 +1462,7 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.prefetch_q8_output=config.prefetch_q8_hyper_output; hyper_config.lane_chain_output=config.lane_chain_hyper_output;
         hyper_config.splitk_projection=config.splitk_hyper_projection; hyper_config.splitk_projection_fp64=config.splitk_hyper_projection_fp64;
         hyper_config.splitk_deferred_norm=config.splitk_deferred_norm;
+        hyper_config.q8_injection=config.hc_q8_injection; // Q8_0 injection rows: rows_batched_typed_hyper_projection_kernel<.., 8>
         hyper_config.prefetch_hc_projection_next_tile=config.prefetch_hc_projection_next_tile;
         hyper_config.arithmetic_stats=config.arithmetic_stats;
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U;
@@ -1981,7 +1991,9 @@ struct HipKnownPrefixWindow::Impl {
     bool cohort_step_shared(std::size_t i, std::span<CohortMember> members) const {
         if (!cohort_shared_enabled()) return false;
         const auto mode = window.mode[i];
-        if (mode == KnownWindowStepMode::routed_expert_union && !cohort_grouped_moe_enabled()) return false;
+        // The exact profile without A8 (moe_exact_window_rows_profile) runs one window's rows per launch.
+        if (mode == KnownWindowStepMode::routed_expert_union &&
+            (!cohort_grouped_moe_enabled() || moe_exact_window_rows_profile(routed_config))) return false;
         if (mode == KnownWindowStepMode::shared_rows) {
             if (!cohort_shared_expert_enabled()) return false;
             for (const auto& m : members) {

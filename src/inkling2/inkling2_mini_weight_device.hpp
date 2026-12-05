@@ -58,9 +58,8 @@ inline constexpr auto kMiniWeightBackend = weight::Backend::cuda;
 inline MiniWeightScope mini_weight_scope(const std::string& model, profile::Name tier,
                                          const MiniWeightOptions& options, weight::WeightLoadExtent extent) {
     const bool qualify = options.qualify_q8 || options.qualify != nullptr;
-    const bool row_requested = mini_may_load_lowbit_row(tier, options, kMiniWeightBackend, extent);
     const bool compact_tier = tier == profile::Name::fast || tier == profile::Name::turbo;
-    const bool needed = compact_tier && !options.disable_q8 && (qualify || row_requested ||
+    const bool needed = compact_tier && !options.disable_q8 && (qualify ||
         std::ranges::any_of(kMiniWeightLoadDecisions, [](const auto& row) { return row.scope.backend == kMiniWeightBackend; }));
     MiniWeightScope out;
     out.backend = kMiniWeightBackend;
@@ -69,8 +68,8 @@ inline MiniWeightScope mini_weight_scope(const std::string& model, profile::Name
 #if defined(__HIPCC__)
     if (hipGetDevice(&ordinal) != hipSuccess) return out;
     const auto visible = device::HipEnumerator{}.enumerate();
-    const bool lowbit = row_requested || (options.qualify && (mini_lowbit_storage(options.qualify->target) ||
-                                                               mini_lowbit_storage(options.qualify->head_target())));
+    const bool lowbit = options.qualify && (mini_lowbit_storage(options.qualify->target) ||
+                                            mini_lowbit_storage(options.qualify->head_target()));
     // The historical low-bit receipt used the device compiler's major and minor version.
     out.compiler_id = lowbit ? "hip-clang-" + std::to_string(__clang_major__) + "." + std::to_string(__clang_minor__)
                              : weight::hip_clang_compiler_id(__clang_version__);
@@ -92,9 +91,8 @@ inline MiniWeightScope mini_weight_scope(const std::string& model, profile::Name
         if (device.ordinal == ordinal) out.device_class = device.arch;
     // Empty when the runtime cannot describe the device: no weight row matches then.
 #if defined(__HIPCC__)
-    // The explicitly enabled calibrated row retains the scope of its historical gfx1151 receipt.
     out.cost_device = device::hip_cost_device_identity();
-    out.weight_device_class = row_requested ? out.device_class : out.cost_device;
+    out.weight_device_class = out.cost_device;
 #else
     out.cost_device = device::cuda_cost_device_identity();
     out.weight_device_class = out.cost_device;
@@ -106,8 +104,7 @@ inline MiniWeightScope mini_weight_scope(const std::string& model, profile::Name
                row.scope.compiler_id == out.compiler_id && row.scope.build == out.build &&
                weight::weight_load_gain_selects(row, extent);
     };
-    if (!qualify && (row_requested ? std::ranges::none_of(kMiniLowBitDecisions, row_matches)
-                                  : std::ranges::none_of(kMiniWeightLoadDecisions, row_matches))) return out;
+    if (!qualify && std::ranges::none_of(kMiniWeightLoadDecisions, row_matches)) return out;
     out.checkpoint = weight::Digest256{sha256_file_content(model).bytes};
     return out;
 }

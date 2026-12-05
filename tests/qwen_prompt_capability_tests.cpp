@@ -1,0 +1,260 @@
+// Capability-qualified tiled prompt route (STRIX_QWEN_PROMPT_CAPABILITY, default off):
+// 1. KnownWindowGeometry of the Flash Next contract reproduces, byte for byte, every literal the window planner used
+//    (kernel-id prefixes, operand shapes, byte counts), so the Flash Next window plan is unchanged; Qwen4 values follow
+//    its contract (hidden 2048, GDN 16/32 x 128, 16 heads x 256, shared 512, 256 experts top-8).
+// 2. qwen_lever::prompt_capability admits each rows family iff the operands match the contract geometry and types, and
+//    the decode capability holds the organization the window needs; a Flash Next-shaped operand in a Qwen4 file refuses.
+// 3. The switch parses once (0/1, else refusal); off keeps every predicate false.
+// 4. resolve_prompt_route on the capability route keeps the decode arithmetic (exact_v5), leaves the A8 items and the
+//    routed-expert union off and applies only the admitted EXACT organization; the qualified route is unchanged.
+// 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
+#include "../apps/qwen_prompt_organization.hpp"
+#include "strix/known_window_geometry.hpp"
+#include "strix/shared_serving_geometry.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace strix;
+using namespace strix::decode_cli;
+
+namespace {
+int failures = 0;
+void expect(bool good, const std::string& message) {
+    if (!good) { ++failures; std::cerr << "FAIL: " << message << "\n"; }
+}
+
+std::uint64_t q8(std::uint64_t width, std::uint64_t rows) { return width / 32U * 34U * rows; }
+
+struct Builder {
+    ModelManifest m;
+    std::uint64_t offset = 0;
+    void add(std::string name, std::vector<std::uint64_t> dims, std::uint32_t type, std::uint64_t bytes) {
+        ManifestTensor t;
+        t.name = std::move(name); t.dimensions = std::move(dims); t.ggml_type = type; t.byte_size = bytes;
+        t.absolute_offset = offset; offset += (bytes + 255U) / 256U * 256U;
+        m.tensors.push_back(std::move(t));
+    }
+    void q8m(const std::string& name, std::uint64_t width, std::uint64_t rows) { add(name, {width, rows}, 8U, q8(width, rows)); }
+};
+
+// Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
+ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0) {
+    const auto g = KnownWindowGeometry::of(c);
+    Builder b;
+    for (std::uint64_t l = 0; l < c.hidden_layers; ++l) {
+        const auto p = "blk." + std::to_string(l) + ".";
+        if ((l + 1U) % c.full_attention_interval != 0U) {
+            b.q8m(p + "attn_qkv.weight", g.hidden, g.gdn_qkv_rows());
+            b.q8m(p + "attn_gate.weight", g.hidden, g.gdn_value_width());
+            b.q8m(p + "ssm_out.weight", g.gdn_value_width(), g.hidden);
+            const auto vh = beta_rows_override ? beta_rows_override : g.gdn_value_heads;
+            b.add(p + "ssm_beta.weight", {g.hidden, vh}, 0U, g.hidden * vh * 4U);
+            b.add(p + "ssm_alpha.weight", {g.hidden, vh}, 0U, g.hidden * vh * 4U);
+        } else {
+            b.q8m(p + "attn_q.weight", g.hidden, g.qsa_q_rows());
+            b.q8m(p + "attn_k.weight", g.hidden, g.qsa_kv_rows());
+            b.q8m(p + "attn_v.weight", g.hidden, g.qsa_kv_rows());
+            b.q8m(p + "attn_output.weight", g.qsa_out_width(), g.hidden);
+            b.add(p + "indexer.q_proj.weight", {g.hidden, g.index_q_rows()}, 30U, g.hidden * g.index_q_rows() * 2U);
+            b.add(p + "indexer.k_proj.weight", {g.hidden, g.index_k_rows()}, 30U, g.hidden * g.index_k_rows() * 2U);
+        }
+        b.q8m(p + "ffn_gate_shexp.weight", g.hidden, g.shared_intermediate);
+        b.q8m(p + "ffn_up_shexp.weight", g.hidden, g.shared_intermediate);
+        b.q8m(p + "ffn_down_shexp.weight", g.shared_intermediate, g.hidden);
+        b.add(p + "ffn_gate_inp_shexp.weight", {g.hidden}, 0U, 4U * g.hidden);
+    }
+    b.q8m("output.weight", g.hidden, c.vocab_size);
+    return b.m;
+}
+
+qwen_lever::Capability full_decode() {
+    qwen_lever::Capability c;
+    c.hyper_parallel = c.hyper_typed = c.hyper_q8_output = c.hyper_lane_chain = true;
+    c.router_parallel = c.router_wave = true;
+    c.lm_head_q8 = c.lm_head_wave8 = true;
+    c.gdn_input_q8 = c.gdn_input_wave8 = c.gdn_output_q8 = c.gdn_output_wave8 = true;
+    c.qsa_input_prefetch = c.qsa_output_wave8 = c.shared_expert_prefetch = true;
+    return c;
+}
+} // namespace
+
+int main() try {
+    const auto fn = ModelContract::qwen38_flash_next();
+    const auto q4 = ModelContract::qwen4_35b_a3b();
+    expect(q4.validate().empty(), "qwen4 contract validates");
+
+    // 1. Geometry: Flash Next == the planner's former literals.
+    {
+        const auto g = KnownWindowGeometry::of(fn);
+        expect(g == KnownWindowGeometry{}, "Flash Next geometry is the default (former canonical) geometry");
+        expect(g.shared_base() == "hip.shared_expert.bf16.h2560.m640.r1.c1", "FN shared id");
+        expect(g.gdn_wave8_head() ==
+            "hip.gdn.bf16.h2560.kh16.vh48.d128.r1.c1.scalar.wave8-input-v1.wave8-q8-output-v1", "FN GDN id");
+        expect(g.qsa_base() == "hip.indexed_attention.bf16.h2560.q24x256.kv2.idx4x128.b2048.r1.c1.scalar", "FN QSA id");
+        expect(g.hyper_rows_base() == "hip.hyper_mix.bf16.h2560.hc4.lr320.r1.c1.parallel.staged.fused-injection-v5"
+            ".typed-q8-f32-v1.prefetch-rows8-v2.prefetch-q8-output-v1", "FN hyper id");
+        expect(g.moe_experts_base() == "hip.moe_experts.bf16.h2560.m640.e512.k10.r1.c1", "FN MoE id");
+        expect(g.head_base(248320U) == "hip.lm_head.bf16.h2560.v248320.r1.c1", "FN head id");
+        expect(g.gdn_qkv_rows() == 10240U && g.gdn_value_width() == 6144U && g.gdn_f32_gate_bytes() == 491520U &&
+            g.gdn_bf16_gate_bytes() == 245760U, "FN GDN shapes");
+        expect(g.qsa_q_rows() == 12288U && g.qsa_kv_rows() == 512U && g.qsa_out_width() == 6144U &&
+            g.index_q_rows() == 512U && g.index_k_rows() == 128U, "FN QSA shapes");
+        expect(g.shared_projection_bytes() == 3ULL * (2560ULL / 32ULL * 34ULL * 640ULL), "FN shared bytes");
+        expect(g.gdn_projection_bytes() == 2560ULL / 32ULL * 34ULL * (10240ULL + 6144ULL + 48ULL + 48ULL) +
+            6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN bytes");
+        expect(g.gdn_q8_large_projection_bytes() == 2560ULL / 32ULL * 34ULL * (10240ULL + 6144ULL) +
+            6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN large bytes");
+        const auto qsa_attention = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
+        expect(g.qsa_projection_bytes() == qsa_attention + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL), "FN QSA bytes");
+        expect(g.qsa_bf16_indexer_projection_bytes() == qsa_attention + 2560ULL * (512ULL + 128ULL) * 2ULL, "FN QSA bf16 bytes");
+        expect(g.hyper_projection_bytes(false) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL) + 10240ULL * 4ULL * 4ULL &&
+            g.hyper_projection_bytes(true) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL), "FN hyper bytes");
+        expect(g.head_bytes(248320U) == 2560ULL / 32ULL * 34ULL * 248320ULL, "FN head bytes");
+    }
+    {
+        const auto g = KnownWindowGeometry::of(q4);
+        expect(g.hidden == 2048U && g.gdn_value_heads == 32U && g.heads == 16U && g.hc_rank == 256U &&
+            g.experts == 256U && g.top_k == 8U && g.moe_intermediate == 512U && g.shared_intermediate == 512U,
+            "Qwen4 geometry from its contract");
+        expect(g.gdn_qkv_rows() == 8192U && g.gdn_value_width() == 4096U && g.gdn_f32_gate_bytes() == 262144U,
+            "Qwen4 GDN shapes");
+        expect(g.gdn_wave8_head() == "hip.gdn.bf16.h2048.kh16.vh32.d128.r1.c1.scalar.wave8-input-v1.wave8-q8-output-v1",
+            "Qwen4 GDN id");
+        expect(g.moe_experts_base() == "hip.moe_experts.bf16.h2048.m512.e256.k8.r1.c1", "Qwen4 MoE id");
+        expect(g.qsa_base() == "hip.indexed_attention.bf16.h2048.q16x256.kv2.idx4x128.b2048.r1.c1.scalar", "Qwen4 QSA id");
+        expect(g.hc_width() * g.hc == 2048U * 4U * 4U, "Qwen4 hyper width");
+        expect(!(g == KnownWindowGeometry{}), "Qwen4 geometry differs from Flash Next");
+    }
+
+    // 2. Prompt capability rules.
+    {
+        const auto file = prompt_manifest(q4);
+        const auto p = qwen_lever::prompt_capability(q4, file, full_decode());
+        expect(p.gdn_rows && p.qsa_rows && p.shared_rows && p.hyper_rows && p.head_rows && p.admitted(),
+            "Qwen4 full file: every rows family admitted: " + p.first_missing);
+        expect(p.digest() == 31U, "Qwen4 digest");
+        const auto receipt = qwen_lever::prompt_receipt(true, p);
+        expect(receipt.find("gdn_rows=1") != std::string::npos && receipt.find("moe=serial-row-loop") != std::string::npos,
+            "receipt names the rows set and the MoE row loop: " + receipt);
+        // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
+        const auto wrong = prompt_manifest(q4, 48U);
+        const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());
+        expect(!w.gdn_rows && !w.admitted() && w.first_missing.starts_with("gdn-rows: layer 0"),
+            "foreign beta/alpha shape refuses GDN rows: " + w.first_missing);
+        auto no_wave8 = full_decode(); no_wave8.gdn_output_wave8 = false;
+        const auto n = qwen_lever::prompt_capability(q4, file, no_wave8);
+        expect(!n.gdn_rows && n.qsa_rows && n.first_missing.find("wave8 GDN") != std::string::npos,
+            "decode without the wave8 GDN pair refuses the route: " + n.first_missing);
+        // A Q8_0 HC injection (hc-q8-inject packs): the batched HC rows take it as a trait (Q8_0 injection role).
+        Builder q8_inject;
+        q8_inject.m = file;
+        q8_inject.q8m("blk.0.hc_attn_inject.weight", q4.hidden_size * q4.hc_count, q4.hc_count);
+        const auto qi = qwen_lever::prompt_capability(q4, q8_inject.m, full_decode());
+        expect(qi.hyper_rows && qi.gdn_rows && qi.admitted(), "Q8_0 HC injection admits the HC rows: " + qi.first_missing);
+        auto no_head = full_decode(); no_head.lm_head_q8 = false;
+        expect(!qwen_lever::prompt_capability(q4, file, no_head).head_rows, "head rows need the virtual Q8 head");
+        // Flash Next file at its own geometry is admitted by the same rules (no geometry special case).
+        expect(qwen_lever::prompt_capability(fn, prompt_manifest(fn), full_decode()).admitted(), "FN file admitted by rules");
+    }
+
+    // 3. Switch.
+    {
+        expect(!qwen_lever::parse_prompt_switch(nullptr) && !qwen_lever::parse_prompt_switch("") &&
+            !qwen_lever::parse_prompt_switch("0") && qwen_lever::parse_prompt_switch("1"), "switch values");
+        bool refused = false;
+        try { (void)qwen_lever::parse_prompt_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "switch refuses other values");
+        Options o;
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        expect(!capability_prompt_candidate(o, q4, info, file, "other-content", true), "switch off: no candidate");
+        o.prompt_capability = true;
+        expect(!capability_prompt_candidate(o, fn, info, prompt_manifest(fn), "other-content", true),
+            "Flash Next contract never takes the capability prompt route");
+        expect(!capability_prompt_resolved(o), "not resolved before the capability profile applied");
+        o.lever_capability_applied = true; o.prompt_rows_admitted = true;
+        expect(capability_prompt_resolved(o), "resolved after the capability profile admitted the rows");
+        o.prompt_capability = false;
+        expect(!capability_prompt_resolved(o), "switch off wins after resolution");
+    }
+
+    // 4. Prompt route: capability vs qualified.
+    {
+        const PrefillCapabilities caps{true, true, true};
+        Options cap;
+        cap.lever_capability_applied = true;
+        cap.generate_tokens = 16;
+        cap.deferred_moe_status = true;
+        cap.virtual_q8_gdn_input = cap.prefetch_q8_gdn_input = cap.virtual_q8_gdn_output = true;
+        cap.virtual_q8_lm_head = true; cap.capability_wave8_lm_head = true; cap.capability_wave8_qsa_output = false;
+        const auto route = resolve_prompt_route(cap, {}, caps, {8192U});
+        expect(route.primary_rows == 8192U && cap.known_prefix_prefill_rows == 8192U, "capability primary tile 8192");
+        expect(cap.known_prefix_window && cap.known_prefix_full_rows && cap.known_window_router_rows &&
+            !cap.known_prefix_expert_union, "capability route: window + full rows + router rows, no A8 union");
+        expect(cap.wave8_q8_gdn_input && cap.wave8_q8_gdn_output && cap.prefetch_q8_lm_head && cap.wave8_q8_lm_head &&
+            !cap.wave8_q8_qsa_output, "capability route: only the admitted EXACT organization items");
+        expect(!cap.q51_slot_parallel_down && !cap.batched_moe_activation && !cap.q4k_a8g32_gate_up,
+            "capability route: A8 items stay off in EXACT");
+        expect(cap.numerical_profile == DecodeNumericalProfile::exact_v5 && !cap.prefill_numerical_profile &&
+            route.arithmetic_fallback == "capability-exact-prompt", "capability route keeps exact_v5, no FP16 prompt");
+        // Budgets as the automatic admission sizes them (qwen_effective_config.hpp, after the route).
+        cap.known_prefill_workspace_budget = cap.known_prefill_metadata_budget = 1ULL << 30U;
+        cap.known_prefill_uma_budget = 8ULL << 30U; cap.known_prefill_host_headroom = 1ULL << 30U;
+        bool validated = true;
+        try { validate_resolved_known_prefix_window(cap); } catch (const std::exception& e) {
+            validated = false; std::cerr << "  validate: " << e.what() << "\n";
+        }
+        expect(validated, "capability route passes the known-prefix window validation");
+
+        Options qualified;
+        const auto q = resolve_prompt_route(qualified, {}, caps, {8192U});
+        expect(qualified.known_prefix_expert_union && qualified.q51_slot_parallel_down && qualified.batched_moe_activation &&
+            qualified.numerical_profile == dense_a8_profile, "qualified route unchanged (union, A8 items, dense A8)");
+        expect(q.arithmetic_fallback != "capability-exact-prompt", "qualified route has no capability fallback");
+    }
+
+    // 5. Served shared-expert cohort staging from the contract: Flash Next keeps the former literals (15360 bytes per
+    //    row, workspace at capacity x 5120, output at capacity x 10240, serial id h2560.m640); Qwen4 (2048, 512) gets its
+    //    own layout; a geometry outside Q8 blocks refuses.
+    {
+        const auto geometry_of = [](const ModelContract& m) {
+            return SharedServingGeometry{static_cast<std::uint32_t>(m.hidden_size),
+                static_cast<std::uint32_t>(m.shared_expert_intermediate_size)};
+        };
+        const auto fng = geometry_of(fn);
+        expect(fng == SharedServingGeometry{} && fng.admitted(), "Flash Next serving geometry is the default");
+        expect(fng.input_stride() == 5120U && fng.workspace_stride() == 5120U && fng.output_stride() == 5120U,
+            "Flash Next serving strides");
+        expect(fng.staging_bytes(2U) == 15360U * 2U && fng.staging_bytes(4U) == 15360U * 4U, "Flash Next staging bytes");
+        expect(fng.workspace_offset(4U) == 4U * 5120U && fng.output_offset(4U) == 4U * 10240U, "Flash Next staging offsets");
+        expect((fng.hidden + 255U) / 256U == 10U && (std::max(fng.output_bytes(), fng.workspace_bytes()) + 255U) / 256U == 20U,
+            "Flash Next gather/scatter grids");
+        KnownWindowGeometry fk; fk.hidden = fng.hidden; fk.shared_intermediate = fng.intermediate;
+        expect(fk.shared_base() == "hip.shared_expert.bf16.h2560.m640.r1.c1", "Flash Next serial shared id");
+
+        const auto qg = geometry_of(q4);
+        expect(qg.hidden == 2048U && qg.intermediate == 512U && qg.admitted(), "Qwen4 serving geometry from its contract");
+        expect(qg.input_stride() == 4096U && qg.workspace_stride() == 4096U && qg.output_stride() == 4096U &&
+            qg.staging_bytes(4U) == 12288U * 4U && qg.output_offset(2U) == 2U * 8192U, "Qwen4 staging layout");
+        KnownWindowGeometry qk; qk.hidden = qg.hidden; qk.shared_intermediate = qg.intermediate;
+        expect(qk.shared_base() == "hip.shared_expert.bf16.h2048.m512.r1.c1", "Qwen4 serial shared id");
+        expect(SharedServingGeometry{2560U, 600U}.workspace_stride() == 4864U, "workspace stride is 256-aligned");
+
+        bool refused_shape = false, refused_rows = false;
+        try { (void)SharedServingGeometry{2050U, 640U}.staging_bytes(2U); } catch (const std::invalid_argument&) { refused_shape = true; }
+        try { (void)qg.staging_bytes(3U); } catch (const std::invalid_argument&) { refused_rows = true; }
+        expect(refused_shape && !SharedServingGeometry{2050U, 640U}.admitted(), "non-Q8 geometry refuses");
+        expect(refused_rows, "cohort rows other than 2/4 refuse");
+    }
+
+    if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
+    std::cout << "qwen prompt capability tests passed\n";
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << "FAIL: exception " << e.what() << "\n";
+    return 1;
+}

@@ -752,6 +752,21 @@ std::vector<std::string> dry_run_after_asset(const fs::path& data, const std::ve
     return {at + 1, args.end()};
 }
 
+// Qwen4-35B-A3B on CUDA: the registry row selects the shared Qwen serve app built for its shape (suffixed binary);
+// Flash Next keeps the unsuffixed build. One resolver serves strix run/serve and strix-serve's CUDA handoff.
+void qwen4_cuda_route(const fs::path& data) {
+    const auto registry = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = strix::support::load(data / "support/matrix.toml");
+    Probes probes;
+    probes.host = Platform::windows_host;
+    const auto stem = [&](std::string model) {
+        return resolve(parse({"serve", model, "--backend", "cuda", "--asset", "MODEL.gguf"}), registry, matrix, probes,
+                       "test bin", [](const auto&) { return true; }).executable.stem().string();
+    };
+    require(stem("qwen4-35b-a3b") == "strix-cuda-qwen-serve-qwen4-35b", "qwen4 CUDA serve uses its shape build");
+    require(stem("qwen3.8-flash-next") == "strix-cuda-qwen-serve", "Flash Next CUDA serve keeps the default build");
+}
+
 // strix run inkling2-mini reaches the native HIP CLI in every tier with the tier word and the caller's arguments.
 void inkling_launcher_routes_native_cli(const fs::path& data) {
     for (const std::string tier : {"exact", "fast", "turbo"}) {
@@ -847,6 +862,7 @@ int main() {
         qwen_launcher_keeps_speculation_default(STRIX_CLI_BUILD_DATA);
         hy4_launcher_resolves_documented_drafter(STRIX_CLI_BUILD_DATA);
         inkling_launcher_routes_native_cli(STRIX_CLI_BUILD_DATA);
+        qwen4_cuda_route(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

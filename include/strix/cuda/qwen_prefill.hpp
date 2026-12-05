@@ -107,6 +107,13 @@ struct Config {
     // dense Q8_0 roles to NVFP4 once at load (onfly-nvfp4-rtn-g16, nvfp4-a8-v1) and read them in decode windows.
     // false (default, exact, FAST): nothing converted, every route and byte unchanged.
     bool turbo_onfly_nvfp4 = false;
+    // TURBO converted (--turbo-weights converted --turbo-weights-pack PATH): the same images read from an nvfp4-a8 pack
+    // (strix/weight/formats/nvfp4_a8_pack.hpp) instead of converted at load; refused when the pack's source identity does
+    // not match this model. Empty: convert at load.
+    std::string turbo_pack;
+    // Writes the images this load built (onfly or prefill low-bit) to an nvfp4-a8 pack at this path after the load
+    // (strix-cuda-qwen-logits --turbo-save-pack PATH). Empty: nothing written.
+    std::string turbo_save_pack;
     std::shared_ptr<const weight::PrefillAllocation> prefill_allocation;  // explicit FAST/TURBO measurement
     // TURBO cache namespace (strix::profile::turbo::cache_namespace); empty outside turbo. Part of the prefix identity.
     std::string turbo_namespace;

@@ -123,6 +123,8 @@ struct EffectiveConfig {
     Environment environment;
     std::map<std::string, OptionSource> sources;
     std::string reason = "not-requested";
+    // Why the exact BF16 router copy is on or off (stored by initialize_prefill_config, reported as is).
+    std::string router_bf16_reason = "per-tensor-bit-check";
     std::string arithmetic_fallback;
     std::string tile_fallback;
     std::string serve_prefill_notice;
@@ -218,6 +220,20 @@ inline Environment requested_prefill_environment() {
 // failing "prefetch Q8 LM head requires resolved virtual Q8 LM head" at every tile (issue 758). Every base that
 // carries the virtual Q8 LM head gets the same items as before.
 inline void apply_measured_prompt_organization(Options& o) {
+    if (o.lever_capability_applied) {
+        // Capability route: only the EXACT copy organizations the decode capability admitted; the A8 items follow
+        // the resolved A8 set (absent in EXACT), never forced on.
+        o.q51_slot_parallel_down = o.grouped_exact_q51_down;
+        o.batched_moe_activation = o.q4k_a8g32_gate_up;
+        o.wave8_q8_gdn_input = true;
+        o.wave8_q8_gdn_output = true;
+        if (o.virtual_q8_lm_head && o.capability_wave8_lm_head) {
+            o.prefetch_q8_lm_head = true;
+            o.wave8_q8_lm_head = true;
+        }
+        o.wave8_q8_qsa_output = o.capability_wave8_qsa_output;
+        return;
+    }
     o.q51_slot_parallel_down = true;
     o.batched_moe_activation = true;
     o.wave8_q8_gdn_input = true;
@@ -559,7 +575,9 @@ inline bool decline_profile_lowbit_on_batching(Options& o, Env& environment) {
     std::cerr << "turbo weights: TIER DOWNGRADE weights=native (" << w.note << ")" << '\n';
     return true;
 }
-inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request) {
+// hidden_size: the model contract width (0 = not known yet). The exact BF16 router copy defaults on only off the
+// Flash Next width 2560 (data/profile/all_on.json records it as a Flash Next decode loss); =1 still forces it on there.
+inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request, std::uint64_t hidden_size = 0) {
     EffectiveConfig result;
     result.options = request.options;
     result.environment = request.environment;
@@ -577,11 +595,28 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
     };
     result.options.early_setup = exact_defaults && request.options.early_setup && enabled("STRIX_QPF2K_EARLY_SETUP");
     result.options.eager_code_load = exact_defaults && request.options.eager_code_load && enabled("STRIX_EAGER_CODE_LOAD");
-    result.options.qwen_router_bf16 = exact_defaults && env_is(result.environment, "STRIX_QWEN_ROUTER_BF16", "1") && enabled("STRIX_Q6P");
-    {   // all-on record: the router copy is declined under the baseline, the defaults-off switch and the registry switch
+    // Exact BF16 router copy (the per-tensor bf16_storage_exact check keeps every coefficient identical, so the logits
+    // are bitwise): default on under the exact defaults except at the Flash Next width 2560 (all_on.json decode loss)
+    // and at the 262K long-prompt boundary (qwen_allon::long_prompt_rows, 120 MiB extra), where it stays opt-in (=1);
+    // STRIX_QWEN_ROUTER_BF16=0 opts out, STRIX_Q6P=0 too.
+    {
+        const bool forced = env_is(result.environment, "STRIX_QWEN_ROUTER_BF16", "1");
+        const char* off = !exact_defaults ? (request.options.baseline || env_is(request.environment, "STRIX_BASELINE", "1") ?
+                "baseline" : "organization-defaults-off") :
+            !enabled("STRIX_Q6P") ? "registry-disabled" :
+            !enabled("STRIX_QWEN_ROUTER_BF16") || (result.environment.contains("STRIX_QWEN_ROUTER_BF16") &&
+                result.environment.at("STRIX_QWEN_ROUTER_BF16").starts_with('0')) ? "explicit-off" :
+            forced ? nullptr :
+            hidden_size == 2560U ? "flash-next-width-opt-in" :
+            qwen_allon::long_prompt_declined("STRIX_QWEN_ROUTER_BF16", request.options.tokens.size()) ?
+                "long-prompt-262k-opt-in" : nullptr;
+        result.options.qwen_router_bf16 = off == nullptr;
+        result.router_bf16_reason = off ? off : "per-tensor-bit-check";
+    }
+    {   // all-on record (first resolution in the process): the stored reason names why the copy is off
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QWEN_ROUTER_BF16", result.options.qwen_router_bf16,
-                !exact_defaults ? "baseline or defaults off" : "registry switch off", std::cerr);
+                result.router_bf16_reason.c_str(), std::cerr);
             return true;
         }();
         (void)noted;
@@ -700,6 +735,19 @@ inline bool explicit_execution_control(const Environment& environment) {
 inline bool qualified_checkpoint_content(const ModelManifest& manifest, std::string_view verified_content) {
     return !qpf2k::has_gsq_gate(manifest) && verified_content == validated_model_content_identity;
 }
+// The capability prompt route (STRIX_QWEN_PROMPT_CAPABILITY=1, default off): a described Qwen contract other than the
+// qualified content whose files the tiled rows families admit (qwen_lever::prompt_capability, the window planner's own
+// operand rules at the contract geometry). Before the decode profile resolves (single request): from the file.
+inline bool capability_prompt_candidate(const Options& o, const ModelContract& model, const gguf::FileInfo& info,
+    const ModelManifest& manifest, std::string_view verified_content, bool a8_runtime) {
+    if (!o.prompt_capability || qualified_checkpoint_content(manifest, verified_content) || model.is_qwen38_flash_next() ||
+        qpf2k::has_gsq_gate(manifest)) return false;
+    return qwen_lever::prompt_capability(model, manifest, qwen_lever::capability(model, manifest, info, a8_runtime)).admitted();
+}
+// After the decode profile resolved (server, pair ranks): the capability profile applied and admitted the prompt rows.
+inline bool capability_prompt_resolved(const Options& o) noexcept {
+    return o.prompt_capability && o.lever_capability_applied && o.prompt_rows_admitted;
+}
 // The plain documented MTP command: no oracle or state it writes or reads besides the independent golden (no
 // golden dump, metadata-only diagnostic, RTX state import, session save/load/continuation or prefix-cache restore),
 // greedy selection (no sampling option) and the default n-gram policy (no explicit --mtp-ngram-draft mode, no
@@ -752,7 +800,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     candidate.automatic_prefill = true;
     candidate.known_prefix_window = true;
     candidate.known_prefix_full_rows = true;
-    candidate.known_prefix_expert_union = true;
+    // Capability route: the routed-expert union is the A8 identity (gate v2 pending for every capability pack), so MoE
+    // runs its serial kernel per row there; the qualified route keeps the union.
+    candidate.known_prefix_expert_union = !candidate.lever_capability_applied;
     candidate.known_window_router_rows = true;
     candidate.known_prefix_output_policy = KnownWindowOutputPolicy::terminal_row;
     for (const auto rows : prompt_route_ladder)
@@ -767,6 +817,12 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
     route.primary_rows = candidate.known_prefix_prefill_rows;
     apply_measured_prompt_organization(candidate);
+    if (candidate.lever_capability_applied) {
+        // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
+        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit.
+        route.arithmetic_fallback = "capability-exact-prompt";
+        return route;
+    }
     if (!candidate.numerical_profile_explicit && !shape.keep_decode_profile) candidate.numerical_profile = dense_a8_profile;
     const bool f16_off = env_is(requested, "STRIX_PREFILL_F16", "0");
     if (candidate.prefill_numerical_profile) route.arithmetic_fallback = shape.keep_decode_profile ? "explicit-prefill-profile" : "";
@@ -792,12 +848,12 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
 // flags do not change the result; the exclusions only keep routes whose configuration identity, diagnostics or
 // qualification must not change. YaRN resolves separately; STRIX_DISPATCH_FUSE=0 (or any explicit value) wins.
 inline bool single_session_mtp_route(const Options& o, const Environment& environment, const ModelManifest& manifest,
-    std::string_view verified_content, const PrefillCapabilities& capabilities) {
+    std::string_view verified_content, const PrefillCapabilities& capabilities, bool capability_prompt = false) {
     return o.mtp.enabled && o.mtp.cohort.empty() && !o.route_owned_beyond_mtp && plain_mtp_command(o) &&
         !o.http_serve && o.serving_prefix_files.empty() && !o.prefix_cache_roundtrip &&
         !o.prompt_lookup && !o.teacher_forced_score && o.raw_recording_path.empty() && o.validation_final_state_path.empty() &&
         o.rotary.mode() != RotaryMode::yarn && !explicit_execution_control(environment) &&
-        qualified_checkpoint_content(manifest, verified_content) && capabilities.target_qualified;
+        (qualified_checkpoint_content(manifest, verified_content) || capability_prompt) && capabilities.target_qualified;
 }
 // One organisation value, one application: the single-request route and the resident server both come here after
 // their route is admitted. provenance limits the source rows this call may rewrite (an earlier application keeps its own).
@@ -830,7 +886,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (request.options.rotary.mode() == RotaryMode::yarn && !request.options.baseline &&
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
-    auto result = initialize_prefill_config(request);
+    auto result = initialize_prefill_config(request, model.hidden_size);
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     const auto exact_environment = [&](const char* name) -> const char* {
         const auto it = request.environment.find(name);
@@ -876,7 +932,10 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         result.environment["STRIX_QPF2K_DEFAULTS"] = "0";
         result.sources["STRIX_QPF2K_DEFAULTS"] = OptionSource::baseline;
     }
-    const bool single_session_mtp = single_session_mtp_route(o, request.environment, manifest, verified_content, capabilities);
+    const bool capability_prompt = capability_prompt_candidate(o, model, info, manifest, verified_content,
+        capabilities.a8_runtime);
+    const bool single_session_mtp = single_session_mtp_route(o, request.environment, manifest, verified_content, capabilities,
+        capability_prompt);
     const auto decline = [&](std::string reason) {
         // The default drafter bundle exists only on the automatic prompt route; the caller falls back to plain decode.
         // The HTTP server owns its prompt route (serve-prefill) and runs the bundle on it: it is not declined.
@@ -940,7 +999,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     if (explicit_execution_control(request.environment)) return decline("explicit-diagnostic-or-execution-control");
     if (!automatic_prompt_route_disabled(o, request.environment).empty()) return decline("feature-disabled");
     if (o.tokens.size() < 16U || !o.generate_tokens) return decline("prompt-not-eligible");
-    if (!qualified_checkpoint_content(manifest, verified_content)) return decline("checkpoint-content-not-qualified");
+    if (!qualified_checkpoint_content(manifest, verified_content) && !capability_prompt)
+        return decline("checkpoint-content-not-qualified");
     if (!capabilities.target_qualified) return decline("target-not-qualified");
     if (!capabilities.a8_runtime) return decline("a8-runtime-not-built");
     if (!o.context_explicit && (o.tokens.size() > model.max_position_embeddings ||
@@ -952,6 +1012,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
     auto organization = resolve_optimization_profile(candidate, model, info, manifest, verified_content,
         capabilities.a8_runtime, false);
     if (!organization.automatic_applied) return decline(organization.reason);
+    if (capability_prompt && !capability_prompt_resolved(candidate)) return decline("capability-prompt-not-applied");
     try {
         const auto route = resolve_prompt_route(candidate, request.environment, capabilities, {candidate.tokens.size()});
         const bool explicit_t16k = route.t16k_policy_source == OptionSource::explicit_value;
@@ -1614,7 +1675,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     if (!capabilities.a8_runtime)
         return notice("route not admitted: this build lacks the Q4K A8 runtime: configure with "
             "-DSTRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME=ON");
-    if (content != validated_model_content_identity)
+    if (content != validated_model_content_identity && !capability_prompt_resolved(o))
         return notice("route not admitted: model content identity " + std::string(content.empty() ? "<unavailable>" : content) +
             " does not match validated identity " + std::string(validated_model_content_identity) +
             "; explicit tiled configuration required");
@@ -2638,10 +2699,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << ",\"qwen_router_bf16\":{\"enabled\":" << (o.qwen_router_bf16 ? "true" : "false")
         << ",\"source\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
             config.environment.contains("STRIX_QWEN_ROUTER_BF16") ? "explicit" : "default")
-        << "\",\"reason\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
-            env_is(config.environment,"STRIX_QPF2K_DEFAULTS","0") ? "organization-defaults-off" :
-            env_is(config.environment,"STRIX_Q6P","0") ? "registry-disabled" :
-            !o.qwen_router_bf16 ? "explicit-off" : "per-tensor-bit-check")
+        << "\",\"reason\":\"" << config.router_bf16_reason
         << "\",\"reserved_device_bytes\":" << config.router_bf16_reservation.device_bytes
         << ",\"setup_host_bytes\":" << config.router_bf16_reservation.setup_host_bytes
         << ",\"qualification\":\"per-tensor-bit-check\",\"phase\":\"pending-model-load\"}";

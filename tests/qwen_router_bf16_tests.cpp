@@ -57,10 +57,34 @@ int main() try {
         for (const bool named : {false, true}) {
             RequestedOptions request; request.options.http_serve = http; request.options.context_tokens = context;
             auto config = initialize_prefill_config(request);
-            require(!config.options.qwen_router_bf16, "opt-in is on by default");
+            require(config.options.qwen_router_bf16, "exact default is off");
+            require(initialize_prefill_config(request, 2048U).options.qwen_router_bf16, "Qwen4 width default is off");
+            {   // Flash Next width 2560 keeps the copy opt-in (all_on.json decode loss); =1 still forces it on.
+                const auto flash = initialize_prefill_config(request, 2560U);
+                require(!flash.options.qwen_router_bf16, "Flash Next default changed");
+                require(serve::parse_json(effective_config_json(flash)).find("qwen_router_bf16")->find("reason")->as_string() ==
+                    "flash-next-width-opt-in", "Flash Next reason");
+                auto forced = request; forced.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
+                require(initialize_prefill_config(forced, 2560U).options.qwen_router_bf16, "Flash Next =1 ignored");
+            }
+            {   // 262K long-prompt boundary: the default stays off (stored reason), =1 still forces it on.
+                auto longp = request; longp.environment.clear();
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                const auto at = initialize_prefill_config(longp, 2048U);
+                require(!at.options.qwen_router_bf16 && at.router_bf16_reason == "long-prompt-262k-opt-in", "262K default");
+                require(serve::parse_json(effective_config_json(at)).find("qwen_router_bf16")->find("reason")->as_string() ==
+                    "long-prompt-262k-opt-in", "262K reason");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows - 1U);
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "below 262K default");
+                longp.options.tokens.resize(strix::qwen_allon::long_prompt_rows);
+                longp.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
+                require(initialize_prefill_config(longp, 2048U).options.qwen_router_bf16, "262K =1 ignored");
+            }
+            request.environment["STRIX_QWEN_ROUTER_BF16"] = "0";
+            require(!initialize_prefill_config(request).options.qwen_router_bf16, "opt-out ignored");
             request.environment["STRIX_QWEN_ROUTER_BF16"] = "1";
             config = initialize_prefill_config(request);
-            require(config.options.qwen_router_bf16, "opt-in not on");
+            require(config.options.qwen_router_bf16, "explicit on not on");
             const auto json = serve::parse_json(effective_config_json(config));
             require(json.find("qwen_router_bf16")->find("enabled")->as_bool(), "resolver report");
             PrefillRequirements r; r.runtime_payload = 100U; r.device_base = 200U;

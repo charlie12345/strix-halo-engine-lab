@@ -116,6 +116,9 @@ drafter = "mtp.safetensors"
 block_drafter = "dflash2"
 block_drafter_repo = "incoai/Inkling-2-Mini-DFlash2"
 max_draft_by_live = [7, 2]
+# Opt-in named depth table (spec::resolve_depth_by_live, STRIX_DEPTH_BY_LIVE=taper; FAST/TURBO only, EXACT keeps the table
+# above): the reference serving depth, 7 drafts at one live lane and 4 at 2..8 (one 40-row verify round at 8 lanes).
+max_draft_by_live_taper = [7, 4]
 lookup = true
 # A probe episode of the shared per-regime selector measures the probed drafter drafting (spec::ArmSelectorConfig
 # probe_drafts): its own arbiter does not answer serial during the episode. gfx1151 CLI FAST, 256 tokens, round logs

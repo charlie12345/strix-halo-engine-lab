@@ -22,10 +22,11 @@
 
 #include "strix/cuda/amd_math.cuh"
 #include "strix/qwen_weight_packs.hpp"
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_moe {
 
-inline constexpr std::uint32_t hidden = 2560, ffn = 640, experts = 512, top_k = 10;
+inline constexpr std::uint32_t hidden = ::strix::cuda::qwen_exp::kShape.hidden, ffn = ::strix::cuda::qwen_exp::kShape.ffn, experts = ::strix::cuda::qwen_exp::kShape.experts, top_k = ::strix::cuda::qwen_exp::kShape.top_k;
 inline constexpr std::uint32_t hip_batch = 16, tile_rows = 64;
 // Row status / summary bits (include/strix/hip_moe_q4k_a8_probe.hpp:6, known_rows.hip:75).
 inline constexpr std::uint32_t invalid_route = 1, nonfinite_activation = 2, invalid_delta = 4, projection_nonfinite = 8;

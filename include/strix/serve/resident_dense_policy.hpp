@@ -18,7 +18,7 @@ namespace strix::serve {
 enum class ResidentDenseRows { automatic, packed, tensor, packed_window };
 enum class ResidentCudaDenseBand { off, all, rows32, rows33_to64, wide, automatic };
 enum class ResidentCudaRouterBand { inherit, off, all, rows32, rows33_to64, rows32_to64 };
-enum class ResidentCompactWeights { incumbent, all, sp4_dense };
+enum class ResidentCompactWeights { incumbent, all };
 
 [[nodiscard]] constexpr ResidentCompactWeights resident_compact_weight_pass(
     bool compact, bool bf16, ResidentCompactWeights request, bool fixed_decode,
@@ -26,8 +26,6 @@ enum class ResidentCompactWeights { incumbent, all, sp4_dense };
     using Format = ResidentCompactWeights;
     if (fixed_decode) return kind == ResidentAppendKind::prefill ? Format::incumbent : Format::all;
     if (!compact || request == Format::incumbent) return Format::incumbent;
-    if (request == Format::sp4_dense)
-        return rows != 0U && kind != ResidentAppendKind::prefill ? request : Format::incumbent;
     if (!bf16) return Format::all;
     const bool narrow = rows >= 1U && rows <= legacy_max_rows;
     const bool admitted = cohort_rows != 0U ? narrow && cohort_rows <= legacy_max_rows :
@@ -48,10 +46,17 @@ struct ResidentDensePolicy {
     static constexpr auto candidate_control = "STRIX_SERVE_WIDE_DENSE_GEMM_CANDIDATE";
     static constexpr auto cuda_candidate_identity = "resident-wide-dense-gemm-candidate@4";
     static constexpr auto candidate_identity = "resident-wide-dense-gemm-candidate@1";
-    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@3";
+    static constexpr auto hip_candidate_identity = "resident-hip-dense-gemm-candidate@5";
 
     static constexpr auto cuda_router_control = "STRIX_SERVE_CUDA_ROUTER_MMA";
     static constexpr auto cuda_router_identity = "resident-cuda-router-bf16-mma3@2";
+
+    // Wide verify dense (strixgap-wide): HIP dense projections of verify passes wider than the tight-row height take
+    // the fixed WMMA placement (weights read once per 64 rows instead of once per 16). FAST/TURBO only; it does not
+    // touch candidate, so attention partition and every other width-dependent route keep their binding.
+    static constexpr auto wide_verify_control = "STRIX_HIP_WIDE_VERIFY_FIXED_WMMA";
+    static constexpr auto wide_verify_identity = "strix-hip-wide-verify-dense/v1";
+    static constexpr unsigned tight_verify_rows = 16U;  // core::gemv_rows::max_rows (static_assert in resident_dense_rows)
 
     bool candidate = false;
     ResidentCudaDenseBand cuda_band = ResidentCudaDenseBand::off;
@@ -61,6 +66,7 @@ struct ResidentDensePolicy {
     ResidentCudaRouterBand cuda_router = ResidentCudaRouterBand::off;
     ResidentCudaControllerBand cuda_controller = ResidentCudaControllerBand::off;
     ResidentArithmeticPolicy arithmetic{};
+    bool wide_fixed_wmma = false;  // see wide_verify_control; set by with_wide_verify only
 
     void bind_arithmetic(ResidentArithmeticPolicy policy, std::ostream& out) {
         arithmetic = policy;
@@ -125,7 +131,8 @@ struct ResidentDensePolicy {
         else if (value == "1024") band = ResidentCudaDenseBand::wide;
         const auto candidate = envcfg::flag(candidate_control, false, EnvFlagMatch::exact);
         if (hip || tier == profile::all_on::Tier::exact)
-            return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band, receipts, device);
+            return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band, receipts, device)
+                .with_wide_verify(tier, envcfg::flag(wide_verify_control, false, EnvFlagMatch::exact));
         const auto router = static_cast<ResidentCudaRouterBand>(
             envcfg::choice(cuda_router_control, {"inherit", "0", "1", "32", "64"}, 0));
         return resolve(tier, hip, band != ResidentCudaDenseBand::off, candidate, band,
@@ -143,6 +150,43 @@ struct ResidentDensePolicy {
     }
 
     [[nodiscard]] constexpr bool hip_fixed_wmma() const noexcept { return hip && candidate; }
+
+    // Binds the wide verify bit: HIP and FAST/TURBO only (refused in EXACT, ids there stay bit-exact).
+    [[nodiscard]] constexpr ResidentDensePolicy with_wide_verify(profile::all_on::Tier tier, bool requested) const noexcept {
+        auto policy = *this;
+        policy.wide_fixed_wmma = requested && hip &&
+            (tier == profile::all_on::Tier::fast || tier == profile::all_on::Tier::turbo);
+        return policy;
+    }
+    // The policy one pass's dense projections see: the wide bit survives only in verify passes.
+    [[nodiscard]] constexpr ResidentDensePolicy for_dense_pass(bool verify) const noexcept {
+        auto policy = *this;
+        policy.wide_fixed_wmma = wide_fixed_wmma && verify;
+        return policy;
+    }
+    // Dense projections only: the fixed WMMA placement for this call height.
+    [[nodiscard]] constexpr bool hip_dense_fixed_wmma(unsigned rows) const noexcept {
+        return hip_fixed_wmma() || (hip && wide_fixed_wmma && rows > tight_verify_rows);
+    }
+
+    // A prompt row is projected in a call whose height follows the schedule (prompt pieces, tails, rows riding in a
+    // mixed pass), so under the fixed identity every call height binds it: no height cutoff and no operand-image route
+    // with other bits. Otherwise the same prompt row stores fixed bits in a short call and incumbent bits in a tall one,
+    // and its KV (and every later token of that request) follows how the scheduler cut the prompt.
+    [[nodiscard]] constexpr bool hip_fixed_rows(unsigned rows) const noexcept { return hip_fixed_wmma() && rows != 0U; }
+    [[nodiscard]] constexpr bool hip_prompt_image_routes() const noexcept { return !hip_fixed_wmma(); }
+
+    // Routed experts of decode / verify rows. The grouped expert tiles start at a row count
+    // (moe_core::grouped_decode::admit_packed_rows, kWidePackedMinRows) and below it the rows take the one-row R1
+    // launches, so a routed row's bits followed the live width (C32 trace @4: first anchored breaks between wo and the
+    // next layer at widths 4|16 and 8|7). Under the fixed identity every width keeps the one-row R1 arithmetic (the rows
+    // and cohort launches store each row's one-row bits); otherwise the grouped tiles stay as they are.
+    [[nodiscard]] constexpr bool hip_grouped_expert_decode() const noexcept { return !hip_fixed_wmma(); }
+
+    // Fused BF16 router + top-k (moe_core::try_enqueue_*bf16_route_topk) runs the tight per-output sweep, the same
+    // bits as the separate tight router only. Under the fixed WMMA candidate the separate router runs the fixed
+    // WMMA rows, so the fused entries stand down and both settings launch the same router: ids equal fused/unfused.
+    [[nodiscard]] constexpr bool hip_fused_router() const noexcept { return !hip_fixed_wmma(); }
 
     // HIP controller rows. Packed decode/verify runs the fused tight controller at every row count up to the cohort
     // table: its per-row reduction does not depend on the live width, so the fixed WMMA dense identity keeps it too

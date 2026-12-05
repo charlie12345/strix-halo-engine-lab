@@ -166,6 +166,11 @@ void validate_config(
         throw std::invalid_argument("hyper row prefetch requires typed projection mode");
     if (config.typed_projection && !config.fused_injection)
         throw std::invalid_argument("typed hyper projection requires fused staged execution");
+    if (config.q8_injection && !config.typed_projection)
+        throw std::invalid_argument("Q8_0 HC injection requires typed projection mode");
+    if (config.lane_chain_projection && (!config.typed_projection || config.splitk_projection ||
+        config.prefetch_hc_projection_next_tile || config.splitk_deferred_norm))
+        throw std::invalid_argument("lane-chain HC projection requires the typed projection without split-K or next-tile");
     if (config.hidden_size == 0 ||
         config.hc_count <= 1 ||
         config.hc_count > kMaxHc ||
@@ -898,6 +903,8 @@ __global__ void batched_typed_hyper_projection_kernel(
     }
 }
 
+#include "core/hip_hyper_projection_q8_inject.inc"
+
 __device__ __forceinline__ auto hc_q4_fragment(const void* weights, unsigned row, unsigned tile, unsigned s, unsigned lane) {
     const auto* base = static_cast<const std::uint8_t*>(weights) +
         std::size_t(row) * weight::Q4G64Storage::row_bytes(kHcWidth);
@@ -1395,18 +1402,78 @@ __device__ __forceinline__ unsigned lane_chain_q8_byte(const uint4* words,unsign
     const unsigned word=slot==0U?v.x:slot==1U?v.y:slot==2U?v.z:v.w;
     return (word>>(8U*(byte%4U)))&255U;
 }
+// LaneX form (all-Q8_0 production binding): every lane of the wave stays resident; lane L loads normalized features
+// 8L .. 8L + 7 of each 256-feature group (two float4) and the chains read feature f as readlane(f / 8) instead of one
+// uniform global load per feature. Same chain order, same coefficient and same operand values -> same bits. Lanes
+// without a chain load no weights and store nothing.
 template <unsigned OutputsPerWave,unsigned Prefetch>
-__global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const float* normalized,const void* down,const float* inject,
+__device__ __forceinline__ void lane_chain_q8_lane_x(const float* normalized,const void* down,const void* inject,
+    unsigned width,unsigned streams,unsigned rank,float* low,float* injection,bool is_inject,unsigned chain,
+    unsigned lane,unsigned row){
+    const unsigned outputs=is_inject?streams:rank;
+    const bool active=lane<OutputsPerWave && chain<outputs;
+    const auto* weight_row=static_cast<const unsigned char*>(is_inject?inject:down)+
+        static_cast<std::uint64_t>(active?chain:0U)*(width/32U)*34U;
+    const auto input_row=static_cast<std::uint64_t>(row)*width;
+    const unsigned groups=width/256U;
+    float sum=0.0F;
+    for(unsigned first=0;first<groups;first+=Prefetch){
+        uint4 packed[Prefetch][17];
+        float4 xs[Prefetch][2];
+#pragma unroll
+        for(unsigned p=0;p<Prefetch;++p)if(first+p<groups){
+#pragma unroll
+            for(unsigned v=0;v<17U;++v)
+                packed[p][v]=active?*reinterpret_cast<const uint4*>(weight_row+static_cast<std::uint64_t>(first+p)*272U+v*16U):
+                    make_uint4(0U,0U,0U,0U);
+            const auto* x=normalized+input_row+static_cast<std::uint64_t>(first+p)*256U+lane*8U;
+            xs[p][0]=*reinterpret_cast<const float4*>(x);
+            xs[p][1]=*reinterpret_cast<const float4*>(x+4U);
+        }
+#pragma unroll
+        for(unsigned p=0;p<Prefetch;++p)if(first+p<groups){
+            const float xv[8]={xs[p][0].x,xs[p][0].y,xs[p][0].z,xs[p][0].w,xs[p][1].x,xs[p][1].y,xs[p][1].z,xs[p][1].w};
+#pragma unroll
+            for(unsigned b=0;b<8U;++b){
+                const auto bits=static_cast<unsigned short>(lane_chain_q8_byte(packed[p],b*34U)|(lane_chain_q8_byte(packed[p],b*34U+1U)<<8U));
+                const float scale=__half2float(__ushort_as_half(bits));
+                ::strix::core::hc::lane_chain_block<true,1U>(scale,
+                    [&](unsigned k) STRIX_HC_LANE_ACCESSOR {return static_cast<signed char>(lane_chain_q8_byte(packed[p],b*34U+2U+k));},
+                    [&](unsigned,unsigned k) STRIX_HC_LANE_ACCESSOR {
+                        const unsigned f=b*32U+k;
+                        return __builtin_bit_cast(float,__builtin_amdgcn_readlane(__builtin_bit_cast(int,xv[f%8U]),static_cast<int>(f/8U)));},
+                    [&](unsigned) STRIX_HC_LANE_ACCESSOR ->float&{return sum;});
+            }
+        }
+    }
+    if(active){
+        const float scaled=sum/static_cast<float>(streams);
+        if(is_inject) injection[static_cast<std::uint64_t>(row)*streams+chain]=2.0F*sigmoid(scaled);
+        else low[static_cast<std::uint64_t>(row)*rank+chain]=scaled*sigmoid(scaled);
+    }
+}
+
+// Q8Inject (production binding for Q8_0 injection packs, STRIX_QWEN_LEVER_EXT=hc-lane-proj): the injection rows run
+// the same Q8_0 lane chain as the down rows; F32 injection keeps its float4 chain. LaneX: lane_chain_q8_lane_x.
+template <unsigned OutputsPerWave,unsigned Prefetch,bool Q8Inject=false,bool LaneX=false>
+__global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const float* normalized,const void* down,const void* inject_weights,
     unsigned width,unsigned streams,unsigned rank,float* low,float* injection,unsigned low_blocks){
     static_assert(OutputsPerWave==8 || OutputsPerWave==16 || OutputsPerWave==32);
     static_assert(Prefetch==1 || Prefetch==2); // P4 needs 272 packed dwords alone.
+    static_assert(!LaneX || Q8Inject, "the lane-x form is the all-Q8_0 binding");
     const unsigned lane=threadIdx.x,row=blockIdx.y;
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned chain=(is_inject?blockIdx.x-low_blocks:blockIdx.x)*OutputsPerWave+lane;
+    if constexpr(LaneX){
+        lane_chain_q8_lane_x<OutputsPerWave,Prefetch>(normalized,down,inject_weights,width,streams,rank,low,injection,
+            is_inject,chain,lane,row);
+        return;
+    }
     if(lane>=OutputsPerWave || chain>=(is_inject?streams:rank))return;
     float sum=0.0F;
     const auto input_row=static_cast<std::uint64_t>(row)*width;
-    if(is_inject){
+    const auto* inject=static_cast<const float*>(inject_weights);
+    if(!Q8Inject && is_inject){
         const auto base=static_cast<std::uint64_t>(chain)*width;
         for(unsigned tile=0;tile<width;tile+=4U){
             const float4 w=*reinterpret_cast<const float4*>(inject+base+tile);
@@ -1418,7 +1485,8 @@ __global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const f
         const float scaled=sum/static_cast<float>(streams);
         injection[static_cast<std::uint64_t>(row)*streams+chain]=2.0F*sigmoid(scaled);
     }else{
-        const auto* weight_row=static_cast<const unsigned char*>(down)+static_cast<std::uint64_t>(chain)*(width/32U)*34U;
+        const auto* weight_row=static_cast<const unsigned char*>(Q8Inject && is_inject ? inject_weights : down)+
+            static_cast<std::uint64_t>(chain)*(width/32U)*34U;
         const unsigned groups=width/256U;
         for(unsigned first=0;first<groups;first+=Prefetch){
             uint4 packed[Prefetch][17];
@@ -1442,7 +1510,8 @@ __global__ __launch_bounds__(32) void lane_chain_hyper_projection_kernel(const f
             }
         }
         const float scaled=sum/static_cast<float>(streams);
-        low[static_cast<std::uint64_t>(row)*rank+chain]=scaled*sigmoid(scaled);
+        if(Q8Inject && is_inject) injection[static_cast<std::uint64_t>(row)*streams+chain]=2.0F*sigmoid(scaled);
+        else low[static_cast<std::uint64_t>(row)*rank+chain]=scaled*sigmoid(scaled);
     }
 }
 
@@ -1838,7 +1907,10 @@ __device__ void rows_typed_batched_projection_role(const Rows& rows, std::uint32
     }
 }
 
-template <class Rows = HyperRows>
+// InjectKind (trait): 0 = F32 injection, 8 = Q8_0 injection (hc-q8-inject packs). The Q8_0 injection role is the
+// down role's typed Q8_0 chain (typed_projection_weight<8>, ascending features, one FP32 accumulator), so each row is
+// bitwise the single-row decode (lane_chain_hyper_projection_kernel<.., Q8Inject>, batched_typed_..._q8_inject).
+template <class Rows = HyperRows, std::uint32_t InjectKind = 0U>
 __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint32_t count,
     const void* down, std::uint32_t width, std::uint32_t streams, std::uint32_t lowrank,
     const void* inject, std::uint32_t lowrank_blocks) {
@@ -1854,10 +1926,10 @@ __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint3
     } else {
         const auto role_block = blockIdx.x - lowrank_blocks;
         if (streams - role_block * kStagedOutputs >= kStagedOutputs)
-            rows_typed_batched_projection_role<0U, true, true>(rows, count, inject, width, streams, streams,
+            rows_typed_batched_projection_role<InjectKind, true, true>(rows, count, inject, width, streams, streams,
                 role_block, values, coefficients);
         else
-            rows_typed_batched_projection_role<0U, true, false>(rows, count, inject, width, streams, streams,
+            rows_typed_batched_projection_role<InjectKind, true, false>(rows, count, inject, width, streams, streams,
                 role_block, values, coefficients);
     }
 }
@@ -3795,6 +3867,9 @@ void launch_typed(
             if (config.fused_injection) {
                 const auto lowrank_blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
                 const auto injection_blocks = injection_output ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U;
+                // Admission (prepare) allows a Q8_0 injection only with the typed/prefetch/lane-chain projections.
+                const bool q8_injection = inject_runtime != nullptr && injection_output != nullptr &&
+                    inject_manifest != nullptr && inject_manifest->ggml_type == 8U;
                 if (config.typed_projection) {
                     if (config.splitk_projection) {
                         constexpr unsigned outputs = 4U;
@@ -3861,13 +3936,51 @@ void launch_typed(
                             static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
                             inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                             injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, lowrank_blocks);
+                    } else if (config.lane_chain_projection) {
+                        // One ascending chain per lane (the typed chain's order and decode), 8 chains per wave.
+                        constexpr unsigned chains = 8U;
+                        const auto low_waves = (config.lowrank + chains - 1U) / chains;
+                        const auto inject_waves = injection_output ? (config.hc_count + chains - 1U) / chains : 0U;
+                        const dim3 grid(low_waves + inject_waves, context.logical_rows);
+                        const auto* inject_weights = inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr;
+                        auto* injection = injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr;
+                        if (q8_injection && reinterpret_cast<std::uintptr_t>(normalized) % 16U == 0U)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true, true>),
+                                grid, dim3(32U), 0, hip_execution_stream(), normalized,
+                                reinterpret_cast<const void*>(down_runtime.address), inject_weights,
+                                static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
+                        else if (q8_injection)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, true>),
+                                grid, dim3(32U), 0, hip_execution_stream(), normalized,
+                                reinterpret_cast<const void*>(down_runtime.address), inject_weights,
+                                static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
+                        else
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_projection_kernel<chains, 2U, false>),
+                                grid, dim3(32U), 0, hip_execution_stream(), normalized,
+                                reinterpret_cast<const void*>(down_runtime.address), inject_weights,
+                                static_cast<unsigned>(width), config.hc_count, config.lowrank, low, injection, low_waves);
                     } else if (config.prefetch_rows) {
+                        if (q8_injection)
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, batched_typed_hyper_projection_q8_inject_kernel,
+                                dim3(lowrank_blocks + injection_blocks, context.logical_rows), dim3(kStagedThreads),
+                                0, hip_execution_stream(), normalized, reinterpret_cast<const void*>(down_runtime.address),
+                                static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
+                                reinterpret_cast<const void*>(inject_runtime->address),
+                                reinterpret_cast<float*>(injection_output->address), lowrank_blocks);
+                        else
                         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, batched_typed_hyper_projection_kernel,
                             dim3(lowrank_blocks + injection_blocks, context.logical_rows), dim3(kStagedThreads),
                             0, hip_execution_stream(), normalized, reinterpret_cast<const void*>(down_runtime.address),
                             static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
                             inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                             injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, lowrank_blocks);
+                    } else if (q8_injection) {
+                        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, typed_fused_hyper_projection_q8_inject_kernel,
+                            dim3(lowrank_blocks + injection_blocks, context.logical_rows), dim3(kStagedThreads),
+                            0, hip_execution_stream(), normalized, reinterpret_cast<const void*>(down_runtime.address),
+                            static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
+                            reinterpret_cast<const void*>(inject_runtime->address),
+                            reinterpret_cast<float*>(injection_output->address), lowrank_blocks);
                     } else {
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, typed_fused_hyper_projection_kernel,
                         dim3(lowrank_blocks + injection_blocks, context.logical_rows), dim3(kStagedThreads),
@@ -4139,8 +4252,21 @@ PreparedHyperMix prepare_hyper_mix(
     }
 
     if (config.typed_projection && (down_manifest.ggml_type != 8U ||
-        (inject_manifest != nullptr && inject_manifest->ggml_type != 0U)))
-        throw std::invalid_argument("typed hyper projection requires Q8_0 down and F32 injection");
+        (inject_manifest != nullptr && inject_manifest->ggml_type != 0U &&
+         !(config.q8_injection && inject_manifest->ggml_type == 8U))))
+        throw std::invalid_argument(config.q8_injection
+            ? "typed hyper projection requires Q8_0 down and F32 or Q8_0 injection"
+            : "typed hyper projection requires Q8_0 down and F32 injection");
+    if (inject_manifest != nullptr && inject_manifest->ggml_type == 8U && config.typed_projection &&
+        (config.splitk_projection || config.prefetch_hc_projection_next_tile))
+        throw std::invalid_argument("Q8_0 HC injection admits the typed, row-prefetch and lane-chain projections only");
+    if (config.lane_chain_projection) {
+        const auto width = static_cast<std::uint64_t>(config.hidden_size) * config.hc_count;
+        const auto aligned = [](const RuntimeTensorBinding* t) { return t == nullptr || t->address % 16U == 0U; };
+        if (width % 256U || down_manifest.ggml_type != 8U || !aligned(&down_runtime) ||
+            (inject_manifest != nullptr && !aligned(inject_runtime)))
+            throw std::invalid_argument("lane-chain HC projection requires width % 256, Q8_0 down and 16-byte rows");
+    }
 
     if (config.prefetch_q8_output && up_manifest.ggml_type != 8U)
         throw std::invalid_argument("Q8 hyper output prefetch requires Q8_0 up projection");
@@ -4407,6 +4533,8 @@ std::uint64_t implementation_identity(
     if (config.splitk_deferred_norm) hash_u64(hash, 0x48434446524d5301ULL);
     if(config.lane_chain_output)hash_u64(hash,0x4c414e4548430001ULL);
     if(config.prefetch_hc_projection_next_tile)hash_u64(hash,0x48434e4558540001ULL);
+    if(config.q8_injection)hash_u64(hash,0x48435138494e4a01ULL);
+    if(config.lane_chain_projection)hash_u64(hash,0x48434c4350524f01ULL);
     return hash;
 }
 
@@ -4809,10 +4937,16 @@ void launch_hyper_rows(const PreparedHyperRows& prepared, const Rows& rows, cons
             else launch.template operator()<4U>();
         } else {
             const auto blocks = (config.lowrank + kStagedOutputs - 1U) / kStagedOutputs;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows>),
-                dim3(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles),
-                dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
-                reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
+            const dim3 grid(blocks + (inject ? (config.hc_count + kStagedOutputs - 1U) / kStagedOutputs : 0U), 1U, tiles);
+            // prepare_hyper_mix admits a Q8_0 injection only with config.q8_injection and without split-K/next-tile.
+            const auto launch = [&]<std::uint32_t InjectKind>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                    HIP_KERNEL_NAME(rows_batched_typed_hyper_projection_kernel<Rows, InjectKind>),
+                    grid, dim3(kStagedThreads), 0, hip_execution_stream(), rows, count,
+                    reinterpret_cast<const void*>(p.down_runtime->address), width, config.hc_count, config.lowrank, inject, blocks);
+            };
+            if (inject && p.inject_manifest->ggml_type == 8U) launch.template operator()<8U>();
+            else launch.template operator()<0U>();
         }
         check_hip(hipGetLastError(), "known-window HC rows projection launch");
         if (config.lane_chain_output) {
@@ -6578,7 +6712,7 @@ make_hip_hyper_mix_launcher(
 }
 
 void preflight_typed_hyper_projection_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources& resources) {
+    const ExecutionRuntimeResources& resources, bool q8_injection) {
     if (compiled.execution_identity == 0 || resources.model_manifest == nullptr || resources.tensor_access == nullptr)
         throw std::invalid_argument("typed hyper preflight requires a complete compiled model binding");
     std::uint32_t count = 0;
@@ -6593,7 +6727,8 @@ void preflight_typed_hyper_projection_model(const CompiledSerialExecution& compi
         if (down.ggml_type != 8U) throw std::invalid_argument("typed hyper model contains a non-Q8_0 down projection");
         if (step.op != SerialOp::final_hyper_mix) {
             const auto& inject = manifest_tensor(context, resolve_dispatch_tensor_access(context, 3));
-            if (inject.ggml_type != 0U) throw std::invalid_argument("typed hyper model contains a non-F32 injection projection");
+            if (inject.ggml_type != 0U && !(q8_injection && inject.ggml_type == 8U))
+                throw std::invalid_argument("typed hyper model contains a non-F32 injection projection");
         }
         ++count;
     }
@@ -6752,7 +6887,7 @@ register_for_compiled_execution(
     }
     if(config_.lane_chain_output){
         validate_config(config_);
-        if(config_.typed_projection){if(!resources)throw std::invalid_argument("typed hyper bundle requires complete model preflight resources");preflight_typed_hyper_projection_model(compiled,*resources);}
+        if(config_.typed_projection){if(!resources)throw std::invalid_argument("typed hyper bundle requires complete model preflight resources");preflight_typed_hyper_projection_model(compiled,*resources,config_.q8_injection);}
         if(config_.prefetch_q8_output){if(!resources)throw std::invalid_argument("Q8 hyper output bundle requires complete model preflight resources");preflight_q8_hyper_output_model(compiled,*resources,config_);}
         if(!compiled.execution_identity || compiled.execution.steps.size()!=compiled.bindings.bindings.size())throw std::invalid_argument("HIP hyper-mix bundle requires valid compiled execution");
         ExecutionBindingRequest expected;expected.logical_rows=compiled.logical_rows;expected.request_concurrency=compiled.request_concurrency;
@@ -6793,7 +6928,7 @@ register_for_compiled_execution(
 
     if (config_.typed_projection) {
         if (resources == nullptr) throw std::invalid_argument("typed hyper bundle requires complete model preflight resources");
-        preflight_typed_hyper_projection_model(compiled, *resources);
+        preflight_typed_hyper_projection_model(compiled, *resources, config_.q8_injection);
     }
     if (config_.prefetch_q8_output) {
         if (resources == nullptr) throw std::invalid_argument("Q8 hyper output bundle requires complete model preflight resources");

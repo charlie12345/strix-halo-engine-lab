@@ -67,6 +67,10 @@ struct WeightCaps {
     std::string_view onfly_element = "int";          // element family of the onfly image: int (INT4 ...) | nvfp (E2M1)
     std::string_view onfly_pending = "onfly low-bit load is not implemented in this build";
     std::string_view converted_pending = "converted low-bit pack loader is not implemented in this build";
+    // The model preset's resident pack (kProfilePackOption) is in this engine's converted format. false: the engine
+    // reads only packs named explicitly (its converted format is not the preset's), the preset pack keeps native.
+    bool profile_pack = true;
+    std::string_view converted_element = "int";      // element family of this engine's converted pack images
 };
 
 struct WeightsRequest {  // explicit CLI spellings (take_options fills it)
@@ -97,7 +101,8 @@ struct Weights {
     // "converted-int4".
     [[nodiscard]] std::string identity() const {
         if (effective == Source::native) return "native";
-        const std::string& e = effective == Source::onfly ? element : std::string("int");
+        // element: the caps' onfly_element (onfly) or converted_element (converted); "int" unless the caps declare another.
+        const std::string& e = element;
         std::string out = std::string(source_name(effective)) + "-" + e + std::to_string(effective_bits);
         if (effective == Source::onfly && !method.empty()) out += "-" + method;
         return out;
@@ -136,7 +141,7 @@ inline Weights resolve_weights(bool turbo, const WeightsRequest& cli, const Env&
     // converted packs; an absent file or a build without the loader keeps native and says so (never a refusal).
     if (turbo && !source && !bits && w.pack.empty() && cli.profile_pack && !cli.profile_pack->empty()) {
         std::error_code ec;
-        if (!caps.source[static_cast<unsigned>(Source::converted)])
+        if (!caps.source[static_cast<unsigned>(Source::converted)] || !caps.profile_pack)
             w.note = "profile pack not loaded by this build: " + *cli.profile_pack;
         else if (!std::filesystem::is_regular_file(*cli.profile_pack, ec))
             w.note = "profile pack absent: " + *cli.profile_pack;
@@ -168,6 +173,8 @@ inline Weights resolve_weights(bool turbo, const WeightsRequest& cli, const Env&
     if (w.effective == Source::onfly) {
         w.method = std::string(caps.onfly_method);
         w.element = std::string(caps.onfly_element);
+    } else if (w.effective == Source::converted) {
+        w.element = std::string(caps.converted_element);
     }
     return w;
 }

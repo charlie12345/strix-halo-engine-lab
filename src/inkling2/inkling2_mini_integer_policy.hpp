@@ -55,8 +55,9 @@ inline MiniIntegerSelection mini_integer_selection(const profile::Resolution& re
 
 inline constexpr MiniResidentRoute mini_integer_chunk_route(MiniAppendKind kind, unsigned rows, bool packed_decode,
                                                              bool w4a4_bound, bool cohort_rows, bool grouped_prefill,
-                                                             bool integer_moe) {
-    auto route = mini_resident_chunk_route(kind, rows, packed_decode, w4a4_bound, cohort_rows, grouped_prefill);
+                                                             bool integer_moe, bool fixed_prompt_rows = false) {
+    auto route = mini_resident_chunk_route(kind, rows, packed_decode, w4a4_bound, cohort_rows, grouped_prefill,
+                                           fixed_prompt_rows);
     if (integer_moe) route.packed_moe = false;
     return route;
 }

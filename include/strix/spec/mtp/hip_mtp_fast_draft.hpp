@@ -18,11 +18,15 @@ inline void require_same_mtp_q4_source(const MtpQ4SourceIdentity& retained,const
         throw std::invalid_argument("MTP Q4 source generation/content/owner changed");
 }
 
-// Draft-only MTP MoE for the canonical Q8_0 sidecar (hidden 2560, intermediate
-// 640, 512 experts, top-10 plus shared expert). Two launches replace the
-// per-slot generic kernels: (1) gate+up+SiLU for the 10 routed slots and the
+// MTP FFN geometry (hidden, intermediate, experts, top-k); the Flash Next sidecar is the canonical one.
+struct HipMtpFfnGeometry {std::uint32_t hidden=0,intermediate=0,experts=0,top_k=0;};
+inline constexpr HipMtpFfnGeometry hip_mtp_flash_next_ffn{2560U,640U,512U,10U};
+// Draft-only MTP MoE for the Q8_0 sidecar at a compiled geometry: Flash Next
+// (hidden 2560, intermediate 640, 512 experts, top-10) or Qwen4 (2048, 512, 256,
+// top-8), each plus the shared expert (hip_mtp_fast_moe_geometry_supported). Two launches replace the
+// per-slot generic kernels: (1) gate+up+SiLU for the top-k routed slots and the
 // shared expert (plus the shared sigmoid gate) in one grid, wave per row;
-// (2) grouped down over all 11 slots, route/shared-gate weighted, written once
+// (2) grouped down over all top-k+1 slots, route/shared-gate weighted, written once
 // as BF16 into the MoE output. Reduction order differs from the exact path, so
 // only draft acceptance can change; replay and teacher rows keep exact kernels.
 struct HipMtpFastMoeViews {
@@ -32,11 +36,23 @@ struct HipMtpFastMoeViews {
     const void *gate=nullptr,*up=nullptr,*down=nullptr;
     const void *shared_gate=nullptr,*shared_up=nullptr,*shared_down=nullptr;
     const float* shared_scalar=nullptr;
-    float* workspace=nullptr;          // hip_mtp_fast_moe_workspace_floats
-    std::uint16_t* output=nullptr;     // BF16[2560], may alias input
+    float* workspace=nullptr;          // hip_mtp_fast_moe_workspace_floats_for(geometry)
+    std::uint16_t* output=nullptr;     // BF16[hidden], may alias input
     std::uint32_t* status=nullptr;     // first-error word; invalid routes set bit 0
+    HipMtpFfnGeometry geometry=hip_mtp_flash_next_ffn;
 };
+// The geometries the fast MoE is compiled for; the launchers throw std::invalid_argument for any other.
+[[nodiscard]] constexpr bool hip_mtp_fast_moe_geometry_supported(const HipMtpFfnGeometry& g) noexcept {
+    return (g.hidden==2560U && g.intermediate==640U && g.experts==512U && g.top_k==10U) ||
+        (g.hidden==2048U && g.intermediate==512U && g.experts==256U && g.top_k==8U);
+}
+[[nodiscard]] constexpr std::uint64_t hip_mtp_fast_moe_workspace_floats_for(const HipMtpFfnGeometry& g) noexcept {
+    return (static_cast<std::uint64_t>(g.top_k)+1U)*g.intermediate+1U;
+}
 inline constexpr std::uint32_t hip_mtp_fast_moe_workspace_floats=11U*640U+1U;
+static_assert(hip_mtp_fast_moe_workspace_floats==7041U &&
+    hip_mtp_fast_moe_workspace_floats_for(hip_mtp_flash_next_ffn)==hip_mtp_fast_moe_workspace_floats,
+    "the Flash Next fast MoE keeps its 7041-float workspace");
 // Draft-only Q8_0 GEMV y[rows]=W[rows][width]*x, one wave per row (lanes own
 // 8-column groups, then a wave tree). Input BF16 or F32, output F32 or BF16 RNE.
 // width must be a multiple of 32.
@@ -59,6 +75,7 @@ struct HipMtpDraftGemvRows {
 void launch_hip_mtp_draft_q8_gemv_rows(const HipMtpDraftGemvRows&,std::uint32_t count,bool input_bf16,std::uint32_t width,
     bool output_bf16,void* stream);
 // Batched fast MoE: token t runs launch_hip_mtp_fast_moe's Q4 kernels on views[t] (same blocks, same bits).
+// Every view must carry the same supported geometry.
 struct HipMtpFastMoeRows {HipMtpFastMoeViews views[hip_mtp_draft_batch_rows];};
 void launch_hip_mtp_fast_moe_rows(std::span<const HipMtpFastMoeViews> views,void* stream);
 // Draft-only Q4_0 copy of a Q8_0 tensor (elements % 32 == 0), converted on `stream` with the
@@ -103,7 +120,6 @@ void launch_hip_mtp_dequantize_q8(const void* q8,std::uint64_t elements,float* o
 // time. Routed temp needs 2*intermediate+hidden floats, shared workspace
 // 2*intermediate floats. The overloads without a geometry run the Flash Next
 // sidecar geometry (2560, 640, 512, 10) with the same launches as before.
-struct HipMtpFfnGeometry {std::uint32_t hidden=0,intermediate=0,experts=0,top_k=0;};
 void enqueue_hip_mtp_routed_experts_q8(const HipMtpFfnGeometry&,const std::uint16_t* input,const std::uint32_t* routes,
     const float* route_weights,const void* gate,const void* up,const void* down,float* temp,std::uint32_t* status,
     std::uint16_t* output,void* stream);
@@ -125,7 +141,6 @@ void enqueue_hip_mtp_shared_expert_q8(const std::uint16_t* input,const void* gat
 [[nodiscard]] constexpr std::uint64_t hip_mtp_shared_workspace_floats(const HipMtpFfnGeometry& g) noexcept {
     return 2ULL*g.intermediate;
 }
-inline constexpr HipMtpFfnGeometry hip_mtp_flash_next_ffn{2560U,640U,512U,10U};
 static_assert(hip_mtp_routed_temp_floats(hip_mtp_flash_next_ffn)==3840U && hip_mtp_shared_workspace_floats(hip_mtp_flash_next_ffn)==1280U,
     "the Flash Next sidecar keeps its 3840 / 1280 float workspaces");
 } // namespace strix

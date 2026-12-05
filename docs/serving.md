@@ -126,11 +126,22 @@ It makes `STRIX_SERVE_WIDE_VERIFY`, `STRIX_CUDA_FAST_GROUPED_MOE` and `STRIX_SER
 `1` (an explicit `0` or `1` of any of them still wins) and grants the full depth instead of pricing each round.
 CUDA admits the wide verify only with the resident decode step and a fixed tensor head, so the switch also makes
 `STRIX_RESIDENT_DECODE_STEP=1` the default, with the step's own W8A8 head off and the model's fixed A16 tensor head
-on (explicit values win). It follows the CUDA FAST MoE regime table at the configured lanes: where the packed image
-wins (2-16 lanes today) it stays off with reason `moe-regime-packed`.
+on (explicit values win). It binds the grouped MoE image at every configured width (its wide verify is one grouped
+pass); only an explicit `STRIX_CUDA_FAST_GROUPED_MOE=0` keeps it off, with reason `moe-regime-packed`. The first
+padded round of each bucket prints `strix-wide-verify-round/v1 ... missing=none engaged=1`.
 EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v2 state=... reason=...`. The verify
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
+
+## Fixed served depth
+
+`STRIX_SERVE_FIXED_DEPTH=1` (default off) applies the reference speculation rule to the ordinary served cohort
+round: every live lane of a batched round (two or more lanes) is offered 7 drafts every step, capped only by the
+structural limits (verify rows, physical pass rows, each lane's window, positions and remaining tokens). The
+measured lane-cost gate, the startup price table, the round depth chooser and the speculation floor are bypassed.
+Wide rounds keep `STRIX_SERVE_FIXED_ROUND`; EXACT keeps its round shape. Startup prints `strix-fixed-depth/v1 fixed_depth=on depth=7
+cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
+in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
 
 ## Further reading
 

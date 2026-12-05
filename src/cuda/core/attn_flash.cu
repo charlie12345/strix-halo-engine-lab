@@ -175,7 +175,9 @@ struct PagedFlashKeys {
     }
 };
 
-template <bool Fp8>
+// Fp8 = void reads BF16 rows; attn::kv_grouped_rows::Fp8 (E8M0 group scales) or Fp8Unit (unit scale,
+// kv-fp8-e4m3-unit-v1) select the E4M3 decode of the same load body.
+template <class Fp8>
 struct FlashKvView {
     static constexpr bool step = true;
     const std::uint8_t* keys;
@@ -192,8 +194,8 @@ struct FlashKvView {
         const auto slot = wrapped ? position % slots : session::kv_tail_local_row(position, tail.device_rows);
         const auto* k = mapped ? static_cast<const std::uint8_t*>(tail.keys) : keys;
         const auto* v = mapped ? static_cast<const std::uint8_t*>(tail.values) : values;
-        if constexpr (Fp8) {
-            const attn::kv_grouped_rows::Fp8 layout{width};
+        if constexpr (!std::is_void_v<Fp8>) {
+            const Fp8 layout{width};
             const auto row = layout.offset(slot);
             load_fp8(smem_k, k + row, column, layout.scale_offset(column));
             load_fp8(smem_v, v + row, column, layout.scale_offset(column));
@@ -216,10 +218,11 @@ struct FlashKvView {
 
     __device__ __forceinline__ static void load_fp8(unsigned shared, const std::uint8_t* row, unsigned column,
                                                     std::size_t scale_offset) {
-        const auto scale = row[scale_offset];
+        std::uint8_t scale = 0U;
+        if constexpr (Fp8::scaled) scale = row[scale_offset];
         const auto packed = *reinterpret_cast<const uint2*>(row + column);
         const auto decode = [scale](unsigned pair) {
-            using Layout = attn::kv_grouped_rows::Fp8;
+            using Layout = Fp8;
             const auto low = Layout::decode(static_cast<std::uint8_t>(pair), scale);
             const auto high = Layout::decode(static_cast<std::uint8_t>(pair >> 8U), scale);
             return std::uint32_t{low} | std::uint32_t{high} << 16U;
@@ -259,8 +262,8 @@ struct FlashPagedRows {
         } else {
             const auto head = column / dim;
             const auto col = column % dim;
-            FlashKvView<false>::store(smem_k, attn::kv_grouped_rows::read_piece<uint4>(layout, key, head, col));
-            FlashKvView<false>::store(smem_v, attn::kv_grouped_rows::read_piece<uint4>(layout, value, head, col));
+            FlashKvView<void>::store(smem_k, attn::kv_grouped_rows::read_piece<uint4>(layout, key, head, col));
+            FlashKvView<void>::store(smem_v, attn::kv_grouped_rows::read_piece<uint4>(layout, value, head, col));
         }
     }
 };
@@ -973,7 +976,7 @@ __global__ void __launch_bounds__(256, 1)
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, kc, vc, pos0, rows, out, tiles, tiles * d.heads, 8, prepared);
 }
 
-template <bool Fp8>
+template <class Fp8>
 __global__ void __launch_bounds__(256, 1)
 flash_kv_view_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q,
                      const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
@@ -1359,8 +1362,18 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
                                   const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
                                   float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
                                   bool fp8) {
+    return flash_prepared_kv_view(d, prepared, q, keys, values, first, rows, out, failure, stream, tail,
+                                  fp8 ? KvViewForm::fp8_g32 : KvViewForm::bf16);
+}
+
+cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Flash& prepared, const float* q,
+                                  const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
+                                  float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
+                                  KvViewForm form) {
     constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
-    const auto kernel = fp8 ? flash_kv_view_kernel<true> : flash_kv_view_kernel<false>;
+    const auto kernel = form == KvViewForm::fp8_g32 ? flash_kv_view_kernel<attn::kv_grouped_rows::Fp8>
+                      : form == KvViewForm::fp8_unit ? flash_kv_view_kernel<attn::kv_grouped_rows::Fp8Unit>
+                                                     : flash_kv_view_kernel<void>;
     if (const auto status = flash_smem::reserve<bytes>(kernel);
         status != cudaSuccess) return status;
     const auto tiles = (rows + QB - 1U) / QB;
@@ -2011,6 +2024,7 @@ flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepare
 
 __global__ void merge_prepared_step_lane_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                                state::LaneView lanes, const float* workspace) {
+    (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
     if (!state::lane_writes(lanes, row)) {
         clear_decode_lane(d, images.out, row, 1U);
@@ -2068,6 +2082,7 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
 __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                         state::LaneView lanes, const float* workspace, unsigned partial_rows,
                                         bool one_full_window) {
+    (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
     if (!state::lane_writes(lanes, row)) return; // already cleared by the cache store
     const auto query = std::size_t{row} * d.heads + head;
@@ -2374,9 +2389,9 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
         d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || plan.splits == 1U) return status;
-    merge_planned_step_tiles<<<dim3(d.heads, lanes.lanes.lanes), d.head_dim, 0, stream>>>(
-        d, images, lanes.lanes, workspace, partial_rows, planning.one_full_window);
-    return cudaGetLastError();
+    return launch_pdl(merge_planned_step_tiles, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
+                      d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
+                      planning.one_full_window);
 }
 
 template <int KeyBlock>
@@ -2514,8 +2529,8 @@ cudaError_t launch_packed_prepared_step_lanes(const AttentionDims& d, const Prep
     flash_prepared_step_lane_tiles<TileRows, true, Packed><<<dim3(d.kv_heads, rows, splits), threads, 0, stream>>>(
         d, shape, images, lanes, workspace);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    merge_prepared_step_lane_tiles<<<dim3(d.heads, rows), d.head_dim, 0, stream>>>(d, images, lanes.lanes, workspace);
-    const auto status = cudaGetLastError();
+    const auto status = launch_pdl(merge_prepared_step_lane_tiles, dim3(d.heads, rows), dim3(d.head_dim), stream,
+                                   d, images, lanes.lanes, static_cast<const float*>(workspace));
     static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
     if (trace && status == cudaSuccess) {
         static thread_local std::bitset<DecodeLaneTile::rows> seen[2];

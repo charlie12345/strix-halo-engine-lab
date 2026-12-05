@@ -28,6 +28,13 @@ struct HipMoeExpertsLauncherConfig {
     bool grouped_exact_q51_down = false;
     bool q51_slot_parallel_down = false;
     bool deferred_moe_status = false;
+    // STRIX_QWEN_LEVER_EXT=moe-wave-rows (default on with the capability set; 0 = off): the serial per-slot routed experts with one wave per output row
+    // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
+    // one launch. Kinds outside the wave set keep the incumbent launches.
+    bool wave_rows = false;
+    // STRIX_QWEN_MOE_WAVE_PAIR=1 (default off, read once by parse_options): with wave_rows, each wave owns two output
+    // rows (one activation read per leaf, twice the weight bytes in flight); every row keeps its own chain and tree.
+    bool wave_pair = false;
     std::shared_ptr<const HipSetupQuiescenceGuard> q4k_a8_quiescence;
     std::shared_ptr<moe_q4k_a8::RuntimeDispatchStats> q4k_a8_stats;
     // Explicit experimental arithmetic; defaults retain every original path.
@@ -41,6 +48,14 @@ struct HipMoeExpertsLauncherConfig {
     // RoutePrune (FAST, default off): the lowest-weight route assignments leave the prefill route plan (moe_route_prune.hpp).
     moe_core::RoutePrune prefill_moe_route_prune{};
 };
+
+// q4mtp-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*): EXACT grouped gate/up
+// over the window's (row, slot) pairs plus the per-row moe-wave-rows down, bitwise the serial moe-wave-rows chain of
+// every row. Selected when no A8 arithmetic is configured; the A8 / Q5_1 union profiles keep their kernels.
+[[nodiscard]] inline bool moe_exact_window_rows_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
+    return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
+        !c.q51_slot_parallel_down && c.wave_rows && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+}
 
 void register_hip_moe_experts_kernel_variant(
     const ModelContract& model,
@@ -99,6 +114,10 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
 // the shared / routed row, 8 a NaN in every accumulation and shared element. Compares every byte of every row view,
 // the CSR header and the D1 record. Returns {words, words differing}.
 std::array<double, 2> known_moe_commit_combine_selftest(std::uint32_t rows, std::uint32_t flavor, std::uint32_t seed);
+// q4pf-P1 EXACT grouped routed experts (non-A8 gate/up/down) against the serial row-loop kernels on generated Qwen4
+// geometry (H 2048, I 512, E 256, top-8, BF16 rows, Q4_K gate/up, down Q4_K (12) or Q5_K (13)). Compares every output
+// byte. Returns {elements, elements differing, serial ms, grouped ms}.
+std::array<double, 4> moe_exact_grouped_selftest(std::uint32_t rows, std::uint32_t down_ggml_type, std::uint32_t seed);
 // Known-prompt prefill, A8 profile: all T rows (multiple of 8) of one routed step in one
 // call. Every 8-row chunk passes the window admission above (with the window's own
 // 8-row workspace); each per-row view must then be row 0 plus r times one stride.
@@ -137,5 +156,28 @@ public:
 private:
     HipMoeExpertsLauncherConfig config_;
 };
+
+// moe-wave-rows bitwise probe (review P2-2): one random fixture per case on the current device; the wave-row
+// gate+up and down chain are compared byte for byte with the incumbent per-slot block launches
+// (selected_projection_kernel / selected_down_accumulate_kernel from the cleared FP32 accumulation).
+namespace moe_wave_rows_probe {
+struct Case {
+    std::uint32_t gate_up_type = 12;  // ggml type of gate and up (Q4_K 12, Q5_K 13, Q8_0 8)
+    std::uint32_t down_type = 7;      // ggml type of down (Q5_1 7, Q8_0 8, Q5_K 13)
+    std::uint32_t hidden = 0;
+    std::uint32_t intermediate = 0;
+    std::uint32_t experts = 0;
+    std::uint32_t top_k = 0;
+    bool bf16_input = false;
+    bool pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR arm: two output rows per wave
+};
+struct Result {
+    std::uint64_t gate_up_bytes = 0;
+    std::uint64_t gate_up_differing_bytes = 0;
+    std::uint64_t down_bytes = 0;
+    std::uint64_t down_differing_bytes = 0;
+};
+[[nodiscard]] Result run(const Case& c, std::uint64_t seed);
+}  // namespace moe_wave_rows_probe
 
 }  // namespace strix

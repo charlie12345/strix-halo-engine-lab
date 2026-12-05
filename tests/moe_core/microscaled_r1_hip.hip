@@ -283,6 +283,22 @@ bool run_case(const Bank& bank, Buffers& b, unsigned rows, Mode mode, unsigned v
                      name, rows, mode_name(mode), variant);
         return false;
     }
+    {
+        // The tail-ahead gate_up (STRIX_MOE_R1_ONE_ROW_AHEAD) against the incumbent one-row kernel: same activation
+        // words for every routed slot, failed row and invalid id alike.
+        namespace d = r1::detail;
+        CHECK_HIP(hipMemset(b.activation, 0x5A, sizeof(std::uint16_t) * live_activation));
+        d::gate_up<F, kTopK><<<dim3(r1::gate_blocks(kFfn, d::kGateColumns), rows * kTopK), d::kThreads,
+                                r1::staged_input_bytes<F>(kHidden)>>>(b.args(bank.matrices));
+        CHECK_HIP(hipGetLastError());
+        const auto incumbent = fetch(b.activation, live_activation);
+        if (std::memcmp(act.data(), incumbent.data(), sizeof(std::uint16_t) * live_activation) != 0) {
+            std::fprintf(stderr, "%s FAIL ahead gate_up rows %u mode %s variant %u (ahead %d)\n", name, rows,
+                         mode_name(mode), variant, d::one_row_ahead_selected() ? 1 : 0);
+            return false;
+        }
+        CHECK_HIP(hipMemcpy(b.activation, act.data(), sizeof(std::uint16_t) * live_activation, hipMemcpyHostToDevice));
+    }
     if (rows == 1U && r1::detail::paired_down_selected()) {
         // Keep the exact same activations and check the incumbent combine explicitly.
         namespace d = r1::detail;

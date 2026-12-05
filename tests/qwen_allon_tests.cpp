@@ -34,7 +34,7 @@ unsigned count(bool fast_only) {
 // after CLI row admission. Separate instantiations model separate processes.
 template<unsigned Rows>
 struct Startup {
-    Env env{{strix::qwen_allon::master_env, "1"}};
+    Env env{{strix::qwen_allon::master_env, "fast"}};
     Startup() { run(env); }
     bool router() const {
         static const bool on = std::string_view(find(env, "STRIX_QWEN_ROUTER_BF16")) == "1";
@@ -87,7 +87,7 @@ int main() {
         const auto saved = injected;
         for (const auto rows : {32768U, 131072U, 262142U, 262143U, 262144U}) {
             injected.fill(false);
-            Env automatic{{master_env, "1"}};
+            Env automatic{{master_env, "fast"}};
             run(automatic);
             const auto gated = gate_long_prompt(rows, get_of(automatic),
                 [&](const char* name, const char* value) { automatic[name] = value; });

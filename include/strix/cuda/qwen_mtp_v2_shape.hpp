@@ -3,10 +3,11 @@
 // launcher and the CPU coverage test use one definition. Every (output, row) of the fused projection and every (feature, row) of the
 // hyper output is owned by exactly one warp / CTA; the per-pair FP32 chain does not depend on the shape (see the kernels).
 #include <cstdint>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_plemtp {
 
-constexpr std::uint32_t kV2Hidden = 2560U;          // = kHidden (qwen_plemtp.hpp)
+constexpr std::uint32_t kV2Hidden = ::strix::cuda::qwen_exp::kShape.hidden;          // = kHidden (qwen_plemtp.hpp)
 constexpr std::uint32_t kV2ProjWarpsPerCta = 8U;    // 256 threads
 constexpr std::uint32_t kV2DecodeRowsMax = 8U;      // decode-side shapes up to here (unchanged by the prefill shapes)
 

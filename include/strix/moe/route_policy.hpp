@@ -50,6 +50,18 @@ inline constexpr unsigned kGfx1151RouteLanes = 256U;
 inline constexpr unsigned kGfx1151RouteExperts = 2U * kGfx1151RouteLanes;
 inline constexpr unsigned kGfx1151RouteMaxTopK = 16U;
 
+// Experts per lane of the gfx1151 route tree: the 256 lanes own `Experts / 256` experts each (lane, lane + 256). 2 = the
+// 512-expert instance (kGfx1151RouteExperts, every existing engine); 1 = a 256-expert model (Qwen4-35B-A3B). The existing
+// constants and validate(policy) stay 512-only; validate(policy, experts) admits the other instance.
+template <unsigned Experts>
+struct Gfx1151RouteShape {
+    static constexpr unsigned lanes = kGfx1151RouteLanes, experts = Experts, per_lane = Experts / kGfx1151RouteLanes;
+    static_assert(Experts % kGfx1151RouteLanes == 0U && (per_lane == 1U || per_lane == 2U),
+                  "gfx1151 route tree: 256 or 512 experts (1 or 2 per lane)");
+};
+inline constexpr unsigned kGfx1151RouteExpertsOnePerLane = kGfx1151RouteLanes;
+static_assert(Gfx1151RouteShape<kGfx1151RouteExperts>::per_lane == 2U);
+
 // In selection order, any empty slots are at the end. Publish the status in
 // addition to preserving the expert-count sentinel for downstream readers.
 STRIX_MOE_ROUTE_HD constexpr RouteStatus route_status_from_last_id(std::uint32_t id, std::uint32_t experts) {
@@ -81,17 +93,18 @@ struct RoutePolicy {
 };
 
 // nullptr when the policy is bindable, else the reason.
-constexpr const char* validate(const RoutePolicy& p) {
+constexpr const char* validate(const RoutePolicy& p, unsigned gfx1151_experts) {
     if (p.experts == 0U || p.top_k == 0U || p.top_k > p.experts) return "route policy: need 0 < top_k <= experts";
     if (p.n_group != 1U || p.topk_group != 1U) return "route policy: group-limited routing is not bound (n_group = topk_group = 1)";
     if (p.math == RouteMath::gfx1151_v1 &&
         (p.score != RouteScore::softmax || p.selection_bias || p.key != RouteKey::float_serial ||
-         p.order != RouteOrder::selection || p.experts != kGfx1151RouteExperts || p.top_k > kGfx1151RouteMaxTopK ||
+         p.order != RouteOrder::selection || p.experts != gfx1151_experts || p.top_k > kGfx1151RouteMaxTopK ||
          (p.renormalize && !p.renorm_single) || p.renorm_eps != 0.0F || p.scale != 1.0F)) {
-        return "route policy: gfx1151_v1 needs 512-expert unbiased softmax, top_k <= 16, selection order, and unit scale without epsilon";
+        return "route policy: gfx1151_v1 needs the bound expert count (512, or 256 in a 256-expert build) with unbiased softmax, top_k <= 16, selection order, and unit scale without epsilon";
     }
     return nullptr;
 }
+constexpr const char* validate(const RoutePolicy& p) { return validate(p, kGfx1151RouteExperts); }
 
 namespace detail {
 inline void route_word_is_not_an_enumerator() {}  // not constexpr on purpose: reaching it is a compile error

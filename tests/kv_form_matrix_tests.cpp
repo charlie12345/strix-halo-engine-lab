@@ -8,6 +8,7 @@
 //   - EXACT unchanged: no request resolves to native on every engine, every lossy request under exact is refused;
 //   - --kv binding: bind_main strips the option, refuses a contract-only form with the table note, keeps native.
 #include "strix/session/kv_form_matrix.hpp"
+#include "strix/serve/resident_kv_format.hpp"
 #include "strix/session/kv_row_append.hpp"
 #include "strix/serve/paged_attention_metadata.hpp"
 #include "strix/serve/resident_kv.hpp"
@@ -980,6 +981,102 @@ void cuda_paged_quantized_decline() {
 
 }  // namespace
 
+// Writer variants: --kv nvfp4-recip / nvfp4-mae-v1 / fp8-e4m3 on Inkling CUDA only, FAST class (EXACT refuses); the CUDA
+// paged16 default stays mae-v1 on every backend (mae-v2 is opt-in); unit-scale E4M3 rows encode / decode.
+void form_variants() {
+    using strix::profile::Name;
+    namespace g = strix::attn::nvfp4_group;
+    using Unit = strix::attn::kv_grouped_rows::Fp8Unit;
+    const auto* v4 = kf::variant("nvfp4-recip");
+    const auto* v8 = kf::variant("fp8-e4m3");
+    const auto* v1 = kf::variant("nvfp4-mae-v1");
+    check(v4 && v8 && v1 && !kf::variant("nvfp4"), "variant words are listed");
+    check(v1 && v1->identity == "kv-nvfp4-g16-paged16-mae-v1", "the previous paged16 writer stays selectable");
+    for (const auto& w : kvp::kVariantWords) {
+        kvp::Request q;
+        kvp::set(q, w.word);
+        check(q.variant == w.word && q.value == w.precision && kf::variant(w.word), "--kv variant word parses");
+    }
+    check(v4 && v4->identity == "kv-nvfp4-g16-paged16-mae-v2" && v8 && v8->identity == "kv-fp8-e4m3-unit-v1",
+          "variant identities");
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto r = kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, tier, "nvfp4-recip", true);
+        check(r.precision == kvp::Precision::nvfp4 && r.form == g::kRecipIdentity, "nvfp4-recip resolves");
+        check(r.identity() == "kv=nvfp4@kv-nvfp4-g16-paged16-mae-v2", "nvfp4-recip identity is distinct");
+        check(strix::serve::resident_nvfp4_form(r) == strix::kv::Form::nvfp4_g16_paged &&
+                  strix::serve::resident_nvfp4_rule(r) == g::Rule::reciprocal_scale &&
+                  strix::serve::resident_kv_layout_name(r, true) == "paged16", "nvfp4-recip binds the paged16 layout + rule");
+        auto copy = r;
+        strix::serve::resolve_resident_kv_layout(copy, true);
+        check(copy.form == r.form, "the compact switch keeps the variant form");
+        const auto old = kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, tier, "nvfp4-mae-v1", true);
+        auto old_copy = old;
+        strix::serve::resolve_resident_kv_layout(old_copy, true, true);
+        check(old_copy.form == "kv-nvfp4-g16-paged16-mae-v1" && strix::serve::resident_nvfp4_rule(old) == g::Rule::mae_v1 &&
+                  strix::serve::resident_kv_layout_name(old, true) == "paged16" &&
+                  old.identity() == "kv=nvfp4@kv-nvfp4-g16-paged16-mae-v1", "nvfp4-mae-v1 keeps the old writer");
+        const auto f = kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, tier, "fp8-e4m3", false);
+        check(f.precision == kvp::Precision::fp8 && strix::serve::resident_fp8_unit(f) &&
+                  f.identity() == "kv=fp8@kv-fp8-e4m3-unit-v1", "fp8-e4m3 resolves");
+    }
+    const auto refused = [](auto fn) {
+        try { fn(); } catch (const kvp::RequestError&) { return true; }
+        return false;
+    };
+    for (const auto tier : {Name::standard, Name::quality})
+        check(refused([&] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, tier, "nvfp4-recip"); }) &&
+                  refused([&] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, tier, "fp8-e4m3"); }),
+              "EXACT / quality refuse the variants");
+    check(refused([] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::hip, Name::fast, "nvfp4-recip"); }) &&
+              refused([] { (void)kf::resolve_variant(kf::Engine::qwen27, kf::Backend::cuda, Name::fast, "fp8-e4m3"); }) &&
+              refused([] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, Name::fast, "nvfp4-recip", false); }) &&
+              refused([] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, Name::fast, "fp4"); }) &&
+              refused([] { (void)kf::resolve_variant(kf::Engine::inkling, kf::Backend::cuda, Name::fast, "fp8-e4m3", true); }),
+          "variants are refused off their row, without pages, with pages when linear-only, or unknown");
+    check(strix::kv::effective_writer(strix::kv::Form::bf16, strix::kv::Writer::nvfp4_recip) == strix::kv::Writer::standard &&
+              strix::kv::effective_writer(strix::kv::Form::nvfp4_g16_paged, strix::kv::Writer::nvfp4_recip) ==
+                  strix::kv::Writer::nvfp4_recip &&
+              strix::kv::effective_writer(strix::kv::Form::e4m3_e8m0_g32, strix::kv::Writer::fp8_unit) ==
+                  strix::kv::Writer::fp8_unit, "a writer variant applies to its own form only");
+    // Plain nvfp4: the table resolution names no paged writer; the paged16 binding picks the backend default
+    // (mae-v1 on both backends until the mae-v2 gate rows pass).
+    kvp::Request plain;
+    kvp::set(plain, "nvfp4");
+    const auto d = kf::resolve(kf::Engine::inkling, kf::Backend::cuda, Name::fast, plain, true);
+    check(strix::serve::resident_nvfp4_rule(d) == g::Rule::mae_v1 && d.form != g::kRecipIdentity, "table form unchanged");
+    check(strix::serve::paged_nvfp4_default_form(true) == "kv-nvfp4-g16-paged16-mae-v1" &&
+              strix::serve::paged_nvfp4_default_form(false) == "kv-nvfp4-g16-paged16-mae-v1", "paged16 default stays mae-v1");
+    // The process writer binds once; a second, different binding is refused.
+    check(strix::kv::bind_process_writer(strix::kv::Writer::nvfp4_recip) &&
+              strix::kv::bind_process_writer(strix::kv::Writer::nvfp4_recip) &&
+              !strix::kv::bind_process_writer(strix::kv::Writer::standard) &&
+              strix::kv::process_writer() == strix::kv::Writer::nvfp4_recip, "process writer binds once");
+    // Unit-scale E4M3: every finite code round-trips, satfinite clamp, NaN code, RNE to the nearest code.
+    bool round = true;
+    for (unsigned c = 0; c < 256U; ++c) {
+        if ((c & 0x7FU) == 0x7FU) continue;
+        const float x = strix::weight::scalar_float::e4m3(static_cast<std::uint8_t>(c));
+        round = round && Unit::encode(x) == c &&
+                Unit::decode(static_cast<std::uint8_t>(c), 0x55U) == strix::weight::scalar_float::bf16_encode(x);
+    }
+    check(round, "E4M3 unit codes round-trip (scale byte ignored)");
+    check(Unit::encode(1.0e6F) == 0x7EU && Unit::encode(-1.0e6F) == 0xFEU && Unit::encode(464.0F) == 0x7EU &&
+              (Unit::encode(std::nanf("")) & 0x7FU) == 0x7FU, "satfinite clamp to 448 and NaN code");
+    std::mt19937 rng(77U);
+    std::uniform_real_distribution<float> u(-500.0F, 500.0F);
+    bool nearest = true;
+    for (int i = 0; i < 20000; ++i) {
+        const float x = u(rng) * (i % 3 == 0 ? 0.001F : 1.0F);
+        const float got = std::fabs(strix::weight::scalar_float::e4m3(Unit::encode(x)) - x);
+        for (unsigned c = 0; c < 0x7FU; ++c) {
+            const float y = strix::weight::scalar_float::e4m3(static_cast<std::uint8_t>(c | (x < 0.0F ? 0x80U : 0U)));
+            nearest = nearest && (std::fabs(x) > 448.0F || got <= std::fabs(y - x));
+        }
+    }
+    check(nearest, "unit E4M3 encode picks a nearest code");
+    check(Unit{128}.stride() == 128U && Unit{100}.stride() == 112U && Unit{128}.offset(3) == 384U, "unit row stride");
+}
+
 int main() {
     table_shape();
     drift_guard();
@@ -997,6 +1094,7 @@ int main() {
     resident_kv_regimes();
     compact_paged_nvfp4();
     cuda_paged_quantized_decline();
+    form_variants();
     if (failures != 0) {
         std::fprintf(stderr, "strix-kv-form-matrix-tests: %d failure(s)\n", failures);
         return 1;

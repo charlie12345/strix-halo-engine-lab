@@ -11,6 +11,7 @@
 #include "core/row_transforms.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
+#include "moe_core/expert_gemm_select.hpp"
 #include "moe_core/grouped_plan_tile.hpp"
 #include "strix/device_allocation_error.hpp"
 #include "strix/device/runtime.hpp"
@@ -177,15 +178,12 @@ public:
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth), programs_(*this, stream_, step_graphs) {
 #if !defined(__HIPCC__)
-        const bool split_rows = env_flag_default_off("STRIX_DENSE_ROWS_SPLIT_K");
-        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND");
-            split_rows || (enable && std::string_view(enable) == "1")) {
+        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND"); enable && std::string_view(enable) == "1") {
             int units = 0;
             check(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, mini_gpu::current_device()));
             if (units <= 0) throw std::runtime_error("Inkling 2 Mini: invalid CUDA SM count");
             rows_profile_.emplace();
             rows_profile_->units = static_cast<unsigned>(units);
-            if (split_rows) rows_split_scratch_.emplace(std::size_t{kVocabulary} * cuda_core::kBf16RowsSplitChains);
         }
         if (max_rows_ > cuda_core::kMaxShortRows) {
             big_context_.reset(cuda_core::dense_big_ctx_create());
@@ -229,10 +227,8 @@ public:
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
         const auto route = cuda_dense_rows();
-        const auto split = rows_split_scratch_ && chunk_kind_ != MiniAppendKind::prefill
-            ? cuda_core::Bf16RowsSplit{step_projection_profile(), rows_split_scratch_->span()} : cuda_core::Bf16RowsSplit{};
         return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(),
-                                              planes_report, nullptr, route, cuda_rows_profile(route), split);
+                                              planes_report, nullptr, route, cuda_rows_profile(route));
     }
 #endif
 #if !defined(__HIPCC__)
@@ -490,8 +486,52 @@ public:
         }
         moe_w4a4_ = enabled;
         moe_w4a4_class_ = activations;
+        // moeport B (wave4/merge/moeport-SPEC.md 3.5): with an NVFP4 W4A4 class bound, CUDA FAST decode / verify rows run
+        // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
+        // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
+        // The body comes from the shared expert GEMM table (moe_core/expert_gemm_select.hpp) for the decode / verify
+        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, opt-in (STRIX_MOE_EXPERT_GEMM=w4a4) until the
+        // device gate passes. The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
+        // binds the block-scaled image (same admission predicate as the explicit switch) and reserves the arena.
+        if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ &&
+            mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()) == nullptr) {
+            enable_block_scaled_moe_decode();
+            narrow_decode_expert_tiles_ = true;
+            reserve_small_m_arena();
+        }
 #endif
     }
+
+#if !defined(__HIPCC__)
+    [[nodiscard]] static bool w4a4_decode_rows_selected(bool mxfp8_bank) {
+        namespace gemm = moe_core::expert_gemm;
+        return gemm::select(mxfp8_bank ? gemm::ExpertWeights::mxfp8 : gemm::ExpertWeights::nvfp4,
+                   mini_integer::device_caps(), moe_core::microscaled_r1::kMaxLaunchRows, true,
+                   gemm::override_from_env()) != gemm::Body::incumbent;
+    }
+    [[nodiscard]] mini_grouped::BlockScaledDecodeRequest block_scaled_decode_request() const {
+        return {lowprec::block_scaled_decode_capability(mini_integer::device_caps()).available() &&
+                    mini_grouped::CudaBackend::native_mxfp8_supported(),
+                wide_grouped_decode_.min_rows != 0U, route_prune_,
+                integer_ && integer_->moe_active(MiniAppendKind::decode)};
+    }
+    // Arena of the shared small-M decode / verify path (moe_core/expert_small_m.hpp), sized for this decoder's launch rows.
+    void reserve_small_m_arena() {
+        if (small_m_arena_ || !moe_decode_image_) return;
+        const auto bytes = moe_core::expert_small_m::bytes(max_rows_, kExpertsPerToken, kExperts, MiniMoeConfig::hidden,
+                                                           MiniMoeConfig::intermediate);
+        if (bytes == 0U) return;
+        small_m_arena_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(bytes);
+        programs_.reset_step_graph();
+        std::fprintf(stderr, "strix-moe-small-m-arena bytes=%zu rows=%u\n", bytes,
+                     std::min(max_rows_, moe_core::expert_small_m::kMaxRows));
+    }
+    [[nodiscard]] moe_core::expert_small_m::Workspace small_m_workspace() const {
+        if (!small_m_arena_) return {};
+        return {small_m_arena_->span(), mini_integer::device_caps(), small_m_ready_.data(),
+                std::min(max_rows_, moe_core::expert_small_m::kMaxRows)};
+    }
+#endif
 
 #if !defined(__HIPCC__)
     [[nodiscard]] moe_core::grouped_w4a4::Activations moe_w4a4_class(unsigned layer) const noexcept {
@@ -715,11 +755,8 @@ public:
 #else
         if (moe_decode_image_) return;
         const auto caps = lowprec::block_scaled_decode_capability(mini_integer::device_caps());
-        if (!caps.available() || !mini_grouped::CudaBackend::native_mxfp8_supported())
-            throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE requires a native SM120 image");
-        if (wide_grouped_decode_.min_rows != 0U || route_prune_ ||
-            (integer_ && integer_->moe_active(MiniAppendKind::decode)))
-            throw std::invalid_argument("block-scaled decode cannot combine with a decode MoE override");
+        if (const char* refusal = mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()))
+            throw std::invalid_argument(std::string("STRIX_INK_MOE_BLOCK_SCALED_DECODE: ") + refusal);
         const auto bank = [this](unsigned layer) { return weights_.experts(layer); };
         const auto format = [this](unsigned layer) { return weights_.expert_format(layer); };
         const auto binding = weights_.narrow_experts()
@@ -729,6 +766,8 @@ public:
             throw std::invalid_argument("block-scaled decode found no eligible expert banks");
         moe_decode_image_ = std::make_unique<mini_gpu::Buffer<std::uint8_t>>(binding.workspace_bytes);
         moe_decode_operands_ = binding.operands;
+        small_m_ready_ = binding.small_m_ready;
+        if (w4a4_decode_rows_selected(false) || w4a4_decode_rows_selected(true)) reserve_small_m_arena();
         programs_.reset_step_graph();
         std::fprintf(stderr, "strix-moe-block-scaled-decode %s nvfp4=%u mxfp8=%u workspace=%zu descriptor_capacity=%u\n",
                      lowprec::kBlockScaledDecodeIdentity.data(), binding.nvfp4_layers, binding.mxfp8_layers,
@@ -764,6 +803,16 @@ public:
     // on the admitted chunk or the pieces. Set once before any append; the command line keeps its one-row route.
     void keep_prefill_grouped() noexcept { grouped_prefill_ = !kBackendHip; }
     [[nodiscard]] bool prefill_grouped() const noexcept { return grouped_prefill_; }
+    // HIP fixed WMMA identity: prompt rows on the packed R1 form at every prefill chunk height
+    // (mini_resident_chunk_route fixed_prompt_rows); the flags and expert scratch are sized for max_rows_ packed rows
+    // only with packed cohort rows, which the route also requires.
+    [[nodiscard]] bool fixed_prompt_moe_rows() const noexcept {
+#if defined(__HIPCC__)
+        return dense_policy_.hip_fixed_wmma() && cohort_rows_;
+#else
+        return false;
+#endif
+    }
     // The rotated integer prefill class is selected (images built and on): prompt rows then run a lossy class.
     [[nodiscard]] bool prefill_iu4_selected() const noexcept {
 #if defined(__HIPCC__)
@@ -790,7 +839,8 @@ public:
                mini_gpu::Stream stream) {
 #if defined(__HIPCC__)
         const bool wide_decode = dense_policy_.hip_packed_decode(chunk_kind_, route_.packed_moe, wide_served_rows_);
-        check(serve::enqueue_resident_hip_dense(dense_policy_, input, width, rows, projections, kVocabulary, stream,
+        const auto policy = dense_policy_.for_dense_pass(chunk_kind_ == serve::ResidentAppendKind::verify);
+        check(serve::enqueue_resident_hip_dense(policy, input, width, rows, projections, kVocabulary, stream,
                                                route_.packed_moe, wide_decode, force_wide_verify_,
                                                programs_.packs_resident_verify_dense()));
 #else
@@ -807,6 +857,26 @@ public:
                core::Bf16Operand operand) {
         check(enqueue_controller_dense(weights_.controller_certificate(), input, width, rows, projections, stream_,
                                        big_context_.get(), operand, cuda_dense_rows()).status);
+    }
+
+    // Before a drafter's graph records (ResidentDFlashTarget::prepare_dense_capture): the dense context of this
+    // stream holds planes for max_rows_ x the widest drafter input and the split table of each width, so the big
+    // path never allocates, copies or synchronizes inside a capture. Same kernels, same bits. A failure is
+    // reported and left to the capture's eager fallback.
+    void prepare_dense_capture(std::span<const unsigned> requested) {
+        if (!big_context_) return;
+        const auto widths = ::strix::device::capture_dense_widths(requested);
+        if (widths.empty()) return;
+        auto status = cuda_core::dense_big_reserve(max_rows_, std::max(widths.back(), 2U * kHiddenWidth), 0U, 3,
+                                                   big_context_.get());
+        if (status == cudaSuccess) status = cuda_core::dense_big_prepare_bf16(widths, *big_context_.get());
+        if (status != cudaSuccess) (void)cudaGetLastError();
+        std::string list;
+        for (const auto width : widths) list += (list.empty() ? "" : ",") + std::to_string(width);
+        std::fprintf(stderr, "strix-dense-capture-prep/v1 route=draft widths=%s max_rows=%u reserved_bytes=%llu "
+                     "status=%s\n", list.c_str(), max_rows_,
+                     static_cast<unsigned long long>(cuda_core::dense_big_reserved_bytes(big_context_.get())),
+                     status == cudaSuccess ? "ok" : cudaGetErrorName(status));
     }
 #endif
 
@@ -1507,7 +1577,17 @@ private:
         if (moe_w4a4_class_ == moe_core::grouped_w4a4::Activations::mxfp8 && rows <= 1U) grouped_low_bit = false;
 #endif
         route_ = mini_integer_chunk_route(kind, rows, packed_decode_, grouped_low_bit, cohort_rows_, grouped_prefill_,
-                                          integer_ && integer_->moe_active(integer_kind_));
+                                          integer_ && integer_->moe_active(integer_kind_), fixed_prompt_moe_rows());
+#if defined(__HIPCC__)
+        if (kind == MiniAppendKind::prefill && fixed_prompt_moe_rows()) {
+            static const bool receipt = [] {
+                std::fprintf(stderr, "strix-fixed-prompt-moe/v1 prompt_rows=r1-rows identity=%s\n",
+                             serve::ResidentDensePolicy::hip_candidate_identity);
+                return true;
+            }();
+            (void)receipt;
+        }
+#endif
         chunk_kind_ = kind;
 #if defined(__HIPCC__)
         chunk_iu4_ = iu4_on_ && kind == MiniAppendKind::prefill && rows > 1U;
@@ -1655,6 +1735,10 @@ private:
     std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_nvfp4_;
     std::array<moe_core::grouped_w4a4::Activations, kPhysicalLayers> moe_decode_operands_{};
     std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> moe_decode_image_;
+#if !defined(__HIPCC__)
+    std::array<bool, kPhysicalLayers> small_m_ready_{};
+    std::unique_ptr<mini_gpu::Buffer<std::uint8_t>> small_m_arena_;
+#endif
 #else
     bool moe_iu4_ = false, iu4_on_ = false, chunk_iu4_ = false;  // images built, class selected, this chunk
     std::array<moe_core::grouped_iu4a4::LayerImages, kPhysicalLayers> iu4_images_{};
@@ -1748,7 +1832,6 @@ private:
     mini_gpu::Buffer<std::uint16_t> zero_padding_;
 #if !defined(__HIPCC__)
     std::optional<device::Profile> rows_profile_;
-    std::optional<mini_gpu::Buffer<float>> rows_split_scratch_;
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
 #endif

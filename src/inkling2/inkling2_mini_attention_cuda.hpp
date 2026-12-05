@@ -68,12 +68,12 @@ inline cudaError_t enqueue_mini_cuda_attention(
     if (cache.pages) {
         return cuda_core::append_attention_prepared_paged(dims, logits, rows.queries, rows.keys, rows.values,
             cache.pages, cache.form, rows.first_position, rows.count, rows.output, stream, failure, device_position,
-            paged_split, kv_written);
+            paged_split, kv_written, cache.writer);
     }
     if (cache.form == attn::kv_grouped_rows::Fp8::form) {
         if (device_position) return cudaErrorInvalidValue;
         return cuda_core::append_attention_prepared_fp8(dims, logits, rows.queries, rows.keys, rows.values,
-            cache.keys, cache.values, rows.first_position, rows.count, rows.output, stream, failure, tail);
+            cache.keys, cache.values, rows.first_position, rows.count, rows.output, stream, failure, tail, cache.writer);
     }
     if (cache.host_keys) {
         if (device_position) return cudaErrorInvalidValue;
@@ -213,7 +213,7 @@ inline cudaError_t enqueue_mini_cuda_paged_lanes(
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
     return cuda_core::append_attention_prepared_paged_lanes(dims, shape, images, lanes, cache.form, stream, failure,
-                                                           metadata, split_records, row_split, kv_written);
+                                                           metadata, split_records, row_split, kv_written, cache.writer);
 }
 
 inline cudaError_t enqueue_mini_cuda_paged_step_lanes(
@@ -228,7 +228,7 @@ inline cudaError_t enqueue_mini_cuda_paged_step_lanes(
     const cuda_core::PreparedBf16LaneImages images{rows.queries, rows.keys, rows.values, rows.relative_logits,
                                                   rows.sinks, rows.output};
     return cuda_core::append_attention_prepared_paged_step_lanes(dims, shape, images, lanes, cache.form, stream, failure,
-                                                                  row_split, kv_written);
+                                                                  row_split, kv_written, cache.writer);
 }
 
 // The lanes of a replayed multi-request decode step (shared strix/cuda_core/attention_step_lanes.hpp):

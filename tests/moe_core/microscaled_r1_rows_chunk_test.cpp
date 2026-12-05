@@ -36,6 +36,14 @@ static_assert(r1::hip_whole_expert_capacity(true, 8U) == 8U);
 static_assert(r1::hip_whole_expert_capacity(true, 9U) == 16U);
 static_assert(r1::hip_whole_expert_capacity(true, 16U) == 16U);
 static_assert(r1::hip_whole_expert_capacity(true, 17U) == 0U);
+// launch(): only a narrow verify window (< 8 rows) takes the whole-expert tile; cohort chunks never do.
+static_assert(r1::hip_whole_expert_launch_capacity(true, 2U, true) == 4U);
+static_assert(r1::hip_whole_expert_launch_capacity(true, 7U, true) == 8U);
+static_assert(r1::hip_whole_expert_launch_capacity(true, 8U, true) == 0U);
+static_assert(r1::hip_whole_expert_launch_capacity(true, 9U, true) == 0U);
+static_assert(r1::hip_whole_expert_launch_capacity(true, 4U, false) == 0U);
+static_assert(r1::hip_whole_expert_launch_capacity(true, 9U, false) == 0U);
+static_assert(r1::hip_whole_expert_launch_capacity(false, 4U, true) == 0U);
 
 // With three slots per row, row 10 straddles the assignment mask words.
 constexpr unsigned kExpertAssignmentMask[]{(1U << 30U), (1U << 0U) | (1U << 2U)};

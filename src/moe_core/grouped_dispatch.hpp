@@ -4,6 +4,7 @@
 #include "moe_core/device_grouped_plan.hpp"
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/expert_major_plan.hpp"
+#include "moe_core/expert_small_m.hpp"
 #include "moe_core/grouped_rows.hpp"
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "moe_core/grouped_calibration.hpp"
@@ -153,9 +154,21 @@ struct CudaBackend {
     static constexpr auto quantize_mxfp8 = cuda::core::grouped_w4a4::quantize_mxfp8;
     static constexpr auto launch_mxfp8_image = cuda::core::grouped_w4a4::launch_mxfp8_image;
     static cudaError_t launch_w4a4(const grouped_w4a4::Args& a, cudaStream_t s) { return cuda::core::grouped_w4a4::launch(a, s); }
+    // Small-M plan-driven expert GEMM of the block-scaled decode / verify launch (moe_core/expert_small_m.hpp).
+    using SmallMArgs = cuda::core::grouped_w4a4::SmallMArgs;
+    static constexpr auto small_m_gate = cuda::core::grouped_w4a4::small_m_gate;
+    static constexpr auto small_m_down = cuda::core::grouped_w4a4::small_m_down;
 #endif
 };
 #endif
+
+// Early-release instances of the gather and the expert activation (grouped_rows / expert_activation release_dependents):
+// only on a backend whose tall body launches with a programmatic dependency in this process (grouped_plan_tile).
+template<class Backend>
+inline bool release_tall_pdl() {
+    if constexpr (requires { Backend::tall_plan_tile; }) return grouped_plan_tile::tall_pdl_process();
+    else return false;
+}
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 // Preserve FP32 router projection accumulation and row order.
@@ -398,6 +411,8 @@ struct Workspace {
     RegisterScales register_scales{};
     SparsePretile sparse_pretile{};
     grouped_microscaled::Arithmetic arithmetic{};
+    // Small-M plan-driven arena of the block-scaled decode / verify launch (empty: off; moe_core/expert_small_m.hpp).
+    expert_small_m::Workspace small_m{};
 };
 
 struct WorkspaceElements {
@@ -845,9 +860,27 @@ inline bool admit_mxfp8(unsigned layer, std::span<const ExpertWeights> matrices)
     return true;
 }
 
+// One admission predicate for the block-scaled decode image (every bind site: the explicit switch and the W4A4 class gate of
+// a model). Returns the refusal, or nullptr when the image may bind.
+struct BlockScaledDecodeRequest {
+    bool capability = false;          // lowprec block-scaled decode capability and a native image
+    bool wide_grouped = false;        // a wide grouped decode override is bound
+    bool route_prune = false;         // routed-expert pruning is bound
+    bool integer_decode = false;      // an integer MoE decode override is active
+};
+[[nodiscard]] constexpr const char* block_scaled_decode_refusal(BlockScaledDecodeRequest r) noexcept {
+    if (!r.capability) return "block-scaled decode requires a native SM120 image";
+    if (r.wide_grouped || r.route_prune || r.integer_decode)
+        return "block-scaled decode cannot combine with a decode MoE override";
+    return nullptr;
+}
+
 template <unsigned Layers>
 struct BlockScaledDecodeBinding {
     std::array<grouped_w4a4::Activations, Layers> operands{};
+    // Layer admitted for the small-M plan-driven bodies (expert_small_m): every NVFP4 W4A4 layer; MXFP8 layers whose expert
+    // matrices keep the contiguous row order (the MXFP8 small-M body reads rows in order).
+    std::array<bool, Layers> small_m_ready{};
     std::size_t workspace_bytes = 0U;
     unsigned nvfp4_layers = 0U, mxfp8_layers = 0U;
 };
@@ -916,9 +949,14 @@ template <class Config, class Banks, class Format>
         if (format == MatrixFormat::mxfp8 && admit_mxfp8<Config>(layer, matrices)) {
             result.operands[layer] = A::mxfp8;
             ++result.mxfp8_layers;
+            result.small_m_ready[layer] = std::all_of(matrices.begin(), matrices.end(), [](const ExpertWeights& m) {
+                return m.gate_up.row_order == weight::microscaled::RowOrder::contiguous &&
+                       m.down.row_order == weight::microscaled::RowOrder::contiguous;
+            });
         } else if (format == MatrixFormat::nvfp4 && admit_w4a4<Config>(layer, matrices)) {
             result.operands[layer] = A::nvfp4;
             ++result.nvfp4_layers;
+            result.small_m_ready[layer] = true;
         }
     }
     if (result.nvfp4_layers != 0U) result.workspace_bytes = workspace_requirement<Config>(rows, A::nvfp4).nvfp4;
@@ -1077,6 +1115,49 @@ inline bool preflight_visit(
     return true;
 }
 
+// Small-M plan-driven decode / verify launch (moe_core/expert_small_m.hpp): plan + map + gate-up on the backend, the
+// configuration's activation over the padded sorted rows unless the gate-up epilogue stored it, down, then the shared combine
+// over the arena's combine rows, route weights and FP32 down rows.
+template<class Config, class Backend>
+inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::span<const float> input,
+                                                std::span<float> output, const Workspace& workspace,
+                                                std::span<const unsigned> ids, std::span<const ExpertWeights> matrices,
+                                                typename Backend::Stream stream) {
+    static_assert(sizeof(ExpertWeights) == 2U * sizeof(weight::microscaled::PackedMatrix), "ExpertWeights = {gate_up, down}");
+    const bool mx = Config::format(plan.physical_layer) == weight::microscaled::MatrixFormat::mxfp8;
+    const auto l = expert_small_m::layout(plan.rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate);
+    if (workspace.small_m.arena.size() < l.bytes || matrices.size() != Config::experts) return Backend::invalid_value;
+    auto* const arena = workspace.small_m.arena.data();
+    typename Backend::SmallMArgs a{mx, ids.data(), plan.rows, Config::top_k, Config::experts, Config::hidden,
+                                   Config::intermediate, plan.combine_rows.data(), plan.assignment_weights.data(),
+                                   plan.failure, &matrices.data()->gate_up, arena, input.data(),
+                                   mx ? nullptr : workspace.nvfp4.data(),
+                                   mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations)};
+    if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+        if (!mx && Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+            expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
+                                         Config::Activation::up_cap)) {
+            a.gate_cap = Config::Activation::gate_cap;
+            a.up_cap = Config::Activation::up_cap;
+        }
+    }
+    auto* const fp32 = reinterpret_cast<float*>(arena + l.fp32);
+    auto* const bf16 = reinterpret_cast<std::uint16_t*>(arena + l.bf16);
+    bool fused = false;
+    auto status = Backend::small_m_gate(a, &fused, stream);
+    if (status != Backend::success) return status;
+    if (!fused) {
+        status = Config::Activation::launch({fp32, bf16, l.plan.rows, Config::intermediate, 2U * Config::intermediate,
+                                            Config::intermediate, plan.failure}, stream);
+        if (status != Backend::success) return status;
+    }
+    status = Backend::small_m_down(a, stream);
+    if (status != Backend::success) return status;
+    return Config::Combine::launch({fp32, Config::hidden, reinterpret_cast<const std::uint32_t*>(arena + l.combine_rows),
+                                    reinterpret_cast<const float*>(arena + l.weights), plan.rows, Config::top_k,
+                                    Config::hidden, output.data(), Config::hidden, plan.failure}, stream);
+}
+
 template<class Config, class Backend>
 inline typename Backend::Status enqueue_visit(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
@@ -1180,7 +1261,9 @@ inline typename Backend::Status enqueue_visit(
             if (status != Backend::success) return status_at("NVFP4 gate-up projection", status);
             if (!gate_args.store_bf16_activation) {
                 status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
-                                                    Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+                                                    Config::intermediate, gate_width, Config::intermediate, plan.failure,
+                                                    expert_activation::Form::softcapped_swiglu,
+                                                    release_tall_pdl<Backend>()}, stream);
                 if (status != Backend::success) return status_at("BF16 expert activation", status);
             }
             if (!grouped_w4a4::w4a4_down(plan.activations)) {
@@ -1224,7 +1307,8 @@ inline typename Backend::Status enqueue_visit(
                                  workspace.bf16.data(), Config::hidden, plan.failure}, stream);
     } else {
         status = Backend::gather({input.data(), Config::hidden, plan.assignment_rows.data(), assignments,
-                                  Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure}, stream);
+                                  Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure,
+                                  release_tall_pdl<Backend>()}, stream);
     }
     if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -1302,7 +1386,9 @@ inline typename Backend::Status enqueue_visit(
         else status = project_rows(gate_up);
         if (status != Backend::success) return status;
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
-                                            Config::intermediate, gate_width, Config::intermediate, plan.failure}, stream);
+                                            Config::intermediate, gate_width, Config::intermediate, plan.failure,
+                                            expert_activation::Form::softcapped_swiglu, release_tall_pdl<Backend>()},
+                                           stream);
         if (status != Backend::success) return status;
 #if defined(__CUDACC__) || defined(__HIPCC__)
         capture_down(workspace.bf16.data());
@@ -1610,6 +1696,26 @@ inline typename Backend::Status enqueue_resident(
             if (workspace.calibration) return Backend::invalid_value;
             return status_at("projection override", projection_override(plan, visit, input, output, workspace, csr, stream));
         }
+    // Small-M plan-driven bodies, chosen per launch by the shared expert GEMM table (expert_gemm_select.hpp) for the layer's
+    // format, the device and the row count; one-term W4A4 / MXFP8 operand classes only.
+    if constexpr (requires { Backend::small_m_gate; Backend::small_m_down; typename Backend::SmallMArgs; }) {
+        if (block_scaled_decode && !workspace.calibration &&
+            (activations == grouped_w4a4::Activations::nvfp4 || activations == grouped_w4a4::Activations::mxfp8) &&
+            expert_small_m::selected(workspace.small_m, Config::format(layer), layer, rows)) {
+            if (block_scaled_trace_enabled()) {
+                const auto l = expert_small_m::layout(rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate);
+                std::fprintf(stderr, "strix-moe-small-m/v1 layer=%u rows=%u body=%s tile_rows=%u max_ctas=%u padded=%u\n",
+                             layer, rows,
+                             activations == grouped_w4a4::Activations::mxfp8 ? "grouped-mxfp8-small-m-f32-v1"
+                                                                            : "grouped-nvfp4-w4a4-f32-v1",
+                             l.plan.tile, l.plan.max_ctas, l.plan.rows);
+            }
+            return status_at("small-M expert GEMM",
+                             detail::enqueue_small_m<Config, Backend>(plan, input, output, workspace,
+                                                                      {route.ids.data(), std::size_t{rows} * Config::top_k},
+                                                                      device_matrices, stream));
+        }
+    }
     return detail::enqueue_visit<Config, Backend>(plan, input, output, workspace, visit, stream, csr.offsets);
 }
 

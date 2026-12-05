@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gemm_q.cuh"
+#include "../block_fma.cuh"
 #include "../dense/row_weight_tile.cuh"
 #include "strix/attn/cache_rows.hpp"
 #include "strix/lowprec/q6p32.hpp"
@@ -78,6 +79,104 @@ struct Group6Pair {
     }
 };
 
+// W6 group-scale policy. pre (EXACT contract, default): B = bf16(scale * code) per weight. post (FAST/TURBO switch):
+// B = exact codes, FP32 group partial, acc += scale * partial once per group (mma_tile.cuh block_fma design).
+enum class W6Scale : unsigned char { pre, post };
+
+// Post-scale magic-number unpack (mma_tile.cuh u4 style): u holds two 6-bit values in its bytes 0 and 1; BF16 0x43uu is
+// 128 + u, and one BF16x2 subtract of 160 gives the signed codes u - 32 (exact).
+__device__ __forceinline__ std::uint32_t w6_codes_bf16x2(std::uint32_t u) {
+    const auto biased = __byte_perm(u, 0x43U, 0x4140U);
+    const auto value = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&biased), __float2bfloat162_rn(160.0F));
+    return *reinterpret_cast<const std::uint32_t*>(&value);
+}
+
+// Eight consecutive activations k .. k + 7 of one row as four BF16 pairs (zero past the last row). Vector path: one
+// 16-byte load (BF16) or two (FP32, rounded with the same encode as the pre path).
+template <lp::Format A>
+__device__ __forceinline__ void w6_activation8(lp::GemmQArgs args, std::size_t row, std::size_t k, std::size_t end,
+                                               bool vector, std::uint32_t (&x)[4]) {
+    x[0] = x[1] = x[2] = x[3] = 0U;
+    if (row >= args.m) return;
+    const auto* activation = static_cast<const std::uint8_t*>(args.a.data) + row * args.a.row_stride_bytes;
+    if constexpr (A == lp::Format::fp32) {
+        using ::strix::attn::cache_rows::encode;
+        float v[8];
+        if (vector) {
+            const auto lo = __ldg(reinterpret_cast<const float4*>(activation) + k / 4U);
+            const auto hi = __ldg(reinterpret_cast<const float4*>(activation) + k / 4U + 1U);
+            v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w; v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+        } else {
+#pragma unroll
+            for (unsigned e = 0U; e < 8U; ++e)
+                v[e] = *reinterpret_cast<const float*>(activation + (k + e) * args.a.column_stride_bytes);
+        }
+#pragma unroll
+        for (unsigned w = 0U; w < 4U; ++w)
+            x[w] = std::uint32_t{encode(v[2U * w])} | (std::uint32_t{encode(v[2U * w + 1U])} << 16U);
+    } else if (vector) {
+        const auto q = __ldg(reinterpret_cast<const uint4*>(activation + 2U * k));
+        x[0] = q.x; x[1] = q.y; x[2] = q.z; x[3] = q.w;
+    } else {
+#pragma unroll
+        for (unsigned w = 0U; w < 4U; ++w) x[w] = read_native<A>(args.a, row, args.m, k + 2U * w, end);
+    }
+}
+
+// W6 post-scale K loop (FAST/TURBO): one 32-K group per iteration in the mma_tile.cuh perm8 K order. Lane t owns K
+// 8t .. 8t + 7 of the group: its eight codes are q6p32 qs word t (byte i = lo4(c[8t+i]) | lo4(c[8t+4+i]) << 4) plus
+// qh word t / 2, and its activations are eight consecutive values per row. MMA step j takes K 8t + 4j + {0,1} in slots
+// 2t, 2t+1 and 8t + 4j + {2,3} in slots 8 + 2t, 9 + 2t for A and B alike. The FP32 group partial gets the scale once
+// (block_fma). q6p ranges start and end on group boundaries (prepare_q6p_row_weight).
+template <lp::Format A, unsigned TilesM>
+__device__ __forceinline__ void w6_post_scale_dot(WarpTile tile, lp::GemmQArgs args, lp::RowWeightRange range,
+                                                  float (&acc)[TilesM][4]) {
+    constexpr std::size_t element = A == lp::Format::fp32 ? 4U : 2U;
+    const bool vector = args.a.column_stride_bytes == element && args.a.row_stride_bytes % 16U == 0U &&
+                        reinterpret_cast<std::uintptr_t>(args.a.data) % 16U == 0U;
+    const unsigned t = tile.lane_in_group;
+    const auto col = tile.n + tile.group;
+    const bool live_col = col < args.n;
+    const auto* weights = static_cast<const std::uint8_t*>(args.b.data) + col * args.b.row_stride_bytes;
+    const bool aligned = args.b.row_stride_bytes % 4U == 0U || col % 2U == 0U;
+    const unsigned live = args.m - tile.m > kTileM ? TilesM : 1U;
+    const unsigned f0 = 2U * (t % 2U);
+    for (auto k0 = range.first; k0 < range.end; k0 += 32U) {
+        std::uint32_t b[2][2]{};
+        float scale = 0.0F;
+        if (live_col) {
+            const auto offset = q6p::block_offsets(args.k, k0 / 32U);
+            const Group6Pair group{weights, offset, 0.0F, aligned};
+            scale = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const std::uint16_t*>(weights + offset.d))));
+            const auto qs = group.word(weights + offset.qs + 4U * t);
+            const auto qh = group.word(weights + offset.qh + 4U * (t / 2U));
+#pragma unroll
+            for (unsigned j = 0U; j < 2U; ++j) {
+                const unsigned f = f0 + j;
+                b[j][0] = w6_codes_bf16x2(((qs >> (4U * j)) & 0x0F0FU) | (((qh >> (2U * f)) & 0x0303U) << 4U));
+                b[j][1] = w6_codes_bf16x2(((qs >> (16U + 4U * j)) & 0x0F0FU) | (((qh >> (16U + 2U * f)) & 0x0303U) << 4U));
+            }
+        }
+        float part[TilesM][4]{};
+#pragma unroll
+        for (unsigned m = 0U; m < TilesM; ++m) {
+            if (m >= live) break;
+            const auto row = tile.m + m * kTileM + tile.group;
+            std::uint32_t x[2][4];
+            w6_activation8<A>(args, row, k0 + 8U * t, range.end, vector, x[0]);
+            w6_activation8<A>(args, row + 8U, k0 + 8U * t, range.end, vector, x[1]);
+#pragma unroll
+            for (unsigned j = 0U; j < 2U; ++j)
+                ptx::mma_bf16(part[m], x[0][2U * j], x[1][2U * j], x[0][2U * j + 1U], x[1][2U * j + 1U], b[j][0], b[j][1]);
+        }
+        // c columns 2t, 2t+1 are B columns held by lanes 4 * (2t) and 4 * (2t + 1). Warp-uniform loop.
+        const float s0 = __shfl_sync(0xffffffffU, scale, 8U * t);
+        const float s1 = __shfl_sync(0xffffffffU, scale, 8U * t + 4U);
+#pragma unroll
+        for (unsigned m = 0U; m < TilesM; ++m) ::strix::cuda::core::mma::block_fma(acc[m], part[m], s0, s1);
+    }
+}
+
 __device__ inline Group6Pair group6_pair(lp::OperandView view, std::size_t row, std::size_t width, std::size_t k) {
     const auto* data = static_cast<const std::uint8_t*>(view.data) + row * view.row_stride_bytes;
     const auto offset = q6p::block_offsets(width, k / 32U);
@@ -134,12 +233,15 @@ __device__ inline void store_mixed(lp::GemmQArgs args, lp::GemmQContract contrac
     }
 }
 
-template <lp::Format A, lp::Format W, unsigned TilesM, bool Group6, bool TightMixed = false>
+template <lp::Format A, lp::Format W, unsigned TilesM, bool Group6, bool TightMixed = false, bool PostScale = false>
 __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args, lp::RowWeightRange range,
                                                float (&acc)[TilesM][4]) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr bool fp8_activation = A == lp::Format::fp8_e4m3;
-    if constexpr (fp8_activation) {
+    if constexpr (PostScale) {
+        static_assert(Group6 && !TightMixed && (A == lp::Format::bf16 || A == lp::Format::fp32));
+        w6_post_scale_dot<A, TilesM>(tile, args, range, acc);
+    } else if constexpr (fp8_activation) {
         static_assert(!Group6 && W == lp::Format::fp8_e4m3);
         Fp8Tile<A, W, true>::dot_range(tile, args, range.first, range.end, acc);
     } else {
@@ -214,7 +316,8 @@ __device__ __forceinline__ void row_weight_dot(WarpTile tile, lp::GemmQArgs args
 #endif
 }
 
-template <lp::Format A, lp::Format W, unsigned TilesM = 1U, bool Group6 = false, bool TightMixed = false>
+template <lp::Format A, lp::Format W, unsigned TilesM = 1U, bool Group6 = false, bool TightMixed = false,
+          bool PostScale = false>
 __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contract, std::size_t n_tiles,
                                    std::size_t tiles_or_split_width, std::size_t splits, float* partials,
                                    lp::RowWeightEpilogue epilogue, float softcap) {
@@ -234,7 +337,7 @@ __global__ void row_weight_produce(lp::GemmQArgs args, lp::GemmQContract contrac
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
     float acc[TilesM][4]{};
-    row_weight_dot<A, W, TilesM, Group6, TightMixed>(tile, args, range, acc);
+    row_weight_dot<A, W, TilesM, Group6, TightMixed, PostScale>(tile, args, range, acc);
     constexpr bool fp8_activation = A == lp::Format::fp8_e4m3;
 #pragma unroll
     for (unsigned m = 0U; m < TilesM; ++m) {
@@ -278,7 +381,7 @@ __global__ void row_weight_reduce(lp::GemmQArgs args, lp::GemmQContract contract
 
 // For shapes with enough output tiles, one CTA finishes a tile using the
 // same K partitions and ascending sum as the global scratch path.
-template <lp::Format A, lp::Format W, bool Group6, bool TightMixed = false>
+template <lp::Format A, lp::Format W, bool Group6, bool TightMixed = false, bool PostScale = false>
 __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBatch jobs, lp::GemmQContract contract,
                                        lp::RowWeightEpilogue epilogue, float softcap) {
     unsigned index = 0U;
@@ -294,7 +397,7 @@ __global__ void row_weight_local_split(const __grid_constant__ LocalRowWeightBat
     cuda_core::pdl_trigger();
     cuda_core::pdl_wait();
     float acc[1][4]{};
-    if (split < splits) row_weight_dot<A, W, 1U, Group6, TightMixed>(tile, args, plan.range(split), acc);
+    if (split < splits) row_weight_dot<A, W, 1U, Group6, TightMixed, PostScale>(tile, args, plan.range(split), acc);
     __shared__ float dots[lp::kTensorAttentionMaxSplits][4][kWarpSize];
     if (splits > 1U) {
         if (split < splits) {
@@ -367,6 +470,8 @@ struct RowWeightLaunch {
     LocalProducer local_producer{};
     unsigned local_min_blocks{};
     bool tight_mixed{};
+    detail::W6Scale w6_decode{};  // TilesM = 1 producer and local split (decode tiles)
+    detail::W6Scale w6_wide{};    // TilesM = 2 reuse producer (wider M, C64 regime)
 };
 
 // Keep the pack identity and image generation alongside this body identity.
@@ -375,7 +480,10 @@ inline std::string row_weight_execution_identity(const RowWeightLaunch& launch, 
     if (!launch.producer || !launch.plan) return {};
     using enum lp::Format;
     const auto& contract = launch.contract;
-    const std::string_view w = launch.group6 ? "q6p32" : contract.b.format == int8 ? "int8" : "e4m3";
+    using detail::W6Scale;
+    const std::string_view w = !launch.group6 ? (contract.b.format == int8 ? "int8" : "e4m3") :
+        launch.w6_decode == W6Scale::post ? (launch.w6_wide == W6Scale::post ? "q6p32-post" : "q6p32-post-decode") :
+        launch.w6_wide == W6Scale::post ? "q6p32-post-wide" : "q6p32";
     const std::string_view a = lp::format_info(contract.a.format).name;
     const std::string_view out = lp::format_info(contract.output).name;
     const std::string_view tail = epilogue == lp::RowWeightEpilogue::bf16_softcap ? "bf16-softcap" :
@@ -468,19 +576,36 @@ inline cudaError_t prepare_tight_row_weight(const lp::GemmQContract& contract, l
     return contract.b == lp::int8_row_weight ? select.template operator()<int8>() : select.template operator()<fp8_e4m3>();
 }
 
+// W6 scale policy per regime. The default (pre, pre) is the EXACT contract and binds the unchanged kernels.
+struct W6ScalePolicy {
+    detail::W6Scale decode = detail::W6Scale::pre;
+    detail::W6Scale wide = detail::W6Scale::pre;
+};
+
 inline cudaError_t prepare_q6p_row_weight(lp::RowWeightPlan plan, lp::DeviceCaps caps, bool request_pdl,
-    RowWeightLaunch& output, unsigned reuse_min_blocks, bool fuse_activation = false, unsigned local_min_blocks = 0U) {
+    RowWeightLaunch& output, unsigned reuse_min_blocks, bool fuse_activation = false, unsigned local_min_blocks = 0U,
+    W6ScalePolicy policy = {}) {
     if (!plan || plan.k % plan.splits != 0U || plan.k / plan.splits % 32U != 0U ||
         lp::row_weight_plan(plan.m, plan.n, plan.k, plan.splits) != plan) return cudaErrorInvalidValue;
     if (!caps.supports(lp::MatrixClass::bf16)) return cudaErrorNotSupported;
     using detail::row_weight_produce;
     using enum lp::Format;
+    using detail::W6Scale;
+    const bool post_decode = policy.decode == W6Scale::post, post_wide = policy.wide == W6Scale::post;
     const auto bind = [&]<lp::Format Input>() {
         constexpr lp::GemmQContract contract{.a = {Input}, .output = fp32};
-        return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
-            row_weight_produce<Input, bf16, 1U, true>,
-            reuse_min_blocks == 0U ? nullptr : row_weight_produce<Input, bf16, 2U, true>, true, false,
-            local_min_blocks == 0U ? nullptr : detail::row_weight_local_split<Input, bf16, true>, local_min_blocks);
+        const auto status = detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse_min_blocks,
+            post_decode ? row_weight_produce<Input, bf16, 1U, true, false, true> : row_weight_produce<Input, bf16, 1U, true>,
+            reuse_min_blocks == 0U ? nullptr :
+                post_wide ? row_weight_produce<Input, bf16, 2U, true, false, true> : row_weight_produce<Input, bf16, 2U, true>,
+            true, false,
+            local_min_blocks == 0U ? nullptr :
+                post_decode ? detail::row_weight_local_split<Input, bf16, true, false, true> :
+                              detail::row_weight_local_split<Input, bf16, true>,
+            local_min_blocks);
+        output.w6_decode = policy.decode;
+        output.w6_wide = output.reuse_producer ? policy.wide : W6Scale::pre;
+        return status;
     };
     return fuse_activation ? bind.template operator()<fp32>() : bind.template operator()<bf16>();
 }

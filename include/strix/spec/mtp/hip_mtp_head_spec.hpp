@@ -1,11 +1,52 @@
 #pragma once
 
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 
+#include <cstdint>
 #include <span>
 #include <string_view>
 
 namespace strix {
+
+// Per-family draft forms of a fast draft chain: each true family runs its draft-only fast kernels, each false one
+// the exact teacher kernels. all() is the canonical full fast chain (the multi-session batch and prime rows need it).
+struct HipMtpDraftForms {
+    bool fusion=false,attention=false,hyper=false,moe=false;
+    [[nodiscard]] constexpr bool all() const noexcept {return fusion && attention && hyper && moe;}
+    [[nodiscard]] constexpr bool any() const noexcept {return fusion || attention || hyper || moe;}
+};
+
+// The model dimensions the draft families depend on.
+struct HipMtpDraftShape {
+    std::uint64_t hidden=0,moe_intermediate=0,shared_intermediate=0,experts=0,top_k=0,hc_count=0,hc_lowrank=0,
+        attention_heads=0,head_dim=0;
+};
+
+// fusion: launch_hip_mtp_input_fusion_draft takes hidden/hc from the request at run time; its preflight admits
+//   32 <= hidden <= 4096, hidden % 32 == 0, hc in {2,4} (row-blocked kernels at hc 4, otherwise the generic wave).
+// attention: launch_hip_mtp_sparse_attention_draft is run-time shaped; its draft Q8 GEMVs need hidden and
+//   heads*head_dim multiples of 32 (the score/tail variants fall back to the incumbent kernels themselves).
+// hyper: the split-K HC draft kernels are specialised to hidden 2560, HC 4 x lowrank 320.
+// moe: the fast MoE geometry table, with the shared expert as wide as a routed one.
+[[nodiscard]] constexpr HipMtpDraftForms hip_mtp_draft_forms_for(const HipMtpDraftShape& s) noexcept {
+    constexpr std::uint64_t u32=0xffffffffULL;
+    HipMtpDraftForms f;
+    f.fusion=s.hidden>=32U && s.hidden<=4096U && s.hidden%32U==0U && (s.hc_count==2U || s.hc_count==4U);
+    f.attention=s.hidden && s.hidden%32U==0U && s.attention_heads && s.attention_heads<=u32 && s.head_dim &&
+        s.head_dim<=u32 && (s.attention_heads*s.head_dim)%32U==0U;
+    f.hyper=s.hidden==2560U && s.hc_count==4U && s.hc_lowrank==320U;
+    f.moe=s.hidden<=u32 && s.moe_intermediate<=u32 && s.experts<=u32 && s.top_k<=u32 &&
+        s.shared_intermediate==s.moe_intermediate &&
+        hip_mtp_fast_moe_geometry_supported(HipMtpFfnGeometry{static_cast<std::uint32_t>(s.hidden),
+            static_cast<std::uint32_t>(s.moe_intermediate),static_cast<std::uint32_t>(s.experts),static_cast<std::uint32_t>(s.top_k)});
+    return f;
+}
+
+[[nodiscard]] inline HipMtpDraftShape hip_mtp_draft_shape(const ModelContract& m) noexcept {
+    return {m.hidden_size,m.moe_intermediate_size,m.shared_expert_intermediate_size,m.num_experts,m.num_experts_per_token,
+        m.hc_count,m.hc_lowrank,m.attention_heads,m.head_dim};
+}
 
 // The sidecar adapter resolves model tensors and verifies its native geometry.
 // Device ownership, draft advancement and target settlement use the common runtime.
@@ -17,10 +58,10 @@ struct HipMtpHeadSpec {
     void (*validate_rotary)(const ModelContract&, bool require_device_payload);
     void (*validate_fast_moe)(const ModelContract&);
     void (*validate_fast_hyper_mix)(const ModelContract&);
-    // Whether the draft-only fast kernels (fast MoE, split-K HC) are specialised for this geometry. When they are
-    // not, a requested fast draft chain runs the exact draft kernels instead (proposals only; verification and
-    // every emitted token are unchanged), announced by one receipt line.
-    bool (*fast_draft_admitted)(const ModelContract&);
+    // Which draft-only fast kernel families this geometry admits. A family that is not admitted runs its exact
+    // teacher kernels inside a requested fast draft chain (proposals only; verification and every emitted token
+    // are unchanged), announced by one receipt line.
+    HipMtpDraftForms (*draft_forms)(const ModelContract&);
 };
 
 [[nodiscard]] const HipMtpHeadSpec& hip_mtp_sidecar_head_spec() noexcept;

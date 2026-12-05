@@ -277,6 +277,9 @@ struct Args {
     // Optional NVFP4 gate-up epilogue. Write the compact BF16 activation to
     // tiles.rebase_to in assignment order, with tiles.outputs / 2 elements per row.
     bool store_bf16_activation = false;
+    // Optional BF16 rows of the small-M plan-driven projection (sm120 launch_small_m<..., Bf16Out = true>): sorted row s at
+    // bf16_output + s tiles[t].output_row (BF16 elements); TileRows::output stays an FP32 pointer and is not used then.
+    std::uint16_t* bf16_output{};
 };
 
 // Quantiser launch: dst row a = quantise(source row (index ? index[a] : a)), rows x width.

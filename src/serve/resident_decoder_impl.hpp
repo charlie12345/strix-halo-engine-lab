@@ -240,6 +240,15 @@ void ResidentDecoder<Binding>::configure_served_slots(unsigned slots) {
         std::chrono::milliseconds(loaded_hold)});
     allocate_slots(slots);
     report_slot_memory("startup");
+    // rf_lazy5: back the idle floor (startup_lane_kept) on the backfill worker right after load, off every request's
+    // path. A cached calibration grows no lane, so without this the first burst allocated and faulted in its lanes
+    // inside admission. Owner-side growth waits for this batch (one allocator at a time); ids unchanged.
+    if (lazy_backfill_) {
+        std::vector<std::uint32_t> warm;
+        for (std::uint32_t slot = 1U; slot < slots_.size(); ++slot)
+            if (startup_lane_kept(slot, idle_lanes_.policy().keep_warm) && !slots_.get_if(slot)) warm.push_back(slot);
+        if (!warm.empty()) start_lane_backfill(std::move(warm), 0U, "startup");
+    }
 }
 
 template <class Binding>
@@ -304,6 +313,11 @@ void ResidentDecoder<Binding>::bind_eager_slot_tapes() {
     for (std::size_t slot = 1U; slot < slots_.size(); ++slot)
         slots_[slot]->bind_convolution_tape(tape.span().subspan((slot - 1U) * per_slot, per_slot),
                                             max_verify_rows());
+    // An admitted wide plan stages every lane's history tape; the tapes exist before any round capture.
+    if (replacement && wide_verify_.rows != 0U)
+        std::fprintf(stderr, "strix-wide-verify-tapes/v1 model=%s slots_taped=%zu rows=%u bytes_per_slot=%llu\n",
+                     Model::model_id, slots_.size() - 1U, max_verify_rows(),
+                     static_cast<unsigned long long>(per_slot * sizeof(float)));
     if (replacement) eager_slot_tapes_ = std::move(replacement);
 }
 
@@ -649,11 +663,18 @@ unsigned ResidentDecoder<Binding>::evict_idle_slots(std::span<const std::uint32_
 template <class Binding>
 unsigned ResidentDecoder<Binding>::evict_startup_slots() {
     // The startup calibration priced every width on real lanes (a profile run); give their memory back so the
-    // server keeps only slot 0 until real demand. The cohort calls this with no live lane.
+    // server keeps slot 0 and the idle floor (startup_lane_kept) until real demand. The cohort calls this with no live
+    // lane.
     if (!lazy_served_slots_ || staged_window_) return 0U;
     std::vector<std::uint32_t> grown;
-    for (unsigned slot = 1U; slot < slots_.size(); ++slot)
-        if (slots_.get_if(slot)) grown.push_back(slot);
+    unsigned kept = 0U;
+    for (unsigned slot = 1U; slot < slots_.size(); ++slot) {
+        if (!slots_.get_if(slot)) continue;
+        if (startup_slot_evictable(slot)) grown.push_back(slot);
+        else ++kept;
+    }
+    std::cerr << "strix-lazy-lanes/v1 event=startup-keep kept=" << kept << " keep_warm="
+              << idle_lanes_.policy().keep_warm << '\n';
     if (grown.empty()) return 0U;
     const auto evicted = static_cast<unsigned>(grown.size());
     evict_slot_batch(grown);
@@ -1313,6 +1334,85 @@ exec::CohortProgramPreparation ResidentDecoder<Binding>::prewarm_cohort_programs
 }
 
 template <class Binding>
+std::optional<typename ResidentDecoder<Binding>::MixedProgramPreparation>
+ResidentDecoder<Binding>::prewarm_mixed_programs(unsigned lanes, const std::function<bool(std::uint64_t)>& budget) {
+#if defined(__HIPCC__)
+    (void)lanes;
+    (void)budget;
+    return std::nullopt;
+#else
+    if (!serve::wide_mixed_graphs_enabled()) return std::nullopt;
+    MixedProgramPreparation warmed;
+    const auto start = std::chrono::steady_clock::now();
+    const auto finish = [&](const char* reason) {
+        warmed.reason = reason;
+        warmed.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        return std::optional<MixedProgramPreparation>{warmed};
+    };
+    // Anchor + 7 drafts per lane, bounded by the slot window.
+    const auto lane_rows = std::min<std::uint32_t>(8U, max_slot_window());
+    const auto count = static_cast<std::uint32_t>(std::min<std::size_t>(lanes, slots_.size()));
+    if (!mixed_graphs_enabled_ || !backend_.programs().cohort_step_graphs() || !cohort_policy_.enabled ||
+        !slot_windows_ || count < 2U || 2U * lane_rows <= kMaxVerifyRows || max_mixed_rows() <= kMaxVerifyRows)
+        return finish("no-wide-route");
+    if (!budget(0U)) return finish("capacity");
+    if (staged_window_ || async_decode_.pending()) return finish("slots-busy");
+    for (std::uint32_t slot = 0U; slot < count; ++slot) {
+        const auto& state = slots_.at(slot)->state();
+        if (state.committed() != 0U || state.staged() || state.poisoned()) return finish("slots-busy");
+    }
+    // Only the startup owner calls this on unused slots: no scheduler or prefix store sees the synthetic rows.
+    auto& graphs = backend_.programs().mixed_graphs(mixed_verify_rows_);
+    synchronize();
+    const auto baseline = device::native::memory_info().free;
+    const auto bytes_used = [&] { return baseline - std::min(baseline, device::native::memory_info().free); };
+    std::vector<::strix::session::SlotRows> round;
+    std::vector<std::uint32_t> tokens, top, keep;
+    const char* reason = "none";
+    for (std::uint32_t n = 2U; n <= count; ++n) {
+        const auto rows = n * lane_rows;
+        if (rows > max_mixed_rows()) break;  // one physical pass per round: its width class is the one captured
+        round.clear();
+        for (std::uint32_t slot = 0U; slot < n; ++slot) round.push_back({slot, lane_rows});
+        tokens.assign(rows, 0U);
+        top.assign(rows, 0U);
+        keep.assign(n, 0U);
+        const auto before = graphs.instantiations();
+        std::uint32_t width = 0U;
+        try {
+            stage_mixed_slots(round, tokens, top, false, {}, {}, {}, {}, {});
+            width = mixed_slot_work_.max_pass_rows;
+            commit_slot_rows(round, tokens, keep);
+        } catch (const DeviceAllocationError&) {
+            reason = "device-allocation";
+        } catch (const std::bad_alloc&) {
+            reason = "allocation";
+        }
+        discard_mixed_preview();
+        synchronize();
+        groups_.clear();
+        staged_groups_.clear();
+        pending_scores_ = {};
+        last_logit_rows_ = 0U;
+        for (std::uint32_t slot = 0U; slot < n; ++slot) reset_slot(slot);
+        synchronize();
+        const auto added = graphs.instantiations() - before;
+        if (added != 0U && !budget(bytes_used())) {
+            graphs.erase(width);
+            reason = "capacity";
+        }
+        if (std::string_view(reason) != "none") break;
+        if (added != 0U && width > kMaxVerifyRows) {
+            warmed.buckets.push_back(width);
+            warmed.captures += added;
+        }
+    }
+    mixed_slot_work_ = {};
+    return finish(reason);
+#endif
+}
+
+template <class Binding>
 void ResidentDecoder<Binding>::decode_slots(std::span<const unsigned> slots, std::span<const unsigned> ids, std::span<unsigned> top,
                   bool reads_scores, std::span<const std::uint8_t> score_readers) {
     // Outstanding readers prevent an unconsumed output from being advanced on the shared stream.
@@ -1751,12 +1851,13 @@ void ResidentDecoder<Binding>::prefill_gate_rows(std::span<const unsigned> promp
     const auto start = state.committed();
     const auto first_tail_row = prompt.size() - rows;
     const auto score_rows = static_cast<unsigned>(std::min<std::size_t>(prefill_rows_, rows));
-    // Capture the candidate's wide arithmetic on held-out teacher-forced rows.
+    // Capture the candidate's padded MMA arithmetic (wide lever or STRIX_HEAD_PAD_NARROW) on held-out
+    // teacher-forced rows.
     const auto tensor_rows = head_policy().retain_bf16()
         ? std::min(score_rows, head_policy().workspace_rows(score_rows)) : score_rows;
     const auto scratch_rows = std::max(
         (head_policy().fixed_int8() || tensor_head_w8a8(tensor_rows)) ? tensor_rows : 0U,
-                                      wide_bf16_head(score_rows) ? score_rows : 0U);
+                                      padded_mma_head(score_rows) ? score_rows : 0U);
     device::native::Buffer<float> wide_scores(std::size_t{scratch_rows} * kLogitPitch);
     (void)state.append_sequence(prompt, [&](std::span<const unsigned> chunk, bool /*last*/) {
         const auto first = std::size_t{state.committed() - start};
@@ -1875,11 +1976,12 @@ void ResidentDecoder<Binding>::decode_cohort(std::span<const unsigned> slots, st
     // screened-head lever built its plane (cuda/core/head_screened.cuh: lane l is bitwise the R=1 head of its row, the
     // incumbent full-head token and status): the plane is read once for the cohort instead of the full BF16 head
     // once per lane. The score rows stay deferred (pending_scores_) and are projected from hidden_ only on a
-    // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head.
+    // read (materialize_scores), as after the one-row screened pick. A compact head keeps its own full head;
+    // a padded MMA head (wide or pad-narrow) projects the cohort instead.
     const bool compact_head = weights_.compact_head_bound() &&
         (backend_.cuda_sp4_decode_bound() || backend_.lowbit_chunk());
     const bool lanes_screened = resident_screened_rows(
-        screen_ && head_.reason == HeadReason::lever && !compact_head && !wide_bf16_head(rows) &&
+        screen_ && head_.reason == HeadReason::lever && !compact_head && !padded_mma_head(rows) &&
             head_policy().screen_matches(rows) &&
             !(resident_batched_head_enabled() && head_policy().prefers_batched_bf16(rows)),
         reads_scores, rows, exec::kCohortTableMaxRows);
@@ -2379,7 +2481,7 @@ unsigned ResidentDecoder<Binding>::append(AppendState& state, std::span<const un
                 if (!gate_head_scores.empty() &&
                     (((head_policy().fixed_int8() || tensor_head_w8a8(head_rows)) && project_tensor_head(tail.data(), head_rows, gate_head_scores,
                                                                     static_cast<unsigned>(kLogitPitch), true)) ||
-                     (wide_bf16_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
+                     (padded_mma_head(head_rows) && try_project_batched_head(tail.data(), head_rows, gate_head_scores)))) {
                     for (std::size_t row = 0U; row < head_rows; ++row)
                         device::native::copy(staged_logits_.get() + row * Model::output_vocabulary,
                             gate_head_scores.data() + row * kLogitPitch, Model::output_vocabulary * sizeof(float),
@@ -2684,10 +2786,14 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             }
             if ((draft_key != 0U || host_fed_full_step) && bucket <= exec::kCohortTableMaxRows) {
                 optional_host_setup = draft_key == 0U;
-                if (!speculative_round_graph_)
+                if (!speculative_round_graph_) {
+                    // Sized from the configuration: an admitted wide plan needs the
+                    // chained reply even when this first round is plain.
+                    const auto storage = RoundReplyStorage::resolve(live_cohort_tiles_.chained_spec_round,
+                        configured_wide_verify(), false, decode_step_.async_output(decode_advance_enabled()));
                     speculative_round_graph_.emplace(stream_.get(), std::min(max_mixed_rows(), exec::kCohortTableMaxRows),
-                                                     live_cohort_tiles_.chained_spec_round,
-                                                     decode_step_.async_output(decode_advance_enabled()));
+                                                     storage.chained, storage.native);
+                }
                 if (speculative_round_graph_->native_reply()) greedy_.reserve_device_only();
                 if (draft_key != 0U && !resident_sampled) repair_tapes = prepare_speculative_histories(lanes, wide_bucket != 0U);
                 speculative_ready = true;
@@ -2708,6 +2814,9 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             std::fprintf(stderr, "%s speculative round setup declined: %s\n", Model::short_name, error.what());
         }
     }
+    if (wide_bucket != 0U && !speculative_ready)
+        wide_fallback = !admits_draft ? "eager:round-not-admitted"
+            : draft_key == 0U ? "eager:no-draft-prepared" : "eager:round-setup";
 #if defined(__HIPCC__)
     if (hip_full_step_graph_requested() && (!speculative_ready || !hip_full_step_graph_enabled())) {
         using enum exec::FullStepDecline;
@@ -2750,6 +2859,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
     Clock::time_point submitted_at, wait_start, wait_end;
     AppendState::stage_batch(backend_.programs(), std::span<const typename AppendState::StagedGroup>(staged_groups_), [&] {
         submitted_at = stamp();
+        wide_round_missing_ = nullptr;
         if (speculative_ready) {
             speculative = submit_speculative_round(lanes, ids, bucket, kind, cohort_width, lanes_screened,
                 wide_bucket != 0U, draft_key, repair_tapes, resident, sampled_inputs, logits.data(), [&](const exec::CohortTableRow* table) {
@@ -2762,6 +2872,18 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
             }
         }
         if (graphs) graphed = mixed_program(lanes, width, kind, forward, *graphs, store_taps);
+#if !defined(__HIPCC__)
+        // Receipt (once per width class): a wide mixed verify pass (STRIX_SERVE_WIDE_MIXED_GRAPHS) above the verify rows.
+        if (graphs && width > kMaxVerifyRows && kind == ResidentAppendKind::verify) {
+            static std::array<bool, exec::kCohortTableMaxRows + 1U> wide_seen{};
+            if (auto& seen = wide_seen[std::min<std::size_t>(width, exec::kCohortTableMaxRows)]; !seen) {
+                seen = true;
+                std::fprintf(stderr, "strix-wide-mixed-graph/v1 rows=%u width=%u capacity=%u lanes=%zu graphed=%d "
+                             "captures=%u\n", rows, static_cast<unsigned>(width), mixed_verify_rows_, lanes.size(),
+                             graphed ? 1 : 0, graphs->instantiations() - captures_before);
+            }
+        }
+#endif
         if (!graphed) {
             // Receipt (once per live row count and reason): the mixed round ran eagerly. no_width: no program width
             // (mixed_program_width / graph_width gave 0); width_refused: the width cache refused (policy width, unstable
@@ -2851,7 +2973,7 @@ void ResidentDecoder<Binding>::mixed_pass(std::span<const ::strix::session::Slot
         ++mixed_screened_;
     }
     if (requested_wide_bucket != 0U && !speculative.wide_result)
-        mixed_slot_work_.wide_result = wide_fallback;
+        mixed_slot_work_.wide_result = wide_round_missing_ ? wide_round_missing_ : wide_fallback;
     const auto physical_rows = graphed || speculative.launched ? bucket : rows;
     if (trace_pass) {
         std::fprintf(stderr,

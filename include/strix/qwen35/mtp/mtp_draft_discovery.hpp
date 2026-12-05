@@ -11,6 +11,7 @@ namespace strix::session {
 struct MtpTargetShape {
     std::string architecture;
     std::uint64_t layers=0, hidden=0;
+    std::uint64_t nextn=0;   // <arch>.nextn_predict_layers: MTP blocks a published pack counts in block_count
 };
 inline MtpTargetShape mtp_target_shape(const gguf::FileInfo& info) {
     MtpTargetShape shape;
@@ -25,6 +26,7 @@ inline MtpTargetShape mtp_target_shape(const gguf::FileInfo& info) {
     };
     shape.layers=number("block_count");
     shape.hidden=number("embedding_length");
+    shape.nextn=number("nextn_predict_layers");
     return shape;
 }
 inline MtpTargetShape mtp_target_shape(const std::filesystem::path& model) {
@@ -38,7 +40,9 @@ inline std::vector<DrafterCandidate> mtp_drafter_candidates(const std::filesyste
     std::vector<DrafterCandidate> result;
     const auto directory=(model.has_parent_path() ? model.parent_path() : std::filesystem::path("."))/mtp_drafter_dir;
     for (const auto& p:mtp_draft_profiles) {
-        if (!mtp_draft_target_matches(p,target.architecture,target.layers,target.hidden)) {
+        const bool counted_mtp=target.nextn!=0 && target.layers>target.nextn &&
+            mtp_draft_target_matches(p,target.architecture,target.layers-target.nextn,target.hidden);
+        if (!mtp_draft_target_matches(p,target.architecture,target.layers,target.hidden) && !counted_mtp) {
             std::error_code ec;
             if (rejected && std::filesystem::exists(directory/p.logical_name,ec)) rejected->push_back("draft "+std::string(p.name)+" targets "+std::string(p.target.architecture)+" "+
                 std::to_string(p.target.layers)+" x "+std::to_string(p.target.hidden)+", the model declares "+

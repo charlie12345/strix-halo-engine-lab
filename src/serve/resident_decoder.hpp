@@ -68,6 +68,7 @@
 #include <bitset>
 #include <cmath>
 #include <cstdio>
+#include <bit>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -417,10 +418,11 @@ public:
     [[nodiscard]] bool served_slot_backed(unsigned slot) const noexcept {
         return lazy_served_slots_ && slots_.get_if(slot) != nullptr;
     }
-    // Lazy slots the startup calibration backed (slot 0 excluded): the lanes evict_startup_slots will return.
+    // Lazy slots the startup calibration backed (slot 0 and the kept warm lanes excluded): the lanes
+    // evict_startup_slots will return.
     [[nodiscard]] bool startup_slot_evictable(unsigned slot) const noexcept {
         return lazy_served_slots_ && !staged_window_ && slot != 0U && slot < slots_.size() &&
-            slots_.get_if(slot) != nullptr;
+            slots_.get_if(slot) != nullptr && !startup_lane_kept(slot, idle_lanes_.policy().keep_warm);
     }
     unsigned grow_served_slots(std::span<const std::uint32_t> free_lanes, std::uint32_t queued);
     unsigned evict_startup_slots();
@@ -1053,6 +1055,18 @@ public:
     unsigned prewarm_window_programs(bool allow_allocation_fallback = false, bool extra_slots = false);
     [[nodiscard]] exec::CohortProgramPreparation prewarm_cohort_programs(
         unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
+    // Startup prewarm of the wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS=1, CUDA): synthetic rounds on
+    // 2..lanes empty slots, 8 rows each (anchor + 7 drafts) at position 0, one capture per padded width class above
+    // the verify rows; the slots are reset afterwards. Only the short-context band of the graph key is warmed.
+    // nullopt: the flag is off (no receipt fields, incumbent startup).
+    struct MixedProgramPreparation {
+        std::vector<std::uint32_t> buckets;
+        unsigned captures = 0U;
+        double ms = 0.0;
+        const char* reason = "none";
+    };
+    [[nodiscard]] std::optional<MixedProgramPreparation> prewarm_mixed_programs(
+        unsigned lanes, const std::function<bool(std::uint64_t)>& budget);
     [[nodiscard]] bool multi_slot_window_programs() const noexcept {
         return Backend::kBackendHip && slot_windows_ && slots_.size() > 1U &&
                slot_tape_elements() != 0U;
@@ -1304,8 +1318,7 @@ public:
     [[nodiscard]] device::native::Stream resident_draft_stream() const { return stream_.get(); }
     [[nodiscard]] std::uint64_t resident_draft_identity() const {
         const auto format = backend_.compact_weight_format();
-        return (static_cast<std::uint64_t>(format == ResidentCompactWeights::sp4_dense) << 32U) |
-               (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
+        return (static_cast<std::uint64_t>(backend_.lowbit_arithmetic()) << 1U) |
                static_cast<std::uint64_t>(format == ResidentCompactWeights::all);
     }
 
@@ -1605,6 +1618,7 @@ public:
                 "HIP", "the fixed BF16 row schedule requires gfx1151"}, std::cerr);
             dense_policy_.candidate = false;
         }
+        if (!core::fma_rows::bf16_rows_gfx1151()) dense_policy_.wide_fixed_wmma = false;
         // The BF16 head and its screen keep the tight-row reduction at every row count (width-independent up to the
         // cohort table); the fixed WMMA identity covers the dense projections only.
 #endif
@@ -2366,8 +2380,22 @@ private:
     }
 
     [[nodiscard]] bool wide_bf16_head(unsigned rows) const noexcept {
-        return !Backend::kBackendHip && tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows &&
-            rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
+        return tensor_formats_.wide_bf16_head && rows > kResidentWideHeadRows && padded_bf16_head(rows);
+    }
+
+    // STRIX_HEAD_PAD_NARROW: the same padded MMA head for 2..kResidentWideHeadRows rows (one row stays FP32).
+    [[nodiscard]] bool narrow_padded_head(unsigned rows) const noexcept {
+        return tensor_formats_.pad_narrow_head && rows >= 2U && rows <= kResidentWideHeadRows &&
+            padded_bf16_head(rows);
+    }
+
+    // Either padded MMA head (wide lever or pad-narrow switch) serves these rows.
+    [[nodiscard]] bool padded_mma_head(unsigned rows) const noexcept {
+        return wide_bf16_head(rows) || narrow_padded_head(rows);
+    }
+
+    [[nodiscard]] bool padded_bf16_head(unsigned rows) const noexcept {
+        return !Backend::kBackendHip && rows <= exec::kCohortTableMaxRows && kLogitPitch > Model::output_vocabulary &&
             kLogitPitch == resident_cuda_mma_head_outputs(Model::hidden_width, Model::output_vocabulary,
                                                           Model::vocabulary) &&
             !tensor_head_preferred(rows) && !(weights_.compact_head_bound() && backend_.lowbit_chunk()) &&
@@ -2388,11 +2416,14 @@ private:
                 pitch, input, rows, scores, Model::logit_softcap, stream_.get(), backend_.lowbit_arithmetic()));
             note_resident_head(ResidentHeadPath::compact, rows, 1U);
         } else {
-            const bool wide = wide_bf16_head(rows) && rows <= scores.size() / pitch;
+            const bool fits = rows <= scores.size() / pitch;
+            const bool wide = wide_bf16_head(rows) && fits;
+            const bool narrow = narrow_padded_head(rows) && fits;
             backend_.check(enqueue_cuda_resident_bf16_head(input, rows,
                 {Model::hidden_width, Model::vocabulary, Model::output_vocabulary, Model::logit_softcap},
-                pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide));
-            note_resident_head(wide ? ResidentHeadPath::wide_bf16 : ResidentHeadPath::bf16, rows, 1U);
+                pitch, Model::unembed(weights_).data(), scores, stream_.get(), wide, narrow));
+            note_resident_head(wide ? ResidentHeadPath::wide_bf16 :
+                               narrow ? ResidentHeadPath::narrow_bf16 : ResidentHeadPath::bf16, rows, 1U);
         }
 #endif
         return true;
@@ -2826,9 +2857,11 @@ private:
     void bind_eager_slot_tapes();
 
     [[nodiscard]] std::uint64_t slot_tape_elements() const {
-        const bool taped = verify_rows_ || (verify_limit_ > kMaxVerifyRows && tape_rows_ != 0U);
-        return slot_windows_ && taped && Model::serve_slot_tapes()
-            ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
+        // Model::serve_slot_tapes reads its setting only for served windows, as before.
+        const ServedSlotTapes in{slot_windows_, slot_windows_ && Model::serve_slot_tapes(), verify_rows_,
+            verify_limit_ > kMaxVerifyRows, wide_verify_.rows != 0U, tape_rows_, max_verify_rows(),
+            !Backend::kBackendHip};
+        return served_slot_tapes(in) ? std::uint64_t{max_verify_rows()} * layout_.convolution_row_elements() : 0U;
     }
 
     // Head inputs and pitched score rows of the last pick that skipped its scores (materialize_scores).
@@ -2918,7 +2951,8 @@ private:
         if (cohort_policy_.widths != exec::CohortWidthMode::exact) {
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
-            if (kind == ResidentAppendKind::verify) capacity = std::min(capacity, kMaxVerifyRows);
+            capacity = serve::mixed_graph_capacity(kind == ResidentAppendKind::verify, capacity, kMaxVerifyRows,
+                                                   serve::wide_mixed_graphs_enabled());
 #endif
             if (serve::dense_verify_buckets_enabled())
                 return cohort_policy_.limit_padding(rows, serve::padded_verify_width(rows, capacity));
@@ -2933,7 +2967,8 @@ private:
         }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
-        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify) return rows;
+        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !serve::wide_mixed_graphs_enabled())
+            return rows;
 #endif
         return width;
     }
@@ -3118,7 +3153,10 @@ private:
                     speculative_round_histories_[lanes[i].slot].plan->enqueue(i, *mixed_greedy_prefix_, stream_.get());
             }
         };
-        if (tail && resident && !sampled && native_reply && repair_tapes && chained_speculative_round_enabled() &&
+        // The chained round writes two successor words per lane: it needs the
+        // chained reply storage, not only a native reply.
+        const bool chained_reply = speculative_round_graph_->chained_reply();
+        if (tail && resident && !sampled && chained_reply && repair_tapes && chained_speculative_round_enabled() &&
             tail->resident_inputs().next_lanes != 0U) {
             using Phase = SpeculativeRoundGraph::Phase;
             const auto history_work = stage_chain_history();
@@ -3161,12 +3199,33 @@ private:
                     policy.cuda_controller = ResidentCudaControllerBand::verify_to512;
                     backend_.bind_dense_policy(policy);
                 }
-                return speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+                auto submitted = speculative_round_graph_->submit_wide(submission.rows, {width, binding.arithmetic, tape_rows}, round);
+                // One engaged receipt per bucket: the padded chained round ran (missing=none).
+                const auto bucket_bit = std::uint64_t{1} << (static_cast<unsigned>(std::bit_width(width)) & 63U);
+                if (submitted.launched && (wide_round_engaged_ & bucket_bit) == 0U) {
+                    wide_round_engaged_ |= bucket_bit;
+                    std::fprintf(stderr, "strix-wide-verify-round/v1 model=%s bucket=%u lanes=%u missing=none engaged=1 "
+                                 "native_reply=%d chained_storage=%d tape_staging=%d\n", Model::model_id, width,
+                                 active_lanes, native_reply ? 1 : 0, chained_reply ? 1 : 0, repair_tapes ? 1 : 0);
+                }
+                return submitted;
             }
             return speculative_round_graph_->submit(submission.rows, key, true, rows, round,
                 SpeculativeRoundGraph::ChainedReply{active_lanes, binding});
         }
         if (wide) {
+            const WideRoundInputs inputs{tail != nullptr, resident, !sampled, chained_reply, repair_tapes,
+                admits_speculative_round(), !resident_round_launch_failed_, !speculative_round_allocation_failed_,
+                live_cohort_tiles_.chained_spec_round || wide_verify_.rows != 0U,
+                tail != nullptr && tail->resident_inputs().next_lanes != 0U};
+            wide_round_missing_ = wide_round_missing(inputs);
+            if (wide_round_missing_ != wide_round_reported_) {
+                wide_round_reported_ = wide_round_missing_;
+                std::fprintf(stderr, "strix-wide-verify-round/v1 model=%s bucket=%u lanes=%u missing=%s native_reply=%d "
+                             "chained_storage=%d tape_staging=%d\n", Model::model_id, width, active_lanes,
+                             wide_round_missing_ ? wide_round_missing_ : "none", native_reply ? 1 : 0,
+                             chained_reply ? 1 : 0, repair_tapes ? 1 : 0);
+            }
             decline_wide_verify("padded chained reply or tape staging unavailable");
             return {};
         }
@@ -3349,6 +3408,11 @@ private:
     std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;
     std::optional<device::native::Buffer<serve::RepairTapedHistory>> mixed_repair_device_;
     bool resident_round_launch_failed_ = false;
+    // First absent sub-condition of the last padded round that fell back,
+    // and the last one printed (one receipt line per change).
+    const char* wide_round_missing_ = nullptr;
+    const char* wide_round_reported_ = nullptr;
+    std::uint64_t wide_round_engaged_ = 0U;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;
 #if defined(__HIPCC__)

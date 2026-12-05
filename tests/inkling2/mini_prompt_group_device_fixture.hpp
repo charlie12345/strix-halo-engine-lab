@@ -323,9 +323,9 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     if (phase_programs) {
         if (sliced || slot0_taps || !dflash.empty() || n < 3U)
             throw std::invalid_argument("phase programs need at least three prompts and optional lane taps");
-        std::vector<std::vector<unsigned>> prompts;
-        for (unsigned i = 0U; i < n; ++i) prompts.push_back(group_prompt(i, lengths[i]));
-        return phase_program_parity(cohort, decoder, prompts, lane_taps);
+        std::vector<std::vector<unsigned>> phase_prompts;
+        for (unsigned i = 0U; i < n; ++i) phase_prompts.push_back(group_prompt(i, lengths[i]));
+        return phase_program_parity(cohort, decoder, phase_prompts, lane_taps);
     }
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),

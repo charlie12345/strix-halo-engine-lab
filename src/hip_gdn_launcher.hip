@@ -3485,10 +3485,11 @@ std::array<GdnKnownWindowRow, 2> prepare_gdn_known_window_rows(
     if (!config.virtual_q8_input_projections || !config.prefetch_q8_input_projections ||
         !config.wave8_q8_input_projections || !config.virtual_q8_output_projection ||
         !config.wave8_q8_output_projection || config.enable_device_graph_inputs ||
-        model.hidden_size != 2560U || model.hidden_layers != 48U || model.full_attention_interval != 4U ||
-        model.gdn_key_heads != 16U || model.gdn_value_heads != 48U ||
+        !model.validate().empty() || model.hidden_size % 256U != 0U || !model.gdn_key_heads ||
+        model.gdn_value_heads % model.gdn_key_heads != 0U ||
         model.gdn_key_head_dim != 128U || model.gdn_value_head_dim != 128U || model.gdn_conv_kernel != 4U)
-        throw std::invalid_argument("GDN known-window R2 requires canonical wave8 Q8 input and output");
+        // Row kernels take the contract geometry at runtime (gdn_window_shape, wide rows); fixed: head dims 128, conv 4.
+        throw std::invalid_argument("GDN known-window R2 requires wave8 Q8 input and output inside the row-kernel envelope");
     const auto* scope = current_hip_launch_context();
     if (!scope || scope->graph_capture || !hip_execution_stream() || hip_graph_status() || hip_graph_position())
         throw std::invalid_argument("GDN known-window R2 requires one owned eager stream");
@@ -3570,11 +3571,11 @@ std::array<GdnKnownWindowRow, 2> prepare_gdn_known_window_rows(
                 throw std::invalid_argument("GDN known-window R2 requires all five Q8_0 projections");
     } else {
         const auto& tensors = result[0].tensors;
-        const auto is_f32_gate = [](const TensorPair& tensor) {
+        const auto is_f32_gate = [&](const TensorPair& tensor) {
             const auto& manifest = *tensor.manifest;
             return manifest.ggml_type == 0U && manifest.dimensions.size() == 2U &&
-                manifest.dimensions[0] == 2560U && manifest.dimensions[1] == 48U &&
-                manifest.byte_size == 491520ULL;
+                manifest.dimensions[0] == model.hidden_size && manifest.dimensions[1] == model.gdn_value_heads &&
+                manifest.byte_size == model.hidden_size * model.gdn_value_heads * 4U;
         };
         // GSQ-RCO (STRIX_GSQ_Q20_A8=1): typed qkv/z/out run as typed dense A8 segments of the same rows sites.
         const auto matrix_ok = [&](const TensorPair& tensor) {

@@ -138,6 +138,8 @@ struct OptimizationProfileResolution {
     bool automatic_applied = false;
     // Startup receipt of the capability path (strix/qwen_lever_capability.hpp); empty on the qualified Flash Next path.
     std::string capability_receipt;
+    // Startup receipt of the tiled prompt capability (STRIX_QWEN_PROMPT_CAPABILITY); empty when the switch is off.
+    std::string prompt_capability_receipt;
 };
 // Local, externally pinned MTP assets and independent replay evidence are
 // mandatory. None of these fields is an execution/qualification override.
@@ -377,9 +379,27 @@ struct Options {
     OptimizationProfile optimization_profile = OptimizationProfile::automatic;
     // STRIX_QWEN_LEVER_CAPABILITY read once by parse_options (nullopt = the tier decides; off = tester's off switch).
     std::optional<qwen_lever::Mode> lever_capability;
+    // STRIX_QWEN_LEVER_EXT read once by parse_options (default all; 0 = off); the resolver turns the admitted ones into the
+    // three switches below (EXACT, bitwise their incumbent paths).
+    qwen_lever::Extensions lever_ext;
+    bool hc_q8_injection = false;
+    bool hc_lane_chain_projection = false;
+    bool moe_wave_rows = false;
+    // STRIX_QWEN_MOE_WAVE_PAIR read once by parse_options (unset / 0 = off, the default; 1 = on): moe-wave-rows with
+    // two output rows per wave (bitwise the one-row wave path). Applies only where moe_wave_rows is admitted.
+    bool moe_wave_pair_request = false;
+    bool moe_wave_pair = false;
     // Set by resolve_capability_profile when the capability set applied: widens the Q5_1 slot-parallel admission from
     // the Flash Next layer map to the contract envelope (moe_q4k_a8::validate_slot_parallel_manifest).
     bool lever_capability_applied = false;
+    // STRIX_QWEN_PROMPT_CAPABILITY=1 (read once by parse_options; default OFF): a capability-path contract may take the
+    // automatic tiled prompt route (CLI, served, pair) when qwen_lever::prompt_capability admits its rows families.
+    bool prompt_capability = false;
+    // Set by resolve_capability_profile: the prompt capability admitted this file (switch on), and the two EXACT
+    // prompt-organization items the decode capability admitted (wave8 LM head pair, wave8 QSA output).
+    bool prompt_rows_admitted = false;
+    bool capability_wave8_lm_head = false;
+    bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
     bool numerical_profile_explicit = false;
     // Prompt prefill arithmetic (--prefill-numerical-profile). Absent: the prefill uses
@@ -1992,7 +2012,11 @@ inline void validate_resolved_mtp_cli(const Options& o) {
         if(!absent.empty())
             throw std::invalid_argument("MTP target windows require resolved D1 and explicit paired wave8 GDN configuration; missing "+absent);
     }
-    if(o.mtp.enabled && o.mtp.window_expert_union) {
+    // Without any A8 / Q5_1 union arithmetic the union is the exact grouped profile (hip_moe_experts_launcher.hpp
+    // moe_exact_window_rows_profile): the moe-wave-rows D1 serial chain is all it needs.
+    const bool exact_union=!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down &&
+        o.moe_wave_rows && o.deferred_moe_status;
+    if(o.mtp.enabled && o.mtp.window_expert_union && !exact_union) {
         const auto absent=missing({{o.q4k_a8g32_gate_up,"--q4k-a8g32-gate-up"},{o.grouped_exact_q51_down,"--grouped-exact-q51-down"},
             {o.q51_slot_parallel_down,"--q51-slot-parallel-down"},{o.deferred_moe_status,"--deferred-moe-status"}});
         if(!absent.empty())
@@ -4282,6 +4306,21 @@ inline Options parse_options(
         ? strix::AttentionKvStorage::int8_token : strix::AttentionKvStorage::bf16;
     // One startup refusal for a bad value (the resolver never parses the environment).
     options.lever_capability = qwen_lever::parse_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_CAPABILITY"));
+    options.lever_ext = qwen_lever::parse_extensions(strix::envcfg::lookup_unrecorded("STRIX_QWEN_LEVER_EXT"));
+    if (const char* pair = strix::envcfg::lookup_unrecorded("STRIX_QWEN_MOE_WAVE_PAIR"); pair != nullptr && pair[0] != 0) {
+        const std::string_view v(pair);
+        if (v != "0" && v != "1") throw std::invalid_argument("STRIX_QWEN_MOE_WAVE_PAIR must be 0 or 1");
+        options.moe_wave_pair_request = v == "1";
+    }
+    options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
+    // The drafter bundle runs only on the automatic tiled prompt route (its verify window is that route's window): a
+    // bound native bundle turns the capability prompt route on unless STRIX_QWEN_PROMPT_CAPABILITY says otherwise. The
+    // resolver still admits it only for a contract whose rows families qualify (capability_prompt_candidate).
+    {
+        const char* prompt_switch = strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY");
+        options.prompt_capability = prompt_switch && *prompt_switch ? qwen_lever::parse_prompt_switch(prompt_switch)
+                                                                    : options.mtp_native_bundle;
+    }
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4327,7 +4366,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
     Options& options, const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     qwen_lever::Mode mode, bool has_q4k_a8_runtime, bool permit_generation_defaults) {
     OptimizationProfileResolution result;
-    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime);
+    const auto cap = qwen_lever::capability(model, manifest, info, has_q4k_a8_runtime, options.lever_ext);
     result.capability_receipt = qwen_lever::receipt(mode, cap);
     if (!cap.hyper_parallel || !cap.router_parallel) {
         result.reason = "capability-not-admitted";
@@ -4343,6 +4382,11 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.prefetch_typed_hyper_rows = cap.hyper_typed;
     options.prefetch_q8_hyper_output = cap.hyper_q8_output;
     options.lane_chain_hyper_output = cap.hyper_lane_chain;
+    options.hc_q8_injection = options.lever_ext.hc_q8_inject && cap.hyper_typed;
+    options.hc_lane_chain_projection = cap.hyper_lane_projection;
+    options.moe_wave_rows = cap.moe_wave_rows;
+    options.moe_wave_pair = cap.moe_wave_rows && options.moe_wave_pair_request;
+    if (options.moe_wave_pair) result.capability_receipt += " moe-wave-pair=on";  // one-line receipt (default off: unchanged)
     options.parallel_moe_router = true;
     options.deferred_moe_status = true;
     if (!options.ranked_moe_router_topk && cap.router_wave) options.wave_moe_router_topk = true;
@@ -4355,6 +4399,13 @@ inline OptimizationProfileResolution resolve_capability_profile(
     options.q4k_a8g32_gate_up = a8;
     options.grouped_exact_q51_down = a8_down;
     options.lever_capability_applied = true;
+    options.capability_wave8_lm_head = cap.lm_head_q8 && cap.lm_head_wave8;
+    options.capability_wave8_qsa_output = cap.qsa_output_wave8;
+    if (options.prompt_capability) {
+        const auto prompt = qwen_lever::prompt_capability(model, manifest, cap);
+        options.prompt_rows_admitted = prompt.admitted();
+        result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt);
+    }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";
     result.selected = base;

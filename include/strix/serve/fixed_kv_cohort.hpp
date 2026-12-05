@@ -163,6 +163,38 @@ public:
     if (!envcfg::flag(control, prefer_single || require_single, match)) return MixedVerifyPass::split;
     return require_single || env_flag_default_off(control, match) ? MixedVerifyPass::single : MixedVerifyPass::prefer_single;
 }
+// STRIX_SERVE_FIXED_DEPTH (exact "1", default OFF; a FAST default waits for gate v2): the reference rule (vLLM V1
+// DFlash2 speculator: K drafts for every request every step, no cost gate). Every live lane of a batched served
+// round (two or more lanes, not a wide round) is offered depth min(max_draft, K) capped only by the structural
+// limits (verify budget, physical rows, the lane's window/positions/tokens); the measured lane-cost policy, the
+// startup price table, the round depth chooser, the speculation floor and the acceptance trim are bypassed. Off,
+// the incumbent policy runs unchanged. Scheduling only: verify keeps the target's ids.
+struct FixedServeDepth {
+    static constexpr auto control = "STRIX_SERVE_FIXED_DEPTH";
+    static constexpr std::uint32_t depth = 7U;
+
+    [[nodiscard]] static bool requested() {
+        static const bool on = envcfg::flag(control, false, EnvFlagMatch::exact);
+        return on;
+    }
+    // The depth a fixed round offers: the configured maximum, capped by K and by the structural round limit.
+    [[nodiscard]] static constexpr std::uint32_t offer(std::uint32_t max_draft, std::uint32_t structural) noexcept {
+        return std::min({max_draft, depth, structural});
+    }
+    // A fixed round needs a batched drafter, two or more lanes and the ordinary (not wide) route. EXACT keeps its
+    // round shape.
+    [[nodiscard]] static constexpr bool applies(bool on, bool startup_trial, bool wide_round, bool adaptive,
+                                                bool batch_speculate, std::uint32_t width,
+                                                bool exact_schedule = false) noexcept {
+        return on && !exact_schedule && !startup_trial && !wide_round && adaptive && batch_speculate && width > 1U;
+    }
+    [[nodiscard]] static std::string receipt(bool on, bool served_block, bool round_proposer) {
+        return std::string("strix-fixed-depth/v1 fixed_depth=") + (on ? "on" : "off") +
+               " depth=" + std::to_string(on ? depth : 0U) + " cap=structural cost_gate=" + (on ? "bypassed" : "on") +
+               " served_block=" + (served_block ? "1" : "0") + " round_proposer=" + (round_proposer ? "1" : "0");
+    }
+};
+
 struct ServedLanePolicy {
     std::uint32_t max_live = 1U;
     bool served_block = false;
@@ -208,17 +240,18 @@ struct ServedLanePolicy {
         envcfg::flag("STRIX_SERVE_ROUND_PROPOSER", true, EnvFlagMatch::exact);
     const bool automatic_round = automatic || (proposer && !block_route && sidecar);
     const bool mixed = mixed_rounds_enabled(automatic_round || explicit_round || wide_named || wide_round);
-    // Admission first also binds the measured round proposer for a named
-    // drafter whose served round was requested explicitly.
+    // Admission first is a hold on a round proposer bound for another
+    // reason. It does not change the pricing policy or open the proposer:
+    // doing so bought losing drafts at C8 on the named route.
     const bool admission_first = proposer && (automatic_round || explicit_round) &&
         envcfg::flag("STRIX_SERVE_SCHEDULED_SPECULATION", false, EnvFlagMatch::exact);
     auto cost_policy = LaneCostPolicy::legacy;
-    if (automatic_round || admission_first || wide_round) {
+    if (automatic_round || wide_round) {
         const auto requested = envcfg::number<unsigned>("STRIX_SERVE_LANE_COST_GATE", 1U, 0U, 1U);
         if (requested == 0U) cost_policy = LaneCostPolicy::off;
         else cost_policy = exact_schedule ? LaneCostPolicy::exact : LaneCostPolicy::measured;
     }
-    const bool round_proposer = mixed && proposer && (automatic_round || admission_first || wide_round) &&
+    const bool round_proposer = mixed && proposer && (automatic_round || wide_round) &&
         cost_policy == LaneCostPolicy::measured;
     const auto candidate = automatic ? (hip ? 8U : 64U) : slots;
     const auto live = !mixed ? 1U : round_proposer ? slots : std::min(slots, lane_speculation_max_live(candidate));
@@ -243,6 +276,8 @@ struct ServedLanePolicy {
     policy.round_proposer = policy.round_proposer && policy.max_live > 1U && backend.proposes_in_round();
     policy.admission_first = policy.admission_first && policy.round_proposer;
     policy.native_block_round = policy.native_block_round && native && policy.max_live > 1U;
+    if (FixedServeDepth::requested())
+        std::cerr << FixedServeDepth::receipt(true, policy.served_block, policy.round_proposer) << '\n';
     return policy;
 }
 
@@ -362,7 +397,30 @@ public:
             }
             std::cerr << " captures=" << warmed.count << " scalar_captures=" << warmed.scalar_captures
                       << " advance_replays=" << warmed.advance_replays << " ms=" << warmed.ms << " bytes=" << warmed.bytes
-                      << " mib=" << static_cast<double>(warmed.bytes) / (1024.0 * 1024.0) << '\n';
+                      << " mib=" << static_cast<double>(warmed.bytes) / (1024.0 * 1024.0);
+            // Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS=1): the decoder returns nothing when off.
+            if constexpr (requires(Decoder& decoder, const std::function<bool(std::uint64_t)>& charge) {
+                { decoder.prewarm_mixed_programs(1U, charge)->buckets };
+            }) {
+                const auto cohort_bytes = warmed.bytes;
+                const auto mixed_fits = [&](std::uint64_t bytes) {
+                    return bytes <= UINT64_MAX - cohort_bytes && fits(cohort_bytes + bytes);
+                };
+                const auto mixed = [&] {
+                    const exec::RouteCounterScope count(exec::route_counters_enabled() ? &startup_routes_ : nullptr);
+                    return decoder_->prewarm_mixed_programs(lanes_, mixed_fits);
+                }();
+                if (mixed) {
+                    memory = read_memory();
+                    std::cerr << " mixed_buckets=";
+                    if (mixed->buckets.empty()) std::cerr << '-';
+                    for (std::size_t i = 0U; i < mixed->buckets.size(); ++i)
+                        std::cerr << (i != 0U ? "," : "") << mixed->buckets[i];
+                    std::cerr << " mixed_captures=" << mixed->captures << " mixed_ms=" << mixed->ms
+                              << " mixed_reason=" << mixed->reason;
+                }
+            }
+            std::cerr << '\n';
         }
     }
 

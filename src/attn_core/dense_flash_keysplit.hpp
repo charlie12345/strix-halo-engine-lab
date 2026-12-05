@@ -28,9 +28,14 @@ constexpr std::size_t key_split_workspace_floats(unsigned max_rows, unsigned hea
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
-inline unsigned small_row_key_splits(unsigned first_position, unsigned rows, unsigned window) {
+inline unsigned small_row_key_splits(unsigned first_position, unsigned rows, unsigned window,
+                                     unsigned fixed_chunk = 0U) {
     if (rows == 0U || rows > kKeySplitMaxRows) return 1U;
-    const unsigned keys = first_position - mask::window_lo(first_position, window) + rows;
+    // Fixed identity (attention-partition-fixed/v2): every generated row runs alone in its lane with the split count of
+    // its OWN position (the one-row rule below); a call needs the grid of its deepest row, the last one.
+    const unsigned first = fixed_chunk != 0U ? first_position + rows - 1U : first_position;
+    const unsigned keys = fixed_chunk != 0U ? first - mask::window_lo(first, window) + 1U
+                                            : first_position - mask::window_lo(first_position, window) + rows;
     const unsigned splits = 1U + (keys - 1U) / kKeySplitTargetKeys;
     return splits < kKeySplitMaxChunks ? splits : kKeySplitMaxChunks;
 }
@@ -48,6 +53,22 @@ constexpr auto block_key_split_plan(unsigned anchor, unsigned rows, unsigned win
     const auto keys = row_window ? mask::block_row_range(anchor, rows, 0U, window)
                                  : mask::block_range(anchor, rows, window);
     return attn_split::decode_split_interval(keys.begin, keys.end - 1U, kBlockKeySplitShape);
+}
+
+// The fixed identity (attention-partition-fixed/v2; 0 = incumbent partitions). Configuration only: the serve device
+// sets it once at startup when the fixed identity is on (receipt attention_partition=fixed), the prepared binders stamp
+// it into PreparedBf16Args::fixed_chunk_keys. Under it every generated row takes the per-row decode partition
+// (decode_key_partition: own position and window only, ceil(keys / 128) splits up to 16, ascending merge) in the
+// lane kernels (packed_decode::flash / flash_lanes) whatever its verify height, block anchor or cohort width; the
+// value is the partition's target chunk (kKeySplitTargetKeys).
+inline unsigned& fixed_identity_chunk_keys_slot() noexcept {
+    static unsigned keys = 0U;
+    return keys;
+}
+inline unsigned fixed_identity_chunk_keys() noexcept { return fixed_identity_chunk_keys_slot(); }
+inline unsigned configure_fixed_identity_partition() noexcept {
+    fixed_identity_chunk_keys_slot() = kKeySplitTargetKeys;
+    return kKeySplitTargetKeys;
 }
 
 constexpr unsigned block_key_split_capacity(unsigned rows, unsigned window) {

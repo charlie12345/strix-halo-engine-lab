@@ -39,6 +39,7 @@ struct GdnDecodeShape {
 namespace shape {
 
 inline constexpr GdnDecodeShape gdn_2560_16x48x128{2560, 16, 48, 128, 4, 256};
+inline constexpr GdnDecodeShape gdn_2048_16x32x128{2048, 16, 32, 128, 4, 256};
 
 }  // namespace shape
 

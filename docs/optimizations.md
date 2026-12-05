@@ -252,12 +252,11 @@ Qwen guarded wave reductions can use exact DPP/permlanex16 exchanges (build-time
 <a id="gemma4-exl3-shared-hadamard"></a>
 ## Gemma 4 shared EXL3 Hadamard
 
-Configure a HIP device build with `-DSTRIX_GEMMA4_EXL3_SHARED_HADAMARD=ON` to test the
-observer trait in `src/core/hadamard.hpp`. The Gemma 4 adapter flags each non-finite result and
-keeps the existing rounding boundary at the FP16 conversion. The build option defaults to
-`OFF` for all profiles. Device qualification requires the EXL3 checks and byte-identical tokens
-and logits on the same EXL3 pack. Performance is unmeasured. Use separate state and cache
-directories for the qualification builds.
+The Gemma 4 EXL3 device transform always uses `core::hadamard128` of `src/core/hadamard.hpp` with an
+observer that flags each non-finite result; the rounding boundary stays at the FP16 conversion. The private copy and
+its build option `STRIX_GEMMA4_EXL3_SHARED_HADAMARD` are gone: the copy ran the same butterflies in the same order,
+the same scale (`hscale` rounds to `0x1.6a09e6p-4f`) and the same flags, so the arithmetic is unchanged. No speed
+change is claimed. Device check: `strix-gemma4-exl3-check` and token ids equal to the previous build on one EXL3 pack.
 
 <a id="qwen-qsa-shared-eager"></a>
 ## Qwen Flash Next shared eager QSA score and output
@@ -1497,6 +1496,18 @@ Four exact changes to the one-row (plain, non-MTP) decode step, each with its ow
 - **Measured gain:** plain decode, prose prompt, 256 tokens, ON vs all four switches off, interleaved ABAB on one node: 1K 43.95 -> 41.59 ms/step (-5.4 %), 32K 46.75 -> 43.92 ms/step (-6.1 %), 262K (explicit YaRN factor 2, default prefill, 128 tokens) 49.46 -> 45.91 ms/step (-7.2 %, 20.2 -> 21.8 tok/s); tokens identical in every pair
 - **Implementation / evidence:** [QSA launcher](../src/hip_indexed_attention_launcher.hip), [pooled scorer](../src/hip_qsa_pooled_score.inc), [MoE experts launcher](../src/hip_moe_experts_launcher.hip), [A8 probe](../src/hip_moe_q4k_a8_probe.hip)
 
+<a id="moe-r1-one-row-ahead"></a>
+### Shared R1 MoE: one-row tail chunk ahead
+
+**Engines:** every model on the shared microscaled R1 HIP decode (Inkling 2 Mini NVFP4 / MXFP8). **Control:** `STRIX_MOE_R1_ONE_ROW_AHEAD`. **Default:** 1.
+
+The one-row HIP gate_up and paired down_combine kernels loaded each wave's tail chunk only after the full chunks were decoded. The ahead forms issue it with the first full chunk and keep the incumbent NVFP4 per-row decode order, so every FMA, shuffle and combine is unchanged. The paired one-row down issues its weight loads before the tail staging (deferred staging: one staging barrier per wave, after the first loads).
+
+- **Exactness evidence:** bitwise; the `microscaled_r1_hip` fixture compares the ahead gate_up with the incumbent kernel and the paired down with `down_combine` (digests and memcmp). Scratch 0, no spills.
+- **Off switch:** `STRIX_MOE_R1_ONE_ROW_AHEAD=0` (the previous kernels)
+- **Measured gain (kernel only):** gfx1151 `microscaled_r1_hip --bench-one-row` (2304/1152, top-8, uniform): NVFP4 gate+down 0.2095 / 0.2110 -> 0.2009 / 0.2018 ms per launch, down 0.0746 / 0.0780 -> 0.0722 / 0.0731 ms; MXFP8 flat. No served claim yet.
+- **Implementation:** [microscaled_r1.hpp](../src/moe_core/microscaled_r1.hpp)
+
 <a id="qwen27-hip-decode-step"></a>
 
 ### Qwen 27B HIP: decode launch fusion, one IU4 sweep for 16-row windows, EXACT 64-row prefill windows
@@ -1600,6 +1611,26 @@ than the decode window read back the one argmax the engine returns for them (the
 - **Implementation / evidence:** [kernels](../src/attn_core/dense_decode.hpp),
   [plan and tables](../include/strix/attn_row_share.hpp), [device test](../tests/hip_dense_decode_rows_tests.hip),
   [source-form test](../tests/dense_decode_exact_form_tests.py)
+
+<a id="qwen-lever-ext"></a>
+
+### Qwen decode capability extensions / Extensiones de la capacidad de decode Qwen
+
+**Control:** `STRIX_QWEN_LEVER_EXT` (read once at startup, CLI and server alike). **Default:** ON (unset = `all`,
+applied wherever the capability set applies). **OFF:** `STRIX_QWEN_LEVER_EXT=0` (tester switch; a comma list
+`hc-q8-inject,hc-lane-proj,moe-wave-rows` selects single levers; anything else is a startup refusal).
+
+Three EXACT levers, each bitwise its incumbent path:
+- `hc-q8-inject`: the typed HC projections also take a Q8_0 injection tensor (Qwen4 packs), which unlocks the typed,
+  Q8-output and lane-chain HC levers on those packs.
+- `hc-lane-proj`: HC down/inject projections as one ascending lane chain per output (HC width % 256).
+- `moe-wave-rows`: routed experts with one wave per output row (the 256 virtual leaves and tree of the block GEMV),
+  all top_k slots in three launches; the down chain sums the slots from +0 in the incumbent order. Packs outside
+  gate/up {Q4_K, Q5_K, Q8_0} and down {Q5_1, Q8_0, Q5_K} keep the incumbent launches. With the A8 set the MoE
+  workspace is the max of both layouts.
+
+Device tests: `strix-hip-lane-chain-hyper-projection-tests`, `strix-hip-moe-wave-rows-probe-tests` (differing bytes 0).
+Measured: Qwen4-35B-A3B one Strix node, EXACT plain decode 59.85 -> 25.01 ms/token (16.7 -> 40.0 tok/s), AB+BA, same ids.
 
 <a id="qwen-decode-fuse"></a>
 
@@ -3294,7 +3325,7 @@ alone is refused before anything is evicted. Unnamed requests are unchanged. The
 
 ### Prefix reuse for unnamed requests (draft, opt-in)
 
-**Engine:** `minimax` (`strix-minimax-serve`). **Control:** `STRIX_MM_SERVE_PREFIX`. **Default:** off.
+**Engine:** `minimax` (`strix-minimax-serve`). **Control:** `STRIX_MM_SERVE_PREFIX`. **Default:** on for the cohort route (only `0` turns it off, `serve_runtime.cpp` `cohort_prefix_requested`); off on the one-slot private lead (exactly `1` turns it on). This section describes the private lead.
 
 A request without a `session` id whose prompt shares at least one whole prefill group of leading
 tokens with the tokens still resident in a free slot starts in that slot and prefills only the rest: the lead keeps
@@ -3694,7 +3725,7 @@ Each decode cycle's committed drafter-context rows are staged and appended in on
 
 Upload each prefill MoE call's item tables from a ring of pinned slots with per-slot events, so the host does not wait for the previous upload before planning the next call.
 
-- **Preconditions:** One engine per process driven by a single host thread (the ring is process-wide); qualified in the rank app only, so serve keeps it off.
+- **Preconditions:** The ring is process-wide; one mutex makes reserve -> fill -> copy -> record (and cleanup) one transaction per host thread, as in the dense item staging ring. Qualified in the rank app; serve keeps it off until its served token-id check passes.
 - **Automatic selection:** The rank app supplies 1 when unset and `STRIX_MM_BASELINE` is not 1; explicit values win.
 - **Fallback notice:** None.
 - **Exactness evidence:** Exact: identical table bytes; prefill state, final rows and tokens identical on both ranks at 1K and 8K (in-process A/B/A and fresh-process B A B A).
@@ -5393,7 +5424,7 @@ over to batched plain steps.
 
 ### Server MTP for sampled requests
 
-**Engine:** `glm`. **Control:** `STRIX_GLM_SERVE_SAMPLED_MTP` = `0` | `coupled` | `rejection` (lever row `serve_sampled_mtp` of the pair profile table, resolved and admitted by the shared profile resolution for the command line and the server; receipt line `effective serve-sampled-mtp=`, route identities `glm-sampled-mtp-coupled-v1` / `glm-sampled-mtp-rejection-v1`; the rank command line decodes greedy and reports it inapplicable). **Default:** off (explicit opt-in under every profile; the pair gates of this tree are pending, see below).
+**Engine:** `glm`. **Control:** `STRIX_GLM_SERVE_SAMPLED_MTP` = `0` | `coupled` | `rejection` (lever row `serve_sampled_mtp` of the pair profile table, resolved and admitted by the shared profile resolution for the command line and the server; receipt line `effective serve-sampled-mtp=`, route identities `glm-sampled-mtp-coupled-v1` / `glm-sampled-mtp-rejection-v1`; the rank command line decodes greedy and reports it inapplicable). **Default:** `coupled` (builtin, `resolve_sampled_mtp` in `src/glm/load/glm_rank_defaults.hpp`; coupled keeps plain sampling's tokens); `rejection` is an explicit FAST / TURBO option; `0` turns it off.
 
 With the row set to `coupled`, a sampled request (`temperature > 0`, identity `sampling-v1`) in `strix-glm5-serve` decodes through
 the single-request MTP route instead of plain steps. After each verify, rank 1 sends its vocabulary half of every
@@ -5413,7 +5444,7 @@ off for those requests): exact in distribution, but the tokens of a seed then de
 refuse it at startup).
 
 - **Preconditions:** `strix-glm5-serve` with MTP on and sampling available (both ranks vote for it in the hello); one sampled request decoding (C1).
-- **Automatic selection:** none; batched MTP verify (G2) never takes a sampled request (with one decoding, the server uses batched plain steps).
+- **Automatic selection:** coupled when unset; batched MTP verify (G2) never takes a sampled request (with one decoding, the server uses batched plain steps).
 - **Fallback notice:** every sampled response carries `sampling_receipt`: its acceptance rule (`coupled` / `rejection`), drafted rows accepted and rejected (both zero when it decoded by plain steps) and drafts drawn from the drafter rows. The startup line `serve sampled-mtp=off|coupled|rejection` states the resolved route.
 - **Exactness evidence (this tree, host):** host fake pair: three sampled requests x 40 tokens equal plain sampling of the same seeds, with greedy drafts (T 0.5), with drafts drawn from the drafter rows (T 0.9), with a rejection forced at row 0 of every window (its token equals the draft), and beside a greedy request with G2 on; rejection completes with accepted and rejected rows (not token-compared by design). Shared tests: coupled windows equal plain sampling on both ranks with the accepted count agreed, a same-token rejection accepts no draft, cut windows send no extra rows, the follower refuses a row past the budget, rejection windows equal `decide_rows`, drafts picked across the pair equal the sampler's own draft. Pair gates of this tree (seeded tokens and committed-row logits / state against plain sampling, forced rejection, batch handover, prefix restore, stops; rejection through an acceptance / state oracle and a distribution gate): pending.
 - **Timing:** not measured on this tree; published with its pair gates.
@@ -6411,26 +6442,6 @@ BF16 tile; CUDA declines the class.
 | 8K (8,236 / 8,234 tokens) | 2,181 tok/s | 2,380 tok/s (x1.092) | 2,037 tok/s | 2,229 tok/s (x1.094) |
 | 32K (32,760 / 32,758 tokens) | 1,939 tok/s | 2,072 tok/s (x1.069) | 1,890 tok/s | 2,053 tok/s (x1.086) |
 
-<a id="inkling2-hip-served-tall-chunk"></a>
-
-## Inkling 2 Mini HIP held-back prefill chunk
-
-`STRIX_INK_HIP_SERVED_TALL_CHUNK=1` tries the CLI's 8,192-row chunk on the HIP HTTP held-back route
-(`STRIX_INK_SERVED_CLI_ROUTE=0`; the default server already runs the command line's chunk). It is a FAST / TURBO
-candidate with its gate v2 pending, never EXACT: an integrated device check found the decode ids of a 128-token
-chat differ from token 114 (HIP prefill is not chunk-invariant). One admission rule serves the server and the
-catalogue (`mini_served_tall_chunk_admitted`).
-The context caps the chunk. The server keeps its lane cap and retries with 128 rows if device allocation fails,
-if no lane fits, or if the trial would cost a requested `--slots` lane. An explicit `--prefill-rows` takes precedence.
-Leave the variable unset or set it to `0` to use the incumbent chunk. The option is off by default in every tier.
-The server loads it through the shared served chunk ladder (candidates 8,192 then 128 rows; the larger is kept only
-when its whole load keeps the 128-row slot capacity). The HIP held-back route cannot cut a chunk into pieces, so a
-decoding lane beside an admitted prompt waits for one whole chunk.
-
-The source receipt on gfx1151 compared complete greedy IDs on seven prompts of 2,280, 9,116 and 35,170 tokens.
-It measured served prefill of 602 → 2,030 tok/s at 8K and 578 → 1,870 tok/s at 32K. Device qualification of the
-integrated server is pending.
-
 <a id="hip-bf16-compact-narrow"></a>
 
 ## HIP compact WMMA for narrow BF16 projections
@@ -6604,7 +6615,7 @@ two applied at the store), dispatched by `enqueue_resident_q8_rows` (`src/core/r
   (-3.1 %) and 35.28 ms with the q4_g64 head. Those timings compared small-M SP4 to q4_g64 on the large tile with no
   bound `lowbit_rows`. Served decode not measured: the arm is command line only.
 - **Why no TURBO row yet:** the TURBO row carries q4 attention and a q4 head under a served receipt; replacing its head
-  needs the combined arm gated, the SP4 arm served and a served receipt at widths 1, 8 and 16.
+  needs the combined arm gated, the SP4 arm served and a served receipt (widths 1, 8 and 16 at the time; the fixed SP4T image now serves every decode and verify width).
 - **Off switch:** leave `STRIX_INK_LOWBIT_HEAD` unset.
 
 | model | SP4 head |
@@ -6620,9 +6631,12 @@ fast` / `turbo`) or `--qualify-decode-weights weights.attention_head.sp4t@1`, wi
 `STRIX_LOWBIT_PACK` naming a calibrated `strix.sp4t` pack of the attention query / key / value / output projections and
 the head (`strix-lowbit-calib-pack`, one `--storage ROLE.weight=sp4` per role `attn.wq_du`, `attn.wk_dv`, `attn.wv_dv`,
 `attn.wo_ud`, `llm.unembed`, `--table fixed --technique both --damp 0.1`).
-**Default.** FAST and TURBO use the gated pack for one lane on gfx1151 at 175–32,832 positions (prompt tokens plus
-generation budget). The CLI and one-slot HTTP server resolve the same request extent, including when the server
-reserves a larger context. Put `inkling2-mini-sp4t-attn.lowbit-pack` beside the checkpoint or set `STRIX_LOWBIT_PACK`
+**Default.** FAST (TURBO inherits; main decision 2026-12-05 after the v2 head-rescore gate v2 FAST PASS) uses the gated
+pack on gfx1151 at 175–32,832 positions: the CLI for its one lane (prompt tokens plus generation budget), the HIP server
+on its served CLI route at every slot count (one slot, explicit slots, automatic target), through its one-lane compact
+leg. One fixed SP4 image serves every decode and verify width (fixed K order, so a lane's ids do not depend on the live
+width); prompts read BF16. Off the served CLI route, outside the band or on another device the tier below loads, with a
+`strix-ladder/v1` route line and a `strix-decline/v1` line. The head-only arm `sp4t` stays an explicit setting. Put `inkling2-mini-sp4t-attn.lowbit-pack` beside the checkpoint or set `STRIX_LOWBIT_PACK`
 to its location. Both locations require pack identity `ede1ecc1ceb47a15013bb3b2364060a38311766a32c7a89f1f2b920ee44be5ef`.
 The explicit decode qualification arm can select another pack. Prefill uses BF16. Speculative decode uses the same
 weights for verification and ordinary decode.
@@ -6647,8 +6661,8 @@ it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src
   same arm without speculation decodes at 28.5 ms. The one-lane bands at 175–915 and 2,142–32,832 positions are default-on
   candidates for the integrated measurement. The CLI measured 1.04–1.20× at the new points, including 64.06 to
   74.13 tok/s at 8,320 positions. The pack's held-out gate scored 8K, 32K and 64K. Shorter contexts use that quality
-  evidence provisionally. Automatic multi-slot use awaits regime-specific measurements.
-- **Step widths:** every cohort width from 1 to the band (16) reads the low-bit image. With only widths 1, 8 and 16 a
+  evidence provisionally.
+- **Step widths:** every decode and verify width reads the low-bit image (the fixed SP4T image; earlier: 1 to 16). With only widths 1, 8 and 16 a
   lane switched between the low-bit and the BF16 image while the cohort grew and shrank, so its ids followed the
   arrival timing (lane 0 of eight requests differed from its lone run, two identical eight-request runs differed).
   Served on gfx1151 (8 slots, context 4096, 128 tokens): lane 0 of eight requests equals its lone run and two runs
@@ -6657,7 +6671,7 @@ it in `src/inkling2/inkling2_mini_weight_options.hpp` (qualifiable policy), `src
 
 | model | SP4 attention + head decode arm |
 |---|---|
-| inkling2-mini | HIP CLI and one-slot HTTP default in the selected FAST and TURBO regimes |
+| inkling2-mini | HIP CLI and HTTP server (every slot count on the served CLI route) FAST default, TURBO inherits |
 | qwen3.8-flash-next, qwen3.8-27b, deepseek-v4.1-flash, glm-5.3-flash, minimax-m3.1-flash, hy4-flash, nemotron-3.5-bolt-e4b | not bound: no resident low-bit attention route on the shared projection dispatch and no calibrated `strix.sp4t` pack |
 
 <a id="inkling2-sp4t-attention-gate"></a>
@@ -7506,7 +7520,7 @@ The GLM FAST prefill band ([glm-pf-wmma-x](#glm-pf-wmma-x)) is admitted per meas
 <a id="moe-r1-union-hip-plan"></a>
 ## HIP microscaled R1 plan: one weight read per routed expert for 8+ cohort rows
 
-**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** The HIP per-row path batches the one-row kernels for NVFP4 and MXFP8. It declines the alternate multi-row schedules when `STRIX_MOE_R1_WHOLE_EXPERT=0`. CUDA takes the shared union plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
+**Engine:** `shared`. **Control:** STRIX_MOE_R1_UNION (read once) or the expert_union parameter of microscaled_r1::launch / launch_rows. **Default:** The HIP per-row path batches the one-row kernels for NVFP4 and MXFP8. It declines the alternate multi-row schedules when `STRIX_MOE_R1_WHOLE_EXPERT=0`. With `STRIX_MOE_R1_WHOLE_EXPERT=1`, launch() takes the whole-expert tile only for a verify window of 2..7 rows; cohort row chunks keep the per-row kernels. CUDA takes the shared union plan with `STRIX_MOE_R1_UNION=1` and is pending device qualification.
 
 A served cohort pass routes R rows x 8 slots; at C8 the 64 assignments fall on about 44 distinct experts. The rows kernels read and decode an expert once per assignment and round each input per wave. The plan's gate_up union reads and decodes each chunk of an expert's weights once for all rows routed to it (up to 4 rows per pass: 8 inputs of accumulators spill on gfx1151), with the pass rows rounded once to BF16 codes in LDS (4 codes of padding per chunk: one bank pair per lane). The down projection keeps the rows kernel in nvfp4 (the union down is slower there) and runs the union in mxfp8.
 

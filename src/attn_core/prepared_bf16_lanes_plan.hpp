@@ -12,6 +12,7 @@
 // same offsets relative to its own workspace base, and the merge is the ascending combine. None of these depends on
 // the number of lanes or on another lane, so a lane's bits equal the one-lane append_prepared_bf16 bits.
 
+#include "cohort_decode_tiles.hpp"
 #include "dense_flash_keysplit.hpp"
 #include "strix/attn/prepared_lanes.hpp"
 
@@ -38,19 +39,43 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
     return fit < kMaxPreparedBf16Lanes ? static_cast<unsigned>(fit) : kMaxPreparedBf16Lanes;
 }
 
-// The split count of a lane: the single-row rule of its own position, never of the cohort width.
+// The fixed identity (attention-partition-fixed/v2) owns the generated-row partition: a row's split count must not
+// depend on the cohort width, so the batch split planner (STRIX_HIP_DECODE_SPLIT_FILL) never binds under it.
+inline unsigned lane_split_fill_bound(unsigned fill, unsigned fixed_chunk_keys = fixed_identity_chunk_keys()) noexcept {
+    return fixed_chunk_keys != 0U ? 0U : fill;
+}
+
+// The split count of a lane: the single-row rule of its own position, never of the cohort width. A nonzero `fill`
+// (FAST/TURBO STRIX_HIP_DECODE_SPLIT_FILL) is the batch planner's launch count capped by the lane's own tiles
+// (decode_key_partition); 0 keeps the incumbent rule.
 #if defined(__HIPCC__) || defined(__CUDACC__)
 __host__ __device__
 #endif
-inline unsigned lane_key_splits(unsigned position, unsigned window) {
-    return small_row_key_splits(position, 1U, window);
+inline unsigned lane_key_splits(unsigned position, unsigned window, unsigned fill = 0U) {
+    if (fill == 0U) return small_row_key_splits(position, 1U, window);
+    return decode_key_partition(position, window, fill).splits;
 }
 
+// Grid depth of a sequence window of `rows` consecutive positions under the batch split planner (0 = incumbent).
+inline unsigned sequence_lane_key_splits(unsigned first_position, unsigned rows, unsigned window, unsigned fill) {
+    unsigned splits = 1U;
+    for (unsigned row = 0U; row < rows; ++row) {
+        const unsigned s = lane_key_splits(first_position + row, window, fill);
+        splits = s > splits ? s : splits;
+    }
+    return splits;
+}
+
+// Grid depth of a captured device-position step (graph replay) under the batch split planner: the fill itself, a
+// capture-time constant (requests, KV heads, CUs). Each replayed row reads its live position and takes
+// lane_key_splits(position, window, fill) <= fill, the eager plan of that position; blocks above it exit.
+inline unsigned replay_lane_key_splits(unsigned fill) { return fill == 0U ? 1U : fill; }
+
 // Grid depth of one launch: the largest lane split count (lanes above their own count exit).
-inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window) {
+inline unsigned max_lane_key_splits(std::span<const PreparedBf16Lane> lanes, unsigned window, unsigned fill = 0U) {
     unsigned splits = 1U;
     for (const auto& lane : lanes) {
-        const unsigned s = lane_key_splits(lane.first_position, window);
+        const unsigned s = lane_key_splits(lane.first_position, window, fill);
         splits = s > splits ? s : splits;
     }
     return splits;

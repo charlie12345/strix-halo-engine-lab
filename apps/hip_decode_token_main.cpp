@@ -1873,6 +1873,8 @@ static int run_decode_entry(
     const auto base_optimization_profile = optimization_profile.selected;
     if (!optimization_profile.capability_receipt.empty())
         std::cerr << optimization_profile.capability_receipt << " selected " << optimization_profile.selected << "\n";
+    if (!optimization_profile.prompt_capability_receipt.empty())
+        std::cerr << optimization_profile.prompt_capability_receipt << "\n";
     strix::decode_cli::apply_numerical_profile(options, model, manifest,
         admitted_content, has_auto_a8_runtime, optimization_profile);
     strix::decode_cli::apply_model_copy_profile(options, optimization_profile);
@@ -2266,6 +2268,10 @@ static int run_decode_entry(
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
+    catalog_config.hc_q8_injection = options.hc_q8_injection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.moe_wave_rows = options.moe_wave_rows;
+    catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;
@@ -2348,6 +2354,7 @@ static int run_decode_entry(
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
+    buffer_request.moe_wave_rows = options.moe_wave_rows;
     buffer_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
     buffer_request.a8_down_q51 = a8_down_q51;
     buffer_request.a8_down_q80 = a8_down_q80;
@@ -3156,8 +3163,17 @@ static int run_decode_entry(
             }
             prefix_cache_reservation = strix::HipServingPrefixCache::requested_reservation_bytes(*prefix_cache_policy);
         }
-        const auto cohort_reservation = options.serving_tensor_cohort_rows == 1 ? 0U :
-            strix::HipServingCohort::requested_reservation_bytes(options.serving_tensor_cohort_rows);
+        // The cohort staging follows the model contract's shared geometry. A geometry the cohort does not admit keeps the
+        // per-request R1 path (receipt below) instead of refusing inside a step.
+        const strix::SharedServingGeometry cohort_geometry{static_cast<std::uint32_t>(model.hidden_size),
+            static_cast<std::uint32_t>(model.shared_expert_intermediate_size)};
+        const bool cohort_admitted = options.serving_tensor_cohort_rows != 1 && cohort_geometry.admitted() &&
+            model.hidden_size == cohort_geometry.hidden && model.shared_expert_intermediate_size == cohort_geometry.intermediate;
+        if (options.serving_tensor_cohort_rows != 1 && !cohort_admitted)
+            std::cerr << "serving tensor cohort: off (shared geometry h" << model.hidden_size << " m"
+                      << model.shared_expert_intermediate_size << " not admitted; per-request R1 rows)" << '\n';
+        const auto cohort_reservation = !cohort_admitted ? 0U :
+            strix::HipServingCohort::requested_reservation_bytes(options.serving_tensor_cohort_rows, cohort_geometry);
         const auto shared_bytes = checked_add(checked_add(checked_add(checked_add(shared_model_inventory.reservation_upper_bound_bytes,
             options.serving_headroom), prefix_cache_reservation), cohort_reservation),
             serving_prefill?serving_prefill->metadata_payload_bytes:0U);
@@ -3172,17 +3188,21 @@ static int run_decode_entry(
                 mapped.content_identity(), static_cast<std::uint32_t>(model.vocab_size));
         }
         std::shared_ptr<strix::HipServingCohort> cohort;
-        if (options.serving_tensor_cohort_rows != 1) {
+        if (cohort_admitted) {
             original_work_device->require_original();
             cohort = std::make_shared<strix::HipServingCohort>(model_owner, options.serving_tensor_cohort_rows,
                 [](strix::SerialGreedyStepBackend& target) -> strix::HipServingGreedyBackend* {
                     if (auto* observed = dynamic_cast<ObservedServingBackend*>(&target)) return observed->native_backend();
                     return dynamic_cast<strix::HipServingGreedyBackend*>(&target);
-                });
+                }, cohort_geometry);
+            std::cerr << "serving tensor cohort: rows=" << options.serving_tensor_cohort_rows << " shared h"
+                      << cohort_geometry.hidden << " m" << cohort_geometry.intermediate << " staging_bytes="
+                      << cohort_reservation << '\n';
         }
+        const std::uint32_t effective_cohort_rows = cohort ? options.serving_tensor_cohort_rows : 1U;
         strix::GreedyServingPolicy policy;
         policy.concurrency = options.serving_concurrency;
-        policy.tensor_cohort_rows = options.serving_tensor_cohort_rows;
+        policy.tensor_cohort_rows = effective_cohort_rows;
         if(serving_prefill) policy.prefill_chunk_rows=serving_prefill->rows;
         policy.max_retained_requests = prefixes.size();
         policy.reservation_budget_bytes = options.serving_memory_budget;

@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include <cstdint>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 #include <cuda_runtime.h>
 
@@ -103,7 +104,7 @@ struct SharedExpert {
     const void* up_q8 = nullptr;     // ffn_up_shexp    Q8_0 [intermediate][hidden]
     const void* down_q8 = nullptr;   // ffn_down_shexp  Q8_0 [hidden][intermediate]
     const float* scalar = nullptr;   // ffn_gate_inp_shexp F32 [hidden]
-    std::uint32_t hidden = 2560U, intermediate = 640U;
+    std::uint32_t hidden = ::strix::cuda::qwen_exp::kShape.hidden, intermediate = ::strix::cuda::qwen_exp::kShape.shared_ffn;
 };
 
 // rows_shared_activation_scalar_kernel (src/hip_shared_expert_launcher.hip:535-562): per row, workspace[i] =

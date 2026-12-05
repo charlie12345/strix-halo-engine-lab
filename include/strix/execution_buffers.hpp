@@ -16,6 +16,8 @@ struct ExecutionBufferRequest {
     bool parallel_moe_router = false;
     bool q4k_a8g32_gate_up = false;
     bool grouped_exact_q51_down = false;
+    // moe-wave-rows (STRIX_QWEN_LEVER_EXT): top_k x 2I FP32 slot workspace after the routed block, 16-byte aligned.
+    bool moe_wave_rows = false;
     bool q51_slot_parallel_down = false;
     bool qsa_hierarchical_selection = false;
     std::uint32_t qsa_gqa_heads_per_block = 1;

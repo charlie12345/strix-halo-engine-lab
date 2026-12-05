@@ -24,7 +24,7 @@
         // The per-visit failure word was cleared with the chunk flags.
         const auto fused = moe_core::try_enqueue_bf16_route_topk<MiniRoutePolicy, detail::MiniMoeMath, Traits>(
             rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(), route.ids.data(),
-            route.weights.data(), failure, stream_);
+            route.weights.data(), failure, stream_, dense_policy_.hip_fused_router());
         if (fused) {
             check(*fused);
         } else {
@@ -99,7 +99,12 @@
                     batch, stream_, rows, moe_verify_union_.data()));
             return;
         }
-        if (chunk_kind_ != MiniAppendKind::prefill) {
+#if defined(__HIPCC__)
+        const bool grouped_tiles = dense_policy_.hip_grouped_expert_decode();
+#else
+        constexpr bool grouped_tiles = true;
+#endif
+        if (chunk_kind_ != MiniAppendKind::prefill && grouped_tiles) {
             if (const auto status = moe_core::grouped_decode::try_launch<kExperts, TopK>(
                     format, rows, batch, scratch, stream_, integer_kind_ == MiniAppendKind::verify,
                     cuda_small_moe_union_)) {
@@ -116,7 +121,9 @@
                 matrices.data(), ids, route_weights, failure, input.data(), moe_bf16_.data(),
                 output.data(), kExperts, kHiddenWidth, kExpertWidth, kMlpGateSoftcap, kMlpUpSoftcap,
             };
-            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(args, stream_, rows); }));
+            check(launch([&]<MatrixFormat F>() { return decode::launch<F, TopK>(
+                args, stream_, rows, decode::expert_union_selected(), false,
+                integer_kind_ == MiniAppendKind::verify); }));
             return;
         }
 #endif

@@ -1517,7 +1517,8 @@ void family(bool gdn, bool prefetch = false) {
     }
 }
 // HC rows: one canonical attn/mlp/final mixer, T row views of the window arena,
-// real HC shapes and formats (F32 norm, Q8 down/up, F32 injection).
+// real HC shapes and formats (F32 norm, Q8 down/up, F32 injection; q8_inject: the Q8_0 injection of hc-q8-inject
+// packs, serial rows on decode's lane-chain projection, lane_chain_hyper_projection_kernel<.., Q8Inject>).
 struct HyperFixture {
     Owner owner;
     ModelContract model = ModelContract::qwen38_flash_next();
@@ -1540,7 +1541,7 @@ struct HyperFixture {
     ExecutionLauncher selected;
     bool final_mix;
 
-    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count) : final_mix(op == SerialOp::final_hyper_mix) {
+    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false) : final_mix(op == SerialOp::final_hyper_mix) {
         const auto found = std::find_if(execution.steps.begin(), execution.steps.end(),
             [&](const auto& value) { return value.op == op && (final_mix || value.layer == 0U); });
         require(found != execution.steps.end(), "canonical HC mixer missing");
@@ -1568,7 +1569,8 @@ struct HyperFixture {
         add("hc_norm.weight", 0U, {10240}, f32(10240U, 1.0F, 0.04F));
         add("hc_down.weight", 8U, {10240, 320}, q8(10240, 320, 11U + salt));
         add("hc_up.weight", 8U, {320, 10240}, q8(320, 10240, 5U + salt));
-        if (!final_mix) add("hc_inject.weight", 0U, {10240, 4}, f32(40960U, 0.0004F, 0.0002F));
+        if (!final_mix && q8_inject) add("hc_inject.weight", 8U, {10240, 4}, q8(10240, 4, 3U + salt));
+        else if (!final_mix) add("hc_inject.weight", 0U, {10240, 4}, f32(40960U, 0.0004F, 0.0002F));
         for (std::uint32_t slot = 0; slot < weights.size(); ++slot) access.accesses.push_back({step.id, step.op, slot, {slot}});
         manifest.layout_identity = model_manifest_layout_identity(manifest);
         runtime.manifest_layout_identity = manifest.layout_identity;
@@ -1581,6 +1583,7 @@ struct HyperFixture {
         config.parallel = config.staged_projections = config.fused_injection = config.typed_projection = true;
         config.prefetch_rows = config.prefetch_q8_output = true;
         config.lane_chain_output = lane; config.splitk_projection = splitk;
+        config.q8_injection = q8_inject; config.lane_chain_projection = q8_inject && !splitk;
         ExecutionBindingRequest binding; binding.lane_chain_hyper_output = lane;
         kernels::KernelRegistry registry;
         register_hip_hyper_mix_kernel_variant(model, binding, config, registry);
@@ -1662,8 +1665,8 @@ struct HyperFixture {
     }
 };
 
-void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count) {
-    HyperFixture f(op, splitk, lane, count);
+void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false) {
+    HyperFixture f(op, splitk, lane, count, q8_inject);
     // Q6P32 copies of the (six-bit) down and up tensors.
     std::vector<unsigned char> q6_down(q6p::q6p32_bytes(320U, 10240U)), q6_up(q6p::q6p32_bytes(10240U, 320U));
     require(q6p::to_q6p32(f.weights[1].original.data(), 320U, 10240U, q6_down.data()) &&
@@ -1722,6 +1725,16 @@ void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count)
     reject([&] { hyper_mix_known_window_rows_launch(bad, f.config); }, "late HC row without resources was admitted");
     auto fp64 = f.config; fp64.splitk_projection = true; fp64.splitk_projection_fp64 = true;
     reject([&] { hyper_mix_known_window_rows_preflight(f.rows, fp64); }, "FP64 HC oracle was admitted as a window entry");
+}
+
+// Q8_0 HC injection (split-K keeps the F32 injection): attn/mlp mixers, serial = decode's lane-chain projection.
+std::uint32_t family_hyper_rows_q8_inject() {
+    std::uint32_t cases = 0;
+    for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix})
+        for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
+            family_hyper_rows(op, false, lane, rows, true); ++cases;
+        }
+    return cases;
 }
 
 // Fold corpus, BF16 bits (`x` random): 1 one value in eight special (Inf, -0, denormal, the largest finite,
@@ -2792,6 +2805,17 @@ int main(int argc, char** argv) try {
     }
     if (std::getenv("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
+        // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).
+        const auto rows = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 512U;
+        for (const std::uint32_t down : {12U, 13U}) {
+            const auto r = moe_exact_grouped_selftest(rows, down, 11U + down);
+            std::cout << "exact grouped moe rows " << rows << " down " << down << ": " << r[1] << " of " << r[0]
+                      << " differ, serial " << r[2] << " ms, grouped " << r[3] << " ms\n";
+            require(r[1] == 0.0, "exact grouped routed experts differ from the serial row loop");
+        }
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--window-folds") {
         // attn inject -> MLP mix, MLP inject -> next attention mix (layer 2: PLE follows layer 0's MLP inject),
         // last MLP inject -> final mix; with combine, the MoE combine before each MLP inject as well.
@@ -2871,12 +2895,17 @@ int main(int argc, char** argv) try {
         for (std::uint32_t rows : {2U, 4U, 8U}) bench_hyper_rows_uc(rows, sets);
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--hc-rows-q8-inject") {
+        std::cout << "known-window HC rows, Q8_0 injection: differing_bytes 0 in " << family_hyper_rows_q8_inject() << " cases\n";
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--hc-rows") {
         std::uint32_t cases = 0;
         for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
             for (bool splitk : {false, true}) for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
                 family_hyper_rows(op, splitk, lane, rows); ++cases;
             }
+        cases += family_hyper_rows_q8_inject();
         const auto persistent = hip_hyper_mix_testing_persistent_launches();
         std::cout << "known-window HC rows bit-exact cases passed: " << cases << ", persistent launches " << persistent << '\n';
         const auto on = [](const char* name) { const char* v = std::getenv(name); return v && std::string_view(v) == "1"; };
@@ -2937,6 +2966,7 @@ int main(int argc, char** argv) try {
         for (bool splitk : {false, true}) for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
             family_hyper_rows(op, splitk, lane, rows); ++hc_cases;
         }
+    hc_cases += family_hyper_rows_q8_inject();
     std::cout << "known-window HC rows bit-exact cases passed: " << hc_cases << '\n';
     if (std::getenv("STRIX_HC_ROWS_BENCH"))
         for (bool cold : {false, true}) for (bool splitk : {false, true}) for (bool lane : {false, true})

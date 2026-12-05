@@ -19,10 +19,11 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_hc::fp16_range {
 
-inline constexpr float kHidden = 2560.0F;
+inline constexpr float kHidden = static_cast<float>(::strix::cuda::qwen_exp::kShape.hidden);
 inline constexpr float kFp16Max = 65504.0F;
 inline constexpr float kActivationLimit = kFp16Max / 8.0F;  // bound on sqrt(kHidden) * max|norm w|
 inline constexpr float kFp16ZeroBelow = 0x1p-25F;          // |w| <= this rounds to FP16 zero (round half to even)

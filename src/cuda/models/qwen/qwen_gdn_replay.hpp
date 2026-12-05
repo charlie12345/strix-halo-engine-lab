@@ -13,10 +13,11 @@ namespace strix::cuda::qwen_gdn {
 inline constexpr std::uint32_t kMaxReplayRows = 8;
 
 [[nodiscard]] constexpr ops::recur::GdnDecodeShape replay_shape_for(ops::recur::GdnDecodeShape configured) {
-    constexpr auto supported = ops::recur::shape::gdn_2560_16x48x128;
-    if (configured != supported)
-        throw std::invalid_argument("Qwen GDN replay: unsupported shape (requires gdn_2560_16x48x128)");
-    return supported;
+    constexpr auto flash_next = ops::recur::shape::gdn_2560_16x48x128;
+    constexpr auto qwen4 = ops::recur::shape::gdn_2048_16x32x128;
+    if (configured != flash_next && configured != qwen4)
+        throw std::invalid_argument("Qwen GDN replay: unsupported shape (requires gdn_2560_16x48x128 or gdn_2048_16x32x128)");
+    return configured;
 }
 
 // A single-session window uses transient slot 0. The host replaces this

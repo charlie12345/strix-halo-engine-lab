@@ -535,6 +535,45 @@ void test_assembled_wide_round() {
 #endif
 }  // namespace
 
+// Window trait (STRIX_SPEC_LAGGED_COMMIT): two lanes of a verify round, windows of 3 and 2 rows, keeps 2 and 1. Each
+// lane's rows move by its keep; the first row takes the pick at the last kept row, the others the next drafts.
+void test_window_advance() {
+    using namespace strix;
+    gpu::StreamOwner stream;
+    std::array<exec::CohortTableRow, 5> rows{};
+    const std::array<unsigned, 5> positions{10U, 11U, 12U, 40U, 41U};
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        rows[r].token = 1U;
+        rows[r].position = positions[r];
+        rows[r].slot = r < 3U ? 2U : 5U;
+    }
+    const std::array<unsigned, 5> picks{21U, 22U, 23U, 24U, 25U};
+    const std::array<unsigned, 3> starts{0U, 3U, 5U};
+    const std::array<unsigned, 2> keeps{2U, 1U};
+    const std::array<unsigned, 4> drafts{31U, 32U, 33U, 34U};
+    gpu::Buffer<exec::CohortTableRow> table{rows.size()};
+    gpu::Buffer<unsigned> device_picks{picks.size()}, device_starts{starts.size()}, device_keeps{keeps.size()},
+        device_drafts{drafts.size()};
+    gpu::copy(table.data(), rows.data(), sizeof(rows), gpu::host_to_device, stream.get());
+    gpu::copy(device_picks.data(), picks.data(), sizeof(picks), gpu::host_to_device, stream.get());
+    gpu::copy(device_starts.data(), starts.data(), sizeof(starts), gpu::host_to_device, stream.get());
+    gpu::copy(device_keeps.data(), keeps.data(), sizeof(keeps), gpu::host_to_device, stream.get());
+    gpu::copy(device_drafts.data(), drafts.data(), sizeof(drafts), gpu::host_to_device, stream.get());
+    const serve::GreedyWindowPicks window{device_picks.data(), device_starts.data(), device_keeps.data(),
+                                          device_drafts.data(), 2U};
+    gpu::check(core::pointwise::elements(2U,
+        serve::AdvanceDecodeRows<serve::GreedyWindowPicks>{window, nullptr, table.data(), nullptr, 33U, 2U},
+        stream.get()), "advance verify windows on the device");
+    std::array<exec::CohortTableRow, 5> next{};
+    gpu::copy(next.data(), table.data(), sizeof(next), gpu::device_to_host, stream.get());
+    gpu::synchronize(stream.get());
+    require(next[0].token == 22U && next[0].position == 12U && next[1].token == 31U && next[1].position == 13U &&
+            next[2].token == 32U && next[2].position == 14U && next[0].slot == 2U,
+            "a window advances by its keep, takes the bonus pick and the next drafts");
+    require(next[3].token == 24U && next[3].position == 41U && next[4].token == 0U && next[4].position == 42U &&
+            next[3].slot == 5U, "a one-row keep takes the anchor pick; a draft outside the vocabulary becomes 0");
+}
+
 int main() {
     try {
         test_forward_pipeline();
@@ -544,6 +583,7 @@ int main() {
         test_assembled_wide_round();
 #endif
         test_padded_descriptor();
+        test_window_advance();
         test_split_decode();
         test_bucket_churn();
         std::cout << "resident async decode: PASS\n";

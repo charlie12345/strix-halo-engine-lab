@@ -628,7 +628,6 @@ struct ServedShape {
     std::optional<unsigned> prefill_rows;
     std::optional<unsigned> context;
     std::optional<unsigned> slots;
-    bool hip_tall = false;  // STRIX_INK_HIP_SERVED_TALL_CHUNK=1 is set for this call
 };
 
 void set_expert_env(const char* value) {
@@ -1109,38 +1108,6 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         require(service && loaded && cli.tier.profile == strix::profile::Name::fast && loaded->tier == cli.tier.profile,
                 "omitted CLI and HTTP profile must both resolve FAST");
     }
-    {
-        // The HIP tall chunk admission: one source for the server and the catalogue (c.md table). Arguments: hip, tier,
-        // served_cli_route, explicit_rows, context, bf16 tile, experts_nvfp4, decode-only image, requested.
-        const auto admitted = [](bool hip, strix::profile::Name tier, bool route, bool rows, unsigned context, bool bf16,
-                                 bool nvfp4, bool decode_only, bool requested) {
-            return mini::mini_served_tall_chunk_admitted(hip, tier, route, rows, context, bf16, nvfp4, decode_only, requested);
-        };
-        using strix::profile::Name;
-        require(!admitted(true, Name::standard, false, false, 8192U, true, false, false, true),
-                "tall chunk: EXACT never (the lever changes ids)");
-        require(admitted(true, Name::fast, false, false, 8192U, true, false, false, true) &&
-                    admitted(true, Name::turbo, false, false, 8192U, true, false, false, true),
-                "tall chunk: FAST and TURBO admitted on the held-back BF16 route");
-        require(admitted(true, Name::fast, false, false, 8192U, true, false, false, true),
-                "tall chunk: held-back BF16 route admitted");
-        require(!admitted(false, Name::fast, false, false, 8192U, true, false, false, true),
-                "tall chunk: CUDA is chunk-invariant already");
-        require(!admitted(true, Name::fast, true, false, 8192U, true, false, false, true),
-                "tall chunk: the command line's route already runs the command line's chunk");
-        require(!admitted(true, Name::fast, false, true, 8192U, true, false, false, true),
-                "tall chunk: explicit --prefill-rows wins");
-        require(!admitted(true, Name::fast, false, false, 128U, true, false, false, true),
-                "tall chunk: context within the incumbent rows");
-        require(!admitted(true, Name::fast, false, false, 8192U, false, false, false, true),
-                "tall chunk: a bound W4A4 class serves prompts emits-first");
-        require(!admitted(true, Name::fast, false, false, 8192U, true, true, false, true),
-                "tall chunk: NVFP4 experts");
-        require(!admitted(true, Name::fast, false, false, 8192U, true, false, true, true),
-                "tall chunk: calibrated decode-only image");
-        require(!admitted(true, Name::fast, false, false, 8192U, true, false, false, false),
-                "tall chunk: not requested");
-    }
     const auto previous_arguments = selection.arguments;
     set_cli_route_env("1");
     for (const auto* backend : {"hip", "cuda"}) {
@@ -1285,8 +1252,6 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         require(cli.tier.profile == loaded->tier && cli.generation.packed_decode &&
                     mini::mini_served_packed_decode(true, loaded->served_cli_route),
                 "HIP tier and packed decode must match");
-        require(mini::mini_lowbit_turbo(cli.tier) == loaded->weight_options.lowbit_turbo,
-                "TURBO pack request must match");
 
         using A = strix::moe_core::grouped_w4a4::Activations;
         for (const unsigned rows : {512U, 1024U, 2048U, 4096U, 8192U, 8193U, 8236U, 12288U, 32768U}) {
@@ -1395,20 +1360,6 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     selection.arguments = previous_arguments;
 
     selection.arguments[3] = "hip";
-    for (const auto* tier : {"exact", "fast", "turbo"}) {
-        selection.arguments.back() = tier;
-        for (const auto* value : {static_cast<const char*>(nullptr), "0", "1"}) {
-            set_env("STRIX_INK_LOWBIT_TURBO", value);
-            loaded.reset();
-            const auto cli = parse_cli(tier, "hip");
-            const auto service = factory->create(selection);
-            const bool expected = std::string_view(tier) == "turbo" && value && std::string_view(value) == "1";
-            require(service && loaded && cli.weights.lowbit_turbo == expected &&
-                        loaded->weight_options.lowbit_turbo == expected,
-                    "CLI and server require the same explicit TURBO weight lever");
-        }
-    }
-    set_env("STRIX_INK_LOWBIT_TURBO", nullptr);
     // STRIX_INK_LOWBIT_HEAD=sp4t: the server takes the SP4 attention + head decode arm through the same resolver as the
     // command line (FAST and TURBO), and refuses it on CUDA.
     for (const auto* tier : {"exact", "fast", "turbo"}) {
@@ -1476,10 +1427,9 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 const auto entry = mini::mini_decode_lowbit_head(options, c.device, c.extent,
                     mini::MiniPromptExecution{"gfx1151 test product", c.extent.context, 128U}, c.hip);
                 const bool expected = std::string_view(tier) != "exact" && c.band && c.hip;
-                // FAST: the SP4 head alone (gate v2 FAST PASS); TURBO: SP4 attention + head.
-                const bool turbo = std::string_view(tier) == "turbo";
-                const std::string column = turbo ? "sp4t-attn" : "sp4t";
-                const auto* arm = turbo ? &strix::weight::kAttentionHeadSP4TPolicy : &mini::kMiniSp4HeadPolicy;
+                // FAST: SP4 attention + head (gate v2 FAST PASS, main 2026-12-05); TURBO inherits it.
+                const std::string column = "sp4t-attn";
+                const auto* arm = &strix::weight::kAttentionHeadSP4TPolicy;
                 require(options.qualify_decode_only == expected && (options.qualify == arm) == expected &&
                             (options.qualify == nullptr) == !expected,
                         "the tier's SP4 arm loads exactly in the measured decode band");
@@ -1510,7 +1460,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                                 decline->effective == "0" && !decline->reason.empty() &&
                                 decline->regime.rfind("phase=decode", 0) == 0U,
                             "the decline names the requested and effective values, its origin and regime");
-                    // FAST sp4t and TURBO sp4t-attn share the decode band 175..32832 (one lane).
+                    // FAST sp4t-attn (TURBO inherits) has the decode band 175..32832 (one lane).
                     const bool resident = c.device == "gfx1151" && c.extent.context >= 175U;
                     require((decline->reason.find(" resident: requests in 175..32832 x 1..1") != std::string::npos) ==
                                 resident,
@@ -1536,7 +1486,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         require(off.qualify == nullptr, "STRIX_INK_LOWBIT_HEAD=0 is the off switch in the band too");
         set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
     }
-    // The serial SP4 receipt cannot qualify a resident server, even with one slot.
+    // The one-lane SP4 attention + head row governs the server on its one-lane compact leg at every slot count.
     for (const char* tier : {"exact", "fast", "turbo"}) {
         for (const auto* setting : {static_cast<const char*>(nullptr), "0", "sp4t-attn"}) {
             set_env("STRIX_INK_LOWBIT_HEAD", setting);
@@ -1553,35 +1503,35 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                     const auto cell = mini::mini_serve_decode_weights(options, "gfx1151", extent, run, true,
                         mini::mini_serve_compact_head_leg(*loaded,
                             mini::mini_serve_weight_extent(*loaded, extent.lanes).lanes));
-                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" &&
-                                               std::string_view(tier) != "exact" && loaded->context <= 32832U;
-                    // Zero-flag FAST (TURBO inherits) may bind the SP4 head instance (sp4t, one lane) at load; the
-                    // serial sp4t-attn receipt never governs a server; an explicit sp4t-attn keeps its qualification.
-                    const bool head = options.governed_head;
-                    require(!head || (!setting && std::string_view(tier) != "exact" &&
-                                      options.qualify == &mini::kMiniSp4HeadPolicy && cell.value == "sp4t"),
-                            "only zero-flag FAST/TURBO binds the governed SP4 head instance");
-                    // Inside the head band the instance does not depend on the slot count: 1, 8 or 64 slots (or the
-                    // automatic target) bind the same sp4t head, TURBO included.
-                    require(head == (!setting && std::string_view(tier) != "exact" && loaded->context <= 32832U),
-                            "zero-flag FAST/TURBO binds the SP4 head instance at every slot count in its band");
-                    require(!options.governed_sp4 && (options.qualify != nullptr) == (explicit_pack || head) &&
-                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == explicit_pack),
-                            "the serial SP4 attention receipt never governs a server; explicit qualification is kept");
+                    const bool in_band = std::string_view(tier) != "exact" && loaded->context <= 32832U;
+                    const bool explicit_pack = setting && std::string_view(setting) == "sp4t-attn" && in_band;
+                    // Zero-flag FAST (TURBO inherits) binds the governed SP4 attention + head instance (sp4t-attn, the
+                    // one-lane compact leg) at 1, 8 or 64 slots or the automatic target inside its band; an explicit
+                    // sp4t-attn keeps its qualification arm.
+                    const bool governed = options.governed_sp4;
+                    require(!options.governed_head, "the column no longer binds the head-only instance");
+                    require(governed == (!setting && in_band) &&
+                                (!governed || (options.qualify == &strix::weight::kAttentionHeadSP4TPolicy &&
+                                               cell.value == "sp4t-attn")),
+                            "zero-flag FAST/TURBO binds the SP4 attention + head instance at every slot count in its band");
+                    const bool pack = explicit_pack || governed;
+                    require((options.qualify != nullptr) == pack &&
+                                (std::string_view(tier) == "exact" || (cell.value == "sp4t-attn") == pack),
+                            "the served cell is sp4t-attn exactly in its band; explicit qualification is kept");
                     if (!setting) {
                         std::ostringstream receipt;
                         factory->inspect(selection, receipt);
-                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == head,
-                                "only the governed head instance leaves server weights pending on the device");
+                        require((receipt.str().find("weight_status pending-device") != std::string::npos) == governed,
+                                "only the governed SP4 instance leaves server weights pending on the device");
                     }
                     using Format = strix::serve::ResidentCompactWeights;
                     for (unsigned width = 1U; width <= 64U; ++width) {
                         for (const auto kind : {mini::MiniAppendKind::prefill, mini::MiniAppendKind::decode,
                                                 mini::MiniAppendKind::verify}) {
                             for (const auto physical : {width, 64U}) {
-                                const auto format = strix::serve::resident_compact_weight_pass(explicit_pack, true,
-                                    Format::all, explicit_pack, kind, physical, width, mini::kMiniLowBitStepBand);
-                                require((format == Format::all) == (explicit_pack && kind != mini::MiniAppendKind::prefill),
+                                const auto format = strix::serve::resident_compact_weight_pass(pack, true,
+                                    Format::all, pack, kind, physical, width, mini::kMiniLowBitStepBand);
+                                require((format == Format::all) == (pack && kind != mini::MiniAppendKind::prefill),
                                         "the fixed head image survives cohort widths, verify and padding");
                             }
                         }
@@ -1612,21 +1562,6 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                 "CLI and 64-slot server bind identical decode weight roles for the explicit arm");
     }
     set_env("STRIX_INK_LOWBIT_HEAD", nullptr);
-    set_env("STRIX_HIP_SP4_BATCH_DENSE", "1");
-    for (const auto* tier : {"exact", "fast", "turbo"}) {
-        for (const auto* backend : {"hip", "cuda"}) {
-            selection.arguments = {"--checkpoint", "MODEL.safetensors", "--backend", backend, "--profile", tier};
-            loaded.reset();
-            require(factory->create(selection) && loaded, "create server with the legacy SP4 trial setting");
-            std::ostringstream receipt;
-            strix::profile::process_declines().clear();
-            strix::serve::decline_live_sp4_batch(loaded->sp4_batch_requested, receipt);
-            require((receipt.str().find("sp4t-attention-cohort@1") != std::string::npos) ==
-                        (std::string_view(backend) == "hip" && std::string_view(tier) != "exact"),
-                    "the live SP4 trial has a named decline only on HIP FAST/TURBO");
-        }
-    }
-    set_env("STRIX_HIP_SP4_BATCH_DENSE", nullptr);
     strix::profile::process_declines().clear();
     selection.arguments = previous_arguments;
     // The CUDA decode split runs in the decode regime of its sealed promotion row only (sm_120, one lane, the band of
@@ -1852,15 +1787,10 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             const unsigned incumbent = std::min(shape.prefill_rows.value_or(128U), context);
             const auto cli_rows = mini::mini_cli_prefill_rows(
                 hip_backend ? mini::MiniPrefillBackend::hip : mini::MiniPrefillBackend::cuda, options.tier);
-            // The explicit HIP option takes the command line's implicit chunk on the FAST / TURBO BF16 route (never EXACT:
-            // it changes ids), with the incumbent 128 rows as its one smaller candidate.
-            const bool tall = hip_backend && shape.hip_tall && !shape.prefill_rows &&
-                              options.tier != strix::profile::Name::standard && context > 128U;
             const unsigned chunk =
-                hip_backend && !tall ? incumbent : std::min(shape.prefill_rows.value_or(cli_rows), context);
+                hip_backend ? incumbent : std::min(shape.prefill_rows.value_or(cli_rows), context);
             const unsigned lanes = shape.slots.value_or(0U) != 0U ? *shape.slots : incumbent;
             const unsigned fallback = shape.prefill_rows ? 0U
-                : tall                                  ? 128U
                 : hip_backend                           ? 128U
                 : mini::mini_cli_prefill_fallback_rows(mini::MiniPrefillBackend::cuda, options.tier);
             require(options.prefill_rows == chunk && mini::mini_serve_lane_rows(options) == lanes &&
@@ -2004,7 +1934,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (rc != 0) throw std::runtime_error(error.str());
         require(!created, "Inkling profile inspection should run without device work");
         const bool hip = std::string_view(backend) == "hip";
-        // FAST binds the SP4 head instance (sp4t, the one-lane compact leg, 175..32,832 positions) on the served
+        // FAST binds the SP4 attention + head instance (sp4t-attn, the one-lane compact leg, 175..32,832 positions) on the served
         // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
         const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
@@ -2027,7 +1957,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         strings.insert(strings.end(), {"--slots", "1", "--family-inspect"});
         const auto one_rc = run({}, one, one_error);
         strings.resize(strings.size() - 3U);
-        // FAST binds the SP4 head instance (sp4t, one lane, 175..32,832 positions) at the native load: a one-slot
+        // FAST binds the SP4 attention + head instance (sp4t-attn, one lane, 175..32,832 positions) at the native load: a one-slot
         // instance defers its pack admission to the device; one whose whole extent lies below the band reports BF16.
         const bool below_bands = shape.context && *shape.context < 175U;
         const auto* one_expected = below_bands ? "weight_storage plain.bf16@1 weight_status pending"
@@ -2035,7 +1965,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         if (one.str().find(one_expected) == std::string::npos)
             std::fprintf(stderr, "%s%s%s", one.str().c_str(), one_error.str().c_str(), "\n");
         require(one_rc == 0 && !created && one.str().find(one_expected) != std::string::npos,
-                "one-slot FAST inspection defers the SP4 head instance to the native load");
+                "one-slot FAST inspection defers the SP4 attention + head instance to the native load");
     };
     inspect();
 
@@ -2657,18 +2587,6 @@ int main(int argc, char** argv) try {
         for (const ServedShape shape : {ServedShape{}, ServedShape{{}, 15U, {}}, ServedShape{8192U, 15U, {}},
                                         ServedShape{32U, {}, {}}, ServedShape{{}, {}, 9U}})
             wiring(argv[1], backend, false, false, W4a4::bf16, "exact", false, false, false, shape);
-    set_cli_route_env(nullptr);
-    // The explicit HIP tall-chunk option: the FAST / TURBO BF16 held-back route only (an explicit --prefill-rows, a
-    // context of 128 rows or less, EXACT and CUDA keep their incumbent shapes). The held-back route is an explicit 0 of the
-    // served route lever (its default runs the command line's route on every backend).
-    set_cli_route_env("0");
-    set_env("STRIX_INK_HIP_SERVED_TALL_CHUNK", "1");
-    for (const ServedShape shape : {ServedShape{{}, {}, {}, true}, ServedShape{{}, 2048U, 6U, true},
-                                    ServedShape{{}, 64U, {}, true}, ServedShape{256U, {}, {}, true}})
-        for (const auto* tier : {"exact", "fast", "turbo"})
-            wiring(argv[1], "hip", false, false, W4a4::bf16, tier, false, false, false, shape);
-    wiring(argv[1], "cuda", false, false, W4a4::bf16, "exact");
-    set_env("STRIX_INK_HIP_SERVED_TALL_CHUNK", nullptr);
     set_cli_route_env(nullptr);
     // The projected-bias lever per tier (default on after its RTX identity receipts): unset and 1 select the projected
     // flash, an explicit 0 keeps the image route;

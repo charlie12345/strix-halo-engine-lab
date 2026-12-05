@@ -11,11 +11,26 @@ namespace strix::serve {
 
 inline constexpr unsigned kResidentWideHeadRows = 64U;
 inline constexpr std::string_view kResidentWideBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded@2";
+// STRIX_HEAD_PAD_NARROW (FAST class, default off): the padded MMA head also for <= kResidentWideHeadRows rows.
+inline constexpr std::string_view kResidentPadNarrowHeadEnv = "STRIX_HEAD_PAD_NARROW";
+inline constexpr std::string_view kResidentPadNarrowBf16HeadIdentity = "resident-cuda-bf16-head-mma3-padded-narrow@1";
 inline constexpr std::string_view kResidentInt8HeadIdentity = "resident-int8-head-cuda-wide-w8a8@4";
 
 inline constexpr std::string_view kResidentCudaFixedA16HeadIdentity = "resident-int8-head-cuda-fixed-a16@1";
 
 inline constexpr std::string_view kResidentFixedInt8HeadIdentity = "resident-int8-head-cuda-fixed-w8a8@1";
+
+// The receipt identity of a bound resident head image: an INT8 row head names its activation policy (fixed INT8,
+// fixed A16 or the row-banded wide W8A8), else the wide BF16 head or the incumbent.
+[[nodiscard]] constexpr std::string_view resident_head_identity(lowprec::TensorWeight head,
+    lowprec::TensorActivationPolicy activation, bool wide_bf16) noexcept {
+    if (head == lowprec::TensorWeight::int8_row) {
+        if (activation == lowprec::TensorActivationPolicy::fixed_int8) return kResidentFixedInt8HeadIdentity;
+        if (activation == lowprec::TensorActivationPolicy::fixed_bf16) return kResidentCudaFixedA16HeadIdentity;
+        return kResidentInt8HeadIdentity;
+    }
+    return wide_bf16 ? kResidentWideBf16HeadIdentity : std::string_view{"incumbent"};
+}
 
 enum class ResidentHeadChoice { incumbent, tensor, w8a16, w8a8 };
 
@@ -109,6 +124,16 @@ struct ResidentHeadScreenPolicy {
     const auto tail = live % core::rows::kTileOut;
     const auto pad = tail == 0U ? 0U : core::rows::kTileOut - tail;
     return pad <= stored - live ? live + pad : 0U;
+}
+
+// The padded MMA head runs wide rows under the wide lever and 2..kResidentWideHeadRows rows under the pad-narrow
+// lever; one row keeps the FP32 chain of the single-row head.
+[[nodiscard]] constexpr bool resident_padded_head_rows(unsigned rows, bool wide, bool narrow) noexcept {
+    return rows > kResidentWideHeadRows ? wide : narrow && rows >= 2U;
+}
+
+[[nodiscard]] constexpr std::string_view resident_bf16_head_identity(bool wide, bool narrow) noexcept {
+    return narrow ? kResidentPadNarrowBf16HeadIdentity : wide ? kResidentWideBf16HeadIdentity : "incumbent";
 }
 
 [[nodiscard]] constexpr std::size_t resident_logit_pitch(bool hip, unsigned inputs, unsigned live,

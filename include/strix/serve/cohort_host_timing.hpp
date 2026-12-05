@@ -34,6 +34,7 @@ struct CohortHostStep {
     std::size_t lanes = 0, rows = 0, score_lanes = 0, draft_jobs = 0, reused = 0;
     std::size_t published = 0, output_calls = 0, admitted = 0, native_lanes = 0;
     unsigned passes = 0, replays = 0, captures = 0, waits = 0, mailbox_waits = 0, finished = 0;
+    unsigned spec_rounds = 0, spec_fence_waits = 0;  // speculative rounds read, and those that blocked on their fence
     bool prepared = false, advance_allowed = false;
 };
 
@@ -72,6 +73,14 @@ public:
         std::int64_t begin_;
         bool mailbox_;
     };
+
+    // One speculative round reply was read; `blocked` when the host waited on its fence (receipt
+    // spec_fence_waits_per_round).
+    static void note_spec_round(bool blocked) noexcept {
+        if (!active_) return;
+        ++active_->spec_rounds;
+        if (blocked) ++active_->spec_fence_waits;
+    }
 
 private:
     static inline thread_local CohortHostStep* active_ = nullptr;

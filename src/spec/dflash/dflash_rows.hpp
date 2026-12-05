@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_DFLASH_HD __host__ __device__
@@ -257,6 +258,80 @@ struct TopMergeTail {
     }
 };
 
+// A top-k list of exactly K entries in canonical order; insertion is fully unrolled so a device thread keeps it in
+// registers. Holds the same multiset TopList<kMaxTopK> holds with k == K (padding (-inf, ~0) included).
+template <unsigned K>
+struct RegTopList {
+    static_assert(K >= 1U && K <= kMaxTopK);
+    float value[K];
+    std::uint32_t id[K];
+    STRIX_DFLASH_HD void clear() {
+        for (unsigned i = 0; i < K; ++i) {
+            value[i] = negative_infinity();
+            id[i] = 0xffffffffU;
+        }
+    }
+    STRIX_DFLASH_HD void offer(float v, std::uint32_t token) {
+        if (!better(v, token, value[K - 1U], id[K - 1U])) return;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+        for (unsigned i = 0; i < K; ++i) {
+            const bool take = better(v, token, value[i], id[i]);
+            const float kept_v = take ? value[i] : v;
+            const std::uint32_t kept_id = take ? id[i] : token;
+            value[i] = take ? v : value[i];
+            id[i] = take ? token : id[i];
+            v = kept_v;
+            token = kept_id;
+        }
+    }
+};
+
+// One-pass top-k (HIP drafter): one workgroup of `threads` per row. Thread t scans logits[row][t + i * threads]
+// (coalesced) into a RegTopList<K>, then the workgroup halves the lists through LDS (absorb) until thread 0 holds the
+// row's list. `better` is a strict total order over (value, id) with distinct ids, so the k best of a row are unique
+// and every merge tree yields them in the same order: the output equals TopChunks + MergeTop bit for bit (ids, value
+// bits, tie order, padding) and the failure word is raised on the same non-finite logits.
+struct TopOnePass {
+    static constexpr unsigned threads = 256U;
+    const float* logits;   // [rows][vocab]
+    unsigned vocab;
+    float* out_values;     // [rows][K]
+    std::uint32_t* out_ids;
+    unsigned* failure;
+
+    template <unsigned K>
+    STRIX_DFLASH_HD void scan(unsigned row, unsigned t, RegTopList<K>& list) const {
+        list.clear();
+        const float* in = logits + std::size_t{row} * vocab;
+        bool bad = false;
+        for (std::size_t j = t; j < vocab; j += threads) {
+            const float v = in[j];
+            if (!finite(v)) { bad = true; continue; }
+            list.offer(v, static_cast<std::uint32_t>(j));
+        }
+        if (bad) reject(failure);
+    }
+
+    // Merge a canonical list of K stored at (values, ids) into `list`; stops at the first entry that cannot enter.
+    template <unsigned K>
+    STRIX_DFLASH_HD static void absorb(RegTopList<K>& list, const float* values, const std::uint32_t* ids) {
+        for (unsigned j = 0; j < K; ++j) {
+            if (!better(values[j], ids[j], list.value[K - 1U], list.id[K - 1U])) return;
+            list.offer(values[j], ids[j]);
+        }
+    }
+
+    template <unsigned K>
+    STRIX_DFLASH_HD static void store(const RegTopList<K>& list, float* values, std::uint32_t* ids) {
+        for (unsigned j = 0; j < K; ++j) {
+            values[j] = list.value[j];
+            ids[j] = list.id[j];
+        }
+    }
+};
+
 #if defined(__HIPCC__)
 template <unsigned Threads>
 __global__ __launch_bounds__(Threads) void top_merge_tail_kernel(TopMergeTail tail) {
@@ -268,6 +343,95 @@ __global__ __launch_bounds__(Threads) void top_merge_tail_kernel(TopMergeTail ta
         tail.intermediate(blockIdx.x, threadIdx.x, values, ids);
     __syncthreads();
     if (threadIdx.x == 0U) tail.finish(blockIdx.x, values, ids);
+}
+#endif
+
+// Every merge level of one row in one block: the same MergeTop calls, in the
+// same order, as the three staged merges, so ids and value bits are identical.
+struct TopMergeRows {
+    static constexpr unsigned fan = TopMergeTail::fan;
+    static constexpr unsigned lists = kTopChunks;
+    static constexpr unsigned threads = TopMergeTail::inputs;
+
+    const float* in_values;
+    const std::uint32_t* in_ids;
+    unsigned k;
+    float* out_values;
+    std::uint32_t* out_ids;
+
+    // Level 1: list `part` of 1024 / 16 into block-local storage.
+    STRIX_DFLASH_HD void first(std::size_t row, unsigned part, float* values, std::uint32_t* ids) const {
+        const auto offset = row * lists * k;
+        MergeTop{in_values + offset, in_ids + offset, lists, fan, k, values, ids}(part);
+    }
+
+    // Levels 2 and 3 read the block-local lists of the previous level.
+    STRIX_DFLASH_HD void second(unsigned part, const float* values, const std::uint32_t* ids, float* out,
+                                std::uint32_t* out_id) const {
+        MergeTop{values, ids, threads, fan, k, out, out_id}(part);
+    }
+
+    STRIX_DFLASH_HD void finish(std::size_t row, const float* values, const std::uint32_t* ids) const {
+        const auto offset = row * k;
+        MergeTop{values, ids, TopMergeTail::local_lists, TopMergeTail::local_lists, k, out_values + offset,
+                 out_ids + offset}(0U);
+    }
+};
+
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__global__ __launch_bounds__(TopMergeRows::threads) void top_merge_rows_kernel(TopMergeRows merge) {
+    __shared__ float level1[TopMergeRows::threads * kMaxTopK];
+    __shared__ std::uint32_t level1_ids[TopMergeRows::threads * kMaxTopK];
+    __shared__ float level2[TopMergeTail::local_lists * kMaxTopK];
+    __shared__ std::uint32_t level2_ids[TopMergeTail::local_lists * kMaxTopK];
+    merge.first(blockIdx.x, threadIdx.x, level1, level1_ids);
+    __syncthreads();
+    if (threadIdx.x < TopMergeTail::local_lists) merge.second(threadIdx.x, level1, level1_ids, level2, level2_ids);
+    __syncthreads();
+    if (threadIdx.x == 0U) merge.finish(blockIdx.x, level2, level2_ids);
+}
+#endif
+
+#if defined(__HIPCC__)
+// HIP body of STRIX_DFLASH_TOPK_ONEPASS: one launch, one TopOnePass::threads workgroup per proposal row (scan +
+// LDS halving merge), replacing TopChunks + TopMergeRows. CUDA runs TopChunks + top_merge_rows_kernel.
+template <unsigned K>
+__global__ __launch_bounds__(TopOnePass::threads) void top_k_onepass_kernel(TopOnePass pass) {
+    constexpr unsigned T = TopOnePass::threads;
+    __shared__ float values[T * K];
+    __shared__ std::uint32_t ids[T * K];
+    const unsigned t = threadIdx.x, row = blockIdx.x;
+    RegTopList<K> list;
+    pass.scan(row, t, list);
+    // Writers [s, 2s) publish, readers [0, s) absorb; a level's writes never touch slots read at an earlier level.
+    for (unsigned s = T / 2U; s > 0U; s >>= 1U) {
+        if (t >= s && t < 2U * s) TopOnePass::store(list, values + t * K, ids + t * K);
+        __syncthreads();
+        if (t < s) TopOnePass::absorb(list, values + (t + s) * K, ids + (t + s) * K);
+    }
+    if (t == 0U) TopOnePass::store(list, pass.out_values + std::size_t{row} * K, pass.out_ids + std::size_t{row} * K);
+}
+
+namespace detail {
+template <unsigned K>
+inline bool launch_top_k_onepass_if(unsigned k, unsigned rows, const TopOnePass& pass, hipStream_t stream) {
+    if (k != K) return false;
+    top_k_onepass_kernel<K><<<rows, TopOnePass::threads, 0, stream>>>(pass);
+    return true;
+}
+
+template <unsigned... I>
+inline hipError_t launch_top_k_onepass(std::integer_sequence<unsigned, I...>, unsigned k, unsigned rows,
+                                       const TopOnePass& pass, hipStream_t stream) {
+    const bool launched = (launch_top_k_onepass_if<I + 1U>(k, rows, pass, stream) || ...);
+    return launched ? hipGetLastError() : hipErrorInvalidValue;
+}
+}  // namespace detail
+
+// k in [1, kMaxTopK]; rows proposal rows. Output layout [rows][k] (the 3-stage path's unary_/cand_ layout).
+inline hipError_t launch_top_k_onepass(unsigned k, unsigned rows, const TopOnePass& pass, hipStream_t stream) {
+    if (rows == 0U) return hipSuccess;
+    return detail::launch_top_k_onepass(std::make_integer_sequence<unsigned, kMaxTopK>{}, k, rows, pass, stream);
 }
 #endif
 

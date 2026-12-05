@@ -89,6 +89,10 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
+    catalog_config.hc_q8_injection = options.hc_q8_injection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.moe_wave_rows = options.moe_wave_rows;
+    catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
     catalog_config.virtual_q8_lm_head = options.virtual_q8_lm_head;
@@ -152,6 +156,7 @@ inline PromptCompilerRequests prompt_compiler_requests(const Options& options,
     buffer_request.parallel_moe_router = options.parallel_moe_router;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
+    buffer_request.moe_wave_rows = options.moe_wave_rows;
     buffer_request.q51_slot_parallel_down = options.q51_slot_parallel_down;
     buffer_request.a8_down_q51 = a8_down_q51;
     buffer_request.a8_down_q80 = a8_down_q80;

@@ -362,26 +362,37 @@ cudaError_t enqueue_step(unsigned width, const DecodeWeights& w, const Binding& 
     });
 }
 
+// One TU serves every described GDN geometry (it is also compiled into strix_cuda_core, so it must not depend on the
+// build's model shape): each named shape has its own instantiation and the call's shape picks it at run time. The
+// Flash Next instantiation is the one this file always compiled.
 struct CompiledLayout : StripedLayout<shape::gdn_2560_16x48x128> {};
+struct Layout2048 : StripedLayout<shape::gdn_2048_16x32x128> {};
+
+template <class F> cudaError_t with_layout(GdnDecodeShape s, F&& f) {
+    if (s == CompiledLayout::geometry) return f(CompiledLayout{});
+    if (s == Layout2048::geometry) return f(Layout2048{});
+    return cudaErrorInvalidValue;
+}
 
 }  // namespace
 
 cudaError_t enqueue_decode(GdnDecodeShape shape, const DecodeWeights& w, DecodeRow row, DecodeState state,
                            const am::Tables& t, DecodeA8 a8, cudaStream_t stream) {
-    if (shape != CompiledLayout::geometry) return cudaErrorInvalidValue;
-    return enqueue_single<CompiledLayout>(w, row, state, t, a8, stream);
+    return with_layout(shape, [&](auto layout) {
+        return enqueue_single<decltype(layout)>(w, row, state, t, a8, stream);
+    });
 }
 
 cudaError_t enqueue_decode_step(GdnDecodeShape shape, unsigned width, const DecodeWeights& w, const DecodeStep& step,
                                 const am::Tables& t, cudaStream_t stream) {
-    if (shape != CompiledLayout::geometry || !valid_decode_step(shape, width, step)) return cudaErrorInvalidValue;
-    return enqueue_step<CompiledLayout>(width, w, step, t, stream);
+    if (!valid_decode_step(shape, width, step)) return cudaErrorInvalidValue;
+    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream); });
 }
 
 cudaError_t enqueue_decode_replay_step(GdnDecodeShape shape, unsigned width, const DecodeWeights& w, const DecodeReplayStep& step,
                                        const am::Tables& t, cudaStream_t stream) {
-    if (shape != CompiledLayout::geometry || !valid_decode_replay_step(shape, width, step)) return cudaErrorInvalidValue;
-    return enqueue_step<CompiledLayout>(width, w, step, t, stream);
+    if (!valid_decode_replay_step(shape, width, step)) return cudaErrorInvalidValue;
+    return with_layout(shape, [&](auto layout) { return enqueue_step<decltype(layout)>(width, w, step, t, stream); });
 }
 
 }  // namespace strix::cuda::recur

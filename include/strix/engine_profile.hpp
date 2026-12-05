@@ -577,6 +577,25 @@ struct BandReference {
     });
 }
 
+// Execution-key entries of retired levers (off when the receipt was sealed, so the execution is unchanged). A sealed
+// receipt keeps its recorded key; the comparison skips these entries.
+inline constexpr std::array<std::string_view, 1> kRetiredExecutionEntries{
+    ",inkling2-mini-lowbit-turbo@1=0{v1}",  // STRIX_INK_LOWBIT_TURBO, retired 12-05
+};
+
+[[nodiscard]] constexpr bool remainder_matches(std::string_view recorded, std::string_view actual) noexcept {
+    if (recorded == actual) return true;
+    for (const auto entry : kRetiredExecutionEntries) {
+        const auto at = recorded.find(entry);
+        if (at == recorded.npos) continue;
+        const auto tail = recorded.substr(at + entry.size());
+        if (actual.size() == recorded.size() - entry.size() && actual.substr(0, at) == recorded.substr(0, at) &&
+            actual.substr(at) == tail)
+            return true;
+    }
+    return false;
+}
+
 [[nodiscard]] constexpr bool promoted_band_matches(const LadderRow& row, const ReceiptKey& key) noexcept {
     const auto recorded = band_reference(row.over);
     const auto actual = band_reference(key.promotion_reference);
@@ -586,7 +605,7 @@ struct BandReference {
            actual.prompt == regime.context && actual.lanes == regime.lanes &&
            (recorded.capacity != " context=prompt" || row.phase == Phase::prefill) &&
            recorded.product == actual.product && recorded.capacity == actual.capacity &&
-           recorded.remainder == actual.remainder;
+           remainder_matches(recorded.remainder, actual.remainder);
 }
 
 [[nodiscard]] constexpr bool startup_scope_matches(const LadderRow& row, const Regime& regime) noexcept {

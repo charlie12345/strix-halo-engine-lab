@@ -58,12 +58,13 @@ struct HipServingCohort::Impl {
     AllocationGenerationSource generations;
     Stats counters;
     bool failed=false;
-    Impl(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolve)
+    Impl(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolve,SharedServingGeometry geometry)
         :model_owner(std::move(owner)),resolver(std::move(resolve)) {
         cohort_require(!current_hip_launch_context(),"serving cohort setup requires no active launch scope");
         cohort_require(model_owner!=nullptr,"serving cohort requires retained shared model owners");
-        const auto bytes=HipServingCohort::requested_reservation_bytes(rows);
-        staging.capacity_rows=rows; staging.bytes=bytes;
+        cohort_require(geometry.admitted(),"serving cohort shared geometry is not admitted");
+        const auto bytes=HipServingCohort::requested_reservation_bytes(rows,geometry);
+        staging.capacity_rows=rows; staging.bytes=bytes; staging.geometry=geometry;
         // Exactly one fixed allocation for this retained owner; no rebinding or
         // reuse while any request/event can borrow it.
         staging.allocation_generation=generations.next();
@@ -105,10 +106,13 @@ struct HipServingCohort::Impl {
             "serving cohort mutable owner exceeds its actual native allocation");
     }
 };
-HipServingCohort::HipServingCohort(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolver)
-    :impl_(std::make_unique<Impl>(std::move(owner),rows,std::move(resolver))) {}
+HipServingCohort::HipServingCohort(std::shared_ptr<const void> owner,std::uint32_t rows,Resolver resolver,
+    SharedServingGeometry geometry)
+    :impl_(std::make_unique<Impl>(std::move(owner),rows,std::move(resolver),geometry)) {}
 HipServingCohort::~HipServingCohort()=default;
-std::uint64_t HipServingCohort::requested_reservation_bytes(std::uint32_t rows) { return hip_shared_serving_staging_bytes(rows); }
+std::uint64_t HipServingCohort::requested_reservation_bytes(std::uint32_t rows,SharedServingGeometry geometry) {
+    return hip_shared_serving_staging_bytes(rows,geometry);
+}
 HipServingCohort::Stats HipServingCohort::stats() const noexcept { return impl_->counters; }
 bool HipServingCohort::compatible(std::span<SerialGreedyStepBackend* const> backends) const noexcept {
     try {
@@ -121,7 +125,10 @@ bool HipServingCohort::compatible(std::span<SerialGreedyStepBackend* const> back
             const auto* native=impl_->resolver(*backends[i]);
             if(!native || native->failed()) return false;
             const auto key=native->cohort_key();
-            if(key.device!=impl_->guard->device_index() || !key.execution_identity || !key.weights) return false;
+            if(key.device!=impl_->guard->device_index() || !key.execution_identity || !key.weights || !key.model) return false;
+            // A model whose shared geometry is not the staging's keeps the per-request R1 path (no mid-step refusal).
+            if(key.model->hidden_size!=impl_->staging.geometry.hidden ||
+                key.model->shared_expert_intermediate_size!=impl_->staging.geometry.intermediate) return false;
             for(std::size_t j=0;j<i;++j) if(native==resolved[j] || key.session==sessions[j]) return false;
             resolved[i]=native; sessions[i]=key.session;
             if(!i) first=key;
@@ -157,8 +164,9 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
             telemetry[row]=current_execution_telemetry(); correlations[row]=current_execution_correlation();
         });
         auto& member=members[row]; const auto& state=*member.resources->session_state_memory;
-        cohort_require(member.model->hidden_size==2560U && member.model->shared_expert_intermediate_size==640U &&
-            member.config->activation==HipActivationStorage::bf16,"serving cohort shared profile is not canonical BF16");
+        cohort_require(member.model->hidden_size==s.staging.geometry.hidden &&
+            member.model->shared_expert_intermediate_size==s.staging.geometry.intermediate &&
+            member.config->activation==HipActivationStorage::bf16,"serving cohort shared profile is not the staging BF16 geometry");
         cohort_check(hipStreamIsCapturing(member.scope.stream,&capture),"serving request capture query");
         cohort_require(capture==hipStreamCaptureStatusNone,"serving cohort request is being captured");
         writes[row]={CohortRange{member.resources->scratch->arena_base,member.resources->scratch->arena_bytes},

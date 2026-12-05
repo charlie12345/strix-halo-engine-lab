@@ -79,6 +79,19 @@ struct StartupWarmupPlan {
     return {static_cast<std::uint32_t>(rows), outputs, rows == tile_rows ? "tile" : "context"};
 }
 
+// A route whose prompt prefill runs the routed experts as a serial row loop (EXACT capability route without a grouped
+// MoE prefill) would spend minutes on a full-tile warm-up: it warms up with a short prompt instead (kernels, graphs and
+// the decode/verify path are built; the prompt scratch grows on the first long request).
+inline constexpr std::uint64_t serial_row_prefill_warmup_rows = 32U;
+[[nodiscard]] constexpr StartupWarmupPlan plan_startup_warmup_serial_rows(bool enabled, std::uint64_t tile_rows,
+                                                                          std::uint64_t context_tokens) {
+    auto plan = plan_startup_warmup(enabled, tile_rows < serial_row_prefill_warmup_rows ? tile_rows
+                                                                                        : serial_row_prefill_warmup_rows,
+                                    context_tokens);
+    if (plan.reason == "tile") plan.reason = "serial-row prefill";
+    return plan;
+}
+
 // The tile warm-up has already sized the prompt scratch. A short cohort gives each built slot a pending
 // token and leaves two outputs after prefill, enough to enter a speculative verify window.
 [[nodiscard]] constexpr StartupWarmupPlan plan_startup_cohort_warmup(bool enabled, std::size_t lanes,

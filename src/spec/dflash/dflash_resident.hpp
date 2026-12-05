@@ -38,6 +38,7 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
 #include "strix/profile/all_on_tier.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/serve/device_side_stream.hpp"
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
@@ -51,6 +52,7 @@
 
 #if defined(__HIPCC__)
 #include "attn_core/prepared_bf16_blocks.hpp"
+#include "attn_core/split_kv_window_decode.hpp"
 #include "core/hip_weight_uploader.hpp"
 #include "core/lowprec_hip/q6p32.hpp"
 #include "ops/norm/rms_bf16_rows.hpp"
@@ -327,9 +329,22 @@ template <bool RowWindow>
 hipError_t attend_hip_block(unsigned kv_heads, unsigned window, const attn_core::PreparedGqaAttentionRows& block,
                             const attn_core::dense::PreparedBf16Cache& view, const KvRing& ring,
                             unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor,
-                            std::span<float> split_workspace) {
+                            std::span<float> split_workspace, std::span<float> window_workspace = {}) {
     namespace dense = attn_core::dense;
     using Policy = HipAttentionPolicy<RowWindow>;
+    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention (attn_core/split_kv_window_decode.hpp).
+    if (!window_workspace.empty() && attn_core::split_kv_window::admits(block.count, window, kGroup)) {
+        const auto args = dense::bind_prepared_bf16<Policy>(kv_heads, window, 0U, block, view, failure);
+        if (device_anchor)
+            ring.store_indirect(block.keys, block.values, block.count, device_anchor, nullptr, failure, stream);
+        else
+            ring.store(block.keys, block.values, block.first_position, block.count, kv_heads, failure, stream);
+        if (const auto status = attn_core::split_kv_window::launch<Policy, RowWindow>(args, device_anchor,
+                window_workspace, stream); status != hipSuccess)
+            return status;
+        return attn_core::enqueue_validate_prepared_finite(block, kv_heads * kGroup, kv_heads, kHeadDim, 0U,
+                                                           failure, stream);
+    }
     if (!device_anchor && (split_workspace.empty() ||
         dense::block_key_split_plan(block.first_position, block.count, window, RowWindow).splits <= 1U))
         return dense::append_prepared_bf16<Policy, true>(kv_heads, window, 0U, block, view, failure, stream, {}, 1U);
@@ -352,17 +367,20 @@ inline void attend(unsigned heads, unsigned kv_heads, unsigned window, bool row_
                    unsigned rows, const KvRing& ring,
                    const float* q, const float* k, const float* v, float* output, const std::uint16_t* zeros,
                    unsigned* failure, gpu::Stream stream, const std::uint32_t* device_anchor = nullptr,
-                   std::span<float> split_workspace = {}) {
+                   std::span<float> split_workspace = {}, std::span<float> window_workspace = {}) {
 #if defined(__HIPCC__)
     (void)heads;
     const attn_core::PreparedGqaAttentionRows block{q, k, v, nullptr, nullptr, output, anchor, rows};
     const attn_core::dense::PreparedBf16Cache view{ring.keys.data(), ring.values.data(), zeros, ring.slots, true};
     const auto status = row_window
-        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace)
-        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace);
+        ? attend_hip_block<true>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
+                                 window_workspace)
+        : attend_hip_block<false>(kv_heads, window, block, view, ring, failure, stream, device_anchor, split_workspace,
+                                  window_workspace);
     check(status, "attend DFlash block");
 #else
     (void)zeros;
+    (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), ring.slots};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     auto* keys = reinterpret_cast<__nv_bfloat16*>(ring.keys.data());
@@ -408,7 +426,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
     attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
-    const LaneInput* inputs = nullptr) {
+    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}) {
     const auto launches = attn::lanes::launch_count(lanes.size());
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
@@ -431,13 +449,27 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     (void)heads;
     namespace dense = attn_core::dense;
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
-        0U, window, 0U, true, {}, {}};
+        0U, window, 0U, true, {}, {}, 0U};
+    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
+    namespace skw = attn_core::split_kv_window;
+    if (!window_workspace.empty() && skw::admits(rows, window, kGroup)) {
+        const auto status = row_window
+            ? skw::launch_lanes<HipAttentionPolicy<true>, true>(image, lanes, window_workspace, stream, positions, caches)
+            : skw::launch_lanes<HipAttentionPolicy<false>, false>(image, lanes, window_workspace, stream, positions,
+                                                                  caches);
+        check(status, "attend DFlash split-KV window block lanes");
+        check(attn_core::enqueue_validate_prepared_finite(
+            {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
+            kv_heads * kGroup, kv_heads, kHeadDim, 0U, failure, stream), "validate DFlash split-KV window lanes");
+        return;
+    }
     const auto status = row_window
         ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions, caches)
         : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions, caches);
     check(status, "attend DFlash block lanes");
 #else
     (void)zeros;
+    (void)window_workspace;
     const cuda_core::AttentionDims dims{heads, kv_heads, kHeadDim, 1.0F / std::sqrt(static_cast<float>(kHeadDim)), 0U};
     const cuda_core::PreparedBf16Flash policy{nullptr, nullptr, 0U, window, true, true, row_window};
     check(cuda_core::attention_prefill_prepared_bf16_blocks(dims, policy, {.q = q, .out = output}, rows, lanes, stream, positions, caches),
@@ -516,6 +548,8 @@ private:
         const bool w6 = format == lowprec::TensorWeight::w6_group32;
         if (w6 && schedule == lowprec::TensorSchedule::incumbent) schedule = lowprec::TensorSchedule::w6_decode;
         lowprec::w6::Pack pack(w6 ? envcfg::text("STRIX_TENSOR_W6_DRAFT_PACK") : nullptr);
+        // CUDA: q/k/v and gate/up as one CTA-local launch each (bitwise the staged per-linear body).
+        const bool local_group = envcfg::flag("STRIX_CUDA_DFLASH_LOCAL_GROUP", false, EnvFlagMatch::exact);
         packed.linears.resize(config.layers);
         for (unsigned layer = 0U; layer < config.layers; ++layer) {
             for (std::size_t i = 0U; i < kLayerLinearNames.size(); ++i) {
@@ -527,8 +561,10 @@ private:
                 const auto n = static_cast<unsigned>(tensor->shape.dims[0]);
                 const auto k = static_cast<unsigned>(tensor->shape.dims[1]);
                 const auto packed_rows = pack.find(name, *tensor, n, k);
+                const auto role = static_cast<LayerLinear>(i);
+                const bool grouped = local_group && role != LayerLinear::o && role != LayerLinear::down;
                 auto image = TensorLayers::Image::load(format, device, tensor->payload, n, k, stream, false,
-                    schedule, packed_rows);
+                    schedule, packed_rows, false, lowprec::TensorActivationPolicy::by_rows, false, grouped);
                 image->include_workspace(packed.scratch, lowprec::kTensorProjectionMaxRows);
                 if (schedule == lowprec::TensorSchedule::w6_draft_split_k4 && image->splits() == 4U)
                     ++packed.split_k4;
@@ -772,6 +808,7 @@ private:
           gate_(block_rows() * c_.intermediate), up_(gate_.span().size()),
           delta_(block_rows() * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
           split_workspace_(split_workspace_size(c_, split)),
+          window_workspace_(window_workspace_size(c_, tier, block_rows())),
           wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
           ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(proposal_rows() * vocab_out_),
@@ -1811,6 +1848,33 @@ private:
         return rings;
     }
 
+    // TURBO only, default off (shared drafter lever, strix/profile/drafter.hpp): records of the split-KV window
+    // attention (attn_core/split_kv_window_decode.hpp) for every block row of the solo and lane paths.
+    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier, std::size_t rows) {
+#if defined(__HIPCC__)
+        constexpr bool hip_drafter = true;
+#else
+        constexpr bool hip_drafter = false;
+#endif
+        // Refuses an explicit 1 outside TURBO or on a non-HIP drafter (shared resolver).
+        const bool on = profile::drafter::split_kv_window(tier, hip_drafter);
+#if defined(__HIPCC__)
+        namespace skw = attn_core::split_kv_window;
+        if (!on) return 0U;
+        if (!skw::admits(c.block, c.window, device_ops::kGroup))
+            throw std::invalid_argument("STRIX_DRAFT_SPLITKV_WINDOW=1: the drafter block (" + std::to_string(c.block) +
+                                        " rows, window " + std::to_string(c.window) +
+                                        ") is outside the split-KV window admission (1..16 rows, windowed)");
+        return skw::workspace_floats(c.block, c.heads, c.head_dim) * std::max<std::size_t>(rows / c.block, 1U);
+#else
+        // Backstop: the resolver already refuses this on a non-HIP drafter.
+        if (on) throw std::invalid_argument(std::string(profile::drafter::kSplitKvWindowBackendRefusal));
+        (void)c;
+        (void)rows;
+        return 0U;
+#endif
+    }
+
     [[nodiscard]] static std::size_t split_workspace_size(const Config& c, BlockSplitQualification split) {
         namespace dense = attn_core::dense;
         if (!split.admits() || !envcfg::flag("STRIX_DFLASH_SPLIT_KV", true, EnvFlagMatch::exact)) return 0U;
@@ -2172,7 +2236,7 @@ private:
                 offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
                 attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
-                stream_, positions, replay_caches(l, inputs, indirect), inputs);
+                stream_, positions, replay_caches(l, inputs, indirect), inputs, window_workspace_.span());
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;
@@ -2191,7 +2255,7 @@ private:
                 device_ops::attend(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window,
                                    position, c_.block, ring, q_.data() + q_offset, k_.data() + kv_offset,
                                    v_.data() + kv_offset, att_.data() + q_offset, zero_.data(), failure_.data(),
-                                   stream_, device_position, split_workspace_.span());
+                                   stream_, device_position, split_workspace_.span(), window_workspace_.span());
             }
         }
         device_ops::transform(std::size_t{R} * plan_.query_width, core::row_transforms::Bf16Round{att_.data()}, stream_,
@@ -2227,9 +2291,25 @@ private:
             device::native::check(cuda::core::dflash_top16::enqueue(k, chunks, stream_), "DFlash radix top-16 chunks");
         else
 #endif
+#if defined(__HIPCC__)
+        if (one_pass_top_k_) {
+            check(row_ops::launch_top_k_onepass(K, k,
+                      row_ops::TopOnePass{logits_.data(), vocab_out_, unary_.data(), cand_.data(), failure_.data()},
+                      stream_), "DFlash one-pass top-k");
+            return;
+        }
+#endif
             transform<true>(std::size_t{k} * kTopChunks, chunks, stream_, "DFlash top-k chunks");
         // 1024 lists -> 64 -> 4 -> 1 per row.
         using Tail = TopMergeTail;
+#if defined(__CUDACC__)
+        if (one_pass_top_k_) {
+            top_merge_rows_kernel<<<k, TopMergeRows::threads, 0, stream_>>>(TopMergeRows{
+                top_values_.data(), top_ids_.data(), K, unary_.data(), cand_.data()});
+            device_ops::check(device_ops::gpu::take_last_error(), "DFlash one-pass top-k merge");
+            return;
+        }
+#endif
         transform<true>(std::size_t{k} * Tail::inputs,
             MergeTop{top_values_.data(), top_ids_.data(), kTopChunks, Tail::fan, K, mid_values_.data(), mid_ids_.data()},
             stream_, "DFlash top-k merge");
@@ -2246,6 +2326,18 @@ private:
             stream_, "DFlash top-k merge");
         transform<true>(k, MergeTop{top_values_.data(), top_ids_.data(), Tail::local_lists, Tail::local_lists, K,
                                   unary_.data(), cand_.data()}, stream_, "DFlash top-k merge");
+    }
+
+    // STRIX_DFLASH_TOPK_ONEPASS (exact, default OFF): HIP runs row_ops::TopOnePass (scan + merge, one launch), CUDA
+    // runs TopChunks + TopMergeRows. Bitwise equal to the staged path (tests/spec_dflash_rows_tests.cpp,
+    // tests/hip_dflash_topk_onepass_tests.hip). Read once, one receipt line.
+    [[nodiscard]] static bool topk_onepass() {
+        static const bool on = [] {
+            const bool v = envcfg::flag("STRIX_DFLASH_TOPK_ONEPASS", false, EnvFlagMatch::exact);
+            std::fprintf(stderr, "strix-dflash-topk/v1 onepass=%u\n", v ? 1U : 0U);
+            return v;
+        }();
+        return on;
     }
 
     [[nodiscard]] auto validated_taps(std::uint64_t position) const {
@@ -2406,6 +2498,7 @@ private:
                 key.slots[lane] = lanes[lane].slot;
                 input.rows[lane] = {lanes[lane].position, lanes[lane].anchor};
             }
+            prepare_capture_dense();
             const exec::GraphRouteScope route(exec::GraphRoute::draft_lanes);
             return lane_graphs_.try_launch(stream_, key, input, key.blocks * c_.block, [&](const LaneGraphInputs* device) {
                 forward_lane_blocks(lanes, depth, device->rows);
@@ -2452,6 +2545,7 @@ private:
                     return false;
                 }
             }
+            prepare_capture_dense();
             const auto* staged = staged_graph_input_->data();
             const auto publish = [&] {
                 device_ops::gpu::copy(staged_graph_input_->data(), inputs, lanes.size() * sizeof(*inputs),
@@ -2482,17 +2576,22 @@ private:
                 key.blocks = rung;
                 const auto padded = pad_replay_lanes(lanes, rung);
                 const char* cause = "none";
+                std::string detail;
                 const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
                     publish();
                     fill_replay_lanes(live, rung);
                     const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
                         forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
                     }, exec::kCohortTableMaxRows);
-                    if (!ran) cause = graph.capture_failure();
+                    if (!ran) {
+                        cause = graph.capture_failure();
+                        detail = graph.capture_detail();
+                    }
                     return ran;
                 });
                 indirect_lane_graphs_.count_lanes(live, rung);
-                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, live, cause);
+                if (result == serve::SpeculativeReplayResult::capture_failed)
+                    report_capture_failure(key, live, cause, detail);
                 trace_staged_replay(key, lanes, serve::speculative_replay_result(result));
                 if (indirect_lane_graphs_.receipt_due())
                     serve::print_speculative_replay_receipt("draft_staged_lanes", indirect_lane_graphs_.counts(),
@@ -2550,6 +2649,23 @@ private:
     // or sampled drafting: up to four bindings of every (rung, depth). The
     // limit holds all of them unless the compile-time ceiling cuts it, which
     // the ladder line reports (capacity misses are then possible).
+    // A target whose row-scaled dense context grows its workspace and split
+    // tables on first use (cudaMalloc, pageable copies and a synchronize: all
+    // illegal while a graph is recorded) stages them for every input width of
+    // this drafter before its first capture. No device work on draft state;
+    // the same kernels then run, so the arithmetic is unchanged. Once.
+    void prepare_capture_dense() {
+        if (capture_dense_prepared_) return;
+        capture_dense_prepared_ = true;
+        if constexpr (requires(Target& target, std::span<const unsigned> widths) {
+                          target.prepare_dense_capture(widths);
+                      }) {
+            const std::array widths{static_cast<unsigned>(c_.hidden), static_cast<unsigned>(plan_.query_width),
+                                    static_cast<unsigned>(c_.intermediate), static_cast<unsigned>(c_.tap_width())};
+            target_.prepare_dense_capture(widths);
+        }
+    }
+
     static constexpr unsigned kReplayBindings = 4U;
     void bind_replay_ladder(unsigned capacity) {
         if (replay_ladder_ != 0U) return;
@@ -2564,11 +2680,14 @@ private:
     }
 
     // One line per failed capture (at most two per key: one retry).
-    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause) const {
+    // `detail`: the text of the exception a throwing body raised (cause=work-threw), already quote-safe.
+    void report_capture_failure(const serve::StagedDraftReplayKey& key, unsigned live, const char* cause,
+                                const std::string& detail) const {
         std::fprintf(stderr, "strix-speculative-replay-capture-failed/v1 route=draft_staged_lanes blocks=%u live=%u "
-            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu\n", key.blocks, live, key.depth,
+            "depth=%u sampled=%u dense=%u cause=%s failed_total=%llu detail=\"%s\"\n", key.blocks, live, key.depth,
             unsigned{key.sampled}, key.native_projection.dense, cause,
-            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed));
+            static_cast<unsigned long long>(indirect_lane_graphs_.counts().failed),
+            detail.empty() ? "none" : detail.c_str());
     }
 
 public:  // a device kernel template argument must not name a private type
@@ -2633,15 +2752,20 @@ private:
                 if (indirect_lane_graphs_.contains(key) || indirect_lane_graphs_.size() >= indirect_lane_graphs_.limit())
                     continue;
                 const char* cause = "none";
+                std::string detail;
                 const auto result = indirect_lane_graphs_.submit(key, [&](auto& graph) {
                     const bool ran = graph.try_launch_resident(stream_, rung * c_.block, [&] {
                         forward_lane_blocks(padded, depth, nullptr, false, staged, sampled, true, true);
                     }, exec::kCohortTableMaxRows);
-                    if (!ran) cause = graph.capture_failure();
+                    if (!ran) {
+                        cause = graph.capture_failure();
+                        detail = graph.capture_detail();
+                    }
                     return ran;
                 });
                 replay_captures_ += result == serve::SpeculativeReplayResult::capture ? 1U : 0U;
-                if (result == serve::SpeculativeReplayResult::capture_failed) report_capture_failure(key, rung, cause);
+                if (result == serve::SpeculativeReplayResult::capture_failed)
+                    report_capture_failure(key, rung, cause, detail);
             }
         }
         // Filler work may raise the shared failure flag; the live pass
@@ -2996,6 +3120,7 @@ private:
     device_ops::gpu::Buffer<std::uint16_t> zero_;
     device_ops::gpu::Buffer<unsigned> failure_;
     device_ops::gpu::Buffer<float> split_workspace_;
+    device_ops::gpu::Buffer<float> window_workspace_;
     device_ops::gpu::Buffer<float> wide_, fused_, ck_, cv_, logits_, top_values_;
     device_ops::gpu::Buffer<std::uint32_t> top_ids_;
     device_ops::gpu::Buffer<float> mid_values_;
@@ -3006,6 +3131,8 @@ private:
     device_ops::gpu::Buffer<std::uint32_t> picks_;
     device_ops::gpu::Buffer<float> confidence_;
     bool fused_top_k_ = false;
+    // Exact: one-pass top-k (STRIX_DFLASH_TOPK_ONEPASS, both backends; see topk_onepass()).
+    bool one_pass_top_k_ = topk_onepass();
     SoloGraphs graphs_;
 #if defined(__HIPCC__)
     std::optional<SoloGraphs> fused_top_k_graphs_;
@@ -3026,6 +3153,7 @@ private:
     unsigned replay_captures_ = 0U;
     std::uint64_t replay_runs_ = 0U;
     bool staged_graph_allocation_failed_ = false;
+    bool capture_dense_prepared_ = false;
     const bool graph_trace_ = envcfg::flag("STRIX_DFLASH_GRAPH_TRACE", false, EnvFlagMatch::exact);
     std::uint64_t proposal_digest_ = speculation_rng_detail::offset;
     std::uint64_t passes_ = 0U;

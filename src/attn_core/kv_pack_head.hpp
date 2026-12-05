@@ -1,8 +1,11 @@
 #pragma once
 
+#include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/attn/kv_nvfp4_decode.hpp"
 #include "strix/attn/nvfp4_group_codec.hpp"
 #include "strix/session/kv_row_codec.hpp"
+
+#include <concepts>
 
 #include "strix/attn/cache_shadow.hpp"
 
@@ -38,10 +41,45 @@ __device__ inline unsigned head_max(const auto& source, unsigned width) {
     return warp_max(maximum);
 }
 
-// Each subgroup reduces both scale errors in the codec's pair order.
+using Nvfp4Rule = strix::attn::nvfp4_group::Rule;
+
+// A source that holds the FP32 values (fp32_value) lets the FAST writers quantise them directly instead of their BF16
+// rounding: the reciprocal-scale NVFP4 rule and the unit-scale E4M3 rows. BF16-only sources and every other form read
+// the BF16 bits, so EXACT bytes do not change.
+template <class Source>
+concept Fp32Source = requires(const Source& s) { { s.fp32_value(0U) } -> std::convertible_to<float>; };
+
+// Reciprocal-scale rule (kv-nvfp4-g16-paged16-mae-v2) for eight lanes that own the eight pairs of a group: the bytes of
+// nvfp4_group::encode_4o6 of the lane values (the caller passes FP32 values or the BF16 values widened).
+__device__ __forceinline__ void pack_nvfp4_pair_recip(float lo, float hi, unsigned col, std::uint8_t* codes,
+                                                      std::uint8_t* scales) {
+    namespace group = strix::attn::nvfp4_group;
+    float maximum = fmaxf(fabsf(lo), fabsf(hi));
+    for (int delta = 4; delta > 0; delta >>= 1)
+        maximum = fmaxf(maximum, exchange(maximum, delta));
+    auto lane = group::recip_begin({lo, hi}, maximum);
+    for (int delta = 4; delta > 0; delta >>= 1) {
+        lane.e6.low += exchange(lane.e6.low, delta);
+        lane.e6.high += exchange(lane.e6.high, delta);
+        lane.e4.low += exchange(lane.e4.low, delta);
+        lane.e4.high += exchange(lane.e4.high, delta);
+    }
+    const auto out = group::recip_pick(lane);
+    codes[col / 2U] = out.code;
+    if (col % group::width == 0U) scales[col / group::width] = out.scale;
+}
+
+// Each subgroup reduces both scale errors in the codec's pair order (mae_v1, kv-nvfp4-g16-paged16-mae-v1), or writes
+// the reciprocal-scale bytes (Rule::reciprocal_scale, kv-nvfp4-g16-paged16-mae-v2) on the same paged16 layout.
+template <Nvfp4Rule Rule = Nvfp4Rule::mae_v1>
 __device__ __forceinline__ void pack_nvfp4_pair(std::uint16_t lo, std::uint16_t hi, unsigned col,
                                                std::uint8_t* codes, std::uint8_t* scales) {
     namespace group = strix::attn::nvfp4_group;
+    if constexpr (Rule == Nvfp4Rule::reciprocal_scale) {
+        pack_nvfp4_pair_recip(codec::sf::u2f(unsigned{lo} << 16U), codec::sf::u2f(unsigned{hi} << 16U), col, codes,
+                              scales);
+        return;
+    }
     unsigned maximum = max(codec::magnitude(lo), codec::magnitude(hi));
     for (int delta = 4; delta > 0; delta >>= 1)
         maximum = max(maximum, exchange(maximum, delta));
@@ -64,15 +102,17 @@ __device__ __forceinline__ void pack_nvfp4_pair(std::uint16_t lo, std::uint16_t 
 
 // Eight lanes own the pairs of a group. The warp writes four independent
 // groups per pass and chooses the E4M3 scale after measuring reconstruction.
-template <bool Write>
+template <bool Write, Nvfp4Rule Rule = Nvfp4Rule::mae_v1>
 __device__ void pack_paged_nvfp4(const auto& source, unsigned width, std::uint8_t* codes,
                                  std::uint8_t* scales, unsigned* failure) {
     for (unsigned start = 0; start < width; start += 64U) {
         const unsigned col = start + threadIdx.x * 2U;
         const auto lo = source[col];
         const auto hi = source[col + 1U];
-        if constexpr (Write) {
-            pack_nvfp4_pair(lo, hi, col, codes, scales);
+        if constexpr (Write && Rule == Nvfp4Rule::reciprocal_scale && Fp32Source<decltype(source)>) {
+            pack_nvfp4_pair_recip(source.fp32_value(col), source.fp32_value(col + 1U), col, codes, scales);
+        } else if constexpr (Write) {
+            pack_nvfp4_pair<Rule>(lo, hi, col, codes, scales);
         } else {
             if (!codec::finite(codec::magnitude(lo)) || !codec::finite(codec::magnitude(hi)))
                 atomicOr(failure, 1U);
@@ -80,11 +120,41 @@ __device__ void pack_paged_nvfp4(const auto& source, unsigned width, std::uint8_
     }
 }
 
-template <kv::Form F, bool Write, bool Rne = false>
+// Unit-scale E4M3 row (attn::kv_grouped_rows::Fp8Unit, kv-fp8-e4m3-unit-v1): codes[i] = e4m3 satfinite round to
+// nearest even of the value (FP32 when the source holds it, else the BF16 value), no scales. The validate pass
+// (Write = false) flags a non-finite input like every other form.
+template <bool Write>
+__device__ void pack_e4m3_unit(const auto& source, unsigned width, std::uint8_t* codes, unsigned* failure) {
+    for (unsigned col = threadIdx.x * 2U; col < width; col += 64U) {
+        const auto lo = source[col];
+        const auto hi = source[col + 1U];
+        if constexpr (Write) {
+            float a = codec::sf::u2f(unsigned{lo} << 16U), b = codec::sf::u2f(unsigned{hi} << 16U);
+            if constexpr (Fp32Source<decltype(source)>) {
+                a = source.fp32_value(col);
+                b = source.fp32_value(col + 1U);
+            }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+            std::uint16_t bits;
+            asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(bits) : "f"(a), "f"(b));
+#else
+            using Unit = strix::attn::kv_grouped_rows::Fp8Unit;
+            const auto bits = static_cast<std::uint16_t>(Unit::encode(a) | unsigned{Unit::encode(b)} << 8U);
+#endif
+            *reinterpret_cast<std::uint16_t*>(codes + col) = bits;
+        } else {
+            if (!codec::finite(codec::magnitude(lo)) || !codec::finite(codec::magnitude(hi)))
+                atomicOr(failure, 1U);
+        }
+    }
+}
+
+template <kv::Form F, bool Write, bool Rne = false, Nvfp4Rule Rule = Nvfp4Rule::mae_v1>
 __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* codes,
                           std::uint8_t* scales, float* outer, unsigned* failure) {
     namespace kn = strix::attn::kv_nvfp4;
     static_assert(!Rne || (F == kv::Form::nvfp4_g16_row && Write));
+    static_assert(Rule == Nvfp4Rule::mae_v1 || F == kv::Form::nvfp4_g16_paged);
     constexpr bool fp8 = F == kv::Form::e4m3_e8m0_g32;
     constexpr unsigned group = fp8 ? codec::fp8_group : codec::fp4_group;
     const unsigned lane = threadIdx.x;
@@ -97,7 +167,7 @@ __device__ void pack_head(const auto& source, unsigned width, std::uint8_t* code
                 if (!codec::finite(codec::magnitude(source[i]))) atomicOr(failure, 1U);
         }
     } else if constexpr (F == kv::Form::nvfp4_g16_paged) {
-        pack_paged_nvfp4<Write>(source, width, codes, scales, failure);
+        pack_paged_nvfp4<Write, Rule>(source, width, codes, scales, failure);
     } else if constexpr (F == kv::Form::int8_token) {
         namespace i8 = strix::attn::kv_int8_token;
         const unsigned maximum = head_max(source, width);

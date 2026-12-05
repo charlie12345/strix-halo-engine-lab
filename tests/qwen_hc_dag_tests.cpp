@@ -25,7 +25,7 @@ static u32 bits(float f) { u32 u; std::memcpy(&u, &f, 4); return u; }
 static float sig(float x) { return 1.0F / (1.0F + std::exp(-x)); }
 
 constexpr u32 W = hs::kWide, RK = hs::kRank, S = hs::kStreams;
-static u32 feature(u32 tile, u32 sub, u32 lane, u32 j) { return tile * 640U + sub * 128U + 4U * lane + j; }
+static u32 feature(u32 tile, u32 sub, u32 lane, u32 j) { return tile * hs::kTileW + sub * 128U + 4U * lane + j; }
 
 // ---- oracle: one (row, output) of the projection, HIP DAG (leaf chains, xor tree 16..1, serial tile sum) -------------------------
 static float oracle_total(const float* x, const float* c) {
@@ -34,7 +34,7 @@ static float oracle_total(const float* x, const float* c) {
         float leaf[32];
         for (u32 l = 0; l < 32; ++l) {
             float a = 0.0F;
-            for (u32 s = 0; s < 5; ++s)
+            for (u32 s = 0; s < hs::kSub; ++s)
                 for (u32 j = 0; j < 4; ++j) a = std::fma(x[feature(t, s, l, j)], c[feature(t, s, l, j)], a);
             leaf[l] = a;
         }
@@ -54,7 +54,7 @@ static void model_low_warp(const std::vector<float>& x, u32 rows, u32 row0, cons
     constexpr u32 R = hs::kProjRows, O = hs::kProjOutputs, N = hs::kProjItems;
     std::vector<float> acc(32 * N, 0.0F), total(32 * 4, 0.0F);
     for (u32 t = 0; t < 16; ++t) {
-        for (u32 s = 0; s < 5; ++s)
+        for (u32 s = 0; s < hs::kSub; ++s)
             for (u32 lane = 0; lane < 32; ++lane)
                 for (u32 r = 0; r < R; ++r)
                     for (u32 j = 0; j < 4; ++j)
@@ -102,7 +102,7 @@ static void model_inject_block(const std::vector<float>& x, u32 rows, u32 row0, 
     for (u32 warp = 0; warp < hs::kProjWarps; ++warp) {
         std::vector<float> acc(32 * IN, 0.0F), tot(32 * IN, 0.0F);
         for (u32 t = 0; t < 16; ++t) {
-            for (u32 s = 0; s < 5; ++s)
+            for (u32 s = 0; s < hs::kSub; ++s)
                 for (u32 lane = 0; lane < 32; ++lane)
                     for (u32 rr = 0; rr < IR; ++rr)
                         for (u32 j = 0; j < 4; ++j)
@@ -193,7 +193,8 @@ int main() {
     {
         std::vector<float> got(static_cast<std::size_t>(rows) * RK, 0.0F), gi(static_cast<std::size_t>(rows) * S, 0.0F);
         std::vector<int> own(got.size(), 0), owni(gi.size(), 0);
-        const u32 firsts[2] = {0U, 4U * hs::kProjWarps * hs::kProjOutputs + 7U * hs::kProjOutputs};  // block 0 warp 0, block 4 warp 7
+        // block 0 warp 0, last low block (4 for rank 320, 3 for rank 256) warp 7
+        const u32 firsts[2] = {0U, (hs::kProjLowBlocks - 1U) * hs::kProjWarps * hs::kProjOutputs + 7U * hs::kProjOutputs};
         for (u32 row0 = 0; row0 < rows; row0 += hs::kProjRows) {
             for (u32 first : firsts) model_low_warp(x, rows, row0, coef, first, got, own);
             model_inject_block(x, rows, row0, inj, gi, owni);

@@ -99,11 +99,13 @@ struct ResidentArithmeticPolicy {
     }
 
     // The MoE fact STRIX_SERVE_FIXED_ROUND binds with (FixedSpecRound::bind, before the round is active): the switch's
-    // own text, else the speculation regime at the configured lanes (the round always speculates). The round is then
-    // active only where the grouped image wins, so its implied `on` above never overrides a packed regime.
+    // own text wins; unset, the round binds the grouped image at any configured lanes. The speculation crossover above
+    // (packed at 2-16 lanes) was measured with the priced round, whose verify is the narrow per-lane image; the wide
+    // round verifies lanes x 8 rows in one grouped pass, which is its purpose (rf_widespec6: the table kept the round
+    // off at --slots 8, so C8 never armed it; the round armed at C8 under --slots 64 ran 408.8 vs 260.3 tok/s).
     [[nodiscard]] static bool fixed_round_grouped_regime(unsigned configured_lanes) {
-        const auto mode = cuda_fixed_grouped_mode(envcfg::text(cuda_fixed_grouped_control));
-        return cuda_fixed_grouped_requested(mode, {.speculation = true, .lanes = configured_lanes});
+        (void)configured_lanes;
+        return cuda_fixed_grouped_mode(envcfg::text(cuda_fixed_grouped_control)) != CudaFixedGroupedMode::off;
     }
 
     // The decode-step qualification plan reads only the explicit switch (its plan binds `all` or `0` itself).

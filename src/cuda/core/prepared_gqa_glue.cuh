@@ -92,14 +92,20 @@ __device__ __forceinline__ void store_head(const float* out, unsigned head, bool
             namespace paged = attn_core::paged_kv;
             const paged::Bf16Source source{out + std::size_t{head} * Shape::kHeadWidth};
             const attn::kv_grouped_rows::Lane lane{cache.pages, absolute};
-            const auto store = [&]<kv::Form Form>() {
-                paged::store_fused_head<Form>(source, [&] { return lane; }, ring, !key, Shape::kKvHeads, head,
-                                             Shape::kHeadWidth, dest.failure);
+            using Rule = attn_core::kv_pack::Nvfp4Rule;
+            const auto store = [&]<kv::Form Form, Rule R = Rule::mae_v1>() {
+                paged::store_fused_head<Form, false, R>(source, [&] { return lane; }, ring, !key, Shape::kKvHeads,
+                                                        head, Shape::kHeadWidth, dest.failure);
             };
             switch (cache.form) {
                 case kv::Form::int8_token: store.template operator()<kv::Form::int8_token>(); break;
                 case kv::Form::int4_g16: store.template operator()<kv::Form::int4_g16>(); break;
-                case kv::Form::nvfp4_g16_paged: store.template operator()<kv::Form::nvfp4_g16_paged>(); break;
+                case kv::Form::nvfp4_g16_paged:
+                    // The bound writer variant: reciprocal-scale (mae-v2, CUDA default) or x / s (mae-v1).
+                    if (cache.writer == kv::Writer::nvfp4_recip)
+                        store.template operator()<kv::Form::nvfp4_g16_paged, Rule::reciprocal_scale>();
+                    else store.template operator()<kv::Form::nvfp4_g16_paged>();
+                    break;
                 default: break;
             }
             return;
@@ -128,6 +134,9 @@ __global__ __launch_bounds__(256) void prepared_gqa_cuda_glue(
     unsigned first_row, bool wide, bool write_cache) {
     using Plan = attn_core::PreparedGqaGluePlan<Shape>;
     static_assert(Shape::kHeadWidth == 128U);
+    // Launched with programmatic stream serialization (launch_pdl): every read of the predecessor's projections,
+    // positions, histories and caches follows this wait; nothing before it touches global memory.
+    (void)pdl_wait();
     __shared__ float reductions[Plan::kThreads];
     __shared__ float warp_squares[8];
     const unsigned lane = threadIdx.x;
@@ -221,7 +230,8 @@ __global__ __launch_bounds__(256) void prepared_gqa_cuda_glue(
                     destination.keys = state::lane_plane<std::uint16_t>(step.lanes, cache_lanes.keys, index);
                     destination.values = state::lane_plane<std::uint16_t>(step.lanes, cache_lanes.values, index);
                 }
-                store_head<Shape, Packed>(out, head, key, absolute(index), {destination, pages, cache_lanes.form});
+                store_head<Shape, Packed>(out, head, key, absolute(index),
+                                          {destination, pages, cache_lanes.form, cache_lanes.writer});
             }
         } else {
             if (write_cache)
@@ -248,9 +258,12 @@ cudaError_t enqueue_prepared_gqa_glue(const attn_core::PreparedGqaGlueArgs& a, u
         const dim3 grid(Plan::kBlocks, count);
         const auto step = lanes ? *lanes : PreparedGqaStepLanes{};
         const auto destination = write_cache ? cache_lanes : PreparedGqaCacheLanes{};
+        cudaError_t submitted = cudaSuccess;
         const auto submit = [&]<bool Full, bool Packed>() {
-            prepared_gqa_cuda_glue<Shape, Full, Lanes, Packed><<<grid, 256, 0, stream>>>(
-                a, batch, step, destination, first, wide, write_cache);
+            // Programmatic dependent launch: the prologue's launch overlaps the predecessor's tail; the kernel waits
+            // (griddepcontrol.wait) at entry. Graph capture keeps the programmatic edge.
+            submitted = launch_pdl(prepared_gqa_cuda_glue<Shape, Full, Lanes, Packed, Extent>, grid, dim3(256U), stream,
+                                   a, batch, step, destination, first, wide, write_cache);
         };
         if (a.full) {
             if (packed) submit.template operator()<true, true>();
@@ -259,7 +272,7 @@ cudaError_t enqueue_prepared_gqa_glue(const attn_core::PreparedGqaGlueArgs& a, u
             if (packed) submit.template operator()<false, true>();
             else submit.template operator()<false, false>();
         }
-        return cudaGetLastError();
+        return submitted;
     };
     if (lanes)
         return launch.template operator()<true>(Batch<1U>{}, 0U, rows,

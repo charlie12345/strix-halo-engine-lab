@@ -595,6 +595,8 @@ int main(int argc, char** argv) try {
             strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream, false,
                 lp::TensorSchedule::attention, 2304U, false, true, policy, true);
         std::cout << "TENSOR_PROJECTION ATTENTION CANDIDATE CUDA PASS\n";
+        strix::test::local_group_fixture(fixture.stream);
+        std::cout << "TENSOR_PROJECTION INT8 LOCAL GROUP CUDA PASS\n";
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::e4m3_row, fixture.stream);
         strix::test::tensor_projection_fixture(lp::TensorWeight::int8_row, fixture.stream, true);

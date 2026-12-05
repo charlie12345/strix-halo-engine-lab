@@ -1,5 +1,6 @@
 #pragma once
 #include "integer_operand.hpp"
+#include "lds_barrier.hpp"
 
 namespace strix::core {
 // Register/LDS schedule for the chunked integer plan. Keep tensor bases outside
@@ -21,11 +22,8 @@ template<class Operand> struct IntegerGroupedSchedule {
     struct Items { V4 v[2]; float d[2]; };
 
     static __device__ __forceinline__ void sync() {
-        if constexpr (Plan::lds_only_barriers) {
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-            __builtin_amdgcn_s_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-        } else __syncthreads();
+        if constexpr (Plan::lds_only_barriers) lds_barrier();
+        else __syncthreads();
     }
     static __device__ __forceinline__ int other(int v) {
         int old;

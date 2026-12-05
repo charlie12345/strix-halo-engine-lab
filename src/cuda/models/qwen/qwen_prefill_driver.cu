@@ -43,7 +43,10 @@
 #include "strix/cuda/qwen_transcode.hpp"
 #include "strix/cuda/core/moe_route_tap.hpp"
 #include "strix/cuda/core/nvfp4_a8_cuda.hpp"
+#include "strix/weight/formats/nvfp4_a8_pack.hpp"
+#include "strix/described_admission.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/qwen_fused_rows.hpp"
 #include "qwen_tier_adapter.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/residency/hybrid_budget.hpp"
@@ -105,12 +108,14 @@ constexpr std::uint32_t kMaxStepRows = 8;    // draft chain rows (1 + up to 7 dr
                                              // window rows go up to kMaxWindowRows (copy windows of 9..16 rows)
 constexpr std::uint32_t kMaxWindowRows = 16; // rows of a whole cohort window (9..16: the row-independent families run on the
                                              // exact prefill-shaped kernels over 16 padded rows, as a prefill block)
-constexpr std::uint32_t kLayers = 48, kHidden = 2560, kWide = 10240, kTopK = 10, kExperts = 512;
+constexpr std::uint32_t kLayers = ::strix::cuda::qwen_exp::kShape.layers, kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kWide = ::strix::cuda::qwen_exp::kShape.expanded(), kTopK = ::strix::cuda::qwen_exp::kShape.top_k,
+                        kExperts = ::strix::cuda::qwen_exp::kShape.experts;
+constexpr std::uint32_t kInterval = ::strix::cuda::qwen_exp::kShape.full_interval;  // every kInterval-th block is QSA
 constexpr auto kGdnReplayShape = gdn::replay_shape_for(
     {kHidden, gdn::kKeyHeads, gdn::kValueHeads, gdn::kHeadDim, gdn::kConvKernel, gdn::kA8Pitch});
-constexpr bool is_qsa(std::uint32_t layer) { return layer % 4U == 3U; }
-constexpr std::uint32_t gdn_ordinal(std::uint32_t layer) { return layer - (layer + 1U) / 4U; }
-constexpr std::uint32_t qsa_ordinal(std::uint32_t layer) { return layer / 4U; }
+constexpr bool is_qsa(std::uint32_t layer) { return layer % kInterval == kInterval - 1U; }
+constexpr std::uint32_t gdn_ordinal(std::uint32_t layer) { return layer - (layer + 1U) / kInterval; }
+constexpr std::uint32_t qsa_ordinal(std::uint32_t layer) { return layer / kInterval; }
 
 std::uint32_t round_up(std::uint32_t v, std::uint32_t m) { return (v + m - 1U) / m * m; }
 
@@ -124,11 +129,20 @@ bool mtp_stash_enabled() {
     return on;
 }
 
+// Published packs (UD-Q4_K_XL) fuse row ranges the engine binds separately: the shared Qwen rules
+// (strix/qwen_fused_rows.hpp, row counts from the file's metadata) read them as split row views; packs converted by
+// tools/qwen4 already hold the split names and come back unchanged.
+gguf::FileInfo read_gguf_split(const std::string& path, const std::string& metadata_path) {
+    gguf::FusedRowReceipt receipt;
+    auto info = ::strix::qwen_fused::read_part_header(path, metadata_path, &receipt);
+    if (!receipt.splits.empty()) std::fprintf(stderr, "qwen cuda load: %s: %s\n", path.c_str(), receipt.line().c_str());
+    return info;
+}
 // The parts of a split GGUF ("...-00001-of-00002.gguf"): every part in order; otherwise the file itself.
 std::vector<std::string> model_parts(const std::string& path) { return weight_pack::gguf_parts(path); }
-// This engine is compiled for the Flash Next geometry only (kLayers / kHidden / kExperts / kTopK above). Another
-// described Qwen pack (another architecture name or width/depth) is refused here instead of being read with these
-// shapes; keys absent from a part are not invented.
+// This build of the engine is compiled for one described shape (qwen_exp::kShape, STRIX_QWEN_EXP_SHAPE). A pack of
+// another shape (another architecture name or width/depth/experts) is refused here instead of being read with these
+// shapes, naming the build that reads it; keys absent from a part are not invented.
 void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part) {
     const auto text = [&](const char* key) -> std::optional<std::string> {
         const auto* e = info.find_metadata(key);
@@ -147,12 +161,64 @@ void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part
         const auto v = number(key);
         return v && *v != expected;
     };
-    if ((arch && *arch != "qwen4exp") || mismatch("qwen4exp.embedding_length", kHidden) ||
-        mismatch("qwen4exp.block_count", kLayers) || mismatch("qwen4exp.expert_count", kExperts) ||
-        mismatch("qwen4exp.expert_used_count", kTopK))
-        throw std::runtime_error("CUDA Qwen engine is built for the Flash Next geometry only; " + part +
-            " describes another Qwen contract (architecture " + arch.value_or("?") + "): use the HIP engine");
+    namespace qx = ::strix::cuda::qwen_exp;
+    const std::string prefix = std::string(qx::kShape.architecture) + ".";
+    const auto key = [&](const char* tail) { return prefix + tail; };
+    // A published pack may count its MTP layers in block_count (Qwen4-35B-A3B: 40 + 1); nextn_predict_layers names them.
+    const auto blocks_mismatch = [&] {
+        const auto v = number(key("block_count").c_str());
+        return v && *v != kLayers && *v != kLayers + number(key("nextn_predict_layers").c_str()).value_or(0);
+    };
+    if ((arch && *arch != qx::kShape.architecture) || mismatch(key("embedding_length").c_str(), kHidden) ||
+        blocks_mismatch() || mismatch(key("expert_count").c_str(), kExperts) ||
+        mismatch(key("expert_used_count").c_str(), kTopK)) {
+        const auto hidden = number(key("embedding_length").c_str()), blocks = number(key("block_count").c_str());
+        const qx::Shape* other = arch && hidden && blocks ? qx::shape_for(*arch, *hidden, *blocks) : nullptr;
+        throw std::runtime_error("CUDA Qwen engine build '" + std::string(qx::kShape.name) + "' reads that shape only; " +
+            part + " describes another Qwen contract (architecture " + arch.value_or("?") + ")" +
+            (other ? ": use the " + std::string(other->name) + " build (binaries with suffix '" +
+                         std::string(other->shape_suffix) + "', cmake STRIX_QWEN_CUDA_SHAPES)"
+                   : ": no CUDA build describes it, use the HIP engine"));
+    }
 }
+// Geometry the engine derives from the build's shape (qwen_exp::kShape); each static_assert pins the Flash Next value
+// (shape 0), so the default build keeps its integers.
+constexpr std::uint32_t kQsaLayers = ::strix::cuda::qwen_exp::kShape.qsa_layers();
+constexpr std::uint32_t kGdnLayers = ::strix::cuda::qwen_exp::kShape.gdn_layers();
+constexpr std::uint32_t kFfn = moe::ffn;                                           // routed expert intermediate
+constexpr std::uint32_t kSharedFfn = ::strix::cuda::qwen_exp::kShape.shared_ffn;   // shared expert intermediate
+constexpr std::uint32_t kVocab = ::strix::cuda::qwen_exp::kShape.vocab;
+constexpr std::uint32_t kPleConvChannels = pm::kExpanded;                          // PLE conv history channels (wide width)
+// Row layout of the GDN projection buffer (gdn::Rows): qkv [kConvWidth] | z [kValueWidth] | beta [kValueHeads] |
+// gate [kValueHeads] | core [kValueWidth].
+constexpr std::uint32_t kGdnOffZ = gdn::kConvWidth, kGdnOffBeta = kGdnOffZ + gdn::kValueWidth,
+                        kGdnOffGate = kGdnOffBeta + gdn::kValueHeads, kGdnOffCore = kGdnOffGate + gdn::kValueHeads;
+constexpr std::uint32_t kGdnStride = kGdnOffCore + gdn::kValueWidth;
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kQsaLayers == 12U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kGdnLayers == 36U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kFfn == 640U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kSharedFfn == 640U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kVocab == 248320U && hc::kStreams == 4U));
+// Widest A8-quantised activation row: the GDN value width (ssm_out input) and the QSA attention width.
+constexpr std::uint32_t kA8Width = std::max(gdn::kValueWidth, qsa::kAttnWidth);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kA8Width == 6144U);
+// Per-session byte counts: PLE conv history, GDN conv state of one layer, the K|V and raw-index rows of one position.
+constexpr std::uint64_t kPleConvBytes = std::uint64_t{kPleConvChannels} * pm::kConvHistory * 2U;
+constexpr std::uint64_t kGdnConvLayerBytes = gdn::kConvStateHalfs * 2U;
+constexpr std::uint64_t kKvRowBytes = 2ULL * qsa::kKvWidth * 2U;       // [K | V] BF16 per position (2048)
+constexpr std::uint32_t kKvRowHalfs = 2U * qsa::kKvWidth, kIndexRowHalfs = qsa::kIndexDim;   // 1024, 128 BF16 per position
+constexpr std::uint64_t kIndexRowBytes = std::uint64_t{qsa::kIndexDim} * 2U;   // raw index BF16 per position (256)
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kKvRowHalfs == 1024U && kIndexRowHalfs == 128U && kPleConvBytes == 10240ULL * 9 * 2 &&
+                                            kGdnConvLayerBytes == 10240ULL * 4 * 2 && kKvRowBytes == 2048 &&
+                                            kIndexRowBytes == 256 && qsa::kRatio == 4U && kLayers == 48U));
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kPleConvChannels == 10240U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kGdnStride == 10240U + 6144U + 48U + 48U + 6144U);
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kGdnOffZ == 10240U && kGdnOffBeta == 16384U && kGdnOffGate == 16432U &&
+                                            kGdnOffCore == 16480U));
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (gdn::kConvWidth == 10240U && gdn::kValueWidth == 6144U &&
+                                            gdn::kValueHeads == 48U && kHidden == 2560U && kWide == 10240U));
+// Name of a tensor of the MTP (nextn) block, blk.<kLayers> (blk.48 for Flash Next).
+std::string mtp_name(const char* tail) { return "blk." + std::to_string(kLayers) + "." + tail; }
 bool ends_with(const std::string& s, const char* tail) {
     const std::size_t n = std::strlen(tail);
     return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
@@ -232,7 +298,7 @@ struct SessionState {
     std::uint64_t diagnostic_generation = 0;
     std::vector<std::uint16_t*> kv, raw_index;  // per QSA ordinal: [max_positions][1024] / [max_positions][128]
     std::vector<float*> pooled;                 // per QSA ordinal: pooled index keys [max_blocks][128] (cached across calls)
-    std::uint32_t pooled_valid[12] = {};
+    std::uint32_t pooled_valid[kQsaLayers] = {};
     std::uint16_t *mtp_kv = nullptr, *mtp_index = nullptr;  // MTP predictor cache rows
     float* mtp_pooled = nullptr;                // the draft attention's pooled keys over the MTP cache
     std::uint32_t mtp_pooled_valid = 0;
@@ -476,7 +542,7 @@ struct Prefill::Impl : BlockFields {
     // ---- QSA inside the step graph (STRIX_QRTX_QSA_GRAPH, default on): the captured cores read their segment maps from a
     // device table that the replay writes first (one graph per window, no cuts); same kernels and order as qsa_layer.
     // Maps [0, 12) = the window's QSA layers, [12, 12 + 7) = the draft chain's steps.
-    static constexpr std::uint32_t kQsaMaps = 12U + kMaxStepRows;
+    static constexpr std::uint32_t kQsaMaps = kQsaLayers + kMaxStepRows;
     qsa::ReplaySegmentMap* qsa_maps = nullptr;           // device [kQsaMaps]
     qsa::ReplaySegmentMap* qsa_maps_pinned = nullptr;    // host source of the captured copy
     bool qsa_graph = true;
@@ -547,17 +613,17 @@ struct Prefill::Impl : BlockFields {
     pm::MtpWeights mtp_weights() const {
         pm::MtpWeights mwts{};
         mwts.token_embd = w.get("token_embd.weight");
-        mwts.vocab = 248320;
-        mwts.enorm = static_cast<const float*>(mw.get("blk.48.nextn.enorm.weight"));
-        mwts.hnorm = static_cast<const float*>(mw.get("blk.48.nextn.hnorm.weight"));
+        mwts.vocab = kVocab;
+        mwts.enorm = static_cast<const float*>(mw.get(mtp_name("nextn.enorm.weight")));
+        mwts.hnorm = static_cast<const float*>(mw.get(mtp_name("nextn.hnorm.weight")));
         mwts.eh_q4 = mtp_eh_q4;
-        mwts.hc_norm = static_cast<const float*>(mw.get("blk.48.hc_attn_norm.weight"));
-        mwts.hc_down = mw.get("blk.48.hc_attn_down.weight");
-        mwts.hc_up = mw.get("blk.48.hc_attn_up.weight");
-        mwts.index_k = static_cast<const std::uint16_t*>(mw.get("blk.48.indexer.k_proj.weight"));
-        mwts.k = mw.get("blk.48.attn_k.weight");
-        mwts.v = mw.get("blk.48.attn_v.weight");
-        mwts.k_norm = static_cast<const float*>(mw.get("blk.48.attn_k_norm.weight"));
+        mwts.hc_norm = static_cast<const float*>(mw.get(mtp_name("hc_attn_norm.weight")));
+        mwts.hc_down = mw.get(mtp_name("hc_attn_down.weight"));
+        mwts.hc_up = mw.get(mtp_name("hc_attn_up.weight"));
+        mwts.index_k = static_cast<const std::uint16_t*>(mw.get(mtp_name("indexer.k_proj.weight")));
+        mwts.k = mw.get(mtp_name("attn_k.weight"));
+        mwts.v = mw.get(mtp_name("attn_v.weight"));
+        mwts.k_norm = static_cast<const float*>(mw.get(mtp_name("attn_k_norm.weight")));
         mwts.rope_cs = reinterpret_cast<const float*>(rope);
         mwts.rope_positions = cfg.max_positions;
         return mwts;
@@ -706,7 +772,7 @@ void Prefill::Impl::upload_model() {
     const auto load_begin = Clock::now();
     for (const auto& part : model_parts(cfg.model_gguf)) {
     auto mark = Clock::now();
-    const auto pinfo = gguf::read_file(part);
+    const auto pinfo = read_gguf_split(part, model_parts(cfg.model_gguf).front());
     refuse_foreign_geometry(pinfo, part);
     std::shared_ptr<const weight::Source> owner;
     auto admission = weight::open_source(part,owner);
@@ -907,6 +973,35 @@ void Prefill::Impl::upload_model() {
 // draft read it; decode windows read the image (qwen_dense OnflyScope in run_block).
 void Prefill::Impl::convert_onfly() {
     namespace a8 = strix::cuda::core::nvfp4_a8;
+    namespace pk = strix::weight::microscaled::nvfp4_a8_pack;
+    // TURBO converted / pack writer (strix/weight/formats/nvfp4_a8_pack.hpp): the same tensors, the same images; the pack is
+    // keyed by the source tensor's identity read from its part file now.
+    const bool use_pack = !cfg.turbo_pack.empty(), save_pack = !cfg.turbo_save_pack.empty();
+    if (use_pack && save_pack) throw std::invalid_argument("--turbo-save-pack writes the images of an onfly load, not of a pack");
+    if (save_pack && !cfg.turbo_onfly_nvfp4)
+        throw std::invalid_argument("--turbo-save-pack needs --profile turbo --turbo-weights onfly (the images it writes)");
+    std::vector<std::string> parts;
+    std::map<std::string, std::pair<std::string, gguf::TensorInfo>> part_of;
+    std::optional<pk::Index> pack_index;
+    std::ifstream pack_in;
+    std::vector<pk::HostImage> saved;
+    if (use_pack || save_pack) {
+        parts = model_parts(cfg.model_gguf);
+        for (const auto& p : parts)
+            for (const auto& t : read_gguf_split(p, parts.front()).tensors) part_of.emplace(t.name, std::make_pair(p, t));
+        if (use_pack) {
+            pack_index = pk::read_index(cfg.turbo_pack);
+            pack_in.open(cfg.turbo_pack, std::ios::binary);
+            if (!pack_in) throw std::runtime_error("cannot open " + cfg.turbo_pack);
+        }
+    }
+    const auto source_of = [&](const std::string& name) {
+        const auto it = part_of.find(name);
+        if (it == part_of.end()) throw std::runtime_error("turbo pack: " + name + " not found in the model parts");
+        std::ifstream in(it->second.first, std::ios::binary);
+        if (!in) throw std::runtime_error("cannot open " + it->second.first);
+        return pk::source_of(in, it->second.second);
+    };
     constexpr LayerTensor kRoles[] = {k_attn_qkv_weight, k_attn_gate_weight, k_ssm_out_weight, k_attn_q_weight,
                                       k_attn_k_weight, k_attn_v_weight, k_attn_output_weight, k_ffn_gate_shexp_weight,
                                       k_ffn_up_shexp_weight, k_ffn_down_shexp_weight};
@@ -938,7 +1033,30 @@ void Prefill::Impl::convert_onfly() {
                 dev_alloc<std::uint8_t>(std::uint64_t{n} * (k / 16U), "turbo onfly scales"));
             image.codes = codes.get();
             image.scales = scales.get();
-            ck(a8::convert_q8_0(q8, n, k, image, scratch.get(), stream), "turbo onfly convert");
+            if (use_pack) {
+                const pk::Entry& e = pk::require(*pack_index, source_of(name));
+                std::vector<std::uint8_t> hc(std::size_t{n} * (k / 2U)), hs(std::size_t{n} * (k / 16U));
+                pk::read_image(pack_in, e, hc.data(), hs.data());
+                ck(cudaMemcpyAsync(image.codes, hc.data(), hc.size(), cudaMemcpyHostToDevice, stream), "turbo pack codes");
+                ck(cudaMemcpyAsync(image.scales, hs.data(), hs.size(), cudaMemcpyHostToDevice, stream), "turbo pack scales");
+                ck(cudaStreamSynchronize(stream), "turbo pack upload");
+                image.n = n;
+                image.k = k;
+                image.tensor_scale = e.tensor_scale;
+            } else {
+                ck(a8::convert_q8_0(q8, n, k, image, scratch.get(), stream), "turbo onfly convert");
+                if (save_pack) {
+                    pk::HostImage h;
+                    h.source = source_of(name);
+                    h.tensor_scale = image.tensor_scale;
+                    h.codes.resize(std::size_t{n} * (k / 2U));
+                    h.scales.resize(std::size_t{n} * (k / 16U));
+                    ck(cudaMemcpyAsync(h.codes.data(), image.codes, h.codes.size(), cudaMemcpyDeviceToHost, stream), "turbo save codes");
+                    ck(cudaMemcpyAsync(h.scales.data(), image.scales, h.scales.size(), cudaMemcpyDeviceToHost, stream), "turbo save scales");
+                    ck(cudaStreamSynchronize(stream), "turbo save download");
+                    saved.push_back(std::move(h));
+                }
+            }
             onfly_allocations.emplace_back(std::move(codes));
             onfly_allocations.emplace_back(std::move(scales));
             dn::OnflyImage reg;
@@ -955,6 +1073,11 @@ void Prefill::Impl::convert_onfly() {
         }
     }
     ck(cudaStreamSynchronize(stream), "turbo onfly");
+    if (save_pack) {
+        const auto bytes = pk::write(cfg.turbo_save_pack, parts.front(), gguf::read_file(parts.front()), saved);
+        std::fprintf(stderr, "turbo pack written: %s (%zu nvfp4-a8 images, %llu bytes, arithmetic %s)\n",
+                     cfg.turbo_save_pack.c_str(), saved.size(), static_cast<unsigned long long>(bytes), a8::kArithmeticId);
+    }
     onfly_seconds = std::chrono::duration<double>(Clock::now() - t0).count();
     if (cfg.turbo_onfly_nvfp4 && onfly_tensors == 0) throw std::runtime_error("--turbo-weights onfly: no Q8_0 dense tensor to convert in this pack");
 }
@@ -988,13 +1111,14 @@ void Prefill::Impl::upload_ple() {
 
 void Prefill::Impl::upload_mtp() {
     if (cfg.mtp_sidecar_gguf.empty()) return;
-    const auto sinfo = gguf::read_file(cfg.mtp_sidecar_gguf);
+    const auto sinfo = read_gguf_split(cfg.mtp_sidecar_gguf, cfg.mtp_sidecar_gguf);
     std::FILE* f = std::fopen(cfg.mtp_sidecar_gguf.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + cfg.mtp_sidecar_gguf);
-    const char* wanted[] = {"blk.48.nextn.enorm.weight", "blk.48.nextn.hnorm.weight", "blk.48.nextn.eh_proj.weight",
-                            "blk.48.hc_attn_norm.weight", "blk.48.hc_attn_down.weight", "blk.48.hc_attn_up.weight",
-                            "blk.48.indexer.k_proj.weight", "blk.48.attn_k.weight", "blk.48.attn_v.weight",
-                            "blk.48.attn_k_norm.weight"};
+    const std::string wanted[] = {mtp_name("nextn.enorm.weight"), mtp_name("nextn.hnorm.weight"),
+                                  mtp_name("nextn.eh_proj.weight"), mtp_name("hc_attn_norm.weight"),
+                                  mtp_name("hc_attn_down.weight"), mtp_name("hc_attn_up.weight"),
+                                  mtp_name("indexer.k_proj.weight"), mtp_name("attn_k.weight"),
+                                  mtp_name("attn_v.weight"), mtp_name("attn_k_norm.weight")};
     std::vector<std::string> names(std::begin(wanted), std::end(wanted));
     if (cfg.decode) {  // the whole MTP layer for the draft chain
         names.clear();
@@ -1015,7 +1139,7 @@ void Prefill::Impl::upload_mtp() {
     std::fclose(f);
     const std::uint64_t eh_blocks = std::uint64_t{kHidden} * 2 * kHidden / 32;  // [2560][5120]
     mtp_eh_q4 = dev_alloc<std::uint8_t>(eh_blocks * 18, "mtp eh q4");
-    pm::launch_mtp_q8_to_q4(mw.get("blk.48.nextn.eh_proj.weight"), eh_blocks, mtp_eh_q4, stream);
+    pm::launch_mtp_q8_to_q4(mw.get(mtp_name("nextn.eh_proj.weight")), eh_blocks, mtp_eh_q4, stream);
     ck(cudaStreamSynchronize(stream), "mtp q4");
     mtp = true;
 }
@@ -1029,13 +1153,13 @@ void Prefill::Impl::upload_draft() {
         hc::hc_pack(mw.get(down), mw.get(up), packed, stream);
         return packed;
     };
-    mtp_hc_attn = pack("blk.48.hc_attn_down.weight", "blk.48.hc_attn_up.weight");
-    mtp_hc_ffn = pack("blk.48.hc_ffn_down.weight", "blk.48.hc_ffn_up.weight");
-    mtp_hc_head = pack("blk.48.nextn.hc_head_down.weight", "blk.48.nextn.hc_head_up.weight");
-    mtp_attn_inject = dev_alloc<float>(4 * kWide, "mtp attn inject");
-    mtp_ffn_inject = dev_alloc<float>(4 * kWide, "mtp ffn inject");
-    md::q8_to_f32(mw.get("blk.48.hc_attn_inject.weight"), 4 * kWide, mtp_attn_inject, stream);
-    md::q8_to_f32(mw.get("blk.48.hc_ffn_inject.weight"), 4 * kWide, mtp_ffn_inject, stream);
+    mtp_hc_attn = pack(mtp_name("hc_attn_down.weight"), mtp_name("hc_attn_up.weight"));
+    mtp_hc_ffn = pack(mtp_name("hc_ffn_down.weight"), mtp_name("hc_ffn_up.weight"));
+    mtp_hc_head = pack(mtp_name("nextn.hc_head_down.weight"), mtp_name("nextn.hc_head_up.weight"));
+    mtp_attn_inject = dev_alloc<float>(hc::kStreams * kWide, "mtp attn inject");
+    mtp_ffn_inject = dev_alloc<float>(hc::kStreams * kWide, "mtp ffn inject");
+    md::q8_to_f32(mw.get(mtp_name("hc_attn_inject.weight")), hc::kStreams * kWide, mtp_attn_inject, stream);
+    md::q8_to_f32(mw.get(mtp_name("hc_ffn_inject.weight")), hc::kStreams * kWide, mtp_ffn_inject, stream);
     // draft vocabulary: the listed ids (little-endian uint32), else the whole vocabulary
     std::vector<std::uint32_t> ids;
     if (!cfg.draft_vocab.empty()) {
@@ -1055,7 +1179,7 @@ void Prefill::Impl::upload_draft() {
     draft_head = dev_alloc<std::uint8_t>(ids.size() * kRowBytes, "draft head");
     md::gather_rows(w.get("output.weight"), kRowBytes, draft_ids, draft_vocab, draft_head, stream);
     draft_logits = dev_alloc<float>(ids.size(), "draft logits");
-    draft_scratch = dev_alloc<float>(10 * 640, "draft moe scratch");
+    draft_scratch = dev_alloc<float>(kTopK * kFfn, "draft moe scratch");
     draft_wide = dev_alloc<std::uint16_t>(3 * kWide, "draft wide");
     draft_token = dev_alloc<std::uint32_t>(1, "draft token");
     draft_sel = dev_alloc<std::uint32_t>(2 * kMaxStepRows, "draft selections");
@@ -1087,8 +1211,8 @@ void Prefill::Impl::allocate_block(std::uint32_t rows, std::uint32_t qsa_chunk, 
     step_out = dev_zero<std::uint16_t>(R * kHidden, "step out");
     injection = dev_zero<float>(R * 4, "injection");
     normalized = dev_zero<float>(R * hc::kNormalizedPitch, "hc normalized");
-    codes = dev_zero<std::int8_t>(R * 6144, "a8 codes");
-    deltas = dev_zero<float>(R * (6144 / 32), "a8 deltas");
+    codes = dev_zero<std::int8_t>(R * kA8Width, "a8 codes");
+    deltas = dev_zero<float>(R * (kA8Width / 32), "a8 deltas");
     gdn_rows = dev_zero<float>(R * gdn_stride, "gdn rows");
     tiered::require_budget(std::max(gdn::core_scratch_bytes(cap), gdn::multi_scratch_bytes()), "gdn scratch");
     strix::cuda::require_vram(std::max(gdn::core_scratch_bytes(cap), gdn::multi_scratch_bytes()), "gdn scratch");
@@ -1107,22 +1231,22 @@ void Prefill::Impl::allocate_block(std::uint32_t rows, std::uint32_t qsa_chunk, 
     shared_out = dev_zero<std::uint16_t>(R * kHidden, "shared out");
     routed_out = dev_zero<std::uint16_t>(R * kHidden, "routed out");
     combined = dev_zero<std::uint16_t>(R * kHidden, "combined");
-    shared_ws = dev_zero<float>(R * 1280, "shared workspace");
+    shared_ws = dev_zero<float>(R * 2U * kSharedFfn, "shared workspace");
     moe_codes = dev_zero<std::int8_t>(R * kHidden, "moe codes");
     moe_deltas = dev_zero<float>(R * (kHidden / 32), "moe deltas");
     moe_sums = dev_zero<std::int32_t>(R * (kHidden / 32), "moe sums");
     moe_status = dev_zero<std::uint32_t>(R * 4, "moe status");
     moe_acc = dev_zero<float>(R * kHidden, "moe accumulation");
-    moe_dcodes = dev_zero<std::int8_t>(R * kTopK * 640, "moe down codes");
-    moe_ddeltas = dev_zero<float>(R * kTopK * 640 / 32, "moe down deltas");
-    moe_dsums = dev_zero<std::int32_t>(R * kTopK * 640 / 32, "moe down sums");
+    moe_dcodes = dev_zero<std::int8_t>(R * kTopK * kFfn, "moe down codes");
+    moe_ddeltas = dev_zero<float>(R * kTopK * kFfn / 32, "moe down deltas");
+    moe_dsums = dev_zero<std::int32_t>(R * kTopK * kFfn / 32, "moe down sums");
     if (route_policy.enabled) {
         const auto storage = qwen_route::layout(cap, true);
         moe_raw = reinterpret_cast<float*>(dev_zero<std::uint16_t>(storage.bytes / 2U, "moe BF16 raw dots"));
     } else {
     moe_raw = dev_zero<float>(R * kTopK * kHidden, "moe raw dots");
     }
-    if (native_experts) moe_inter = dev_zero<float>(R * kTopK * 2 * 640, "moe native h");
+    if (native_experts) moe_inter = dev_zero<float>(R * kTopK * 2 * kFfn, "moe native h");
     const auto sz = moe::csr_sizes(cap);
     csr.summary = dev_zero<std::uint32_t>(32, "csr");
     csr.offsets = dev_zero<std::uint32_t>(kExperts + 1, "csr");
@@ -1199,7 +1323,7 @@ void Prefill::Impl::allocate_fitted_block() {
 }
 
 void Prefill::Impl::allocate() {
-    gdn_stride = 10240 + 6144 + 48 + 48 + 6144;
+    gdn_stride = kGdnStride;
     const auto rows = round_up(*std::max_element(cfg.block_schedule.begin(), cfg.block_schedule.end()), 16U);
     if (!cfg.block_fit) {  // fit: block and tier routes after session 0 (allocate_fitted_block)
         allocate_block(rows, std::min<std::uint32_t>(rows, 1024U), true);
@@ -1223,26 +1347,26 @@ void Prefill::Impl::allocate() {
         ck(cudaMallocHost(&qsa_maps_pinned, kQsaMaps * sizeof(qsa::ReplaySegmentMap)), "pinned qsa segment maps");
         for (std::uint32_t i = 0; i < kQsaMaps; ++i) qsa_maps_pinned[i] = qsa::ReplaySegmentMap{};
         ck(cudaMallocHost(&moe_sticky_pinned, (1 + kMaxWindowRows) * 4), "pinned moe sticky");
-        win_rows = dev_zero<float>(std::uint64_t{36} * kMaxWindowRows * gdn_stride, "window gdn rows");
-        win_raw = dev_zero<float>(std::uint64_t{36} * kMaxWindowRows * gdn::kConvWidth, "window conv inputs");
+        win_rows = dev_zero<float>(std::uint64_t{kGdnLayers} * kMaxWindowRows * gdn_stride, "window gdn rows");
+        win_raw = dev_zero<float>(std::uint64_t{kGdnLayers} * kMaxWindowRows * gdn::kConvWidth, "window conv inputs");
     }
     // host staging: every row component's rows plus the fixed blob
     const std::uint64_t P = cfg.max_positions;
-    host_bytes = P * (12ULL * 2048 + 12ULL * 256 + 2048 + 256) + state_bytes(36) + 36 * gdn::kConvStateHalfs * 2 +
-                 10240ULL * 9 * 2 + 16 + kWide * 2;
+    host_bytes = P * (kQsaLayers * kKvRowBytes + kQsaLayers * kIndexRowBytes + kKvRowBytes + kIndexRowBytes) +
+                 state_bytes(kGdnLayers) + kGdnLayers * kGdnConvLayerBytes + kPleConvBytes + 16 + kWide * 2;
     if (cfg.export_state) ck(cudaMallocHost(&host, host_bytes), "pinned export staging");  // device-only runs need none
 }
 
 // Device bytes of a session's position buffers at `positions` (alloc_rows allocates exactly these): per QSA ordinal KV
 // P*1024 BF16, raw index P*128 BF16, pooled keys ceil(P/4)*128 F32; with MTP the same three over the predictor cache.
 std::uint64_t Prefill::Impl::rows_bytes_at(std::uint64_t P) const {
-    const std::uint64_t one = P * 1024 * 2 + P * 128 * 2 + (P + 3) / 4 * 128 * 4;
-    return 12U * one + (mtp ? one : 0U);
+    const std::uint64_t one = P * kKvRowBytes + P * kIndexRowBytes + (P + qsa::kRatio - 1U) / qsa::kRatio * qsa::kIndexDim * 4;
+    return kQsaLayers * one + (mtp ? one : 0U);
 }
 
 std::uint64_t Prefill::Impl::fixed_session_bytes() const {
-    std::uint64_t b = state_bytes(36) + 36ULL * gdn::kConvStateHalfs * 2 + 10240ULL * 9 * 2;
-    if (cfg.decode) b += state_bytes(36) + 36ULL * gdn::kConvStateHalfs * 2 + 10240ULL * 9 * 2;
+    std::uint64_t b = state_bytes(kGdnLayers) + kGdnLayers * kGdnConvLayerBytes + kPleConvBytes;
+    if (cfg.decode) b += state_bytes(kGdnLayers) + kGdnLayers * kGdnConvLayerBytes + kPleConvBytes;
     if (mtp && cfg.decode) b += kWide * 2;
     return b;
 }
@@ -1268,15 +1392,15 @@ void Prefill::Impl::alloc_rows(SessionState& s, std::uint64_t P) {
     s.raw_index.clear();
     s.pooled.clear();
     try {
-        for (std::uint32_t o = 0; o < 12; ++o) {
-            s.kv.push_back(static_cast<std::uint16_t*>(alloc(P * 1024 * 2, "kv")));
-            s.raw_index.push_back(static_cast<std::uint16_t*>(alloc(P * 128 * 2, "raw index")));
-            s.pooled.push_back(static_cast<float*>(alloc((P + 3) / 4 * 128 * 4, "pooled index keys")));
+        for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+            s.kv.push_back(static_cast<std::uint16_t*>(alloc(P * kKvRowBytes, "kv")));
+            s.raw_index.push_back(static_cast<std::uint16_t*>(alloc(P * kIndexRowBytes, "raw index")));
+            s.pooled.push_back(static_cast<float*>(alloc((P + qsa::kRatio - 1U) / qsa::kRatio * qsa::kIndexDim * 4, "pooled index keys")));
         }
         if (mtp) {
-            s.mtp_kv = static_cast<std::uint16_t*>(alloc(P * 1024 * 2, "mtp kv"));
-            s.mtp_pooled = static_cast<float*>(alloc((P + 3) / 4 * 128 * 4, "mtp pooled keys"));
-            s.mtp_index = static_cast<std::uint16_t*>(alloc(P * 128 * 2, "mtp index"));
+            s.mtp_kv = static_cast<std::uint16_t*>(alloc(P * kKvRowBytes, "mtp kv"));
+            s.mtp_pooled = static_cast<float*>(alloc((P + qsa::kRatio - 1U) / qsa::kRatio * qsa::kIndexDim * 4, "mtp pooled keys"));
+            s.mtp_index = static_cast<std::uint16_t*>(alloc(P * kIndexRowBytes, "mtp index"));
         }
     } catch (...) {
         for (void* p : s.row_allocations) cudaFree(p);
@@ -1309,14 +1433,14 @@ SessionState& Prefill::Impl::new_session(std::uint64_t P) {
     };
     try {
         alloc_rows(*s, P);
-        s->gdn_state = static_cast<float*>(alloc(state_bytes(36), "gdn state"));
+        s->gdn_state = static_cast<float*>(alloc(state_bytes(kGdnLayers), "gdn state"));
         s->gdn_base = s->gdn_state;  // graph key parity: which of the two buffers is current
-        s->gdn_conv = static_cast<std::uint16_t*>(alloc(36 * gdn::kConvStateHalfs * 2, "gdn conv"));
-        s->ple_conv = static_cast<std::uint16_t*>(alloc(10240 * 9 * 2, "ple conv"));
+        s->gdn_conv = static_cast<std::uint16_t*>(alloc(kGdnLayers * kGdnConvLayerBytes, "gdn conv"));
+        s->ple_conv = static_cast<std::uint16_t*>(alloc(kPleConvBytes, "ple conv"));
         if (cfg.decode) {
-            s->gdn_other = static_cast<float*>(alloc(state_bytes(36), "gdn state window"));
-            s->conv_before = static_cast<std::uint16_t*>(alloc(36 * gdn::kConvStateHalfs * 2, "conv before"));
-            s->ple_before = static_cast<std::uint16_t*>(alloc(10240 * 9 * 2, "ple conv before"));
+            s->gdn_other = static_cast<float*>(alloc(state_bytes(kGdnLayers), "gdn state window"));
+            s->conv_before = static_cast<std::uint16_t*>(alloc(kGdnLayers * kGdnConvLayerBytes, "conv before"));
+            s->ple_before = static_cast<std::uint16_t*>(alloc(kPleConvBytes, "ple conv before"));
         }
         if (mtp && cfg.decode) s->held = static_cast<std::uint16_t*>(alloc(kWide * 2, "held row"));
     } catch (...) {
@@ -1377,7 +1501,7 @@ ResidencyPlan plan_residency(const Config& config) {
     m.expert_bytes.assign(kLayers, 0);
     std::vector<unsigned> expert_kinds(kLayers, 0);
     for (const auto& part : model_parts(config.model_gguf)) {
-        for (const auto& t : gguf::read_file(part).tensors) {
+        for (const auto& t : read_gguf_split(part, model_parts(config.model_gguf).front()).tensors) {
             if (t.name.rfind("per_layer_token_embd", 0) == 0) { m.host_tables += t.byte_size; continue; }
             if (t.name == "output.weight" && !config.decode) continue;
             if (t.name.find("_exps.") != std::string::npos) {
@@ -1389,7 +1513,7 @@ ResidencyPlan plan_residency(const Config& config) {
                             : t.name.find("ffn_down_exps") != std::string::npos ? 2U : 3U;
                         if (kind == 3U || (expert_kinds[layer] & (1U << kind)))
                             throw std::invalid_argument("residency: unknown or duplicate expert tensor");
-                        validate_qwen_expert(t, kind, kHidden, 640U, kExperts);
+                        validate_qwen_expert(t, kind, kHidden, kFfn, kExperts);
                         expert_kinds[layer] |= 1U << kind;
                         m.expert_bytes[layer] += t.byte_size / kExperts;
                     }
@@ -1413,11 +1537,11 @@ ResidencyPlan plan_residency(const Config& config) {
     r.card = {total_bytes, free_bytes};
     r.host = {host_available_bytes(), r.options.cold_storage_budget};
     auto& s = r.session;
-    s.per_position = (12ULL + (mtp ? 1ULL : 0ULL)) * (2048 + 256);
-    s.per_group = (12ULL + (mtp ? 1ULL : 0ULL)) * 128 * 4;
+    s.per_position = (kQsaLayers + (mtp ? 1ULL : 0ULL)) * (kKvRowBytes + kIndexRowBytes);
+    s.per_group = (kQsaLayers + (mtp ? 1ULL : 0ULL)) * qsa::kIndexDim * 4;
     s.group_size = 4;
     s.fixed = (config.decode ? 2ULL : 1ULL) *
-        (36ULL * gdn::kMatrixFloats * sizeof(float) + 36ULL * gdn::kConvStateHalfs * 2 + 10240ULL * 9 * 2);
+        (kGdnLayers * gdn::kMatrixFloats * sizeof(float) + kGdnLayers * kGdnConvLayerBytes + kPleConvBytes);
     if (mtp && config.decode) s.fixed += kWide * 2;
     s.margin = 512ULL << 20;
     s.sessions = 1;
@@ -1434,8 +1558,8 @@ ResidencyPlan plan_residency(const Config& config) {
     const rb::HybridBudgetRule draft_rule{std::uint64_t{data::drop_draft_below_mib} << 20U,
                                           data::veto_slot_loss_permille};
     const auto without_draft = [&](rb::SessionBytes session) {
-        session.per_position -= 2048 + 256;
-        session.per_group -= 128 * 4;
+        session.per_position -= kKvRowBytes + kIndexRowBytes;
+        session.per_group -= qsa::kIndexDim * 4;
         if (config.decode) session.fixed -= kWide * 2;
         return session;
     };
@@ -1470,6 +1594,21 @@ ResidencyPlan plan_residency(const Config& config) {
 
 Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     auto& m = *impl_;
+#if STRIX_QWEN_EXP_SHAPE != 0
+    {   // A described shape's build (cmake STRIX_QWEN_CUDA_SHAPES): opt-in admission + one startup receipt line.
+        namespace qx = ::strix::cuda::qwen_exp;
+        if (!::strix::described_model_admitted(qx::kShape.name, ::strix::envcfg::lookup_unrecorded(::strix::kDescribedModelsSwitch)))
+            throw std::runtime_error("CUDA Qwen exp build " + std::string(qx::kShape.name) +
+                " is unqualified: opt in with " + ::strix::kDescribedModelsSwitch + "=" + std::string(qx::kShape.name));
+        std::fprintf(stderr, "qwen cuda shape: %.*s arch %.*s hidden %u layers %u (gdn %u qsa %u) heads %u/%u gdn v %u "
+            "hc rank %u experts %u top-%u ffn %u shared %u ple %ux%u base %llu\n",
+            static_cast<int>(qx::kShape.name.size()), qx::kShape.name.data(), static_cast<int>(qx::kShape.architecture.size()),
+            qx::kShape.architecture.data(), qx::kShape.hidden, qx::kShape.layers, qx::kShape.gdn_layers(),
+            qx::kShape.qsa_layers(), qx::kShape.qsa_heads, qx::kShape.qsa_kv_heads, qx::kShape.gdn_value_heads,
+            qx::kShape.hc_rank, qx::kShape.experts, qx::kShape.top_k, qx::kShape.ffn, qx::kShape.shared_ffn,
+            qx::kShape.ple_heads, qx::kShape.ple_head_dim(), static_cast<unsigned long long>(qx::kShape.ple_hash_base));
+    }
+#endif
     m.cfg = qwen_options::resolve_route(config);
     if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
         throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
@@ -1530,7 +1669,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
         in.tables_dir = m.cfg.tables_dir;
         in.decision = m.plan.decision;
         in.model = m.plan.model;
-        in.layout = {kHidden, 640U, kTopK, kExperts, kTierRows};
+        in.layout = {kHidden, kFfn, kTopK, kExperts, kTierRows};
         m.tier = std::make_unique<QwenTier>(std::move(in));
     }
     // Priorities change only which ready blocks the GPU schedules first, never what a kernel computes: the engine and
@@ -1657,7 +1796,8 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     }
     if (config.turbo_onfly_nvfp4) {
         m.describe.pop_back();
-        m.describe += ",\"turbo_weights\":\"onfly-nvfp4-rtn-g16\",\"turbo_arithmetic\":\"" +
+        m.describe += std::string(",\"turbo_weights\":\"") +
+            (config.turbo_pack.empty() ? "onfly-nvfp4-rtn-g16" : "converted-nvfp4") + "\",\"turbo_arithmetic\":\"" +
             std::string(strix::cuda::core::nvfp4_a8::kArithmeticId) + "\",\"turbo_tensors\":" +
             std::to_string(m.onfly_tensors) + ",\"turbo_source_bytes\":" + std::to_string(m.onfly_source_bytes) +
             ",\"turbo_image_bytes\":" + std::to_string(m.onfly_image_bytes) + ",\"turbo_convert_s\":" +
@@ -1817,13 +1957,13 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             // gated delta net: qkv||z (A8), core, ssm_out (A8)
             const auto o = gdn_ordinal(l);
             float* base = window ? win_rows + std::uint64_t{o} * kMaxWindowRows * gdn_stride : gdn_rows;
-            const gdn::Rows gr{base, base + 10240, base + 16384, base + 16432, base + 16480, gdn_stride};
+            const gdn::Rows gr{base, base + kGdnOffZ, base + kGdnOffBeta, base + kGdnOffGate, base + kGdnOffCore, gdn_stride};
             dn::Site in;
             in.store = dn::Store::f32_round_bf16;
             in.width = kHidden;
             in.segments = 2;
-            in.segment[0] = {lw[l].p[k_attn_qkv_weight], 10240, gr.qkv, gdn_stride};
-            in.segment[1] = {lw[l].p[k_attn_gate_weight], 6144, gr.z, gdn_stride};
+            in.segment[0] = {lw[l].p[k_attn_qkv_weight], gdn::kConvWidth, gr.qkv, gdn_stride};
+            in.segment[1] = {lw[l].p[k_attn_gate_weight], gdn::kValueWidth, gr.z, gdn_stride};
             nv.push("dense_qkv");
             ck(dn::quantize_project(stream, in, pad, dn::Input::bf16, hidden, kHidden, codes, deltas, cap), "gdn in");
             nv.pop();
@@ -1858,7 +1998,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
                 const std::uint64_t off = seg[i].offset;
                 SessionState& ss = *seg[i].s;
                 float* sb = base + off * gdn_stride;
-                const gdn::Rows grs{sb, sb + 10240, sb + 16384, sb + 16432, sb + 16480, gdn_stride};
+                const gdn::Rows grs{sb, sb + kGdnOffZ, sb + kGdnOffBeta, sb + kGdnOffGate, sb + kGdnOffCore, gdn_stride};
                 if (window && uses_gdn_replay(seg, count)) {
                     // The prologue stages the slot directory and saves the taps.
                     // Both graph and eager launches resolve the same four images.
@@ -1893,7 +2033,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             nv.push("dense_out");
             dn::Site out;
             out.store = dn::Store::bf16;
-            out.width = 6144;
+            out.width = gdn::kValueWidth;
             out.segments = 1;
             out.segment[0] = {lw[l].p[k_ssm_out_weight], kHidden, step_out, kHidden};
             ck(dn::quantize_project(stream, out, pad, dn::Input::f32, gr.core, gdn_stride, codes, deltas, cap), "gdn out");
@@ -1947,7 +2087,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             ck(cudaStreamWaitEvent(side_stream, side_fork, 0), "side wait");
         }
         nv.push("moe_shared");
-        ck(dn::shared_expert(side ? side_stream : stream, pad, sw, hidden, kHidden, shared_ws, 1280, shared_out, kHidden, codes, deltas,
+        ck(dn::shared_expert(side ? side_stream : stream, pad, sw, hidden, kHidden, shared_ws, 2U * kSharedFfn, shared_out, kHidden, codes, deltas,
                              cap, tables), "shared expert");
         nv.pop();
         if (side) ck(cudaEventRecord(side_join, side_stream), "side join");
@@ -1959,11 +2099,11 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         mr.deltas = {moe_deltas, kHidden / 32 * 4};
         mr.sums = {moe_sums, kHidden / 32 * 4};
         mr.status = {moe_status, 16};
-        mr.intermediates = {moe_inter, kTopK * 2 * 640 * 4};
+        mr.intermediates = {moe_inter, kTopK * 2 * kFfn * 4};
         mr.accumulation = {moe_acc, kHidden * 4};
-        mr.down_codes = {moe_dcodes, kTopK * 640};
-        mr.down_deltas = {moe_ddeltas, kTopK * 640 / 32 * 4};
-        mr.down_sums = {moe_dsums, kTopK * 640 / 32 * 4};
+        mr.down_codes = {moe_dcodes, kTopK * kFfn};
+        mr.down_deltas = {moe_ddeltas, kTopK * kFfn / 32 * 4};
+        mr.down_sums = {moe_dsums, kTopK * kFfn / 32 * 4};
         mr.route_bf16 = route_policy.enabled;
         mr.rawdot_capacity = route_policy.enabled ? qwen_route::layout(cap, true).bytes : 0U;
         mr.rawdots = {moe_raw, qwen_route::row_bytes(route_policy.enabled)};
@@ -2090,7 +2230,7 @@ void Prefill::Impl::qsa_layer_dev(std::uint32_t l, const Segment* seg, std::uint
 }
 
 void Prefill::Impl::qsa_replay_maps(const Segment* seg, std::uint32_t count) {
-    for (std::uint32_t o = 0; o < 12U; ++o) {
+    for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
         qsa::SegmentState st[kMaxStepRows];
         for (std::uint32_t i = 0; i < count; ++i) {
             SessionState& ss = *seg[i].s;
@@ -2148,15 +2288,15 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
     m.executed_forms = {};
     m.executed_moe_route_bf16 = false;
     // fresh state
-    for (std::uint32_t o = 0; o < 12; ++o) {
-        ck(cudaMemsetAsync(S.kv[o], 0, position * 2048, m.stream), "kv clear");
-        ck(cudaMemsetAsync(S.raw_index[o], 0, position * 256, m.stream), "index clear");
+    for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+        ck(cudaMemsetAsync(S.kv[o], 0, position * kKvRowBytes, m.stream), "kv clear");
+        ck(cudaMemsetAsync(S.raw_index[o], 0, position * kIndexRowBytes, m.stream), "index clear");
     }
-    ck(cudaMemsetAsync(S.gdn_state, 0, m.state_bytes(36), m.stream), "gdn clear");
+    ck(cudaMemsetAsync(S.gdn_state, 0, m.state_bytes(kGdnLayers), m.stream), "gdn clear");
     for (auto& v : S.pooled_valid) v = 0;
     S.mtp_pooled_valid = 0;
-    ck(cudaMemsetAsync(S.gdn_conv, 0, 36 * gdn::kConvStateHalfs * 2, m.stream), "conv clear");
-    ck(cudaMemsetAsync(S.ple_conv, 0, 10240 * 9 * 2, m.stream), "ple conv clear");
+    ck(cudaMemsetAsync(S.gdn_conv, 0, kGdnLayers * kGdnConvLayerBytes, m.stream), "conv clear");
+    ck(cudaMemsetAsync(S.ple_conv, 0, kPleConvBytes, m.stream), "ple conv clear");
     // release per layer only when the state leaves the device at all
     const bool by_layer = m.cfg.release_by_layer && m.cfg.export_state;
     std::uint64_t p0 = 0;
@@ -2177,8 +2317,8 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
             mark_stream(m.stream, "compute_end", k, {}, p0, rows, 0);
             if (m.mtp && p0+rows == position) {
                 const auto pairs = position-1-p0;
-                const auto row_bytes = by_layer ? 0 : std::uint64_t{rows}*27648;
-                const auto held_id = static_cast<std::uint64_t>(out-m.host)+row_bytes+pairs*2304+1;
+                const auto row_bytes = by_layer ? 0 : std::uint64_t{rows}*(kQsaLayers * (kKvRowBytes + kIndexRowBytes));
+                const auto held_id = static_cast<std::uint64_t>(out-m.host)+row_bytes+pairs*(kKvRowBytes + kIndexRowBytes)+1;
                 mark_stream(m.stream, "gpu_ready", held_id, "mtp.held", 0, 0, kWide*2);
             }
         };
@@ -2200,15 +2340,15 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
                 if (is_qsa(l)) {
                     const auto o = qsa_ordinal(l);
                     const auto layer = std::to_string(l);
-                    copy("kv.L" + layer, false, p0, rows, S.kv[o] + p0 * 1024, std::uint64_t{rows} * 2048);
-                    copy("index.L" + layer, false, p0, rows, S.raw_index[o] + p0 * 128, std::uint64_t{rows} * 256);
+                    copy("kv.L" + layer, false, p0, rows, S.kv[o] + p0 * kKvRowHalfs, std::uint64_t{rows} * kKvRowBytes);
+                    copy("index.L" + layer, false, p0, rows, S.raw_index[o] + p0 * kIndexRowHalfs, std::uint64_t{rows} * kIndexRowBytes);
                 } else if (last_block) {
                     const auto g = gdn_ordinal(l);
                     const std::uint64_t mb = m.state_bytes(1), cb = std::uint64_t{gdn::kConvStateHalfs} * 2;
                     copy("recurrent_matrix", true, g * mb, 0, S.gdn_state + std::uint64_t{g} * m.state_layer_floats, mb);
                     copy("gdn_convolution", true, g * cb, 0, S.gdn_conv + std::uint64_t{g} * gdn::kConvStateHalfs, cb);
                 }
-                if (l == 1 && last_block) copy("ple_convolution", true, 0, 0, S.ple_conv, 10240ULL * 9 * 2);
+                if (l == 1 && last_block) copy("ple_convolution", true, 0, 0, S.ple_conv, kPleConvBytes);
                 for (const auto& p : per[l])
                     mark_stream(m.stream, "gpu_ready", static_cast<std::uint64_t>(p.data-m.host)+1,
                         p.name, p.first, p.count, p.bytes);
@@ -2250,29 +2390,29 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         if (m.cfg.export_state) {
         if (trace) {
             auto* dest = out;
-            for (std::uint32_t o = 0; o < 12; ++o) {
+            for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
                 mark_stream(m.stream, "gpu_ready", static_cast<std::uint64_t>(dest-m.host)+1,
-                    "kv.L"+std::to_string(4*o+3), p0, rows, std::uint64_t{rows}*2048);
-                dest += std::uint64_t{rows}*2048;
+                    "kv.L"+std::to_string(kInterval*o+kInterval-1U), p0, rows, std::uint64_t{rows} * kKvRowBytes);
+                dest += std::uint64_t{rows} * kKvRowBytes;
             }
-            for (std::uint32_t o = 0; o < 12; ++o) {
+            for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
                 mark_stream(m.stream, "gpu_ready", static_cast<std::uint64_t>(dest-m.host)+1,
-                    "index.L"+std::to_string(4*o+3), p0, rows, std::uint64_t{rows}*256);
-                dest += std::uint64_t{rows}*256;
+                    "index.L"+std::to_string(kInterval*o+kInterval-1U), p0, rows, std::uint64_t{rows} * kIndexRowBytes);
+                dest += std::uint64_t{rows} * kIndexRowBytes;
             }
         }
-        for (std::uint32_t o = 0; o < 12; ++o) {
-            const auto layer = std::to_string(4 * o + 3);
-            const auto kb = std::uint64_t{rows} * 2048;
-            ck(cudaMemcpyAsync(out, S.kv[o] + p0 * 1024, kb, cudaMemcpyDeviceToHost, m.stream), "kv d2h");
+        for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+            const auto layer = std::to_string(kInterval * o + kInterval - 1U);
+            const auto kb = std::uint64_t{rows} * kKvRowBytes;
+            ck(cudaMemcpyAsync(out, S.kv[o] + p0 * kKvRowHalfs, kb, cudaMemcpyDeviceToHost, m.stream), "kv d2h");
             mark_stream(m.stream, "d2h_done", static_cast<std::uint64_t>(out-m.host)+1, {}, 0, 0, 0);
             pend.push_back({"kv.L" + layer, p0, rows, out, kb});
             out += kb;
         }
-        for (std::uint32_t o = 0; o < 12; ++o) {
-            const auto layer = std::to_string(4 * o + 3);
-            const auto ib = std::uint64_t{rows} * 256;
-            ck(cudaMemcpyAsync(out, S.raw_index[o] + p0 * 128, ib, cudaMemcpyDeviceToHost, m.stream), "index d2h");
+        for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+            const auto layer = std::to_string(kInterval * o + kInterval - 1U);
+            const auto ib = std::uint64_t{rows} * kIndexRowBytes;
+            ck(cudaMemcpyAsync(out, S.raw_index[o] + p0 * kIndexRowHalfs, ib, cudaMemcpyDeviceToHost, m.stream), "index d2h");
             mark_stream(m.stream, "d2h_done", static_cast<std::uint64_t>(out-m.host)+1, {}, 0, 0, 0);
             pend.push_back({"index.L" + layer, p0, rows, out, ib});
             out += ib;
@@ -2292,14 +2432,14 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
                 m.executed_forms.mtp_mma |= m.cfg.forms.mtp_mma;
                 mark_stream(m.stream, "mtp_compute_end", k, {}, p0, n, 0);
                 if (m.cfg.export_state) {
-                const auto kb = std::uint64_t{n} * 2048, ib = std::uint64_t{n} * 256;
+                const auto kb = std::uint64_t{n} * kKvRowBytes, ib = std::uint64_t{n} * kIndexRowBytes;
                 mark_stream(m.stream, "gpu_ready", static_cast<std::uint64_t>(out-m.host)+1, "mtp.kv", p0, n, kb);
                 mark_stream(m.stream, "gpu_ready", static_cast<std::uint64_t>(out-m.host)+kb+1, "mtp.index", p0, n, ib);
-                ck(cudaMemcpyAsync(out, S.mtp_kv + p0 * 1024, kb, cudaMemcpyDeviceToHost, m.stream), "mtp kv d2h");
+                ck(cudaMemcpyAsync(out, S.mtp_kv + p0 * kKvRowHalfs, kb, cudaMemcpyDeviceToHost, m.stream), "mtp kv d2h");
                 mark_stream(m.stream, "d2h_done", static_cast<std::uint64_t>(out-m.host)+1, {}, 0, 0, 0);
                 pend.push_back({"mtp.kv", p0, n, out, kb});
                 out += kb;
-                ck(cudaMemcpyAsync(out, S.mtp_index + p0 * 128, ib, cudaMemcpyDeviceToHost, m.stream), "mtp index d2h");
+                ck(cudaMemcpyAsync(out, S.mtp_index + p0 * kIndexRowHalfs, ib, cudaMemcpyDeviceToHost, m.stream), "mtp index d2h");
                 mark_stream(m.stream, "d2h_done", static_cast<std::uint64_t>(out-m.host)+1, {}, 0, 0, 0);
                 pend.push_back({"mtp.index", p0, n, out, ib});
                 out += ib;
@@ -2347,9 +2487,9 @@ Timing Prefill::run(SessionId session, const std::vector<std::uint32_t>& tokens,
         return timing;
     }
     if (!m.cfg.release_by_layer) {  // else sent per layer with the last block (release_by_layer)
-        fixed("recurrent_matrix", S.gdn_state, m.state_bytes(36));
-        fixed("gdn_convolution", S.gdn_conv, 36 * gdn::kConvStateHalfs * 2);
-        fixed("ple_convolution", S.ple_conv, 10240 * 9 * 2);
+        fixed("recurrent_matrix", S.gdn_state, m.state_bytes(kGdnLayers));
+        fixed("gdn_convolution", S.gdn_conv, kGdnLayers * kGdnConvLayerBytes);
+        fixed("ple_convolution", S.ple_conv, kPleConvBytes);
     }
     fixed("ngram_history", S.ngram, 8, false);
     // the session's position word holds the last processed position (node exports: 63 after 64 rows, 1030 after 1031)
@@ -2383,9 +2523,9 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         // GDN: replay the kept rows from S0 (same ascending-row arithmetic) into the other buffer; conv/PLE histories and
         // the n-gram word from their pre-window values plus the kept rows. QSA rows beyond keep are overwritten later.
         // K9G leaves the same prepared rows and raw captures for this state-only continuation.
-        for (std::uint32_t o = 0; o < 36; ++o) {
+        for (std::uint32_t o = 0; o < kGdnLayers; ++o) {
             float* base = win_rows + (std::uint64_t{o} * kMaxWindowRows + off) * gdn_stride;
-            const gdn::Rows gr{base, base + 10240, base + 16384, base + 16432, base + 16480, gdn_stride};
+            const gdn::Rows gr{base, base + kGdnOffZ, base + kGdnOffBeta, base + kGdnOffGate, base + kGdnOffCore, gdn_stride};
             gdn::launch_commit_replay(gr, keep, s.gdn_state + o * state_layer_floats, s.gdn_other + o * state_layer_floats,
                 win_raw + (std::uint64_t{o} * kMaxWindowRows + off) * gdn::kConvWidth, s.conv_before + o * gdn::kConvStateHalfs,
                 s.gdn_conv + o * gdn::kConvStateHalfs, gdn_scratch, tables, stream, gdn_tuning(true));
@@ -2409,12 +2549,12 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         for (std::uint32_t r0 = 0; r0 < keep; r0 += 8U)
             pm::launch_mtp_cache_rows(mtp_weights(), pm::MtpRounding{}, teacher_hidden + std::uint64_t{r0} * kWide, teacher_next + r0,
                 std::min(8U, keep - r0), s.window_position - 1 + r0, s.mtp_kv, s.mtp_index, mtp_ws, mtp_status, tables, stream);
-        s.mtp_pooled_valid = std::min<std::uint32_t>(s.mtp_pooled_valid, static_cast<std::uint32_t>((s.window_position - 1) / 4));
+        s.mtp_pooled_valid = std::min<std::uint32_t>(s.mtp_pooled_valid, static_cast<std::uint32_t>((s.window_position - 1) / qsa::kRatio));
         ck(cudaMemcpyAsync(s.held, tap + (off + keep - 1) * kWide, wb, cudaMemcpyDeviceToDevice, stream), "held");
     }
     s.length = s.window_position + keep;
     if (cfg.diagnostic_bf16_mtp)
-        for (auto& v : s.pooled_valid) v = std::min(v, static_cast<std::uint32_t>(s.length / 4));
+        for (auto& v : s.pooled_valid) v = std::min(v, static_cast<std::uint32_t>(s.length / qsa::kRatio));
 }
 
 // keep == 0: the window never happened for this session (exact undo): GDN S0 is still current (the window wrote the other
@@ -2423,15 +2563,15 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
 // clamped as commit() does.
 void Prefill::Impl::undo_one(SessionState& s) {
     s.window_open = false;
-    ck(cudaMemcpyAsync(s.gdn_conv, s.conv_before, 36 * gdn::kConvStateHalfs * 2, cudaMemcpyDeviceToDevice, stream), "conv undo");
-    ck(cudaMemcpyAsync(s.ple_conv, s.ple_before, 10240 * 9 * 2, cudaMemcpyDeviceToDevice, stream), "ple undo");
+    ck(cudaMemcpyAsync(s.gdn_conv, s.conv_before, kGdnLayers * kGdnConvLayerBytes, cudaMemcpyDeviceToDevice, stream), "conv undo");
+    ck(cudaMemcpyAsync(s.ple_conv, s.ple_before, kPleConvBytes, cudaMemcpyDeviceToDevice, stream), "ple undo");
     s.ngram[0] = s.ngram_before[0];
     s.ngram[1] = s.ngram_before[1];
     if (s.window_position > 0)
-        s.mtp_pooled_valid = std::min<std::uint32_t>(s.mtp_pooled_valid, static_cast<std::uint32_t>((s.window_position - 1) / 4));
+        s.mtp_pooled_valid = std::min<std::uint32_t>(s.mtp_pooled_valid, static_cast<std::uint32_t>((s.window_position - 1) / qsa::kRatio));
     s.length = s.window_position;
     if (cfg.diagnostic_bf16_mtp)
-        for (auto& v : s.pooled_valid) v = std::min(v, static_cast<std::uint32_t>(s.length / 4));
+        for (auto& v : s.pooled_valid) v = std::min(v, static_cast<std::uint32_t>(s.length / qsa::kRatio));
 }
 
 // A session whose state can no longer be trusted (failure mid-window): it needs a new prefill (verify rejects length 0).
@@ -2492,16 +2632,16 @@ void Prefill::Impl::window_prologue(const Segment* seg, std::uint32_t count) {
         // the replay's descriptor table (filled on the host before the launch), then the snapshots through it
         ck(cudaMemcpyAsync(seg_table, seg_table_pinned, count * sizeof(SegTable), cudaMemcpyHostToDevice, stream), "descriptor table");
         for (std::uint32_t i = 0; i < count; ++i) {
-            copy_slot_kernel<<<64, 256, 0, stream>>>(&seg_table[i].gdn_conv, &seg_table[i].conv_before, 36 * gdn::kConvStateHalfs / 2);
-            copy_slot_kernel<<<8, 256, 0, stream>>>(&seg_table[i].ple_conv, &seg_table[i].ple_before, 10240 * 9 / 2);
+            copy_slot_kernel<<<64, 256, 0, stream>>>(&seg_table[i].gdn_conv, &seg_table[i].conv_before, kGdnLayers * gdn::kConvStateHalfs / 2);
+            copy_slot_kernel<<<8, 256, 0, stream>>>(&seg_table[i].ple_conv, &seg_table[i].ple_before, kPleConvChannels * pm::kConvHistory / 2);
         }
         ck(cudaGetLastError(), "snapshot copies");
         return;
     }
     for (std::uint32_t i = 0; i < count; ++i) {
         SessionState& s = *seg[i].s;
-        ck(cudaMemcpyAsync(s.conv_before, s.gdn_conv, 36 * gdn::kConvStateHalfs * 2, cudaMemcpyDeviceToDevice, stream), "conv snapshot");
-        ck(cudaMemcpyAsync(s.ple_before, s.ple_conv, 10240 * 9 * 2, cudaMemcpyDeviceToDevice, stream), "ple snapshot");
+        ck(cudaMemcpyAsync(s.conv_before, s.gdn_conv, kGdnLayers * kGdnConvLayerBytes, cudaMemcpyDeviceToDevice, stream), "conv snapshot");
+        ck(cudaMemcpyAsync(s.ple_before, s.ple_conv, kPleConvBytes, cudaMemcpyDeviceToDevice, stream), "ple snapshot");
     }
 }
 
@@ -2693,7 +2833,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 };
                 ck(cudaStreamBeginCapture(m.stream, cudaStreamCaptureModeRelaxed), "begin capture");
                 if (dev_qsa) {  // one graph: the QSA cores read the maps the replay copies first
-                    ck(cudaMemcpyAsync(m.qsa_maps, m.qsa_maps_pinned, 12U * sizeof(qsa::ReplaySegmentMap), cudaMemcpyHostToDevice, m.stream),
+                    ck(cudaMemcpyAsync(m.qsa_maps, m.qsa_maps_pinned, kQsaLayers * sizeof(qsa::ReplaySegmentMap), cudaMemcpyHostToDevice, m.stream),
                        "qsa maps");
                     m.qsa_dev_shape = &dev_shape;
                 } else {
@@ -2744,8 +2884,8 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                 ck(cudaGraphLaunch(seg[0], m.stream), "graph launch");
             } else {
                 ck(cudaGraphLaunch(seg[0], m.stream), "graph launch");
-                for (std::uint32_t o = 0; o < 12; ++o) {
-                    m.qsa_layer(4 * o + 3, segs.data(), n);
+                for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+                    m.qsa_layer(kInterval * o + kInterval - 1U, segs.data(), n);
                     ck(cudaGraphLaunch(seg[o + 1], m.stream), "graph launch");
                 }
             }
@@ -2862,10 +3002,10 @@ std::uint64_t Prefill::session_bytes() const { return impl_->session(0).bytes; }
 
 std::uint64_t Prefill::length(SessionId session) const { return impl_->session(session).length; }
 
-std::uint64_t Prefill::row_bytes() const { return (12ULL + (impl_->mtp ? 1ULL : 0ULL)) * (2048 + 256); }
+std::uint64_t Prefill::row_bytes() const { return (kQsaLayers + (impl_->mtp ? 1ULL : 0ULL)) * (kKvRowBytes + kIndexRowBytes); }
 
 std::uint64_t Prefill::fixed_bytes() const {
-    return impl_->state_bytes(36) + 36ULL * gdn::kConvStateHalfs * 2 + 10240ULL * 9 * 2 + 8;
+    return impl_->state_bytes(kGdnLayers) + kGdnLayers * kGdnConvLayerBytes + kPleConvBytes + 8;
 }
 
 void Prefill::Impl::copy_rows(SessionState& s, std::uint64_t first, std::uint64_t count, void* data, bool importing, bool target_only) {
@@ -2877,9 +3017,9 @@ void Prefill::Impl::copy_rows(SessionState& s, std::uint64_t first, std::uint64_
                            cudaMemcpyDefault, state_copy.stream), "prefix rows");
         cursor += bytes;
     };
-    for (auto* kv : s.kv) copy(kv, 2048);
-    for (auto* index : s.raw_index) copy(index, 256);
-    if (mtp && !target_only) { copy(s.mtp_kv, 2048); copy(s.mtp_index, 256); }
+    for (auto* kv : s.kv) copy(kv, kKvRowBytes);
+    for (auto* index : s.raw_index) copy(index, kIndexRowBytes);
+    if (mtp && !target_only) { copy(s.mtp_kv, kKvRowBytes); copy(s.mtp_index, kIndexRowBytes); }
 }
 
 void Prefill::Impl::copy_fixed(SessionState& s, void* data, bool importing) {
@@ -2890,9 +3030,9 @@ void Prefill::Impl::copy_fixed(SessionState& s, void* data, bool importing) {
         cursor += bytes;
     };
     // Preserve the current-buffer parity: pointer graphs key it and table graphs read it at replay.
-    copy(s.gdn_state, state_bytes(36));
-    copy(s.gdn_conv, 36ULL * gdn::kConvStateHalfs * 2);
-    copy(s.ple_conv, 10240ULL * 9 * 2);
+    copy(s.gdn_state, state_bytes(kGdnLayers));
+    copy(s.gdn_conv, kGdnLayers * kGdnConvLayerBytes);
+    copy(s.ple_conv, kPleConvBytes);
     copy(s.ngram, sizeof(s.ngram));
 }
 
@@ -2960,7 +3100,7 @@ CanonicalState Prefill::capture_canonical(SessionId session) {
     out.target = numerical_identity().hash;
     out.engine_binding = m.snapshot_binding;
     out.length = s.length;
-    const auto canonical_width = m.cfg.diagnostic_bf16_mtp ? 12ULL * 2304 : row_bytes();
+    const auto canonical_width = m.cfg.diagnostic_bf16_mtp ? kQsaLayers * (kKvRowBytes + kIndexRowBytes) : row_bytes();
     const auto bytes = qwen_route::checked_extent(s.length, canonical_width, canonical_width);
     if (bytes > std::numeric_limits<std::size_t>::max()) throw std::overflow_error("canonical snapshot size");
     out.rows.resize(static_cast<std::size_t>(bytes));
@@ -2973,19 +3113,19 @@ CanonicalState Prefill::capture_canonical(SessionId session) {
             out.mtp_binding = {out.target,m.snapshot_binding,s.diagnostic_generation,m.cfg.max_positions,
                 qwen_route::hash_part(qwen_route::hash_part(0xcbf29ce484222325ULL,m.cfg.mtp_sidecar_gguf),m.cfg.draft_vocab),1};
             const auto live = s.length - 1;
-            out.mtp_rows.resize(static_cast<std::size_t>(live * 2304));
+            out.mtp_rows.resize(static_cast<std::size_t>(live * (kKvRowBytes + kIndexRowBytes)));
             if (live) {
-                ck(cudaMemcpyAsync(out.mtp_rows.data(),s.mtp_kv,live*2048,cudaMemcpyDeviceToHost,stream),"canonical mtp kv");
-                ck(cudaMemcpyAsync(out.mtp_rows.data()+live*2048,s.mtp_index,live*256,cudaMemcpyDeviceToHost,stream),"canonical mtp index");
+                ck(cudaMemcpyAsync(out.mtp_rows.data(),s.mtp_kv,live*kKvRowBytes,cudaMemcpyDeviceToHost,stream),"canonical mtp kv");
+                ck(cudaMemcpyAsync(out.mtp_rows.data()+live*kKvRowBytes,s.mtp_index,live*kIndexRowBytes,cudaMemcpyDeviceToHost,stream),"canonical mtp index");
             }
-            for (unsigned i=0;i<13;++i) {
-                const auto valid=i<12?s.pooled_valid[i]:s.mtp_pooled_valid;
-                const auto bound=i<12?s.length/4:live/4;
+            for (unsigned i=0;i<kQsaLayers+1U;++i) {
+                const auto valid=i<kQsaLayers?s.pooled_valid[i]:s.mtp_pooled_valid;
+                const auto bound=i<kQsaLayers?s.length/qsa::kRatio:live/qsa::kRatio;
                 if (valid>bound) throw std::logic_error("canonical dirty pooled prefix extent");
                 out.pool_valid.push_back(valid);
-                out.pools.emplace_back(static_cast<std::size_t>(valid)*128);
-                if (valid) ck(cudaMemcpyAsync(out.pools.back().data(),i<12?s.pooled[i]:s.mtp_pooled,
-                    std::uint64_t{valid}*128*4,cudaMemcpyDeviceToHost,stream),"canonical retained pool");
+                out.pools.emplace_back(static_cast<std::size_t>(valid)*qsa::kIndexDim);
+                if (valid) ck(cudaMemcpyAsync(out.pools.back().data(),i<kQsaLayers?s.pooled[i]:s.mtp_pooled,
+                    std::uint64_t{valid}*qsa::kIndexDim*4,cudaMemcpyDeviceToHost,stream),"canonical retained pool");
             }
         }
         m.copy_fixed(s, out.fixed.data(), false);
@@ -3008,13 +3148,13 @@ void Prefill::restore_canonical(const CanonicalState& state, SessionId session) 
         const qwen_mtp_diagnostic::Binding expected{numerical_identity().hash,m.snapshot_binding,s.diagnostic_generation,m.cfg.max_positions,
             qwen_route::hash_part(qwen_route::hash_part(0xcbf29ce484222325ULL,m.cfg.mtp_sidecar_gguf),m.cfg.draft_vocab),1};
         qwen_mtp_diagnostic::binding(state.mtp_binding,expected);
-        if (!state.length || state.mtp_rows.size()!=(state.length-1)*2304 || state.pools.size()!=13 || state.pool_valid.size()!=13)
+        if (!state.length || state.mtp_rows.size()!=(state.length-1)*(kKvRowBytes + kIndexRowBytes) || state.pools.size()!=kQsaLayers+1U || state.pool_valid.size()!=kQsaLayers+1U)
             throw std::invalid_argument("canonical MTP extent");
-        for (unsigned i=0;i<13;++i)
-            if (state.pool_valid[i]>(i<12?state.length:state.length-1)/4 || state.pools[i].size()!=std::uint64_t{state.pool_valid[i]}*128)
+        for (unsigned i=0;i<kQsaLayers+1U;++i)
+            if (state.pool_valid[i]>(i<kQsaLayers?state.length:state.length-1)/qsa::kRatio || state.pools[i].size()!=std::uint64_t{state.pool_valid[i]}*qsa::kIndexDim)
                 throw std::invalid_argument("canonical pooled extent");
     }
-    const auto canonical_width = m.cfg.diagnostic_bf16_mtp ? 12ULL * 2304 : row_bytes();
+    const auto canonical_width = m.cfg.diagnostic_bf16_mtp ? kQsaLayers * (kKvRowBytes + kIndexRowBytes) : row_bytes();
     qwen_route::validate_snapshot(state.target, numerical_identity().hash,
         state.engine_binding, m.snapshot_binding,
         state.length, s.capacity, state.rows.size(), canonical_width,
@@ -3026,13 +3166,13 @@ void Prefill::restore_canonical(const CanonicalState& state, SessionId session) 
         if (m.cfg.diagnostic_bf16_mtp) {
             const auto live=state.length-1;
             if (live) {
-                ck(cudaMemcpyAsync(s.mtp_kv,state.mtp_rows.data(),live*2048,cudaMemcpyHostToDevice,stream),"restore mtp kv");
-                ck(cudaMemcpyAsync(s.mtp_index,state.mtp_rows.data()+live*2048,live*256,cudaMemcpyHostToDevice,stream),"restore mtp index");
+                ck(cudaMemcpyAsync(s.mtp_kv,state.mtp_rows.data(),live*kKvRowBytes,cudaMemcpyHostToDevice,stream),"restore mtp kv");
+                ck(cudaMemcpyAsync(s.mtp_index,state.mtp_rows.data()+live*kKvRowBytes,live*kIndexRowBytes,cudaMemcpyHostToDevice,stream),"restore mtp index");
             }
             // Retain and replay the observed prefix; no recomputation can hide corruption.
-            for (unsigned i=0;i<13;++i) if (state.pool_valid[i])
-                ck(cudaMemcpyAsync(i<12?s.pooled[i]:s.mtp_pooled,state.pools[i].data(),
-                    std::uint64_t{state.pool_valid[i]}*128*4,cudaMemcpyHostToDevice,stream),"restore retained pool");
+            for (unsigned i=0;i<kQsaLayers+1U;++i) if (state.pool_valid[i])
+                ck(cudaMemcpyAsync(i<kQsaLayers?s.pooled[i]:s.mtp_pooled,state.pools[i].data(),
+                    std::uint64_t{state.pool_valid[i]}*qsa::kIndexDim*4,cudaMemcpyHostToDevice,stream),"restore retained pool");
         }
         m.copy_fixed(s, const_cast<std::uint8_t*>(state.fixed.data()), true);
         if (s.held) ck(cudaMemcpyAsync(s.held, state.held.data(), state.held.size(),
@@ -3042,8 +3182,8 @@ void Prefill::restore_canonical(const CanonicalState& state, SessionId session) 
     for (auto& valid : s.pooled_valid) valid = 0;
     s.mtp_pooled_valid = 0;
     if (m.cfg.diagnostic_bf16_mtp) {
-        for (unsigned i=0;i<12;++i) s.pooled_valid[i]=state.pool_valid[i];
-        s.mtp_pooled_valid=state.pool_valid[12];
+        for (unsigned i=0;i<kQsaLayers;++i) s.pooled_valid[i]=state.pool_valid[i];
+        s.mtp_pooled_valid=state.pool_valid[kQsaLayers];
     }
     s.length = state.length;
 }
@@ -3122,15 +3262,15 @@ std::uint32_t Prefill::Impl::prefill_enqueue(SessionState& S, const std::vector<
 }
 
 void Prefill::Impl::prefill_reset(SessionState& S, std::uint64_t position) {
-    for (std::uint32_t o = 0; o < 12; ++o) {
-        ck(cudaMemsetAsync(S.kv[o], 0, position * 2048, stream), "kv clear");
-        ck(cudaMemsetAsync(S.raw_index[o], 0, position * 256, stream), "index clear");
+    for (std::uint32_t o = 0; o < kQsaLayers; ++o) {
+        ck(cudaMemsetAsync(S.kv[o], 0, position * kKvRowBytes, stream), "kv clear");
+        ck(cudaMemsetAsync(S.raw_index[o], 0, position * kIndexRowBytes, stream), "index clear");
     }
-    ck(cudaMemsetAsync(S.gdn_state, 0, state_bytes(36), stream), "gdn clear");
+    ck(cudaMemsetAsync(S.gdn_state, 0, state_bytes(kGdnLayers), stream), "gdn clear");
     for (auto& v : S.pooled_valid) v = 0;
     S.mtp_pooled_valid = 0;
-    ck(cudaMemsetAsync(S.gdn_conv, 0, 36 * gdn::kConvStateHalfs * 2, stream), "conv clear");
-    ck(cudaMemsetAsync(S.ple_conv, 0, 10240 * 9 * 2, stream), "ple conv clear");
+    ck(cudaMemsetAsync(S.gdn_conv, 0, kGdnLayers * kGdnConvLayerBytes, stream), "conv clear");
+    ck(cudaMemsetAsync(S.ple_conv, 0, kPleConvBytes, stream), "ple conv clear");
     S.ngram[0] = S.ngram[1] = 0;
     S.length = 0;
 }
@@ -3469,7 +3609,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
     Draft out;
     if (depth == 0) return out;
     const auto t_chain = std::chrono::steady_clock::now();
-    const auto mw = [&](const char* n) { return m.mw.get(std::string("blk.48.") + n); };
+    const auto mw = [&](const char* n) { return m.mw.get(mtp_name("") + n); };
     const auto mwf = [&](const char* n) { return static_cast<const float*>(mw(n)); };
     const auto mwts = m.mtp_weights();
     const auto views = pm::mtp_workspace_views(m.mtp_ws, 1);
@@ -3526,7 +3666,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         for (std::uint32_t k = k0; k < k1; ++k) {
             m.draft_pos_pinned[k] = S.length - 1 + k;
             const qsa::SegmentState st{1, S.length - 1 + k, qsa::LayerState{S.mtp_kv, S.mtp_index, S.mtp_pooled, &S.mtp_pooled_valid}};
-            qsa::prepare_replay(&st, 1, m.qws, m.qsa_maps_pinned[12U + k]);
+            qsa::prepare_replay(&st, 1, m.qws, m.qsa_maps_pinned[kQsaLayers + k]);
         }
         std::memcpy(m.draft_pos_pinned + kMaxStepRows, &pending, 4);
     } else if (k0 == 0) {
@@ -3538,7 +3678,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
             ck(cudaMemcpyAsync(m.draft_token, m.draft_pos_pinned + kMaxStepRows, 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
         ck(cudaMemcpyAsync(m.draft_pos, m.draft_pos_pinned, kMaxStepRows * sizeof(std::uint64_t), cudaMemcpyHostToDevice, m.stream),
            "draft positions");
-        ck(cudaMemcpyAsync(m.qsa_maps + 12 + k0, m.qsa_maps_pinned + 12 + k0, (k1 - k0) * sizeof(*m.qsa_maps), cudaMemcpyHostToDevice,
+        ck(cudaMemcpyAsync(m.qsa_maps + kQsaLayers + k0, m.qsa_maps_pinned + kQsaLayers + k0, (k1 - k0) * sizeof(*m.qsa_maps), cudaMemcpyHostToDevice,
                            m.stream),
            "draft qsa maps");
     }
@@ -3561,7 +3701,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
                                    static_cast<const std::uint16_t*>(mw("indexer.k_proj.weight")), mwf("attn_q_norm.weight"),
                                    mwf("attn_k_norm.weight"), mwf("indexer.q_norm.weight"), mwf("indexer.k_norm.weight")};
         if (capture)
-            qsa::layer_core_device(rb, m.qsa_maps + 12U + k, dshape, lw, m.rope, m.tables, m.qws, m.stream);
+            qsa::layer_core_device(rb, m.qsa_maps + kQsaLayers + k, dshape, lw, m.rope, m.tables, m.qws, m.stream);
         else
             qsa::layer_core(rb, 1, pos, lw, qsa::LayerState{S.mtp_kv, S.mtp_index, S.mtp_pooled, &S.mtp_pooled_valid}, m.rope,
                 m.tables, m.qws, m.stream);
@@ -3580,7 +3720,7 @@ Draft Prefill::draft(SessionId session, std::uint32_t pending, std::uint32_t dep
         sw.up_q8 = mw("ffn_up_shexp.weight");
         sw.down_q8 = mw("ffn_down_shexp.weight");
         sw.scalar = mwf("ffn_gate_inp_shexp.weight");
-        ck(dn::shared_expert(m.stream, 1, sw, m.hidden, kHidden, m.shared_ws, 1280, m.shared_out, kHidden, m.codes, m.deltas, m.cap,
+        ck(dn::shared_expert(m.stream, 1, sw, m.hidden, kHidden, m.shared_ws, 2U * kSharedFfn, m.shared_out, kHidden, m.codes, m.deltas, m.cap,
             m.tables), "draft shared expert");
         md::routed_q8_one_row(m.hidden, m.routes, m.route_w, mw("ffn_gate_exps.weight"), mw("ffn_up_exps.weight"),
             mw("ffn_down_exps.weight"), m.draft_scratch, m.routed_out, m.stream);
@@ -3689,7 +3829,7 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
     std::uint32_t pending[kMaxStepRows];
     for (std::uint32_t j = 0; j < chains; ++j) pending[j] = requests[order[j]].pending;
     ck(cudaMemcpyAsync(m.bd_token, pending, chains * 4, cudaMemcpyHostToDevice, m.stream), "draft pending");
-    const auto mw = [&](const char* n) { return m.mw.get(std::string("blk.48.") + n); };
+    const auto mw = [&](const char* n) { return m.mw.get(mtp_name("") + n); };
     const auto mwf = [&](const char* n) { return static_cast<const float*>(mw(n)); };
     const auto mwts = m.mtp_weights();
     const auto views = pm::mtp_workspace_views(m.mtp_ws, 1);
@@ -3750,7 +3890,7 @@ std::vector<Draft> Prefill::draft_cohort(const std::vector<DraftRequest>& reques
         sw.up_q8 = mw("ffn_up_shexp.weight");
         sw.down_q8 = mw("ffn_down_shexp.weight");
         sw.scalar = mwf("ffn_gate_inp_shexp.weight");
-        ck(dn::shared_expert(m.stream, a, sw, m.hidden, kHidden, m.shared_ws, 1280, m.shared_out, kHidden, m.codes, m.deltas, m.cap,
+        ck(dn::shared_expert(m.stream, a, sw, m.hidden, kHidden, m.shared_ws, 2U * kSharedFfn, m.shared_out, kHidden, m.codes, m.deltas, m.cap,
             m.tables), "draft shared expert");
         for (std::uint32_t j = 0; j < a; ++j)
             md::routed_q8_one_row(m.hidden + std::uint64_t{j} * kHidden, m.routes + std::uint64_t{j} * kTopK,

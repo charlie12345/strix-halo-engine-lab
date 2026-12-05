@@ -29,7 +29,7 @@ endif()
 add_library(strix_qwen_cuda STATIC
     src/cuda/models/qwen/qwen_prefill_driver.cu src/cuda/models/qwen/qwen_hc.cu src/cuda/models/qwen/qwen_dense.cu
     src/cuda/models/qwen/qwen_gdn.cu src/cuda/models/qwen/qwen_qsa.cu src/cuda/models/qwen/qwen_moe.cu
-    src/cuda/models/qwen/qwen_plemtp.cu src/cuda/models/qwen/qwen_mtp_draft.cu src/cuda/models/qwen/qwen_transcode.cu src/cuda/tiered_experts.cu src/cuda/weight/registry.cu ${STRIX_CUDA_CORE_AMD_MATH_SOURCES} src/gguf_reader.cpp
+    src/cuda/models/qwen/qwen_plemtp.cu src/cuda/models/qwen/qwen_mtp_draft.cu src/cuda/models/qwen/qwen_transcode.cu src/cuda/tiered_experts.cu src/cuda/weight/registry.cu ${STRIX_CUDA_CORE_AMD_MATH_SOURCES} src/gguf_reader.cpp src/gguf_fused_rows.cpp
     src/cuda/core/nvfp4_a8.cu src/cuda/core/nvfp4_a8_reference.cpp src/cuda/core/nvfp4_reference.cpp
     src/cuda/core/recur_decode.cu
     src/cuda/core/lookup_cuda.cu)
@@ -373,3 +373,41 @@ endif()
 add_executable(strix-expert-residency-parity-tests tests/expert_residency_parity_tests.cpp)
 target_link_libraries(strix-expert-residency-parity-tests PRIVATE strix_residency)
 add_test(NAME strix-expert-residency-parity-tests COMMAND strix-expert-residency-parity-tests)
+
+# Second instantiation of the CUDA Qwen exp engine per described model shape (include/strix/cuda/qwen_exp_shape.hpp):
+# the SAME sources compiled with STRIX_QWEN_EXP_SHAPE=<id>, so the kernels stay compile-time specialised and no model
+# keeps a private copy. strix_qwen_cuda above is shape 0 (Qwen3.8 Flash Next) and is not touched by this block. Each
+# shaped build holds exactly one shape (no symbol is shared between two builds), its binaries carry the shape suffix and
+# refuse a GGUF of another shape at load (qwen_prefill_driver.cu refuse_foreign_geometry names the right build).
+option(STRIX_QWEN_CUDA_SHAPES "Also build the CUDA Qwen exp engine for the other described shapes (qwen4-35b)" ON)
+function(strix_qwen_cuda_shape suffix shape_id)
+    set(lib strix_qwen_cuda${suffix})
+    get_target_property(srcs strix_qwen_cuda SOURCES)
+    add_library(${lib} STATIC ${srcs})
+    foreach(prop INCLUDE_DIRECTORIES INTERFACE_INCLUDE_DIRECTORIES LINK_LIBRARIES INTERFACE_LINK_LIBRARIES
+                 COMPILE_OPTIONS COMPILE_DEFINITIONS INTERFACE_COMPILE_DEFINITIONS CUDA_ARCHITECTURES
+                 CUDA_STANDARD CUDA_STANDARD_REQUIRED CUDA_SEPARABLE_COMPILATION CUDA_RESOLVE_DEVICE_SYMBOLS)
+        get_target_property(value strix_qwen_cuda ${prop})
+        if(value)
+            set_property(TARGET ${lib} PROPERTY ${prop} "${value}")
+        endif()
+    endforeach()
+    target_compile_definitions(${lib} PUBLIC STRIX_QWEN_EXP_SHAPE=${shape_id})
+    # The binaries a model run needs: serve, prefill service, logits (also writes the TURBO pack), decode e2e (smoke).
+    foreach(app strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-qwen-logits qwen_decode_e2e)
+        get_target_property(app_srcs ${app} SOURCES)
+        add_executable(${app}${suffix} ${app_srcs})
+        foreach(prop INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS CUDA_ARCHITECTURES)
+            get_target_property(value ${app} ${prop})
+            if(value)
+                set_property(TARGET ${app}${suffix} PROPERTY ${prop} "${value}")
+            endif()
+        endforeach()
+        get_target_property(app_libs ${app} LINK_LIBRARIES)
+        list(TRANSFORM app_libs REPLACE "^strix_qwen_cuda$" "${lib}")
+        target_link_libraries(${app}${suffix} PRIVATE ${app_libs})
+    endforeach()
+endfunction()
+if(STRIX_QWEN_CUDA_SHAPES)
+    strix_qwen_cuda_shape(-qwen4-35b 1)
+endif()

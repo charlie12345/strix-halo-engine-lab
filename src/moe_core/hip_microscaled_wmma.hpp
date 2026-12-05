@@ -1,14 +1,17 @@
 #pragma once
 
 #include "core/f16_tile_gemm.hpp"
+#include "core/lds_barrier.hpp"
 #include "core/microscaled_pretile.hpp"
 #include "core/microscaled_f16_staging.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
+#include "moe_core/short_persistent_plan.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/lowprec/grouped_decode.hpp"
 
+#include <cstdio>
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -50,6 +53,53 @@ inline bool sparse_early_lookahead() {
     return enabled;
 }
 
+// STRIX_HIP_MOE_SHORT_DEPTH: unset or empty = auto (two stages at <= 2 rows per expert), 0 or 1 = one stage, 2 = two.
+inline unsigned short_depth_switch() {
+    const char* raw = envcfg::text("STRIX_HIP_MOE_SHORT_DEPTH");
+    if (raw == nullptr || *raw == '\0') return short_persistent::kAutoDepth;
+    const unsigned depth = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_DEPTH", 1U, 0U, short_persistent::kMaxDepth);
+    return depth == 0U ? 1U : depth;
+}
+
+// Straight-line one-stage short body (c1_h1e): the four K16 steps of a K64 stage as one block, the default (bits
+// unchanged: same K16 order and WMMA operands). STRIX_HIP_MOE_SHORT_STRAIGHT=0 is the tester OFF switch. Tests may
+// set short_straight_override (0 / 1) to compare both bodies in one process.
+inline int short_straight_override = -1;
+inline bool short_straight_switch() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SHORT_STRAIGHT", true, EnvFlagMatch::exact);
+    return short_straight_override >= 0 ? short_straight_override != 0 : enabled;
+}
+
+// Occupancy of the one-stage short schedule: dynamic LDS reserved per CTA that the kernel never touches (bits
+// unchanged). On gfx1151 the default 11776 B (+ 4608 B static = 16 KiB per CTA) caps a WGP (128 KiB LDS) at 8 CTAs =
+// 8 waves per SIMD, the rate optimum for this body (c1_h1e, rocprofv3 r8 W13+W2: 886 us at the 16-wave cap ->
+// 790-816 us; r4 586 -> 499-514 us; r1/r2 tie). Other targets default to 0 (not measured). The depth-2 body
+// (different static LDS) takes no reserve. STRIX_HIP_MOE_SHORT_LDS_PAD=<bytes> overrides (0 = no cap); a value whose
+// static + reserve exceeds 64 KiB is refused at launch.
+inline constexpr unsigned kShortOccupancyLdsPadGfx1151 = 11776U;
+inline constexpr unsigned kShortMaxLdsPerCta = 64U * 1024U;
+inline unsigned short_occupancy_lds() {
+    static const int forced = [] {
+        const char* raw = envcfg::text("STRIX_HIP_MOE_SHORT_LDS_PAD");
+        if (raw == nullptr || *raw == '\0') return -1;
+        const unsigned value = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_LDS_PAD", 0U, 0U, kShortMaxLdsPerCta);
+        std::fprintf(stderr, "strix-hip-moe-short lds_pad=%u identity=unchanged\n", value);
+        return static_cast<int>(value);
+    }();
+    if (forced >= 0) return static_cast<unsigned>(forced);
+    return hip::arch::detail::current_device_caps().arch.starts_with("gfx1151") ? kShortOccupancyLdsPadGfx1151 : 0U;
+}
+
+// Persistent trait of the short schedule (default off): CTAs per CU walk the (expert tile, panel) items, and the
+// predecoded schedules may keep two K64 stages in flight. Work moves between CTAs only; every output keeps one wave
+// over ascending K, so the bits are those of the one-CTA-per-item grid at every setting (short_persistent_plan.hpp).
+inline short_persistent::Config short_persistent_config() {
+    static const short_persistent::Config config{
+        envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_PERSIST", 0U, 0U, short_persistent::kMaxCtasPerCu),
+        short_depth_switch()};
+    return config;
+}
+
 // A zero crossover keeps production on the staged schedule until the
 // workload is calibrated. The flag is the comparison arm at fixed geometry.
 inline unsigned crossover() {
@@ -69,6 +119,39 @@ __device__ __forceinline__ ops::Frag weight_fragment(const Weights& weights, con
 
 // E4M3FN scale bits map directly to normal binary16 after rebiasing.
 // The existing decoder handles the E4M3 subnormal and reserved bytes.
+// One lane's K64 NVFP4 wide-pretile run as dwords: codes[2j], codes[2j + 1] hold logical K16 fragment j and
+// scale byte j its scale code (the same mapping as Tile64::take_fragment, after the FP16 slot swap for FP16).
+struct ShortWordRun {
+    std::uint32_t codes[8];
+    std::uint32_t scales;
+};
+
+template <class Operand>
+__device__ __forceinline__ ShortWordRun load_word_run(const Operand& weights, unsigned physical_column, unsigned k) {
+    const auto src = core::microscaled_pretile::wide_address(weights.image, static_cast<unsigned>(weights.matrix.columns),
+                                                             static_cast<unsigned>(weights.matrix.rows), physical_column, k);
+    using U4 = std::uint32_t __attribute__((ext_vector_type(4)));
+    const U4 lo = *static_cast<const U4*>(__builtin_assume_aligned(src.lo, 16));
+    const U4 hi = *static_cast<const U4*>(__builtin_assume_aligned(src.hi, 16));
+    ShortWordRun run;
+#pragma unroll
+    for (unsigned i = 0U; i < 4U; ++i) {
+        run.codes[i] = lo[i];
+        run.codes[4U + i] = hi[i];
+    }
+    run.scales = *static_cast<const std::uint32_t*>(__builtin_assume_aligned(src.scales, 4));
+    return run;
+}
+
+__device__ __forceinline__ core::microscaled_pretile::Nvfp4::Tile16 word_fragment(const ShortWordRun& run, unsigned j) {
+    core::microscaled_pretile::Nvfp4::Tile16 tile;
+    const std::uint32_t pair[2]{run.codes[2U * j], run.codes[2U * j + 1U]};
+    static_assert(sizeof(tile.codes) == sizeof(pair));
+    __builtin_memcpy(tile.codes, pair, sizeof(pair));
+    tile.scale_code = static_cast<std::uint8_t>(run.scales >> (8U * j));
+    return tile;
+}
+
 __device__ __forceinline__ gemm::Frag fp16_weight_fragment(const core::microscaled_pretile::Nvfp4::Tile16& tile) {
     const unsigned byte = tile.scale_code;
     const auto scale_bits = byte >= 8U && byte < 127U
@@ -129,7 +212,7 @@ __device__ __forceinline__ void put_wide(const Tile& tile, unsigned batch, unsig
 // fragment, while the incumbent pairs corresponding columns across fragments.
 template <unsigned RowTiles, unsigned SparseWaves, bool Cached, bool Pretiled, bool Early,
           bool Interleaved, bool SharedA, unsigned StageRows = Interleaved ? 16U : kWavePanelRows, bool Fp16 = false,
-          class Tile>
+          unsigned Depth = 1U, bool Straight = false, class Tile>
 __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch, unsigned first_row,
                                                unsigned lane, unsigned wave, unsigned panel,
                                                std::type_identity_t<DecodeStage<StageRows>>* stages,
@@ -182,96 +265,181 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
     const unsigned weight_column = Interleaved && !Pretiled
         ? core::microscaled_pretile::wide_logical_column(physical_column, shape.N, paired || interleaved_gate_up)
         : physical_column;
-    auto ready = weights.load_tile64(weight_column, 0U);
+    static_assert(Depth == 1U || (Depth == 2U && predecode && Interleaved && Pretiled && SharedA && RowTiles == 1U));
     ops::Acc acc0[RowTiles]{}, acc1[RowTiles]{};
-    for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
-        auto current = ready;
-        if constexpr (Fp16) {
-            // take_fragment advances the register window in physical order.
-            // Swap its middle code packets and take their scales by logical K16.
-            const auto second_codes = current.codes.second;
-            current.codes.second = current.codes.third;
-            current.codes.third = second_codes;
-        }
-        // The publish barrier also retires readers of the other half. The
-        // next iteration writes that half while this one is still in use.
-        const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
-        if constexpr (SharedA) {
-            auto& stage = stages[half_stage];
+    if constexpr (Depth > 1U) {
+        // Depth 2 (c1_h1d): two K64 weight runs in flight per lane in two dword buffers used in turn (stage
+        // loop unrolled by two: no register copy of an in-flight run), and the next stage's A chunk issued
+        // before the weight refill, so waiting for A never drains the weights. Each output keeps one wave,
+        // ascending K and the K16 order of the depth-1 body: bits unchanged. The byte-array form carried the
+        // run as one VGPR per code byte (ISA: 134 VGPRs, 10 waves/SIMD, waits right after issue).
+        const unsigned stages_k = shape.K;
+        // The short path K is a positive multiple of the K64 stage (last_k and the clamps rely on it).
+        __builtin_assume(stages_k >= kRegisterDecodeStageK && stages_k % kRegisterDecodeStageK == 0U);
+        // Global address space: a flat load also counts in lgkmcnt, so every LDS wait drained it (and the
+        // weights behind it in vmcnt order).
+        using GlobalU4 = const __attribute__((address_space(1))) gemm::U4;
+        // Every load below is issued unconditionally (clamped to a valid row / last stage, value masked):
+        // a conditional load left the wait counter pass with vmcnt(0) at the stage boundary.
+        const bool a_live = input[0] != nullptr;
+        const auto a_row = (GlobalU4*)(a_live ? input[0] : [&] {
+            auto row = first_row;
+            if constexpr (requires { tile.rows; }) row = tile.rows(row);
+            return reinterpret_cast<const gemm::U4*>(shape.a16 + std::size_t{row} * shape.a_row) + loader_vector;
+        }());
+        const unsigned last_k = stages_k - kRegisterDecodeStageK;
+        const auto a_chunk = [&](unsigned k) {
+            const gemm::U4 chunk = a_row[(k < stages_k ? k : last_k) / 8U];
+            return a_live && k < stages_k ? chunk : gemm::U4{};
+        };
+        const auto refill = [&](unsigned k) { return load_word_run(weights, weight_column, k < stages_k ? k : last_k); };
+        // Converted at the LDS store, not at the load: converting right after issue waited for it.
+        const auto a_stage = [](gemm::U4 chunk) {
+            if constexpr (Fp16) chunk = fp16_activation_chunk(chunk);
+            return chunk;
+        };
+        ShortWordRun buffer[2];
+        buffer[0] = load_word_run(weights, weight_column, 0U);
+        auto a_next = a_chunk(0U);
+        buffer[1] = refill(kRegisterDecodeStageK);
+        const auto stage = [&](unsigned stage_k, ShortWordRun& run) {
+            const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
+            if (0U < live_tiles) stages[half_stage][loader_row][loader_vector] = a_stage(a_next);
+            // LDS-only publish: __syncthreads() waits vmcnt(0) and drained both in-flight weight runs.
+            core::lds_barrier();
+            a_next = a_chunk(stage_k + kRegisterDecodeStageK);
+            const ShortWordRun current = run;
+            run = refill(stage_k + 2U * kRegisterDecodeStageK);
 #pragma unroll
-            for (unsigned m = 0; m < RowTiles; ++m) {
-                if (m >= live_tiles) continue;
-                auto chunk = input[m] ? input[m][stage_k / 8U] : gemm::U4{};
-                if constexpr (Fp16) chunk = fp16_activation_chunk(chunk);
-                stage[16U * m + loader_row][loader_vector] = chunk;
-            }
-            __syncthreads();
-        }
-
-        const auto step = [&](unsigned k, bool prefetch) {
-            // The instruction expects both halves of a wave to carry the
-            // same B. Generate one column on each half, then swap to form
-            // the two replicated fragments without a duplicate decode.
-            // Issue the A load before the next B tile so waiting for A at
-            // the current WMMA need not drain the new B reads.
-            gemm::Frag prefetched_a;
-            if constexpr (lookahead && !SharedA) prefetched_a = direct_fragment(input[0], stage_k + k);
-            // Start the next run before the first decode in the early
-            // schedule. Its shorter live range can also help the row image.
-            if constexpr (predecode) {
-                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
-                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-            }
-            const auto fragment = current.take_fragment(k / 16U);
-            const auto mine = [&] {
-                if constexpr (Fp16) return fp16_weight_fragment(fragment);
-                else return __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
-            }();
-            // Issue the next packed run while the current stage still has
-            // lane exchange and WMMA work to retire.
-            if constexpr ((!Interleaved || Early) && !predecode) {
-                if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
-                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-            }
-            gemm::Frag peer;
+            for (unsigned i = 0U; i < 4U; ++i) {
+                const unsigned k = 16U * (Fp16 ? pretile_fp16_k16(i) : i);
+                const auto fragment = word_fragment(current, k / 16U);
+                const auto mine = [&] {
+                    if constexpr (Fp16) return fp16_weight_fragment(fragment);
+                    else return __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
+                }();
+                gemm::Frag peer;
 #pragma unroll
-            for (unsigned i = 0; i < 8U; ++i)
-                peer[i] = STRIX_HIP_EXCHANGE16(mine[i], mine[i], false, false);
-            const auto weight0 = __builtin_bit_cast(ops::Frag, upper ? peer : mine);
-            const auto weight1 = __builtin_bit_cast(ops::Frag, upper ? mine : peer);
-#pragma unroll
-            for (unsigned m = 0; m < RowTiles; ++m) {
-                if (m >= live_tiles) continue;
-                gemm::Frag a;
-                if constexpr (lookahead && !SharedA) a = prefetched_a;
-                else if constexpr (!SharedA) a = direct_fragment(input[m], stage_k + k);
-                else a = gemm::detail::fragment(reinterpret_cast<const std::uint32_t*>(
-                    &stages[half_stage][16U * m + (lane & 15U)][k / 8U]));
-                const auto activation = __builtin_bit_cast(ops::Frag, a);
-                constexpr auto operand = Fp16 ? ops::Operand::f16 : ops::Operand::bf16;
-                acc0[m] = ops::mma<operand>(activation, weight0, acc0[m]);
-                acc1[m] = ops::mma<operand>(activation, weight1, acc1[m]);
+                for (unsigned v = 0; v < 8U; ++v)
+                    peer[v] = STRIX_HIP_EXCHANGE16(mine[v], mine[v], false, false);
+                const auto weight0 = __builtin_bit_cast(ops::Frag, upper ? peer : mine);
+                const auto weight1 = __builtin_bit_cast(ops::Frag, upper ? mine : peer);
+                if (0U < live_tiles) {
+                    const auto a = gemm::detail::fragment(reinterpret_cast<const std::uint32_t*>(
+                        &stages[half_stage][lane & 15U][k / 8U]));
+                    const auto activation = __builtin_bit_cast(ops::Frag, a);
+                    constexpr auto operand = Fp16 ? ops::Operand::f16 : ops::Operand::bf16;
+                    acc0[0] = ops::mma<operand>(activation, weight0, acc0[0]);
+                    acc1[0] = ops::mma<operand>(activation, weight1, acc1[0]);
+                }
             }
         };
-        if constexpr (Fp16) {
-            step(0U, true);
+        for (unsigned stage_k = 0U; stage_k < stages_k; stage_k += 2U * kRegisterDecodeStageK) {
+            stage(stage_k, buffer[0]);
+            if (stage_k + kRegisterDecodeStageK < stages_k) stage(stage_k + kRegisterDecodeStageK, buffer[1]);
+        }
+    }
+    if constexpr (Depth == 1U) {
+        auto ready = weights.load_tile64(weight_column, 0U);
+        for (unsigned stage_k = 0U; stage_k < shape.K; stage_k += kRegisterDecodeStageK) {
+            auto current = ready;
+            if constexpr (Fp16) {
+                // take_fragment advances the register window in physical order.
+                // Swap its middle code packets and take their scales by logical K16.
+                const auto second_codes = current.codes.second;
+                current.codes.second = current.codes.third;
+                current.codes.third = second_codes;
+            }
+            // The publish barrier also retires readers of the other half. The
+            // next iteration writes that half while this one is still in use.
+            const unsigned half_stage = (stage_k / kRegisterDecodeStageK) & 1U;
+            if constexpr (SharedA) {
+                auto& stage = stages[half_stage];
+#pragma unroll
+                for (unsigned m = 0; m < RowTiles; ++m) {
+                    if (m >= live_tiles) continue;
+                    auto chunk = input[m] ? input[m][stage_k / 8U] : gemm::U4{};
+                    if constexpr (Fp16) chunk = fp16_activation_chunk(chunk);
+                    stage[16U * m + loader_row][loader_vector] = chunk;
+                }
+                __syncthreads();
+            }
+
+            const auto step = [&](unsigned k, bool prefetch) {
+                // The instruction expects both halves of a wave to carry the
+                // same B. Generate one column on each half, then swap to form
+                // the two replicated fragments without a duplicate decode.
+                // Issue the A load before the next B tile so waiting for A at
+                // the current WMMA need not drain the new B reads.
+                gemm::Frag prefetched_a;
+                if constexpr (lookahead && !SharedA) prefetched_a = direct_fragment(input[0], stage_k + k);
+                // Start the next run before the first decode in the early
+                // schedule. Its shorter live range can also help the row image.
+                if constexpr (predecode) {
+                    if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                        ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+                }
+                const auto fragment = current.take_fragment(k / 16U);
+                const auto mine = [&] {
+                    if constexpr (Fp16) return fp16_weight_fragment(fragment);
+                    else return __builtin_bit_cast(gemm::Frag, weight_fragment<Cached>(weights, fragment, cache));
+                }();
+                // Issue the next packed run while the current stage still has
+                // lane exchange and WMMA work to retire.
+                if constexpr ((!Interleaved || Early) && !predecode) {
+                    if (prefetch && stage_k + kRegisterDecodeStageK < shape.K)
+                        ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+                }
+                gemm::Frag peer;
+#pragma unroll
+                for (unsigned i = 0; i < 8U; ++i)
+                    peer[i] = STRIX_HIP_EXCHANGE16(mine[i], mine[i], false, false);
+                const auto weight0 = __builtin_bit_cast(ops::Frag, upper ? peer : mine);
+                const auto weight1 = __builtin_bit_cast(ops::Frag, upper ? mine : peer);
+#pragma unroll
+                for (unsigned m = 0; m < RowTiles; ++m) {
+                    if (m >= live_tiles) continue;
+                    gemm::Frag a;
+                    if constexpr (lookahead && !SharedA) a = prefetched_a;
+                    else if constexpr (!SharedA) a = direct_fragment(input[m], stage_k + k);
+                    else a = gemm::detail::fragment(reinterpret_cast<const std::uint32_t*>(
+                        &stages[half_stage][16U * m + (lane & 15U)][k / 8U]));
+                    const auto activation = __builtin_bit_cast(ops::Frag, a);
+                    constexpr auto operand = Fp16 ? ops::Operand::f16 : ops::Operand::bf16;
+                    acc0[m] = ops::mma<operand>(activation, weight0, acc0[m]);
+                    acc1[m] = ops::mma<operand>(activation, weight1, acc1[m]);
+                }
+            };
+            if constexpr (Fp16 && Straight) {
+                // Straight-line policy: the four K16 steps of a stage as one block (no 3-trip loop with its
+                // per-trip branch and register rotation); same K16 order, same bits.
+                step(0U, true);
+#pragma unroll
+                for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
+            } else if constexpr (Fp16) {
+                step(0U, true);
 #pragma unroll 1
-            for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
-        } else if constexpr (Interleaved && !Early) {
+                for (unsigned i = 1U; i < 4U; ++i) step(16U * pretile_fp16_k16(i), false);
+            } else if constexpr (Interleaved && !Early) {
 #pragma unroll 1
-            for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
-            if (stage_k + kRegisterDecodeStageK < shape.K)
-                ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
-        } else if constexpr (lookahead) {
-            // NVFP4 has half the code VGPRs of MXFP8 per K64. Only NVFP4
-            // keeps the next K64 run live for most of the current stage.
-            step(0U, true);
+                for (unsigned k = 0U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
+                if (stage_k + kRegisterDecodeStageK < shape.K)
+                    ready = weights.load_tile64(weight_column, stage_k + kRegisterDecodeStageK);
+            } else if constexpr (lookahead && Straight) {
+                step(0U, true);
+#pragma unroll
+                for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
+            } else if constexpr (lookahead) {
+                // NVFP4 has half the code VGPRs of MXFP8 per K64. Only NVFP4
+                // keeps the next K64 run live for most of the current stage.
+                step(0U, true);
 #pragma unroll 1
-            for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
-        } else {
+                for (unsigned k = 16U; k < kRegisterDecodeStageK; k += 16U) step(k, false);
+            } else {
 #pragma unroll 1
-            for (unsigned k = 0U; k < kRegisterDecodeStageK - 16U; k += 16U) step(k, false);
-            step(kRegisterDecodeStageK - 16U, true);
+                for (unsigned k = 0U; k < kRegisterDecodeStageK - 16U; k += 16U) step(k, false);
+                step(kRegisterDecodeStageK - 16U, true);
+            }
         }
     }
 
@@ -402,18 +570,56 @@ __device__ __forceinline__ void project_m128(const Tile& tile, unsigned batch, u
     }
 }
 
+template <bool Pretiled, class Args>
+__device__ __forceinline__ const std::uint8_t* pretile_image(const Args& descriptors, unsigned batch) {
+    if constexpr (!Pretiled) {
+        return nullptr;
+    } else {
+        return descriptors.nvfp4_pretile + descriptors.descriptor_experts[batch] *
+            (std::size_t{descriptors.inputs} / core::microscaled_pretile::kInputs *
+             (descriptors.outputs / core::microscaled_pretile::kColumns) * core::microscaled_pretile::kPanelBytes);
+    }
+}
+
 template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
           bool Early = false, bool Short = false, bool SharedA = SparseWaves == 0U, unsigned PanelRows = 0U, bool Fp16 = false,
-          unsigned PanelColumns = core::microscaled_pretile::kWideColumns>
+          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U,
+          bool Straight = false>
 __global__ __launch_bounds__(SparseWaves != 0U ? SparseWaves * kWaveThreads
                             : PanelRows == 128U ? WideM128Layout<PanelColumns>::kThreads : kThreads,
                             Short ? 6 : PanelRows != 0U ? 2 : 1)
+// Depth 2 keeps the short body's full occupancy (16 waves/SIMD = <= 96 VGPRs); depth 1 is unchanged.
+__attribute__((amdgpu_waves_per_eu(Depth > 1U ? 16U : 1U)))
 void kernel(typename Binding::Args descriptors) {
     constexpr unsigned wide_columns = PanelRows == 128U ? PanelColumns : core::microscaled_pretile::kWideColumns;
     constexpr bool linear_grid = Short || PanelRows != 0U;
     const unsigned n_tiles = linear_grid ? descriptors.outputs / wide_columns : 1U;
     const unsigned batch = linear_grid ? blockIdx.x / n_tiles : blockIdx.z;
     const unsigned panel = linear_grid ? blockIdx.x % n_tiles : blockIdx.x;
+    if constexpr (Persistent) {
+        // Items in the incumbent grid's expert-major order; CTA c takes c, c + width, ... (short_persistent_plan.hpp).
+        static_assert(Short && SharedA && SparseWaves == kSparseWorkgroupWaves && PanelRows == 0U && !Cached);
+        static_assert(!requires { Binding::template finish<SparseWaves * kWaveThreads>(descriptors); },
+                      "a per-CTA finish counts the CTAs of the one-CTA-per-item grid");
+        const unsigned items = short_persistent::live_items(
+            descriptors.tile_count ? *descriptors.tile_count : descriptors.count, descriptors.count, n_tiles);
+        const unsigned width = short_persistent::balanced_width(items, gridDim.x);
+        if (blockIdx.x >= width) return;
+        const unsigned lane = threadIdx.x & 31U;
+        const unsigned wave = threadIdx.x >> 5U;
+        __shared__ DecodeStage<16U> stages[2];
+        for (unsigned item = blockIdx.x; item < items; item += width) {
+            const unsigned tile_index = item / n_tiles;
+            if (!Binding::active(descriptors, tile_index)) return;  // the failure flag is uniform over the launch
+            const auto tile = Binding::bind(descriptors, tile_index);
+            project_decode<1U, SparseWaves, false, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth, Straight>(
+                tile, tile_index, 0U, lane, wave, item % n_tiles, stages, nullptr,
+                pretile_image<Pretiled>(descriptors, tile_index), descriptors.pair_rows != nullptr);
+            // The next item writes stage half 0 again: retire this item's readers first.
+            __syncthreads();
+        }
+        return;
+    }
     if (!Binding::active(descriptors, batch)) return;
     const auto tile = Binding::bind(descriptors, batch);
     const unsigned lane = threadIdx.x & 31U;
@@ -426,11 +632,7 @@ void kernel(typename Binding::Args descriptors) {
             cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
         }
     }
-    const std::uint8_t* image = nullptr;
-    if constexpr (Pretiled)
-        image = descriptors.nvfp4_pretile + descriptors.descriptor_experts[batch] *
-            (std::size_t{descriptors.inputs} / core::microscaled_pretile::kInputs *
-             (descriptors.outputs / core::microscaled_pretile::kColumns) * core::microscaled_pretile::kPanelBytes);
+    const std::uint8_t* image = pretile_image<Pretiled>(descriptors, batch);
     if constexpr (PanelRows == 128U) {
         static_assert(!Fp16 && Pretiled && SparseWaves == 0U);
         __shared__ M128Stage<WideM128Layout<PanelColumns>::kRows> a_stage;
@@ -446,7 +648,7 @@ void kernel(typename Binding::Args descriptors) {
     } else if constexpr (SparseWaves != 0U) {
         if constexpr (Short && SharedA) {
             __shared__ DecodeStage<16U> stages[2];
-            project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA, 16U, Fp16>(
+            project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA, 16U, Fp16, Depth, Straight>(
                 tile, batch, 0U, lane, wave, panel, stages, cache, image, descriptors.pair_rows != nullptr);
         } else {
             project_decode<1U, SparseWaves, Cached, Pretiled, Early, Short, SharedA>(
@@ -472,17 +674,31 @@ void kernel(typename Binding::Args descriptors) {
 // One worker handles every live panel for its expert and column slice.
 template <class Binding, unsigned SparseWaves = 0U, bool Cached = SparseWaves == 0U, bool Pretiled = false,
           bool Early = false, bool Short = false, bool SharedA = SparseWaves == 0U, unsigned PanelRows = 0U, bool Fp16 = false,
-          unsigned PanelColumns = core::microscaled_pretile::kWideColumns>
-inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t stream) {
+          unsigned PanelColumns = core::microscaled_pretile::kWideColumns, bool Persistent = false, unsigned Depth = 1U,
+          bool Straight = false>
+inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t stream, unsigned persistent_width = 0U) {
     constexpr unsigned columns = SparseWaves != 0U ? SparseWaves * kWaveThreads
                                  : PanelRows == 128U ? PanelColumns : gemm::kBN;
     constexpr unsigned threads = SparseWaves != 0U ? SparseWaves * kWaveThreads
                                  : PanelRows == 128U ? WideM128Layout<PanelColumns>::kThreads : kThreads;
-    const dim3 grid = Short || PanelRows != 0U ? dim3((args.outputs / columns) * args.count)
-                                              : dim3(args.outputs / columns, 1U, args.count);
+    if (Persistent && persistent_width == 0U) return hipErrorInvalidValue;
+    const dim3 grid = Persistent ? dim3(persistent_width)
+                      : Short || PanelRows != 0U ? dim3((args.outputs / columns) * args.count)
+                                                 : dim3(args.outputs / columns, 1U, args.count);
+    unsigned lds_reserve = 0U;
+    if constexpr (Short && Pretiled && !Persistent && Depth == 1U && SparseWaves != 0U && SharedA) {
+        lds_reserve = short_occupancy_lds();
+        constexpr unsigned static_lds = 2U * sizeof(DecodeStage<16U>);
+        if (lds_reserve > kShortMaxLdsPerCta - static_lds) {
+            std::fprintf(stderr, "strix-hip-moe-short lds_pad=%u refused: %u B static + reserve exceeds 64 KiB per CTA\n",
+                         lds_reserve, static_lds);
+            return hipErrorInvalidValue;
+        }
+    }
     STRIX_HIP_LAUNCH(Rdna3Layout,
-        kernel<Binding, SparseWaves, Cached, Pretiled, Early, Short, SharedA, PanelRows, Fp16, PanelColumns>
-            <<<grid, threads, 0, stream>>>(args));
+        kernel<Binding, SparseWaves, Cached, Pretiled, Early, Short, SharedA, PanelRows, Fp16, PanelColumns, Persistent,
+               Depth, Straight>
+            <<<grid, threads, lds_reserve, stream>>>(args));
     return hipGetLastError();
 }
 
@@ -510,6 +726,31 @@ inline hipError_t launch_wide_pretile(const typename Binding::Args& args, hipStr
     return launch_decode<Binding, 0U, false, true, true, false, true, 64U, Fp16>(args, stream);
 }
 
+// The predecoded short schedules (NVFP4 pretile, BF16 or FP16 arithmetic) under the persistent trait / stage depth.
+template <class Binding, bool Fp16>
+inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipStream_t stream, unsigned width,
+                                       unsigned depth, bool straight) {
+    constexpr unsigned waves = kSparseWorkgroupWaves;
+    constexpr unsigned columns = core::microscaled_pretile::kWideColumns;
+    // Depth 2 assumes K is a positive multiple of the K64 stage (project_decode's clamped tail loads).
+    if (depth == 2U && (args.inputs < kRegisterDecodeStageK || args.inputs % kRegisterDecodeStageK != 0U))
+        return hipErrorInvalidValue;
+    if (width != 0U) {
+        if (depth == 2U)
+            return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
+        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
+    }
+    if (depth == 2U)
+        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);
+    if (straight) {
+        // Receipt where the straight body is actually taken (the persistent and depth-2 bodies ignore the switch).
+        static const bool receipt = (std::fprintf(stderr, "strix-hip-moe-short straight=1 body=one-stage identity=unchanged\n"), true);
+        (void)receipt;
+        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 1U, true>(args, stream);
+    }
+    return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16>(args, stream);
+}
+
 template <class Binding>
 inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t stream) {
     constexpr bool nvfp4 = decltype(std::declval<typename Binding::Tile>().weights)::kNvfp4;
@@ -517,11 +758,30 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
     const unsigned panels = args.outputs / core::microscaled_pretile::kWideColumns;
     if (panels == 0U || args.count > std::numeric_limits<unsigned>::max() / panels)
         return hipErrorInvalidValue;
-    if constexpr (nvfp4)
-        if (args.arithmetic == Arithmetic::pretile_fp16)
-            return launch_decode<Binding, waves, false, true, true, true, true, 0U, true>(args, stream);
-    if constexpr (nvfp4)
-        if (args.nvfp4_pretile) return launch_decode<Binding, waves, false, true, true, true, true>(args, stream);
+    if constexpr (nvfp4) {
+        const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
+        if (fp16 || args.nvfp4_pretile) {
+            const auto config = short_persistent_config();
+            constexpr bool has_finish = requires { Binding::template finish<waves * kWaveThreads>(args); };
+            const unsigned width = has_finish || !config.persistent() ? 0U
+                : short_persistent::launch_width(panels * args.count,
+                                                 hip::arch::detail::current_device_caps().compute_units,
+                                                 config.ctas_per_cu);
+            static const bool receipt = [&] {
+                if (config.persistent() || config.depth != 1U)
+                    std::fprintf(stderr, "strix-hip-moe-short persist_per_cu=%u depth=%u (0 auto: 2 at <= %u rows) "
+                                 "compute_units=%u finish_refused=%d identity=unchanged\n", config.ctas_per_cu,
+                                 config.depth, short_persistent::kAutoDepthMaxRows,
+                                 hip::arch::detail::current_device_caps().compute_units, has_finish ? 1 : 0);
+                return true;
+            }();
+            (void)receipt;
+            const unsigned depth = short_persistent::resolve_depth(config.depth, args.max_tile_rows);
+            const bool straight = short_straight_switch();
+            return fp16 ? launch_short_pretile<Binding, true>(args, stream, width, depth, straight)
+                        : launch_short_pretile<Binding, false>(args, stream, width, depth, straight);
+        }
+    }
     return launch_decode<Binding, waves, false, false, true, true, true>(args, stream);
 }
 

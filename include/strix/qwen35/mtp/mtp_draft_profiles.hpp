@@ -32,12 +32,21 @@ struct MtpDraftTarget {
     // costs a full serial forward, speculation cannot beat plain decode, and the shared resolver must not pick it
     // by default (the draft stays discoverable for an explicit --mtp run).
     bool batched_verify = false;
+    // The window's grouped expert union: the A8 gate/up kernels, or, for a target whose EXACT MoE is the moe-wave-rows
+    // per-row chain without A8 (Qwen4), the exact grouped profile (moe_exact_window_rows_profile; validate_resolved_mtp_cli).
+    bool window_expert_union = true;
+    // Without a shipped draft vocabulary the draft head may fall back to a context vocabulary (only ids already seen in
+    // prompt+output, --mtp-draft-context-vocab) or keep the full head. A context head can never propose a first-seen
+    // token, which caps acceptance on short prompts; a target without a profiled context head keeps the full Q8 head.
+    bool context_draft_vocab = true;
 };
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
-// models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets).
+// models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
+// are verified in the same compiled window once the capability prompt route admits the contract's rows families
+// (qwen_lever::prompt_capability); a bound native drafter bundle turns that route on by default (hip_decode_options).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), false};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false};
 
 struct MtpDraftProfile {
     std::string_view name;

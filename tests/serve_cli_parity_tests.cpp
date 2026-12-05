@@ -4,6 +4,7 @@
 // difference that no longer exists. `--print` prints both resolved configurations side by side (the report tools use it).
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 
 #include <array>
@@ -136,6 +137,33 @@ void helper_tests() {
     const auto g = sp::from_args(args);
     check(g.size() == 3U && g.at("arg:--rank") == "0" && g.at("arg:--tp").empty() && g.at("arg:--rows") == "8 16", "from_args");
     check(sp::text("f", sp::compare(a, b, {})).find("f UNEXPLAINED y cli=2 server=3") != std::string::npos, "report text");
+}
+
+// Shared block-drafter levers (strix/profile/drafter.hpp): the CLI and the server construct the drafter with the
+// resolved tier and read the split-KV window switch through the one resolver; an explicit 1 outside TURBO refuses.
+void drafter() {
+    namespace pd = strix::profile::drafter;
+    using strix::profile::Name;
+    for (const bool hip : {true, false})
+    for (const char* value : {static_cast<const char*>(nullptr), "0", "1"})
+        for (const Name tier : {Name::standard, Name::fast, Name::quality, Name::turbo}) {
+            const strix::profile::Lookup env = [value](const char* key) -> const char* {
+                return std::string_view(key) == pd::kSplitKvWindowEnv ? value : nullptr;
+            };
+            const auto resolved = [&]() -> std::string {
+                try { return pd::split_kv_window(tier, hip, env) ? "1" : "0"; }
+                catch (const std::invalid_argument& e) { return std::string("refused: ") + e.what(); }
+            };
+            const sp::Config cli{{std::string(pd::kSplitKvWindow), resolved()}};
+            const sp::Config server{{std::string(pd::kSplitKvWindow), resolved()}};
+            gate("drafter", cli, server, {});
+            const bool on = value && std::string_view(value) == "1";
+            const std::string want = !on ? "0"
+                : tier != Name::turbo ? "refused: STRIX_DRAFT_SPLITKV_WINDOW=1 requires the TURBO profile"
+                : hip ? "1" : "refused: " + std::string(pd::kSplitKvWindowBackendRefusal);
+            check(cli.at(std::string(pd::kSplitKvWindow)) == want,
+                  "drafter: split-KV window resolves to " + want + " (" + strix::profile::name(tier) + (hip ? ", hip" : ", other backend") + ")");
+        }
 }
 
 void qwen27() {
@@ -1241,6 +1269,8 @@ int main(int argc, char** argv) {
 #endif
             return g_failures ? 1 : 0;
         }
+        std::cout << "included: drafter (shared block-drafter levers)\n";
+        drafter();
         std::cout << "included: qwen27 (HIP drafter source and opt-out)\n";
         qwen27();
         expected.erase("qwen27");

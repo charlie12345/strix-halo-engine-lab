@@ -65,3 +65,12 @@ strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests
     SOURCES tests/serve/fixed_spec_round_tests.cpp
     LIBS strix_serve)
+# Fixed served depth switch (STRIX_SERVE_FIXED_DEPTH): K for every live lane, structural caps only, receipt.
+strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
+    SOURCES tests/serve/fixed_serve_depth_tests.cpp
+    LIBS strix_serve)
+# Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
+# padded class up to the pass budget; off keeps the incumbent clamp.
+strix_servespec_host_test(NAME strix-wide-mixed-graph-tests
+    SOURCES tests/serve/wide_mixed_graph_tests.cpp
+    LIBS strix_serve)

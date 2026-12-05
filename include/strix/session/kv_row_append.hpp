@@ -284,6 +284,7 @@ struct VisitKvRows {
     unsigned device_slots{};
     attn::kv_grouped_rows::Pages pages{};
     attn::kv_grouped_rows::Pages host_pages{};  // host mirror of the paged visit's directory
+    kv::Writer writer = kv::Writer::standard;  // writer variant of `form` (kv::effective_writer of the process writer)
 };
 
 template <class Plan>
@@ -298,7 +299,8 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
         return {nullptr, nullptr, layout.kv_rows, layout.kv.ring != 0U, layout.kv_form,
                 nullptr, nullptr, layout.kv_rows,
                 {planes.page_table + group.directory_offset, key, value, {}, group.block_rows},
-                {planes.host_page_table + group.directory_offset, key, value, {}, group.block_rows}};
+                {planes.host_page_table + group.directory_offset, key, value, {}, group.block_rows},
+                kv::effective_writer(layout.kv_form, kv::process_writer())};
     }
     const auto host_words = plan.host_kv_elements_per_plane();
     if (planes.keys.size() < plan.kv_elements_per_plane() ||
@@ -311,7 +313,7 @@ VisitKvRows slice_kv_visit(const Plan& plan, typename Plan::Visit visit, KvRowPl
             layout.kv_rows, layout.kv.ring != 0U, layout.kv_form,
             layout.placement.host ? planes.host_keys.data() + layout.host_kv_offset : nullptr,
             layout.placement.host ? planes.host_values.data() + layout.host_kv_offset : nullptr,
-            layout.placement.device};
+            layout.placement.device, {}, {}, kv::effective_writer(layout.kv_form, kv::process_writer())};
 }
 
 // Host-side transfers split a logical row span at physical block boundaries.

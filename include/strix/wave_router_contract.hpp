@@ -23,15 +23,17 @@ inline constexpr bool staged_router_one_row_eligible(std::uint64_t hidden, std::
     return hidden == 2560 && experts != 0 && hidden_address != 0 && hidden_address % 16U == 0 &&
         weight_address != 0 && weight_address % 16U == 0;
 }
-// Steps trait of that same staged one-row kernel (Steps chunks of 128 features; the chain order does not depend on
-// Steps): 20 for hidden 2560, 16 for hidden 2048 (Qwen4-35B-A3B). The 16-chunk instantiation is opt-in
-// (STRIX_ROUTER_STAGED_STEPS16=1) until its device identity ticket. 0 = not eligible, the caller keeps its form.
+// Steps trait of that same staged one-row kernel (Steps = hidden / 128 chunks of 128 features; the chain order does not
+// depend on Steps): 20 for hidden 2560, 16 for hidden 2048 (Qwen4-35B-A3B). The 16-chunk instantiation is the default
+// (q4_run2 receipt: decode ids equal x4, -0.48 ms/step kernel time); steps16 = false (STRIX_ROUTER_STAGED_STEPS16=0)
+// opts out. 0 = not eligible, the caller keeps its form.
 inline constexpr std::uint32_t staged_router_one_row_steps(std::uint64_t hidden, std::uint64_t experts,
     std::uintptr_t hidden_address, std::uintptr_t weight_address, bool steps16) noexcept {
-    if (staged_router_one_row_eligible(hidden, experts, hidden_address, weight_address)) return 20U;
+    if (staged_router_one_row_eligible(hidden, experts, hidden_address, weight_address))
+        return static_cast<std::uint32_t>(hidden / 128U);
     if (steps16 && hidden == 2048 && experts != 0 && hidden_address != 0 && hidden_address % 16U == 0 &&
         weight_address != 0 && weight_address % 16U == 0)
-        return 16U;
+        return static_cast<std::uint32_t>(hidden / 128U);
     return 0U;
 }
 

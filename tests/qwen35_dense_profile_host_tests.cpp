@@ -414,7 +414,7 @@ int main() {
                   text.find("TURBO gate not run") != std::string::npos, "TURBO startup announces quality and qualification");
 
         Pairs explicit_arms{{"dense_activation", "on"}, {"drafter_window", "15"}};
-        auto kv = qp::resolve_kv(Name::turbo, qp::kvp::Request{qp::kvp::Precision::fp8, false, "--kv"},
+        auto kv = qp::resolve_kv(Name::turbo, qp::kvp::Request{qp::kvp::Precision::fp8, false, "--kv", {}},
                                  regime.route, explicit_arms);
         const auto explicit_run = qp::resolve(Name::turbo, regime, explicit_arms);
         Options options;
@@ -625,7 +625,7 @@ int main() {
             const qp::TurboEvidence valid[] = {{large.weights, large.route, "fixture", gates, gains}};
             for (const auto ledger : {std::span<const qp::TurboEvidence>{}, std::span<const qp::TurboEvidence>(valid)}) {
                 Pairs forced;
-                const auto kv_fp8 = qp::resolve_kv(Name::fast, qp::kvp::Request{qp::kvp::Precision::fp8, false, "--kv"},
+                const auto kv_fp8 = qp::resolve_kv(Name::fast, qp::kvp::Request{qp::kvp::Precision::fp8, false, "--kv", {}},
                                                    large.route, forced);
                 const auto run = qp::resolve(Name::fast, large, forced, qp::qualified, ledger);
                 Options forced_options;

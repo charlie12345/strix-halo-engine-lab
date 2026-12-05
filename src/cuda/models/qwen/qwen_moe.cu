@@ -29,6 +29,15 @@
 #include "strix/cuda/qwen_moe.hpp"
 #include "strix/cuda/qwen_quant.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
+#include "moe_core/expert_gemm_select.hpp"
+// Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the Qwen4 CUDA MoE expert storage has no table row on any backend
+// or regime (no block-scaled body for it), so every launch keeps the incumbent kernels of this file.
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::gguf_kquant,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "Qwen4 CUDA MoE: a shared expert GEMM body now exists for gguf_kquant; bind it here (expert_tile_plan + launch_small_m)");
+static_assert(!::strix::moe_core::expert_gemm::has_body(::strix::moe_core::expert_gemm::ExpertWeights::gguf_iq,
+                  ::strix::lowprec::capabilities(::strix::lowprec::Device::sm_120)),
+              "Qwen4 CUDA MoE: a shared expert GEMM body now exists for gguf_iq; bind it here (expert_tile_plan + launch_small_m)");
 
 #include <cuda_fp16.h>
 

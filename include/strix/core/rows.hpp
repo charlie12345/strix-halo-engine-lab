@@ -113,6 +113,49 @@ struct RowGrid {
     [[nodiscard]] constexpr bool reaches_wave_target() const { return blocks != 0U && blocks >= target_blocks; }
 };
 
+// Workgroup order of a (column block x row block) grid. Column-major (incumbent): grid x = column block, so every
+// weight panel of row block 0 is dispatched before row block 1 reads the same panels again; past the last-level cache
+// each extra row block re-reads the whole weight image from DRAM. Panel-major: grid x = row block, so the row blocks
+// of one weight panel are consecutive workgroups and their reads of the panel overlap in L2 / MALL. Every workgroup
+// still owns exactly one (column, row block) cell: per-cell work, K order and stored bits do not depend on the order.
+struct GridCell {
+    std::uint32_t column = 0;
+    std::uint32_t row_block = 0;
+};
+struct GridDims {
+    std::uint32_t x = 0;
+    std::uint32_t y = 0;
+};
+
+[[nodiscard]] constexpr GridDims cell_grid(std::uint32_t column_blocks, std::uint32_t row_blocks, bool panel_major) {
+    return panel_major ? GridDims{row_blocks, column_blocks} : GridDims{column_blocks, row_blocks};
+}
+
+// Staged row-grid schedule (STRIX_HIP_DENSE_STAGED_ROWS): the direct sweep loads every row's activations once per
+// wave of a few outputs (16 B of FP32 activation per output per K at 16 rows = 8x the BF16 weight bytes), so a wide
+// verify is bound by activation requests, not by the weight stream. The staged sweep (gemv_rows_staged.inc) loads them
+// once per block into LDS with contiguous loads. It keeps the block's output width (kStagedRowWaves waves x
+// staged_outputs_per_wave = the direct block's 4 waves x tile), so the column-block plan and the cell map do not
+// change; each accumulator keeps the shared sweep's order, so the bits do not change either. Buckets of 8..16 rows
+// (one LDS buffer, at most 32 KiB); smaller buckets keep the direct sweep.
+inline constexpr std::uint32_t kStagedRowWaves = 8U;
+
+[[nodiscard]] constexpr bool staged_row_bucket(std::uint32_t rows_per_block) {
+    return rows_per_block >= 8U && rows_per_block <= 16U;
+}
+
+[[nodiscard]] constexpr std::uint32_t staged_outputs_per_wave(std::uint32_t block_outputs) {
+    return block_outputs / kStagedRowWaves;
+}
+
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr GridCell grid_cell(std::uint32_t block_x, std::uint32_t block_y, bool panel_major) {
+    return panel_major ? GridCell{block_y, block_x} : GridCell{block_x, block_y};
+}
+
 // Partition independent activation rows without changing their K or store
 // order. Buckets are multiples of the body's row quantum. Occupancy is limited
 // by the minimum bucket and the row extent; a shortfall is represented as such.
@@ -147,6 +190,157 @@ struct RowGridShape {
         if (grid.blocks > best.blocks) best = grid;
     }
     return best;
+}
+
+// Weight-resident row sweep (BF16 tight decode chain, many verify rows): each wave keeps its outputs' K chunks for
+// its lane class in registers and sweeps every live row, so the weights leave memory once per launch instead of
+// once per row block of row_grid. Activations are staged in LDS, kResidentStageRows rows x 32 chunks per stage.
+// The block covers the same outputs as the 16-row tight tile (waves x outputs per wave = 16).
+inline constexpr std::uint32_t kResidentWaves = 8;
+inline constexpr std::uint32_t kResidentOutputsPerWave = 2;
+inline constexpr std::uint32_t kResidentBlockOutputs = kResidentWaves * kResidentOutputsPerWave;
+inline constexpr std::uint32_t kResidentStageRows = 8;
+inline constexpr std::uint32_t kResidentMaxChunksPerLane = 6;   // K <= 6 x 32 x 16 = 3072
+inline constexpr std::uint32_t kResidentMinRows = 17;           // one 16-row bucket re-reads nothing
+inline constexpr std::uint32_t kResidentMinBlocksPerUnit = 2;   // below this the sweep under-fills the device
+
+[[nodiscard]] constexpr std::uint32_t resident_chunks_per_lane(std::uint32_t inputs) {
+    return static_cast<std::uint32_t>(ceil_div(inputs / 16U, 32U));
+}
+
+// Admission of one launch (backend-neutral; the kernel body is per backend). column_blocks counts kResidentBlockOutputs
+// output blocks over all members of the group.
+[[nodiscard]] constexpr bool resident_rows_admitted(std::uint32_t inputs, std::uint32_t rows,
+                                                    std::uint64_t column_blocks, std::uint32_t units) {
+    return inputs != 0U && inputs % 16U == 0U && resident_chunks_per_lane(inputs) <= kResidentMaxChunksPerLane &&
+           rows >= kResidentMinRows && units != 0U &&
+           column_blocks >= std::uint64_t{units} * kResidentMinBlocksPerUnit;
+}
+
+// Stage layout (the read side of gemv_rows_staged.inc): float4 (row, part, chunk) of a stage sits at
+// (row * 4 + part) * 32 + chunk, so lane `chunk` reads 16 B lane-contiguous (no bank conflict). Slot j (one thread)
+// stages the 4 parts of chunk j % 32 of row j / 32: each store instruction (one part) is lane-contiguous too. The
+// gemv_rows_staged.inc store order (4 consecutive threads = 4 parts of one chunk, 512 B apart) costs 19 % LDS bank
+// conflicts on gfx1151 (rocprofv3 SQC_LDS_BANK_CONFLICT / SQC_LDS_IDX_ACTIVE).
+inline constexpr std::uint32_t kResidentStageFloat4 = kResidentStageRows * 128U;
+inline constexpr std::uint32_t kResidentStageSlots = kResidentStageRows * 32U;
+static_assert(kResidentStageSlots == kResidentWaves * 32U, "one stage slot per thread");
+struct ResidentStageSlot {
+    std::uint32_t row, chunk;
+};
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr ResidentStageSlot resident_stage_slot(std::uint32_t j) {
+    return {j / 32U, j % 32U};
+}
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr std::uint32_t resident_stage_index(std::uint32_t row, std::uint32_t part, std::uint32_t chunk) {
+    return (row * 4U + part) * 32U + chunk;
+}
+
+// Times a launch streams its weight matrix: row_grid once per row block, the resident sweep once.
+[[nodiscard]] constexpr std::uint32_t weight_passes(bool resident, const RowGrid& grid) {
+    return resident ? 1U : grid.row_blocks;
+}
+
+// Streamed ring schedule of the same row sweep (rocprofv3 on gfx1151, 8,608 x K2,304 at 32 rows: the resident form
+// spends VALU 220 us + DRAM 192 us ~= the measured 450 us, i.e. the up-front weight load and the stage sweep run in
+// series, phase-locked across the device's equal block rounds). Loop nest: row group (kStreamGroupRows rows) -> chunk
+// step s ascending -> kResidentStageRows-row pass of the group. Only the weights of step s are live, in a register ring
+// of kStreamRingDepth steps: the ring slot of step s is refilled with step s + depth right after the last pass of step s
+// consumed it, so each weight chunk has depth x passes stages of compute to arrive. Every (output, row) still sums its
+// chunks lane, lane + 32, ... ascending with the same elements and the same store: the bits of the row grid.
+inline constexpr std::uint32_t kStreamGroupPasses = 4;
+inline constexpr std::uint32_t kStreamGroupRows = kStreamGroupPasses * kResidentStageRows;
+inline constexpr std::uint32_t kStreamRingDepth = 2;
+
+[[nodiscard]] constexpr std::uint32_t stream_groups(std::uint32_t rows) {
+    return static_cast<std::uint32_t>(ceil_div(rows, kStreamGroupRows));
+}
+// Live 8-row passes of row group `group` (1..kStreamGroupPasses; uniform over the block).
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr std::uint32_t stream_group_passes(std::uint32_t rows, std::uint32_t group) {
+    const std::uint32_t left = rows - group * kStreamGroupRows;
+    const std::uint32_t passes = (left + kResidentStageRows - 1U) / kResidentStageRows;
+    return passes < kStreamGroupPasses ? passes : kStreamGroupPasses;
+}
+// One activation stage of the streamed sweep and its successor in sweep order (valid = false past the last stage).
+// The sequence walks every pass slot of a group (kStreamGroupPasses, even), so stage parity = pass % 2 is a constant in
+// the unrolled kernel; slots past the live rows are dead stages (stream_stage_live false: no fetch, no FMA).
+struct StreamStage {
+    std::uint32_t group = 0, step = 0, pass = 0;
+    bool valid = false;
+};
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr bool stream_stage_live(StreamStage at, std::uint32_t rows) {
+    return at.valid && (at.group * kStreamGroupPasses + at.pass) * kResidentStageRows < rows;
+}
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr StreamStage stream_next(StreamStage at, std::uint32_t rows, std::uint32_t steps) {
+    if (at.pass + 1U < kStreamGroupPasses) return {at.group, at.step, at.pass + 1U, true};
+    if (at.step + 1U < steps) return {at.group, at.step + 1U, 0U, true};
+    if ((at.group + 1U) * kStreamGroupRows < rows) return {at.group + 1U, 0U, 0U, true};
+    return {};
+}
+// Ring slot of step s.
+[[nodiscard]]
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+constexpr std::uint32_t stream_ring_slot(std::uint32_t step) {
+    return step % kStreamRingDepth;
+}
+
+// Per-launch choice among the shared BF16 wide-verify schedules (backend-neutral; kernels are per backend).
+// sweep: 0 row grid, 1 resident, 2 streamed (STRIX_HIP_DENSE_RESIDENT_ROWS). Panel-major (rf_hipdense3 counters: -17..-26 %
+// at 2-4 row blocks on a matrix larger than the last-level cache, 3.5x slower at 16 blocks, a tie on cache-resident
+// matrices) is taken only for weight_bytes > cache_bytes and 2..4 row blocks, and only on the row grid.
+enum class WideSchedule : std::uint8_t { row_grid, panel_major, resident, streamed };
+inline constexpr std::uint32_t kPanelMajorMinRowBlocks = 2;
+inline constexpr std::uint32_t kPanelMajorMaxRowBlocks = 4;
+struct WideShape {
+    std::uint64_t weight_bytes = 0;   // all members of the launch group
+    std::uint32_t inputs = 0;
+    std::uint32_t rows = 0;
+    std::uint64_t column_blocks = 0;  // kResidentBlockOutputs output blocks over the group
+    std::uint32_t units = 0;
+    std::uint32_t row_blocks = 0;     // of the row grid the launch would otherwise use
+    std::uint64_t cache_bytes = 0;    // last-level (beyond-L2) cache of the device
+    bool same_inputs = true;
+};
+[[nodiscard]] constexpr bool panel_major_admitted(const WideShape& s) {
+    return s.weight_bytes > s.cache_bytes && s.row_blocks >= kPanelMajorMinRowBlocks &&
+           s.row_blocks <= kPanelMajorMaxRowBlocks;
+}
+[[nodiscard]] constexpr WideSchedule wide_dense_schedule(const WideShape& s, std::uint32_t sweep, bool panel) {
+    if (sweep != 0U && sweep <= 2U && s.same_inputs && resident_rows_admitted(s.inputs, s.rows, s.column_blocks, s.units))
+        return sweep == 1U ? WideSchedule::resident : WideSchedule::streamed;
+    return panel && panel_major_admitted(s) ? WideSchedule::panel_major : WideSchedule::row_grid;
+}
+// Times a launch reads its weight matrix from beyond L2 (panel-major: the row blocks of a panel are adjacent
+// workgroups, nominally once).
+[[nodiscard]] constexpr std::uint32_t weight_passes(WideSchedule schedule, const RowGrid& grid, std::uint32_t rows) {
+    switch (schedule) {
+    case WideSchedule::row_grid: return grid.row_blocks;
+    case WideSchedule::panel_major: return 1U;
+    case WideSchedule::resident: return 1U;
+    case WideSchedule::streamed: return stream_groups(rows);
+    }
+    return grid.row_blocks;
 }
 
 enum class Form : std::uint8_t { row_tile, nvfp4_split_k, mxfp8_split_k };

@@ -61,7 +61,7 @@ std::uint64_t next_prime(std::uint64_t v) { ++v; while (!is_prime(v)) ++v; retur
 }  // namespace
 
 PleHashContract ple_hash_contract() {
-    constexpr std::uint64_t vocab = 248320, seed = 1234, base = 20000000;
+    constexpr std::uint64_t vocab = ::strix::cuda::qwen_exp::kShape.vocab, seed = ::strix::cuda::qwen_exp::kShape.ple_hash_seed, base = ::strix::cuda::qwen_exp::kShape.ple_hash_base;
     PleHashContract c;
     const auto maximum = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
     const auto half_bound = std::max<std::uint64_t>(1ULL, maximum / vocab / 2ULL);
@@ -619,18 +619,25 @@ __global__ __launch_bounds__(256) void mtp_hyper_norm_kernel(const std::uint16_t
 // f = 640 t + 128 s + 4 L + j (s = 0..4, j = 0..3 ascending) from +0; butterfly xor 16..1; total = 0 + red[0] + .. + red[15];
 // scaled = total / 4; low = scaled * (1 / (1 + expf(-scaled))). Block: 2 outputs x 4 rows.
 constexpr unsigned kSplitOuts = 2U, kSplitRows = 4U;
+// 16 tiles (waves) of kExpanded / 16 features each, walked in sub-chunks of 128 (32 lanes x 4): 640 = 5 sub-chunks (Flash Next),
+// 512 = 4 (Qwen4). A tile is kSplitTileBlocks Q8 blocks of 32 features.
+constexpr unsigned kSplitTiles = 16U, kSplitTile = kExpanded / kSplitTiles, kSplitSubs = kSplitTile / 128U, kSplitTileBlocks = kSplitTile / 32U;
+static_assert(kSplitTiles * kSplitTile == kExpanded && kSplitTile % 128U == 0U && kSplitSubs * 128U == kSplitTile,
+              "mtp hyper low: 16 tiles of whole 128-feature sub-chunks");
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kSplitTile == 640U && kSplitSubs == 5U && kSplitTileBlocks == 20U),
+              "flash next: 640-feature tiles, 5 sub-chunks, 20 Q8 blocks");
 __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_normalized, const std::uint8_t* down,
     std::uint32_t rows, float* low, am::Tables tb) {
-    __shared__ float red[kSplitRows][16][kSplitOuts];
+    __shared__ float red[kSplitRows][kSplitTiles][kSplitOuts];
     const unsigned lane = threadIdx.x & 31U, tile = threadIdx.x >> 5U;
     const unsigned o0 = blockIdx.x * kSplitOuts, r0 = blockIdx.y * kSplitRows;
-    float coef[kSplitOuts][5][4];
+    float coef[kSplitOuts][kSplitSubs][4];
 #pragma unroll
     for (unsigned o = 0; o < kSplitOuts; ++o)
 #pragma unroll
-        for (unsigned s = 0; s < 5U; ++s) {
+        for (unsigned s = 0; s < kSplitSubs; ++s) {
             const std::uint8_t* blk = down + static_cast<std::uint64_t>(o0 + o) * (kExpanded / 32U) * 34U +
-                static_cast<std::uint64_t>(tile * 20U + 4U * s + lane / 8U) * 34U;
+                static_cast<std::uint64_t>(tile * kSplitTileBlocks + 4U * s + lane / 8U) * 34U;
             const float scale = half_at(blk);
 #pragma unroll
             for (unsigned j = 0; j < 4U; ++j)
@@ -638,15 +645,15 @@ __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_norm
         }
 #pragma unroll
     for (unsigned r = 0; r < kSplitRows; ++r) {
-        const float* x = hc_normalized + static_cast<std::uint64_t>(min(r0 + r, rows - 1U)) * kExpanded + tile * 640U + lane * 4U;
-        float xs[5][4];
+        const float* x = hc_normalized + static_cast<std::uint64_t>(min(r0 + r, rows - 1U)) * kExpanded + tile * kSplitTile + lane * 4U;
+        float xs[kSplitSubs][4];
 #pragma unroll
-        for (unsigned s = 0; s < 5U; ++s) { const float4 v = *reinterpret_cast<const float4*>(x + s * 128U); xs[s][0] = v.x; xs[s][1] = v.y; xs[s][2] = v.z; xs[s][3] = v.w; }
+        for (unsigned s = 0; s < kSplitSubs; ++s) { const float4 v = *reinterpret_cast<const float4*>(x + s * 128U); xs[s][0] = v.x; xs[s][1] = v.y; xs[s][2] = v.z; xs[s][3] = v.w; }
 #pragma unroll
         for (unsigned o = 0; o < kSplitOuts; ++o) {
             float sum = 0.0F;
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
+            for (unsigned s = 0; s < kSplitSubs; ++s)
 #pragma unroll
                 for (unsigned j = 0; j < 4U; ++j) sum = __fmaf_rn(xs[s][j], coef[o][s][j], sum);
 #pragma unroll
@@ -659,7 +666,7 @@ __global__ __launch_bounds__(512) void mtp_hyper_low_kernel(const float* hc_norm
         const unsigned r = threadIdx.x / kSplitOuts, o = threadIdx.x % kSplitOuts;
         if (r0 + r < rows && o0 + o < kMtpRank) {
             float total = 0.0F;
-            for (unsigned k = 0; k < 16U; ++k) total = __fadd_rn(total, red[r][k][o]);
+            for (unsigned k = 0; k < kSplitTiles; ++k) total = __fadd_rn(total, red[r][k][o]);
             const float scaled = __fdiv_rn(total, static_cast<float>(kHc));
             const float sig = __fdiv_rn(1.0F, __fadd_rn(1.0F, am::amd_expf(tb, -scaled)));
             low[static_cast<std::uint64_t>(r0 + r) * kMtpRank + o0 + o] = __fmul_rn(scaled, sig);

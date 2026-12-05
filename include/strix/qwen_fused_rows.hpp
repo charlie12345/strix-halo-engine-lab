@@ -30,4 +30,15 @@ inline gguf::FileInfo read_model_header(const std::filesystem::path& path, gguf:
     return info;
 }
 
+// One part of a split model file ("...-0000k-of-0000n.gguf"): the row counts come from the part that carries the
+// metadata (`metadata_path`, the first part); the same path for a single file is read_model_header.
+inline gguf::FileInfo read_part_header(const std::filesystem::path& path, const std::filesystem::path& metadata_path,
+                                       gguf::FusedRowReceipt* receipt = nullptr) {
+    if (path == metadata_path) return read_model_header(path, receipt);
+    auto info = gguf::read_file(path);
+    auto split = gguf::split_fused_rows(info, gguf::read_file(metadata_path), rules);
+    if (receipt != nullptr) *receipt = std::move(split);
+    return info;
+}
+
 }  // namespace strix::qwen_fused

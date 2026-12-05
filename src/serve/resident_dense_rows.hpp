@@ -11,6 +11,8 @@
 
 namespace strix::serve {
 
+static_assert(ResidentDensePolicy::tight_verify_rows == core::gemv_rows::max_rows);
+
 // The short controller uses a wave FP32 dot. Its prefill-only image and
 // fused gate epilogues bind WMMA, even when the ordinary dense call is tight.
 // Packed decode/verify keeps the fused tight controller at every row count, also under the fixed WMMA dense identity
@@ -35,9 +37,9 @@ struct ResidentHipDenseRows {
 
     [[nodiscard]] bool preserves_decode_rows(unsigned) const noexcept { return verify; }
 
-    [[nodiscard]] bool uses_fixed_short_tile(unsigned rows) const noexcept {
-        return policy.hip_fixed_wmma() && rows <= core::f16_tile_gemm::Bf16FewRowsShape::rows;
-    }
+    // Every call height under the fixed identity (ResidentDensePolicy::hip_fixed_rows): a height cutoff here made a
+    // prompt row's bits follow the chunk the scheduler cut.
+    [[nodiscard]] bool binds_fixed_identity(unsigned rows) const noexcept { return policy.hip_fixed_rows(rows); }
 
     [[nodiscard]] bool admits(const float* input, unsigned width, unsigned rows,
                               std::span<const core::Bf16RowProjection> projections) const {
@@ -57,7 +59,7 @@ struct ResidentHipDenseRows {
                        std::span<const core::Bf16RowProjection> projections, hipStream_t stream) const {
         using namespace core::fma_rows;
         const bool gemm = admits_gemm(input, width, rows, projections);
-        if (policy.hip_fixed_wmma() && !gemm)
+        if (policy.hip_fixed_wmma() && !gemm)  // the wide verify bit falls back to the tight rows silently
             note_bf16_fixed_fallback(policy.candidate_name(), width, rows, projections.size(), std::cerr);
         const auto purpose = gemm ? Bf16RowsPurpose::fixed_wmma :
             verify ? Bf16RowsPurpose::verify : Bf16RowsPurpose::automatic;
@@ -72,7 +74,7 @@ struct ResidentHipDenseRows {
 private:
     [[nodiscard]] bool admits_gemm(const float* input, unsigned width, unsigned rows,
                                    std::span<const core::Bf16RowProjection> projections) const {
-        return policy.hip_fixed_wmma() &&
+        return policy.hip_dense_fixed_wmma(rows) &&
             core::fma_rows::bf16_fixed_wmma_admitted(input, width, rows, projections, max_outputs);
     }
 };
@@ -81,7 +83,7 @@ inline hipError_t enqueue_resident_hip_dense(const ResidentDensePolicy& policy, 
     unsigned rows, std::span<const core::Bf16RowProjection> projections, unsigned max_outputs, hipStream_t stream,
     bool packed = false, bool wide = false, bool force_verify = false, bool packed_window = false) {
     using namespace core::fma_rows;
-    if (policy.hip_fixed_wmma() && bf16_fixed_wmma_group_admitted(input, width, rows, projections, max_outputs))
+    if (policy.hip_dense_fixed_wmma(rows) && bf16_fixed_wmma_group_admitted(input, width, rows, projections, max_outputs))
         return enqueue_bf16_rows(input, width, rows, projections, max_outputs, stream, nullptr,
                                  Bf16RowsPurpose::fixed_wmma);
     if (policy.hip_fixed_wmma())

@@ -77,10 +77,14 @@ constexpr unsigned tile_capacity(Mode mode, unsigned max_rows, unsigned top_k, u
     return std::max(base, device_grouped::tile_bound(limit, top_k, experts, kPlanRows));
 }
 
-// Process switch STRIX_MOE_CUDA_PLAN_TILE = 0 (default) | 1 | 2, read once; a mode other than off prints one receipt.
+// Process default: plan. EXACT-safe by construction (header "Bits": every tall form stores the incumbent bits for any
+// tile cut; device fixture tests/moe_core/grouped_tall_cuda.cu arm plan64 vs staged bitwise). 0 turns it off.
+inline constexpr int kPlanDefault = 1;
+
+// Process switch STRIX_MOE_CUDA_PLAN_TILE = 0 | 1 (default) | 2, read once; a mode other than off prints one receipt.
 inline Mode process_mode() {
     static const Mode mode = [] {
-        const Mode m = mode_of(envcfg::choice("STRIX_MOE_CUDA_PLAN_TILE", {"0", "1", "2"}, 0));
+        const Mode m = mode_of(envcfg::choice("STRIX_MOE_CUDA_PLAN_TILE", {"0", "1", "2"}, kPlanDefault));
         if (m != Mode::off)
             std::fprintf(stderr, "strix-moe-plan-tile/v1 mode=%s tile=%u when mean<=%u floor=%u form=%s pdl=%s bits=incumbent\n",
                          name(m), kPlanRows, kPlanRows, kPlanRows, grouped_tall::name(grouped_tall::FormId::r64_k32_s4),
@@ -88,6 +92,16 @@ inline Mode process_mode() {
         return m;
     }();
     return mode;
+}
+
+// Whether this process launches the tall expert projection with a programmatic dependency: plan+pdl here, or
+// STRIX_MOE_CUDA_NARROW=2 (the same predicate as the CUDA launcher, mma_tile.cuh launch). Only then do its predecessors
+// (grouped_rows::gather, expert_activation::launch) take their early-release instances.
+inline bool tall_pdl_process() {
+    static const bool on = pdl(process_mode()) ||
+                           grouped_tall::tall_pdl(grouped_tall::narrow_mode(
+                               envcfg::choice("STRIX_MOE_CUDA_NARROW", {"0", "1", "2"}, grouped_tall::kNarrowDefault)));
+    return on;
 }
 
 // First launch the plan cut changes: one line (rows, mean, panel).

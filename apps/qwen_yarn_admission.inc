@@ -347,7 +347,7 @@ inline EffectiveConfig resolve_yarn_config(const RequestedOptions& request,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& observation) {
     auto memory=observation;
     constexpr std::uint64_t gib = UINT64_C(1) << 30U;
-    auto result = initialize_prefill_config(request);
+    auto result = initialize_prefill_config(request, model.hidden_size);
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     result.options.ple_rolling_explicit_opt_in=env_is(request.environment,"STRIX_PLE_ROLLING","1");
     result.options.qsa_mtp_pool_explicit_opt_in=env_is(request.environment,"STRIX_QSA_MTP_POOL","1");

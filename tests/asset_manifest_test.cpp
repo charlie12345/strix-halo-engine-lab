@@ -75,8 +75,10 @@ void draft_targets() {
     check(q != nullptr && q->source_path == "MTP/" + std::string(q->logical_name) &&
           strix::find_mtp_draft_profile_by_sha256(q->sidecar_sha256) == q &&
           strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);
-    // only the Flash Next target has the batched verify window: the Qwen4 draft binds explicitly, never by default
-    check(strix::find_mtp_draft_profile("base")->target.batched_verify && !q->target.batched_verify);
+    // both targets verify drafted rows in the batched window (Qwen4 through the capability prompt route)
+    check(strix::find_mtp_draft_profile("base")->target.batched_verify && q->target.batched_verify);
+    // both windows run the routed expert union (Qwen4: the exact grouped profile without A8)
+    check(strix::find_mtp_draft_profile("base")->target.window_expert_union && q->target.window_expert_union);
 }
 int main() try {
     draft_min_p_profiles();

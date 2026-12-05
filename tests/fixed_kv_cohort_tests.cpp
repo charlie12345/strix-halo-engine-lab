@@ -16,6 +16,8 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -904,6 +906,54 @@ void test_cohort_prewarm_budget() {
     raw->policy.stable_decode_epilogue = false;
     cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, read_memory);
     check(raw->attempts == 1U, "incumbent decoder tried to warm the opt-in programs");
+}
+
+// STRIX_SERVE_WIDE_MIXED_GRAPHS prewarm: the mixed warm is charged after the cohort bytes, runs on every slot, and
+// extends the cohort receipt only when the decoder engages it (nullopt = flag off = incumbent receipt).
+void test_mixed_prewarm_receipt() {
+    struct Mixed {
+        std::vector<std::uint32_t> buckets;
+        unsigned captures = 0U;
+        double ms = 0.0;
+        const char* reason = "none";
+    };
+    struct Decoder : GreedyDecoder {
+        strix::exec::CohortProgramPolicy policy{.stable_decode_epilogue = true};
+        bool engaged = true;
+        unsigned mixed_attempts = 0U;
+        [[nodiscard]] const auto& cohort_programs() const { return policy; }
+        strix::exec::CohortProgramPreparation prewarm_cohort_programs(unsigned, const std::function<bool(std::uint64_t)>&) {
+            return {.buckets = {1U, 2U, 4U}, .count = 3U, .bytes = 20U, .ms = 0.1};
+        }
+        std::optional<Mixed> prewarm_mixed_programs(unsigned lanes, const std::function<bool(std::uint64_t)>& fits) {
+            ++mixed_attempts;
+            check(lanes == 4U, "mixed warm did not span every slot");
+            check(fits(29U) && !fits(31U), "mixed warm was not charged after the cohort and window bytes");
+            if (!engaged) return std::nullopt;
+            return Mixed{.buckets = {16U, 32U}, .captures = 2U, .ms = 1.5, .reason = "none"};
+        }
+    };
+    struct Memory { std::uint64_t free, total; };
+    const auto receipt = [](bool engaged) {
+        auto decoder = std::make_unique<Decoder>();
+        decoder->engaged = engaged;
+        auto* raw = decoder.get();
+        FixedKvCohort<Decoder> cohort(std::move(decoder), 64U, 4U, 4U);
+        Memory memory{100U, 1000U};
+        std::ostringstream err;
+        auto* old = std::cerr.rdbuf(err.rdbuf());
+        cohort.prepare_cohort_programs({0U, 0U, 4U}, 556U, {100U, 0U}, 50U, memory, [] { return Memory{80U, 1000U}; });
+        std::cerr.rdbuf(old);
+        check(raw->mixed_attempts == 1U, "mixed warm did not run once after the cohort warm");
+        const auto text = err.str();
+        const auto line = text.substr(text.find("strix-resident-cohort-prewarm/v1"));
+        return line.substr(0U, line.find('\n') + 1U);
+    };
+    const auto on = receipt(true);
+    check(on.ends_with(" mixed_buckets=16,32 mixed_captures=2 mixed_ms=1.5 mixed_reason=none\n"),
+          "mixed prewarm receipt fields missing");
+    const auto off = receipt(false);
+    check(off.find("mixed_") == std::string::npos && off.ends_with("\n"), "flag-off receipt changed");
 }
 
 struct ScoredWindowDecoder : WindowDecoder {
@@ -2144,6 +2194,7 @@ int main() {
     test_verify_windows();
     test_window_prewarm_budget();
     test_cohort_prewarm_budget();
+    test_mixed_prewarm_receipt();
     test_classic_window_and_companion_scores();
     test_lane_binding();
     test_mixed_switches_default_off();

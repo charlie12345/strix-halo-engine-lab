@@ -7,6 +7,8 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/profile/tensor_w6.hpp"
+#include "strix/profile/switch_set.hpp"
+#include "strix/serve/serve_switches.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_head_policy.hpp"
@@ -16,6 +18,7 @@
 #include "strix/weight/levers.hpp"
 #include "strix/weight/lowbit_folded_scale_profile.hpp"
 #include "strix/weight/lowbit_rows_select_profile.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
 #include "strix/weight/sp4_split_k_profile.hpp"
 #include "strix/serve/sp4_batch_profile.hpp"
 #include "strix/lowprec/hip_grouped_fp16.hpp"
@@ -47,20 +50,32 @@ namespace strix::inkling2 {
     namespace kvp = session::kv_precision;
     if (backend.empty()) return kvp::resolve(tier, request, {"inkling2-cpu", kvp::Precision::bf16});
     const auto device = backend == "cuda" ? forms::Backend::cuda : forms::Backend::hip;
-    auto result = forms::resolve(forms::Engine::inkling, device, tier, request, pages);
+    // A writer variant word (--kv nvfp4-recip / nvfp4-mae-v1 / fp8-e4m3) resolves through the shared variant table.
+    auto result = request.variant.empty()
+        ? forms::resolve(forms::Engine::inkling, device, tier, request, pages)
+        : forms::resolve_variant(forms::Engine::inkling, device, tier, request.variant, pages);
     if (device == forms::Backend::cuda && !pages) {
         constexpr auto qualified = model_data::inkling2_mini::kv::cuda_fp8_turbo_default;
         if (result.precision == kvp::Precision::fp8 && tier != profile::Name::turbo)
             throw kvp::RequestError("--kv fp8 requires the turbo profile or STRIX_INK_KV_PAGED=1");
-        if (tier == profile::Name::turbo && !request.given()) {
+        if (tier == profile::Name::turbo && !request.given() && request.variant.empty()) {
             if (qualified)
                 return kvp::resolve(tier, request, forms::caps(forms::row(forms::Engine::inkling, device)));
             result.note = "FP8 default pending gate v2 and timing; use --kv fp8 for qualification";
         }
     }
     if (result.precision == kvp::Precision::int4) result.form = kv::name(mini_kv_form(result));
-    serve::resolve_resident_kv_layout(result, pages);
+    serve::resolve_resident_kv_layout(result, pages, device == forms::Backend::cuda);
     return result;
+}
+
+// The process K/V writer of a bound resolution (kv::process_writer, read by the CUDA cache plans). The command line and
+// the server call it after bind_kv with the same resolution.
+inline kv::Writer bind_mini_kv_writer(const session::kv_precision::Resolution& resolution) {
+    const auto writer = serve::resident_kv_writer(resolution);
+    if (!kv::bind_process_writer(writer))
+        throw std::logic_error("Inkling: a second K/V configuration with another writer in one process");
+    return writer;
 }
 
 inline void require_mini_kv_host_tail(unsigned rows, std::string_view backend) {
@@ -125,14 +140,9 @@ inline constexpr std::span<const weight::WeightLoadDecision> kMiniWeightLoadDeci
 // head row passed every class and the pooled bars but failed dNLL on two prose windows, so FAST keeps the BF16 image
 // and the q4 head is part of the TURBO mix only.
 inline constexpr weight::WeightLoadPolicy kMiniFastWeightPolicy = weight::kHeadQ4Policy;
-// The explicit TURBO lever (STRIX_INK_LOWBIT_TURBO=1) admits this mix, attention projections and head in q4_g64 from
-// the calibrated pack, only through a matching low-bit decision row (kMiniLowBitDecisions: backend, device, measured
-// context / lanes / step widths); outside the row the incumbent BF16 image loads and the receipt says why
-// (mini_lowbit_row_decline). It is not a TURBO default: since the HIP greedy pick screens the BF16 head, the row decodes
-// slower than FAST at B=1 (served, 16 slots, context 16384, ABBA: 20.08 / 20.10 against 23.10 / 23.70 tok/s) and within
-// FAST's own spread at C8 / C16 (48.80 / 48.80 against 47.60 / 49.02; 58.79 / 59.02 against 55.74 / 58.19), so the
-// ladder rule leaves TURBO on the tier below. The row states that current receipt, so it admits nothing until a new one.
-inline constexpr std::string_view kMiniLowBitTurbo = "inkling2-mini-lowbit-turbo@1";
+// The TURBO mix (data): attention projections and head in q4_g64 from the calibrated pack. Its decision row
+// (kMiniLowBitDecisions) keeps the last receipt: slower than FAST at B=1 (served, 16 slots, context 16384, ABBA: 20.08 /
+// 20.10 against 23.10 / 23.70 tok/s) and within FAST's own spread at C8 / C16, so no switch loads it.
 inline constexpr std::string_view kMiniLowBitPackFile = "inkling2-mini-q4.lowbit-pack";
 // Head in Strix pack SP4 (fixed table) from an explicit calibrated pack (STRIX_LOWBIT_PACK, strix-lowbit-calib-pack
 // --storage unembed.weight=sp4 --table fixed): the decode-only head arm (BF16 image kept for prefill, verify and the
@@ -372,6 +382,7 @@ inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
 inline constexpr std::string_view kMiniW6TiledAttention = "inkling2-mini-w6-tiled-attention@1";
 inline constexpr std::string_view kMiniW6DraftSplitK4 = "inkling2-mini-w6-draft-split-k4@1";
 inline constexpr std::string_view kMiniW6DraftHead = "inkling2-mini-w6-draft-head@1";
+inline constexpr std::string_view kMiniW6RegisterB = "inkling2-mini-w6-register-b@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
@@ -469,12 +480,6 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
                "vs screened head)"
                "; with the served CLI route default: q45 on exact-defaults 136c64e88b (served ids == CLI ids 8/8) plus q26 (CLI ids equal lever off vs on)",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
-    {.name = kMiniLowBitTurbo, .env = "STRIX_INK_LOWBIT_TURBO", .option = "",
-     .value = {"", "", "", ""}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {}, .runnable = {false, false, false, true}, .target = "1", .off = "0",
-     .source = "docs/engine/lowbit-calibration.md (calibrated HIP decode at widths 1, 8 and 16); no TURBO default: "
-               "slower than FAST at B=1 with the screened BF16 head, within noise at C8 / C16",
-     .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}},
     {.name = kMiniVerifyRows, .env = "STRIX_INK_VERIFY_ROWS", .option = "",
      .value = {"2", "", "", ""}, .builtin = "0",
      .kind = profile::Kind::exact, .ready = {true, false, false, false}, .runnable = {true, true, true, true},
@@ -505,14 +510,17 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
     weight::kAttentionHeadSP2Lever,
     weight::kLowBitFoldedScaleLever,
     weight::kLowBitRowsSelectLever,
+    weight::kCudaW6PostScaleLever,
     {.name = kMiniLowBitHead, .env = "STRIX_INK_LOWBIT_HEAD", .option = "",
-     .value = {"", "sp4t", "", "sp4t-attn"}, .builtin = "0", .kind = profile::Kind::bit_changing,
-     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t", .off = "0",
-     .source = "Tier rule (main 2026-12-03 22:51: FAST must pass gate v2): FAST = \"sp4t\" (SP4 head alone, gate v2 "
-               "FAST PASS 0/72 windows, kMiniSp4HeadGate; one load-time instance image, no live-width routing); TURBO = "
-               "\"sp4t-attn\" (SP4 attention fails gate v2 FAST on 3/72 windows, passes TURBO); explicit sp4t-attn stays "
-               "available in FAST. Both in the decode regimes of their kMiniLadder rows (one lane, 175..32,832 resident "
-               "positions; elsewhere the tier below), HIP gfx1151 only, from the governed pack beside the model. "
+     .value = {"", "sp4t-attn", "", "sp4t-attn"}, .builtin = "0", .kind = profile::Kind::bit_changing,
+     .ready = {false, true, false, true}, .runnable = {false, true, false, true}, .target = "sp4t-attn", .off = "0",
+     .source = "Tier rule (FAST must pass gate v2; main decision 2026-12-05): FAST = \"sp4t-attn\" (SP4 attention "
+               "projections + head; gate v2 FAST PASS with the v2 head rescore, 0 windows FAIL, kMiniSp4AttnGate), TURBO "
+               "inherits it; explicit \"sp4t\" (head alone, kMiniSp4HeadGate) stays available. In the decode regimes of "
+               "its kMiniLadder row (175..32,832 resident positions, one lane; the served CLI route resolves its one-lane "
+               "compact leg for every slot count, elsewhere the tier below), HIP gfx1151 only, from the governed pack "
+               "beside the model. Every decode and verify width reads the one SP4 image (fixed K order), prefill the "
+               "BF16 image. "
                "History of sp4t-attn: SP4 fixed-table attention projections + head, decode-only "
                "(BF16 image prefills), governed pack beside the model (kMiniSp4AttnPackFile, pinned identity). Device "
                "gate v2 decode 2026-11-26, 39 held-out windows / 2457 rows, 8K / 32K / 64K: FAST PASS (KL 0.00207, "
@@ -616,6 +624,8 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
                                 lowprec::kW6DraftSplitK4Identity, kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniW6DraftHead, "STRIX_INK_W6_DRAFT_HEAD",
                                 lowprec::w6::kSelectorIdentity, kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6RegisterB, "STRIX_INK_W6_REGISTER_B", kMiniTensorFormatBands,
+                             lowprec::w6::kRegisterBIdentity),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",
@@ -630,8 +640,75 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
      .provisional = {false, false, false, true}, .omit_builtin_fingerprint = true,
      .identity = {{{"0", "v1"}, {"1", lowprec::kBlockScaledDecodeIdentity}}}, .omit_builtin_ladder = true},
     weight::kSp4SplitKLever,
-    serve::kSp4BatchDenseLever,
 }};
+
+// STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
+// profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
+// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2), INT8 head, W8 attention, INT8 drafter, and the serve switches that
+// bind once the tree defines them (fixed served depth, wide mixed graphs, W4A4 MoE decode; strix/serve/serve_switches.hpp).
+// Absent members are listed in the receipt so a ticket sets them explicitly.
+inline constexpr std::array<profile::switch_set::Member, 7> kMiniServePresetMembers{{
+    {"STRIX_INK_KV_PAGED", "1"},
+    {"STRIX_INK_TENSOR_HEAD", "1"},
+    {"STRIX_INK_TENSOR_ATTENTION", "1"},
+    {"STRIX_INK_TENSOR_DRAFT", "1"},
+    {"STRIX_SERVE_FIXED_DEPTH", "1"},
+    {"STRIX_SERVE_WIDE_MIXED_GRAPHS", "1"},
+    {"STRIX_INK_MOE_W4A4_DECODE", "1"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
+                                                           kMiniServePresetMembers};
+inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
+// TURBO members of the same set (bound only under --profile turbo): W6 register-B K64 decode projection.
+inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboMembers{{
+    {"STRIX_INK_W6_REGISTER_B", "1"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
+                                                                kMiniServePresetTurboMembers};
+
+// A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
+// switch the tree defines (serve::kServeSwitches).
+[[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
+    if (env == "STRIX_INK_KV_PAGED" || serve::serve_switch_defined(env)) return true;
+    for (const auto& lever : kMiniLevers)
+        if (lever.env == env) return true;
+    return false;
+}
+
+// The one binder the command line and the server call (CLI values = server values): STRIX_SERVE_PRESET=wide binds the
+// set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
+// Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
+// STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
+[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, profile::Lookup& env,
+                                                 std::ostream* receipt = nullptr) {
+    const bool on = profile::switch_set::requested(env, kMiniServePreset);
+    if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
+        throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
+    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
+    if (on && requested_tier == profile::Name::turbo)
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present, receipt);
+    return on;
+}
+
+// The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP,
+// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). An
+// explicit --kv always wins.
+inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
+                                 session::kv_precision::Request& kv_request) {
+    if (!on || !paged || kv_request.given()) return;
+    session::kv_precision::set(kv_request, backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4"),
+                               "STRIX_SERVE_PRESET");
+}
+
+// Paging + K/V request of the command line and the server in one call: the set pages K/V by default, then its K/V
+// default follows the resolved paging.
+[[nodiscard]] inline bool mini_preset_kv_paged(bool preset, std::string_view backend, profile::Name tier,
+                                               unsigned host_tail_rows, session::kv_precision::Request& kv_request,
+                                               bool plan_default) {
+    const bool paged = mini_kv_paged(backend, tier, host_tail_rows, kv_request, plan_default || preset);
+    mini_serve_preset_kv(preset, paged, backend, kv_request);
+    return paged;
+}
 
 // The iu4 cell left the TURBO column on 2026-12-01 (ink_gate2): held-out gate v2 decode on gfx1151 (36 windows of real
 // prose / code / chat, 2,268 rows, plan frozen before capture) under the TURBO bar (KL 0.12, top-1 0.85, dNLL 0.06,
@@ -648,8 +725,9 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 // 2026-11-29, integ build 99e3f969, 128 / 64 tokens, speculation ABBA, plain AB): 175 positions (code chat 47 + 128):
 // 1.20x / plain 1.18x; 256 (prose 128 + 128): 1.04x / 1.18x; 8,320 (prose 8,192 + 128): 1.157x / 1.167x; 32,832
 // (that prose four times + 64): 1.084x / 1.144x. The row states the lowest arm (1.04x) with a 3 % noise margin (largest
-// arm spread). Fewer than 175 or more than 32,832 positions and more than one lane (served 8 / 16 slots: one sample,
-// 1.05x / 1.04x) are unmeasured and keep the tier below.
+// arm spread). Fewer than 175 or more than 32,832 positions keep the tier below. The server binds the row on its
+// one-lane compact leg at every slot count (served 8 / 16 slots: one sample, 1.05x / 1.04x): an SP4T head beside BF16
+// is a fixed decode image, every decode and verify width reads it (resident_compact_weight_pass), prefill reads BF16.
 inline constexpr std::string_view kMiniSp4AttnDecodeReceipt =
     "sp4t-attention-head-v1 decode timing, gfx1151, CLI one lane, FAST + speculation ABBA vs FAST builtin, 256 tokens, "
     "prompts of 660 / 666 / 1,879 / 1,885 tokens (resident positions 916..2,141); extension ink_hip t4/t5 (175 / 256 / "
@@ -676,7 +754,9 @@ inline constexpr profile::LadderRow kMiniSp4GateDecodeBand{
         "partitioned by 2K / 8K prompt band. FG replay KL 0.00362, top-1 0.9815, dNLL +0.00570. "
         "Greedy already uses the BF16 screened head; v2 rescoring of materialized scores awaits the FAST rerun."},
 };
-// FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03 22:51).
+// History: FAST decode band of the SP4 head alone (STRIX_INK_LOWBIT_HEAD=sp4t, sp4t-head-v2, main decision 2026-12-03
+// 22:51). That ladder row is gone (FAST = sp4t-attn); the gate and receipt text stay as the evidence record and no
+// ladder row references kMiniSp4HeadDecodeReceipt.
 inline constexpr std::string_view kMiniSp4HeadGate =
     "Gate v2 decode 2026-12-03 (36 held-out windows w8+w2, pack 008a79f5 calibrated, head rescore k 256, "
     "policy weights.head.sp4t@1): FAST PASS strict and null-floor, replay KL 0.00135, top-1 0.9913, dNLL +0.00069; "
@@ -702,15 +782,11 @@ inline constexpr std::string_view kMiniSp4HeadDecodeReceipt =
 // gate binary, prefill ms, W4A4 0 / r2: 8,217 tokens x1.160, 32,793 tokens x1.152. Shorter prompts (chunks below
 // 8,192 rows), longer ones, more lanes and the server keep the tier below.
 inline constexpr auto kMiniLadderWithoutSerialGate = [] {
-    constexpr std::array<profile::LadderRow, 4> rows{{
-    {.lever = kMiniLowBitHead, .value = "sp4t", .tier = profile::Name::fast, .phase = profile::Phase::decode,
-     .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
-     .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4HeadDecodeReceipt, .identity = "sp4t-head-v2",
-     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4HeadGate}},
-    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::turbo, .phase = profile::Phase::decode,
+    constexpr std::array<profile::LadderRow, 3> rows{{
+    {.lever = kMiniLowBitHead, .value = "sp4t-attn", .tier = profile::Name::fast, .phase = profile::Phase::decode,
      .device = "gfx1151", .min_context = 175, .max_context = 32832, .min_lanes = 1, .max_lanes = 1,
      .speedup = 1.04, .noise = 0.03, .receipt = kMiniSp4AttnDecodeReceipt, .identity = "sp4t-attention-head-v2",
-     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}, .serial_only = true},
+     .band_bound = true, .band_evidence = {{175, 256, 8320, 32832}, {}, kMiniSp4AttnGate}},
     profile::promotion_band("inkling2-mini-cuda-w4a4-r2-prefill-fast"),
     profile::promotion_band("inkling2-mini-cuda-decode-split-fast"),
     }};
@@ -722,7 +798,7 @@ inline constexpr auto kMiniLadderWithoutSerialGate = [] {
     std::ranges::copy(kMiniStartupLadder, tensor);
     return ladder;
 }();
-// TURBO's column is sp4t-attn (FAST = sp4t): the serial gate band (kMiniSp4GateDecodeBand) is no column default; the
+// FAST's column is sp4t-attn (TURBO inherits): the serial gate band (kMiniSp4GateDecodeBand) is no column default; the
 // gate arm stays an explicit setting (STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate) with its own admission.
 inline constexpr auto kMiniLadder = kMiniLadderWithoutSerialGate;
 

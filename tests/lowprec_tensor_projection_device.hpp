@@ -18,6 +18,7 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -79,8 +80,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // On CUDA this makes nine output tiles enough for the CTA-local reducer.
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
+    // Test arm of the TURBO register-B W6 kernel (bound through the profile lever in the engine).
+    const char* register_b_env = std::getenv("STRIX_W6_REGISTER_B");
+    const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
+        format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, policy, group_attention_rows);
+                                 std::nullopt, candidate, policy, group_attention_rows, register_b);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
     const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
@@ -112,7 +117,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         weight::Slice narrow_source;
         if (!weight::subslice(slice, {0U, std::size_t{narrow_outputs} * k * 2U}, narrow_source))
             throw std::runtime_error("could not slice the tiled W6 panel tail fixture");
-        narrow_image = rp::Image::load(format, device, narrow_source, narrow_outputs, k, stream, false, schedule);
+        narrow_image = rp::Image::load(format, device, narrow_source, narrow_outputs, k, stream, false, schedule,
+                                       std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, register_b);
         other_image = narrow_image.get();
     }
     const std::array<const rp::Image*, 2U> images{image.get(), other_image};
@@ -178,8 +184,16 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     const float expected = activation8 ? base * static_cast<float>(k / 4U) * weight * (3.0F + quarter)
                                          : varied      ? base * varied_dot * weight
                                                        : base * static_cast<float>(k / 4U) * weight_sum;
-                    if (!(std::fabs(value - expected) < 1e-5F))
-                        throw std::runtime_error("incorrect tensor projection FP32 dot");
+                    // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
+                    float tolerance = 1e-5F;
+#if defined(__HIPCC__)
+                    if (register_b)
+                        tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid
+#endif
+                    if (!(std::fabs(value - expected) < tolerance))
+                        throw std::runtime_error("incorrect tensor projection FP32 dot: got " + std::to_string(value) +
+                                                 " want " + std::to_string(expected) + " rows " + std::to_string(rows) +
+                                                 " k " + std::to_string(k));
                     raw_output[cell] = value;
                 }
             }
@@ -320,6 +334,74 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         for (const unsigned rows : {17U, 32U, 33U, 64U}) check_graph(rows);
 #endif
 }
+
+#if !defined(__HIPCC__)
+// DFlash drafter q/k/v and gate/up: the CTA-local INT8 group launch must give
+// the bits of each member's own staged launch, at every live row count.
+inline void local_group_fixture(device::native::Stream stream) {
+    namespace lp = lowprec;
+    namespace rp = lp::resident_projection;
+    namespace gpu = device::native;
+    constexpr unsigned k = 2304U, max_rows = 64U;
+    constexpr std::array<unsigned, 3U> outputs{136U, 40U, 41U};
+    auto device = rp::Device::current();
+    if (!lp::tensor_projection_capability(lp::TensorWeight::int8_row, device.caps, k)) return;
+    device.units = 8U;  // the smallest member then still owns several tiles; split-K stays bound
+    std::array<std::unique_ptr<rp::Image>, 3U> images;
+    rp::WorkspaceShape shape;
+    for (std::size_t i = 0U; i < outputs.size(); ++i) {
+        std::vector<weight::Byte> source(std::size_t{outputs[i]} * k * sizeof(std::uint16_t));
+        for (std::size_t c = 0U; c < source.size() / sizeof(std::uint16_t); ++c) {
+            const auto code = static_cast<int>((c * 13U + c / k * 29U + i * 7U) % 251U) - 125;
+            const float scale = 96.0F + 32.0F * static_cast<float>(i);
+            const auto bits = weight::scalar_float::bf16_encode(static_cast<float>(code) / scale);
+            source[2U * c] = static_cast<weight::Byte>(bits & 0xffU);
+            source[2U * c + 1U] = static_cast<weight::Byte>(bits >> 8U);
+        }
+        const weight::Slice slice{weight::memory_source(source), {0U, source.size()}};
+        images[i] = rp::Image::load(lp::TensorWeight::int8_row, device, slice, outputs[i], k, stream, false,
+            lp::TensorSchedule::incumbent, std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, true);
+        images[i]->include_workspace(shape, max_rows);
+    }
+    if (images[0]->splits(1U) <= 1U) throw std::runtime_error("local group fixture did not bind split-K");
+    rp::Workspace work(shape);
+    std::vector<float> input(std::size_t{max_rows} * k);
+    for (std::size_t c = 0U; c < input.size(); ++c)
+        input[c] = static_cast<float>(static_cast<int>((c * 2654435761U) % 2001U) - 1000) / 777.0F;
+    const gpu::Buffer<float> x(input.size());
+    std::array<gpu::Buffer<float>, 3U> group{gpu::Buffer<float>(std::size_t{max_rows} * outputs[0]),
+        gpu::Buffer<float>(std::size_t{max_rows} * outputs[1]), gpu::Buffer<float>(std::size_t{max_rows} * outputs[2])};
+    std::array<gpu::Buffer<float>, 3U> alone{gpu::Buffer<float>(std::size_t{max_rows} * outputs[0]),
+        gpu::Buffer<float>(std::size_t{max_rows} * outputs[1]), gpu::Buffer<float>(std::size_t{max_rows} * outputs[2])};
+    gpu::copy(x.data(), input.data(), input.size() * sizeof(float), gpu::host_to_device, stream);
+    const std::array<const rp::Image*, 3U> members{images[0].get(), images[1].get(), images[2].get()};
+    for (const auto epilogue : {lp::TensorEpilogue::raw, lp::TensorEpilogue::bf16}) {
+        for (const unsigned rows : {1U, 7U, 16U, 17U, 33U, 64U}) {
+            std::array<core::ResidentRowProjection, 3U> projections{};
+            for (std::size_t i = 0U; i < outputs.size(); ++i) {
+                projections[i] = {images[i]->matrix(), outputs[i], group[i].data()};
+                gpu::clear(group[i].data(), std::size_t{max_rows} * outputs[i] * sizeof(float), stream);
+                gpu::clear(alone[i].data(), std::size_t{max_rows} * outputs[i] * sizeof(float), stream);
+                gpu::check(images[i]->project(x.data(), rows, alone[i].data(), outputs[i], epilogue, work, stream),
+                           "run staged INT8 projection");
+            }
+            const auto status = rp::Image::project_group(x.data(), 0U, rows, members, projections, epilogue, work,
+                                                         stream, rows);
+            if (!status) throw std::runtime_error("INT8 local group refused rows=" + std::to_string(rows));
+            gpu::check(*status, "run INT8 local group");
+            for (std::size_t i = 0U; i < outputs.size(); ++i) {
+                const auto cells = std::size_t{rows} * outputs[i];
+                std::vector<float> a(cells), b(cells);
+                gpu::copy(a.data(), group[i].data(), cells * sizeof(float), gpu::device_to_host, stream);
+                gpu::copy(b.data(), alone[i].data(), cells * sizeof(float), gpu::device_to_host, stream);
+                gpu::synchronize(stream);
+                if (std::memcmp(a.data(), b.data(), cells * sizeof(float)) != 0)
+                    throw std::runtime_error("INT8 local group changed bits rows=" + std::to_string(rows));
+            }
+        }
+    }
+}
+#endif
 
 inline void resident_projection_composition_fixture(device::native::Stream stream) {
     namespace lp = lowprec;

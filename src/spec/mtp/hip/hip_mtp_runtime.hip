@@ -117,7 +117,9 @@ struct HipMtpRuntime::Impl {
     std::unique_ptr<float,void(*)(float*)> fast_workspace{nullptr,[](float* p){(void)hipFree(p);}};
     // F32 copies of the attention/MLP HC injection matrices for the split-K draft mix.
     std::unique_ptr<float,void(*)(float*)> hc_inject{nullptr,[](float* p){(void)hipFree(p);}};
-    bool draft_exact=false;
+    bool draft_exact=false;  // no fast family runs (exact requested or none admitted)
+    HipMtpDraftForms forms{};
+    std::string partial_cache_profile;
     DraftCacheProfile cache_profile=configured_draft_cache_profile();
     std::optional<HipMtpResources::NativeValidationScope> validation;
     std::optional<HipMtpTargetHiddenTicket> last_target;
@@ -491,17 +493,17 @@ struct HipMtpRuntime::Impl {
                 const auto c=context(next_source+k);
                 if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
-                if(draft_exact) launch_hip_mtp_input_fusion(fusion(),stream);
+                if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
                 stage_mark(0);
                 hyper(c,MtpHyperRole::attention,stream);stage_mark(1);
                 launch_hip_mtp_indexer(c,stream);stage_mark(2);
-                if(draft_exact) launch_hip_mtp_sparse_attention(c,stream); else launch_hip_mtp_sparse_attention_draft(c,stream);
+                if(!forms.attention) launch_hip_mtp_sparse_attention(c,stream); else launch_hip_mtp_sparse_attention_draft(c,stream);
                 stage_mark(3);
                 launch_hip_mtp_inject(c,MtpInjectRole::attention,stream);stage_mark(4);
                 hyper(c,MtpHyperRole::mlp,stream);stage_mark(5);
                 launch_hip_mtp_route(c,stream);stage_mark(6);
-                if(draft_exact) {
+                if(!forms.moe) {
                     launch_hip_mtp_shared_expert(c,stream);launch_hip_mtp_routed_experts(c,stream);launch_hip_mtp_moe_combine(c,stream);
                 } else launch_hip_mtp_fast_moe(fast_moe(),stream);
                 stage_mark(7);
@@ -585,7 +587,7 @@ struct HipMtpRuntime::Impl {
     // rows, pool frontier and status word are shared with the one-row path; its staging buffers are not written.
     bool prime_rows_admitted() const {
         static const bool on=[]{const char* v=envcfg::text("STRIX_MTP_PRIME_ROWS");return !v || (v[0]=='1' && !v[1]);}();
-        if(!on || !draft || draft_exact || !hc_inject || owner->model().hc_count!=4U || !hip_mtp_hyper_mix_draft_rows_supported() ||
+        if(!on || !draft || !forms.all() || !hc_inject || owner->model().hc_count!=4U || !hip_mtp_hyper_mix_draft_rows_supported() ||
            owner->view(HipMtpBuffer::hyper_workspace).address%16U)return false;
         return hip_mtp_draft_q4(reinterpret_cast<const void*>(owner->tensors().eh_projection.runtime->address))!=nullptr;
     }
@@ -670,11 +672,11 @@ struct HipMtpRuntime::Impl {
     // Teacher cache rows only feed the predictor's own attention cache, so a
     // draft-only chain builds them with the same fast kernels as its proposals.
     void cache_row_front(const MtpNativeContext& c,void* stream) const {
-        if(draft && !draft_exact) {launch_hip_mtp_input_fusion_draft(fusion(),stream);hyper(c,MtpHyperRole::attention,stream);return;}
-        launch_hip_mtp_input_fusion(fusion(),stream);launch_hip_mtp_hyper_mix(c,MtpHyperRole::attention,stream);
+        if(draft && forms.fusion) launch_hip_mtp_input_fusion_draft(fusion(),stream); else launch_hip_mtp_input_fusion(fusion(),stream);
+        hyper(c,MtpHyperRole::attention,stream);
     }
     void hyper(const MtpNativeContext& c,MtpHyperRole role,void* stream) const {
-        if(draft_exact) {launch_hip_mtp_hyper_mix(c,role,stream);return;}
+        if(!draft || !forms.hyper) {launch_hip_mtp_hyper_mix(c,role,stream);return;}
         const auto inject=hyper_injection_elements();
         launch_hip_mtp_hyper_mix_draft(c,role,role==MtpHyperRole::attention?hc_inject.get():
             role==MtpHyperRole::mlp?hc_inject.get()+inject:nullptr,stream);
@@ -682,6 +684,11 @@ struct HipMtpRuntime::Impl {
     std::uint64_t hyper_injection_elements() const noexcept {
         const auto& m=owner->model();
         return m.hc_count*m.hc_count*m.hidden_size;
+    }
+    HipMtpFfnGeometry fast_moe_geometry() const noexcept {
+        const auto& m=owner->model();
+        return {static_cast<std::uint32_t>(m.hidden_size),static_cast<std::uint32_t>(m.moe_intermediate_size),
+            static_cast<std::uint32_t>(m.num_experts),static_cast<std::uint32_t>(m.num_experts_per_token)};
     }
     HipMtpFastMoeViews fast_moe() const {
         const auto& t=owner->tensors();const auto address=[](MtpTensorView v){return reinterpret_cast<const void*>(v.runtime->address);};
@@ -694,6 +701,7 @@ struct HipMtpRuntime::Impl {
         v.shared_scalar=static_cast<const float*>(address(t.shared_scalar_gate));v.workspace=fast_workspace.get();
         v.output=reinterpret_cast<std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
         v.status=reinterpret_cast<std::uint32_t*>(owner->view(HipMtpBuffer::status).address);
+        v.geometry=fast_moe_geometry();
         return v;
     }
     void qualification(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated) const {
@@ -716,6 +724,7 @@ HipMtpExecutionStats HipMtpRuntime::execution_stats() const noexcept {return imp
 const char* HipMtpRuntime::draft_cache_profile() const noexcept {
     const auto& p=*impl_;
     if(!p.draft || p.draft_exact)return "native-teacher-q8-v1";
+    if(!p.forms.all())return p.partial_cache_profile.c_str();
     if(p.cache_profile==DraftCacheProfile::teacher)return "generation-teacher-q8-v1";
     const bool q4=hip_mtp_draft_q4(reinterpret_cast<const void*>(p.owner->tensors().key.runtime->address))!=nullptr;
     if(p.cache_profile==DraftCacheProfile::fast)
@@ -847,33 +856,41 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         "MTP draft chain requires the Q8_0 prefetch8 head recipe");
     config.hidden_size=static_cast<std::uint32_t>(m.hidden_size);config.vocab_size=static_cast<std::uint32_t>(m.vocab_size);
     config.max_depth=p.owner->budget().maximum_candidate_depth;
-    if(!exact && !p.head_spec.fast_draft_admitted(m)) {
-        // The fast draft kernels are specialised to the canonical sidecar geometry; this target drafts with the
-        // exact kernels (the proposals change cost, never the emitted tokens: verification is exact either way).
-        exact=true;
+    const auto forms=exact?HipMtpDraftForms{}:p.head_spec.draft_forms(m);
+    if(!exact && !forms.all()) {
+        // The fast draft families not admitted for this geometry draft with their exact kernels (the proposals
+        // change cost, never the emitted tokens: verification is exact either way).
         static bool announced=false;
         if(!announced) {
             announced=true;
-            std::fprintf(stderr,"mtp draft kernels: exact (fast draft forms are specialised to H2560/I640/E512/K10/HC4x320; "
+            std::fprintf(stderr,"mtp draft kernels: exact for%s%s%s%s (fast draft forms per family; "
                 "this target is H%llu/I%llu/E%llu/K%llu/HC%llux%llu)\n",
+                forms.fusion?"":" fusion",forms.attention?"":" attention",forms.hyper?"":" hyper",forms.moe?"":" moe",
                 static_cast<unsigned long long>(m.hidden_size),static_cast<unsigned long long>(m.moe_intermediate_size),
                 static_cast<unsigned long long>(m.num_experts),static_cast<unsigned long long>(m.num_experts_per_token),
                 static_cast<unsigned long long>(m.hc_count),static_cast<unsigned long long>(m.hc_lowrank));
         }
+        if(!forms.any()) exact=true;
     }
+    p.forms=forms;
     p.draft_exact=exact;
     if(!exact) {
-        // The fast MoE is specialized to the canonical sidecar; preflight keeps the exact tensor checks.
-        p.head_spec.validate_fast_moe(m);
-        float* workspace=nullptr;
-        hip_check_message(hipMalloc(reinterpret_cast<void**>(&workspace),hip_mtp_fast_moe_workspace_floats*sizeof(float)),"MTP fast draft workspace");
-        p.fast_workspace.reset(workspace);
-        p.head_spec.validate_fast_hyper_mix(m);
-        const auto inject=p.hyper_injection_elements();float* hc=nullptr;
-        hip_check_message(hipMalloc(reinterpret_cast<void**>(&hc),2U*inject*sizeof(float)),"MTP draft HC injection copies");
-        p.hc_inject.reset(hc);
-        launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().attention_hc_inject.runtime->address),inject,hc,p.owner->stream());
-        launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().mlp_hc_inject.runtime->address),inject,hc+inject,p.owner->stream());
+        if(forms.moe) {
+            // The fast MoE is specialized per geometry table entry; preflight keeps the exact tensor checks.
+            p.head_spec.validate_fast_moe(m);
+            float* workspace=nullptr;
+            hip_check_message(hipMalloc(reinterpret_cast<void**>(&workspace),
+                hip_mtp_fast_moe_workspace_floats_for(p.fast_moe_geometry())*sizeof(float)),"MTP fast draft workspace");
+            p.fast_workspace.reset(workspace);
+        }
+        if(forms.hyper) {
+            p.head_spec.validate_fast_hyper_mix(m);
+            const auto inject=p.hyper_injection_elements();float* hc=nullptr;
+            hip_check_message(hipMalloc(reinterpret_cast<void**>(&hc),2U*inject*sizeof(float)),"MTP draft HC injection copies");
+            p.hc_inject.reset(hc);
+            launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().attention_hc_inject.runtime->address),inject,hc,p.owner->stream());
+            launch_hip_mtp_dequantize_q8(reinterpret_cast<const void*>(p.owner->tensors().mlp_hc_inject.runtime->address),inject,hc+inject,p.owner->stream());
+        }
         // The draft's dense and expert projections read Q4_0 copies (proposals only; verification
         // is unchanged). With {2,4,8} windows the cheaper deep drafts win: 46.8 -> 47.9 tok/s.
         // STRIX_MTP_DRAFT_Q4_ALL=0 keeps the Q8 sidecar.
@@ -892,6 +909,18 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
             }
         }
         hip_check_message(hipStreamSynchronize(static_cast<hipStream_t>(p.owner->stream())),"MTP draft HC injection copies");
+        if(!forms.all()) {
+            // Family-qualified cache profile identity: the Flash Next literals plus the families that run exact.
+            const bool q4=hip_mtp_draft_q4(reinterpret_cast<const void*>(p.owner->tensors().key.runtime->address))!=nullptr;
+            p.partial_cache_profile=p.cache_profile==DraftCacheProfile::teacher?"generation-teacher-q8-v1":
+                p.cache_profile==DraftCacheProfile::fast?(q4?"generation-fast-q4-v1":"generation-fast-q8-v1"):
+                (q4?"mixed-fast-q4-teacher-q8-v1":"mixed-fast-q8-teacher-q8-v1");
+            p.partial_cache_profile+="+exact";
+            if(!forms.fusion) p.partial_cache_profile+="-fusion";
+            if(!forms.attention) p.partial_cache_profile+="-attention";
+            if(!forms.hyper) p.partial_cache_profile+="-hyper";
+            if(!forms.moe) p.partial_cache_profile+="-moe";
+        }
     }
     if(envcfg::flag("STRIX_MTP_WEIGHT_LOG",false)) {
         const auto& t=p.owner->tensors();const auto& binding=p.owner->shared_target();
@@ -908,12 +937,12 @@ void HipMtpRuntime::enable_draft_chain(HipMtpDraftHeadConfig config,bool exact) 
         };
         log("embedding",t.embedding);log("input_norm",t.enorm);log("hidden_norm",t.hnorm);log("input_projection",t.eh_projection);
         log("attention_hyper_norm",t.attention_hc_norm);log("attention_hyper_down",t.attention_hc_down);log("attention_hyper_up",t.attention_hc_up);
-        log("attention_hyper_inject",t.attention_hc_inject,exact?"native":"native-q8-dequant-fp32");
+        log("attention_hyper_inject",t.attention_hc_inject,p.forms.hyper?"native-q8-dequant-fp32":"native");
         log("query",t.query);log("key",t.key);log("value",t.value);log("attention_output",t.attention_output);
         log("query_norm",t.query_norm);log("key_norm",t.key_norm);log("index_query",t.index_query);log("index_key",t.index_key);
         log("index_query_norm",t.index_query_norm);log("index_key_norm",t.index_key_norm);
         log("mlp_hyper_norm",t.mlp_hc_norm);log("mlp_hyper_down",t.mlp_hc_down);log("mlp_hyper_up",t.mlp_hc_up);
-        log("mlp_hyper_inject",t.mlp_hc_inject,exact?"native":"native-q8-dequant-fp32");
+        log("mlp_hyper_inject",t.mlp_hc_inject,p.forms.hyper?"native-q8-dequant-fp32":"native");
         log("router",t.router);log("expert_gate",t.expert_gate);log("expert_up",t.expert_up);log("expert_down",t.expert_down);
         log("shared_gate",t.shared_gate);log("shared_up",t.shared_up);log("shared_down",t.shared_down);log("shared_scalar_gate",t.shared_scalar_gate);
         log("head_norm",t.head_norm);log("head_down",t.head_down);log("head_up",t.head_up);
@@ -964,7 +993,7 @@ MtpDraftBatchDecline HipMtpRuntime::draft_batch_decline() const noexcept {
     const auto& p=*impl_;
     using D=MtpDraftBatchDecline;
     if(!p.active || !p.draft) return D::inactive;
-    if(p.draft_exact) return D::exact;
+    if(!p.forms.all()) return D::exact;
     if(p.sampler) return D::sampled;
     if(p.cs.device_draft) return D::device_draft;
     // A keep callback (cost-model chain cut, ordinary cycles only) is never batched.
@@ -1112,7 +1141,7 @@ void HipMtpRuntime::Impl::batch_verify_poison(std::uint64_t first,std::uint64_t 
         if(bytes) hip_check_message(hipMemsetAsync(reinterpret_cast<void*>(address),0xff,static_cast<std::size_t>(bytes),stream),"MTP draft batch verify poison");
     };
     for(const auto b:batch_step_buffers) if(b!=HipMtpBuffer::wide_current) {const auto v=owner->view(b);poison(v.address,v.bytes);}
-    poison(reinterpret_cast<std::uintptr_t>(fast_workspace.get()),hip_mtp_fast_moe_workspace_floats*sizeof(float));
+    poison(reinterpret_cast<std::uintptr_t>(fast_workspace.get()),hip_mtp_fast_moe_workspace_floats_for(fast_moe_geometry())*sizeof(float));
     poison(reinterpret_cast<std::uintptr_t>(draft->logits()),static_cast<std::uint64_t>(draft->stats().rows)*sizeof(float));
     poison(reinterpret_cast<std::uintptr_t>(draft->device_token(0)),static_cast<std::uint64_t>(owner->budget().maximum_candidate_depth)*4U);
     poison(kv.address+first*kv_row,(rows+guard)*kv_row);poison(ix.address+first*ix_row,(rows+guard)*ix_row);
@@ -1268,7 +1297,7 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
         const auto k=rows.front()->impl_->cs.k;
         for(std::size_t r=0;r<n;++r) {
             auto& p=*rows[r]->impl_;
-            require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && !p.draft_exact && !p.sampler &&
+            require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && p.forms.all() && !p.sampler &&
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
             contexts.push_back(p.context(p.next_source+k));
             fusion.push_back(p.fusion());moe.push_back(p.fast_moe());

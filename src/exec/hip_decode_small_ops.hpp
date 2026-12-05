@@ -13,8 +13,16 @@ inline bool small_ops_enabled() {
     return enabled;
 }
 
+// Decode residual fusions (one-row read + norm, cohort lane conv + add): bit-exact with the split leaves (ids equal
+// EXACT and FAST, C1 and C64, both orders; C1/C8 rechecked when made default) and fewer launches per step, so default
+// ON; "0" restores the split chain. Receipt once per process.
 inline bool residual_fusion_enabled() {
-    static const bool enabled = small_ops_enabled() && env_flag_default_off("STRIX_HIP_DECODE_RESIDUAL_FUSION");
+    static const bool enabled = [] {
+        const bool on = small_ops_enabled() &&
+                        envcfg::flag("STRIX_HIP_DECODE_RESIDUAL_FUSION", true, EnvFlagMatch::exact);
+        std::fprintf(stderr, "strix-hip-decode-residual-fusion/v1 enabled=%d class=exact\n", on ? 1 : 0);
+        return on;
+    }();
     return enabled;
 }
 

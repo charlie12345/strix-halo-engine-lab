@@ -13,6 +13,9 @@
 #if defined(__HIPCC__)
 #include "moe_core/hip_grouped_round_receipt.hpp"
 #include "core/bf16_rows_plan.hpp"
+#if defined(__HIPCC__)
+#include "core/bf16_fixed_trace_hip.hpp"
+#endif
 #endif
 #include "strix/device/gate.hpp"
 #include "strix/profile/admission.hpp"
@@ -146,18 +149,6 @@ inline MiniServeCohort make_mini_device_cohort(
             profile::DeclineOrigin::load, profile::decline_regime("decode", cohort_extent.context, cohort_extent.lanes),
             profile::entry_decline_reason(lowbit_head)}, std::cerr);
     }
-    serve::decline_live_sp4_batch(opt.sp4_batch_requested, std::cerr);
-    // Any served route admits the calibrated row: its decoder serves prompts emits-first (mini_served_prompt_emits_first),
-    // so the final prompt token stays a BF16 prefill row. Outside the row's measured regime the incumbent loads.
-    if (const auto decline = mini_lowbit_row_decline(opt.tier, weight_options, kMiniWeightBackend, extent);
-        !decline.empty()) {
-        const auto requested_tier = profile::resolve(kMiniProfile, opt.weight_options.tier);
-        profile::decline_admission(
-            profile::Decline{std::string(kMiniLowBitTurbo), "1", "0", profile::DeclineOrigin::load,
-                             profile::decline_regime("decode", extent.context, extent.lanes), decline},
-            requested_tier.find(kMiniLowBitTurbo), std::cerr);
-        std::cerr << "strix-lowbit-pack/v2 declined (" << decline << "); using incumbent weights\n";
-    }
     const auto scope = mini_weight_scope(opt.checkpoint, opt.tier, weight_options, extent);
     auto weights = resolve_mini_resident_weight_load(opt.tier, weight_options, scope.view(), extent);
     if (!(scope.checkpoint == weight::Digest256{})) std::cerr << weight::weight_load_scope_receipt(scope.view()) << '\n';
@@ -251,6 +242,9 @@ inline MiniServeCohort make_mini_device_cohort(
                                                       extent, tensor_run);
             tensor_formats.wide_bf16_head = arithmetic.allow_width_dependent_trial(tensor_formats.wide_bf16_head,
                                                                                    kMiniWideBf16Head, std::cerr);
+            tensor_formats.pad_narrow_head = arithmetic.allow_width_dependent_trial(tensor_formats.pad_narrow_head,
+                                                                                    serve::kResidentPadNarrowHeadEnv,
+                                                                                    std::cerr);
             if (tensor_formats.attention() && (integer.active() || opt.dense_a4w4 != 0U))
                 throw std::invalid_argument("choose one attention projection format");
             const bool decode_only_weights = kServeHip &&
@@ -272,6 +266,30 @@ inline MiniServeCohort make_mini_device_cohort(
             decoder->bind_mixed_verify_profile(opt.tier, static_cast<unsigned>(slot_cap));
             decoder->set_integer_projection(integer, opt.tier);
             dense_policy = decoder->bind_dense_profile(opt.tier, kMiniCudaDenseBands, scope.cost_device, arithmetic);
+#if defined(__HIPCC__)
+            {
+                using Dense = serve::ResidentDensePolicy;
+                const bool requested = envcfg::flag(Dense::wide_verify_control, false, EnvFlagMatch::exact);
+                std::cerr << Dense::wide_verify_identity << " state "
+                          << (dense_policy.wide_fixed_wmma ? "on" : !requested ? "off"
+                              : opt.tier == profile::Name::standard ? "refused-exact" : "unavailable")
+                          << " verify_rows_over " << Dense::tight_verify_rows << " placement fixed_wmma control "
+                          << Dense::wide_verify_control << '\n';
+            }
+#endif
+#if defined(__HIPCC__)
+            // Allocates the STRIX_HIP_BF16_FIXED_TRACE buffers before any capture; one receipt line.
+            if (dense_policy.hip_fixed_wmma()) {
+                core::fixed_trace::bf16_fixed_trace_receipt(std::cerr);
+                // Generated rows run the lane kernels with their own-row decode partition (never a function of rows,
+                // lanes or live width): the attention half of the fixed identity, set before any capture.
+                const auto partition_keys = attn_core::dense::configure_fixed_identity_partition();
+                std::cerr << "[serve] attention_partition=fixed identity=attention-partition-fixed/v2 form=own-row-lanes"
+                          << " chunk_keys=" << partition_keys << " packed="
+                          << (attn_core::dense::packed_hip_decode_attention_enabled() ? "on" : "off")
+                          << " context=" << opt.context << '\n';
+            }
+#endif
             // The route and the startup receipt follow the decoder's decision, not the request.
             const bool fixed_decode_image = decode_only_weights && hip_sp4_head_only && !live_experts &&
                 decoder->bind_fixed_decode_weight_image();
@@ -651,6 +669,7 @@ inline MiniServeCohort make_mini_device_cohort(
                     ? "on" : "off")
               << " bf16_fixed_register " << (dense_policy.hip_fixed_wmma() &&
                     core::fma_rows::bf16_fixed_register_enabled() ? "on" : "off")
+              << " expert_decode " << (dense_policy.hip_grouped_expert_decode() ? "grouped" : "r1-rows")
 #else
               << " bf16_fixed_rows32 off"
               << " bf16_fixed_register off"
@@ -710,6 +729,7 @@ inline MiniServeCohort make_mini_device_cohort(
     if (speculation.admitted && !windows) speculation.reason = windows_declined;
     speculation.admitted = windows;
     std::cerr << mini_speculation_line(speculation, opt.verify_rows) << '\n';
+    std::cerr << spec::depth_by_live_line(mini_depth_by_live(opt.tier)) << '\n';  // the command line prints the same line
     if (windows) {
         for (auto* found : {&drafter, &drafters.block}) {
             if (lanes_bound || !found->enabled()) continue;

@@ -73,7 +73,7 @@ void enqueue_engram(const EngramView& v, cudaStream_t stream) {
     f.jobs[0] = LaneDotJob{v.kv.data, width, v.kv.rows, emb, width, kv, v.kv.rows};
     f.job_count = 1;
     f.rows = v.rows;
-    if (v.fast_tensor_projection)
+    if (v.fast_tensor_projection && dense::lane_dot_bf16_tensor_supported(f.jobs[0], f.rows))
         STRIX_CUDA_CHECK(dense::launch_lane_dot_bf16_tensor(f.jobs[0], f.rows, stream));
     else
         enqueue_lane_dot_impl(f, stream, pdl);

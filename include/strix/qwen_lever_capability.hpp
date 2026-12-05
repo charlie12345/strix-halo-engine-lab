@@ -8,6 +8,7 @@
 
 #include "strix/gdn_output_admission.hpp"
 #include "strix/hip_model_residency.hpp"
+#include "strix/known_window_geometry.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
@@ -17,8 +18,11 @@
 #include "strix/shared_expert_prefetch.hpp"
 #include "strix/wave_router_contract.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <unordered_map>
+#include <vector>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -40,6 +44,39 @@ enum class Mode : std::uint8_t { off, exact, fast };
     if (v == "fast") return Mode::fast;
     throw std::invalid_argument("STRIX_QWEN_LEVER_CAPABILITY must be 0, exact or fast (got '" + std::string(v) + "')");
 }
+// STRIX_QWEN_LEVER_EXT (default all, read once at startup like the switch above): EXACT extensions of the set, each
+// bitwise its incumbent path (device memcmp tests), applied only with the capability set (exact or fast):
+//   hc-q8-inject   typed HC projections also take a Q8_0 injection tensor (Qwen4 packs; the generic path decodes
+//                  the same Q8_0 block), which unlocks hc-typed, hc-q8-output and hc-lane-chain on those packs
+//   hc-lane-proj   HC down/inject projections as one ascending lane chain per output (typed projections only)
+//   moe-wave-rows  routed experts with one wave per output row (the 256 virtual leaves + tree of the block GEMV)
+// Value: unset = all (the default), 0/off/empty = none (tester's off switch), all, or a comma list of the names.
+// Anything else is a startup refusal.
+struct Extensions {
+    bool hc_q8_inject = false;
+    bool hc_lane_projection = false;
+    bool moe_wave_rows = false;
+    [[nodiscard]] bool any() const noexcept { return hc_q8_inject || hc_lane_projection || moe_wave_rows; }
+};
+[[nodiscard]] inline Extensions parse_extensions(const char* value) {
+    Extensions e;
+    if (value == nullptr) return Extensions{true, true, true};
+    const std::string_view v(value);
+    if (v.empty() || v == "0" || v == "off") return e;
+    if (v == "all") return Extensions{true, true, true};
+    std::size_t begin = 0;
+    while (begin <= v.size()) {
+        const auto end = std::min(v.find(',', begin), v.size());
+        const auto name = v.substr(begin, end - begin);
+        if (name == "hc-q8-inject") e.hc_q8_inject = true;
+        else if (name == "hc-lane-proj") e.hc_lane_projection = true;
+        else if (name == "moe-wave-rows") e.moe_wave_rows = true;
+        else throw std::invalid_argument("STRIX_QWEN_LEVER_EXT must be 0, all or a comma list of hc-q8-inject, "
+            "hc-lane-proj, moe-wave-rows (got '" + std::string(v) + "')");
+        begin = end + 1U;
+    }
+    return e;
+}
 [[nodiscard]] constexpr std::string_view mode_name(Mode m) noexcept {
     return m == Mode::exact ? "exact" : m == Mode::fast ? "fast" : "off";
 }
@@ -47,6 +84,13 @@ enum class Mode : std::uint8_t { off, exact, fast };
 // levers bitwise equal to their off path; FAST takes the A8 routed set only once the contract holds a gate v2 PASS
 // (`fast_gate_v2`), else the EXACT set; TURBO takes the A8 routed set (lossy, TURBO's own warning and gate).
 enum class Tier : std::uint8_t { exact, quality, fast, turbo };
+// STRIX_QWEN_PROMPT_CAPABILITY: unset/empty/0 = off (default), 1 = on. Any other value is refused at startup.
+[[nodiscard]] inline bool parse_prompt_switch(const char* value) {
+    if (!value || !*value || std::string_view(value) == "0") return false;
+    if (std::string_view(value) == "1") return true;
+    throw std::invalid_argument("STRIX_QWEN_PROMPT_CAPABILITY must be 0 or 1");
+}
+
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
     switch (tier) {
     case Tier::exact:
@@ -87,6 +131,9 @@ struct Capability {
     // slot-parallel Q5_1 down, batched activation.
     bool a8_gate_up = false;
     bool a8_q51_down = false;
+    // STRIX_QWEN_LEVER_EXT (Extensions, default all): EXACT, admitted unless the ext switch is 0.
+    bool hyper_lane_projection = false;  // hc-lane-proj: typed, width % 256, rank <= 512
+    bool moe_wave_rows = false;          // moe-wave-rows: routed kinds in the wave set
     std::string first_missing;         // first lever the file cannot take, with the admission's reason
 
     [[nodiscard]] bool exact_complete() const noexcept {
@@ -98,7 +145,8 @@ struct Capability {
     [[nodiscard]] std::uint32_t digest() const noexcept {
         const bool bits[] = {hyper_parallel, hyper_typed, hyper_q8_output, hyper_lane_chain, router_parallel,
             router_wave, lm_head_q8, lm_head_wave8, gdn_input_q8, gdn_input_wave8, gdn_output_q8, gdn_output_wave8,
-            qsa_input_prefetch, qsa_output_wave8, shared_expert_prefetch, a8_gate_up, a8_q51_down};
+            qsa_input_prefetch, qsa_output_wave8, shared_expert_prefetch, a8_gate_up, a8_q51_down,
+            hyper_lane_projection, moe_wave_rows};
         std::uint32_t d = 0;
         for (std::uint32_t i = 0; i < sizeof(bits) / sizeof(bits[0]); ++i) d |= (bits[i] ? 1U : 0U) << i;
         return d;
@@ -112,9 +160,21 @@ struct Capability {
         add(gdn_input_wave8, "gdn-in-wave8"); add(gdn_output_q8, "gdn-out-q8"); add(gdn_output_wave8, "gdn-out-wave8");
         add(qsa_input_prefetch, "qsa-in-prefetch"); add(qsa_output_wave8, "qsa-out-wave8");
         add(shared_expert_prefetch, "shared-prefetch"); add(a8_gate_up, "a8-gate-up"); add(a8_q51_down, "a8-q51-down");
+        add(hyper_lane_projection, "hc-lane-proj"); add(moe_wave_rows, "moe-wave-rows");
         return s.empty() ? std::string("none") : s;
     }
 };
+
+// moe-wave-rows kind set as ggml-type bit masks over all trunk layers (mirrors wave_rows_kinds of the HIP launcher):
+// gate/up kinds in {Q4_K 12, Q5_K 13, Q8_0 8} with the same set for gate and up, down kinds in {Q5_1 7, Q8_0 8,
+// Q5_K 13}. A layer whose own gate and up kinds differ keeps the incumbent launches (the launcher checks per layer).
+[[nodiscard]] constexpr bool moe_wave_rows_kinds(std::uint32_t gate_mask, std::uint32_t up_mask,
+    std::uint32_t down_mask) noexcept {
+    constexpr std::uint32_t gate_up_set = (1U << 12U) | (1U << 13U) | (1U << 8U);
+    constexpr std::uint32_t down_set = (1U << 7U) | (1U << 8U) | (1U << 13U);
+    return gate_mask != 0U && gate_mask == up_mask && (gate_mask & gate_up_set) == gate_mask && down_mask != 0U &&
+        (down_mask & down_set) == down_mask;
+}
 
 namespace detail {
 template <typename F>
@@ -137,7 +197,7 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
 
 // Trunk tensors only: the MTP layer (layer >= hidden_layers) has its own sidecar admission.
 [[nodiscard]] inline Capability capability(const ModelContract& model, const ModelManifest& manifest,
-    const gguf::FileInfo& info, bool has_a8_runtime) {
+    const gguf::FileInfo& info, bool has_a8_runtime, Extensions ext = {}) {
     Capability c;
     auto& miss = c.first_missing;
     if (const auto error = model.validate(); !error.empty()) {
@@ -163,8 +223,8 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
                 ++downs;
                 if (t.ggml_type != 8U) throw std::invalid_argument("hc down " + t.name + " is not Q8_0");
             }
-            if (detail::hc_tensor(t.name, "inject") && t.ggml_type != 0U)
-                throw std::invalid_argument("hc inject " + t.name + " is not F32");
+            if (detail::hc_tensor(t.name, "inject") && t.ggml_type != 0U && !(ext.hc_q8_inject && t.ggml_type == 8U))
+                throw std::invalid_argument("hc inject " + t.name + (ext.hc_q8_inject ? " is not F32 or Q8_0" : " is not F32"));
         }
         if (downs == 0) throw std::invalid_argument("no hc down tensor");
     }, miss, "hc-typed");
@@ -178,6 +238,22 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
         HipModelResidencyPolicy policy;  // registered file mapping: the only residency the automatic profile admits
         (void)lane_chain_hyper_output_steps(model, manifest, policy);
     }, miss, "hc-lane-chain");
+    c.hyper_lane_projection = ext.hc_lane_projection && c.hyper_typed && detail::admits([&] {
+        if ((model.hidden_size * model.hc_count) % 256U) throw std::invalid_argument("hc width % 256");
+    }, miss, "hc-lane-proj");
+    c.moe_wave_rows = ext.moe_wave_rows && detail::admits([&] {
+        std::uint32_t gate = 0, up = 0, down = 0, layers = 0;
+        for (const auto& t : manifest.tensors) {
+            if (!trunk(t)) continue;
+            if (t.name.ends_with(".ffn_gate_exps.weight")) {
+                gate |= 1U << (t.ggml_type & 31U);
+                ++layers;
+            } else if (t.name.ends_with(".ffn_up_exps.weight")) up |= 1U << (t.ggml_type & 31U);
+            else if (t.name.ends_with(".ffn_down_exps.weight")) down |= 1U << (t.ggml_type & 31U);
+        }
+        if (layers == 0U) throw std::invalid_argument("no separate routed gate/up tensors");
+        if (!moe_wave_rows_kinds(gate, up, down)) throw std::invalid_argument("routed kinds outside the wave set");
+    }, miss, "moe-wave-rows");
     // Router: parallel bounds (E <= 512, K <= 16), then the wave contract.
     c.router_parallel = detail::admits([&] {
         if (model.num_experts == 0 || model.num_experts > 512 || model.num_experts_per_token == 0 ||
@@ -253,6 +329,128 @@ inline bool hc_tensor(std::string_view name, std::string_view kind) {
     digest[8] = '\0';
     return "qwen lever capability: " + std::string(mode_name(mode)) + " digest " + digest + " admitted " +
         c.admitted_list() + " missing " + (c.first_missing.empty() ? std::string("none") : c.first_missing);
+}
+
+
+// Tiled prompt route capability (STRIX_QWEN_PROMPT_CAPABILITY): which known-window rows families the file admits at its
+// contract geometry. Each rule is the window planner's own operand rule (compiled_speculative_verify.cpp, the same
+// KnownWindowGeometry), so a family admitted here is planned as rows; any step not admitted runs the serial kernel per
+// row (bitwise by construction). EXACT: every rows family is bitwise its serial kernel (device-tested per family); the
+// routed-expert union is the A8 identity and is NOT part of this capability (MoE = serial kernel per row) until a pack
+// holds a gate v2 PASS for that set. The tiled route needs gdn_rows (the GDN wave8 projection pair the window requires).
+struct PromptCapability {
+    bool gdn_rows = false;     // Q8_0 qkv/gate/out, F32 or Q8_0 beta/alpha, decode wave8 GDN pair
+    bool qsa_rows = false;     // Q8_0 q/k/v/out, Q8_0 or BF16 indexer
+    bool shared_rows = false;  // Q8_0 shared gate/up/down + F32 scalar gate
+    bool hyper_rows = false;   // typed Q8 hyper-connection projections with Q8 output
+    bool head_rows = false;    // single Q8_0 head, decode virtual Q8 head
+    std::string first_missing;
+    [[nodiscard]] bool admitted() const noexcept { return gdn_rows; }
+    [[nodiscard]] std::uint32_t digest() const noexcept {
+        return (gdn_rows ? 1U : 0U) | (qsa_rows ? 2U : 0U) | (shared_rows ? 4U : 0U) | (hyper_rows ? 8U : 0U) |
+            (head_rows ? 16U : 0U);
+    }
+};
+
+namespace detail {
+struct ManifestIndex {
+    std::unordered_map<std::string_view, const ManifestTensor*> by_name;
+    explicit ManifestIndex(const ModelManifest& m) { for (const auto& t : m.tensors) by_name.emplace(t.name, &t); }
+    [[nodiscard]] const ManifestTensor* find(const std::string& name) const {
+        const auto it = by_name.find(name);
+        return it == by_name.end() ? nullptr : it->second;
+    }
+};
+inline bool shaped(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
+    return t && t->dimensions == std::vector<std::uint64_t>{width, rows};
+}
+inline bool q8_matrix(const ManifestTensor* t, std::uint64_t width, std::uint64_t rows) {
+    return shaped(t, width, rows) && t->ggml_type == 8U && width % 32U == 0U &&
+        t->byte_size == KnownWindowGeometry::q8_bytes(width, rows);
+}
+inline void require(bool ok, const std::string& what) { if (!ok) throw std::invalid_argument(what); }
+} // namespace detail
+
+[[nodiscard]] inline PromptCapability prompt_capability(const ModelContract& model, const ModelManifest& manifest,
+    const Capability& decode) {
+    PromptCapability p;
+    const auto g = KnownWindowGeometry::of(model);
+    const detail::ManifestIndex index(manifest);
+    const auto blk = [](std::uint64_t layer, const char* suffix) {
+        return "blk." + std::to_string(layer) + "." + suffix;
+    };
+    const bool envelope = model.validate().empty() && g.hidden % 256U == 0U && g.gdn_key_dim == 128U &&
+        g.gdn_value_dim == 128U && g.gdn_key_heads && g.gdn_value_heads % g.gdn_key_heads == 0U && g.head_dim == 256U &&
+        model.full_attention_interval >= 2U && g.hc >= 2U && g.hc <= 8U;
+    const auto gdn_layer = [&](std::uint64_t l) { return (l + 1U) % model.full_attention_interval != 0U; };
+    p.gdn_rows = detail::admits([&] {
+        detail::require(envelope, "contract outside the row-kernel envelope");
+        detail::require(decode.gdn_input_q8 && decode.gdn_input_wave8 && decode.gdn_output_q8 && decode.gdn_output_wave8,
+            "decode wave8 GDN input/output pair not admitted");
+        for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
+            if (!gdn_layer(l)) continue;
+            const auto at = "layer " + std::to_string(l);
+            detail::require(detail::q8_matrix(index.find(blk(l, "attn_qkv.weight")), g.hidden, g.gdn_qkv_rows()) &&
+                detail::q8_matrix(index.find(blk(l, "attn_gate.weight")), g.hidden, g.gdn_value_width()) &&
+                detail::q8_matrix(index.find(blk(l, "ssm_out.weight")), g.gdn_value_width(), g.hidden),
+                at + ": Q8_0 qkv/gate/out at the contract shape");
+            for (const char* gate : {"ssm_beta.weight", "ssm_alpha.weight"}) {
+                const auto* t = index.find(blk(l, gate));
+                detail::require(detail::q8_matrix(t, g.hidden, g.gdn_value_heads) ||
+                    (detail::shaped(t, g.hidden, g.gdn_value_heads) && t->ggml_type == 0U &&
+                        t->byte_size == g.gdn_f32_gate_bytes()), at + ": beta/alpha Q8_0 or F32 at the contract shape");
+            }
+        }
+    }, p.first_missing, "gdn-rows");
+    p.qsa_rows = detail::admits([&] {
+        detail::require(envelope, "contract outside the row-kernel envelope");
+        for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
+            if (gdn_layer(l)) continue;
+            const auto at = "layer " + std::to_string(l);
+            detail::require(detail::q8_matrix(index.find(blk(l, "attn_q.weight")), g.hidden, g.qsa_q_rows()) &&
+                detail::q8_matrix(index.find(blk(l, "attn_k.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_matrix(index.find(blk(l, "attn_v.weight")), g.hidden, g.qsa_kv_rows()) &&
+                detail::q8_matrix(index.find(blk(l, "attn_output.weight")), g.qsa_out_width(), g.hidden),
+                at + ": Q8_0 attention q/k/v/out at the contract shape");
+            const auto* q = index.find(blk(l, "indexer.q_proj.weight"));
+            const auto* k = index.find(blk(l, "indexer.k_proj.weight"));
+            const bool q8 = detail::q8_matrix(q, g.hidden, g.index_q_rows()) && detail::q8_matrix(k, g.hidden, g.index_k_rows());
+            const bool bf16 = detail::shaped(q, g.hidden, g.index_q_rows()) && q->ggml_type == 30U &&
+                detail::shaped(k, g.hidden, g.index_k_rows()) && k->ggml_type == 30U;
+            detail::require(q8 || bf16, at + ": indexer Q8_0 or BF16 at the contract shape");
+        }
+    }, p.first_missing, "qsa-rows");
+    p.shared_rows = detail::admits([&] {
+        detail::require(envelope, "contract outside the row-kernel envelope");
+        for (std::uint64_t l = 0; l < model.hidden_layers; ++l) {
+            const auto at = "layer " + std::to_string(l);
+            const auto* scalar = index.find(blk(l, "ffn_gate_inp_shexp.weight"));
+            detail::require(detail::q8_matrix(index.find(blk(l, "ffn_gate_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_matrix(index.find(blk(l, "ffn_up_shexp.weight")), g.hidden, g.shared_intermediate) &&
+                detail::q8_matrix(index.find(blk(l, "ffn_down_shexp.weight")), g.shared_intermediate, g.hidden) &&
+                scalar && scalar->dimensions == std::vector<std::uint64_t>{g.hidden} && scalar->ggml_type == 0U &&
+                scalar->byte_size == 4U * g.hidden, at + ": Q8_0 shared expert and F32 scalar gate at the contract shape");
+        }
+    }, p.first_missing, "shared-rows");
+    p.hyper_rows = detail::admits([&] {
+        detail::require(envelope, "contract outside the row-kernel envelope");
+        detail::require(decode.hyper_parallel && decode.hyper_typed && decode.hyper_q8_output,
+            "decode typed Q8 hyper-connection chain not admitted");
+    }, p.first_missing, "hyper-rows");
+    p.head_rows = detail::admits([&] {
+        detail::require(decode.lm_head_q8, "decode virtual Q8 head not admitted");
+        detail::require(detail::q8_matrix(index.find("output.weight"), g.hidden, model.vocab_size),
+            "Q8_0 head at the contract shape");
+    }, p.first_missing, "head-rows");
+    return p;
+}
+
+[[nodiscard]] inline std::string prompt_receipt(bool on, const PromptCapability& p) {
+    const auto yn = [](bool b) { return b ? "1" : "0"; };
+    return "qwen prompt capability: " + std::string(on ? "on" : "off") + " digest " + std::to_string(p.digest()) +
+        " gdn_rows=" + yn(p.gdn_rows) + " qsa_rows=" + yn(p.qsa_rows) + " shared_rows=" + yn(p.shared_rows) +
+        " hyper_rows=" + yn(p.hyper_rows) + " head_rows=" + yn(p.head_rows) + " moe=serial-row-loop missing " +
+        (p.first_missing.empty() ? std::string("none") : p.first_missing);
 }
 
 } // namespace strix::qwen_lever

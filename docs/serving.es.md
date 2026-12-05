@@ -100,10 +100,22 @@ en el mismo programa encadenado. Pone a `1` por defecto `STRIX_SERVE_WIDE_VERIFY
 completa en vez de ponerle precio a cada ronda. CUDA solo admite la verificación ancha con el paso residente de
 decode y una cabeza tensor fija, así que el interruptor también pone por defecto `STRIX_RESIDENT_DECODE_STEP=1`, con
 la cabeza W8A8 propia del paso apagada y la cabeza tensor A16 fija del modelo encendida (los valores explícitos
-mandan). Sigue la tabla de régimen MoE de CUDA FAST según los carriles configurados: donde gana la imagen empaquetada
-(hoy de 2 a 16 carriles) queda apagado con motivo `moe-regime-packed`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
+mandan). Enlaza la imagen MoE agrupada con cualquier número de carriles configurados (su verificación ancha es una
+pasada agrupada); solo un `STRIX_CUDA_FAST_GROUPED_MOE=0` explícito lo deja apagado, con motivo `moe-regime-packed`. La
+primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... missing=none engaged=1`. EXACT nunca cambia; HIP lo rechaza. Al arrancar
 imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
+
+## Profundidad servida fija
+
+`STRIX_SERVE_FIXED_DEPTH=1` (desactivado por defecto) aplica la regla de especulacion de referencia a la ronda
+ordinaria del cohorte servido: cada carril vivo de una ronda por lotes (dos o mas carriles) recibe 7 borradores en
+cada paso, limitados solo por los limites estructurales (filas de verificacion, filas fisicas por pasada, ventana,
+posiciones y tokens restantes de cada carril). Se omiten la puerta de coste medida, la tabla de precios de arranque,
+el selector de profundidad y el suelo de especulacion. Las rondas anchas siguen con `STRIX_SERVE_FIXED_ROUND`; EXACT conserva su forma de ronda. El
+arranque imprime `strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cost_gate=bypassed served_block=<0|1>
+round_proposer=<0|1>`; las rondas estables muestran `reason=fixed-depth` en `strix-lane-cost/v1`. Solo planificacion:
+los tokens generados son los del modelo objetivo.
 
 ## Lecturas adicionales
 

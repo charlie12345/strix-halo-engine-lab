@@ -18,6 +18,8 @@
 #include "strix/profiles/hy4.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "core/resident_row_plan.hpp"
+#include "strix/weight/w6_post_scale_profile.hpp"
+#include "strix/profile/tensor_w6.hpp"
 #include "minimax/engine/mm_defaults.hpp"
 #include "glm/load/glm_rank_defaults.hpp"
 #include "moe_core/grouped_row_iu4.hpp"
@@ -367,7 +369,8 @@ std::string shipped_row_defect(const p::Engine& engine, const p::LadderRow& row)
         const auto recorded = p::ladder_reference_execution(row.over);
         const auto at = row.over.find(recorded);
         const auto expected = std::string(row.over.substr(0, at)) + corner + std::string(row.over.substr(at + recorded.size()));
-        if (entry->promotion_reference != expected)
+        // A sealed key may carry retired off entries (kRetiredExecutionEntries); the execution is unchanged.
+        if (!p::remainder_matches(expected, entry->promotion_reference))
             return "promotion key " + entry->promotion_reference + ", not the row's key at its corner";
     } else if (!row.over.empty() && entry->ladder_reference != row.over)
         return "judged over " + entry->ladder_reference + ", not the row's reference";
@@ -982,6 +985,74 @@ void lowbit_candidate(const p::Lever& candidate, strix::core::LowBitArithmetic c
         refused = true;
     }
     require(refused, "an explicit low-bit arithmetic candidate is refused in EXACT");
+}
+
+// CUDA W6 post-scale: registered with identities, pending without a receipt, selected by one receipt in FAST/TURBO,
+// never in EXACT; an explicit value under EXACT is refused.
+void cuda_w6_post_scale_lever() {
+    using strix::weight::cuda_w6_post_scale;
+    using strix::weight::W6PostScale;
+    const auto& candidate = strix::weight::kCudaW6PostScaleLever;
+    const auto& engine = strix::inkling2::kMiniProfile;
+    const auto lever = std::ranges::find(engine.table, candidate.name, &p::Lever::name);
+    require(lever != engine.table.end() && p::identity_defect(*lever).empty(), "W6 post-scale is registered with identities");
+    if (lever == engine.table.end()) return;
+    const p::Regime regime{p::Phase::decode, 4096U, 1, "sm_120", kExec};
+    require(cuda_w6_post_scale(resolve(engine, p::Name::standard, regime)) == W6PostScale::off, "EXACT keeps W6 pre-scale");
+    const auto arms = p::ladder_arms(engine.table, engine.ladder,
+        regime, [](const p::Lever& row, unsigned column) { return p::column_admission(row, column, false, false); });
+    for (const auto tier : {p::Name::fast, p::Name::turbo}) {
+        const auto pending = resolve(engine, tier, regime);
+        const auto* entry = pending.find(candidate.name);
+        require(entry && entry->status == p::Status::pending && cuda_w6_post_scale(pending) == W6PostScale::off,
+                "W6 post-scale stays pending without a receipt");
+        const auto reference = arms.over(tier, candidate.name, candidate.target);
+        require(!reference.empty(), "W6 post-scale has a complete reference key");
+        const p::LadderRow receipt{candidate.name, candidate.target, tier, regime.phase, regime.device,
+                                   regime.context, regime.context, 1, 1, 1.15, 0.01, "fixture/w6", false, {}, {}, reference};
+        auto measured = engine;
+        measured.ladder = std::span(&receipt, 1);
+        require(p::ladder_defect(measured).empty() && cuda_w6_post_scale(resolve(measured, tier, regime)) == W6PostScale::all,
+                "one matching receipt selects W6 post-scale");
+        require(cuda_w6_post_scale(resolve(measured, p::Name::standard, regime)) == W6PostScale::off, "receipt never changes EXACT");
+    }
+    p::Inputs explicit_exact;
+    explicit_exact.env = [](const char*) -> const char* { return nullptr; };
+    explicit_exact.cli.emplace_back(candidate.name, candidate.target);
+    bool refused = false;
+    try {
+        static_cast<void>(cuda_w6_post_scale(p::resolve(engine, explicit_exact)));
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    require(refused, "an explicit W6 post-scale is refused in EXACT");
+    // Product path: CLI and server bind W6 images through profile::apply_tensor_w6 (mini_tensor_weights). The exported
+    // switch reaches the image only through that resolver, so a raw environment value is held to the same tier rule.
+    const auto product = [&](std::optional<p::Name> profile, const char* value) {
+        p::Inputs inputs;
+        inputs.profile = profile;
+        inputs.allow_pending = true;
+        inputs.env = [value](const char* name) -> const char* {
+            return std::string_view(name) == "STRIX_CUDA_W6_POST_SCALE" ? value : nullptr;
+        };
+        return p::apply_tensor_w6({}, p::resolve(engine, inputs), "", "", "").w6_post_scale;
+    };
+    const auto refuses = [&](std::optional<p::Name> profile, const char* value) {
+        try {
+            static_cast<void>(product(profile, value));
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    require(product(std::nullopt, nullptr) == W6PostScale::off && product(p::Name::fast, nullptr) == W6PostScale::off,
+            "product path binds pre-scale without a value or receipt");
+    require(refuses(std::nullopt, "all") && refuses(p::Name::standard, "decode"),
+            "product path refuses a raw W6 post-scale value in EXACT");
+    require(product(p::Name::fast, "decode") == W6PostScale::decode && product(p::Name::turbo, "wide") == W6PostScale::wide &&
+                product(p::Name::fast, "all") == W6PostScale::all && product(p::Name::fast, "off") == W6PostScale::off,
+            "product path binds every declared W6 post-scale value in FAST/TURBO");
+    require(refuses(p::Name::fast, "bogus"), "product path refuses an undeclared W6 post-scale value");
 }
 
 void incumbents(const char* golden, bool write) {
@@ -2309,8 +2380,8 @@ void residency_split() {
     const auto at = [&](std::uint64_t context, std::uint32_t lanes) {
         const auto execution = p::ladder_execution(
             {"hip", "gfx1151 test product", {context, context, lanes, 128U, 0U, lanes, 0U, 0U}});
-        // sp4t-attn is the TURBO row (FAST takes the SP4 head alone, main 2026-12-03).
-        return resolve(engine, p::Name::turbo, {p::Phase::decode, context, lanes, "gfx1151", execution});
+        // sp4t-attn is the FAST row (TURBO inherits, main 2026-12-05).
+        return resolve(engine, p::Name::fast, {p::Phase::decode, context, lanes, "gfx1151", execution});
     };
     const auto lever = strix::inkling2::kMiniLowBitHead;
     const auto own = p::may_select(engine, lever, "sp4t-attn", p::Phase::decode, "gfx1151", 2000U, 1U, at);
@@ -2333,7 +2404,7 @@ void resident_arithmetic_band() {
     namespace mini = strix::inkling2;
     const auto& engine = mini::kMiniProfile;
     const auto row = std::ranges::find(engine.ladder, mini::kMiniLowBitHead, &p::LadderRow::lever);
-    require(row != engine.ladder.end(), "the serial SP4 receipt is retained");
+    require(row != engine.ladder.end() && !row->serial_only, "the SP4 attention + head receipt is a served one-lane row");
     auto partial = *row;
     partial.serial_only = false;
     partial.min_lanes = 2U;
@@ -2365,11 +2436,11 @@ void resident_arithmetic_band() {
             for (const bool pending : {false, true}) {
                 inputs.allow_pending = pending;
                 const auto resolved = p::resolve(engine, inputs);
-                // The serial sp4t-attn receipt supplies nothing; the FAST sp4t head row is a served one-lane
-                // instance receipt (main decision 2026-12-03 22:51), so it binds a one-lane resident server only.
+                // The FAST sp4t-attn row (TURBO inherits, main decision 2026-12-05) is a one-lane instance receipt:
+                // a resident server binds it on its one-lane leg only (mini_serve_compact_head_leg).
                 const auto value = resolved.find(mini::kMiniLowBitHead)->value;
-                require(value == "0" || (value == "sp4t" && tier != p::Name::standard && width == 1U),
-                        "a serial receipt cannot supply arithmetic at any served width");
+                require(value == (tier != p::Name::standard && width == 1U ? "sp4t-attn" : "0"),
+                        "the one-lane row supplies arithmetic at the one-lane served leg only");
             }
             inputs.allow_pending = false;
         }
@@ -2469,6 +2540,7 @@ int main(int argc, char** argv) try {
                      {p::Phase::prefill, 8192U, 1, "gfx1151", kExec});
     lowbit_candidate(strix::weight::kLowBitRowsSelectLever, strix::core::LowBitArithmetic::f16_rows_select,
                      {p::Phase::decode, 16384U, 1, "gfx1151", kExec});
+    cuda_w6_post_scale_lever();
     verdicts();
     dormant_measured_operand();
     band_chain();
@@ -2545,3 +2617,7 @@ int main(int argc, char** argv) try {
     std::fprintf(stderr, "FAIL: %s\n", error.what());
     return 1;
 }
+
+// A sealed receipt keeps the off entry of a retired lever in its recorded key; the live key no longer has it.
+static_assert(strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},b{v1};t"));
+static_assert(!strix::profile::remainder_matches("x;a{v1},inkling2-mini-lowbit-turbo@1=0{v1},b{v1};t", "x;a{v1},c{v1};t"));

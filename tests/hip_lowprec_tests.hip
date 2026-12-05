@@ -15,9 +15,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -155,6 +159,12 @@ void w6_schedule_identity(hipStream_t stream) {
     std::cout << "W6_LAYOUT_BITWISE PASS\n";
 }
 
+// Test arm of the TURBO register-B W6 kernel (the engine binds it through the profile lever only).
+bool register_b_arm() {
+    const char* value = std::getenv("STRIX_W6_REGISTER_B");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
 void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedule) {
     namespace rp = lp::resident_projection;
     namespace core = strix::core;
@@ -179,6 +189,24 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
         hip_check(hipEventElapsedTime(&ms, start.handle, end.handle), "read projection timing");
         return ms / repeat;
     };
+    // Cold-weight arm: one call after overwriting a buffer larger than every GPU cache level (L2 + MALL), so the
+    // weights stream from DRAM as in a decode step that walks all layers; the flush is outside the timed range.
+    const DeviceBuffer<std::uint8_t> flush(std::size_t{256} << 20U);
+    const auto cold = [&](const auto& operation) {
+        constexpr unsigned repeat = 5U;
+        float total = 0.0F;
+        for (unsigned i = 0U; i < repeat; ++i) {
+            hip_check(hipMemsetAsync(flush.data(), static_cast<int>(i), flush.size(), stream), "flush caches");
+            hip_check(hipEventRecord(start.handle, stream), "start cold timing");
+            operation();
+            hip_check(hipEventRecord(end.handle, stream), "end cold timing");
+            hip_check(hipEventSynchronize(end.handle), "wait for cold timing");
+            float ms = 0.0F;
+            hip_check(hipEventElapsedTime(&ms, start.handle, end.handle), "read cold timing");
+            total += ms;
+        }
+        return total / repeat;
+    };
     constexpr unsigned max_rows = 64U;
     for (const auto& shape : shapes) {
         const auto [name, n, k, schedule] = shape;
@@ -195,7 +223,8 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
         const auto bytes = std::as_bytes(std::span(weights));
         const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
         const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
-            false, selected, std::nullopt, !head && override_schedule == incumbent);
+            false, selected, std::nullopt, !head && override_schedule == incumbent, lp::TensorActivationPolicy::by_rows,
+            false, selected == lp::TensorSchedule::w6_tiled_attention && register_b_arm());
         const DeviceBuffer<std::uint16_t> bf16{weights};
         const auto input = values(max_rows, k, 17U);
         const DeviceBuffer<float> x{input}, y(std::size_t{max_rows} * n);
@@ -218,12 +247,33 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
             };
             plain();
             packed();
+            // W6 output digest (A/B of schedules).
+            std::vector<std::uint32_t> out(std::size_t{rows} * n);
+            hip_check(hipStreamSynchronize(stream), "finish W6 projection");
+            hip_check(hipMemcpy(out.data(), y.data(), out.size() * sizeof(float), hipMemcpyDeviceToHost), "read W6 output");
+            std::uint64_t digest = 1469598103934665603ULL;
+            if (const char* dump = std::getenv("STRIX_W6_DUMP")) {
+                // Raw FP32 outputs for an offline A/B of operand classes (e.g. STRIX_W6_REGISTER_B vs incumbent).
+                const auto path = std::string(dump) + "/" + name + "_r" + std::to_string(rows) + ".f32";
+                if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+                    (void)std::fwrite(out.data(), sizeof(float), out.size(), file);
+                    (void)std::fclose(file);
+                }
+            }
+            for (const auto bits : out) digest = (digest ^ bits) * 1099511628211ULL;
+            // Warm both paths at this height first (clock ramp after the previous shape's cold arm and image load).
+            for (unsigned i = 0U; i < 20U; ++i) {
+                plain();
+                packed();
+            }
             const float a = sample(plain), b = sample(packed), b2 = sample(packed), a2 = sample(plain);
+            const float a_cold = cold(plain), b_cold = cold(packed);
             const auto layout = image->matrix().storage.name;
             std::cout << "W6_PROJECTION " << name << " rows=" << rows << " layout=" << layout
                       << " splits=" << image->splits(rows)
                       << " bf16_ms=" << a << ',' << a2 << " w6_ms=" << b << ',' << b2
-                      << " ratio=" << (b + b2) / (a + a2) << '\n';
+                      << " cold_bf16_ms=" << a_cold << " cold_w6_ms=" << b_cold
+                      << " ratio=" << (b + b2) / (a + a2) << " digest=" << std::hex << digest << std::dec << '\n';
         }
     }
 }

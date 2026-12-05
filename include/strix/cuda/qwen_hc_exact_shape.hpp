@@ -3,14 +3,22 @@
 // the CPU DAG test (tests/qwen_hc_dag_tests.cpp) use one definition. The per-element FP32 chains do not depend on these shapes; the
 // test checks that every (row, output) is owned exactly once and that the injection tree equals the low-output tree.
 #include <cstdint>
+#include "strix/cuda/qwen_exp_shape.hpp"
 
 namespace strix::cuda::qwen_hc::exact_shape {
 
-constexpr std::uint32_t kStreams = 4U, kHidden = 2560U, kWide = 10240U, kRank = 320U;  // = qwen_hc.hpp (static_assert there)
+constexpr std::uint32_t kStreams = ::strix::cuda::qwen_exp::kShape.hc_streams, kHidden = ::strix::cuda::qwen_exp::kShape.hidden, kWide = ::strix::cuda::qwen_exp::kShape.expanded(), kRank = ::strix::cuda::qwen_exp::kShape.hc_rank;  // = qwen_hc.hpp (static_assert there)
+
+// HIP DAG tiling of the wide dot: kTiles tiles of kTileW features, each kSub sub-chunks of 128 (f = kTileW T + 128 s + 4 l + j).
+constexpr std::uint32_t kTiles = 16U, kTileW = kWide / kTiles, kSub = kTileW / 128U;
+static_assert(kTileW % 128U == 0U && kTiles * kTileW == kWide, "the wide dot is 16 tiles of whole 128-feature sub-chunks");
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || (kTileW == 640U && kSub == 5U), "Flash Next: 16 tiles of 640 = 5 x 128");
 
 // Projection: CTA = kProjWarps warps x kProjOutputs outputs x kProjRows rows; window lane = hardware lane; tile = 5 chunks of 128.
 constexpr std::uint32_t kProjRows = 16U, kProjOutputs = 8U, kProjWarps = 8U, kProjItems = kProjRows * kProjOutputs;
-constexpr std::uint32_t kProjLowBlocks = kRank / (kProjWarps * kProjOutputs);  // 5 low-output blocks, then 1 injection block
+constexpr std::uint32_t kProjLowBlocks = kRank / (kProjWarps * kProjOutputs);  // 5 (Flash Next) / 4 (Qwen4) low-output blocks, then 1 injection block
+static_assert(STRIX_QWEN_EXP_SHAPE != 0 || kProjLowBlocks == 5U, "Flash Next: 5 low-output blocks");
+static_assert(kRank % (kProjWarps * kProjOutputs) == 0U, "low outputs split in whole blocks");
 // Injection block: warp w owns rows kProjInjRows * w + (0 .. kProjInjRows - 1) x the kStreams injection outputs.
 constexpr std::uint32_t kProjInjRows = kProjRows / kProjWarps, kProjInjItems = kProjInjRows * kStreams;
 static_assert(kProjInjRows * kProjWarps == kProjRows && kProjInjItems <= 32U, "injection block: rows split over the warps");

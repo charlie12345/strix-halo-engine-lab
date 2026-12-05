@@ -126,7 +126,7 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     std::span<std::uint16_t> operand_image;
 
     Status linear(const float* input, unsigned width, unsigned rows, std::span<const MiniAttentionLinear> views) const {
-        if (dense_rows(rows).uses_fixed_short_tile(rows) || use_wide_tight_group(rows) || exact_wide(rows))
+        if (dense_rows(rows).binds_fixed_identity(rows) || use_wide_tight_group(rows) || exact_wide(rows))
             return MiniPreparedHipBackend::linear(input, width, rows, views);
         static const bool compact = strix::envcfg::flag(
             "STRIX_INKLING2_HIP_ATTN_PREP_COMPACT", false, strix::EnvFlagMatch::exact);
@@ -152,7 +152,9 @@ struct MiniPreparedHipImageBackend : MiniPreparedHipBackend {
     core::fma_rows::Bf16ImageCallPlan output_image_plan(unsigned width, unsigned rows,
                                                         std::span<const MiniAttentionLinear> views, const float* input,
                                                         const float* logits) const {
-        if (exact_wide(rows)) return core::fma_rows::Bf16ImageCallPlan::refused();
+        // Under the fixed identity the output projection of a prompt chunk stays on gate + linear (fixed bits at every
+        // height); the image route stores the incumbent bits.
+        if (exact_wide(rows) || !dense_policy.hip_prompt_image_routes()) return core::fma_rows::Bf16ImageCallPlan::refused();
         const float* sources[2] = {input, logits};
         return core::fma_rows::plan_bf16_rows_from_image(width, rows, views, kVocabulary, operand_image, sources);
     }

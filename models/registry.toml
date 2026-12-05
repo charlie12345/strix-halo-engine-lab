@@ -36,10 +36,12 @@ description = "models/qwen4-35b-a3b.toml"
 family = "qwen"
 cmake = ""
 select = "exact"
+# CUDA: the shared Qwen serve app built for this shape (cmake/QwenCuda.cmake strix_qwen_cuda_shape -qwen4-35b).
+cuda_binary_suffix = "-qwen4-35b"
 profile_tag = "qwen"
 allow_pending_env = "STRIX_QWEN_PROFILE_ALLOW_PENDING"
 defaults = ["include/strix/qwen_profile_table.hpp"]
-apps = ["apps/hip_decode_token_main.cpp"]
+apps = ["apps/hip_decode_token_main.cpp", "apps/cuda_qwen_serve_main.cu"]
 adapter = ["include/strix/qwen_model_description.hpp"]
 
 [models.deepseek_v4_1_flash]

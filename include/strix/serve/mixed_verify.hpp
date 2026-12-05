@@ -48,4 +48,21 @@ struct FusedHistoryRepair {
     return position < tap_capacity ? std::min(rows, tap_capacity - position) : 0U;
 }
 
+// STRIX_SERVE_WIDE_MIXED_GRAPHS=1 (default off, testers): a mixed verify pass whose append kind is verify and whose
+// rows exceed the model's verify rows (CUDA FAST/TURBO fix the kind, so a C8 drafted pass of 9..budget rows) keeps
+// a padded width class up to the pass budget instead of running eagerly. The class comes from the shared ladder
+// (padded_verify_width / CohortProgramPolicy::class_width); padding rows are masked by the cohort table, so the live
+// rows keep their bits. Off: the verify capacity stays clamped to the verify rows (incumbent).
+[[nodiscard]] inline bool wide_mixed_graphs_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_SERVE_WIDE_MIXED_GRAPHS", false, EnvFlagMatch::exact);
+    return enabled;
+}
+
+// Graph capacity of a mixed verify pass: the verify kind is clamped to the model's verify rows unless the wide
+// mixed graphs are on; every other kind keeps the pass budget.
+[[nodiscard]] constexpr std::uint32_t mixed_graph_capacity(bool verify_kind, std::uint32_t budget,
+                                                           std::uint32_t verify_rows, bool wide) noexcept {
+    return verify_kind && !wide ? std::min(budget, verify_rows) : budget;
+}
+
 }  // namespace strix::serve

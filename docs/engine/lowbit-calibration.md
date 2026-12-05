@@ -284,14 +284,13 @@ windows: no shared 32-token run). The engine looks for it as `inkling2-mini-q4.l
 `STRIX_LOWBIT_PACK`), identity `b0bd0103dcdd9ffd`. Offline relative output error on the evaluation rows: 0.362 of the
 load-time round-to-nearest pack of the same format (mean over the matrices).
 
-The historical TURBO row requires `STRIX_INK_LOWBIT_TURBO=1` with `--profile turbo` (the command line and
-`strix-serve`, whose TURBO preset forwards the engine's TURBO column). It is not a TURBO default: since the HIP greedy
+The historical TURBO row is retired (no switch loads it): since the HIP greedy
 pick screens the BF16 head, the q4 row decodes slower than the BF16 image at B=1 and within noise at C8 / C16 (table
 below, last row), so the ladder rule keeps TURBO on the tier below. Configured context and lane capacity must be known
 and at most 16,384 tokens and 16 lanes (a server needs `--slots 1..16`); outside them, on another backend, with lookup
 or drafter speculation, or without the pack (absent or other content), the incumbent weights load and a
-`strix-lowbit-pack/v2 declined (...)` line says why. Compact weights run on decode widths 1, 8 and 16 using the
-measured FP16 tile arithmetic. Other widths, prefill and verify use the resident BF16 image; a served lane takes its
+`strix-lowbit-pack/v2 declined (...)` line says why. Compact weights of q4 packs run on decode widths 1, 8 and 16 using the
+measured FP16 tile arithmetic (the SP4T fixed image runs at every decode and verify width). Other widths, prefill and verify use the resident BF16 image; a served lane takes its
 final prompt token as a BF16 prefill row (emits-first prompt route) on every served route. EXACT and FAST use the
 incumbent weights. The final calibrated q4 head lacks a passing FAST receipt.
 

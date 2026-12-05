@@ -1022,7 +1022,7 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
     const bool row_split = attention.row_split;
 #endif
     const unsigned context = row_split ? 768U : 256U;
-    const auto frontier = [row_split](unsigned slot) { return row_split && slot == 0U ? 510U : 19U + slot; };
+    const auto frontier = [=](unsigned slot) { return row_split && slot == 0U ? 510U : 19U + slot; };
 #if !defined(__HIPCC__)
     profile::Resolution tier;
     if (fast) {

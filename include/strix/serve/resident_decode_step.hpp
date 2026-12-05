@@ -188,10 +188,10 @@ struct ResidentDecodeStepPlan {
         constexpr std::array controller_bands{"off"sv, "17..128"sv, "17..32"sv, "33..64"sv, "65..128"sv, "17..512"sv};
         const auto grouped = members.grouped_moe.min_rows == 0U ? "off"sv : members.grouped_moe.identity();
         const auto& tensors = members.tensors;
-        const auto head_id = tensors.head == lowprec::TensorWeight::int8_row &&
-            tensors.head_activation == lowprec::TensorActivationPolicy::fixed_int8 ? kResidentFixedInt8HeadIdentity :
-            tensors.head == lowprec::TensorWeight::int8_row ? kResidentInt8HeadIdentity :
-            tensors.wide_bf16_head ? kResidentWideBf16HeadIdentity : "incumbent"sv;
+        // INT8 row heads name their activation policy; a BF16 head names wide / pad-narrow / incumbent.
+        const auto head_id = tensors.head == lowprec::TensorWeight::int8_row
+            ? resident_head_identity(tensors.head, tensors.head_activation, tensors.wide_bf16_head)
+            : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},
             {"moe", members.block_scaled ? lowprec::kBlockScaledDecodeIdentity :
@@ -257,7 +257,10 @@ struct ResidentDecodeStepPlan {
         if (kv && !turbo && (resolved.precision == session::kv_precision::Precision::nvfp4 ||
                             resolved.precision == session::kv_precision::Precision::nvfp4_rne))
             throw session::kv_precision::RequestError("NVFP4 KV requires TURBO for the resident decode step");
-        if (compact_kv(resolved, paged)) resolved.form = ::strix::kv::name(::strix::kv::Form::nvfp4_g16_paged);
+        // The paged16 default stays the x / s writer (mae-v1); an explicit variant word (--kv nvfp4-recip, mae-v2)
+        // keeps its own identity.
+        if (compact_kv(resolved, paged) && resolved.form != ::strix::kv::kNvfp4PagedRecipName)
+            resolved.form = ::strix::kv::name(::strix::kv::Form::nvfp4_g16_paged);
     }
 };
 

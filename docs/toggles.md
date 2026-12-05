@@ -413,6 +413,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_RESIDUAL_CONTROLLER_FUSED` | inkling2-mini (HIP) | on | decode, verify and cohort rows of 1..16 run each low-rank controller as the shared fused controller (a down launch and a gate launch, same bits as the launches); `0` keeps the launches at every row count |
 | `STRIX_INK_PREPARED_ROUND_FOLD` | inkling2-mini (HIP) | on in every profile | the prepared attention stage folds its plain BF16 rounds into their producers (same bits, fewer launches); `0` keeps the separate rounds. The CUDA route declines it at run time |
 | `STRIX_INKLING_HIP_TIGHT_GROUP` | inkling2-mini (HIP) | on | the decode attention projections run as one wide group (same bits as the narrower groups, fewer launches per visit); `0` keeps the narrower groups |
+| `STRIX_INKLING_VERIFY16` | inkling2-mini | off | `1` raises the verify limit from 8 to 16 rows for a drafter wider than 8; both served drafters propose at most 8 rows, so today it only reserves memory (RTX receipt: no gain, ids equal) |
 | `STRIX_MTP_DEFER_PRIME` | qwen (HIP, MTP) | on | the last prompt block's MTP predictor rows run after the first token, before the first draft (same ids); `0` keeps them inside the prompt |
 | `STRIX_SERVE_T16K` | qwen | ON: T16384 owner when the context admits a 32,768-token request and every resident slot fits; `0` keeps T8192 | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
 | `STRIX_SERVE_FP16_MTP` | qwen | ON: explicit-sidecar MTP servers keep the automatic FP16 prefill arithmetic with the unqualified fast options off; `0` declines it | [default-prompt-prefill](engine/serving/serving.md#default-prompt-prefill) |
@@ -500,7 +501,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QPF2K_MOE_ROUTE_BF16` | qwen | OFF | [qwen-moe-route-bf16](optimizations.md#qwen-moe-route-bf16) |
 | `STRIX_QRTX_EXPERT_TURBO_ROWS` | qwen-rtx | 512 under `--profile turbo` only (`off` = int8 in every MoE call) | [qwen-rtx-turbo-experts](optimizations.md#qwen-rtx-turbo-experts) |
 | `STRIX_QSA_DECODE_POOL_BF16` | qwen | 1 (plain append-only serial decode un... | [qwen-qsa-decode-pool](optimizations.md#qwen-qsa-decode-pool) |
-| `STRIX_QWEN_ROUTER_BF16` | qwen | OFF (opt-in: STRIX_QWEN_ROUTER_BF16=1) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
+| `STRIX_QWEN_ROUTER_BF16` | qwen | ON under the exact defaults, except Flash Next (hidden 2560) and prompts >= 262,143 rows, where =1 opts in (opt-out: STRIX_QWEN_ROUTER_BF16=0) | [qwen-exact-bf16-router-weights](optimizations.md#qwen-exact-bf16-router-weights) |
 
 ### Kernel paths (123)
 
@@ -627,6 +628,7 @@ Follow the link for the gain, preconditions and off switch. Defaults are shorten
 | `STRIX_QSA_UNION_MERGE` | qwen | 1 (from 49,152 blocks; range form below) | [qwen-qsa-union-merge](optimizations.md#qwen-qsa-union-merge) |
 | `STRIX_QSA_WINDOW_ATTN_V2` | qwen | 1 | [qwen-qsa-window-grouped-score](optimizations.md#qwen-qsa-window-grouped-score) |
 | `STRIX_QWEN_ALLON` | qwen | OFF (opt-in: STRIX_QWEN_ALLON=1 / exa... | [qwen-all-on-composition-profile](optimizations.md#qwen-all-on-composition-profile) |
+| `STRIX_QWEN_LEVER_EXT` | qwen | ON (unset = all; STRIX_QWEN_LEVER_EXT=0 restores the incumbent kernels) | [qwen-lever-ext](optimizations.md#qwen-lever-ext) |
 | `STRIX_QWEN_TAIL_LARGE` | qwen | tail-large | [qwen-rtx-tail-large](optimizations.md#qwen-rtx-tail-large) |
 | `STRIX_RELEASE_EVENTS` | qwen | ON | [operations/startup-preflight.md](operations/startup-preflight.md) |
 | `STRIX_ROUTER_STAGE_ACT` | qwen | ON | [qwen-router](optimizations.md#qwen-router) |

@@ -59,6 +59,7 @@
         auto* const image = block_scaled_decode ? moe_decode_image_.get() : moe_nvfp4_.get();
         MiniMoeWorkspace workspace{moe_bf16_.span(), moe_fp32_.span(), {},
                                          activations != A::bf16 ? image->span() : std::span<std::uint8_t>{}};
+        if (block_scaled_decode) workspace.small_m = small_m_workspace();
 #endif
         const MiniMoeResidentRouteBuffers buffers{{ids, assignments}, {status, max_rows_},
                                                   route_scratch_.span(), route_weights};
@@ -112,7 +113,8 @@
         const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
             MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
             schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),
-            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_);
+            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_,
+            dense_policy_.hip_fused_router());
         if (fused_route) {
             check(*fused_route);
         } else {

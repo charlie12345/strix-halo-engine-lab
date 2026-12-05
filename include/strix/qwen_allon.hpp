@@ -43,8 +43,6 @@ inline constexpr std::array levers{
         "narrow routed MoE tier in a 3-CTA LDS budget; byte gate and timing pending"},
     Lever{"moe_down_lds_epilogue", "STRIX_QPF2K_MOE_DOWN_LDS_EPI", "1", false,
         "down LDS-backed vector stores; byte gate and timing pending"},
-    Lever{"moe_direct_b", "STRIX_QPF2K_MOE_DIRECT_B", "1", false,
-        "Q4_K gate/up direct-B fragments (plain CLI prefill only); native gate pending"},
     Lever{"qsa_kv_pair", "STRIX_QSA_FAST_KV_PAIR", "1", false,
         "single-image paired QSA attend loader; fixture byte-equal, native pending"},
     Lever{"mtp_device_handoff", "STRIX_MTP_DEVICE_HANDOFF", "1", false,
@@ -52,10 +50,14 @@ inline constexpr std::array levers{
     Lever{"decode_fuse", "STRIX_QWEN_DECODE_FUSE", "1", false,
         "single-row GDN preparation fusion; host and fixture checks"},
     Lever{"router_bf16", "STRIX_QWEN_ROUTER_BF16", "1", false,
-        "exact BF16 router weight copy (120 MiB); device gate pending"},
+        "exact BF16 router weight copy (120 MiB); default on except Flash Next width 2560 and >= 262,143 prompt rows"},
     Lever{"sampled_coupled_accept", "STRIX_MTP_SAMPLED_ACCEPT", "coupled", false,
         "sampled MTP: drafted output equals plain sampled output per seed (3,456 runs)"},
     // FAST levers (bit-changing; named identities, qualification in progress).
+    // direct-B is bit-changing (all-on 32.5K ids differ from default; removing it alone restores them) and
+    // data/profile/all_on.json classes it fast, so the exact profile must not inject it.
+    Lever{"moe_direct_b", "STRIX_QPF2K_MOE_DIRECT_B", "1", true,
+        "Q4_K gate/up direct-B fragments (plain CLI prefill only); ids differ at 32.5K, prefill slower 8K-32.5K"},
     Lever{"gdn_fp16_chunk", "STRIX_QPF2K_GDN_FP16_CHUNK", "1", true,
         "262,144-token prefill 177.9 -> 170.0 s; relL2 3.3-4.4e-4 against FP64"},
     Lever{"moe_route_bf16", "STRIX_QPF2K_MOE_ROUTE_BF16", "1", true,

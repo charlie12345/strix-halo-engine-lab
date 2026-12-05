@@ -38,6 +38,7 @@ struct PreparedGqaCache {
     PreparedKvDestination destination{};
     attn::kv_grouped_rows::Pages pages{};
     kv::Form form = kv::Form::bf16;
+    kv::Writer writer = kv::Writer::standard;  // writer variant of `form` (VisitKvRows::writer)
 
     explicit operator bool() const noexcept { return destination.keys || bool(pages); }
 };
@@ -51,6 +52,7 @@ struct PreparedGqaCacheLanes {
     bool wrapped{};
     unsigned* failure{};
     kv::Form form = kv::Form::bf16;
+    kv::Writer writer = kv::Writer::standard;
 };
 
 // The fused GQA prologue (clip, relative, K/V convolution, RMS and the KV append as one launch instead of 11-13 per
@@ -106,6 +108,12 @@ inline bool prepared_gqa_paged_store_admits(attn::kv_grouped_rows::Pages pages, 
 }
 
 template <class VisitCache>
+[[nodiscard]] constexpr kv::Writer writer_of(const VisitCache& cache) noexcept {
+    if constexpr (requires { cache.writer; }) return kv::effective_writer(cache.form, cache.writer);
+    else return kv::Writer::standard;
+}
+
+template <class VisitCache>
 [[nodiscard]] PreparedGqaCache bind_prepared_gqa_cache(const VisitCache& cache, unsigned rows,
     unsigned position, unsigned window, unsigned* failure, bool device_position) {
     if (!prepared_gqa_prologue_enabled() || cache.host_keys ||
@@ -114,7 +122,7 @@ template <class VisitCache>
     const PreparedKvDestination destination{cache.keys, cache.values, cache.slots, cache.wrapped, failure};
     if (cache.pages) {
         if (!prepared_gqa_paged_store_admits(cache.pages, cache.form, failure)) return {};
-        return {destination, cache.pages, cache.form};
+        return {destination, cache.pages, cache.form, writer_of(cache)};
     }
     return cache.form == kv::Form::bf16 && destination.admits(position) ? PreparedGqaCache{destination}
                                                                        : PreparedGqaCache{};
@@ -128,7 +136,7 @@ template <class VisitCache>
     if (cache.pages) {
         if (!prepared_gqa_paged_store_admits(cache.pages, cache.form, failure)) return {};
         return {{}, {}, cache.pages, replay.plane(serve::kResidentLaneKeys, cache.pages.blocks),
-            cache.slots, cache.wrapped, failure, cache.form};
+            cache.slots, cache.wrapped, failure, cache.form, writer_of(cache)};
     }
     if (cache.form != kv::Form::bf16 || !cache.keys || !cache.values || cache.keys == cache.values) return {};
     return {replay.plane(serve::kResidentLaneKeys, cache.keys), replay.plane(serve::kResidentLaneValues, cache.values),

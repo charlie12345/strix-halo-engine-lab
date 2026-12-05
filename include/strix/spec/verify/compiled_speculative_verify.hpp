@@ -12,6 +12,7 @@
 #include "strix/spec/verify/speculative_verify_binding.hpp"
 #include "strix/spec/verify/speculative_verify_plan.hpp"
 #include "strix/known_window_output_policy.hpp"
+#include "strix/known_window_geometry.hpp"
 
 #include <array>
 #include <cstdint>
@@ -135,6 +136,8 @@ struct CompiledKnownPrefixWindow {
     std::uint64_t logical_projection_weight_bytes_avoided = 0;
     std::uint32_t projection_launches_saved = 0;
     std::uint32_t logical_rows = 2;
+    // Rows-variant operand geometry of the compiled contract (implied by the serial kernel ids; not an identity input).
+    KnownWindowGeometry geometry{};
     std::uint32_t shared_rows_steps = 0;
     std::uint32_t gdn_rows_steps = 0;
     std::uint32_t routed_expert_union_steps = 0;

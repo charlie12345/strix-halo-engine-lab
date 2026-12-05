@@ -90,6 +90,12 @@ def render_baseline(keys):
     return head + "".join(key + "\n" for key in sorted(set(keys)))
 
 
+# Baseline lines of retired switches: the history stays, their sites are gone on purpose.
+RETIRED_SITES = {
+    "apps/inkling2_mini_gpu_main.hpp|strix-lowbit-pack/v2 declined (",  # STRIX_INK_LOWBIT_TURBO, retired 12-05
+}
+
+
 def compare(unrecorded, baseline, base_baseline=None):
     """Failure messages (empty: pass)."""
     failures = []
@@ -97,7 +103,7 @@ def compare(unrecorded, baseline, base_baseline=None):
     found = set(unrecorded)
     for key in sorted(found - listed):
         failures.append("unrecorded decline (bind it to profile::record_decline or the request receipt): " + key)
-    for key in sorted(listed - found):
+    for key in sorted(listed - found - RETIRED_SITES):
         failures.append("baseline lists a site that is gone or now recorded (remove its line): " + key)
     if len(baseline) != len(listed):
         failures.append("baseline lists a site twice")

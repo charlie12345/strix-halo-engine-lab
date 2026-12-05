@@ -119,6 +119,15 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
         checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
                                            model.hidden_size), model.bytes_fp32), 4ULL));
     plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes, routed_workspace_bytes);
+    if (request.moe_wave_rows) {
+        // hip_moe_experts_launcher wave_rows_slots_offset + top_k x 2I floats (one serial row).
+        const auto block = (checked_add(checked_mul(checked_add(checked_mul(model.moe_intermediate_size, 2ULL),
+            model.hidden_size), model.bytes_fp32), 4ULL) + 15ULL) & ~15ULL;
+        const auto slots = checked_mul(checked_mul(checked_mul(model.num_experts_per_token, 2ULL),
+            model.moe_intermediate_size), model.bytes_fp32);
+        plan.mlp_intermediate_bytes = std::max(plan.mlp_intermediate_bytes,
+            checked_mul(request.logical_rows, checked_add(block, slots)));
+    }
     if (request.q4k_a8g32_gate_up) {
         if (request.logical_rows != 1 || request.control_element_bytes != 4 ||
             request.index_element_bytes != 4 || request.mlp_intermediate_element_bytes != 4 ||

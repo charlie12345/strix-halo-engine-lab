@@ -53,7 +53,11 @@ NATIVE_HEADERS = {
     "src/attn_core/cache_shadow.hpp",
     "src/attn_core/chunk_decode.hpp",
     "src/attn_core/chunk_exact_combine.hpp",
-    "src/attn_core/decode_qkv_post_hip.hpp",  # HIP body of the fused decode QKV post kernels.
+    "src/attn_core/decode_qkv_post_hip.hpp",
+    "src/core/bf16_fixed_trace_hip.hpp",  # HIP body of the BF16 fixed WMMA determinism trace (rf_candet7).  # HIP body of the fused decode QKV post kernels.
+    "src/core/lds_barrier.hpp",  # HIP LDS-only workgroup barrier body (sdense3).
+    "src/attn_core/turbo_prefill_rel_attn.hpp",  # HIP body of the TURBO prefill attention.
+    "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
     "src/attn_core/shadow_kv_read.hpp",

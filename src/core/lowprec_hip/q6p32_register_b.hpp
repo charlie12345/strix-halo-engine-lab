@@ -39,8 +39,7 @@ inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSpl
 
 // Logical K slices: a function of the shape only. The most slices (<= kMaxSlices = 6) that divide the K64 stages
 // and leave each slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 6.
-// Eight slices at
-// K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
+// Eight slices at K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
 inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U;
 [[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
     const unsigned stages = inputs / kStageK;

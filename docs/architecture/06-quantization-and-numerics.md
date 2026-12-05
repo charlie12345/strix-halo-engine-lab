@@ -124,7 +124,10 @@ value as the first source operand at every step (`gemv_rows::add_peer_first`, on
 still emits the lane exchange (`v_permlanex16`, DPP moves), but it no longer chooses the add's operand order. Folding
 into a DPP add would fix that order too, but the compiler does not always fold the xor 1 step. On gfx1151 every kernel that binds this sum (the
 microscaled R1 MoE one-row, rows, union and whole-expert bodies, and the R1 SP launch) keeps the same NaN payload for the same
-lane values. This is what lets the multi-row R1 schedules run in EXACT.
+lane values. This is what lets the multi-row R1 schedules run in EXACT. Two other places could also meet two NaNs. The accumulate
+FMA cannot: R1 weights are validated before launch, so they decode finite, and a swap of the two product operands
+cannot meet two NaNs. The activation multiplies of the epilogue are not pinned. Their order is the same in every
+body's gfx1151 code today, and the row-identity fixture below would catch a compiler change.
 
 This changed the EXACT reference once (12-05), for NaN payload bits only. Every finite or infinite result is bitwise
 identical to the earlier reference. Row identity under batching now holds for non-finite rows too

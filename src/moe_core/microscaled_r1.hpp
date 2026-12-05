@@ -2364,7 +2364,8 @@ inline bool one_row_ahead_selected() {
 
 // NVFP4/MXFP8 down launches keep the one-row down kernels at every per-row batch width (the union down is not
 // admitted on HIP for them). The gate-up rows and union schedules are admitted: their lane sum pins the NaN + NaN
-// operand order (gemv::butterfly_sum), so every row equals its one-row launch bit for bit, non-finite rows included.
+// operand order (gemv::butterfly_sum). Prevalidated weights decode finite, so the accumulate FMA meets at most one
+// NaN product operand. The activation multiplies are not pinned (same order in every body's gfx1151 code today).
 template <packed::MatrixFormat Format>
 inline constexpr bool kHipReferenceRows =
     Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8;

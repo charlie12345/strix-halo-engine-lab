@@ -627,6 +627,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
             auto wide=request;wide.r2_gdn_f32_gates=true;
             const auto q8=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,wide);
             strix::validate_compiled_known_prefix_prefill(q8,f.source.serial);
+            strix::validate_known_prefix_window_formats(q8.tile8,f.source.serial,f.source.manifest,f.source.access);
             const auto count=[](const auto& plan,V v){return std::count(plan.tile8.r2_variant.begin(),plan.tile8.r2_variant.end(),v);};
             expect(count(prefill,V::gdn_q8_virtual256_r2_v1)>0 && count(prefill,V::gdn_q8_rows8_q8_gates_r1_v1)==0 &&
                 count(q8,V::gdn_q8_rows8_q8_gates_r1_v1)==count(prefill,V::gdn_q8_virtual256_r2_v1) &&

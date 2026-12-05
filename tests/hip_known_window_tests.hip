@@ -1483,6 +1483,70 @@ void family_prefill_tiles(bool gdn,std::uint32_t count) {
     f.owner.finish();require(read(storage)==seed&&(!gdn||read(f.state)==state_before),"late T admission failure changed arena or state");
 }
 
+// All-Q8 GDN known-prefill T-row entry vs the all-Q8 R2 pair entry and ascending R1 calls on the same arena: every
+// output row and the committed recurrent/conv state bit-equal. strided_input=false swaps the input views of rows 0
+// and 1, so the launcher's input stride is 0 and the layer takes the tile core (rows=false) instead of the row core:
+// each path must apply the beta/gate transform exactly once.
+void family_prefill_q8_gates(std::uint32_t count,bool strided_input) {
+    Fixture f(true,false,false,count+8U);
+    auto arena=build_known_prefill_arena(f.serial,256U,count);
+    if(!strided_input) {
+        const auto input_of=[&](ExecutionArenaPlan& view)->ExecutionArenaAllocation& {
+            const auto it=std::find_if(view.allocations.begin(),view.allocations.end(),[&](const auto& x){return x.use==f.rows[0].reads[0];});
+            require(it!=view.allocations.end(),"prefill fixture row view lacks the input allocation");
+            return *it;
+        };
+        std::swap(input_of(arena.row_view[0]).offset,input_of(arena.row_view[1]).offset);
+    }
+    const auto storage=f.owner.allocate(arena.physical.total_bytes);
+    const ExecutionMemoryBinding memory{0x5450524546514731ULL,storage.address,storage.bytes,43U};
+    auto resources=f.resources[0];resources.scratch=&memory;
+    std::vector<ExecutionDispatchContext> rows(count);
+    std::vector<ExecutionBufferAddress> output(count);
+    std::vector<unsigned char> seed(static_cast<std::size_t>(storage.bytes),0x5aU);
+    for(std::uint32_t r=0;r<count;++r) {
+        rows[r]=f.rows[0];rows[r].execution_identity=memory.execution_identity;rows[r].arena=&arena.row_view[r];
+        rows[r].memory=&memory;rows[r].resources=&resources;rows[r].position=r;rows[r].input_token_id=31U+r;
+        const auto input=resolve_dispatch_read(rows[r],0);output[r]=resolve_dispatch_write(rows[r],0);
+        std::vector<std::uint16_t> values(2560U);
+        for(std::size_t col=0;col<values.size();++col)
+            values[col]=bf16(static_cast<float>(static_cast<int>((col*11U+r*17U)%41U)-20)*(.004F+static_cast<float>(r%7U)*.002F));
+        std::memcpy(seed.data()+(input.address-storage.address),values.data(),values.size()*2U);
+    }
+    require(strided_input==(resolve_dispatch_read(rows[1],0).address>resolve_dispatch_read(rows[0],0).address),
+        "prefill fixture input order does not select the intended GDN core");
+    struct Payload {std::vector<unsigned char> out,state;};
+    enum class Entry {r1,r2,prefill};
+    const auto run=[&](Entry entry) {
+        write(storage,seed);write(f.state,f.initial_state);
+        {
+            const HipLaunchScope active(f.scope());
+            if(entry==Entry::prefill) {
+                gdn_known_prefill_rows_preflight(rows,f.gdn_config,true);
+                gdn_known_prefill_rows_launch(rows,f.gdn_config,true);
+            } else if(entry==Entry::r2) {
+                for(std::uint32_t r=0;r<count;r+=2U) gdn_known_window_r2_preflight(std::span<const ExecutionDispatchContext,2>(rows.data()+r,2U),f.gdn_config);
+                for(std::uint32_t r=0;r<count;r+=2U) gdn_known_window_r2_launch(std::span<const ExecutionDispatchContext,2>(rows.data()+r,2U),f.gdn_config);
+            } else {
+                for(const auto& row:rows) f.selected.preflight(row,f.selected.user_data);
+                for(const auto& row:rows) f.selected.function(row,f.selected.user_data);
+            }
+        }
+        f.owner.finish();
+        const auto bytes=read(storage);Payload result{{},read(f.state)};
+        for(const auto view:output) result.out.insert(result.out.end(),bytes.begin()+static_cast<std::ptrdiff_t>(view.address-storage.address),
+            bytes.begin()+static_cast<std::ptrdiff_t>(view.address-storage.address+view.bytes));
+        guards(storage);guards(f.state);
+        return result;
+    };
+    const auto serial=run(Entry::r1),pairs=run(Entry::r2),prefill=run(Entry::prefill);
+    require(serial.state!=f.initial_state,"all-Q8 prefill fixture did not advance the recurrent state");
+    require(serial.out!=std::vector<unsigned char>(serial.out.size(),0x5aU),"all-Q8 prefill fixture wrote no output row");
+    require(pairs.out==serial.out&&pairs.state==serial.state,"all-Q8 R2 pairs differ from ascending R1 calls");
+    require(prefill.out==pairs.out,"all-Q8 known-prefill output rows differ from the R2 pair entry");
+    require(prefill.state==pairs.state,"all-Q8 known-prefill recurrent/conv state differs from the R2 pair entry");
+}
+
 void family(bool gdn, bool prefetch = false) {
     Fixture fixture(gdn, prefetch);
     Result finite_reference;
@@ -2795,6 +2859,12 @@ int main(int argc, char** argv) try {
             if (only < 0 || only == family++) qsa_cohort_family(dense, bf16_indexer);
         return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--gdn-prefill-q8") {
+        // All-Q8 GDN known-prefill: row core and tile core vs R2 pairs and R1 calls (also part of the full run).
+        for(auto rows:{16U,24U,48U,72U}) for(bool strided:{true,false}) family_prefill_q8_gates(rows,strided);
+        std::cout << "known-window all-Q8 GDN prefill rows/tiles bit-exact vs R2 pairs\n";
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--router-bf16") { router_bf16_family(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-lifecycle") { qsa_pool_idle_owner(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--qsa-pool-tests") {
@@ -2961,6 +3031,8 @@ int main(int argc, char** argv) try {
     family(true);
     family_gdn_f32_gates();
     for(auto rows:{16U,17U}) {family_prefill_tiles(false,rows);family_prefill_tiles(true,rows);}
+    for(auto rows:{16U,24U,48U,72U}) for(bool strided:{true,false}) family_prefill_q8_gates(rows,strided);
+    std::cout << "known-window all-Q8 GDN prefill rows/tiles bit-exact vs R2 pairs\n";
     std::uint32_t hc_cases = 0;
     for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
         for (bool splitk : {false, true}) for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {

@@ -3841,10 +3841,11 @@ bool gdn_prefill_rows_shape(const GdnKnownWindowRow& first, const GdnPrefillRows
 }
 // All-Q8 gate step of every row: beta/alpha from the Q8 input rows site (segments and launch of the all-Q8 R2 pair
 // site, 64/32/16/8 rows per launch; per-row dot order independent of the row count), then the serial transform body
-// (transform_beta_gate_kernel) once per row in one launch.
+// (transform_beta_gate_kernel) once per row in one launch. The tile core passes transform=false: its
+// gdn_prefill_prepare_kernel applies the same body to every row, so each path transforms the raw gates exactly once.
 bool gdn_prefill_q8_gates(const GdnKnownWindowRow& first) { return first.tensors.beta.manifest->ggml_type == 8U; }
 void enqueue_gdn_prefill_q8_gates(const std::vector<std::array<GdnKnownWindowRow, 8U>>& tiles,
-    const GdnPrefillRows& strided, const HipGdnLauncherConfig& config, hipStream_t stream) {
+    const GdnPrefillRows& strided, const HipGdnLauncherConfig& config, hipStream_t stream, bool transform) {
     const auto& first = tiles[0][0];
     const auto project = [&]<unsigned W>(std::size_t t) {
         GdnInputRowsSite<W> in{};
@@ -3866,6 +3867,7 @@ void enqueue_gdn_prefill_q8_gates(const std::vector<std::array<GdnKnownWindowRow
         else if (left >= 16U) { project.template operator()<16U>(t); t += 2U; }
         else { project.template operator()<8U>(t); t += 1U; }
     }
+    if (!transform) return;
     const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, transform_beta_gate_strided_rows_kernel,
         dim3((first.value_heads + kProjectionThreads - 1U) / kProjectionThreads, count), dim3(kProjectionThreads), 0, stream,
@@ -3881,7 +3883,7 @@ void enqueue_gdn_prefill_core_tiles(const std::vector<std::array<GdnKnownWindowR
     const auto stream = hip_execution_stream();
     const auto& first = tiles[0][0];
     const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
-    if (gdn_prefill_q8_gates(first)) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream);
+    if (gdn_prefill_q8_gates(first)) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream, false);
     else for (const auto& tile : tiles) {
         GdnWidePointers<8U> x{};
         GdnWindowRows<8U> gates{};
@@ -4213,7 +4215,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             first.value_heads);
     if (gates_f16) qpf2k_gdn_witness("gates f16_dense_tall (FAST gdn_gates_f16)", count);
     else if (qpf2k_gates) qpf2k_gdn_witness(gates_batch ? "gates gdn_qpf2k_gates_kernel<1,8,4,64,batch>" : "gates gdn_qpf2k_gates_kernel<1,8,4,64>", count);
-    else if (q8_gates) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream);
+    else if (q8_gates) enqueue_gdn_prefill_q8_gates(tiles, strided, config, stream, true);
     else if (rows_fit)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_gates::gdn_gates_rows_kernel<GatesRB, GatesO, GatesS, GatesC>),
             dim3(first.value_heads * 2U / (GatesO * GatesS), count / GatesRB), dim3(GatesS * 256U), 0, stream,

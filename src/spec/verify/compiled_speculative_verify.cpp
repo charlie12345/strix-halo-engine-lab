@@ -1167,7 +1167,8 @@ void validate_known_prefix_window_formats(
             window_require(window_gdn_format(g,manifest,tensor_access,step,true)!=WindowGdnFormat::unsupported,
                 "known window deferred GDN differs from the selected tensor formats");
         } else if (window.mode[i] == KnownWindowStepMode::r2_gdn_staged || window.mode[i] == KnownWindowStepMode::gdn_rows) {
-            const auto expected = window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ?
+            const auto expected = window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_virtual256_r2_v1 ||
+                window.r2_variant[i] == KnownWindowR2Variant::gdn_q8_rows8_q8_gates_r1_v1 ?
                 WindowGdnFormat::all_q8 : WindowGdnFormat::q8_large_f32_gates;
             window_require(window_gdn_format(g,manifest, tensor_access, step, true) == expected,
                 "known window GDN variant differs from the selected tensor formats");

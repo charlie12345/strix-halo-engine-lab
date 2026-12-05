@@ -37,6 +37,7 @@
 #include "core/hc_lane_chain.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -74,16 +75,46 @@ namespace {
 constexpr std::uint32_t kThreads = 256;
 constexpr std::uint32_t kMaxHc = 8;
 constexpr std::uint32_t kMaxLowrank = 512;
-// Wide HC geometry of the flash-next model, derived from its description (models/qwen3.8-flash-next.toml).
-using HcwGeometry = ::strix::core::hc::WideGeometry<
-    ::strix::model::narrow<unsigned>(::strix::model_data::qwen3_8_flash_next::dims::hidden),
-    ::strix::model::narrow<unsigned>(::strix::model_data::qwen3_8_flash_next::hc::count),
-    ::strix::model::narrow<unsigned>(::strix::model_data::qwen3_8_flash_next::hc::lowrank)>;
-// The specialised fast paths below take exactly this geometry (their admission checks name it):
-// hidden, streams, low rank, flattened width, and the Q8 blocks of one width-long weight row.
+// Wide HC geometries bound from the model descriptions (models/<model>.toml -> strix/model_data/<model>.hpp).
+template <std::int64_t Hidden, std::int64_t Count, std::int64_t Lowrank>
+using DescribedHcGeometry = ::strix::core::hc::WideGeometry<::strix::model::narrow<unsigned>(Hidden),
+    ::strix::model::narrow<unsigned>(Count), ::strix::model::narrow<unsigned>(Lowrank)>;
+namespace hc_flash = ::strix::model_data::qwen3_8_flash_next;
+namespace hc_qwen4 = ::strix::model_data::qwen4_35b_a3b;
+using HcwGeometry = DescribedHcGeometry<hc_flash::dims::hidden, hc_flash::hc::count, hc_flash::hc::lowrank>;
+using HcwQwen4Geometry = DescribedHcGeometry<hc_qwen4::dims::hidden, hc_qwen4::hc::count, hc_qwen4::hc::lowrank>;
+// Split-K tile policy (16 waves x 32 lanes x float4) over a geometry: tile extent, part count, Q8 blocks per tile.
+template <class G> using HcSplit = ::strix::core::hc::SplitTiles<G>;
+// Compiled HC geometries per body family. The eager split-K projection bodies (split-K P1/P2 and deferred RMS) are
+// generic over the tile part count (HcSplit<G>); the standalone split-K projection (hc_projection_diagnostic::
+// enqueue_splitk) instantiates them for every geometry listed here and selects one by the flattened width.
+using HcSplitGeometries = ::strix::core::hc::GeometryList<HcwGeometry, HcwQwen4Geometry>;
+// Geometries of the specialised production HC routes. The split-K admission is shared with the known-window rows,
+// cohort and persistent forms, and the other fast bodies (packed persistent C1, fused inject/norm, wide prefill and
+// graph replay, draft fast layout, the WMMA packs) fix rank-row byte images, LDS layouts and persistent block counts
+// of one geometry: these are compiled for the flash-next trait only, and other triples decline to generic HC (or
+// reject an explicitly requested form) through hc_fast_geometry / hc_fast_width.
+using HcFastGeometries = ::strix::core::hc::GeometryList<HcwGeometry>;
+constexpr bool hc_fast_geometry(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    return ::strix::core::hc::find_geometry(HcFastGeometries{}, hidden, streams, rank) != HcFastGeometries::size;
+}
+constexpr bool hc_fast_width(std::uint64_t width) noexcept {
+    return ::strix::core::hc::has_width(HcFastGeometries{}, width);
+}
+constexpr bool hc_split_width(std::uint64_t width) noexcept {
+    return ::strix::core::hc::has_width(HcSplitGeometries{}, width);
+}
+// Constants of the fast-path trait (their admission checks use hc_fast_geometry): hidden, streams, low rank,
+// flattened width, the Q8 blocks of one width-long weight row, and its split-K tile policy.
 constexpr std::uint32_t kHcHidden = HcwGeometry::hidden, kHcStreams = HcwGeometry::streams,
                         kHcRank = HcwGeometry::rank, kHcWidth = HcwGeometry::width,
-                        kHcWidthBlocks = HcwGeometry::width / 32U;
+                        kHcWidthBlocks = HcwGeometry::width_blocks;
+using HcwSplit = HcSplit<HcwGeometry>;
+constexpr std::uint32_t kHcTiles = HcwSplit::tiles, kHcTile = HcwSplit::tile, kHcParts = HcwSplit::parts,
+                        kHcPart = HcwSplit::part, kHcTileBlocks = HcwSplit::tile_blocks,
+                        kHcPartBlocks = HcwSplit::part_blocks;
+// Layers of the model whose next-tile HC prefetch plan this TU registers (hc_projection_prefetch: 2 L + 1 sites).
+constexpr std::uint32_t kHcPrefetchLayers = ::strix::model::narrow<std::uint32_t>(hc_flash::dims::layers);
 constexpr std::uint32_t kStagedThreads = 128;
 constexpr std::uint32_t kStagedOutputs = 8;
 constexpr std::uint32_t kStagedPitch = kStagedThreads + 1;
@@ -137,21 +168,21 @@ void validate_config(
     if (config.splitk_deferred_norm && (!config.splitk_projection || config.splitk_projection_fp64 ||
         !config.lane_chain_output || !config.fused_injection || !config.typed_projection ||
         !config.staged_projections || !config.parallel || config.prefetch_hc_projection_next_tile ||
-        config.hidden_size != kHcHidden || config.hc_count != kHcStreams || config.lowrank != kHcRank ||
+        !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
         config.activation != HipActivationStorage::bf16))
         throw std::invalid_argument("deferred HC RMS requires canonical eager FP32 split-K lane-chain execution");
     if (config.prefetch_hc_projection_next_tile &&
         (!config.parallel || !config.staged_projections || !config.fused_injection ||
          !config.typed_projection || !config.prefetch_rows || config.splitk_projection ||
-         config.splitk_projection_fp64 || config.hidden_size != kHcHidden || config.hc_count != kHcStreams ||
-         config.lowrank != kHcRank || config.activation != HipActivationStorage::bf16))
+         config.splitk_projection_fp64 || !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
+         config.activation != HipActivationStorage::bf16))
         throw std::invalid_argument("next-tile HC requires canonical BF16 typed prefetched eager projection");
     if (config.splitk_projection_fp64 && !config.splitk_projection)
         throw std::invalid_argument("FP64 HC diagnostic requires split-K projection");
     if (config.splitk_projection && (!config.parallel || !config.staged_projections ||
         !config.fused_injection || !config.typed_projection || !config.prefetch_rows ||
-        static_cast<std::uint64_t>(config.hidden_size) * config.hc_count != kHcWidth))
-        throw std::invalid_argument("split-K HC projection requires the admitted typed width10240 path");
+        !hc_fast_width(static_cast<std::uint64_t>(config.hidden_size) * config.hc_count)))
+        throw std::invalid_argument("split-K HC projection requires a compiled fast-geometry width");
     if (config.staged_projections && !config.parallel)
         throw std::invalid_argument("staged hyper projections require parallel hyper-mix");
     if (config.fused_injection && !config.staged_projections)
@@ -905,39 +936,41 @@ __global__ void batched_typed_hyper_projection_kernel(
 
 #include "core/hip_hyper_projection_q8_inject.inc"
 
+template <class G = HcwGeometry>
 __device__ __forceinline__ auto hc_q4_fragment(const void* weights, unsigned row, unsigned tile, unsigned s, unsigned lane) {
     const auto* base = static_cast<const std::uint8_t*>(weights) +
-        std::size_t(row) * weight::Q4G64Storage::row_bytes(kHcWidth);
-    return core::weight_decode::Q4G64Fragment<4U>(base, tile * 640U + s * 128U + lane * 4U);
+        std::size_t(row) * weight::Q4G64Storage::row_bytes(G::width);
+    return core::weight_decode::Q4G64Fragment<4U>(base, tile * HcSplit<G>::tile + s * HcSplit<G>::part + lane * HcSplit<G>::vector);
 }
 
 // Diagnostic parallel projection: independent fixed reduction identity. Each
-// wave owns a disjoint 640-feature tile, and registers reuse its input across R
+// wave owns a disjoint HcSplit<G>::tile feature tile, and registers reuse its input across R
 // output rows. Existing ordered kernels and their production dispatch stay intact.
-template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false>
+template <unsigned R, typename Acc, bool Injection, bool Q6 = false, bool Q4 = false, class G = HcwGeometry>
 __device__ __forceinline__ void splitk_hyper_lane_dots(
     const float* normalized, const void* weights, unsigned first, unsigned valid,
     unsigned tile, unsigned lane, Acc (&sums)[R]) {
-    float4 x[5];
+    using Split = HcSplit<G>;
+    float4 x[Split::parts];
 #pragma unroll
-    for (unsigned s=0;s<5U;++s)
-        x[s]=*reinterpret_cast<const float4*>(normalized+tile*640U+s*128U+lane*4U);
+    for (unsigned s=0;s<Split::parts;++s)
+        x[s]=*reinterpret_cast<const float4*>(normalized+tile*Split::tile+s*Split::part+lane*Split::vector);
     if constexpr (Injection) {
-        float4 w[R][5];
+        float4 w[R][Split::parts];
 #pragma unroll
         for (unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s)
+            for(unsigned s=0;s<Split::parts;++s)
                 w[r][s]=*reinterpret_cast<const float4*>(
                     static_cast<const float*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidth+tile*640U+s*128U+lane*4U);
+                    static_cast<std::uint64_t>(first+r)*G::width+tile*Split::tile+s*Split::part+lane*Split::vector);
         }
 #pragma unroll
         for(unsigned r=0;r<R;++r) {
             sums[r]=Acc{0};
             if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<Split::parts;++s) {
                     if constexpr(sizeof(Acc)==sizeof(float)) {
                         sums[r]=fmaf(x[s].x,w[r][s].x,sums[r]);
                         sums[r]=fmaf(x[s].y,w[r][s].y,sums[r]);
@@ -953,20 +986,20 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
             }
         }
     } else {
-        unsigned packed[R][5];
-        float scales[R][5];
+        unsigned packed[R][Split::parts];
+        float scales[R][Split::parts];
         if constexpr (Q6) {
             // Q6P32 copy of the down tensor: the same codes and scales, decoded once all loads are issued.
-            unsigned qs[R][5], qh[R][5];
-            unsigned short bits[R][5];
+            unsigned qs[R][Split::parts], qh[R][Split::parts];
+            unsigned short bits[R][Split::parts];
             const unsigned m=lane%8U;
 #pragma unroll
             for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
-                    const unsigned b=tile*20U+4U*s+lane/8U;
-                    const auto o=q6p::chunk_offsets(kHcWidth,b/8U);
-                    const auto* row=static_cast<const unsigned char*>(weights)+static_cast<std::uint64_t>(first+r)*q6p::row_bytes(kHcWidth);
+                for(unsigned s=0;s<Split::parts;++s) {
+                    const unsigned b=tile*Split::tile_blocks+Split::part_blocks*s+lane/8U;
+                    const auto o=q6p::chunk_offsets(G::width,b/8U);
+                    const auto* row=static_cast<const unsigned char*>(weights)+static_cast<std::uint64_t>(first+r)*q6p::row_bytes(G::width);
                     qs[r][s]=*reinterpret_cast<const unsigned*>(row+o.qs+16U*(b%8U)+4U*(m/2U));
                     qh[r][s]=*reinterpret_cast<const unsigned*>(row+o.qh+8U*(b%8U)+4U*(m/4U));
                     bits[r][s]=*reinterpret_cast<const unsigned short*>(row+o.d+2U*(b%8U));
@@ -975,7 +1008,7 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
 #pragma unroll
             for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<Split::parts;++s) {
                     scales[r][s]=__half2float(__ushort_as_half(bits[r][s]));
                     packed[r][s]=q6p::codes4(qs[r][s],qh[r][s],m);
                 }
@@ -984,8 +1017,8 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
 #pragma unroll
             for (unsigned r = 0; r < R; ++r) if (r < valid) {
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
-                    const auto fragment = hc_q4_fragment(weights, first + r, tile, s, lane);
+                for (unsigned s = 0; s < Split::parts; ++s) {
+                    const auto fragment = hc_q4_fragment<G>(weights, first + r, tile, s, lane);
                     packed[r][s] = fragment.codes;
                     scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
                 }
@@ -994,10 +1027,10 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
 #pragma unroll
         for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s) {
+            for(unsigned s=0;s<Split::parts;++s) {
                 const auto* block=static_cast<const unsigned char*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidthBlocks*34U+
-                    static_cast<std::uint64_t>(tile*20U+4U*s+lane/8U)*34U;
+                    static_cast<std::uint64_t>(first+r)*G::width_blocks*34U+
+                    static_cast<std::uint64_t>(tile*Split::tile_blocks+Split::part_blocks*s+lane/8U)*34U;
                 // Original 34-byte blocks are only 2-aligned. Never issue an
                 // incorrectly aligned 32-bit load for this packed code quartet.
                 const auto bits=*reinterpret_cast<const unsigned short*>(block);
@@ -1012,7 +1045,7 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
             sums[r]=Acc{0};
             if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<Split::parts;++s) {
                     const float inputs[4]={x[s].x,x[s].y,x[s].z,x[s].w};
 #pragma unroll
                     for(unsigned j=0;j<4U;++j) {
@@ -1036,35 +1069,36 @@ __device__ __forceinline__ void splitk_hyper_lane_dots(
     }
 }
 
-template <unsigned R, typename Acc, bool Injection>
+template <unsigned R, typename Acc, bool Injection, class G = HcwGeometry>
 __device__ __forceinline__ void deferred_hyper_lane_dots(
     const std::uint16_t* raw, const float* norm, const void* weights, unsigned first, unsigned valid,
     unsigned tile, unsigned lane, Acc (&sums)[R]) {
-    float4 x[5];
+    using Split = HcSplit<G>;
+    float4 x[Split::parts];
 #pragma unroll
-    for (unsigned s=0;s<5U;++s) {
-        const unsigned feature=tile*640U+s*128U+lane*4U;
+    for (unsigned s=0;s<Split::parts;++s) {
+        const unsigned feature=tile*Split::tile+s*Split::part+lane*Split::vector;
         x[s]=make_float4(__fmul_rn(load_activation(raw,feature),norm[feature]),
             __fmul_rn(load_activation(raw,feature+1U),norm[feature+1U]),
             __fmul_rn(load_activation(raw,feature+2U),norm[feature+2U]),
             __fmul_rn(load_activation(raw,feature+3U),norm[feature+3U]));
     }
     if constexpr (Injection) {
-        float4 w[R][5];
+        float4 w[R][Split::parts];
 #pragma unroll
         for (unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s)
+            for(unsigned s=0;s<Split::parts;++s)
                 w[r][s]=*reinterpret_cast<const float4*>(
                     static_cast<const float*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidth+tile*640U+s*128U+lane*4U);
+                    static_cast<std::uint64_t>(first+r)*G::width+tile*Split::tile+s*Split::part+lane*Split::vector);
         }
 #pragma unroll
         for(unsigned r=0;r<R;++r) {
             sums[r]=Acc{0};
             if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<Split::parts;++s) {
                     if constexpr(sizeof(Acc)==sizeof(float)) {
                         sums[r]=fmaf(x[s].x,w[r][s].x,sums[r]);
                         sums[r]=fmaf(x[s].y,w[r][s].y,sums[r]);
@@ -1080,15 +1114,15 @@ __device__ __forceinline__ void deferred_hyper_lane_dots(
             }
         }
     } else {
-        unsigned packed[R][5];
-        float scales[R][5];
+        unsigned packed[R][Split::parts];
+        float scales[R][Split::parts];
 #pragma unroll
         for(unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s) {
+            for(unsigned s=0;s<Split::parts;++s) {
                 const auto* block=static_cast<const unsigned char*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidthBlocks*34U+
-                    static_cast<std::uint64_t>(tile*20U+4U*s+lane/8U)*34U;
+                    static_cast<std::uint64_t>(first+r)*G::width_blocks*34U+
+                    static_cast<std::uint64_t>(tile*Split::tile_blocks+Split::part_blocks*s+lane/8U)*34U;
                 // Original 34-byte blocks are only 2-aligned. Never issue an
                 // incorrectly aligned 32-bit load for this packed code quartet.
                 const auto bits=*reinterpret_cast<const unsigned short*>(block);
@@ -1103,7 +1137,7 @@ __device__ __forceinline__ void deferred_hyper_lane_dots(
             sums[r]=Acc{0};
             if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<Split::parts;++s) {
                     const float inputs[4]={x[s].x,x[s].y,x[s].z,x[s].w};
 #pragma unroll
                     for(unsigned j=0;j<4U;++j) {
@@ -1127,24 +1161,25 @@ __device__ __forceinline__ void deferred_hyper_lane_dots(
     }
 }
 
-// Deferred RMS: each wave owns 640 raw features. The four stream inverses
+// Deferred RMS: each wave owns one HcSplit<G>::tile of raw features. The per-stream inverses
 // are reproduced in every projection block; only block zero publishes them.
-template <unsigned R>
+template <unsigned R, class G = HcwGeometry>
 __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
     const std::uint16_t* raw,const float* norm,const void* down,unsigned rank,
     float epsilon,float* inverse_out,float* low,const void* inject,float* injection,unsigned low_blocks,
     float* inverse_audit,float* scaled_audit) {
-    __shared__ float red[16][R];
-    __shared__ float square[16];
-    __shared__ float inverse[4];
+    using Split = HcSplit<G>;
+    __shared__ float red[Split::tiles][R];
+    __shared__ float square[Split::tiles];
+    __shared__ float inverse[G::streams];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
-    const auto* input=raw+static_cast<std::uint64_t>(blockIdx.y)*kHcWidth;
+    const auto* input=raw+static_cast<std::uint64_t>(blockIdx.y)*G::width;
     float sum=0.0F;
 #pragma unroll
-    for(unsigned part=0;part<5U;++part) {
+    for(unsigned part=0;part<Split::parts;++part) {
 #pragma unroll
         for(unsigned j=0;j<4U;++j) {
-            const float value=load_activation(input,tile*640U+part*128U+lane*4U+j);
+            const float value=load_activation(input,tile*Split::tile+part*Split::part+lane*Split::vector+j);
             sum=fmaf(value,value,sum);
         }
     }
@@ -1153,22 +1188,22 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
         sum=sum+strix::qwen_dpp::xor32(sum, static_cast<int>(offset));
     if(lane==0U)square[tile]=sum;
     __syncthreads();
-    if(threadIdx.x<4U) {
+    if(threadIdx.x<G::streams) {
         float total=0.0F;
 #pragma unroll
-        for(unsigned k=0;k<4U;++k)total=total+square[threadIdx.x*4U+k];
-        inverse[threadIdx.x]=rsqrtf(total/2560.0F+epsilon);
-        if(blockIdx.x==0U)inverse_out[static_cast<std::uint64_t>(blockIdx.y)*4U+threadIdx.x]=inverse[threadIdx.x];
-        if(inverse_audit)inverse_audit[static_cast<std::uint64_t>(blockIdx.x)*4U+threadIdx.x]=inverse[threadIdx.x];
+        for(unsigned k=0;k<Split::tiles_per_stream;++k)total=total+square[threadIdx.x*Split::tiles_per_stream+k];
+        inverse[threadIdx.x]=rsqrtf(total/static_cast<float>(G::hidden)+epsilon);
+        if(blockIdx.x==0U)inverse_out[static_cast<std::uint64_t>(blockIdx.y)*G::streams+threadIdx.x]=inverse[threadIdx.x];
+        if(inverse_audit)inverse_audit[static_cast<std::uint64_t>(blockIdx.x)*G::streams+threadIdx.x]=inverse[threadIdx.x];
     }
     __syncthreads();
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned first=(is_inject?blockIdx.x-low_blocks:blockIdx.x)*R;
-    const unsigned remaining=(is_inject?4U:rank)-first;
+    const unsigned remaining=(is_inject?G::streams:rank)-first;
     const unsigned valid=remaining<R?remaining:R;
     float sums[R];
-    if(is_inject)deferred_hyper_lane_dots<R,float,true>(input,norm,inject,first,valid,tile,lane,sums);
-    else deferred_hyper_lane_dots<R,float,false>(input,norm,down,first,valid,tile,lane,sums);
+    if(is_inject)deferred_hyper_lane_dots<R,float,true,G>(input,norm,inject,first,valid,tile,lane,sums);
+    else deferred_hyper_lane_dots<R,float,false,G>(input,norm,down,first,valid,tile,lane,sums);
     if(lane==0U) {
 #pragma unroll
         for(unsigned r=0;r<R;++r)if(r<valid)red[tile][r]=sums[r];
@@ -1177,19 +1212,20 @@ __global__ __launch_bounds__(512) void deferred_hyper_projection_kernel(
     if(threadIdx.x<valid) {
         float total=0.0F;
 #pragma unroll
-        for(unsigned k=0;k<16U;++k)total=fmaf(red[k][threadIdx.x],inverse[k/4U],total);
-        const float scaled=total/4.0F;
+        for(unsigned k=0;k<Split::tiles;++k)total=fmaf(red[k][threadIdx.x],inverse[k/Split::tiles_per_stream],total);
+        const float scaled=total/static_cast<float>(G::streams);
         if(scaled_audit)scaled_audit[(is_inject?rank:0U)+first+threadIdx.x]=scaled;
-        if(is_inject)injection[static_cast<std::uint64_t>(blockIdx.y)*4U+first+threadIdx.x]=2.0F*sigmoid(scaled);
+        if(is_inject)injection[static_cast<std::uint64_t>(blockIdx.y)*G::streams+first+threadIdx.x]=2.0F*sigmoid(scaled);
         else low[static_cast<std::uint64_t>(blockIdx.y)*rank+first+threadIdx.x]=scaled*sigmoid(scaled);
     }
 }
 
-template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false>
+template <unsigned R, typename Acc, bool Q6 = false, bool Q4 = false, class G = HcwGeometry>
 __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const float* __restrict__ normalized,const void* __restrict__ down,unsigned width,unsigned streams,
     unsigned rank,float* __restrict__ low,const void* __restrict__ inject,float* __restrict__ injection,unsigned low_blocks) {
-    __shared__ Acc red[16][R];
+    using Split = HcSplit<G>;
+    __shared__ Acc red[Split::tiles][R];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned first=(is_inject?blockIdx.x-low_blocks:blockIdx.x)*R;
@@ -1197,8 +1233,8 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     const unsigned valid=remaining<R?remaining:R;
     const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.y)*width;
     Acc sums[R];
-    if(is_inject)splitk_hyper_lane_dots<R,Acc,true>(input,inject,first,valid,tile,lane,sums);
-    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4>(input,down,first,valid,tile,lane,sums);
+    if(is_inject)splitk_hyper_lane_dots<R,Acc,true,false,false,G>(input,inject,first,valid,tile,lane,sums);
+    else splitk_hyper_lane_dots<R,Acc,false,Q6,Q4,G>(input,down,first,valid,tile,lane,sums);
     if(lane==0U) {
 #pragma unroll
         for(unsigned r=0;r<R;++r)if(r<valid)red[tile][r]=sums[r];
@@ -1207,7 +1243,7 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
     if(threadIdx.x<valid) {
         Acc total=Acc{0};
 #pragma unroll
-        for(unsigned k=0;k<16U;++k)total=total+red[k][threadIdx.x];
+        for(unsigned k=0;k<Split::tiles;++k)total=total+red[k][threadIdx.x];
         const float scaled=static_cast<float>(total)/static_cast<float>(streams);
         if(is_inject)injection[static_cast<std::uint64_t>(blockIdx.y)*streams+first+threadIdx.x]=2.0F*sigmoid(scaled);
         else low[static_cast<std::uint64_t>(blockIdx.y)*rank+first+threadIdx.x]=scaled*sigmoid(scaled);
@@ -1215,23 +1251,25 @@ __global__ __launch_bounds__(512) void splitk_hyper_projection_kernel(
 }
 
 // Same arithmetic as P1, with a separate global-partial/finalize comparator.
+template <class G = HcwGeometry>
 __global__ __launch_bounds__(256) void splitk_hyper_partial_kernel(
     const float* normalized,const void* down,const float* inject,unsigned streams,
     unsigned rank,unsigned low_blocks,float* partial) {
+    using Split = HcSplit<G>;
     const unsigned lane=threadIdx.x%32U,warp=threadIdx.x/32U,tile=blockIdx.y;
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned first=is_inject?warp:(blockIdx.x*8U+warp)*4U;
     const unsigned limit=is_inject?streams:rank;
     if(first>=limit)return; // Whole wave; this kernel has no block barrier.
     const unsigned valid=is_inject?1U:((limit-first)<4U?(limit-first):4U);
-    const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.z)*kHcWidth;
+    const auto* input=normalized+static_cast<std::uint64_t>(blockIdx.z)*G::width;
     const unsigned pitch=rank+(inject?streams:0U);
-    const auto base=(static_cast<std::uint64_t>(blockIdx.z)*16U+tile)*pitch;
+    const auto base=(static_cast<std::uint64_t>(blockIdx.z)*Split::tiles+tile)*pitch;
     if(is_inject) {
-        float sums[1];splitk_hyper_lane_dots<1,float,true>(input,inject,first,1U,tile,lane,sums);
+        float sums[1];splitk_hyper_lane_dots<1,float,true,false,false,G>(input,inject,first,1U,tile,lane,sums);
         if(lane==0U)partial[base+rank+first]=sums[0];
     } else {
-        float sums[4];splitk_hyper_lane_dots<4,float,false>(input,down,first,valid,tile,lane,sums);
+        float sums[4];splitk_hyper_lane_dots<4,float,false,false,false,G>(input,down,first,valid,tile,lane,sums);
         if(lane==0U) {
 #pragma unroll
             for(unsigned r=0;r<4U;++r)if(r<valid)partial[base+first+r]=sums[r];
@@ -1245,8 +1283,8 @@ __global__ void splitk_hyper_finalize_kernel(
     if(output>=pitch)return;
     float total=0.0F;
 #pragma unroll
-    for(unsigned tile=0;tile<16U;++tile)
-        total=total+partial[(static_cast<std::uint64_t>(blockIdx.y)*16U+tile)*pitch+output];
+    for(unsigned tile=0;tile<kHcTiles;++tile)
+        total=total+partial[(static_cast<std::uint64_t>(blockIdx.y)*kHcTiles+tile)*pitch+output];
     const float scaled=total/static_cast<float>(streams);
     if(output<rank)low[static_cast<std::uint64_t>(blockIdx.y)*rank+output]=scaled*sigmoid(scaled);
     else injection[static_cast<std::uint64_t>(blockIdx.y)*streams+output-rank]=2.0F*sigmoid(scaled);
@@ -1940,21 +1978,21 @@ __global__ void rows_batched_typed_hyper_projection_kernel(Rows rows, std::uint3
 // scales are decoded once all loads are in flight.
 template <unsigned R, bool Injection, class LoadX, class Rows, bool Q6 = false, bool Q4 = false>
 __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, unsigned count,
-    const void* weights, unsigned first, unsigned valid, unsigned tile, unsigned lane, float (*red)[16][R], LoadX&& load_x) {
+    const void* weights, unsigned first, unsigned valid, unsigned tile, unsigned lane, float (*red)[kHcTiles][R], LoadX&& load_x) {
     (void)rows;
-    float4 w[Injection ? R : 1U][5];
-    unsigned packed[Injection ? 1U : R][5];
-    float scales[Injection ? 1U : R][5];
+    float4 w[Injection ? R : 1U][kHcParts];
+    unsigned packed[Injection ? 1U : R][kHcParts];
+    float scales[Injection ? 1U : R][kHcParts];
     if constexpr (Q6 && !Injection) {
         // Lane: block tile*20+4s+lane/8 of the row, its weights 4(lane%8)..+3.
-        unsigned qs[R][5], qh[R][5];
-        unsigned short bits[R][5];
+        unsigned qs[R][kHcParts], qh[R][kHcParts];
+        unsigned short bits[R][kHcParts];
         const unsigned m=lane%8U;
 #pragma unroll
         for (unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s) {
-                const unsigned b=tile*20U+4U*s+lane/8U;
+            for(unsigned s=0;s<kHcParts;++s) {
+                const unsigned b=tile*kHcTileBlocks+kHcPartBlocks*s+lane/8U;
                 const auto o=q6p::chunk_offsets(kHcWidth,b/8U);
                 const auto* row=static_cast<const unsigned char*>(weights)+static_cast<std::uint64_t>(first+r)*q6p::row_bytes(kHcWidth);
                 qs[r][s]=*reinterpret_cast<const unsigned*>(row+o.qs+16U*(b%8U)+4U*(m/2U));
@@ -1965,7 +2003,7 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
 #pragma unroll
         for (unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-            for(unsigned s=0;s<5U;++s) {
+            for(unsigned s=0;s<kHcParts;++s) {
                 scales[r][s]=__half2float(__ushort_as_half(bits[r][s]));
                 packed[r][s]=q6p::codes4(qs[r][s],qh[r][s],m);
             }
@@ -1974,7 +2012,7 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
 #pragma unroll
         for (unsigned r = 0; r < R; ++r) if (r < valid) {
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s) {
+            for (unsigned s = 0; s < kHcParts; ++s) {
                 const auto fragment = hc_q4_fragment(weights, first + r, tile, s, lane);
                 packed[r][s] = fragment.codes;
                 scales[r][s] = __half2float(__ushort_as_half(fragment.scale));
@@ -1984,13 +2022,13 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
 #pragma unroll
     for (unsigned r=0;r<R;++r) if(r<valid) {
 #pragma unroll
-        for(unsigned s=0;s<5U;++s) {
+        for(unsigned s=0;s<kHcParts;++s) {
             if constexpr (Injection) {
                 w[r][s]=*reinterpret_cast<const float4*>(static_cast<const float*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidth+tile*640U+s*128U+lane*4U);
+                    static_cast<std::uint64_t>(first+r)*kHcWidth+tile*kHcTile+s*kHcPart+lane*4U);
             } else {
                 const auto* block=static_cast<const unsigned char*>(weights)+
-                    static_cast<std::uint64_t>(first+r)*kHcWidthBlocks*34U+static_cast<std::uint64_t>(tile*20U+4U*s+lane/8U)*34U;
+                    static_cast<std::uint64_t>(first+r)*kHcWidthBlocks*34U+static_cast<std::uint64_t>(tile*kHcTileBlocks+kHcPartBlocks*s+lane/8U)*34U;
                 const auto bits=*reinterpret_cast<const unsigned short*>(block);
                 const auto* codes=reinterpret_cast<const unsigned short*>(block+2U+4U*(lane%8U));
                 scales[r][s]=__half2float(__ushort_as_half(bits));
@@ -1999,16 +2037,16 @@ __device__ __forceinline__ void rows_splitk_hyper_lane_dots(const Rows& rows, un
         }
     }
     for (unsigned t=0;t<count;++t) {
-        float4 x[5];
+        float4 x[kHcParts];
 #pragma unroll
-        for (unsigned s=0;s<5U;++s) x[s]=load_x(t,tile*640U+s*128U+lane*4U);
+        for (unsigned s=0;s<kHcParts;++s) x[s]=load_x(t,tile*kHcTile+s*kHcPart+lane*4U);
         float sums[R];
 #pragma unroll
         for(unsigned r=0;r<R;++r) {
             sums[r]=0.0F;
             if(r<valid) {
 #pragma unroll
-                for(unsigned s=0;s<5U;++s) {
+                for(unsigned s=0;s<kHcParts;++s) {
                     if constexpr (Injection) {
                         sums[r]=fmaf(x[s].x,w[r][s].x,sums[r]);
                         sums[r]=fmaf(x[s].y,w[r][s].y,sums[r]);
@@ -2044,7 +2082,7 @@ template <unsigned R, class Rows = HyperRows, bool Q6 = false, bool Q4 = false>
 __global__ __launch_bounds__(512) void rows_splitk_hyper_projection_kernel(Rows rows, unsigned count,
     const void* __restrict__ down, unsigned streams, unsigned rank, const void* __restrict__ inject, unsigned low_blocks) {
     count=hyper_tile_count(rows,count);
-    __shared__ float red[hyper_row_capacity<Rows>][16][R];
+    __shared__ float red[hyper_row_capacity<Rows>][kHcTiles][R];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
     const bool is_inject=blockIdx.x>=low_blocks;
     const unsigned first=(is_inject?blockIdx.x-low_blocks:blockIdx.x)*R;
@@ -2075,7 +2113,7 @@ template <unsigned R, typename Storage, class Rows = HyperRows>
 __global__ __launch_bounds__(512) void rows_splitk_norm_hyper_projection_kernel(Rows rows, unsigned count,
     const void* __restrict__ down, unsigned streams, unsigned rank, const void* __restrict__ inject, unsigned low_blocks,
     const void* __restrict__ norm, std::uint32_t norm_type, unsigned hidden, float epsilon) {
-    __shared__ float red[hyper_row_capacity<Rows>][16][R];
+    __shared__ float red[hyper_row_capacity<Rows>][kHcTiles][R];
     __shared__ float inverse[hyper_row_capacity<Rows>][8];
     const unsigned lane=threadIdx.x%32U,tile=threadIdx.x/32U;
     for(unsigned pair=tile;pair<count*streams;pair+=16U) {
@@ -2453,7 +2491,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     constexpr std::uint32_t kLeaves = kPersistHidden / kThreads; // features per leaf
     __shared__ float leaf[2][kThreads];
     __shared__ float inverse_lds[2];
-    __shared__ float red[Count][16][kPersistUnitOutputs];
+    __shared__ float red[Count][kHcTiles][kPersistUnitOutputs];
     __shared__ __align__(16) float low_lds[kPersistRank][Count]; // transposed: a coefficient's rows side by side
     __shared__ float sig[Count][kPersistStreams][64];
     __shared__ unsigned unit_lds;
@@ -2538,14 +2576,14 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
         if (unit >= units) break;
         if (unit < kLowUnits) {
             const unsigned first = unit * kUnitOutputs;
-            unsigned codes[kUnitOutputs][5];
-            float scales[kUnitOutputs][5];
+            unsigned codes[kUnitOutputs][kHcParts];
+            float scales[kUnitOutputs][kHcParts];
 #pragma unroll
             for (unsigned r = 0; r < kUnitOutputs; ++r)
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
-                    const auto* block = down + static_cast<std::uint64_t>(first + r) * kPersistRank * 34U +
-                        static_cast<std::uint64_t>(tile * 20U + 4U * s + lane / 8U) * 34U;
+                for (unsigned s = 0; s < kHcParts; ++s) {
+                    const auto* block = down + static_cast<std::uint64_t>(first + r) * kHcWidthBlocks * 34U +
+                        static_cast<std::uint64_t>(tile * kHcTileBlocks + kHcPartBlocks * s + lane / 8U) * 34U;
                     const auto bits = *reinterpret_cast<const unsigned short*>(block);
                     const auto* words = reinterpret_cast<const unsigned short*>(block + 2U + 4U * (lane % 8U));
                     scales[r][s] = __half2float(__ushort_as_half(bits));
@@ -2559,11 +2597,11 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
 #pragma unroll
                     for (unsigned r = 0; r < kUnitOutputs; ++r) sums[t][r] = 0.0F;
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
+                for (unsigned s = 0; s < kHcParts; ++s) {
                     float4 x[kGroup];
 #pragma unroll
                     for (unsigned t = 0; t < kGroup; ++t)
-                        x[t] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * 640U + s * 128U + lane * 4U);
+                        x[t] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * kHcTile + s * kHcPart + lane * 4U);
 #pragma unroll
                     for (unsigned r = 0; r < kUnitOutputs; ++r)
 #pragma unroll
@@ -2590,19 +2628,19 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
             }
         } else {
             const unsigned output = unit - kLowUnits;
-            float4 w[5];
+            float4 w[kHcParts];
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
+            for (unsigned s = 0; s < kHcParts; ++s)
                 w[s] = *reinterpret_cast<const float4*>(inject + static_cast<std::uint64_t>(output) * kPersistWidth +
-                    tile * 640U + s * 128U + lane * 4U);
+                    tile * kHcTile + s * kHcPart + lane * 4U);
             for (unsigned t = 0; t < Count; ++t) {
-                float4 x[5];
+                float4 x[kHcParts];
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s)
-                    x[s] = *reinterpret_cast<const float4*>(rows.normalized[t] + tile * 640U + s * 128U + lane * 4U);
+                for (unsigned s = 0; s < kHcParts; ++s)
+                    x[s] = *reinterpret_cast<const float4*>(rows.normalized[t] + tile * kHcTile + s * kHcPart + lane * 4U);
                 float sum = 0.0F;
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
+                for (unsigned s = 0; s < kHcParts; ++s) {
                     sum = fmaf(x[s].x, w[s].x, sum);
                     sum = fmaf(x[s].y, w[s].y, sum);
                     sum = fmaf(x[s].z, w[s].z, sum);
@@ -2732,28 +2770,29 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     constexpr unsigned kUnitOutputs = kPersistUnitOutputs, kGroup = Count < 4U ? Count : 4U;
     __shared__ float leaf[2][kThreads];
     __shared__ float inverse_lds[2];
-    __shared__ float red[Count][16][kStaticOutputs];
-    __shared__ float red_inject[Count][16];
+    __shared__ float red[Count][kHcTiles][kStaticOutputs];
+    __shared__ float red_inject[Count][kHcTiles];
     __shared__ __align__(16) float low_lds[kPersistRank][Count];
     __shared__ float sig[Count][kPersistStreams][64];
-    constexpr unsigned kRun = 20U * 34U / 8U; // one (output, tile) run: 85 uint2
-    __shared__ uint2 stage[Coalesced || UpCoalesced ? 16U : 1U][kPersistUnitOutputs][kRun];
+    constexpr unsigned kRun = kHcTileBlocks * 34U / 8U; // one (output, tile) run: 85 uint2 at the flash-next geometry
+    static_assert(kHcTileBlocks * 34U % 8U == 0U && kRun <= 3U * 32U, "a tile run is whole uint2 words, three per lane at most");
+    __shared__ uint2 stage[Coalesced || UpCoalesced ? kHcTiles : 1U][kPersistUnitOutputs][kRun];
     static_assert(!UpCoalesced || !UpEarly);
     const unsigned g = blockIdx.x, wave = threadIdx.x / 32U, lane = threadIdx.x & 31U, tile = wave;
     const bool inject_block = inject != nullptr && g < kPersistStreams;
     const auto mark = [&](unsigned k) { if (trace) trace[g * 8U + k] = static_cast<unsigned long long>(wall_clock64()); };
     if (threadIdx.x == 0U) mark(0U);
     // B weights: unit u of block g = low outputs 8g + 2u, 8g + 2u + 1 on tile `tile` (the queue form's lane map).
-    unsigned codes[Coalesced ? 1U : Prefetch][kUnitOutputs][5];
-    unsigned bits[Coalesced ? 1U : Prefetch][5]; // the two outputs' fp16 scale bits, output r in bits 16r..16r+15
+    unsigned codes[Coalesced ? 1U : Prefetch][kUnitOutputs][kHcParts];
+    unsigned bits[Coalesced ? 1U : Prefetch][kHcParts]; // the two outputs' fp16 scale bits, output r in bits 16r..16r+15
     uint2 raw[Coalesced ? Prefetch : 1U][kUnitOutputs][3];
-    float4 inject_w[5];
+    float4 inject_w[kHcParts];
     const auto load_unit = [&](unsigned u, unsigned slot) {
         const unsigned first = g * kStaticOutputs + u * kUnitOutputs;
         if constexpr (Coalesced) {
 #pragma unroll
             for (unsigned r = 0; r < kUnitOutputs; ++r) {
-                const auto* run = reinterpret_cast<const uint2*>(down + (static_cast<std::uint64_t>(first + r) * kPersistRank + tile * 20U) * 34U);
+                const auto* run = reinterpret_cast<const uint2*>(down + (static_cast<std::uint64_t>(first + r) * kHcWidthBlocks + tile * kHcTileBlocks) * 34U);
 #pragma unroll
                 for (unsigned k = 0; k < 3U; ++k) if (lane + 32U * k < kRun) raw[slot][r][k] = run[lane + 32U * k];
             }
@@ -2762,9 +2801,9 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
 #pragma unroll
         for (unsigned r = 0; r < kUnitOutputs; ++r)
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s) {
-                const auto* block = down + static_cast<std::uint64_t>(first + r) * kPersistRank * 34U +
-                    static_cast<std::uint64_t>(tile * 20U + 4U * s + lane / 8U) * 34U;
+            for (unsigned s = 0; s < kHcParts; ++s) {
+                const auto* block = down + static_cast<std::uint64_t>(first + r) * kHcWidthBlocks * 34U +
+                    static_cast<std::uint64_t>(tile * kHcTileBlocks + kHcPartBlocks * s + lane / 8U) * 34U;
                 const unsigned scale_bits = *reinterpret_cast<const unsigned short*>(block);
                 bits[slot][s] = r == 0U ? scale_bits : bits[slot][s] | (scale_bits << 16U);
                 const auto* words = reinterpret_cast<const unsigned short*>(block + 2U + 4U * (lane % 8U));
@@ -2772,7 +2811,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
             }
     };
     // The lane map's scale and code words of a unit (Coalesced: from the staged runs; the wave's own LDS rows).
-    unsigned ubits[5], ucodes[kUnitOutputs][5];
+    unsigned ubits[kHcParts], ucodes[kUnitOutputs][kHcParts];
     const auto unpack = [&](unsigned slot) {
         if constexpr (Coalesced) {
 #pragma unroll
@@ -2786,7 +2825,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
             for (unsigned r = 0; r < kUnitOutputs; ++r) {
                 const auto* bytes = reinterpret_cast<const unsigned char*>(&stage[wave][r][0]);
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
+                for (unsigned s = 0; s < kHcParts; ++s) {
                     const unsigned at = (4U * s + lane / 8U) * 34U;
                     const unsigned scale_bits = *reinterpret_cast<const unsigned short*>(bytes + at);
                     ubits[s] = r == 0U ? scale_bits : ubits[s] | (scale_bits << 16U);
@@ -2800,7 +2839,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
             __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
         } else {
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s) {
+            for (unsigned s = 0; s < kHcParts; ++s) {
                 ubits[s] = bits[slot][s];
 #pragma unroll
                 for (unsigned r = 0; r < kUnitOutputs; ++r) ucodes[r][s] = codes[slot][r][s];
@@ -2815,9 +2854,9 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
     const auto load_inject = [&] {
         if (inject_block) {
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
+            for (unsigned s = 0; s < kHcParts; ++s)
                 inject_w[s] = *reinterpret_cast<const float4*>(inject + static_cast<std::uint64_t>(g) * kPersistWidth +
-                    tile * 640U + s * 128U + lane * 4U);
+                    tile * kHcTile + s * kHcPart + lane * 4U);
         }
     };
     // A: as the queue form (block g normalises (row, stream) pairs 2g and 2g + 1).
@@ -2932,13 +2971,13 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
         for (std::uint32_t w = (kWords / 4U) * 4U; w < kWords; ++w) held[w] = *reinterpret_cast<const unsigned*>(row + 4U * w);
     };
     // B: the tile of the group's rows, read once per group (once per launch up to four rows).
-    float4 x[kGroup][5];
+    float4 x[kGroup][kHcParts];
     const auto load_x = [&](unsigned t0) {
 #pragma unroll
         for (unsigned t = 0; t < kGroup; ++t)
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
-                x[t][s] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * 640U + s * 128U + lane * 4U);
+            for (unsigned s = 0; s < kHcParts; ++s)
+                x[t][s] = *reinterpret_cast<const float4*>(rows.normalized[t0 + t] + tile * kHcTile + s * kHcPart + lane * 4U);
     };
     // The tile reads (L2) go ahead of the first weight unit: a load queued behind the weight stream waits for it.
     if constexpr (Count == kGroup) load_x(0U);
@@ -2966,7 +3005,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
 #pragma unroll
                 for (unsigned r = 0; r < kUnitOutputs; ++r) sums[t][r] = 0.0F;
 #pragma unroll
-            for (unsigned s = 0; s < 5U; ++s)
+            for (unsigned s = 0; s < kHcParts; ++s)
 #pragma unroll
                 for (unsigned r = 0; r < kUnitOutputs; ++r) {
                     const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(ubits[s] >> (16U * r))));
@@ -3002,7 +3041,7 @@ __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void r
             for (unsigned t = 0; t < kGroup; ++t) {
                 float sum = 0.0F;
 #pragma unroll
-                for (unsigned s = 0; s < 5U; ++s) {
+                for (unsigned s = 0; s < kHcParts; ++s) {
                     sum = fmaf(x[t][s].x, inject_w[s].x, sum);
                     sum = fmaf(x[t][s].y, inject_w[s].y, sum);
                     sum = fmaf(x[t][s].z, inject_w[s].z, sum);
@@ -3154,28 +3193,28 @@ constexpr unsigned kWideProjectionOutputs = 4U;
 template <unsigned Rows, unsigned Waves, bool Injection>
 __device__ __forceinline__ void wide_splitk_projection_body(const HyperWideRows& rows,
     const void* __restrict__ weights, unsigned streams, unsigned first, unsigned valid, float4 (*xs)[Rows][32]) {
-    constexpr unsigned O = kWideProjectionOutputs, N = Rows * O, Chunks = 80U;
+    constexpr unsigned O = kWideProjectionOutputs, N = Rows * O, Chunks = kHcTiles * kHcParts;
     constexpr unsigned Staged = Rows * 32U / (32U * Waves);
     const unsigned lane = threadIdx.x % 32U, row0 = blockIdx.y * Rows;
     const auto x_at = [&](unsigned chunk, unsigned index) {
         const unsigned t = index / 32U, l = index % 32U;
         if (row0 + t >= rows.count) return make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         return *reinterpret_cast<const float4*>(wide_row(rows.normalized, rows.normalized_stride, row0 + t) +
-            (chunk / 5U) * 640U + (chunk % 5U) * 128U + l * 4U);
+            (chunk / kHcParts) * kHcTile + (chunk % kHcParts) * kHcPart + l * 4U);
     };
     float4 w[Injection ? O : 1U];
     unsigned packed[Injection ? 1U : O];
     float scales[Injection ? 1U : O];
     const auto load_weights = [&](unsigned chunk) {
-        const unsigned tile = chunk / 5U, s = chunk % 5U;
+        const unsigned tile = chunk / kHcParts, s = chunk % kHcParts;
 #pragma unroll
         for (unsigned o = 0; o < O; ++o) if (o < valid) {
             if constexpr (Injection) {
                 w[o] = *reinterpret_cast<const float4*>(static_cast<const float*>(weights) +
-                    static_cast<std::uint64_t>(first + o) * kHcWidth + tile * 640U + s * 128U + lane * 4U);
+                    static_cast<std::uint64_t>(first + o) * kHcWidth + tile * kHcTile + s * kHcPart + lane * 4U);
             } else {
                 const auto* block = static_cast<const unsigned char*>(weights) +
-                    static_cast<std::uint64_t>(first + o) * kHcWidthBlocks * 34U + static_cast<std::uint64_t>(tile * 20U + 4U * s + lane / 8U) * 34U;
+                    static_cast<std::uint64_t>(first + o) * kHcWidthBlocks * 34U + static_cast<std::uint64_t>(tile * kHcTileBlocks + kHcPartBlocks * s + lane / 8U) * 34U;
                 const auto bits = *reinterpret_cast<const unsigned short*>(block);
                 const auto* codes = reinterpret_cast<const unsigned short*>(block + 2U + 4U * (lane % 8U));
                 scales[o] = __half2float(__ushort_as_half(bits));
@@ -3227,7 +3266,7 @@ __device__ __forceinline__ void wide_splitk_projection_body(const HyperWideRows&
                     for (unsigned o = 0; o < O; ++o)
                         acc[t * O + o] = fmaf(inputs[j], coefficient[o][j], acc[t * O + o]);
             }
-            if (chunk % 5U == 4U) {
+            if (chunk % kHcParts == kHcParts - 1U) {
                 wide_lane_tree(acc, lane);
 #pragma unroll
                 for (unsigned i = 0; i < N / 32U; ++i) total[i] = total[i] + acc[i];
@@ -3285,13 +3324,13 @@ constexpr unsigned kWide2Rows = 16U, kWide2Outputs = 8U;
 // lane L of window lane l = bitrev5(L)): the four code bytes (features 128 c + 4 l .. + 3) of outputs
 // 8 g + (p ^ 4 (l & 1)), p = 0..7, as 8 dwords; per (c, g, Q8 block j of the chunk): the 8 outputs'
 // scales as FP32 (exact widening). Same bytes and values as the Q8 rows; rebuilt by every prefill call.
-constexpr unsigned kWide2Groups = 40U, kWide2Chunks = 80U;
+constexpr unsigned kWide2Groups = kHcRank / kWide2Outputs, kWide2Chunks = kHcTiles * kHcParts;
 constexpr std::uint64_t kWide2PackCodeBytes = std::uint64_t{kWide2Chunks} * kWide2Groups * 32U * 32U;
 constexpr std::uint64_t kWide2PackScaleBytes = std::uint64_t{kWide2Chunks} * kWide2Groups * 4U * 8U * 4U;
 __global__ __launch_bounds__(32) void wide2_pack_down_kernel(const unsigned char* __restrict__ down, uint4* __restrict__ codes,
     float* __restrict__ scales) {
     const unsigned c = blockIdx.x / kWide2Groups, g = blockIdx.x % kWide2Groups, lane = threadIdx.x, l = bitrev5(lane);
-    const unsigned flip = (l & 1U) * 4U, first_block = (c / 5U) * 20U + 4U * (c % 5U);
+    const unsigned flip = (l & 1U) * 4U, first_block = (c / kHcParts) * kHcTileBlocks + kHcPartBlocks * (c % kHcParts);
     unsigned d[8];
 #pragma unroll
     for (unsigned p = 0; p < 8U; ++p) {
@@ -3311,7 +3350,7 @@ template <unsigned Waves, bool Injection, bool Vopd>
 __device__ __forceinline__ void wide2_splitk_projection_body(const HyperWideRows& rows, const void* __restrict__ weights,
     const float* __restrict__ pack_scales, unsigned streams, unsigned first, unsigned total_outputs, float4 (*xs)[kWide2Rows][32],
     unsigned row_block) {
-    constexpr unsigned R = kWide2Rows, O = kWide2Outputs, N = R * O, Chunks = 80U, Staged = R * 32U / (32U * Waves);
+    constexpr unsigned R = kWide2Rows, O = kWide2Outputs, N = R * O, Chunks = kHcTiles * kHcParts, Staged = R * 32U / (32U * Waves);
     const unsigned lane = threadIdx.x % 32U, l = bitrev5(lane), flip = (l & 1U) * 4U, row0 = row_block * R;
     const bool active = first < total_outputs;
     // Staging item e: row e / 32, window lane e % 32 -> LDS [row ^ (window lane >> 1)][bitrev5(window lane)].
@@ -3319,7 +3358,7 @@ __device__ __forceinline__ void wide2_splitk_projection_body(const HyperWideRows
         const unsigned t = e / 32U, k = e % 32U;
         if (row0 + t >= rows.count) return make_float4(0.0F, 0.0F, 0.0F, 0.0F);
         return *reinterpret_cast<const float4*>(wide_row(rows.normalized, rows.normalized_stride, row0 + t) +
-            (chunk / 5U) * 640U + (chunk % 5U) * 128U + k * 4U);
+            (chunk / kHcParts) * kHcTile + (chunk % kHcParts) * kHcPart + k * 4U);
     };
     const auto x_store = [&](unsigned buffer, unsigned e, float4 value) {
         const unsigned t = e / 32U, k = e % 32U;
@@ -3333,12 +3372,12 @@ __device__ __forceinline__ void wide2_splitk_projection_body(const HyperWideRows
     // order (scales: the lane's block, halves swapped when flip is set).
     const auto load_weights = [&](unsigned chunk) {
         if constexpr (Injection) {
-            const unsigned tile = chunk / 5U, s = chunk % 5U;
+            const unsigned tile = chunk / kHcParts, s = chunk % kHcParts;
 #pragma unroll
             for (unsigned p = 0; p < O; ++p) {
                 const unsigned out = first + p;
                 w[p] = out < total_outputs ? *reinterpret_cast<const float4*>(static_cast<const float*>(weights) +
-                    static_cast<std::uint64_t>(out) * kHcWidth + tile * 640U + s * 128U + l * 4U) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+                    static_cast<std::uint64_t>(out) * kHcWidth + tile * kHcTile + s * kHcPart + l * 4U) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
             }
         } else {
             const std::uint64_t at = static_cast<std::uint64_t>(chunk) * kWide2Groups + first / O;
@@ -3408,7 +3447,7 @@ __device__ __forceinline__ void wide2_splitk_projection_body(const HyperWideRows
                             acc[q * O + p] = fmaf(inputs[j], coefficient[p][j], acc[q * O + p]);
                 }
             }
-            if (chunk % 5U == 4U) {
+            if (chunk % kHcParts == kHcParts - 1U) {
                 wide2_lane_tree(acc);
 #pragma unroll
                 for (unsigned i = 0; i < N / 32U; ++i) total[i] = total[i] + acc[i];
@@ -3878,13 +3917,15 @@ void launch_typed(
                         // The registered Q6P32 copy of the down tensor replaces it (same bits).
                         const auto* q6_down = q6p::find(reinterpret_cast<const void*>(down_runtime.address));
                         const bool q6 = q6_down && q6_down->kind == q6p::Kind::q6p32 && q6_down->rows == config.lowrank &&
-                            q6_down->cols == kHcWidth && width == kHcWidth;
+                            q6_down->cols == width;
                         const auto* original = reinterpret_cast<const void*>(down_runtime.address);
                         const auto q4 = q6p::iu4::find_q4_g64(original, config.lowrank, static_cast<std::uint32_t>(width));
+                        // The compiled route geometry of this width (validate_config admitted it).
                         const auto launch = [&]<typename Acc>() {
+                          if (!::strix::core::hc::with_width(HcFastGeometries{}, width, [&]<class G>() {
                             if constexpr (std::is_same_v<Acc, float>) {
                                 if (q4) {
-                                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,true>),
+                                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,true,G>),
                                         grid, dim3(512U), 0, hip_execution_stream(), normalized, q4->base,
                                         static_cast<std::uint32_t>(width), config.hc_count, config.lowrank, low,
                                         inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
@@ -3894,22 +3935,26 @@ void launch_typed(
                                 }
                             }
                             if (q6 && std::is_same_v<Acc, float>)
-                                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,true>),
+                                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,true,false,G>),
                                     grid, dim3(512U), 0, hip_execution_stream(), normalized,
                                     reinterpret_cast<const void*>(q6_down->base), static_cast<std::uint32_t>(width),
                                     config.hc_count, config.lowrank, low,
                                     inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                                     injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
                             else
-                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,Acc>),
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,Acc,false,false,G>),
                                 grid, dim3(512U), 0, hip_execution_stream(), normalized,
                                 reinterpret_cast<const void*>(down_runtime.address), static_cast<std::uint32_t>(width),
                                 config.hc_count, config.lowrank, low,
                                 inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                                 injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr, blocks);
+                          }))
+                            throw std::logic_error("split-K HC width has no compiled geometry");
                         };
                         if (config.splitk_deferred_norm) {
-                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(deferred_hyper_projection_kernel<outputs>),
+                            // Deferred RMS reads hidden (its FP32 divisor) and streams: the full triple selects the trait.
+                            if (!::strix::core::hc::with_geometry(HcFastGeometries{}, config.hidden_size, config.hc_count, config.lowrank, [&]<class G>() {
+                            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(deferred_hyper_projection_kernel<outputs,G>),
                                 grid,dim3(512U),0,hip_execution_stream(),
                                 reinterpret_cast<const std::uint16_t*>(input.address),
                                 reinterpret_cast<const float*>(norm_runtime.address),
@@ -3917,6 +3962,8 @@ void launch_typed(
                                 config.rms_epsilon,normalized,low,
                                 inject_runtime ? reinterpret_cast<const void*>(inject_runtime->address) : nullptr,
                                 injection_output ? reinterpret_cast<float*>(injection_output->address) : nullptr,blocks,nullptr,nullptr);
+                            }))
+                                throw std::logic_error("deferred HC RMS geometry has no compiled trait");
                             check_hip(hipGetLastError(), "deferred RMS hyper projection enqueue");
                             if(config.arithmetic_stats) {
                                 config.arithmetic_stats->splitk_f32_submissions.fetch_add(1,std::memory_order_relaxed);
@@ -4386,7 +4433,7 @@ PreparedHyperMix prepare_hyper_mix(
     }
 
     if(config.splitk_deferred_norm && (norm_manifest.ggml_type!=0U ||
-        norm_manifest.dimensions!=std::vector<std::uint64_t>{kHcWidth} || norm_manifest.byte_size!=40960U))
+        norm_manifest.dimensions!=std::vector<std::uint64_t>{expanded_width} || norm_manifest.byte_size!=expanded_width*sizeof(float)))
         throw std::invalid_argument("deferred HC RMS requires its canonical F32 norm owner");
     if(config.lane_chain_output){
         if(!lane_chain_hyper_output_eligible(up_manifest,config.hidden_size,config.hc_count,config.lowrank,up_runtime.address%16U) || up_runtime.bytes<up_manifest.byte_size ||
@@ -4427,12 +4474,12 @@ PreparedHyperMix prepare_hyper_mix(
         const View norm_owner{norm_runtime.address,norm_runtime.bytes},up_owner{up_runtime.address,up_runtime.bytes};
         hc_projection_prefetch::validate_view(norm_owner,norm_required);
         hc_projection_prefetch::validate_view(up_owner,up_required);
-        const std::array<View,3> mutable_views{{{temporary.address,40960U},
-            {temporary.address+40960U,temporary.bytes-40960U},
+        const std::array<View,3> mutable_views{{{temporary.address,kHcWidth*4U},
+            {temporary.address+kHcWidth*4U,temporary.bytes-kHcWidth*4U},
             {injection_output?injection_output->address:0U,injection_output?injection_output->bytes:0U}}};
         // Validate every active mutable interval before doing overlap arithmetic.
         for(std::size_t i=0;i<(injection_output?3U:2U);++i)
-            hc_projection_prefetch::validate_view(mutable_views[i],i==0U?40960U:i==1U?1280U:16U);
+            hc_projection_prefetch::validate_view(mutable_views[i],i==0U?kHcWidth*4U:i==1U?kHcRank*4U:kHcStreams*4U);
         for(std::size_t i=0;i<(injection_output?3U:2U);++i)
             if(hc_projection_prefetch::overlaps(mutable_views[i],norm_owner) || hc_projection_prefetch::overlaps(mutable_views[i],up_owner))
                 throw std::invalid_argument("next-tile HC projection workspace aliases norm/up weights");
@@ -5306,7 +5353,7 @@ bool wide_hyper_rows(const PreparedHyperRows& prepared, const HipHyperMixLaunche
     static const bool enabled = strix::envcfg::flag("STRIX_HC_WIDE", true);
     static const bool fused_norm = std::getenv("STRIX_HC_ROWS_FUSED_NORM") != nullptr;
     if (!enabled || fused_norm || !config.splitk_projection || !config.lane_chain_output ||
-        config.hidden_size * config.hc_count != kHcWidth || config.lowrank != kHcRank ||
+        !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
         config.hc_count != kWideStreams || config.hidden_size % (32U * kWideOutputWaves) ||
         config.hc_count > kWideProjectionOutputs || prepared.count != kWindowRows)
         return false;
@@ -5850,7 +5897,7 @@ bool qpf2k_hc_recompute_view(const PreparedHyperRows& prepared, HyperWideRows& w
     const char* output_rows = std::getenv("STRIX_HC_WIDE2_OUTPUT_ROWS");
     const char* output_order = std::getenv("STRIX_HC_WIDE2_OUTPUT_ORDER");
     if (!config.fast_prefill_wmma || config.activation != HipActivationStorage::bf16 ||
-        config.hidden_size != kHcHidden || config.hc_count != kHcStreams || config.lowrank != kHcRank ||
+        !hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank) ||
         wide.count > kHcwLowRows || p.norm_manifest->ggml_type != 0U || fast_output_kernel() != 1U ||
         !(qpf2k_hc_mask() & 8U) || qpf2k_hc_check() || on("STRIX_HC_WIDE_CHECK") ||
         on("STRIX_HCW_NORM16") || on("STRIX_HCW_NORMFREE") || on("STRIX_HCW_NORMFREE_CHECK"))
@@ -6259,7 +6306,7 @@ std::uint64_t hip_hyper_mix_testing_prefill_folds() { return qpf2k_folds.load();
 void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& config, const WideHyperRowsTestViews& views,
     unsigned projection_kernel, unsigned output_kernel, hipStream_t stream) {
     const auto aligned = [](const void* p, std::uintptr_t a) { return reinterpret_cast<std::uintptr_t>(p) % a == 0U; };
-    if (config.hidden_size * config.hc_count != kHcWidth || config.lowrank != kHcRank || config.hc_count != kWideStreams ||
+    if (!hc_fast_geometry(config.hidden_size, config.hc_count, config.lowrank) || config.hc_count != kWideStreams ||
         config.hidden_size % (32U * kWideOutputWaves) || !views.rows || !views.normalized || !views.output || !views.down ||
         !views.up || (views.inject && !views.injection) || views.normalized_stride % 16U || !aligned(views.normalized, 16U) ||
         !aligned(views.up, 4U) || (projection_kernel > 4U && projection_kernel != kSkipKernel) ||
@@ -6277,7 +6324,7 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
     wide.normalized16_pitch = views.normalized16_pitch ? views.normalized16_pitch : kHcWidth;
     wide.normalized16_only = views.normalized16 && views.normalized16_only;
     if (views.recompute_inverse) {
-        if (!views.recompute_input || !views.recompute_norm || views.recompute_stride < 20480U ||
+        if (!views.recompute_input || !views.recompute_norm || views.recompute_stride < kHcWidth*2U ||
             reinterpret_cast<std::uintptr_t>(views.recompute_input) % 8U || views.recompute_stride % 8U ||
             projection_kernel != 4U || (output_kernel != 7U && output_kernel != 14U && output_kernel != 15U) || views.normalized16)
             throw std::invalid_argument("HC recompute test needs prefetched projection and output3/out16");
@@ -6285,7 +6332,7 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
             if (!dst) return false;
             const auto raw = reinterpret_cast<std::uintptr_t>(views.recompute_input);
             const auto at = reinterpret_cast<std::uintptr_t>(dst);
-            return at < raw + (views.rows - 1ULL) * views.recompute_stride + 20480U &&
+            return at < raw + (views.rows - 1ULL) * views.recompute_stride + kHcWidth*2U &&
                 raw < at + (views.rows - 1ULL) * stride + bytes;
         };
         if (overlap(views.output, views.output_stride, config.hidden_size * (config.activation == HipActivationStorage::bf16 ? 2U : 4U)) ||
@@ -6434,7 +6481,7 @@ void hc_projection_diagnostic::enqueue_splitk(
     Shape shape,Span normalized,Span down,Span inject,Span low,Span injection,
     Span partial,SplitKVariant variant,hipStream_t stream) {
     const bool is_p2=variant==SplitKVariant::p2_r4;
-    if(shape.width!=kHcWidth || shape.streams<2U || shape.streams>8U ||
+    if(!hc_split_width(shape.width) || shape.streams<2U || shape.streams>8U ||
        !shape.rank || shape.rank>512U || !shape.rows || shape.rows>65535U ||
        (variant!=SplitKVariant::p1_r4 && variant!=SplitKVariant::p1_r2 &&
         variant!=SplitKVariant::p2_r4 && variant!=SplitKVariant::p1_r4_fp64))
@@ -6450,15 +6497,15 @@ void hc_projection_diagnostic::enqueue_splitk(
            owner.bytes>std::numeric_limits<std::uintptr_t>::max()-owner.address)
             throw std::invalid_argument("HC split-K projection owner extent/alignment differs");
     };
-    check_span(normalized,static_cast<std::uint64_t>(shape.rows)*kHcWidth*4U,16U);
-    check_span(down,static_cast<std::uint64_t>(shape.rank)*kHcWidthBlocks*34U,16U);
+    check_span(normalized,static_cast<std::uint64_t>(shape.rows)*shape.width*4U,16U);
+    check_span(down,static_cast<std::uint64_t>(shape.rank)*(shape.width/32U)*34U,16U);
     check_span(low,static_cast<std::uint64_t>(shape.rows)*shape.rank*4U,4U);
     if(with_inject) {
-        check_span(inject,static_cast<std::uint64_t>(shape.streams)*kHcWidth*4U,16U);
+        check_span(inject,static_cast<std::uint64_t>(shape.streams)*shape.width*4U,16U);
         check_span(injection,static_cast<std::uint64_t>(shape.rows)*shape.streams*4U,4U);
     }
     const unsigned pitch=shape.rank+(with_inject?shape.streams:0U);
-    if(is_p2)check_span(partial,static_cast<std::uint64_t>(shape.rows)*16U*pitch*4U,16U);
+    if(is_p2)check_span(partial,static_cast<std::uint64_t>(shape.rows)*kHcTiles*pitch*4U,16U);
     const auto overlaps=[](Span a,Span b) {
         return a.address<b.address+b.bytes && b.address<a.address+a.bytes;
     };
@@ -6480,11 +6527,12 @@ void hc_projection_diagnostic::enqueue_splitk(
     const auto* in=reinterpret_cast<const void*>(inject.address);
     auto* l=reinterpret_cast<float*>(low.address);
     auto* out=reinterpret_cast<float*>(injection.address);
+    const bool selected=::strix::core::hc::with_width(HcSplitGeometries{},shape.width,[&]<class G>() {
     if(is_p2) {
         const unsigned low_blocks=(shape.rank+31U)/32U;
         auto* p=reinterpret_cast<float*>(partial.address);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, splitk_hyper_partial_kernel,
-            dim3(low_blocks+(with_inject?1U:0U),16U,shape.rows),dim3(256U),0,stream,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_partial_kernel<G>),
+            dim3(low_blocks+(with_inject?1U:0U),HcSplit<G>::tiles,shape.rows),dim3(256U),0,stream,
             n,d,reinterpret_cast<const float*>(in),shape.streams,shape.rank,low_blocks,p);
         check_hip(hipGetLastError(),"HC split-K projection partial enqueue");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, splitk_hyper_finalize_kernel,
@@ -6493,7 +6541,7 @@ void hc_projection_diagnostic::enqueue_splitk(
     } else {
         const auto launch=[&]<unsigned R,typename Acc>() {
             const unsigned low_blocks=(shape.rank+R-1U)/R;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<R,Acc>),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<R,Acc,false,false,G>),
                 dim3(low_blocks+(with_inject?(shape.streams+R-1U)/R:0U),shape.rows),
                 dim3(512U),0,stream,n,d,shape.width,shape.streams,shape.rank,l,in,out,low_blocks);
         };
@@ -6501,6 +6549,8 @@ void hc_projection_diagnostic::enqueue_splitk(
         else if(variant==SplitKVariant::p1_r4_fp64)launch.template operator()<4U,double>();
         else launch.template operator()<4U,float>();
     }
+    });
+    if(!selected)throw std::invalid_argument("HC split-K projection width has no compiled geometry");
     check_hip(hipGetLastError(),"HC split-K projection final enqueue");
 }
 
@@ -6515,12 +6565,15 @@ void hc_deferred_norm_diagnostic::enqueue(Span raw,Span norm,Span down,Span inje
             span.bytes>std::numeric_limits<std::uintptr_t>::max()-span.address)
             throw std::invalid_argument("deferred HC diagnostic owner extent/alignment differs");
     };
-    check(raw,20480U,2U);check(norm,40960U,4U);check(down,3481600U,16U);
-    check(up,3481600U,16U);check(inverse,16U,4U);check(low,1280U,4U);check(output,5120U,2U);
-    if(with_inject){check(inject,163840U,16U);check(injection,16U,4U);}
-    if(inverse_audit.address)check(inverse_audit,(80U+(with_inject?1U:0U))*16U,4U);
+    // The diagnostic owners are the flash-next trait's (HcwGeometry): BF16 raw row, F32 norm, Q8_0 down/up, R = 4.
+    constexpr unsigned low_blocks=kHcRank/4U;
+    check(raw,kHcWidth*2U,2U);check(norm,kHcWidth*4U,4U);check(down,std::uint64_t{kHcRank}*kHcWidthBlocks*34U,16U);
+    check(up,std::uint64_t{kHcStreams}*kHcHidden*HcwGeometry::rank_blocks*34U,16U);check(inverse,kHcStreams*4U,4U);
+    check(low,kHcRank*4U,4U);check(output,kHcHidden*2U,2U);
+    if(with_inject){check(inject,std::uint64_t{kHcStreams}*kHcWidth*4U,16U);check(injection,kHcStreams*4U,4U);}
+    if(inverse_audit.address)check(inverse_audit,(low_blocks+(with_inject?1U:0U))*kHcStreams*4U,4U);
     else if(inverse_audit.bytes)throw std::invalid_argument("deferred HC diagnostic empty audit extent differs");
-    if(scaled_audit.address)check(scaled_audit,(kHcRank+(with_inject?4U:0U))*4U,4U);
+    if(scaled_audit.address)check(scaled_audit,(kHcRank+(with_inject?kHcStreams:0U))*4U,4U);
     else if(scaled_audit.bytes)throw std::invalid_argument("deferred HC diagnostic empty scaled audit extent differs");
     const auto overlaps=[](Span a,Span b) {
         return a.address && b.address && a.address<b.address+b.bytes && b.address<a.address+a.bytes;
@@ -6544,16 +6597,16 @@ void hc_deferred_norm_diagnostic::enqueue(Span raw,Span norm,Span down,Span inje
     if(properties.warpSize!=32 || std::string_view(properties.gcnArchName,7U)!="gfx1151")
         throw std::invalid_argument("deferred HC diagnostic requires gfx1151 wave32");
     check_hip(hipPeekAtLastError(),"deferred HC diagnostic stale error");
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(deferred_hyper_projection_kernel<4U>),
-        dim3(80U+(with_inject?1U:0U)),dim3(512U),0,stream,
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(deferred_hyper_projection_kernel<4U,HcwGeometry>),
+        dim3(low_blocks+(with_inject?1U:0U)),dim3(512U),0,stream,
         reinterpret_cast<const std::uint16_t*>(raw.address),reinterpret_cast<const float*>(norm.address),
         reinterpret_cast<const void*>(down.address),kHcRank,epsilon,reinterpret_cast<float*>(inverse.address),
         reinterpret_cast<float*>(low.address),reinterpret_cast<const void*>(inject.address),
-        reinterpret_cast<float*>(injection.address),80U,reinterpret_cast<float*>(inverse_audit.address),
+        reinterpret_cast<float*>(injection.address),low_blocks,reinterpret_cast<float*>(inverse_audit.address),
         reinterpret_cast<float*>(scaled_audit.address));
     check_hip(hipGetLastError(),"deferred HC diagnostic projection enqueue");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(deferred_lane_chain_hyper_output_kernel<std::uint16_t>),
-        dim3(80U),dim3(128U),static_cast<std::size_t>(lane_chain_hyper_output_lds(kHcStreams,kHcRank)),stream,
+        dim3(kHcHidden/32U),dim3(32U*kHcStreams),static_cast<std::size_t>(lane_chain_hyper_output_lds(kHcStreams,kHcRank)),stream,
         reinterpret_cast<const std::uint16_t*>(raw.address),reinterpret_cast<const float*>(inverse.address),
         reinterpret_cast<const float*>(norm.address),reinterpret_cast<const float*>(low.address),
         reinterpret_cast<const void*>(up.address),kHcHidden,kHcStreams,kHcRank,reinterpret_cast<std::uint16_t*>(output.address));
@@ -6602,7 +6655,7 @@ void register_hip_hyper_mix_kernel_variant(
 
     if(request.prefetch_hc_projection_next_tile!=config.prefetch_hc_projection_next_tile)
         throw std::invalid_argument("next-tile HC request/config mismatch");
-    if(config.prefetch_hc_projection_next_tile && (model.hidden_layers!=48U || request.logical_rows!=1U || request.request_concurrency!=1U ||
+    if(config.prefetch_hc_projection_next_tile && (model.hidden_layers!=kHcPrefetchLayers || request.logical_rows!=1U || request.request_concurrency!=1U ||
         request.device_graph_inputs || request.require_graph_safe))
         throw std::invalid_argument("next-tile HC registers canonical48-layer eager R1 C1 only");
     if(config.lane_chain_output && !request.lane_chain_hyper_output)
@@ -6759,6 +6812,8 @@ void preflight_q8_hyper_output_model(const CompiledSerialExecution& compiled,
 void preflight_splitk_hyper_projection_model(const CompiledSerialExecution& compiled,
     const ExecutionRuntimeResources& resources, const HipHyperMixLauncherConfig& config, bool validate_device) {
     validate_config(config);
+    // The flattened width of the admitted route geometry (validate_config: hc_fast_width).
+    const std::uint64_t width = static_cast<std::uint64_t>(config.hidden_size) * config.hc_count;
     if (!config.splitk_projection || !compiled.logical_rows || compiled.logical_rows > 65535U ||
         compiled.request_concurrency != 1U || compiled.io.steps.size() != compiled.execution.steps.size())
         throw std::invalid_argument("split-K HC preflight requires an admitted serial compiled plan");
@@ -6772,10 +6827,10 @@ void preflight_splitk_hyper_projection_model(const CompiledSerialExecution& comp
     const auto overlaps = [](Span a, Span b) {
         return a.address && b.address && a.address < b.address + b.bytes && b.address < a.address + a.bytes;
     };
-    const std::uint64_t normalized_bytes = static_cast<std::uint64_t>(compiled.logical_rows) * kHcWidth * sizeof(float);
+    const std::uint64_t normalized_bytes = static_cast<std::uint64_t>(compiled.logical_rows) * width * sizeof(float);
     const std::uint64_t low_bytes = static_cast<std::uint64_t>(compiled.logical_rows) * config.lowrank * sizeof(float);
-    const std::uint64_t down_bytes = static_cast<std::uint64_t>(config.lowrank) * kHcWidthBlocks * 34U;
-    const std::uint64_t inject_bytes = static_cast<std::uint64_t>(config.hc_count) * kHcWidth * sizeof(float);
+    const std::uint64_t down_bytes = static_cast<std::uint64_t>(config.lowrank) * (width / 32U) * 34U;
+    const std::uint64_t inject_bytes = static_cast<std::uint64_t>(config.hc_count) * width * sizeof(float);
     std::uint32_t count = 0;
     for (const auto& step : compiled.execution.steps) {
         if (step.op != SerialOp::attn_hyper_mix && step.op != SerialOp::mlp_hyper_mix && step.op != SerialOp::final_hyper_mix) continue;
@@ -6798,14 +6853,14 @@ void preflight_splitk_hyper_projection_model(const CompiledSerialExecution& comp
         const auto& down_access = resolve_dispatch_tensor_access(context, 1);
         const auto& down_manifest = manifest_tensor(context, down_access);
         const auto& down_owner = runtime_tensor(context, down_access);
-        if (down_manifest.ggml_type != 8U || down_manifest.dimensions != std::vector<std::uint64_t>{kHcWidth,config.lowrank} || down_manifest.byte_size != down_bytes)
+        if (down_manifest.ggml_type != 8U || down_manifest.dimensions != std::vector<std::uint64_t>{width,config.lowrank} || down_manifest.byte_size != down_bytes)
             throw std::invalid_argument("split-K HC preflight down tensor differs");
         checked({down_owner.address,down_owner.bytes},down_bytes,16U);
         const Span down{down_owner.address,down_bytes};Span inject{},injection{};
         if (!final) {
             const auto& access = resolve_dispatch_tensor_access(context, 3);
             const auto& manifest = manifest_tensor(context, access);const auto& owner = runtime_tensor(context, access);
-            if (manifest.ggml_type != 0U || manifest.dimensions != std::vector<std::uint64_t>{kHcWidth,config.hc_count} || manifest.byte_size != inject_bytes)
+            if (manifest.ggml_type != 0U || manifest.dimensions != std::vector<std::uint64_t>{width,config.hc_count} || manifest.byte_size != inject_bytes)
                 throw std::invalid_argument("split-K HC preflight injection tensor differs");
             checked({owner.address,owner.bytes},inject_bytes,16U);inject = {owner.address,inject_bytes};
             const auto output = resolve_dispatch_write(context, 1);const auto bytes = static_cast<std::uint64_t>(compiled.logical_rows) * config.hc_count * sizeof(float);
@@ -6827,16 +6882,16 @@ void preflight_splitk_hyper_projection_model(const CompiledSerialExecution& comp
             const auto& up_access=resolve_dispatch_tensor_access(context,2);
             const auto& up_manifest=manifest_tensor(context,up_access);
             const auto& up_owner=runtime_tensor(context,up_access);
-            if(norm_manifest.ggml_type!=0U || norm_manifest.dimensions!=std::vector<std::uint64_t>{kHcWidth} ||
-                norm_manifest.byte_size!=40960U || !lane_chain_hyper_output_eligible(up_manifest,
+            if(norm_manifest.ggml_type!=0U || norm_manifest.dimensions!=std::vector<std::uint64_t>{width} ||
+                norm_manifest.byte_size!=width*sizeof(float) || !lane_chain_hyper_output_eligible(up_manifest,
                 config.hidden_size,config.hc_count,config.lowrank,up_owner.address%16U))
                 throw std::invalid_argument("deferred HC RMS whole-model norm/up contract differs");
-            checked({norm_owner.address,norm_owner.bytes},40960U,4U);
+            checked({norm_owner.address,norm_owner.bytes},width*sizeof(float),4U);
             checked({up_owner.address,up_owner.bytes},up_manifest.byte_size,16U);
             const auto raw=resolve_dispatch_read(context,0);
             const auto result=resolve_dispatch_write(context,0);
-            checked({raw.address,raw.bytes},20480U,2U);
-            checked({result.address,result.bytes},5120U,2U);
+            checked({raw.address,raw.bytes},width*2U,2U);
+            checked({result.address,result.bytes},std::uint64_t{config.hidden_size}*2U,2U);
             const std::array<Span,5> reads{{{raw.address,raw.bytes},{norm_owner.address,norm_owner.bytes},
                 down,{up_owner.address,up_owner.bytes},inject}};
             const std::array<Span,3> writes{{{temporary.address,temporary.bytes},
@@ -7028,7 +7083,7 @@ HipMtpHyperGeometry mtp_hyper_geometry(const ModelContract& m) {
     return g;
 }
 bool mtp_hyper_canonical(const HipMtpHyperGeometry& g) {
-    return g.hidden==kHcHidden && g.streams==kHcStreams && g.rank==kHcRank;
+    return hc_fast_geometry(g.hidden,g.streams,g.rank);
 }
 MtpHyperPrepared mtp_hyper_prepare(const MtpNativeContext& c,MtpHyperRole role) {
     if(!c.model || !c.plan || !c.tensors || !c.resources ||

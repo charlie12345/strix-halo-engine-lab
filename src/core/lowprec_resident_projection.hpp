@@ -491,9 +491,9 @@ public:
                 if (live == 0U) return core::row_transforms::invalid;
                 for (std::size_t i = 0U; i < count; ++i)
                     outputs[i] = projections[i].output + std::size_t{first + base} * projections[i].outputs;
-                if (const auto status = Binding::launch(bound, input + std::size_t{base} * first_image.inputs_, live,
+                if (const auto status = register_b_launch(bound, input + std::size_t{base} * first_image.inputs_, live,
                         std::span<float* const>(outputs.data(), count), std::span<const unsigned>(pitches.data(), count),
-                        epilogue, 0.0F, work.partials.data(), stream); status != success)
+                        epilogue, 0.0F, work, stream); status != success)
                     return status;
                 base += live;
             }
@@ -766,6 +766,22 @@ private:
     std::unique_ptr<hip_backend::w6_register_b::Binding> register_b_;
 
     // Register-B (TURBO lever): decode heights read FP32 rows directly (BF16 rounding in the kernel's staging).
+    // Split heights stage FP32 rows directly (rounding in the kernel); taller unsplit launches reuse one BF16 row copy
+    // when the workspace holds it (same rounding, so the same bits either way).
+    [[nodiscard]] static gpu::Status register_b_launch(std::span<const hip_backend::w6_register_b::Binding* const> bound,
+        const float* x, unsigned rows, std::span<float* const> outputs, std::span<const unsigned> pitches,
+        TensorEpilogue epilogue, float softcap, Workspace& work, gpu::Stream stream) {
+        using hip_backend::w6_register_b::Binding;
+        const unsigned width = bound.front()->inputs();
+        if (rows > hip_backend::w6_register_b::kSplitRows && rows <= work.activations.span().size() / width) {
+            if (const auto status = prepare_activations(TensorActivation::bf16, x, rows, width, work, stream);
+                status != success) return status;
+            return Binding::launch(bound, static_cast<const std::uint16_t*>(work.activations.data()), rows, outputs,
+                                   pitches, epilogue, softcap, work.partials.data(), stream);
+        }
+        return Binding::launch(bound, x, rows, outputs, pitches, epilogue, softcap, work.partials.data(), stream);
+    }
+
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
         using hip_backend::w6_register_b::Binding;
@@ -776,8 +792,8 @@ private:
             if (live == 0U) return core::row_transforms::invalid;
             float* const out[] = {output + std::size_t{first} * output_pitch};
             const unsigned pitch[] = {output_pitch};
-            if (const auto status = Binding::launch(one, input + std::size_t{first} * inputs_, live, out, pitch, epilogue,
-                    softcap, work.partials.data(), stream); status != success) return status;
+            if (const auto status = register_b_launch(one, input + std::size_t{first} * inputs_, live, out, pitch, epilogue,
+                    softcap, work, stream); status != success) return status;
             first += live;
         }
         return success;

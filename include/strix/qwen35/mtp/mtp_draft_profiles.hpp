@@ -47,8 +47,6 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false};
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, false, false, false};
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, false, false};
 
 struct MtpDraftProfile {
     std::string_view name;

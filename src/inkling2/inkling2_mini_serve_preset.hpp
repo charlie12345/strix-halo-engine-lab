@@ -7,9 +7,18 @@
 // turbo-wide: the TURBO profile with the block drafter (discovered beside the checkpoint, TURBO default on HIP) at a
 // fixed depth K = 7 for every live width, its W6 projections and W6 shared head, the replayed speculative round and
 // decode step, and the HIP decode / prefill levers of this configuration. HIP gfx1151 only.
+//
+// turbo-wide is also the all-low-bit image: SP4 (strix.sp4t) for every dense decode matrix (attention q/k/v/o, the
+// attention output gate and the head: STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate, the governed gate pack), NVFP4 experts on
+// every layer (STRIX_MOE_EXPERTS_NVFP4=optimal21: the checkpoint's MXFP8 layers are transcoded at load by the shared
+// NVFP4 codec, weight/formats/microscaled_encode.hpp) and the FP8 KV cache (--kv fp8: the HIP gate v2 FAST + TURBO
+// PASS row of session/kv_form_matrix.hpp; the wide set keeps nvfp4). The gate arm bound by the preset keeps its
+// measured band (kMiniSp4GateDecodeBand, checked at load by mini_preset_gate_admission): outside it the instance
+// runs sp4t-attn with a strix-decline line; inside it a missing gate pack refuses the start (no silent fallback).
 #include "strix/profile/serve_preset.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/serve/serve_switches.hpp"
+#include "strix/session/kv_precision.hpp"
 
 #include <array>
 #include <functional>
@@ -27,7 +36,7 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 18> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 20> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
@@ -54,7 +63,14 @@ inline constexpr std::array<sp::Member, 18> kTurboWideMembers{{
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
     {"draft-topk-fused", "STRIX_HIP_DFLASH_TOPK_FUSED", "1"},
+    // All-low-bit image: SP4 attention q/k/v/o + output gate + head (governed pack inkling2-mini-sp4t-attn-gate) ...
+    {"sp4-dense", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    // ... and NVFP4 experts on every layer (MXFP8 layers transcoded at load, optimal21 scale search).
+    {"experts-nvfp4", "STRIX_MOE_EXPERTS_NVFP4", "optimal21"},
 }};
+inline constexpr std::string_view kTurboWideLowBitHead = "sp4t-attn-gate";
+// The preset's KV word (an explicit --kv wins).
+inline constexpr std::string_view kTurboWideKv = "fp8";
 
 // Named by the preset, not carried by this build: printed on the receipt as pending, never exported.
 inline constexpr std::array<std::string_view, 2> kTurboWidePending{{
@@ -63,7 +79,7 @@ inline constexpr std::array<std::string_view, 2> kTurboWidePending{{
 
 inline constexpr std::array<sp::Preset, 1> kPresets{{
     {.name = "turbo-wide", .tier = profile::Name::turbo, .backend = "hip", .members = kTurboWideMembers,
-     .pending = kTurboWidePending},
+     .pending = kTurboWidePending, .kv = kTurboWideKv},
 }};
 
 
@@ -91,13 +107,25 @@ enum class MiniServePreset { none, wide, turbo_wide };
 // The turbo-wide sub-binder (serve_preset table), called by the dispatcher right after option parsing because it
 // binds the tier when none was requested. Inactive for any other value. Its members are exported to the process and
 // bound into `env` (the lookup the profile and the drafter read), so both read the same values.
+// `kv` is the launcher's --kv request: the preset KV word fills it when no --kv was given, so the one KV resolver
+// (resolve_mini_kv) reads the same request in the command line and the server (nullptr: the word is only receipted).
 inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_view backend,
     std::optional<profile::Name>& tier, bool drafter_off, bool speculation_off, std::ostream* log,
-    profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch) {
+    profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
+    session::kv_precision::Request* kv = nullptr) {
     if (mini_serve_preset_requested(env) != MiniServePreset::turbo_wide) return {};
+    namespace kvp = session::kv_precision;
+    const std::string_view explicit_kv = kv == nullptr ? std::string_view{}
+                                         : kv->native  ? std::string_view("native")
+                                         : !kv->variant.empty() ? std::string_view(kv->variant)
+                                         : kv->value   ? kvp::word(*kv->value)
+                                                       : std::string_view{};
     auto binding = profile::serve_preset::bind(mini_serve_preset::kPresets,
-        {.tier = tier, .backend = backend, .drafter_off = drafter_off, .speculation_off = speculation_off},
+        {.tier = tier, .backend = backend, .drafter_off = drafter_off, .speculation_off = speculation_off,
+         .kv = explicit_kv},
         tier, log, env, put);
+    if (kv != nullptr && binding.active() && !binding.kv.empty() && !kv->given())
+        kvp::set(*kv, binding.kv, std::string(profile::serve_preset::kEnv) + "=" + std::string(binding.preset->name));
     std::map<std::string, std::string, std::less<>> bound;
     for (const auto& b : binding.levers)
         if (b.source == profile::serve_preset::Source::preset) bound.emplace(std::string(b.member.env), b.value);
@@ -114,14 +142,24 @@ inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_vi
 //   tier stage (after the decode step plan):   bind_mini_serve_preset          -> wide binds here.
 // Each stage ignores the other's value; both go through mini_serve_preset_requested(), so an unknown value throws once, at the
 // option stage.
-inline MiniServePreset bind_mini_serve_preset_options(std::string_view backend, std::optional<profile::Name>& tier,
-                                                      bool drafter_off, bool speculation_off, std::ostream* log,
-                                                      profile::Lookup& env,
-                                                      const profile::Export& put = mini_serve_preset::export_preset_switch) {
-    const auto kind = mini_serve_preset_requested(env);
-    if (kind == MiniServePreset::turbo_wide)
-        (void)bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put);
-    return kind;
+// The option stage's result: which sub-binder owns the value, and whether the SP4 gate arm came from the preset (not
+// from an explicit STRIX_INK_LOWBIT_HEAD): the launcher copies it into MiniWeightOptions::preset_gate, which makes the
+// load check the gate's measured band and require its pack (mini_preset_gate_admission).
+struct MiniServePresetOptions {
+    MiniServePreset kind = MiniServePreset::none;
+    bool preset_gate = false;
+};
+inline MiniServePresetOptions bind_mini_serve_preset_options(std::string_view backend,
+    std::optional<profile::Name>& tier, bool drafter_off, bool speculation_off, std::ostream* log,
+    profile::Lookup& env, const profile::Export& put = mini_serve_preset::export_preset_switch,
+    session::kv_precision::Request* kv = nullptr) {
+    MiniServePresetOptions out{mini_serve_preset_requested(env)};
+    if (out.kind != MiniServePreset::turbo_wide) return out;
+    const auto binding = bind_mini_turbo_wide_preset(backend, tier, drafter_off, speculation_off, log, env, put, kv);
+    for (const auto& b : binding.levers)
+        out.preset_gate |= b.source == profile::serve_preset::Source::preset && b.member.env == "STRIX_INK_LOWBIT_HEAD" &&
+                           b.value == mini_serve_preset::kTurboWideLowBitHead;
+    return out;
 }
 
 // Tier stage: returns whether the wide set is on (its K/V paging default); turbo-wide was bound at the option stage.

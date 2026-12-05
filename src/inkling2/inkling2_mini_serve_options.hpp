@@ -174,8 +174,10 @@ inline weight::WeightLoadExtent mini_serve_weight_extent(const MiniServeOptions&
 inline profile::Entry mini_serve_decode_weights(MiniWeightOptions& options, std::string_view device,
                                                 weight::WeightLoadExtent extent, const MiniPromptExecution& run,
                                                 bool hip, bool compact_leg) {
+    const auto configured = extent;  // the preset gate band reads the configured slots, not the one-lane leg
     if (hip && compact_leg) extent.lanes = 1U;
     auto cell = mini_decode_lowbit_head(options, device, extent, run, hip, kMiniProfileWithoutSerialGate, hip);
+    mini_preset_gate_admission(options, cell, device, configured);
     if (hip && options.qualify == &weight::kAttentionHeadSP4TPolicy &&
         !serve::admit_resident_sp4_capacity(cell, kMiniLadder, device, extent.context)) {
         options.qualify = nullptr;

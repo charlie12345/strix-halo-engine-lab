@@ -2486,7 +2486,60 @@ void cuda_served_route_incumbent() {
 
 } // namespace
 
+// STRIX_SERVE_PRESET=turbo-wide binds the SP4 gate arm; the load keeps its measured band (kMiniSp4GateDecodeBand:
+// gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
+// arm lowers to sp4t-attn, the cell states it, and the pack is not required.
+void preset_gate_band() {
+    struct Case {
+        strix::weight::WeightLoadExtent extent;
+        std::string_view device;
+        bool in_band;
+    };
+    const Case cases[] = {
+        {{2286U, 1U}, "gfx1151", true},  {{8230U, 1U}, "gfx1151", true},  {{4096U, 1U}, "gfx1151", true},
+        {{2285U, 1U}, "gfx1151", false}, {{8231U, 1U}, "gfx1151", false}, {{4096U, 8U}, "gfx1151", false},
+        {{4096U, 1U}, "sm_120", false},  {{262144U, 1U}, "gfx1151", false},
+    };
+    for (const auto& c : cases) {
+        mini::MiniWeightOptions options;
+        options.qualify = &strix::weight::kAttentionGateHeadSP4TPolicy;
+        options.qualify_decode_only = true;
+        options.preset_gate = true;
+        strix::profile::Entry cell;
+        cell.value = "sp4t-attn-gate";
+        cell.status = strix::profile::Status::explicit_env;
+        mini::mini_preset_gate_admission(options, cell, c.device, c.extent);
+        if (c.in_band) {
+            require(options.require_decode_pack && options.preset_gate && cell.value == "sp4t-attn-gate" &&
+                        options.qualify == &strix::weight::kAttentionGateHeadSP4TPolicy,
+                    "inside the band the preset gate arm runs and requires its pack");
+        } else {
+            require(!options.require_decode_pack && !options.preset_gate && cell.value == "sp4t-attn" &&
+                        cell.requested == "sp4t-attn-gate" && cell.reason.find("band") != std::string::npos &&
+                        options.qualify == &strix::weight::kAttentionHeadSP4TPolicy,
+                    "outside the band the preset gate arm lowers to sp4t-attn with a decline");
+        }
+    }
+    // Not applied (another arm took the matrices): declined loudly, never reported as the gate.
+    mini::MiniWeightOptions other;
+    other.preset_gate = true;
+    strix::profile::Entry cell;
+    cell.value = "0";
+    mini::mini_preset_gate_admission(other, cell, "gfx1151", {4096U, 1U});
+    require(!other.preset_gate && cell.value == "0" && cell.requested == "sp4t-attn-gate" &&
+                cell.reason.find("not applied") != std::string::npos,
+            "a preset gate arm that did not apply is declined");
+    // Explicit (not preset-bound): no band check.
+    mini::MiniWeightOptions own;
+    own.qualify = &strix::weight::kAttentionGateHeadSP4TPolicy;
+    strix::profile::Entry own_cell;
+    own_cell.value = "sp4t-attn-gate";
+    mini::mini_preset_gate_admission(own, own_cell, "gfx1151", {262144U, 8U});
+    require(own_cell.value == "sp4t-attn-gate" && !own.require_decode_pack, "an explicit gate arm keeps its own admission");
+}
+
 int main(int argc, char** argv) try {
+    preset_gate_band();
     test_resident_screen_identity();
     test_packed_head_role_arbitration();
     cuda_served_route_incumbent();

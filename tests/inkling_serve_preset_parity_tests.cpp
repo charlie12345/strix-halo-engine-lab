@@ -298,6 +298,68 @@ int main() {
         check(step != std::string::npos && step < preset && preset < profile_at, std::string("bind order in ") + rel);
     }
     unsetenv("STRIX_INK_KV_PAGED");
+    // turbo-wide all-low-bit members through the option stage, the command line's and the server's call shape (the
+    // launcher's --kv request and the dispatcher's preset_gate): SP4 gate + NVFP4 experts bound, --kv fp8 from the
+    // preset unless --kv was given (explicit wins), preset_gate only when the preset (not the env) bound the gate.
+    {
+        struct LowBit {
+            bool refused = false;
+            std::string receipt;
+            std::optional<kvp::Precision> kv;
+            std::string kv_spelling;
+            bool preset_gate = false;
+            bool operator==(const LowBit&) const = default;
+        };
+        const auto run = [](const Env& env, std::optional<std::string> kv_word) {
+            LowBit out;
+            profile::Lookup lookup = lookup_of(env);
+            std::optional<profile::Name> tier;
+            kvp::Request kv;
+            if (kv_word) kvp::set(kv, *kv_word, "--kv");
+            std::ostringstream receipt;
+            try {
+                out.preset_gate = bind_mini_serve_preset_options("hip", tier, false, false, &receipt, lookup,
+                    [](const char*, const char*) { return true; }, &kv).preset_gate;
+            } catch (const std::invalid_argument&) {
+                out.refused = true;
+            }
+            out.receipt = receipt.str();
+            out.kv = kv.value;
+            out.kv_spelling = kv.spelling;
+            return out;
+        };
+        const Env lowbit{{"STRIX_SERVE_PRESET", "turbo-wide"}};
+        const auto c = run(lowbit, std::nullopt), s = run(lowbit, std::nullopt);
+        check(c == s, "turbo-wide low-bit CLI = server");
+        check(!c.refused && c.preset_gate && c.kv == kvp::Precision::fp8 &&
+                  c.kv_spelling == "STRIX_SERVE_PRESET=turbo-wide" &&
+                  c.receipt.find(" STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate(preset)") != std::string::npos &&
+                  c.receipt.find(" STRIX_MOE_EXPERTS_NVFP4=optimal21(preset)") != std::string::npos &&
+                  c.receipt.find(" kv=fp8(preset)") != std::string::npos,
+              "turbo-wide binds SP4 gate, NVFP4 experts and fp8 K/V: " + c.receipt);
+        const auto ce = run(lowbit, std::string("bf16")), se = run(lowbit, std::string("bf16"));
+        check(ce == se && ce.kv == kvp::Precision::bf16 && ce.kv_spelling == "--kv" &&
+                  ce.receipt.find(" kv=bf16(explicit)") != std::string::npos,
+              "explicit --kv wins over the preset word");
+        Env own = lowbit;
+        own["STRIX_INK_LOWBIT_HEAD"] = "sp4t-attn-gate";
+        const auto co = run(own, std::nullopt), so = run(own, std::nullopt);
+        check(co == so && !co.preset_gate &&
+                  co.receipt.find(" STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate(explicit)") != std::string::npos,
+              "an explicit gate arm keeps its own admission (no preset band)");
+        const auto cw = run(Env{{"STRIX_SERVE_PRESET", "wide"}}, std::nullopt);
+        check(!cw.preset_gate && !cw.kv.has_value() && cw.receipt.empty(), "wide is untouched by the option stage");
+        for (const char* rel : {"apps/inkling2_mini_cli.hpp", "src/inkling2/inkling2_mini_serve.cpp"}) {
+            const auto text = source(rel);
+            check(text.find("&kv_request).preset_gate") != std::string::npos,
+                  std::string("option stage passes --kv and keeps preset_gate in ") + rel);
+        }
+        const auto weights = source("src/inkling2/inkling2_mini_weight_options.hpp");
+        const auto served = source("src/inkling2/inkling2_mini_serve_options.hpp");
+        check(weights.find("mini_preset_gate_admission(options, cell, device, {positions, 1U})") != std::string::npos &&
+                  served.find("mini_preset_gate_admission(options, cell, device, configured)") != std::string::npos,
+              "command line and server check the preset gate band through one rule");
+    }
     // A value other than the preset's is refused on both paths; "0" is off.
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).

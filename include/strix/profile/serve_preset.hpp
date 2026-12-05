@@ -10,6 +10,8 @@
 //   - the preset binds its tier when no tier was requested; an explicit different tier is refused, because the
 //     members are admitted only under the preset tier;
 //   - a backend other than the preset's is refused (no member is silently dropped);
+//   - a preset may state a KV-cache precision word (Preset::kv); an explicit --kv wins (receipt source "explicit"),
+//     and the launcher feeds the bound word into its own --kv request so the one KV resolver reads it;
 //   - every resolved member is printed on ONE startup receipt line, plus the named switches this build does not
 //     carry (pending=...), so a run states exactly what it ran.
 #include "strix/engine_profile.hpp"
@@ -39,6 +41,7 @@ struct Preset {
     std::string_view backend;                      // the one backend every member applies to
     std::span<const Member> members;
     std::span<const std::string_view> pending{};   // switches the preset names that this build does not carry
+    std::string_view kv{};                         // KV-cache precision word (--kv value); empty: not stated
 };
 
 enum class Source { preset, explicit_env };
@@ -55,6 +58,7 @@ struct Request {
     std::string_view backend;        // empty: host (CPU) execution
     bool drafter_off = false;        // explicit drafter option "off"
     bool speculation_off = false;    // explicit speculation off
+    std::string_view kv{};           // explicit --kv word, if any (empty: none)
 };
 
 struct Binding {
@@ -63,6 +67,8 @@ struct Binding {
     bool tier_explicit = false;
     bool drafter = false;            // the preset's block drafter stays admitted (not turned off explicitly)
     std::vector<Bound> levers;
+    std::string kv;                  // bound KV word (empty: the preset states none)
+    Source kv_source = Source::preset;
 
     [[nodiscard]] bool active() const noexcept { return preset != nullptr; }
 
@@ -75,6 +81,7 @@ struct Binding {
         for (const auto& bound : levers)
             out += " " + std::string(bound.member.env) + "=" + bound.value +
                    (bound.source == Source::preset ? "(preset)" : "(explicit)");
+        if (!kv.empty()) out += " kv=" + kv + (kv_source == Source::preset ? "(preset)" : "(explicit)");
         if (!preset->pending.empty()) {
             out += " pending=";
             for (std::size_t i = 0; i < preset->pending.size(); ++i)
@@ -121,6 +128,10 @@ struct Binding {
             out.levers.push_back({member, std::string(raw), Source::explicit_env});
         else
             out.levers.push_back({member, std::string(member.value), Source::preset});
+    }
+    if (!preset.kv.empty()) {
+        out.kv = std::string(request.kv.empty() ? preset.kv : request.kv);
+        out.kv_source = request.kv.empty() ? Source::preset : Source::explicit_env;
     }
     return out;
 }

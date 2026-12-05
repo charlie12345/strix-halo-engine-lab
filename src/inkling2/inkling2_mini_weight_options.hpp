@@ -80,6 +80,9 @@ struct MiniWeightOptions {
     // Automatic SP4 head arm (the FAST column, sp4t): the head copy of the same governed pack beside the model, one
     // load-time instance image (no live-width routing).
     bool governed_head{};
+    // The SP4 gate arm (sp4t-attn-gate) was bound by STRIX_SERVE_PRESET=turbo-wide, not set explicitly: the load checks
+    // its measured band and requires its pack (mini_preset_gate_admission).
+    bool preset_gate{};
 };
 
 // The bindings a qualification key may name: the model's Q8_0 binding (legacy id included), the shared low-bit mixes and
@@ -1216,13 +1219,57 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return selected;
 }
 
+// The SP4 gate arm bound by STRIX_SERVE_PRESET=turbo-wide (options.preset_gate) keeps the measured band of its ladder
+// row (kMiniSp4GateDecodeBand: device, decode context, lanes), which the profile never checks for an env-bound value.
+// The command line (prompt + generated positions, one lane) and the server (configured context, configured slots,
+// before the compact one-lane leg) call this one rule on the instance's extent after mini_decode_lowbit_head.
+// Inside the band: the gate pack is required (a missing or refused pack stops the start with a named error,
+// load_mini_weight_pack). Outside it, or when the arm did not apply: one strix-decline line with the band, the arm
+// lowers to sp4t-attn (the TURBO column's SP4 attention + head image) and `cell` states what runs.
+inline void mini_preset_gate_admission(MiniWeightOptions& options, profile::Entry& cell, std::string_view device,
+                                       weight::WeightLoadExtent extent) {
+    if (!options.preset_gate) return;
+    const auto& band = kMiniSp4GateDecodeBand;
+    std::string why;
+    if (options.qualify != &weight::kAttentionGateHeadSP4TPolicy)
+        why = "the gate arm was not applied (another weight arm or resident tensor roles took the matrices)";
+    else if (device != band.device)
+        why = "device " + std::string(device) + " is outside the band (" + std::string(band.device) + ")";
+    else if (extent.lanes < band.min_lanes || extent.lanes > band.max_lanes)
+        why = std::to_string(extent.lanes) + " lanes are outside the band (lanes " + std::to_string(band.min_lanes) +
+              ".." + std::to_string(band.max_lanes) + ")";
+    else if (extent.context < band.min_context || extent.context > band.max_context)
+        why = "context " + std::to_string(extent.context) + " is outside the band (" +
+              std::to_string(band.min_context) + ".." + std::to_string(band.max_context) + ")";
+    if (why.empty()) {
+        options.require_decode_pack = true;
+        return;
+    }
+    options.preset_gate = false;
+    const bool lowered = options.qualify == &weight::kAttentionGateHeadSP4TPolicy;
+    if (lowered) options.qualify = &weight::kAttentionHeadSP4TPolicy;
+    const std::string ran = lowered ? std::string("sp4t-attn") : (cell.value.empty() ? std::string("0") : cell.value);
+    why = "STRIX_SERVE_PRESET=turbo-wide sp4t-attn-gate band " + std::string(band.device) + " context " +
+          std::to_string(band.min_context) + ".." + std::to_string(band.max_context) + " lanes " +
+          std::to_string(band.min_lanes) + ".." + std::to_string(band.max_lanes) + ": " + why + "; " + ran + " runs";
+    (void)profile::record_decline({std::string(kMiniLowBitHead), std::string(band.value), ran,
+                                   profile::DeclineOrigin::load,
+                                   profile::decline_regime("decode", extent.context, extent.lanes, device), why},
+                                  std::cerr);
+    cell.requested = std::string(band.value);
+    cell.value = ran;
+    cell.reason = std::move(why);
+}
+
 // Both entry points price the request's prompt plus its generation budget, as one logical lane.
 inline profile::Entry mini_request_lowbit_head(MiniWeightOptions& options, std::string_view device,
                                               const MiniPromptExecution& run, std::uint64_t prompt,
                                               std::uint32_t positions, bool hip,
                                               const profile::Engine& engine = kMiniProfile) {
-    return mini_decode_lowbit_head(options, device, {positions, 1U},
-                                   mini_request_prompt_execution(run, prompt, positions), hip, engine);
+    auto cell = mini_decode_lowbit_head(options, device, {positions, 1U},
+                                        mini_request_prompt_execution(run, prompt, positions), hip, engine);
+    mini_preset_gate_admission(options, cell, device, {positions, 1U});
+    return cell;
 }
 
 // The CUDA decode attention split (kMiniDecodeSplit) in the instance's decode regime, the rule of the SP4 column above:
@@ -1410,7 +1457,7 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
     const bool decode_only = measured || options.qualify_decode_only;
     if (path.empty() && !decode_only) return load(MiniLowBitRows{});
     const std::array sources{weight::CalibratedPackSource{path, measured}, lower};
-    auto loaded = weight::load_calibrated_pack(std::span(sources).first(lower.path.empty() ? 1U : 2U),
+    const auto load_pack = [&] { return weight::load_calibrated_pack(std::span(sources).first(lower.path.empty() ? 1U : 2U),
         incumbent_scope.checkpoint, options.require_decode_pack,
         [&](const auto& pack, std::size_t index) {
             if (index != 0U) {
@@ -1429,7 +1476,18 @@ auto load_mini_weight_pack(weight::WeightLoadPlan& plan, profile::Name tier, con
                                                "no calibrated pack was admitted; incumbent weights", receipt);
             receipt << "strix-lowbit-pack/v2 declined (" << reason << "); retrying "
                     << (retry_fast ? "the FAST SP4 pack" : "incumbent weights") << '\n';
-        });
+        }); };
+    // The preset-bound gate arm inside its band never falls back: a missing or refused gate pack stops the start.
+    auto loaded = [&] {
+        if (!options.preset_gate) return load_pack();
+        try {
+            return load_pack();
+        } catch (const std::runtime_error& error) {
+            throw std::runtime_error("STRIX_SERVE_PRESET=turbo-wide requires the SP4 gate pack " +
+                                     std::string(kMiniSp4GatePackFile) +
+                                     " beside the checkpoint (or STRIX_LOWBIT_PACK): " + error.what());
+        }
+    }();
     if (loaded) return std::move(*loaded);
     plan = mini_plain_weight_fallback(tier, options, incumbent_scope, extent,
                                       "calibrated pack declined; incumbent weights");

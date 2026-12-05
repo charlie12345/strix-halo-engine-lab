@@ -123,9 +123,10 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the server). Option stage, before anything reads the
     // switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
-    (void)bind_mini_serve_preset_options(native ? backend : std::string_view{}, options.weights.tier.profile,
-        options.dflash_off, generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
-        &std::cerr, options.weights.tier.env);
+    options.weights.preset_gate = bind_mini_serve_preset_options(native ? backend : std::string_view{},
+        options.weights.tier.profile, options.dflash_off,
+        generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
+        &std::cerr, options.weights.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     if (!generation.tokenize_file) options.weights.tier.backend = backend;

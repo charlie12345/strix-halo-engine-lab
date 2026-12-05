@@ -137,8 +137,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     out.weight_options.tier.backend = resolved.backend;
     // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
     // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
-    (void)bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile, out.dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr, out.weight_options.tier.env);
+    out.weight_options.preset_gate = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
+        out.dflash_off, no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr,
+        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.

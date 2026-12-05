@@ -836,7 +836,7 @@ __device__ __forceinline__ void load_tail_chunk(const WaveRows<Operand, Columns>
 // Each full chunk is loaded one iteration ahead (before the previous chunk is decoded), so a wave keeps its next
 // weight loads in flight during its decode instead of waiting one memory latency per iteration; the chunks are still
 // decoded in the same order into the same accumulators.
-template <bool TailAhead, class Operand, unsigned Columns, unsigned Outputs, class Input,
+template <bool TailAhead, bool Trim = !TailAhead, class Operand, unsigned Columns, unsigned Outputs, class Input,
           class TailInput = std::nullptr_t>
 __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRows<Operand, Columns>& row_of,
                                            const typename Operand::Tile16Address (&rows)[Outputs],
@@ -861,7 +861,7 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
     if (ahead) load_tail_chunk<Operand>(row_of, sub, tail_k, tail);
     if (k + span < full) load_chunk<Operand>(rows, k + span, next, row_of.stream_weights);
     while (k < full) {
-        if constexpr (!TailAhead && std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
+        if constexpr (Trim && std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
             decode_chunk<true>(weights, chunk, input, k, out);
         } else {
             decode_chunk(weights, chunk, input, k, out);
@@ -1126,8 +1126,8 @@ __device__ __forceinline__ void dot_table_packed(const packed::PackedMatrix& mat
 // each output separately. CUDA and unaligned operands keep pair-sized chunks.
 // `staged` (HIP gate_up, stage_input) replaces the global input reads of the streamed body by the CTA's staged row;
 // TailAhead: stream_rows comment.
-template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input,
-          class TailInput = std::nullptr_t>
+template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, bool Trim = !TailAhead, unsigned Outputs,
+          class Input, class TailInput = std::nullptr_t>
 #if defined(__HIPCC__)
     requires (!kTablePacked<Format>)
 #endif
@@ -1153,10 +1153,10 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
     }
 #if defined(__HIPCC__)
     if (staged != nullptr) {
-        stream_rows<TailAhead>(weights, row_of, rows, StagedInput<Operand::kLaneValues>{staged}, width, lane,
+        stream_rows<TailAhead, Trim>(weights, row_of, rows, StagedInput<Operand::kLaneValues>{staged}, width, lane,
                                out);
     } else if (streams<Operand>(matrix, input, width)) {
-        stream_rows<TailAhead>(weights, row_of, rows, input, width, lane, out, tail_input);
+        stream_rows<TailAhead, Trim>(weights, row_of, rows, input, width, lane, out, tail_input);
     } else
 #endif
     {
@@ -1179,7 +1179,8 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
 }
 
 #if defined(__HIPCC__)
-template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, unsigned Outputs, class Input>
+template <packed::MatrixFormat Format, unsigned Columns, bool TailAhead, bool Trim = !TailAhead, unsigned Outputs,
+          class Input>
     requires (kTablePacked<Format>)
 __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix, unsigned col, unsigned stride,
                                               unsigned live, const Input* input, unsigned width, unsigned lane,
@@ -1326,7 +1327,8 @@ __device__ __forceinline__ void publish_row(const r1_route::Inline<Policy, Math,
 // The body (assignment = blockIdx.y, block = blockIdx.x; the HIP rows launch takes both from rows_cta) is shared by
 // the rows launch (gate_up) and the descriptor-bound verify launch (gate_up_step): one CTA per assignment in both, so
 // a verify row runs the decode row's arithmetic.
-template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, bool TailAhead = false, class... Route>
+template <packed::MatrixFormat Format, unsigned TopK, unsigned GateColumns, bool TailAhead = false,
+          bool Trim = !TailAhead, class... Route>
 __device__ __forceinline__ void gate_up_assignment(Args args, unsigned assignment, unsigned block, Route... route) {
     static_assert(sizeof...(Route) <= 1U);
     unsigned expert;
@@ -1363,8 +1365,9 @@ __device__ __forceinline__ void gate_up_assignment(Args args, unsigned assignmen
     auto* activation_row = args.activation + at.activation + std::size_t{assignment % TopK} * args.intermediate;
     float pair[2U * GateColumns];
 #if defined(__HIPCC__)
-    dot_rows_with<Format, GateColumns, TailAhead>(args.matrices[expert].gate_up, col, args.intermediate, live,
-                                                  input, args.hidden, lane, pair, staged, nullptr, args.stream_weights);
+    dot_rows_with<Format, GateColumns, TailAhead, Trim>(args.matrices[expert].gate_up, col, args.intermediate, live,
+                                                        input, args.hidden, lane, pair, staged, nullptr,
+                                                        args.stream_weights);
 #else
     dot_rows<Format, GateColumns>(args.matrices[expert].gate_up, col, args.intermediate, live,
                                   input, args.hidden, lane, pair, args.stream_weights);
@@ -1395,6 +1398,18 @@ void gate_up(Args args, Route... route) {
     enter<Entry>();
     gate_up_assignment<Format, TopK, GateColumns>(args, blockIdx.y, blockIdx.x, route...);
 }
+
+#if defined(__HIPCC__)
+// The one-row HIP gate_up with the tail chunk requested together with the first full chunk (stream_rows TailAhead) and
+// the NVFP4 per-row decode order of the incumbent (Trim): only the issue time of the tail load moves, every FMA and
+// shuffle is the incumbent's, so the activation bits are gate_up's (microscaled_r1_hip fixture compares them).
+// gfx1151: a lane owns two full NVFP4 chunks and a tail of its 2304-value rows; without it the tail load waited for
+// the full chunks' decode, a second memory latency per wave.
+template <packed::MatrixFormat Format, unsigned TopK>
+__global__ __launch_bounds__(kThreads, kSingleRowMinWavesPerEu<Format>) void gate_up_ahead(Args args) {
+    gate_up_assignment<Format, TopK, kGateColumns, true, true>(args, blockIdx.y, blockIdx.x);
+}
+#endif
 
 #if defined(__HIPCC__)
 // The rows launch (2 .. kMaxLaunchRows rows) of gate_up / down_combine: the same body with the tail chunk loaded ahead
@@ -1454,7 +1469,7 @@ __device__ __forceinline__ DownTailInput<staged_input_chunk(Format)> stage_down_
 #endif
 
 template <packed::MatrixFormat Format, unsigned TopK, unsigned DownColumns, bool TailAhead, bool Paired,
-          class Rank, class... Tail>
+          bool Trim = !TailAhead, class Rank, class... Tail>
 __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[maybe_unused]] unsigned stage_stride,
                                                    Tail... tail) {
     static_assert(sizeof...(Tail) <= 1U);
@@ -1493,11 +1508,11 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[m
         float projected[DownColumns];
 #if defined(__HIPCC__)
         if constexpr (Paired) {
-            dot_rows_with<Format, DownColumns, TailAhead>(args.matrices[expert].down, col + offset, 0U, live - offset,
+            dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col + offset, 0U, live - offset,
                                                           input, args.intermediate, lane, projected, nullptr,
                                                           staged_input, args.stream_weights);
         } else {
-            dot_rows_with<Format, DownColumns, TailAhead>(args.matrices[expert].down, col, 0U, live,
+            dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col, 0U, live,
                                                           input, args.intermediate, lane, projected, nullptr, nullptr, args.stream_weights);
         }
 #else
@@ -2290,10 +2305,21 @@ __global__ __launch_bounds__(kThreads, kMinWavesPerEu) void down_combine_rows(Ar
 template <unsigned TopK>
 inline constexpr unsigned kPairedDownThreads = kPairedDownGroups * TopK * kWarp;
 
-template <packed::MatrixFormat Format, unsigned TopK, class... Tail>
+// Ahead: the tail chunk of each wave's rows is requested with its first full chunk (gate_up_ahead comment); the
+// decode keeps the incumbent order (Trim), so the stored bits are the Ahead = false kernel's.
+template <packed::MatrixFormat Format, unsigned TopK, bool Ahead, class... Tail>
 __global__ __launch_bounds__(kPairedDownThreads<TopK>, kSingleRowMinWavesPerEu<Format>)
 void down_combine_paired(Args args, unsigned stage_stride, Tail... tail) {
-    down_combine_ranked<Format, TopK, kDownColumns, false, true>(args, StableExpertRank{}, stage_stride, tail...);
+    down_combine_ranked<Format, TopK, kDownColumns, Ahead, true, true>(args, StableExpertRank{}, stage_stride,
+                                                                      tail...);
+}
+
+// STRIX_MOE_R1_ONE_ROW_AHEAD (default on): the HIP gate_up / paired down_combine kernels request each wave's tail
+// chunk together with its first full chunk. Same bits as off (microscaled_r1_hip digests and memcmp checks); gfx1151
+// --bench-one-row NVFP4 gate+down 0.2095 / 0.2110 -> 0.2009 / 0.2018 ms per launch. Off = the previous kernels.
+inline bool one_row_ahead_selected() {
+    static const bool on = envcfg::flag("STRIX_MOE_R1_ONE_ROW_AHEAD", true, EnvFlagMatch::exact);
+    return on;
 }
 
 // Pending native qualification of the alternate schedules, use the same compiled kernels for NVFP4/MXFP8 at
@@ -2378,8 +2404,13 @@ inline hipError_t enqueue_down_combine(const Args& args, hipStream_t stream, uns
             const unsigned stride =
                 address % alignof(CodeChunk) == 0U ? paired_down_stage_stride<Format>(args.intermediate) : 0U;
             const auto bytes = std::size_t{stride} * TopK * sizeof(std::uint16_t);
-            down_combine_paired<Format, TopK, Tail...><<<dim3(blocks, rows), threads, bytes, stream>>>(
-                args, stride, tail...);
+            if (one_row_ahead_selected()) {
+                down_combine_paired<Format, TopK, true, Tail...><<<dim3(blocks, rows), threads, bytes, stream>>>(
+                    args, stride, tail...);
+            } else {
+                down_combine_paired<Format, TopK, false, Tail...><<<dim3(blocks, rows), threads, bytes, stream>>>(
+                    args, stride, tail...);
+            }
             return hipGetLastError();
         }
     }
@@ -2412,7 +2443,11 @@ inline hipError_t enqueue_gate_up(const Args& args, hipStream_t stream, unsigned
         }
     }
     // Each CTA reads exactly one (row, slot) or returns on its failure/invalid route.
-    gate_up<Format, TopK><<<dim3(columns, rows * TopK), kThreads, staged, stream>>>(args);
+    if (one_row_ahead_selected()) {
+        gate_up_ahead<Format, TopK><<<dim3(columns, rows * TopK), kThreads, staged, stream>>>(args);
+    } else {
+        gate_up<Format, TopK><<<dim3(columns, rows * TopK), kThreads, staged, stream>>>(args);
+    }
     return hipGetLastError();
 }
 #endif

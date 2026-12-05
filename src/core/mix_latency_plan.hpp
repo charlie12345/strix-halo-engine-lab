@@ -4,6 +4,9 @@
 
 namespace strix::core::residual_mix {
 
+// Backend-neutral (plain C++, no device types; the CPU host test includes it). Only CUDA launches a tiled readout
+// from it today: HIP launch_mix keeps its bank schedule (rows <= 2 parallel banks), because no HIP tiled readout
+// kernel exists; a HIP port would reuse this plan unchanged once a measured HIP readout cost asks for one.
 // rows: the readout rows on the third grid axis. Every (tile, query, row) block recomputes the bank scores of its own
 // row, so a row's bits are those of the one-row readout of that row (rows are independent in the incumbent too).
 struct LatencyGrid {

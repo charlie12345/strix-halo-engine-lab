@@ -230,9 +230,16 @@ STRIX_DRAFT_RING_HD constexpr bool apply_draft_ring_window(const DraftRingView& 
                                                          unsigned window_rows, const Row& row) {
     const auto* entry = newest_draft_ring_entry(ring, slot);
     if (entry == nullptr || window_rows == 0U) return false;
-    const auto input = take_draft_ring_input(*entry, expected, committed, window_rows);
-    if (input.rows < window_rows) return false;
-    for (unsigned i = 0U; i < window_rows; ++i) row(i, input.ids[i], input.start + i);
+    // Same rule as take_draft_ring_input, reading the entry in place (no per-thread copy of the id array).
+    if (entry->usable == 0U || entry->usable > exec::kResidentDraftVerifyRows || entry->keep == 0U ||
+        !matches_round_draft(entry->next.frontier, expected, 1U) ||
+        committed > UINT32_MAX - entry->keep - exec::kResidentDraftVerifyRows)
+        return false;
+    unsigned take = entry->usable;
+    if (expected.depth + 1U < take) take = expected.depth + 1U;
+    if (take < window_rows) return false;
+    const std::uint32_t start = committed + entry->keep;
+    for (unsigned i = 0U; i < window_rows; ++i) row(i, entry->ids[i], start + i);
     return true;
 }
 

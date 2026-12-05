@@ -51,6 +51,10 @@ inline constexpr std::array<kvp::Precision, 5> kForms{kvp::Precision::int8, kvp:
 [[nodiscard]] constexpr std::string_view gate_name(Gate g) noexcept {
     return g == Gate::none ? "none" : g == Gate::fail ? "fail" : g == Gate::turbo ? "turbo" : "fast+turbo";
 }
+// Whether a gate v2 verdict admits the form as a default of `tier` (FAST needs fast+turbo; TURBO also takes turbo).
+[[nodiscard]] constexpr bool gate_admits(Gate g, profile::Name tier) noexcept {
+    return g == Gate::fast_turbo || (tier == profile::Name::turbo && g == Gate::turbo);
+}
 // The shared row form a --kv precision writes.
 [[nodiscard]] constexpr rf::Form row_form(kvp::Precision p) noexcept {
     switch (p) {
@@ -242,9 +246,7 @@ inline constexpr std::array<Row, 20> kRows{{
         return std::nullopt;
     const auto index = form_index(want);
     if (index == kForms.size()) return std::nullopt;
-    const auto gate = r.cells[index].gate;
-    if (gate != Gate::fast_turbo && (tier != profile::Name::turbo || gate != Gate::turbo))
-        return std::nullopt;
+    if (!gate_admits(r.cells[index].gate, tier)) return std::nullopt;
     const auto active = caps(r);
     auto selected = kvp::resolve(tier, {}, active, kvp::TierDefault::resolved_by_levers);
     selected.precision = want;

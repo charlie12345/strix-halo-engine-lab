@@ -492,6 +492,7 @@ inline void bind_startup_expert_image(Options& options, std::string_view arch) {
     if (const auto* coda = resolved.find(kMiniExpertsNvfp4)) mini_record_decode_entry(options.tier, *coda);
     if (wide && !engaged)
         if (const auto* grouped = resolved.find(kMiniWideGroupedMoe)) mini_record_decode_entry(options.tier, *grouped);
+    if (const auto* wmma = resolved.find(attn::HipDecodeWmma::identity)) mini_record_decode_entry(options.tier, *wmma);
 }
 
 inline void run_gate(const char* checkpoint, Options& options, std::span<const session::HeadGateWindow> windows,
@@ -603,7 +604,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
         grouped_request.step = options.decode_step.enabled;
         bind_cli_hip_grouped_moe(*decoder, grouped_request, options.generation.packed_decode);
 #if defined(__HIPCC__)
-        decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile);
+        decoder->step_program_backend().bind_hip_attention_profile(options.tier.profile, {},
+                                                                   mini_hip_decode_wmma_unset(options.tier));
 #endif
         levers = configure_mini_decoder(*decoder, options.tier);
         require_mini_calibrated_cli_slot(lowbit, decoder->slot_bytes());

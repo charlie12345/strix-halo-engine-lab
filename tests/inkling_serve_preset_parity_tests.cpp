@@ -262,14 +262,17 @@ int main() {
                             const bool paged = pe ? std::string(pe) == "1" : true;
                             check(s.paged == paged, "paged " + tag);
                             // Explicit --kv wins; otherwise the preset word only when K/V is paged (STRIX_INK_KV_PAGED=0
-                            // keeps the backend default): NVFP4 on HIP, paged BF16 on CUDA while the backend declines
-                            // paged quantised K/V (ticket i30-e3_kvgate).
+                            // keeps the backend default): NVFP4 on HIP under TURBO (its gate v2 verdict), no word on
+                            // HIP under FAST (the shared resolver keeps native BF16), paged BF16 on CUDA while the
+                            // backend declines paged quantised K/V (ticket i30-e3_kvgate).
+                            const bool hip_fast = backend == "hip" && tier != profile::Name::turbo;
                             check(kv ? s.kv_spelling == "--kv"
-                                     : paged ? (s.kv_spelling == "STRIX_SERVE_PRESET" &&
-                                                (backend == "hip" ? s.kv_value == kvp::Precision::nvfp4
-                                                                  : s.kv_value == kvp::Precision::bf16 &&
-                                                                        s.kv_word.rfind("bf16@", 0) == 0))
-                                             : !s.kv_value.has_value(),
+                                     : paged && !hip_fast
+                                         ? (s.kv_spelling == "STRIX_SERVE_PRESET" &&
+                                            (backend == "hip" ? s.kv_value == kvp::Precision::nvfp4
+                                                              : s.kv_value == kvp::Precision::bf16 &&
+                                                                    s.kv_word.rfind("bf16@", 0) == 0))
+                                         : !s.kv_value.has_value(),
                                   "kv request " + tag + ": " + s.kv_word);
                             // Startup: the preset's own K/V choice is never declined by the backend admission.
                             if (!kv) check(!s.kv_declined, "preset K/V admitted at startup " + tag + ": " + s.kv_word);

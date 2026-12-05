@@ -413,7 +413,17 @@ inline constexpr std::string_view kMiniBlockScaledTurboReceipt =
     "flags vs TURBO + STRIX_INK_MOE_BLOCK_SCALED_DECODE=1, order T SB | SB T (2026-12-04 18:58): C1 92.0 -> 118.2 "
     "(+28.4 %), C8 279.1 -> 338.9 (+21.4 %), C32 511.8 -> 591.0 (+15.5 %), C64 661.9 -> 738.6 (+11.6 %) tok/s; every "
     "block-scaled run above every incumbent run; ids stable per arm across both orders.";
-inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
+// Decode / verify attention WMMA window mode (row-invariant BQ16, attn.hip.decode-wmma-bq16-window@1) against the lane
+// flash (STRIX_HIP_DECODE_WMMA=0): FAST wide preset, --kv native (BF16 paged), spec on, same binary, C1 (2 requests) and
+// C8 (8 requests) x 320 tokens, three pairs in the orders ZW, ZW, WZ (2026-12-05). C8 decode time per request (mean):
+// 18.20 / 18.28 / 18.44 s -> 15.53 / 17.15 / 15.35 s (median x1.18; the largest deviation of one run from its arm median
+// is 0.11, the noise below); C8 aggregate 118.9 / 116.4 / 99.6 -> 123.2 / 109.1 / 123.0 tok/s (prefill arrival varies
+// between runs); C1 39.5 / 39.4 / 39.5 -> 40.2 / 39.9 / 40.3 tok/s (every window run above every lane-flash run). Token
+// ids identical per arm across orders. TURBO keeps the legacy BQ32 window ("1", turbo-wide preset member), faster there.
+inline constexpr std::string_view kMiniHipDecodeWmmaWindowReceipt =
+    "HIP gfx1151 FAST wide --kv native C8 x320, 3 pairs ZW/ZW/WZ: decode time median 18.28 -> 15.53 s (x1.18, max run "
+    "deviation 0.11), C1 39.5 -> 40.3 tok/s; gate v2 FAST PASS replay + free (36 windows, 4,572 rows, 0 failed)";
+inline constexpr std::array<profile::LadderRow, 5> kMiniStartupLadder{{
     {.lever = kMiniBlockScaledMoeDecode, .value = "1", .tier = profile::Name::turbo, .device = "",
      .speedup = 1.116, .noise = 0.03, .receipt = kMiniBlockScaledTurboReceipt,
      .identity = lowprec::kBlockScaledDecodeIdentity, .startup_backends = "cuda"},
@@ -428,6 +438,9 @@ inline constexpr std::array<profile::LadderRow, 4> kMiniStartupLadder{{
      .speedup = 1.073, .noise = 0.03,
      .receipt = "HIP gfx1151 C1 AB+BA; gate v2 passes both length bands, content-class sample counts provisional",
      .identity = kMiniExpertsCodaIdentity, .startup_backends = "hip"},
+    {.lever = attn::HipDecodeWmma::identity, .value = "window", .device = "gfx1151",
+     .speedup = 1.18, .noise = 0.11, .receipt = kMiniHipDecodeWmmaWindowReceipt,
+     .identity = attn::HipDecodeWmma::window_identity, .startup_backends = "hip"},
 }};
 
 inline constexpr std::array<profile::Lever, 49> kMiniLevers{{
@@ -748,15 +761,24 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
     return on;
 }
 
-// The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP,
-// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). The
-// word is admitted by the same backend qualification the resident decoder applies at startup
+// The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP
+// under TURBO, which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default
+// stays). The word is admitted by the same backend qualification the resident decoder applies at startup
 // (serve::resident_kv_backend_decline, strix/serve/resident_kv.hpp): a form that backend still declines (CUDA paged
 // quantised K/V, ticket i30-e3_kvgate, unless its probe switch is on) is replaced by the qualified paged BF16 K/V, so
 // the preset always starts. An explicit --kv always wins (and meets the decline as requested).
+// On HIP the word also needs the gate v2 verdict of the shared K/V matrix for the tier (kv_forms::gate_admits): HIP
+// NVFP4 K/V passes TURBO only (FAST fails 12 of 36 held-out windows), so under FAST the set names no word and the
+// shared resolver decides (native BF16, which the decode WMMA route reads; the FAST-gated INT8 candidate only under
+// resident memory pressure). Before this, FAST wide ran the TURBO-only NVFP4 K/V and left the WMMA route off.
 inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
 [[nodiscard]] inline std::string_view mini_serve_preset_kv_word(std::string_view backend, profile::Name tier) {
+    namespace forms = session::kv_forms;
     const std::string_view word = backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4");
+    if (backend != "cuda" &&
+        !forms::gate_admits(forms::row(forms::Engine::inkling, forms::Backend::hip).cell(
+                                session::kv_precision::Precision::nvfp4).gate, tier))
+        return {};
     session::kv_precision::Request candidate;
     session::kv_precision::set(candidate, word, "STRIX_SERVE_PRESET");
     const bool cuda = backend == "cuda";
@@ -769,7 +791,8 @@ inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
 inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend, profile::Name tier,
                                  session::kv_precision::Request& kv_request) {
     if (!on || !paged || kv_request.given()) return;
-    session::kv_precision::set(kv_request, mini_serve_preset_kv_word(backend, tier), "STRIX_SERVE_PRESET");
+    if (const auto word = mini_serve_preset_kv_word(backend, tier); !word.empty())
+        session::kv_precision::set(kv_request, word, "STRIX_SERVE_PRESET");
 }
 
 // Paging + K/V request of the command line and the server in one call: the set pages K/V by default, then its K/V
@@ -977,6 +1000,13 @@ inline constexpr auto kMiniSp3Profile = [] {
     return engine;
 }();
 
+
+// The decode WMMA value of a resolution when STRIX_HIP_DECODE_WMMA is unset: the cell resolved with the device named
+// (FAST window on gfx1151 through kMiniStartupLadder); "0" before the device is bound or where no row applies.
+[[nodiscard]] inline std::string_view mini_hip_decode_wmma_unset(const profile::Resolution& tier) {
+    const auto* entry = tier.find(attn::HipDecodeWmma::identity);
+    return entry && !entry->value.empty() ? std::string_view(entry->value) : std::string_view("0");
+}
 
 inline bool mini_wide_grouped_moe(const profile::Resolution& tier) {
     const auto* entry = tier.find(kMiniWideGroupedMoe);

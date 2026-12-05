@@ -81,6 +81,8 @@ struct MiniServeOptions {
     bool prepared_round_fold = false;
     // Resolved narrow expert image lever (mini_experts_nvfp4): the MXFP8 expert layers load as NVFP4.
     bool experts_nvfp4 = false, experts_sp3 = false, expert_width_trial = false;
+    // STRIX_HIP_DECODE_WMMA when unset: the startup cell resolved with the device named (mini_hip_decode_wmma_unset).
+    std::string hip_decode_wmma_unset = "0";
     std::filesystem::path expert_affine4_dir;
     weight::microscaled::Nvfp4ScaleSearch expert_nvfp4_policy = weight::microscaled::Nvfp4ScaleSearch::mse_radius2;
     // Resolved exact down-image lever (mini_combine_image): the HIP resident prefill stores the BF16 down image where the

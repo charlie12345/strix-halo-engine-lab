@@ -35,11 +35,14 @@ inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
     return bound;
 }
 
+// `unset`: the value when the switch is not set, i.e. the profile cell the engine resolved with the device named (its
+// startup ladder row: FAST window on gfx1151); an explicit switch, including a preset member, always wins.
 inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
-                                                    serve::ResidentArithmeticPolicy arithmetic = {}) {
+                                                    serve::ResidentArithmeticPolicy arithmetic = {},
+                                                    std::string_view unset = "0") {
     const auto wmma = [&]() -> attn::HipDecodeWmma {
         const auto* raw = envcfg::text(attn::kHipDecodeWmmaLever.env.data());
-        const std::string_view setting = raw ? raw : "0";
+        const std::string_view setting = raw ? raw : unset;
         const bool row = setting == "row";
         // Row and window modes reduce every row as a one-row tile: no width trial.
         const bool window = setting == "window";

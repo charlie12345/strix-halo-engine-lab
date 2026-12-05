@@ -1406,6 +1406,10 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
         const auto service = factory->create(selection);
         require(service && loaded && loaded->co_forward_requested == (std::string_view(tier) != "exact"),
                 "the preset server binds the provisional co-forward column on CUDA FAST / TURBO only");
+        // The block-scaled MoE decode TURBO column has a CUDA TURBO startup row too: the preset server binds it in
+        // TURBO only, as the command line does.
+        require(loaded->block_scaled_moe_decode == (std::string_view(tier) == "turbo"),
+                "the preset server binds the provisional block-scaled TURBO column on CUDA TURBO only");
     }
     selection.arguments.back() = "fast";
     set_env("STRIX_INK_CO_FORWARD", "0");
@@ -1417,6 +1421,11 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
     loaded.reset();
     require(factory->create(selection) && loaded && !loaded->co_forward_requested,
             "the HIP preset server declines the CUDA-only provisional co-forward column");
+    selection.arguments.back() = "turbo";
+    loaded.reset();
+    require(factory->create(selection) && loaded && !loaded->block_scaled_moe_decode,
+            "the HIP preset server keeps the block-scaled TURBO column off");
+    selection.arguments.back() = "fast";
     selection.arguments[3] = "cuda";
     set_env(strix::profile::kPresetEnv, nullptr);
     // The column runs in the decode regimes of its kMiniLadder rows only (one lane, 175..32832 resident positions,

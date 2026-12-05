@@ -7617,6 +7617,8 @@ the same forward as the decode rows under the step budget. Its FAST / TURBO colu
 CUDA startup-scope ladder row (kMiniCoForwardLadder, receipt kMiniCoForwardCudaReceipt). A startup-scope row also admits
 its provisional column under the model preset that strix-serve resolves with (startup_admitted_column), so the server and
 the command line bind the same cell; HIP prints a strix-decline/v1 line and keeps the serial prompt service.
+The same rule binds the other provisional column with a startup-scope row, the CUDA TURBO block-scaled MoE decode
+(STRIX_INK_MOE_BLOCK_SCALED_DECODE, main decision 2026-12-03), on the TURBO server as on the command line.
 
 - **Shared home:** include/strix/profiles/inkling2_mini.hpp (mini_co_forward_requested, kMiniCoForwardLadder);
   include/strix/engine_profile.hpp (startup_admitted_column); callers src/inkling2/inkling2_mini_serve.cpp and

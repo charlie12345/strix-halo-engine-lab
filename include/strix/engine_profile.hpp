@@ -1383,7 +1383,8 @@ inline constexpr char kStrictReceiptsEnv[] = "STRIX_PROFILE_STRICT_RECEIPTS";
     return regime;
 }
 
-// Model presets automatically admit qualified cells. Provisional experiments require an explicit opt-in.
+// Model presets automatically admit qualified cells. Provisional experiments require an explicit opt-in, except a
+// provisional column a matching startup-scope row admits (resolve(): startup_admitted_column).
 inline Status admit_profile_column(bool ready, bool runnable, bool allow_pending, bool provisional,
                                    bool preset) {
     if (preset && !allow_pending && provisional) return Status::pending;

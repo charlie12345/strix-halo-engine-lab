@@ -15,13 +15,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <span>
 #include <stdexcept>
-#include <type_traits>
-#include <cstdio>
-#include <cstdlib>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -158,6 +159,12 @@ void w6_schedule_identity(hipStream_t stream) {
     std::cout << "W6_LAYOUT_BITWISE PASS\n";
 }
 
+// Test arm of the TURBO register-B W6 kernel (the engine binds it through the profile lever only).
+bool register_b_arm() {
+    const char* value = std::getenv("STRIX_W6_REGISTER_B");
+    return value != nullptr && std::string_view(value) == "1";
+}
+
 void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedule) {
     namespace rp = lp::resident_projection;
     namespace core = strix::core;
@@ -198,7 +205,8 @@ void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedul
         const auto bytes = std::as_bytes(std::span(weights));
         const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
         const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
-            false, selected, std::nullopt, !head && override_schedule == incumbent);
+            false, selected, std::nullopt, !head && override_schedule == incumbent, lp::TensorActivationPolicy::by_rows,
+            false, selected == lp::TensorSchedule::w6_tiled_attention && register_b_arm());
         const DeviceBuffer<std::uint16_t> bf16{weights};
         const auto input = values(max_rows, k, 17U);
         const DeviceBuffer<float> x{input}, y(std::size_t{max_rows} * n);

@@ -36,6 +36,7 @@ struct TensorW6Weights : TensorWeights {
     bool w6_draft_head{};
     // CUDA W6 scale-after-accumulate policy bound to every W6 image of this resolution (off: EXACT bf16(scale * code)).
     weight::W6PostScale w6_post_scale{};
+    bool w6_register_b{};  // TURBO: register-B K64 decode kernel on the tiled attention images
 
     [[nodiscard]] constexpr bool attention_native_candidate() const noexcept {
         return attention_candidate || (attention_policy().retain_bf16() && activation8);
@@ -51,6 +52,7 @@ struct TensorW6Weights : TensorWeights {
 struct HipTensorW6Levers {
     std::string_view tiled_attention, draft_split_k4, draft_head;
     bool backend_is_hip{};
+    std::string_view register_b{};
 };
 
 // The model supplies role names. All consumers use the same tier admission
@@ -83,6 +85,15 @@ struct HipTensorW6Levers {
     }
     weights.w6_draft_head = select_hip(hip.draft_head);
     weights.w6_post_scale = weight::cuda_w6_post_scale(tier);
+    if (const auto* entry = hip.register_b.empty() ? nullptr : tier.find(hip.register_b);
+        entry && entry->value != "0" && entry->value != "off") {
+        // Lossy operand (exact codes, scale after accumulate): TURBO only, on the tiled attention images.
+        if (!hip.backend_is_hip || entry->value != "1" || tier.profile != Name::turbo)
+            throw std::invalid_argument(std::string(hip.register_b) + " requires HIP and value 1 under TURBO");
+        if (!weights.w6_tiled_attention)
+            throw std::invalid_argument(std::string(hip.register_b) + " requires the tiled W6 attention lever");
+        weights.w6_register_b = true;
+    }
     if (const auto* schedule = tier.find(attention_schedule); schedule && schedule->value != "0" &&
         schedule->value != "off") {
         if (schedule->value != "1" || (tier.profile != Name::fast && tier.profile != Name::turbo))

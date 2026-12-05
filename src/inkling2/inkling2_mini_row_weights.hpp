@@ -75,6 +75,8 @@ public:
             // W6 scale policy from the shared resolver (profile::apply_tensor_w6 -> weight::cuda_w6_post_scale).
             auto image = Image::load(format, device, rows, n, k, stream, activation8, schedule, packed,
                                      attention_candidate, activation_policy, false, false, formats.w6_post_scale);
+                                     attention_candidate, activation_policy, false,
+                                     formats.w6_register_b && schedule == lowprec::TensorSchedule::w6_tiled_attention);
             image->include_workspace(workspace_shape, projection_rows);
             packed_bytes += image->bytes();
             source_bytes += tensor->payload.range.bytes;
@@ -130,7 +132,8 @@ public:
                       lowprec::TensorActivation::bf16 ? lowprec::kTensorW8A8Identity : "bf16")
                   << " attention_schedule " << (formats.w6_tiled_attention ? lowprec::kW6TiledAttentionIdentity :
                       formats.attention_candidate ? lowprec::kTensorAttentionIdentity : "incumbent")
-                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16");
+                  << " attention_single_activation " << (native_fp8_attention ? "e4m3" : "bf16")
+                  << " attention_kernel " << (formats.w6_register_b ? lowprec::w6::kRegisterBIdentity : "incumbent");
 #if !defined(__HIPCC__)
         if (head_policy.banded_cuda()) {
             if (head_policy.retain_bf16())

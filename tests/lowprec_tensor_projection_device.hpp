@@ -18,6 +18,7 @@
 #include <bit>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -79,8 +80,12 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // On CUDA this makes nine output tiles enough for the CTA-local reducer.
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
+    // Test arm of the TURBO register-B W6 kernel (bound through the profile lever in the engine).
+    const char* register_b_env = std::getenv("STRIX_W6_REGISTER_B");
+    const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
+        format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, policy, group_attention_rows);
+                                 std::nullopt, candidate, policy, group_attention_rows, register_b);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
     const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
@@ -181,7 +186,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                     // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
                     float tolerance = 1e-5F;
 #if defined(__HIPCC__)
-                    if (format == lp::TensorWeight::w6_group32 && lp::hip_backend::w6_register_b::enabled())
+                    if (register_b)
                         tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid
 #endif
                     if (!(std::fabs(value - expected) < tolerance))

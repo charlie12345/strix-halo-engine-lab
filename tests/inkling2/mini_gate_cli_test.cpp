@@ -231,6 +231,30 @@ void test_tensor_projection_profiles() {
                         !disabled.target() && disabled.drafter == TensorWeight::bf16, "HIP W6 explicit OFF");
             }
         }
+        // TURBO register-B W6 kernel: HIP + TURBO only, on top of the tiled attention lever; the resolver refuses
+        // every other combination with a named error (CLI and server share this resolver).
+        const auto select_pair = [](Name tier, bool on_hip, const char* tiled_value, const char* register_b_value) {
+            strix::profile::Inputs inputs;
+            inputs.profile = tier;
+            inputs.env = [=](const char* name) -> const char* {
+                const std::string_view key = name;
+                if (key == "STRIX_INK_W6_TILED_ATTENTION") return tiled_value;
+                if (key == "STRIX_INK_W6_REGISTER_B") return register_b_value;
+                return nullptr;
+            };
+            return strix::inkling2::mini_tensor_weights({.tier = inputs}, on_hip, on_hip ? "gfx1151" : "sm_120",
+                                                        {4096U, 64U});
+        };
+        for (const auto tier : {Name::standard, Name::fast})
+            expect_invalid([&] { (void)select_pair(tier, hip, "1", "1"); });
+        expect_invalid([&] { (void)select_pair(Name::turbo, hip, nullptr, "1"); });
+        if (hip) {
+            require(select_pair(Name::turbo, hip, "1", "1").w6_register_b, "TURBO register-B W6 binding");
+            require(!select_pair(Name::turbo, hip, "1", "0").w6_register_b &&
+                    !select_pair(Name::turbo, hip, "1", nullptr).w6_register_b, "register-B W6 default off");
+        } else {
+            expect_invalid([&] { (void)select_pair(Name::turbo, hip, "1", "1"); });
+        }
         for (const auto tier : {Name::standard, Name::fast, Name::turbo}) {
             const auto baseline = select(tier, hip, nullptr);
             require(!baseline.target() && baseline.drafter == TensorWeight::bf16, "ungated tensor format became default");

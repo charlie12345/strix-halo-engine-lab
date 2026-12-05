@@ -20,6 +20,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <memory>
@@ -138,6 +139,7 @@ public:
         bool try_attention_candidate = false, TensorActivationPolicy policy = TensorActivationPolicy::by_rows,
         [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool local_group = false,
         [[maybe_unused]] ::strix::weight::W6PostScale w6_post_scale = ::strix::weight::W6PostScale::off) {
+        [[maybe_unused]] bool group_attention_rows = false, [[maybe_unused]] bool w6_register_b = false) {
         const bool fixed_bf16 = policy == TensorActivationPolicy::fixed_bf16;
         const bool fixed_int8 = policy == TensorActivationPolicy::fixed_int8;
         const auto* cap = tensor_projection_capability(format, device.caps, inputs);
@@ -186,9 +188,13 @@ public:
         if (group6) {
             image->tiled_w6_ = tiled_bytes != 0U;
             image->stage_group6(source, packed_w6, stream);
-            // TURBO register-B W6 decode kernel on a copy of the tiled codes (q6p32_register_b.hpp).
-            if (image->tiled_w6_ && hip_backend::w6_register_b::enabled())
-                image->register_b_ = hip_backend::w6_register_b::Image::from_tiled(image->bytes_.data(), outputs, inputs, stream);
+            // TURBO register-B W6 decode kernel reading the tiled image in place (q6p32_register_b.hpp).
+            if (w6_register_b) {
+                if (!image->tiled_w6_) throw std::invalid_argument("W6 register-B requires the tiled W6 image");
+                image->register_b_ = hip_backend::w6_register_b::Binding::bind(image->bytes_.data(), outputs, inputs,
+                                                                               stream);
+                if (!image->register_b_) throw std::invalid_argument("W6 register-B requires inputs % 64 == 0");
+            }
         } else if (format == TensorWeight::w8_group32) {
             image->stage_group8(source, stream);
         } else {
@@ -335,8 +341,9 @@ public:
         shape.partials = std::max(shape.partials, plan.scratch_bytes / sizeof(float));
 #if defined(__HIPCC__)
         if (register_b_) {
-            shape.activations = std::max(shape.activations, std::size_t{std::min(max_rows, w6::kMaxRows)} * inputs_);
-            shape.partials = std::max(shape.partials, register_b_->partial_floats(std::min(max_rows, 16U)));
+            const hip_backend::w6_register_b::Binding* const one[] = {register_b_.get()};
+            shape.partials = std::max(shape.partials, hip_backend::w6_register_b::Binding::partial_floats(
+                one, std::min(max_rows, hip_backend::w6_register_b::kSplitRows)));
         }
 #endif
     }
@@ -360,6 +367,16 @@ public:
             partials += count;
         }
         shape.partials = std::max(shape.partials, partials);
+        // Register-B group launch: one split scratch for all members at the split height.
+        std::array<const hip_backend::w6_register_b::Binding*, hip_backend::w6_register_b::kernel::kMaxJobs> bound{};
+        if (images.size() > bound.size()) return;
+        for (std::size_t i = 0U; i < images.size(); ++i) {
+            if (!images[i]->register_b_) return;
+            bound[i] = images[i]->register_b_.get();
+        }
+        shape.partials = std::max(shape.partials, hip_backend::w6_register_b::Binding::partial_floats(
+            std::span<const hip_backend::w6_register_b::Binding* const>(bound.data(), images.size()),
+            std::min(rows, hip_backend::w6_register_b::kSplitRows)));
     }
 #endif
 
@@ -454,24 +471,31 @@ public:
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
         (void)logical_rows;
-        // TURBO register-B W6: each projection through its register-B image (shared BF16 activation copy per chunk).
-        if (std::all_of(images.begin(), images.end(), [&](const Image* image) {
-                return image && image->register_b_ && image->inputs_ == first_image.inputs_ &&
-                    image->register_b_chunk(work) != 0U;
+        // TURBO register-B W6: one launch for every projection of the group (decode heights only).
+        if (rows <= hip_backend::w6_register_b::kMaxRows && images.size() <= hip_backend::w6_register_b::kernel::kMaxJobs &&
+            std::all_of(images.begin(), images.end(), [&](const Image* image) {
+                return image && image->register_b_ && image->inputs_ == first_image.inputs_;
             })) {
-            unsigned chunk = w6::kMaxRows;
-            for (const auto* image : images) chunk = std::min(chunk, image->register_b_chunk(work));
-            for (unsigned base = 0U; base < rows; base += chunk) {
-                const unsigned live = std::min(chunk, rows - base);
-                if (const auto status = prepare_activations(TensorActivation::bf16,
-                        input + std::size_t{base} * first_image.inputs_, live, first_image.inputs_, work, stream);
-                    status != success) return status;
-                for (std::size_t i = 0U; i < images.size(); ++i) {
-                    auto* y = projections[i].output + std::size_t{first + base} * projections[i].outputs;
-                    if (const auto status = images[i]->register_b_->project(work.activations.data(), live, y,
-                            projections[i].outputs, epilogue, 0.0F, work.partials.data(), stream); status != success)
-                        return status;
-                }
+            using hip_backend::w6_register_b::Binding;
+            std::array<const Binding*, hip_backend::w6_register_b::kernel::kMaxJobs> bindings{};
+            std::array<float*, hip_backend::w6_register_b::kernel::kMaxJobs> outputs{};
+            std::array<unsigned, hip_backend::w6_register_b::kernel::kMaxJobs> pitches{};
+            const auto count = images.size();
+            for (std::size_t i = 0U; i < count; ++i) {
+                bindings[i] = images[i]->register_b_.get();
+                pitches[i] = projections[i].outputs;
+            }
+            const auto bound = std::span<const Binding* const>(bindings.data(), count);
+            for (unsigned base = 0U; base < rows;) {
+                const unsigned live = Binding::launch_rows(bound, rows - base, work.partials.span().size());
+                if (live == 0U) return core::row_transforms::invalid;
+                for (std::size_t i = 0U; i < count; ++i)
+                    outputs[i] = projections[i].output + std::size_t{first + base} * projections[i].outputs;
+                if (const auto status = Binding::launch(bound, input + std::size_t{base} * first_image.inputs_, live,
+                        std::span<float* const>(outputs.data(), count), std::span<const unsigned>(pitches.data(), count),
+                        epilogue, 0.0F, work.partials.data(), stream); status != success)
+                    return status;
+                base += live;
             }
             return success;
         }
@@ -739,28 +763,22 @@ private:
     }
 
     bool tiled_w6_{};
-    std::unique_ptr<hip_backend::w6_register_b::Image> register_b_;
+    std::unique_ptr<hip_backend::w6_register_b::Binding> register_b_;
 
-    // Register-B rows per launch that fit the workspace (activation copy and split partials). Bits do not depend on
-    // the chunking, so any height runs through this path once the image exists.
-    [[nodiscard]] unsigned register_b_chunk(const Workspace& work) const noexcept {
-        unsigned chunk = static_cast<unsigned>(std::min<std::size_t>(w6::kMaxRows, work.activations.span().size() / inputs_));
-        while (chunk != 0U && register_b_->partial_floats(chunk) > work.partials.span().size()) --chunk;
-        return chunk;
-    }
-
+    // Register-B (TURBO lever): decode heights read FP32 rows directly (BF16 rounding in the kernel's staging).
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
-        if (!register_b_) return std::nullopt;
-        const unsigned chunk = register_b_chunk(work);
-        if (chunk == 0U) return std::nullopt;
-        for (unsigned first = 0U; first < rows; first += chunk) {
-            const unsigned live = std::min(chunk, rows - first);
-            if (const auto status = prepare_activations(TensorActivation::bf16, input + std::size_t{first} * inputs_, live,
-                                                        inputs_, work, stream); status != success) return status;
-            if (const auto status = register_b_->project(work.activations.data(), live,
-                    output + std::size_t{first} * output_pitch, output_pitch, epilogue, softcap, work.partials.data(),
-                    stream); status != success) return status;
+        using hip_backend::w6_register_b::Binding;
+        if (!register_b_ || rows > hip_backend::w6_register_b::kMaxRows) return std::nullopt;
+        const Binding* const one[] = {register_b_.get()};
+        for (unsigned first = 0U; first < rows;) {
+            const unsigned live = Binding::launch_rows(one, rows - first, work.partials.span().size());
+            if (live == 0U) return core::row_transforms::invalid;
+            float* const out[] = {output + std::size_t{first} * output_pitch};
+            const unsigned pitch[] = {output_pitch};
+            if (const auto status = Binding::launch(one, input + std::size_t{first} * inputs_, live, out, pitch, epilogue,
+                    softcap, work.partials.data(), stream); status != success) return status;
+            first += live;
         }
         return success;
     }

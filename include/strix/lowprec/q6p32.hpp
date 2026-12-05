@@ -21,6 +21,8 @@ inline constexpr std::string_view kSelectorIdentity = "draft-selector-q6p32-bf16
 inline constexpr unsigned kMaxRows = 64U;
 inline constexpr unsigned kTileOutputs = 16U;
 inline constexpr weight::FormatId kTiledStorage{"resident.q6p32-n16", 1};
+// TURBO register-B K64 decode kernel on the tiled image (core/lowprec_hip/q6p32_register_b.hpp).
+inline constexpr std::string_view kRegisterBIdentity = "q6p32-hip-register-b-k64@1";
 
 struct Options {
     bool layers = false;

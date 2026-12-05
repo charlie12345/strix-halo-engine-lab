@@ -382,6 +382,7 @@ inline constexpr std::string_view kMiniW6Draft = "inkling2-mini-w6-draft@1";
 inline constexpr std::string_view kMiniW6TiledAttention = "inkling2-mini-w6-tiled-attention@1";
 inline constexpr std::string_view kMiniW6DraftSplitK4 = "inkling2-mini-w6-draft-split-k4@1";
 inline constexpr std::string_view kMiniW6DraftHead = "inkling2-mini-w6-draft-head@1";
+inline constexpr std::string_view kMiniW6RegisterB = "inkling2-mini-w6-register-b@1";
 
 // Each promoted band carries its own Gate v2 and complete-workload receipt.
 inline constexpr std::array<profile::LadderRow, 0> kMiniTensorFormatBands{};
@@ -623,6 +624,8 @@ inline constexpr std::array<profile::Lever, 47> kMiniLevers{{
                                 lowprec::kW6DraftSplitK4Identity, kMiniTensorFormatBands),
     profile::tensor_weight_lever(kMiniW6DraftHead, "STRIX_INK_W6_DRAFT_HEAD",
                                 lowprec::w6::kSelectorIdentity, kMiniTensorFormatBands),
+    profile::tensor_w6_lever(kMiniW6RegisterB, "STRIX_INK_W6_REGISTER_B", kMiniTensorFormatBands,
+                             lowprec::w6::kRegisterBIdentity),
     {.name = kMiniExpertsAffine4, .env = "STRIX_MOE_EXPERTS_C1", .option = "",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .ready = {},
      .runnable = {false, true, false, true}, .target = "", .off = "0",

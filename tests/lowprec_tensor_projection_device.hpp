@@ -235,6 +235,17 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
             })) throw std::runtime_error("attention projection replay changed bits with M");
         }
     }
+    if (register_b && m >= 65U) {
+        // Row 64 of the 65-row call (its 1-row tail chunk) equals the same activation projected alone.
+        gpu::check(image->project(x.data() + std::size_t{64U} * k, 1U, y.data(), pitch, lp::TensorEpilogue::raw, work,
+                                  stream), "project register-B tail row alone");
+        gpu::copy(output.data(), y.data(), n * sizeof(float), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        const auto tail = references[0].begin() + static_cast<std::ptrdiff_t>(64U) * pitch;
+        if (!std::equal(tail, tail + n, output.begin(), [](float a, float b) {
+            return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+        })) throw std::runtime_error("register-B tail row changed bits with its call height");
+    }
     if (fixed_bf16) {
         for (const auto row : {7U, 16U, 31U, 32U, 63U}) {
             gpu::check(image->project(x.data() + std::size_t{row} * k, 1U, y.data(), pitch,

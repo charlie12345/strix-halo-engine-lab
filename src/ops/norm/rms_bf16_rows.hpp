@@ -130,6 +130,25 @@ hipError_t enqueue_rms_bf16_rows_rounded_numerator(const Bf16RmsRows& args, floa
     return detail::enqueue_rms_bf16_rows<Traits>(args, epsilon, reduction, stream);
 }
 
+// enqueue_rms_bf16_rows<Traits>(parallel) in place on rows that `prologue` fills in the same launch
+// (rmsnorm_strided_prologue_kernel): args.input must be args.output (the in-place call it replaces); prologue(row, y, n)
+// is a device functor storing row `row`'s n FP32 values at y with the lane-strided split (thread t: t + k 256).
+// hipErrorNotSupported: widths of at most 256 (the wave-rows form), the caller keeps its two launches.
+template <class Traits = Bf16ScaleSqrtDivTraits, class Prologue>
+hipError_t enqueue_rms_bf16_rows_prologue(const Bf16RmsRows& args, const Prologue& prologue, float epsilon,
+                                          hipStream_t stream) {
+    constexpr unsigned lanes = 256;
+    if (args.width <= lanes) return hipErrorNotSupported;
+    if (!args.output || args.input != args.output || args.rows == 0 || args.rows > 0x7FFFFFFFU ||
+        args.width > std::numeric_limits<unsigned>::max() - lanes || args.output_row < args.width ||
+        args.input_row != args.output_row ||
+        args.rows > std::numeric_limits<std::size_t>::max() / sizeof(float) / args.output_row)
+        return hipErrorInvalidValue;
+    rmsnorm_strided_prologue_kernel<Traits, lanes, Prologue><<<dim3(args.rows), lanes, 0, stream>>>(
+        prologue, args.scale, 0, args.width, epsilon, args.output, args.output_row);
+    return hipGetLastError();
+}
+
 // K parallel norms of one shape (the same rows, width and strides; each member its own input, scale and output) as one
 // launch with each member's bits of enqueue_rms_bf16_rows<Traits>(member, parallel): the block form
 // (rmsnorm_strided_set_kernel, the row function of rmsnorm_strided_kernel<Traits, 256>), so widths above 256 only.

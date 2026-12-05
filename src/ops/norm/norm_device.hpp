@@ -246,6 +246,23 @@ __global__ void rmsnorm_strided_kernel(const typename Traits::Input* x, std::siz
     rmsnorm_row<Traits, L, false>(s, x + row * x_stride, nullptr, nullptr, w, wt, n, eps, y + row * y_stride, row * n, NoStore{});
 }
 
+// rmsnorm_strided_kernel in place on a row its own block first fills: prologue(row, y_row, n) stores the row's n values to
+// y_row (thread t the values t + k L, the same lanes the row function reads them with), then the row function runs on
+// y_row as the in-place one-member call does (x = y). The same bits as the fill launch followed by
+// rmsnorm_strided_kernel<Traits, L>(y, y_stride, ..., y, y_stride); one launch instead of two.
+template <class Traits, unsigned L, class Prologue>
+__global__ void rmsnorm_strided_prologue_kernel(Prologue prologue, const typename Traits::Scale* w,
+                                                typename Traits::ScaleFormat wt, unsigned n, float eps,
+                                                typename Traits::Output* y, std::size_t y_stride) {
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    __shared__ float s[L];
+    const std::size_t row = blockIdx.x;
+    float* yr = y + row * y_stride;
+    prologue(static_cast<unsigned>(row), yr, n);
+    __syncthreads();
+    rmsnorm_row<Traits, L, false>(s, yr, nullptr, nullptr, w, wt, n, eps, yr, row * n, NoStore{});
+}
+
 // K norms of the same shape (rows, n, strides; each its own input, scale and output) in one launch: blockIdx.y = the
 // member, blockIdx.x = the row; each block runs rmsnorm_strided_kernel's row function on its member's operands (the same
 // bits). The member's pointers are chosen by compare-select over the kernel arguments (no indexed private array).

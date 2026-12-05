@@ -790,7 +790,7 @@ __global__ void __launch_bounds__(kRescoreThreads) rescore_hist_select_kernel(co
     __shared__ unsigned last;
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0U) last = atomicAdd(&done[2U * blockIdx.y + (Digit - 1U)], 1U) == gridDim.x - 1U ? 1U : 0U;
+    if (threadIdx.x == 0U) last = atomicAdd(&done[screened_head_plan::kRescoreDoneWords * blockIdx.y + (Digit - 1U)], 1U) == gridDim.x - 1U ? 1U : 0U;
     __syncthreads();
     if (last == 0U) return;
     __threadfence();
@@ -846,6 +846,35 @@ inline bool rescore_select_fold_enabled() {
         s[all ? o : lane_ids[o]] = head_transform(lane_y[o], cap);
 }
 
+// Pass 2 of one lane (the incumbent dense_linear::mapped_rows_body, unchanged) with that lane's scatter as its last-block
+// epilogue: every block releases its y stores and counts itself in `fold` (the lane's third cleared counter); the last
+// block acquires them and writes rescore_scatter_kernel's values (head_transform of the same y) to the same score rows.
+// Each id is written by one thread (distinct ids, or o itself on the all-rows path), so the bits do not depend on the
+// split. One launch per lane instead of the lanes' pass 2 plus one scatter launch.
+[[maybe_unused]] static __global__ void __launch_bounds__(screened_head_plan::kRescorePass2Threads) rescore_pass2_scatter_kernel(
+    dense_linear::View w, const float* x, float* y, dense_linear::MappedRows m, float* scores, unsigned rows, float cap,
+    unsigned* fold) {
+    dense_linear::mapped_rows_body<weight_decode::Format::bf16>(w, x, y, m);
+    __shared__ unsigned last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0U) last = atomicAdd(fold, 1U) == gridDim.x - 1U ? 1U : 0U;
+    __syncthreads();
+    if (last == 0U) return;
+    __threadfence();
+    const unsigned count = *m.count;
+    const bool all = count > m.capacity;
+    const unsigned n = all ? rows : count;
+    for (unsigned o = threadIdx.x; o < n; o += blockDim.x) scores[all ? o : m.ids[o]] = head_transform(y[o], cap);
+}
+
+// Default on (EXACT: the scatter's values and rows by construction). STRIX_HEAD_RESCORE_SCATTER_FOLD=0 keeps the separate
+// scatter launch.
+inline bool rescore_scatter_fold_enabled() {
+    static const bool enabled = env_flag_default_on("STRIX_HEAD_RESCORE_SCATTER_FOLD");
+    return enabled;
+}
+
 // The rescore trait on `a.lanes` rows of approximate scores (screened_head_plan.hpp states the selection rule). Graph
 // capture safe: one memset node and fixed grids, no host read.
 inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& a, hipStream_t stream) {
@@ -882,6 +911,18 @@ inline hipError_t enqueue_rescore_rows(const screened_head_plan::RescoreLaunch& 
     if (const auto e = hipGetLastError(); e != hipSuccess) return e;
     const dense_linear::View view{reinterpret_cast<const std::uint8_t*>(a.head.weights), a.head.width, a.head.rows,
                                   std::size_t{a.head.width} * sizeof(std::uint16_t)};
+    if (rescore_scatter_fold_enabled()) {
+        auto* done = reinterpret_cast<unsigned*>(a.scratch + layout.done);
+        for (unsigned l = 0; l < a.lanes; ++l) {
+            rescore_pass2_scatter_kernel<<<a.pass2_blocks, screened_head_plan::kRescorePass2Threads, 0, stream>>>(
+                view, a.x + std::size_t{l} * a.x_stride, y + std::size_t{l} * layout.y_stride,
+                dense_linear::MappedRows{ids + std::size_t{l} * layout.ids_stride, &states[l].count, a.capacity},
+                a.scores + std::size_t{l} * a.pitch, a.head.rows, a.head.softcap,
+                done + screened_head_plan::kRescoreDoneWords * l + 2U);
+            if (const auto e = hipGetLastError(); e != hipSuccess) return e;
+        }
+        return hipSuccess;
+    }
     for (unsigned l = 0; l < a.lanes; ++l) {
         dense_linear::mapped_rows_kernel<weight_decode::Format::bf16>
             <<<a.pass2_blocks, screened_head_plan::kRescorePass2Threads, 0, stream>>>(

@@ -419,10 +419,12 @@ struct RescoreState {
 };
 static_assert(sizeof(RescoreState) == 16U, "rescore state is four 32-bit words");
 
-// Scratch: RescoreState[lanes] | done[lanes][2] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] |
+// Scratch: RescoreState[lanes] | done[lanes][kRescoreDoneWords] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] |
 // y[lanes][max(capacity, rows)]. The state, block-counter and histogram parts (`cleared` bytes from the start) are zeroed
 // by every enqueue before its first launch. done[lane][digit - 1] counts the finished histogram blocks of that digit (the
-// last one runs the digit's select, hip_screened_head.hpp rescore_hist_kernel).
+// last one runs the digit's select, hip_screened_head.hpp rescore_hist_kernel); done[lane][2] counts the finished pass-2
+// blocks of the lane (the last one runs the lane's scatter, rescore_pass2_scatter_kernel).
+inline constexpr unsigned kRescoreDoneWords = 3U;
 struct RescoreLayout {
     std::size_t hist, ids, y, cleared, bytes;
     std::size_t hist_stride, ids_stride, y_stride;
@@ -435,7 +437,7 @@ constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigne
     const auto ids_bytes = up(std::uint64_t{capacity} * 4U);
     const auto y_bytes = up(std::uint64_t{std::max(rows, capacity)} * 4U);
     const auto done = std::uint64_t{lanes} * sizeof(RescoreState);
-    const auto hist = up(done + std::uint64_t{lanes} * 2U * sizeof(unsigned));
+    const auto hist = up(done + std::uint64_t{lanes} * kRescoreDoneWords * sizeof(unsigned));
     const auto ids = hist + std::uint64_t{lanes} * hist_stride * 4U;
     const auto y = ids + lanes * ids_bytes;
     const auto bytes = y + lanes * y_bytes;

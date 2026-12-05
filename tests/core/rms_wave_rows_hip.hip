@@ -9,12 +9,16 @@
 // Set (enqueue_rms_bf16_rows_set): three members of one shape (own input, scale, output; one in place) in one launch
 // equal three enqueue_rms_bf16_rows calls byte for byte (widths 257 / 2304, rows 1 / 3); a narrow width or overlapping
 // members return hipErrorNotSupported.
+// Prologue (enqueue_rms_bf16_rows_prologue + core::Bf16EmbeddingDeviceRowFill / Bf16EmbeddingStepFill): the gather of a
+// BF16 table row as the norm's prologue equals the gather written first and the in-place enqueue_rms_bf16_rows byte for
+// byte (width 2304, rows 1 / 3, an out-of-vocabulary device token reads row 0); width 256 returns hipErrorNotSupported.
 // Exit 1 on a failed check.
 #include <hip/hip_runtime.h>
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 
 #include "ops/norm/rms_bf16_rows.hpp"
+#include "core/hip_bf16_embedding_rows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -184,6 +188,78 @@ bool set_case(std::mt19937& rng) {
     return ok;
 }
 
+struct TokenRow {
+    std::uint32_t token;
+};
+
+bool prologue_case(std::mt19937& rng) {
+    std::normal_distribution<float> nd(0.0F, 1.0F);
+    constexpr unsigned width = 2304U, vocabulary = 7U;
+    std::vector<std::uint16_t> table(std::size_t{vocabulary} * width), scale(width);
+    for (auto& t : table) t = bf16(nd(rng));
+    for (auto& s : scale) s = bf16(1.0F + 0.1F * nd(rng));
+    auto* tb = device<std::uint16_t>(table.size());
+    auto* sc = device<std::uint16_t>(width);
+    require(hipMemcpy(tb, table.data(), table.size() * 2U, hipMemcpyHostToDevice), "table");
+    require(hipMemcpy(sc, scale.data(), width * 2U, hipMemcpyHostToDevice), "scale");
+    bool ok = true;
+    for (const unsigned rows : {1U, 3U}) {
+        const std::vector<TokenRow> tokens_host = {{5U}, {0U}, {6U}};
+        auto* tokens = device<TokenRow>(rows);
+        require(hipMemcpy(tokens, tokens_host.data(), rows * sizeof(TokenRow), hipMemcpyHostToDevice), "tokens");
+        auto* out = device<float>(std::size_t{rows} * width);
+        const norm::Bf16RmsRows a{out, sc, out, rows, width, width, width};
+        const auto read = [&] {
+            require(hipDeviceSynchronize(), "sync");
+            std::vector<float> h(std::size_t{rows} * width);
+            require(hipMemcpy(h.data(), out, h.size() * 4U, hipMemcpyDeviceToHost), "d2h");
+            return h;
+        };
+        // Reference: the step gather, then the in-place norm.
+        require(hipMemset(out, 0xFF, std::size_t{rows} * width * 4U), "seed");
+        require(strix::core::enqueue_hip_bf16_embedding_step<width>(tb, tokens, out, rows, nullptr), "gather");
+        require(norm::enqueue_rms_bf16_rows(a, kEpsilon, norm::RmsRowsReduction::parallel, nullptr), "rms");
+        const auto ref = read();
+        require(hipMemset(out, 0xFF, std::size_t{rows} * width * 4U), "seed");
+        require(norm::enqueue_rms_bf16_rows_prologue(a, strix::core::Bf16EmbeddingStepFill<TokenRow>{tb, tokens},
+                                                     kEpsilon, nullptr), "prologue");
+        const bool same = std::memcmp(ref.data(), read().data(), ref.size() * 4U) == 0;
+        std::cout << "rms prologue step rows " << rows << ": " << (same ? "bitwise" : "DIFFERS") << '\n';
+        ok = ok && same;
+        if (rows == 1U) {
+            for (const std::uint32_t id : {4U, vocabulary + 3U}) {  // in range; out of vocabulary -> row 0
+                auto* word = device<std::uint32_t>(1U);
+                require(hipMemcpy(word, &id, 4U, hipMemcpyHostToDevice), "id");
+                const TokenRow row0{id < vocabulary ? id : 0U};
+                require(hipMemcpy(tokens, &row0, sizeof row0, hipMemcpyHostToDevice), "token");
+                require(hipMemset(out, 0xFF, width * 4U), "seed");
+                require(strix::core::enqueue_hip_bf16_embedding_step<width>(tb, tokens, out, 1U, nullptr), "gather");
+                require(norm::enqueue_rms_bf16_rows(a, kEpsilon, norm::RmsRowsReduction::parallel, nullptr), "rms");
+                const auto r = read();
+                require(hipMemset(out, 0xFF, width * 4U), "seed");
+                require(norm::enqueue_rms_bf16_rows_prologue(
+                            a, strix::core::Bf16EmbeddingDeviceRowFill{tb, word, vocabulary}, kEpsilon, nullptr),
+                        "prologue");
+                const bool eq = std::memcmp(r.data(), read().data(), r.size() * 4U) == 0;
+                std::cout << "rms prologue device id " << id << ": " << (eq ? "bitwise" : "DIFFERS") << '\n';
+                ok = ok && eq;
+                require(hipFree(word), "free");
+            }
+        }
+        const norm::Bf16RmsRows narrow{out, sc, out, 1U, 256U, 256U, 256U};
+        const bool refused = norm::enqueue_rms_bf16_rows_prologue(
+                                 narrow, strix::core::Bf16EmbeddingStepFill<TokenRow>{tb, tokens}, kEpsilon, nullptr) ==
+                             hipErrorNotSupported;
+        if (!refused) std::cout << "rms prologue refusal FAIL\n";
+        ok = ok && refused;
+        require(hipFree(out), "free");
+        require(hipFree(tokens), "free");
+    }
+    require(hipFree(tb), "free");
+    require(hipFree(sc), "free");
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -273,5 +349,6 @@ int main(int argc, char** argv) {
     }
     ok = rounded_numerator_case() && ok;
     ok = set_case(rng) && ok;
+    ok = prologue_case(rng) && ok;
     return ok ? 0 : 1;
 }

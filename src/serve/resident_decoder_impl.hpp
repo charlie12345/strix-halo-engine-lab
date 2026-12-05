@@ -2171,14 +2171,26 @@ void ResidentDecoder<Binding>::embed(std::span<const unsigned> ids, MutableRows 
         }
     }
 #if defined(__HIPCC__)
+    // The gather as the embedding norm's prologue (one launch) where the backend admits it.
+    const auto fill_norm = [&](const auto& fill) {
+        if constexpr (requires { backend_.try_fill_rms(fill, gain.data(), output.data(), rows); })
+            return backend_.try_fill_rms(fill, gain.data(), output.data(), rows);
+        else
+            return false;
+    };
     if (const auto* row_table = backend_.programs().captured_cohort_table()) {
+        if (fill_norm(core::Bf16EmbeddingStepFill<std::remove_cvref_t<decltype(*row_table)>>{table.data(), row_table}))
+            return;
         backend_.check(core::enqueue_hip_bf16_embedding_step<Model::hidden_width>(table.data(), row_table, output.data(),
                                                                           rows, stream_.get()));
     } else if (backend_.programs().window_capturing() || backend_.programs().cohort_capturing()) {
         auto* block = backend_.programs().window_capturing() ? backend_.programs().window_block() : backend_.programs().cohort_block();
+        if (fill_norm(core::Bf16EmbeddingStepFill<std::remove_cvref_t<decltype(*block)>>{table.data(), block})) return;
         backend_.check(core::enqueue_hip_bf16_embedding_step<Model::hidden_width>(table.data(), block, output.data(),
                                                                           rows, stream_.get()));
     } else if (step) {
+        if (rows == 1U && fill_norm(core::Bf16EmbeddingDeviceRowFill{table.data(), &step->token, Model::vocabulary}))
+            return;
         core::enqueue_hip_bf16_embedding_device_row(table, Model::vocabulary, Model::hidden_width, &step->token,
                                                     output, stream_.get());
     } else if (staged_ids) {

@@ -1006,6 +1006,21 @@ public:
     }
 
 #if defined(__HIPCC__)
+    // rms(output, scale, output, rows) on rows that `fill` writes in the same launch (an embedding gather as the norm's
+    // prologue: ops::norm::enqueue_rms_bf16_rows_prologue, the same bits). false = not admitted (STRIX_HIP_EMBED_NORM_FOLD=0
+    // or that shape): the caller keeps its gather and rms() launches.
+    template <class Fill>
+    bool try_fill_rms(const Fill& fill, const std::uint16_t* scale, float* output, unsigned rows) {
+        static const bool enabled = envcfg::flag("STRIX_HIP_EMBED_NORM_FOLD", true);
+        if (!enabled || rows == 0U || rows > kMaxContext) return false;
+        const auto status = ops::norm::enqueue_rms_bf16_rows_prologue(
+            ops::norm::Bf16RmsRows{output, scale, output, rows, kHiddenWidth, kHiddenWidth, kHiddenWidth}, fill,
+            kMiniHipRmsEpsilon, stream_);
+        if (status == hipErrorNotSupported) return false;
+        check(status);
+        return true;
+    }
+
     // The pass-0 layer inputs of a full-attention visit (query, key and value: three gains, the rms() bits each) as one
     // launch (ops::norm::enqueue_rms_bf16_rows_set); false = not admitted (the caller keeps the three layer_input calls).
     // Default on; STRIX_INK_HIP_RMS_SET=0 keeps the three launches.

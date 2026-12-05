@@ -23,7 +23,7 @@
 <a id="platform-fp8-tail-guard"></a>
 ### Inkling 2 Mini HIP grouped route carries the sparse plan
 
-`STRIX_HIP_MOE_ROUTE_PLAN` (default on, exact): on the HIP grouped MoE decode, the sparse expert plan runs as the epilogue of the fused BF16 router/top-k launch (the last-arrival block builds the plan), so one launch replaces router + plan. `STRIX_HIP_MOE_ROUTE_PLAN=0` launches the plan separately as before. The fused router/top-k (`STRIX_HIP_MOE_ROUTE_TOPK`) is on by default on the grouped path (ids E/F equal); the ungrouped packed path keeps it off unless `STRIX_HIP_MOE_ROUTE_TOPK=1`. The fixture checks the fused bytes equal router + separate plan.
+`STRIX_HIP_MOE_ROUTE_PLAN` (default on, exact): on the HIP grouped MoE decode, the sparse expert plan runs as the epilogue of the fused BF16 router/top-k launch (the last-arrival block builds the plan), so one launch replaces router + plan. `STRIX_HIP_MOE_ROUTE_PLAN=0` launches the plan separately as before. The fused router/top-k (`STRIX_HIP_MOE_ROUTE_TOPK`) is on by default on the grouped path (ids E/F equal); the ungrouped packed path keeps it off unless `STRIX_HIP_MOE_ROUTE_TOPK_UNGROUPED=1`. The fixture checks the fused bytes equal router + separate plan.
 
 ### Inkling 2 Mini HIP one-launch folds (default on, exact)
 

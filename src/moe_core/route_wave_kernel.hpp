@@ -265,9 +265,9 @@ inline bool hip_bf16_route_topk_enabled() {
     static const bool enabled = ::strix::env_flag_default_on("STRIX_HIP_MOE_ROUTE_TOPK");
     return enabled;
 }
-// Ungrouped route (packed MoE): keeps the earlier default off until its own ids check covers it; "1" opts in.
+// Ungrouped route (packed MoE): its own switch, default off until its own ids check covers it; "1" opts in.
 inline bool hip_bf16_route_topk_ungrouped_enabled() {
-    static const bool enabled = ::strix::env_flag_default_off("STRIX_HIP_MOE_ROUTE_TOPK");
+    static const bool enabled = ::strix::env_flag_default_off("STRIX_HIP_MOE_ROUTE_TOPK_UNGROUPED");
     return enabled;
 }
 

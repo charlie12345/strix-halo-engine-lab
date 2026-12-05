@@ -72,7 +72,7 @@ int main() {
 
     const auto on = strix::serve::head_raster_receipt(true, 16U, 32U);
     require(on == "strix-head-raster/v1 state=on identity=dense-bf16-fp32-softcap-raster@1 rows_per_tile=16 min_rows=32 "
-                  "outputs_per_warp=2|1 order=output-major cache=default bits=identical", "receipt on");
+                  "pitched=on outputs_per_warp=2|1 order=output-major cache=default bits=identical", "receipt on");
     require(strix::serve::head_raster_receipt(false, 16U, 32U).find("state=off") != std::string::npos, "receipt off");
 
     if (failures != 0) {

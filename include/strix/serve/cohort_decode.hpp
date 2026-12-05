@@ -163,6 +163,48 @@ struct ForwardPromptRows {
     }
 };
 
+// Phase-program co-forward for any backend (CohortBackend::phase_program). The backend names nothing but the bounds
+// of its OWN two programs; one scheduler step then runs each prompt piece on its prefill program (prefill_request,
+// one call per piece, cut where the solo schedule cuts: CohortDecoder::piece_rows) and the decode rows on its verify
+// program (verify). There is no fused pass, so every pass keeps its solo bits; only the step boundary moves, and
+// decoding lanes keep emitting while a later arrival prefills. piece_rows: the widest prompt piece one prefill call
+// takes (0 = the solo call width); first_rows: the widest first piece (0 = piece_rows); prompt_rows: the longest
+// prompt admitted (0 = any). prefill_compact / decode_compact: the weight image each phase reads (ForwardPromptRows).
+struct PhaseProgram {
+    bool enabled = false;
+    std::uint32_t piece_rows = 0;
+    std::uint32_t first_rows = 0;
+    std::uint64_t prompt_rows = 0;
+    bool prefill_compact = false;
+    bool decode_compact = false;
+};
+
+// The step limits of a phase program beside a decode forward of `decode_rows` rows (none when disabled).
+[[nodiscard]] constexpr ForwardPromptRows phase_program_rows(const PhaseProgram& program,
+                                                             std::uint32_t decode_rows) noexcept {
+    if (!program.enabled) return {};
+    constexpr std::uint32_t kSoloCall = 1U << 30;  // the piece is the solo schedule's call (piece_rows(fixed))
+    const std::uint32_t piece = program.piece_rows != 0U ? program.piece_rows : kSoloCall;
+    ForwardPromptRows rows{};
+    rows.rows = piece;
+    rows.lane_rows = piece;
+    rows.first_rows = program.first_rows;
+    rows.prompt_rows = program.prompt_rows != 0U ? program.prompt_rows : ~std::uint64_t{0};
+    rows.co_forward_rows = piece + (decode_rows < kSoloCall ? decode_rows : kSoloCall);
+    rows.phase_programs = true;
+    rows.prefill_compact = program.prefill_compact;
+    rows.decode_compact = program.decode_compact;
+    return rows;
+}
+
+// A prompt's first id (and, when the member reads scores, its final logits) kept across the decode program of the
+// same phase-program step: the verify pass may reuse the scratch the prefill left them in.
+struct CohortPhaseReply {
+    std::uint32_t lane = 0;
+    std::uint32_t pick = 0;
+    std::vector<float> logits;
+};
+
 // One lane of a round proposal (CohortBackend::propose_round): the lane and the most draft rows its window may carry.
 struct CohortProposal {
     std::uint32_t lane = 0;
@@ -528,9 +570,23 @@ public:
     // The prompt rows are committed by the call (they are not part of the pending window: commit() covers the groups
     // only, and is not called when groups is empty). For prefill_emits_first, the first id of a member whose piece
     // ends its prompt comes from that piece's last row: prefill_top / read_final_logits / sample_final(lane) serve it
-    // after the call, before commit. Default: the prefills, then the verify (no shared pass; a prefill_emits_first
-    // backend that declares limits overrides it).
-    [[nodiscard]] virtual ForwardPromptRows forward_prompt_rows() const { return {}; }
+    // after the call, before commit (a phase-program step keeps it in phase_reply instead). Default: the phase
+    // programs when phase_program() is enabled (run_phase_programs), else the prefills, then the verify.
+    // Default: the limits of the backend's phase program (none unless phase_program() is enabled and several lanes
+    // can decode beside a prompt).
+    [[nodiscard]] virtual ForwardPromptRows forward_prompt_rows() const {
+        return lanes() > 1U ? phase_program_rows(phase_program(), rows_per_forward()) : ForwardPromptRows{};
+    }
+    // The generic phase-program adapter (PhaseProgram): a backend enables it with the bounds of its prefill program;
+    // its prefill_request and verify are then the two programs of a co-forward step (verify_with_prompts default).
+    // Default: disabled.
+    [[nodiscard]] virtual PhaseProgram phase_program() const { return {}; }
+    // The reply a phase-program step kept for a prompt that ended in it (nullptr: none kept, read the backend).
+    [[nodiscard]] const CohortPhaseReply* phase_reply(std::uint32_t lane) const noexcept {
+        for (const auto& reply : phase_replies_)
+            if (reply.lane == lane) return &reply;
+        return nullptr;
+    }
     // A backend may decline a prompt whose scoped numerical route cannot share the current forward.
     [[nodiscard]] virtual bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
     virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
@@ -665,8 +721,15 @@ public:
     // Called after the route has been applied, before arming decode lookahead.
     [[nodiscard]] virtual bool incumbent_decode_weight_route() const { return false; }
 
+protected:
+    // One phase-program step (PhaseProgram): every piece on prefill_request in prompt order, the first id of each
+    // prompt that ends here kept (phase_reply), then verify(groups) when any lane decodes.
+    void run_phase_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                            std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
+
 private:
     friend class CohortDecoder;
+    std::vector<CohortPhaseReply> phase_replies_;
     // The loaded backend owns calibration for the life of the serving process.
     // Request/decoder turnover reuses it. Different loaded images price locally.
     std::shared_ptr<CohortRoundCosts> round_costs_;

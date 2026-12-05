@@ -6,8 +6,10 @@
 // certain row); a prompt above the limit keeps the prompt passes for all its rows; a riding prompt rides to its end.
 #include "strix/env_flags.hpp"
 #include "strix/recur/slot_commit.hpp"
+#include "strix/serve/co_forward_policy.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
+#include "strix/serve/phase_program_identity.hpp"
 #include "strix/serve/slot_windows.hpp"
 #include "strix/session/kv_block_pool.hpp"
 
@@ -18,6 +20,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -853,6 +856,201 @@ void reuse_kv_block() {
 
 }  // namespace
 
+// Generic phase programs (PhaseProgram): a backend that offers only its two programs (prefill, verify). Its first id
+// lives in a prefill scratch that the verify pass overwrites, so a step that read it after the decode program fails.
+class PhaseLaneBackend final : public CohortBackend {
+public:
+    PhaseLaneBackend(std::uint32_t lanes, std::uint32_t rows, bool whole) : lanes_(lanes), rows_(rows), whole_(whole),
+        ctx_(lanes) {}
+    std::uint32_t lanes() const override { return lanes_; }
+    std::uint32_t rows_per_forward() const override { return rows_; }
+    std::uint32_t max_positions() const override { return 4096U; }
+    bool prefill_emits_first() const override { return whole_; }
+    PhaseProgram phase_program() const override { return program; }
+    void prefill(std::uint32_t lane, std::span<const std::uint32_t> tokens, bool first) override {
+        check(window_.empty(), "phase lane: prefill with an open window");
+        if (first) ctx_.at(lane).clear();
+        ctx_.at(lane).insert(ctx_[lane].end(), tokens.begin(), tokens.end());
+        scratch_lane_ = lane;
+        scratch_pick_ = next_id(ctx_[lane]);
+        ++prompt_calls;
+        max_piece = std::max<std::size_t>(max_piece, tokens.size());
+    }
+    std::uint32_t prefill_top(std::uint32_t lane) override {
+        check(whole_ && lane == scratch_lane_, "phase lane: the first id is read from its own prefill");
+        return scratch_pick_;
+    }
+    void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                std::span<std::uint32_t> top) override {
+        check(window_.empty(), "phase lane: verify with an open window");
+        scratch_lane_ = kNoLane;  // the decode program reuses the prefill scratch
+        std::size_t base = 0;
+        for (const auto& g : groups) {
+            auto c = ctx_.at(g.lane);
+            for (std::uint32_t i = 0; i < g.rows; ++i) {
+                c.push_back(tokens[base + i]);
+                top[base + i] = next_id(c);
+            }
+            window_.push_back({g.lane, std::vector<std::uint32_t>(tokens.begin() + static_cast<std::ptrdiff_t>(base),
+                                                                  tokens.begin() + static_cast<std::ptrdiff_t>(base + g.rows))});
+            base += g.rows;
+        }
+        check(base == tokens.size(), "phase lane: verify tokens match the groups");
+    }
+    void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
+                             std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
+        if (!prompts.empty() && !groups.empty()) ++mixed_steps;
+        CohortBackend::verify_with_prompts(prompts, groups, tokens, top);
+    }
+    void commit(std::span<const std::uint32_t> keep) override {
+        check(keep.size() == window_.size(), "phase lane: one keep count per group");
+        for (std::size_t g = 0; g < window_.size(); ++g) {
+            auto& c = ctx_.at(window_[g].first);
+            c.insert(c.end(), window_[g].second.begin(), window_[g].second.begin() + keep[g]);
+        }
+        window_.clear();
+    }
+    void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
+
+    PhaseProgram program{};
+    std::uint64_t prompt_calls = 0, mixed_steps = 0;
+    std::size_t max_piece = 0;
+
+private:
+    static constexpr std::uint32_t kNoLane = ~0U;
+    std::uint32_t lanes_, rows_;
+    bool whole_;
+    std::vector<std::vector<std::uint32_t>> ctx_;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
+    std::uint32_t scratch_lane_ = kNoLane, scratch_pick_ = 0;
+};
+
+// A packed slot engine whose prompt rows and verify rows never share a forward (a fused pass is refused), so only the
+// phase programs (or separate prompt passes) can serve a prompt beside a decoding lane.
+struct PhaseSlots {
+    std::vector<std::vector<std::uint32_t>> ctx;
+    std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> staged;
+    std::uint64_t prompt_forwards = 0, verify_forwards = 0;
+    std::uint32_t vocab() const { return kVocab; }
+    void configure_slots(std::uint32_t n) { ctx.assign(n, {}); }
+    void reset_slot(std::uint32_t slot) { ctx.at(slot).clear(); }
+    void release_slot(std::uint32_t slot) { ctx.at(slot).clear(); }
+    void forward_slots(std::span<const strix::session::SlotRows> groups, std::span<const std::uint32_t> ids,
+                       std::uint32_t eager, std::span<std::uint32_t> picks) {
+        check(staged.empty(), "phase slots: one staged window");
+        check(eager == 0U || eager == groups.size(), "phase slots: no fused prompt and verify rows");
+        ++(eager != 0U ? prompt_forwards : verify_forwards);
+        std::size_t off = 0;
+        for (std::size_t k = 0; k < groups.size(); ++k) {
+            auto c = ctx.at(groups[k].slot);
+            const auto first = off;
+            for (std::uint32_t r = 0; r < groups[k].rows; ++r, ++off) {
+                c.push_back(ids[off]);
+                picks[off] = next_id(c);
+            }
+            if (k < eager) ctx[groups[k].slot] = std::move(c);
+            else staged.push_back({groups[k].slot, std::vector<std::uint32_t>(ids.begin() + static_cast<std::ptrdiff_t>(first),
+                                                                              ids.begin() + static_cast<std::ptrdiff_t>(off))});
+        }
+    }
+    void commit_slots(std::span<const std::uint32_t> keep) {
+        check(keep.size() == staged.size(), "phase slots: one keep count per staged group");
+        for (std::size_t g = 0; g < staged.size(); ++g) {
+            auto& c = ctx.at(staged[g].first);
+            c.insert(c.end(), staged[g].second.begin(), staged[g].second.begin() + keep[g]);
+        }
+        staged.clear();
+    }
+};
+
+// Staggered arrivals: one request decodes, a long prompt and a short one arrive while it does. kind 0: generic
+// backend, the prompt emits the first id; 1: generic, the last prompt token is the first decode row; 2: PackedSlotCohort.
+void phase_program_staggered(int kind, bool on) {
+    const auto name = std::string("generic phase programs kind ") + std::to_string(kind) + (on ? " on" : " off");
+    const auto a = request(1U, 5U, 40U, 1U), b = request(2U, 37U, 6U, 2U), c = request(3U, 3U, 6U, 3U);
+    PhaseLaneBackend lane_be(4U, 8U, kind == 0);
+    lane_be.program.enabled = on;
+    PhaseSlots slots;
+    PackedSlotCohort packed(slots, 4U, 8U, 4096U);
+    packed.set_prompt_passes({.ride = false});
+    packed.set_phase_program({.enabled = on});
+    CohortBackend& be = kind == 2 ? static_cast<CohortBackend&>(packed) : lane_be;
+    check(be.forward_prompt_rows().phase_programs == on, name + ": the trait derives the step limits");
+    CohortConfig cfg;
+    cfg.prompt_slice = 8U;
+    CohortDecoder dec(be, cfg);
+    dec.submit(a);
+    for (int i = 0; i < 3; ++i) dec.step();
+    dec.submit(b);
+    dec.step();
+    dec.submit(c);
+    dec.run();
+    const auto results = dec.take_finished();
+    check(results.size() == 3U, name + ": every request finishes");
+    for (const auto& r : results) {
+        const auto& q = r.id == a.id ? a : r.id == b.id ? b : c;
+        check(r.error.empty() && r.ids == solo(q), name + ": ids == solo for " + std::to_string(r.id));
+    }
+    if (on) {
+        const bool mixed = kind == 2 ? slots.prompt_forwards != 0U : lane_be.mixed_steps != 0U;
+        check(dec.forward_prompt_passes() >= 4U && mixed, name + ": prompt pieces ran in decode steps");
+        if (kind != 2) check(lane_be.max_piece <= 8U, name + ": a piece is one solo prefill call");
+    } else {
+        check(dec.forward_prompt_passes() == 0U && lane_be.mixed_steps == 0U,
+              name + ": off: prompts keep passes of their own");
+    }
+}
+
+// The identity helper an engine fixture runs: a co-forward step equals its programs called one by one.
+void phase_program_identity_helper() {
+    const auto seed = [](CohortBackend& be) {
+        const std::array<std::uint32_t, 3> prompt{4U, 9U, 2U};
+        be.prefill(0U, prompt, true);
+        const std::array<CohortGroup, 1> groups{{{0U, 1U}}};
+        const std::array<std::uint32_t, 1> tokens{7U};
+        std::array<std::uint32_t, 1> top{};
+        be.verify(groups, tokens, top);
+        be.commit(std::array<std::uint32_t, 1>{1U});
+    };
+    const std::array<std::uint32_t, 5> prompt{3U, 1U, 4U, 1U, 5U};
+    const std::array<CohortPrompt, 1> prompts{{{1U, prompt, true, 64U, true, 5U}}};
+    const std::array<CohortGroup, 1> groups{{{0U, 2U}}};
+    const std::array<std::uint32_t, 2> tokens{8U, 6U};
+    PhaseLaneBackend solo_be(2U, 8U, true), step_be(2U, 8U, true);
+    solo_be.program.enabled = step_be.program.enabled = true;
+    seed(solo_be);
+    seed(step_be);
+    const auto lane_identity = phase_program_identity(solo_be, step_be, prompts, groups, tokens);
+    check(lane_identity.equal() && lane_identity.step_firsts.size() == 1U, "identity helper: generic backend");
+    PhaseSlots solo_slots, step_slots;
+    PackedSlotCohort solo_packed(solo_slots, 2U, 8U, 64U), step_packed(step_slots, 2U, 8U, 64U);
+    for (auto* p : {&solo_packed, &step_packed}) {
+        p->set_prompt_passes({.ride = false});
+        p->set_phase_program({.enabled = true});
+        seed(*p);
+    }
+    const auto packed_identity = phase_program_identity(solo_packed, step_packed, prompts, groups, tokens);
+    check(packed_identity.equal() && step_packed.phase_reply(1U) != nullptr, "identity helper: packed slot cohort");
+}
+
+// The shared switch: FAST / TURBO with STRIX_SERVE_CO_FORWARD=1 only; EXACT and quality never bind it.
+void co_forward_switch() {
+    namespace pf = strix::profile;
+    const auto env = [](const char* value) {
+        return pf::Lookup([value](const char* key) -> const char* {
+            return std::string_view(key) == kCoForwardControl ? value : nullptr;
+        });
+    };
+    check(!co_forward_requested(pf::Name::standard, env("1")), "switch: EXACT never binds co-forward");
+    check(!co_forward_requested(pf::Name::quality, env("1")), "switch: quality never binds co-forward");
+    check(co_forward_requested(pf::Name::fast, env("1")) && co_forward_requested(pf::Name::turbo, env("1")),
+          "switch: FAST and TURBO bind on =1");
+    check(!co_forward_requested(pf::Name::fast, env(nullptr)) && !co_forward_requested(pf::Name::turbo, env("0")),
+          "switch: no default column, =0 off");
+    const auto program = co_forward_phase_program(pf::Name::fast, {.piece_rows = 64U}, env("1"));
+    check(program.enabled && program.piece_rows == 64U, "switch: the engine's bounds pass through");
+}
+
 int main() {
     for (const bool whole : {false, true})
         for (const bool on : {true, false})
@@ -867,6 +1065,10 @@ int main() {
     chunked_prompt_only_and_failure();
     chunked_sampled_identity();
     phase_program_fixed_pieces();
+    for (const int kind : {0, 1, 2})
+        for (const bool on : {true, false}) phase_program_staggered(kind, on);
+    phase_program_identity_helper();
+    co_forward_switch();
     for (bool whole : {false, true}) {
         pressure_recomputes_committed_rows(whole);
         pressure_recomputes_committed_rows(whole, true);

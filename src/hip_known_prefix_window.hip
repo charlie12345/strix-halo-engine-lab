@@ -2665,8 +2665,8 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_QPF2K_SCHED bit 4: a partial tiled block (the first rows of the T arena).
             const bool partial=partial_current;
             partial_current=false;
-            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows() ||
-                    prefill->output_policy==KnownWindowOutputPolicy::all_rows) : tokens.size()!=logical_rows())
+            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows()) :
+                    tokens.size()!=logical_rows())
                 throw std::invalid_argument("known-window native input row count differs from its compiled window");
             block_rows=static_cast<std::uint32_t>(tokens.size());
             if (current_hip_launch_context())

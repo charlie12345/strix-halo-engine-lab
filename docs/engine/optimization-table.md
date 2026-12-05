@@ -169,12 +169,12 @@ this section for Qwen, `STRIX_QWEN_ALLON=fast` also the FAST rows. An explicit p
 | qwen | hc_inverse_reuse | `STRIX_QPF2K_HC_OUT16_INVERSE_REUSE` | 1 | exact | needs hc_recompute; 1,327 host cases, native ISA/byte gates pending |
 | qwen | moe_tiers | `STRIX_QPF2K_MOE_TIERS` | 1 | exact | narrow routed MoE tier in a 3-CTA LDS budget; byte gate and timing pending |
 | qwen | moe_down_lds_epilogue | `STRIX_QPF2K_MOE_DOWN_LDS_EPI` | 1 | exact | down LDS-backed vector stores; byte gate and timing pending |
-| qwen | moe_direct_b | `STRIX_QPF2K_MOE_DIRECT_B` | 1 | exact | Q4_K gate/up direct-B fragments (plain CLI prefill only); native gate pending |
 | qwen | qsa_kv_pair | `STRIX_QSA_FAST_KV_PAIR` | 1 | exact | single-image paired QSA attend loader; fixture byte-equal, native pending |
 | qwen | mtp_device_handoff | `STRIX_MTP_DEVICE_HANDOFF` | 1 | exact | MTP cycle without a host fence; same launches and stream order |
 | qwen | decode_fuse | `STRIX_QWEN_DECODE_FUSE` | 1 | exact | single-row GDN preparation fusion; host and fixture checks |
-| qwen | router_bf16 | `STRIX_QWEN_ROUTER_BF16` | 1 | exact | exact BF16 router weight copy (120 MiB); device gate pending |
+| qwen | router_bf16 | `STRIX_QWEN_ROUTER_BF16` | 1 | exact | exact BF16 router weight copy (120 MiB); default on except Flash Next width 2560 and >= 262,143 prompt rows |
 | qwen | sampled_coupled_accept | `STRIX_MTP_SAMPLED_ACCEPT` | coupled | exact | sampled MTP: drafted output equals plain sampled output per seed (3,456 runs) |
+| qwen | moe_direct_b | `STRIX_QPF2K_MOE_DIRECT_B` | 1 | fast (qualification in progress) | Q4_K gate/up direct-B fragments (plain CLI prefill only); ids differ at 32.5K, prefill slower 8K-32.5K |
 | qwen | gdn_fp16_chunk | `STRIX_QPF2K_GDN_FP16_CHUNK` | 1 | fast (qualification in progress) | 262,144-token prefill 177.9 -> 170.0 s; relL2 3.3-4.4e-4 against FP64 |
 | qwen | moe_route_bf16 | `STRIX_QPF2K_MOE_ROUTE_BF16` | 1 | fast (qualification in progress) | BF16 routed output storage |
 | qwen | moe_route_i8 | `STRIX_PREFILL_MOE_ROUTE_I8` | 1 | fast (qualification in progress) | one-byte route dot storage with per-group exponent; needs moe_route_bf16 |

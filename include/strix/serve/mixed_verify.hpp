@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <stdexcept>
 #include <cstdint>
 #include <string_view>
 
@@ -55,16 +56,22 @@ struct FusedHistoryRepair {
 // rows are masked by the cohort table, so the live rows keep their bits. Default: ON in FAST/TURBO once a decoder
 // binds its tier (bind_wide_mixed_graphs_default), OFF otherwise (EXACT, unbound tools); "1"/"0" override.
 // Off: the verify capacity stays clamped to the verify rows (incumbent), so drafted rows above it run eagerly.
-[[nodiscard]] inline std::atomic<bool>& wide_mixed_graphs_default_slot() noexcept {
-    static std::atomic<bool> fast_family{false};
-    return fast_family;
+// Every bind site (device cohort, decoder) passes the process tier; a second bind with another default value is a
+// wiring error and throws. unbind_wide_mixed_graphs_default is for host tests only.
+[[nodiscard]] inline std::atomic<int>& wide_mixed_graphs_default_slot() noexcept {
+    static std::atomic<int> bound{-1};  // -1 unbound, 0 off, 1 on
+    return bound;
 }
-inline void bind_wide_mixed_graphs_default(profile::Name tier) noexcept {
-    wide_mixed_graphs_default_slot().store(profile::includes_fast(tier), std::memory_order_relaxed);
+inline void bind_wide_mixed_graphs_default(profile::Name tier) {
+    const int value = profile::includes_fast(tier) ? 1 : 0;
+    int expected = -1;
+    if (!wide_mixed_graphs_default_slot().compare_exchange_strong(expected, value) && expected != value)
+        throw std::logic_error("wide mixed graphs default bound twice with different tiers");
 }
+inline void unbind_wide_mixed_graphs_default() noexcept { wide_mixed_graphs_default_slot().store(-1); }
 [[nodiscard]] inline bool wide_mixed_graphs_enabled() {
     return envcfg::flag("STRIX_SERVE_WIDE_MIXED_GRAPHS",
-                        wide_mixed_graphs_default_slot().load(std::memory_order_relaxed), EnvFlagMatch::exact);
+                        wide_mixed_graphs_default_slot().load(std::memory_order_relaxed) == 1, EnvFlagMatch::exact);
 }
 
 // Graph capacity of a mixed verify pass: the verify kind is clamped to the model's verify rows unless the wide

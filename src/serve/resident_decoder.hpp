@@ -757,6 +757,7 @@ public:
     void bind_mixed_verify_profile(profile::Name tier, unsigned lanes = 1U) {
         cheap_mixed_verify_ = cheap_mixed_verify(tier);
         serve::bind_wide_mixed_graphs_default(tier);
+        wide_mixed_graphs_ = serve::wide_mixed_graphs_enabled();
         const auto repair = resolve_fused_history_repair(tier, lanes);
         fused_history_repair_ = repair.on;
         std::fprintf(stderr, "strix-history-repair/v2 model=%s fused=%u origin=%s lanes=%u cheap_mixed_verify=%u\n",
@@ -2953,7 +2954,7 @@ private:
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
             capacity = serve::mixed_graph_capacity(kind == ResidentAppendKind::verify, capacity, kMaxVerifyRows,
-                                                   serve::wide_mixed_graphs_enabled());
+                                                   wide_mixed_graphs_);
 #endif
             if (serve::dense_verify_buckets_enabled()) {
                 const auto padded = serve::padded_verify_width(rows, capacity);
@@ -2961,7 +2962,7 @@ private:
                 // A wide verify pass keeps its ladder rung (48..512): one graph per rung instead of one capture per
                 // live row count (102 captures and 1-1.6 s cycles at C64, t60-r1 R1ON.err). The caller keeps the
                 // rung only inside the live rows' arithmetic band (dense_policy_.graph_width).
-                if (kind == ResidentAppendKind::verify && rows > kMaxVerifyRows && serve::wide_mixed_graphs_enabled())
+                if (kind == ResidentAppendKind::verify && rows > kMaxVerifyRows && wide_mixed_graphs_)
                     return padded;
 #endif
                 return cohort_policy_.limit_padding(rows, padded);
@@ -2977,7 +2978,7 @@ private:
         }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
-        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !serve::wide_mixed_graphs_enabled())
+        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !wide_mixed_graphs_)
             return rows;
 #endif
         return width;
@@ -3413,6 +3414,7 @@ private:
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
     bool cheap_mixed_verify_ = false;
+    bool wide_mixed_graphs_ = false;  // STRIX_SERVE_WIDE_MIXED_GRAPHS read once at bind_mixed_verify_profile
     bool fused_history_repair_ = false;
     bool mixed_history_repair_unavailable_ = false;
     std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;

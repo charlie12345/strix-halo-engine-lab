@@ -1141,7 +1141,8 @@ struct ExactAddr {
 
 std::uint64_t exact_grouped_workspace_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& c) {
     const std::uint64_t pairs = static_cast<std::uint64_t>(rows) * c.top_k;
-    return 4ULL * (2ULL * c.expert_count + 4ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
+    // status 4, counts E, cursor E, offsets E + 1, pairs P, slots P x 2I, dots P x H (enqueue_exact_grouped_moe).
+    return 4ULL * (3ULL * c.expert_count + 5ULL + pairs + pairs * 2ULL * c.intermediate_size + pairs * c.hidden_size);
 }
 
 // Count, scan and fill the per-expert (row, slot) lists of `count` rows; status must be cleared with counts.

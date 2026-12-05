@@ -1,7 +1,8 @@
 // Split-KV window block attention (src/attn_core/split_kv_window_decode.hpp). Host: the segment layout covers exactly the window's tiles
 // and every row's keys, and the partitioned host statement matches a direct softmax within bf16-P tolerance.
 // Built with hipcc -x hip (gfx1151) it also runs the device kernels: tolerance vs the host statement, run-to-run
-// bitwise identity, graph-style device anchor == host anchor bitwise.
+// bitwise identity, graph-style device anchor == host anchor bitwise, the incumbent block attention within the TURBO
+// tolerance, and the lane launch (C > 1) == each lane's solo launch bitwise.
 #include "attn_core/split_kv_window_decode.hpp"
 
 #include <cmath>
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <vector>
 
 namespace skw = strix::attn_core::split_kv_window;
@@ -54,7 +56,8 @@ void layout_cases() {
                     }
             }
     expect(skw::admits(8U, 1024U, 4U) && skw::admits(8U, 1024U, 3U) == false, "admission: the group packs the 16 rows");
-    expect(!skw::admits(9U, 1024U, 4U) && !skw::admits(8U, 0U, 4U), "admission: 3D only to 8 rows, windowed");
+    expect(skw::admits(16U, 1024U, 4U) && !skw::admits(17U, 1024U, 4U) && !skw::admits(8U, 0U, 4U),
+           "admission: to 16 rows, windowed");
 }
 
 std::uint32_t rng_state = 12345U;
@@ -125,6 +128,9 @@ const Case kCases[] = {
     // ring wrap near the slot count: window + rows == slots, anchors past several wraps
     {8U, 1U, 5191U, 1032U, 1040U, true}, {8U, 2U, 2079U, 1031U, 1040U, false}, {2U, 1U, 1038U, 1038U, 1040U, true},
     {4U, 2U, 3333U, 1024U, 1040U, false}, {5U, 1U, 777U, 512U, 528U, true}, {6U, 2U, 9001U, 1024U, 1040U, true},
+    // blocks of 9..16 rows (up to four q-blocks), ring wrap with window + rows == slots
+    {9U, 2U, 2031U, 1031U, 1040U, false}, {12U, 1U, 5000U, 1028U, 1040U, true}, {13U, 2U, 0U, 1024U, 1040U, true},
+    {16U, 2U, 7777U, 1024U, 1040U, false}, {16U, 1U, 3119U, 1024U, 1040U, true},
 };
 
 void reference_cases() {
@@ -223,6 +229,64 @@ std::vector<float> run_incumbent(const Case& c, const Data& d) {
     return h;
 }
 
+// Lanes (C > 1): blocks of `rows` query rows, each lane on its own ring at its own anchor, through launch_lanes; every
+// lane's output must equal its solo launch bitwise (same bodies, same operands). `resident` reads the anchors from a
+// device row image (graph replay form) instead of the lane descriptors.
+template <class P, bool RowWindow>
+void lane_case(unsigned rows_n, unsigned kv_heads, unsigned window, unsigned slots, std::span<const unsigned> anchors,
+               bool resident) {
+    namespace lanes = strix::attn::lanes;
+    const unsigned heads = kv_heads * kGroup, n = static_cast<unsigned>(anchors.size());
+    std::vector<Data> data;
+    std::vector<float> q_all;
+    for (unsigned i = 0; i < n; ++i) {
+        data.push_back(make_data({rows_n, kv_heads, anchors[i], window, slots, RowWindow}));
+        q_all.insert(q_all.end(), data.back().q.begin(), data.back().q.end());
+    }
+    auto* q = upload(q_all);
+    auto* out = upload(std::vector<float>(q_all.size(), std::nanf("")));
+    auto* zero = upload(std::vector<std::uint16_t>(kDim, 0U));
+    auto* failure = upload(std::vector<unsigned>(1U, 0U));
+    const std::size_t per = skw::workspace_floats(rows_n, heads, kDim);
+    auto* ws = upload(std::vector<float>(per * n, std::nanf("")));
+    std::vector<unsigned> positions_host;
+    std::vector<lanes::PreparedBf16Lane> lane_list;
+    std::vector<void*> owned;
+    for (unsigned i = 0; i < n; ++i) {
+        auto* k = upload(data[i].k);
+        auto* v = upload(data[i].v);
+        owned.push_back(k);
+        owned.push_back(v);
+        lane_list.push_back({k, v, resident ? 0U : anchors[i], slots, 1U});
+        positions_host.push_back(anchors[i]);
+    }
+    auto* positions = upload(positions_host);
+    const lanes::DeviceLanePositions device_positions = resident
+        ? lanes::DeviceLanePositions{reinterpret_cast<const unsigned char*>(positions), sizeof(unsigned), 0U}
+        : lanes::DeviceLanePositions{};
+    const strix::attn_core::dense::PreparedBf16Args image{q, out, nullptr, nullptr, zero, failure, rows_n, kv_heads,
+        0U, window, 0U, true, {}, {}};
+    const auto status = skw::launch_lanes<P, RowWindow>(image, lane_list, std::span<float>(ws, per * n), nullptr,
+                                                         device_positions);
+    expect(status == hipSuccess, "lanes launch", rows_n, n);
+    std::vector<float> h(q_all.size());
+    (void)hipDeviceSynchronize();
+    (void)hipMemcpy(h.data(), out, h.size() * sizeof(float), hipMemcpyDeviceToHost);
+    bool same = true;
+    for (unsigned i = 0; i < n; ++i) {
+        const auto solo = run_device<P, RowWindow>({rows_n, kv_heads, anchors[i], window, slots, RowWindow}, data[i],
+                                                   false);
+        same = same && std::memcmp(solo.data(), h.data() + std::size_t{i} * solo.size(), solo.size() * 4U) == 0;
+    }
+    expect(same, "lanes == solo bitwise", rows_n, n, resident ? 1U : 0U);
+    std::printf("lane case rows=%u lanes=%u window=%u row_window=%u resident=%u lanes_eq_solo=%u\n", rows_n, n, window,
+                RowWindow ? 1U : 0U, resident ? 1U : 0U, same ? 1U : 0U);
+    for (void* p : owned) (void)hipFree(p);
+    for (void* p : {static_cast<void*>(q), static_cast<void*>(out), static_cast<void*>(zero),
+                    static_cast<void*>(failure), static_cast<void*>(ws), static_cast<void*>(positions)})
+        (void)hipFree(p);
+}
+
 void device_cases() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count == 0) {
@@ -253,6 +317,13 @@ void device_cases() {
                     "vs_incumbent=%.3g rerun=%u bitwise_device_anchor=%u\n", c.rows, c.anchor, c.window,
                     c.row_window ? 1U : 0U, worst, vs_incumbent, same ? 1U : 0U, same_replay ? 1U : 0U);
     }
+    // C8: eight lanes, ring wrap (anchors past several wraps, window + rows == slots), both mask forms.
+    const unsigned c8[] = {0U, 5U, 1017U, 1500U, 2079U, 3001U, 5191U, 9001U};
+    lane_case<PolicyBlock, false>(8U, 2U, 1032U, 1040U, c8, false);
+    lane_case<Policy, true>(8U, 1U, 1032U, 1040U, c8, true);
+    const unsigned c3[] = {777U, 778U, 4095U};
+    lane_case<Policy, true>(5U, 2U, 512U, 528U, c3, false);
+    lane_case<Policy, true>(16U, 2U, 1024U, 1040U, c3, true);
 }
 #endif
 

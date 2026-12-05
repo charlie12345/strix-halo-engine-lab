@@ -2,17 +2,16 @@
 // Home: shared (strix::attn_core::split_kv_window). Split-KV ("3D") sliding-window block attention for the DFlash
 // drafter's bidirectional block: the TURBO lever STRIX_DRAFT_SPLITKV_WINDOW (default off).
 //
-// Attribution: the segment layout and segment reduce follow an Apache-2.0 split-KV attention kernel
-// (http://www.apache.org/licenses/LICENSE-2.0); provenance kept in the package TICKET.
-//
 // Algorithm:
 //   - Launch: 16-key tiles, 16 packed (query row, head in group) rows per program (16 / group query rows),
-//     16 key segments, grid (query blocks, KV heads, 16), 128 threads. Admitted for <= 8 block rows and a nonzero
+//     16 key segments, grid (query blocks, KV heads, 16), 128 threads. Admitted for <= 16 block rows and a nonzero
 //     window; otherwise the caller keeps the incumbent path.
 //   - Segment layout: the tiles from the window's left edge to anchor + rows split into 16 equal runs; each program
 //     walks its run intersected with its query block's key union.
 //   - Per tile: S = dot(bf16 Q, bf16 K) with fp32 accumulation, an online softmax step with an unrounded row sum and
-//     bf16 P in P @ V, initial state M = -inf, L = 1.
+//     bf16 P in P @ V, initial state M = -inf, L = 1. The device body runs S and P @ V on gfx11 WMMA (bf16 operands,
+//     fp32 accumulation); TURBO only, so it is held to the host statement within tolerance, not bitwise.
+//   - Lanes (C > 1): launch_lanes runs the same bodies per lane of a lane block (own cache, own anchor).
 //   - Reduce: per (query row, head) over the active segments: max of non-empty segments, scaled sums and outputs,
 //     through the shared dense::merge_block_split_component.
 //   - Mask: the drafter's (mask::block_range / block_row_range); scores in log2 units (Policy::kScaleLog2, exp2);
@@ -32,7 +31,10 @@
 #if defined(__HIPCC__)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
+#include "attn_core/prepared_bf16_blocks.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
+#include "attn_core/wmma_frag.hpp"
+#include "strix/attn/prepared_lanes.hpp"
 #include <hip/hip_runtime.h>
 #define STRIX_SKW_HD __host__ __device__
 #else
@@ -44,7 +46,7 @@ namespace strix::attn_core::split_kv_window {
 inline constexpr unsigned kTile = 16U;          // keys per tile
 inline constexpr unsigned kBlockM = 16U;        // packed rows per program
 inline constexpr unsigned kSegments = 16U;      // key segments per block
-inline constexpr unsigned kMax3dQueryLen = 8U;  // admitted block rows
+inline constexpr unsigned kMax3dQueryLen = 16U;  // admitted block rows
 inline constexpr unsigned kThreads = 128U;      // 4 x wave32
 
 STRIX_SKW_HD constexpr unsigned cdiv(unsigned a, unsigned b) { return (a + b - 1U) / b; }
@@ -191,39 +193,49 @@ inline void host_reference(const HostProblem& p) {
 }
 
 #if defined(__HIPCC__)
-// One program = (q-block, KV head, segment): 16 x 16 tiles of the segment, online softmax, one record.
+// One program = (q-block, KV head, segment): the segment's 16-key tiles through gfx11 WMMA (v_wmma_f32_16x16x16_bf16,
+// fp32 accumulation), an online softmax per packed row, one record. Waves w = 0..3 of the 128 threads:
+//   S = Q K^T: wave w accumulates the dims [32 w, 32 w + 32) (two WMMA steps); the four partial tiles are summed in
+//     wave order (((w0 + w1) + w2) + w3) per score, so the result does not depend on scheduling;
+//   softmax: rows 0..15 on threads 0..15 (the host statement's step: tile max, exp2, unrounded sum, bf16 P);
+//   O = P V: wave w owns the value columns [32 w, 32 w + 32) (two 16-column WMMA tiles), acc = acc * alpha + P V.
+// K, V and Q are BF16 operands (K / V are the cache bits; Q rounds to nearest even at load). Masked keys load zero
+// K / V and hold P = 0. The records match the scalar statement within fp32 association (the fixture's tolerance).
 template <class Policy, bool RowWindow>
-__global__ __launch_bounds__(kThreads) void segment_kernel(dense::PreparedBf16Args a, const std::uint32_t* device_anchor,
-                                                          float* records) {
+__device__ __forceinline__ void segment_body(const dense::PreparedBf16Args& a, unsigned anchor, unsigned qb,
+                                             unsigned kvh, unsigned seg, float* records) {
+    namespace tile = strix::attn_core::tile;
     constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group, BQ = kBlockM / G;
+    constexpr unsigned kWaves = kThreads / 32U, kSteps = D / 16U, kStepsPerWave = kSteps / kWaves;
+    constexpr unsigned kRowPad = D + 8U, kKeyPad = kTile + 8U;  // 16-B aligned rows, bank spread
     static_assert(D == kThreads, "one value column per thread");
-    static_assert(kBlockM % G == 0U);
-    __shared__ float q_s[kBlockM][D + 1U];
-    __shared__ float k_s[kTile][D + 1U];
-    __shared__ float v_s[kTile][D];
-    __shared__ float s_s[kBlockM][kTile + 1U];
-    __shared__ float p_s[kBlockM][kTile];
+    static_assert(kBlockM == 16U && kTile == 16U, "one 16 x 16 WMMA tile per step");
+    static_assert(kBlockM % G == 0U && kSteps % kWaves == 0U && kStepsPerWave == 2U);
+    __shared__ __align__(16) std::uint16_t q_b[kBlockM][kRowPad];
+    __shared__ __align__(16) std::uint16_t k_b[kTile][kRowPad];
+    __shared__ __align__(16) std::uint16_t vt_b[D][kKeyPad];  // V^T: one value column, 16 keys per row
+    __shared__ __align__(16) std::uint16_t p_b[kBlockM][kKeyPad];
+    __shared__ float s_part[kWaves][kBlockM][kTile + 1U];
     __shared__ float alpha_s[kBlockM];
     __shared__ unsigned lo_s[kBlockM];
 
-    const unsigned anchor = device_anchor ? *device_anchor : a.first_position;
-    const unsigned qb = blockIdx.x, kvh = blockIdx.y, seg = blockIdx.z, tid = threadIdx.x;
+    const unsigned tid = threadIdx.x, wave = tid / 32U, lane = tid % 32U, r16 = lane % 16U;
     const unsigned heads = a.kv_heads * G, width = a.kv_heads * D, seq_len = anchor + a.rows;
     const Layout layout = segment_layout(seq_len, a.window);
-    if (qb * BQ >= a.rows || seg >= layout.active) return;
+    if (qb * BQ >= a.rows || seg >= layout.active) return;  // uniform per program
     const TileLoop loop = tile_loop(anchor, a.rows, a.window, RowWindow, qb * BQ, seg);
 
     for (unsigned i = tid; i < kBlockM * D; i += kThreads) {
         const unsigned m = i / D, d = i % D, row = qb * BQ + m / G, head = kvh * G + m % G;
-        q_s[m][d] = row < a.rows ? bf16_round(a.queries[(std::size_t{row} * heads + head) * D + d]) : 0.0F;
+        q_b[m][d] = row < a.rows ? attn::cache_rows::encode(a.queries[(std::size_t{row} * heads + head) * D + d])
+                                 : std::uint16_t{0};
     }
     if (tid < kBlockM) {
         const unsigned row = qb * BQ + tid / G;
         lo_s[tid] = row < a.rows ? row_keys(anchor, a.rows, row, a.window, RowWindow).begin : seq_len;
     }
-    __syncthreads();
-    float acc[kBlockM];
-    for (unsigned m = 0; m < kBlockM; ++m) acc[m] = 0.0F;
+    tile::Acc acc[kStepsPerWave];
+    for (auto& v : acc) v = tile::acc_zero();
     float M = mask::excluded_score, L = 1.0F;  // owned by threads tid < kBlockM (row tid)
 
     for (unsigned t = loop.lo; t < loop.hi; ++t) {
@@ -232,29 +244,36 @@ __global__ __launch_bounds__(kThreads) void segment_kernel(dense::PreparedBf16Ar
             const unsigned j = i / D, d = i % D, key = t * kTile + j;
             const bool live = key >= lo_s[0] && key < seq_len;  // rows' lower bounds rise with the row
             const std::size_t at = std::size_t{a.wrapped ? key % a.cache_slots : key} * width + kvh * D + d;
-            k_s[j][d] = live ? attn::cache_rows::decode(a.keys[at]) : 0.0F;
-            v_s[j][d] = live ? attn::cache_rows::decode(a.values[at]) : 0.0F;
+            k_b[j][d] = live ? a.keys[at] : std::uint16_t{0};
+            vt_b[d][j] = live ? a.values[at] : std::uint16_t{0};
         }
         __syncthreads();
-        // S: two scores per thread (16 x 16 = 256).
+        tile::Acc s = tile::acc_zero();
+#pragma unroll
+        for (unsigned step = wave * kStepsPerWave; step < (wave + 1U) * kStepsPerWave; ++step)
+            s = tile::mma<tile::Operand::bf16>(tile::frag32(&q_b[r16][16U * step]), tile::frag32(&k_b[r16][16U * step]),
+                                               s);
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) s_part[wave][tile::acc_row(e, lane)][r16] = s[e];
+        __syncthreads();
         for (unsigned e = tid; e < kBlockM * kTile; e += kThreads) {
             const unsigned m = e / kTile, j = e % kTile, key = t * kTile + j;
-            float dot = 0.0F;
-#pragma unroll 8
-            for (unsigned d = 0; d < D; ++d) dot = fmaf(q_s[m][d], k_s[j][d], dot);
+            float dot = s_part[0][m][j];
+#pragma unroll
+            for (unsigned w = 1; w < kWaves; ++w) dot += s_part[w][m][j];
             const bool live = qb * BQ + m / G < a.rows && key >= lo_s[m] && key < seq_len;
-            s_s[m][j] = live ? dot * Policy::kScaleLog2 : mask::excluded_score;
+            s_part[0][m][j] = live ? dot * Policy::kScaleLog2 : mask::excluded_score;
         }
         __syncthreads();
-        if (tid < kBlockM) {  // softmax_step for row tid
+        if (tid < kBlockM) {  // softmax step for row tid
             float tile_max = mask::excluded_score;
-            for (unsigned j = 0; j < kTile; ++j) tile_max = fmaxf(tile_max, s_s[tid][j]);
+            for (unsigned j = 0; j < kTile; ++j) tile_max = fmaxf(tile_max, s_part[0][tid][j]);
             const float mj = fmaxf(M, tile_max), safe = mj > mask::excluded_score ? mj : 0.0F;
             float l = 0.0F;
             for (unsigned j = 0; j < kTile; ++j) {
-                const float w = exp2f(s_s[tid][j] - safe);
+                const float w = exp2f(s_part[0][tid][j] - safe);
                 l += w;
-                p_s[tid][j] = bf16_round(w);
+                p_b[tid][j] = attn::cache_rows::encode(w);
             }
             const float alpha = exp2f(M - safe);
             L = L * alpha + l;
@@ -262,18 +281,24 @@ __global__ __launch_bounds__(kThreads) void segment_kernel(dense::PreparedBf16Ar
             alpha_s[tid] = alpha;
         }
         __syncthreads();
-        // acc[m][d = tid] = acc * alpha + P @ V (masked keys hold P = 0 and V = 0).
-        for (unsigned m = 0; m < kBlockM; ++m) {
-            float pv = 0.0F;
+        const tile::Frag p = tile::frag32(&p_b[r16][0]);
 #pragma unroll
-            for (unsigned j = 0; j < kTile; ++j) pv = fmaf(p_s[m][j], v_s[j][tid], pv);
-            acc[m] = acc[m] * alpha_s[m] + pv;
+        for (unsigned n = 0; n < kStepsPerWave; ++n) {
+            const unsigned column = (wave * kStepsPerWave + n) * 16U + r16;
+            const tile::Acc pv = tile::mma<tile::Operand::bf16>(p, tile::frag32(&vt_b[column][0]), tile::acc_zero());
+#pragma unroll
+            for (unsigned e = 0; e < 8U; ++e) acc[n][e] = acc[n][e] * alpha_s[tile::acc_row(e, lane)] + pv[e];
         }
     }
-    for (unsigned m = 0; m < kBlockM; ++m) {
-        const unsigned row = qb * BQ + m / G, head = kvh * G + m % G;
-        if (row < a.rows) records[record_offset(row, head, seg, heads, D) + 2U + tid] = acc[m];
-    }
+#pragma unroll
+    for (unsigned n = 0; n < kStepsPerWave; ++n)
+#pragma unroll
+        for (unsigned e = 0; e < 8U; ++e) {
+            const unsigned m = tile::acc_row(e, lane), row = qb * BQ + m / G, head = kvh * G + m % G;
+            if (row < a.rows)
+                records[record_offset(row, head, seg, heads, D) + 2U + (wave * kStepsPerWave + n) * 16U + r16] =
+                    acc[n][e];
+        }
     if (tid < kBlockM) {
         const unsigned row = qb * BQ + tid / G, head = kvh * G + tid % G;
         if (row < a.rows) {
@@ -284,18 +309,65 @@ __global__ __launch_bounds__(kThreads) void segment_kernel(dense::PreparedBf16Ar
     }
 }
 
-// Segment reduce: one program per (query row, head), one thread per value column.
+// Segment reduce of one (query row, head): one thread per value column.
 template <class Policy>
-__global__ __launch_bounds__(Policy::Shape::dim) void reduce_kernel(dense::PreparedBf16Args a,
-                                                                   const std::uint32_t* device_anchor,
-                                                                   const float* records) {
+__device__ __forceinline__ void reduce_body(const dense::PreparedBf16Args& a, unsigned anchor, unsigned row,
+                                            unsigned head, const float* records) {
     constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group;
-    const unsigned anchor = device_anchor ? *device_anchor : a.first_position;
-    const unsigned row = blockIdx.x, head = blockIdx.y, heads = a.kv_heads * G;
+    const unsigned heads = a.kv_heads * G;
     const Layout layout = segment_layout(anchor + a.rows, a.window);
     const dense::BlockSplitRecords rec{records + record_offset(row, head, 0U, heads, D), D + 2U, layout.active};
     a.output[(std::size_t{row} * heads + head) * D + threadIdx.x] =
         dense::merge_block_split_component<Exp2Math>(rec, threadIdx.x);
+}
+
+template <class Policy, bool RowWindow>
+__global__ __launch_bounds__(kThreads) void segment_kernel(dense::PreparedBf16Args a, const std::uint32_t* device_anchor,
+                                                          float* records) {
+    segment_body<Policy, RowWindow>(a, device_anchor ? *device_anchor : a.first_position, blockIdx.x, blockIdx.y,
+                                    blockIdx.z, records);
+}
+
+template <class Policy>
+__global__ __launch_bounds__(Policy::Shape::dim) void reduce_kernel(dense::PreparedBf16Args a,
+                                                                   const std::uint32_t* device_anchor,
+                                                                   const float* records) {
+    reduce_body<Policy>(a, device_anchor ? *device_anchor : a.first_position, blockIdx.x, blockIdx.y, records);
+}
+
+// Lanes: packed image row index = first_row + lane holds one block of `rows` query rows on its own cache; its
+// records sit at index * workspace_floats(rows, heads, dim). Grid x = lane * q-blocks + q-block (segments) and
+// lane * rows + row (reduce); the lane binding is the incumbent block launch's (dense::bind_prepared_block).
+template <class Policy, bool Indirect>
+__device__ __forceinline__ dense::PreparedBf16Args bind_lane(const dense::PreparedBf16Args& image,
+    const attn::lanes::LaneBlock& block, unsigned lane, const attn::lanes::DeviceLaneCaches& caches,
+    const attn::lanes::DeviceLanePositions& positions) {
+    const unsigned index = block.first_row + lane;
+    auto a = dense::bind_prepared_block<Policy>(image, index, Indirect ? caches.resolve(index) : block.lane[lane]);
+    a.first_position = positions.resolve(index, a.first_position);
+    return a;
+}
+
+template <class Policy, bool RowWindow, bool Indirect>
+__global__ __launch_bounds__(kThreads) void segment_lanes_kernel(dense::PreparedBf16Args image,
+    attn::lanes::LaneBlock block, unsigned qblocks, attn::lanes::DeviceLanePositions positions,
+    attn::lanes::DeviceLaneCaches caches, float* records) {
+    constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group;
+    const unsigned lane = blockIdx.x / qblocks, index = block.first_row + lane;
+    const auto a = bind_lane<Policy, Indirect>(image, block, lane, caches, positions);
+    segment_body<Policy, RowWindow>(a, a.first_position, blockIdx.x % qblocks, blockIdx.y, blockIdx.z,
+                                    records + index * workspace_floats(image.rows, image.kv_heads * G, D));
+}
+
+template <class Policy, bool Indirect>
+__global__ __launch_bounds__(Policy::Shape::dim) void reduce_lanes_kernel(dense::PreparedBf16Args image,
+    attn::lanes::LaneBlock block, attn::lanes::DeviceLanePositions positions, attn::lanes::DeviceLaneCaches caches,
+    const float* records) {
+    constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group;
+    const unsigned lane = blockIdx.x / image.rows, index = block.first_row + lane;
+    const auto a = bind_lane<Policy, Indirect>(image, block, lane, caches, positions);
+    reduce_body<Policy>(a, a.first_position, blockIdx.x % image.rows, blockIdx.y,
+                        records + index * workspace_floats(image.rows, image.kv_heads * G, D));
 }
 
 // The caller enqueues the ring stores for anchor .. anchor + rows first. device_anchor (graph replay) supplies the
@@ -315,6 +387,39 @@ hipError_t launch(const dense::PreparedBf16Args& args, const std::uint32_t* devi
     hipLaunchKernelGGL((reduce_kernel<Policy>), dim3(args.rows, heads), dim3(D), 0, stream, args, device_anchor,
                        static_cast<const float*>(workspace.data()));
     return hipGetLastError();
+}
+
+// Blocks of several lanes (C > 1): the same bodies per lane. The caller enqueues every lane's K/V stores first.
+// workspace holds lanes.size() x workspace_floats(rows, heads, dim).
+template <class Policy, bool RowWindow>
+hipError_t launch_lanes(const dense::PreparedBf16Args& image, std::span<const attn::lanes::PreparedBf16Lane> lanes,
+                        std::span<float> workspace, hipStream_t stream, attn::lanes::DeviceLanePositions positions = {},
+                        attn::lanes::DeviceLaneCaches caches = {}) {
+    constexpr unsigned D = Policy::Shape::dim, G = Policy::Shape::group;
+    const unsigned heads = image.kv_heads * G;
+    if (lanes.empty() || !image.queries || !image.output || !admits(image.rows, image.window, G) ||
+        workspace.size() / workspace_floats(image.rows, heads, D) < lanes.size())
+        return hipErrorInvalidValue;
+    for (unsigned i = 0; i < lanes.size(); ++i)
+        if (!Policy::valid(dense::bind_prepared_block<Policy>(image, i, lanes[i]))) return hipErrorInvalidValue;
+    const unsigned qblocks = query_blocks(image.rows, G);
+    for (unsigned i = 0; i < attn::lanes::launch_count(lanes.size()); ++i) {
+        const auto block = attn::lanes::make_block(lanes, i);
+        const dim3 grid(qblocks * block.count, image.kv_heads, kSegments), reduce(image.rows * block.count, heads);
+        if (caches.directory) {
+            hipLaunchKernelGGL((segment_lanes_kernel<Policy, RowWindow, true>), grid, dim3(kThreads), 0, stream, image,
+                               block, qblocks, positions, caches, workspace.data());
+            hipLaunchKernelGGL((reduce_lanes_kernel<Policy, true>), reduce, dim3(D), 0, stream, image, block,
+                               positions, caches, static_cast<const float*>(workspace.data()));
+        } else {
+            hipLaunchKernelGGL((segment_lanes_kernel<Policy, RowWindow, false>), grid, dim3(kThreads), 0, stream,
+                               image, block, qblocks, positions, caches, workspace.data());
+            hipLaunchKernelGGL((reduce_lanes_kernel<Policy, false>), reduce, dim3(D), 0, stream, image, block,
+                               positions, caches, static_cast<const float*>(workspace.data()));
+        }
+        if (const auto status = hipGetLastError(); status != hipSuccess) return status;
+    }
+    return hipSuccess;
 }
 #endif
 

@@ -38,6 +38,7 @@
 #include "strix/attn/cache_rows.hpp"
 #include "strix/attn/prepared_lanes.hpp"
 #include "strix/profile/all_on_tier.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/serve/device_side_stream.hpp"
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
@@ -425,7 +426,7 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     std::span<const attn::lanes::PreparedBf16Lane> lanes, const float* q, const float* k, const float* v,
     float* output, const std::uint16_t* zeros, unsigned* failure, gpu::Stream stream,
     attn::lanes::DeviceLanePositions positions = {}, attn::lanes::DeviceLaneCaches caches = {},
-    const LaneInput* inputs = nullptr) {
+    const LaneInput* inputs = nullptr, std::span<float> window_workspace = {}) {
     const auto launches = attn::lanes::launch_count(lanes.size());
     const unsigned width = kv_heads * kHeadDim;
 #if defined(__HIPCC__)
@@ -449,6 +450,20 @@ inline void attend_blocks(unsigned heads, unsigned kv_heads, unsigned window, bo
     namespace dense = attn_core::dense;
     const dense::PreparedBf16Args image{q, output, nullptr, nullptr, zeros, failure, rows, kv_heads,
         0U, window, 0U, true, {}, {}, 0U};
+        0U, window, 0U, true, {}, {}};
+    // TURBO STRIX_DRAFT_SPLITKV_WINDOW: split-KV window attention per lane (attn_core/split_kv_window_decode.hpp).
+    namespace skw = attn_core::split_kv_window;
+    if (!window_workspace.empty() && skw::admits(rows, window, kGroup)) {
+        const auto status = row_window
+            ? skw::launch_lanes<HipAttentionPolicy<true>, true>(image, lanes, window_workspace, stream, positions, caches)
+            : skw::launch_lanes<HipAttentionPolicy<false>, false>(image, lanes, window_workspace, stream, positions,
+                                                                  caches);
+        check(status, "attend DFlash split-KV window block lanes");
+        check(attn_core::enqueue_validate_prepared_finite(
+            {q, k, v, nullptr, nullptr, output, 0U, rows * static_cast<unsigned>(lanes.size())},
+            kv_heads * kGroup, kv_heads, kHeadDim, 0U, failure, stream), "validate DFlash split-KV window lanes");
+        return;
+    }
     const auto status = row_window
         ? dense::launch_prepared_bf16_blocks<HipAttentionPolicy<true>>(image, lanes, stream, positions, caches)
         : dense::launch_prepared_bf16_blocks<HipAttentionPolicy<false>>(image, lanes, stream, positions, caches);
@@ -794,7 +809,7 @@ private:
           gate_(block_rows() * c_.intermediate), up_(gate_.span().size()),
           delta_(block_rows() * std::max(plan_.delta_width, 1U)), zero_(device_ops::kHeadDim), failure_(1U),
           split_workspace_(split_workspace_size(c_, split)),
-          window_workspace_(window_workspace_size(c_, tier)),
+          window_workspace_(window_workspace_size(c_, tier, block_rows())),
           wide_(std::size_t{plan_.context_chunk} * c_.tap_width()), fused_(std::size_t{plan_.context_chunk} * c_.hidden),
           ck_(std::size_t{plan_.context_chunk} * plan_.kv_width), cv_(ck_.span().size()),
           logits_(proposal_rows() * vocab_out_),
@@ -1834,18 +1849,22 @@ private:
         return rings;
     }
 
-    // TURBO only, default off: records of the 3D split-KV window attention (attn_core/split_kv_window_decode.hpp).
-    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier) {
+    // TURBO only, default off (shared drafter lever, strix/profile/drafter.hpp): records of the split-KV window
+    // attention (attn_core/split_kv_window_decode.hpp) for every block row of the solo and lane paths.
+    [[nodiscard]] static std::size_t window_workspace_size(const Config& c, profile::Name tier, std::size_t rows) {
+        const bool on = profile::drafter::split_kv_window(tier);  // refuses an explicit 1 outside TURBO
 #if defined(__HIPCC__)
         namespace skw = attn_core::split_kv_window;
-        if (!envcfg::flag("STRIX_DRAFT_SPLITKV_WINDOW", false, EnvFlagMatch::exact)) return 0U;
-        if (tier != profile::Name::turbo)
-            throw std::invalid_argument("STRIX_DRAFT_SPLITKV_WINDOW=1 requires the TURBO profile");
-        if (!skw::admits(c.block, c.window, device_ops::kGroup)) return 0U;
-        return skw::workspace_floats(c.block, c.heads, c.head_dim);
+        if (!on) return 0U;
+        if (!skw::admits(c.block, c.window, device_ops::kGroup))
+            throw std::invalid_argument("STRIX_DRAFT_SPLITKV_WINDOW=1: the drafter block (" + std::to_string(c.block) +
+                                        " rows, window " + std::to_string(c.window) +
+                                        ") is outside the split-KV window admission (1..16 rows, windowed)");
+        return skw::workspace_floats(c.block, c.heads, c.head_dim) * std::max<std::size_t>(rows / c.block, 1U);
 #else
+        (void)on;
         (void)c;
-        (void)tier;
+        (void)rows;
         return 0U;
 #endif
     }
@@ -2211,7 +2230,7 @@ private:
                 offsetof(device_ops::LaneInput, position)} : attn::lanes::DeviceLanePositions{};
             device_ops::attend_blocks(c_.heads, c_.kv_heads, plan_.attention_window(), plan_.row_window, c_.block,
                 attention_lanes_, q_.data(), k_.data(), v_.data(), att_.data(), zero_.data(), failure_.data(),
-                stream_, positions, replay_caches(l, inputs, indirect), inputs);
+                stream_, positions, replay_caches(l, inputs, indirect), inputs, window_workspace_.span());
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
                 const auto row = std::size_t{block} * c_.block;

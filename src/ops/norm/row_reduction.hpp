@@ -3,19 +3,36 @@
 // Device-only row reductions shared by the portable HIP/CUDA operators.
 namespace strix::ops::norm {
 
+// Block barrier policies of the LDS trees. BlockBarrier is __syncthreads (in WGP mode its fence also waits for every
+// outstanding global load). LdsBarrier orders LDS only (workgroup fence on the local address space): global loads issued
+// before it stay in flight, so a kernel can start a weight round trip and run an LDS reduction under it. Same tree, same
+// bits; only what the barrier waits for differs.
+struct BlockBarrier {
+    __device__ static void sync() { __syncthreads(); }
+};
+#if defined(__HIPCC__)
+struct LdsBarrier {
+    __device__ static void sync() {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+        __builtin_amdgcn_s_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+    }
+};
+#endif
+
 // The LDS halving tree of ReductionOrder::lane_strided_fma_lds_halving over one block of L lanes: s[l] = part, then
 // s[l] = s[l] + s[l + h] for h = L/2 .. 1 (a barrier after each level); every lane returns s[0].
-template <unsigned L>
+template <unsigned L, class Barrier = BlockBarrier>
 __device__ __forceinline__ float lds_halving_sum(float* s, float part) {
     const unsigned l = threadIdx.x;
     s[l] = part;
-    __syncthreads();
+    Barrier::sync();
     for (unsigned h = L / 2; h > 0; h >>= 1U) {
         if (l < h) s[l] = s[l] + s[l + h];
-        __syncthreads();
+        Barrier::sync();
     }
     const float r = s[0];
-    __syncthreads();
+    Barrier::sync();
     return r;
 }
 

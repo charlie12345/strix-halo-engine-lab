@@ -43,41 +43,77 @@ namespace strix::core::controller_block {
 
 namespace detail {
 
-// 1. The message row into message_row (LDS), from the banks (readout) or the given message rows. Ends synchronized.
+// The down blocks' prologue (readout, operand norms) synchronizes on LDS only (ops::norm::LdsBarrier): the down weights
+// are loaded before it and stay in flight under it (a __syncthreads would wait for them at the first barrier). Its
+// norms are BankNorm's with that barrier: the same tree, the same bits.
+struct PrologueNorm : residual_mix::detail::BankNorm {
+    template <unsigned L>
+    __device__ static float reduce(float* shared, float part) {
+        return ops::norm::lds_halving_sum<L, ops::norm::LdsBarrier>(shared, part);
+    }
+};
+using PrologueBarrier = ops::norm::LdsBarrier;
+
+// The row operands of a down block, loaded together before its down weights (load counters complete in issue order, so
+// a load issued after the weights would wait for them): the two banks and the learned query (readout form) or the given
+// message, and the raw row; element t + k * kThreads per thread.
 template <unsigned Regs>
-__device__ __forceinline__ void message_row_of(const Args& a, std::size_t offset, float* message_row, float* scratch_a,
-                                               float* scratch_b) {
+struct RowOperands {
+    float x0[Regs], x1[Regs], learned[Regs], raw[Regs];
+};
+
+template <unsigned Regs>
+__device__ __forceinline__ RowOperands<Regs> row_operands(const Args& a, std::size_t offset) {
+    const unsigned t = threadIdx.x;
+    RowOperands<Regs> r;
+    const float* const first = (a.bank0 != nullptr ? a.bank0 : a.message) + offset;
+#pragma unroll
+    for (unsigned k = 0; k < Regs; ++k) {
+        const unsigned i = t + k * kThreads;
+        r.x0[k] = first[i];
+        r.raw[k] = a.raw[offset + i];
+        r.x1[k] = 0.0F;
+        r.learned[k] = 0.0F;
+    }
+    if (a.bank0 != nullptr) {
+#pragma unroll
+        for (unsigned k = 0; k < Regs; ++k) {
+            r.x1[k] = a.bank1[offset + t + k * kThreads];
+            r.learned[k] = a.query[t + k * kThreads];
+        }
+    }
+    return r;
+}
+
+// 1. The message row into message_row (LDS), from the banks (readout) or the given message row, and the raw row into
+// raw_row (LDS, apart from message_row). Ends synchronized (LDS).
+template <unsigned Regs>
+__device__ __forceinline__ void message_row_of(const Args& a, const RowOperands<Regs>& r, float* message_row,
+                                               float* raw_row, float* scratch_a, float* scratch_b) {
     constexpr unsigned width = kThreads * Regs;
     const unsigned t = threadIdx.x;
+#pragma unroll
+    for (unsigned k = 0; k < Regs; ++k) raw_row[t + k * kThreads] = r.raw[k];
     if (a.bank0 != nullptr) {
-        const float* const bank0 = a.bank0 + offset;
-        const float* const bank1 = a.bank1 + offset;
-        float x0[Regs], x1[Regs], dot0 = 0.0F, dot1 = 0.0F;
+        float dot0 = 0.0F, dot1 = 0.0F;
 #pragma unroll
         for (unsigned k = 0; k < Regs; ++k) {
-            const unsigned i = t + k * kThreads;
-            x0[k] = bank0[i];
-            x1[k] = bank1[i];
-        }
-#pragma unroll
-        for (unsigned k = 0; k < Regs; ++k) {
-            const float learned = a.query[t + k * kThreads];
-            dot0 = fmaf(learned, x0[k], dot0);
-            dot1 = fmaf(learned, x1[k], dot1);
+            dot0 = fmaf(r.learned[k], r.x0[k], dot0);
+            dot1 = fmaf(r.learned[k], r.x1[k], dot1);
         }
         // Two lds_halving_sum<kThreads> trees side by side: s[l] = s[l] + s[l + h], h = 128 .. 1.
         scratch_a[t] = dot0;
         scratch_b[t] = dot1;
-        __syncthreads();
+        PrologueBarrier::sync();
         for (unsigned h = kThreads / 2U; h > 0U; h >>= 1U) {
             if (t < h) {
                 scratch_a[t] = scratch_a[t] + scratch_a[t + h];
                 scratch_b[t] = scratch_b[t] + scratch_b[t + h];
             }
-            __syncthreads();
+            PrologueBarrier::sync();
         }
         const float sum0 = scratch_a[0], sum1 = scratch_b[0];
-        __syncthreads();
+        PrologueBarrier::sync();
         const float score_scale = 1.0F / ::strix::attn::group_pool::sqrt_rn(static_cast<float>(width));
         float p0 = sum0 * score_scale, p1 = sum1 * score_scale;
         const float maximum = fmaxf(p0, p1);
@@ -91,16 +127,15 @@ __device__ __forceinline__ void message_row_of(const Args& a, std::size_t offset
 #pragma unroll
         for (unsigned k = 0; k < Regs; ++k) {
             float value = 0.0F;
-            value = fmaf(p0, x0[k], value);
-            value = fmaf(p1, x1[k], value);
+            value = fmaf(p0, r.x0[k], value);
+            value = fmaf(p1, r.x1[k], value);
             message_row[t + k * kThreads] = value;
         }
     } else {
-        const float* const message = a.message + offset;
 #pragma unroll
-        for (unsigned k = 0; k < Regs; ++k) message_row[t + k * kThreads] = message[t + k * kThreads];
+        for (unsigned k = 0; k < Regs; ++k) message_row[t + k * kThreads] = r.x0[k];
     }
-    __syncthreads();
+    PrologueBarrier::sync();
 }
 
 // 2. Operand norms (BF16-rounded FP32 rows) of the raw row and the message row into stage[0, 2 width). Ends synchronized.
@@ -108,30 +143,37 @@ template <unsigned Regs>
 __device__ __forceinline__ void operand_rows_of(const Args& a, const float* raw, const float* message_row, float* stage,
                                                 float* scratch_a) {
     constexpr unsigned width = kThreads * Regs;
-    using BankNorm = residual_mix::detail::BankNorm;
-    ops::norm::rmsnorm_row_regs<BankNorm, kThreads, false, Regs>(scratch_a, raw, nullptr, nullptr, nullptr, true, width,
+    ops::norm::rmsnorm_row_regs<PrologueNorm, kThreads, false, Regs>(scratch_a, raw, nullptr, nullptr, nullptr, true, width,
                                                                 a.operand_epsilon, stage, 0, ops::norm::NoStore{});
-    ops::norm::rmsnorm_row_regs<BankNorm, kThreads, false, Regs>(scratch_a, message_row, nullptr, nullptr, nullptr, true,
+    ops::norm::rmsnorm_row_regs<PrologueNorm, kThreads, false, Regs>(scratch_a, message_row, nullptr, nullptr, nullptr, true,
                                                                 width, a.operand_epsilon, stage + width, 0,
                                                                 ops::norm::NoStore{});
-    __syncthreads();
+    PrologueBarrier::sync();
 
 }
+
+// One latent's down weights of a lane: chunks c = lane, lane + 32, ... of its 2 * width row (loaded before the
+// prologue, which does not feed them).
+template <unsigned Inputs>
+struct DownWeights {
+    static_assert(Inputs % (16U * 32U) == 0U);
+    weight_decode::Chunk<weight_decode::Format::bf16> chunk[Inputs / (16U * 32U)];
+    __device__ __forceinline__ DownWeights(const std::uint8_t* row, unsigned lane) {
+#pragma unroll
+        for (unsigned j = 0; j < Inputs / (16U * 32U); ++j) chunk[j] = {row, (lane + 32U * j) * 16U};
+    }
+};
 
 // One latent's lane chain of the down projection: chunks c = lane, lane + 32, ... of the 2 * width operand, each chunk's
 // values in ascending order as acc = acc + w * x.
 template <unsigned Inputs>
-__device__ __forceinline__ float down_lane_chain(const std::uint8_t* row, const float* stage, unsigned lane) {
-    using Chunk = weight_decode::Chunk<weight_decode::Format::bf16>;
-    static_assert(Inputs % (16U * 32U) == 0U);
+__device__ __forceinline__ float down_lane_chain(const DownWeights<Inputs>& weights, const float* stage, unsigned lane) {
     float acc = 0.0F;
 #pragma unroll
     for (unsigned j = 0; j < Inputs / (16U * 32U); ++j) {
-        const unsigned c = lane + 32U * j;
-        const Chunk weights(row, c * 16U);
-        const float* const x = stage + c * 16U;
+        const float* const x = stage + (lane + 32U * j) * 16U;
 #pragma unroll
-        for (unsigned e = 0; e < 16U; ++e) acc = __fadd_rn(acc, __fmul_rn(weights.at(e), x[e]));
+        for (unsigned e = 0; e < 16U; ++e) acc = __fadd_rn(acc, __fmul_rn(weights.chunk[j].at(e), x[e]));
     }
     return acc;
 }
@@ -160,9 +202,10 @@ __device__ __forceinline__ void gate_pair_sums(const Args& a, unsigned n, unsign
 }
 
 // Launch 1 over (kDownBlocks, rows): the row's message and operand rows (recomputed by every block), then one
-// latent per wave.
+// latent per wave. `block` is the block's index among the row's down blocks; a non-null `publish` (one-launch form) is
+// counted once by the block after its latents are visible device-wide.
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
+__device__ __forceinline__ void controller_down_body(const Args& a, unsigned block, unsigned* publish) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned inputs = 2U * width;  // down K
     constexpr unsigned groups = kThreads / 32U;
@@ -170,32 +213,44 @@ __global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
 
     __shared__ float message_row[width];
     __shared__ float stage[2U * width];  // operand rows [raw | message]
+    // The raw row waits in the message half of stage: the raw norm reads it into registers before its tree and stores
+    // the first half; the message norm stores the second half after its own tree.
+    float* const raw_row = stage + width;
     __shared__ float scratch_a[kThreads], scratch_b[kThreads];
 
     const unsigned t = threadIdx.x, lane = t & 31U, wave = t >> 5U, row = blockIdx.y;
     const std::size_t offset = std::size_t{row} * width;
     const SplitRows out = split_rows(a);
+    const unsigned o = block * groups + wave;
+    // Row operands, then the down weights (in flight under the LDS-only prologue).
+    const RowOperands<Regs> operands = row_operands<Regs>(a, offset);
+    const DownWeights<inputs> weights(reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U, lane);
 
-    message_row_of<Regs>(a, offset, message_row, scratch_a, scratch_b);
-    if (blockIdx.x == 0U) {
+    message_row_of<Regs>(a, operands, message_row, raw_row, scratch_a, scratch_b);
+    if (block == 0U) {
         if (a.bank0 != nullptr) {
 #pragma unroll
             for (unsigned k = 0; k < Regs; ++k) out.message[offset + t + k * kThreads] = message_row[t + k * kThreads];
         }
         if (t == 0U) out.ticket[row] = 0U;
     }
-    operand_rows_of<Regs>(a, a.raw + offset, message_row, stage, scratch_a);
+    operand_rows_of<Regs>(a, raw_row, message_row, stage, scratch_a);
 
-    const unsigned o = blockIdx.x * groups + wave;
-    const auto* const weights = reinterpret_cast<const std::uint8_t*>(a.down) + std::size_t{o} * inputs * 2U;
     const float sum = dense_linear::wave_sum32(down_lane_chain<inputs>(weights, stage, lane));
     if (lane == 0U) out.latent[std::size_t{row} * kRank + o] = ::strix::attn::group_indexer::bf16_round(sum);
+    if (publish != nullptr) {
+        __threadfence();
+        __syncthreads();
+        if (t == 0U) atomicAdd(publish, 1U);
+    }
 }
 
 // Launch 2 over (width / kGateOutputs, rows): kGateOutputs gate pairs and their controller values per block;
-// the row's last block to take the ticket runs the final norm over the whole controller row.
+// the row's last block to take the ticket (the one that reads `last_ticket`) runs the final norm over the whole
+// controller row. `block` is the block's index among the row's gate blocks; `reset` returns the ticket to zero.
 template <unsigned Regs>
-__global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
+__device__ __forceinline__ void controller_gate_body(const Args& a, unsigned block, unsigned* ticket,
+                                                     unsigned last_ticket, bool reset) {
     constexpr unsigned width = kThreads * Regs;
     constexpr unsigned groups = kThreads / 32U;
     static_assert(kGateOutputs % (8U * groups) == 0U);
@@ -215,7 +270,7 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
     for (unsigned e = 0; e < 16U; ++e) lat[e] = out.latent[std::size_t{row} * kRank + 16U * member + e];
 #pragma unroll
     for (unsigned step = 0; step < kGateOutputs / (8U * groups); ++step) {
-        const unsigned n = blockIdx.x * kGateOutputs + step * 8U * groups + 8U * wave + group;
+        const unsigned n = block * kGateOutputs + step * 8U * groups + 8U * wave + group;
         float forget = 0.0F, gain = 0.0F;
         gate_pair_sums(a, n, member, lat, forget, gain);
         if (member == 0U) out.controlled[offset + n] = ::strix::core::controller_mix(raw[n], message[n], forget, gain);
@@ -224,7 +279,10 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
     // every block's.
     __threadfence();
     __syncthreads();
-    if (t == 0U) last = atomicAdd(out.ticket + row, 1U) == gridDim.x - 1U;
+    if (t == 0U) {
+        last = atomicAdd(ticket, 1U) == last_ticket;
+        if (last && reset) atomicExch(ticket, 0U);
+    }
     __syncthreads();
     if (!last) return;
     __threadfence();
@@ -233,7 +291,62 @@ __global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
         offset, ops::norm::NoStore{});
 }
 
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_down_kernel(Args a) {
+    controller_down_body<Regs>(a, blockIdx.x, nullptr);
+}
+
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_gate_kernel(Args a) {
+    controller_gate_body<Regs>(a, blockIdx.x, split_rows(a).ticket + blockIdx.y, gridDim.x - 1U, false);
+}
+
+// One-launch form (one row, blockIdx.z = stream; controller_block_plan.hpp one_launch_admits): blocks
+// [0, kDownBlocks) run the down body and count on the stream's counter, the rest wait for those kDownBlocks counts
+// (acquire), then run the gate body counting on the same word; the last returns it to zero. Same bodies, same bits.
+template <unsigned Regs>
+__global__ __launch_bounds__(kThreads) void controller_site_kernel(Streams s, unsigned* counters) {
+    const Args& a = s.args[blockIdx.z];
+    unsigned* const counter = counters + blockIdx.z;
+    if (blockIdx.x < kDownBlocks) {
+        controller_down_body<Regs>(a, blockIdx.x, counter);
+        return;
+    }
+    // The wait relies on in-order dispatch of the lower linear block indices (the down blocks of this z come first);
+    // the grid is tiny (3 x (kDown + width / kGate) blocks), so every block is co-resident on gfx1151. An aborted or
+    // faulted launch can leave a counter nonzero: the next site launch would then skip this wait (wrong bits, not a
+    // hang); a launch fault is already fatal through check().
+    // Bounded: a lost arrival traps (a reported launch fault) instead of hanging the kernel.
+    if (threadIdx.x == 0U)
+        for (unsigned spins = 0U;
+             __hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) < kDownBlocks; ++spins) {
+            if (spins == (1U << 26U)) __builtin_trap();
+            __builtin_amdgcn_s_sleep(1);
+        }
+    __syncthreads();
+    __threadfence();
+    const unsigned gates = a.width / kGateOutputs;
+    controller_gate_body<Regs>(a, blockIdx.x - kDownBlocks, counter, kDownBlocks + gates - 1U, true);
+}
+
 }  // namespace detail
+
+// The fused controllers of one row of s.count streams (a controller site) as one launch; each stream stores the values
+// of its own enqueue. `counters`: s.count device words, zero before the launch and zero after it.
+// hipErrorInvalidValue, nothing launched, where the streams are not admitted.
+inline hipError_t enqueue_site(const Streams& s, unsigned* counters, hipStream_t stream,
+                               unsigned row_limit = kMaxRows) {
+    if (!one_launch_admits(s, counters, row_limit)) return hipErrorInvalidValue;
+    const Args& a = s.args[0];
+    switch (row_regs(a.width)) {
+    case 9U:
+        detail::controller_site_kernel<9U><<<dim3(kDownBlocks + a.width / kGateOutputs, 1U, s.count), kThreads, 0,
+                                             stream>>>(s, counters);
+        break;
+    default: return hipErrorInvalidValue;
+    }
+    return hipGetLastError();
+}
 
 // The fused controller over a.rows rows (two launches). hipErrorInvalidValue, nothing launched, where the arguments are
 // not admitted.

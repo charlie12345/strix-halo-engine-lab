@@ -261,6 +261,17 @@ STRIX_GROUPED_ROWS_HD constexpr unsigned pretile_fp16_k16(unsigned step) {
     return 2U * (step % 2U) + step / 2U;
 }
 
+// FP16 bits of a normal E4M3 code (exponent field 1..15, not NaN): E4M3 has exponent bias 7 and FP16 bias 15, so the
+// code bits shifted into place (byte << 7) plus 8 in the FP16 exponent field (0x2000) are the exact FP16 value.
+// Subnormal codes and NaN take the decoded path. (A rebias of 7 halves every block scale.)
+STRIX_GROUPED_ROWS_HD constexpr std::uint16_t fp16_bits_of_normal_e4m3(unsigned byte) {
+    return static_cast<std::uint16_t>((byte << 7U) + 0x2000U);
+}
+static_assert(fp16_bits_of_normal_e4m3(0x38U) == 0x3C00U);  // 1.0
+static_assert(fp16_bits_of_normal_e4m3(0x08U) == 0x2400U);  // 2^-6, smallest normal
+static_assert(fp16_bits_of_normal_e4m3(0x7EU) == 0x5F00U);  // 448, largest finite
+static_assert(fp16_bits_of_normal_e4m3(0x4BU) == 0x4580U);  // 2^2 x 1.375 = 5.5
+
 struct Args {
     const TileRows* tiles{};
     unsigned count{};

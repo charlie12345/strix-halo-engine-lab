@@ -7,6 +7,7 @@
 #include "moe_core/grouped_rows.hpp"
 #include "core/microscaled_f16_staging.hpp"
 #include "moe_core/hip_microscaled_wmma.hpp"
+#include "moe_core/r1_tail.hpp"
 #endif
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_microscaled_rows.hpp"
@@ -141,6 +142,52 @@ struct ImageTileBinding {
         const TileRows rows = args.tiles[tile];
         return {base.shape, {args.image + (rows.output - args.image_from), rows.output, args.nan_seen, rows.output_row, 0U},
                 base.weights};
+    }
+};
+
+// The short-WMMA down (ImageTileBinding stores, unchanged) with grouped_rows::combine_image and, for one routed row, the
+// MoE post convolution + residual add (r1_tail::ConvResidualTail, the causal_conv decode node + add node) as the
+// epilogue of the last CTA to finish each output panel. A panel's columns are written only by its own CTAs (one per live
+// tile), so after the agent-scope arrival chain the last one reads every expert sum of its columns: combine_column runs
+// the combine node's expressions in plan order on the same image operands, and the tail continues from the stored value
+// in the thread that owns the channel (ConvResidualTail's contract). arrivals: one zeroed word per panel (the sparse
+// planner clears them). Weighted = false is combine_down_image<false> (FP16 pretile arithmetic, weights in gate-up).
+// STRIX_HIP_MOE_IMAGE_COMBINE ("0" off): EXACT, same stores as the separate combine / convolution / add nodes.
+inline bool image_combine_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_IMAGE_COMBINE", true, EnvFlagMatch::exact);
+    return enabled;
+}
+
+inline constexpr unsigned kDownTailTaps = 4U;
+using DownTail = r1_tail::ConvResidualTail<kDownTailTaps>;
+
+struct DownImageCombineArgs : DownImageArgs {
+    grouped_rows::CombineImageArgs combine{};
+    unsigned* arrivals{};
+    DownTail tail{};
+    bool has_tail = false;
+};
+
+template <packed::MatrixFormat Format, bool Weighted>
+struct ImageCombineBinding : ImageTileBinding<Format> {
+    using Args = DownImageCombineArgs;
+    static constexpr bool kPanelFinish = true;  // one CTA per (tile, panel): never the persistent short grid
+
+    template <unsigned Columns>
+    __device__ static __forceinline__ void finish(const Args& args) {
+        const unsigned panel = blockIdx.x % (args.outputs / Columns);
+        if (!core::hip_last_arrival(args.arrivals + panel, *args.tile_count)) return;
+        const unsigned column = panel * Columns + threadIdx.x;
+        using Operand = grouped_rows::detail::ImageOperand;
+        const auto state = Operand::begin(args.combine);
+        if (args.has_tail) {
+            const auto staged = args.tail.stage(0U, column);
+            const float moe = grouped_rows::detail::combine_column<Operand, Weighted>(args.combine, state, 0U, column);
+            args.tail.finish(staged, 0U, column, moe);
+            return;
+        }
+        for (unsigned row = 0U; row < args.combine.rows; ++row)
+            grouped_rows::detail::combine_column<Operand, Weighted>(args.combine, state, row, column);
     }
 };
 
@@ -483,6 +530,57 @@ inline hipError_t launch_image(const DownImageArgs& args, hipStream_t stream) {
                 ? alignof(std::uint32_t) : alignof(std::uint16_t)) != 0U)
         return hipErrorInvalidValue;
     return launch_tiles<ImageTileBinding<Format>>(args, stream);
+}
+
+// launch_image on the short schedule with the combine (and the one-row tail) as the per-panel epilogue
+// (ImageCombineBinding). Host checks: the short body with one 128-column CTA per panel, the combine geometry of the
+// incumbent combine_image, and the tail's own legality (r1_tail::admits) with its writes clear of every buffer the
+// down or the combine reads or writes (other CTAs still read those while a panel finishes).
+inline bool admits_image_combine(const DownImageCombineArgs& args) {
+    const auto& c = args.combine;
+    if (args.schedule != Schedule::short_wmma || !args.arrivals || !args.tile_count ||
+        args.outputs % core::microscaled_pretile::kWideColumns != 0U ||
+        register_wmma::kSparseWorkgroupWaves * register_wmma::kWaveThreads != core::microscaled_pretile::kWideColumns ||
+        !c.grouped || !c.exact || !c.nan_seen || !c.combine_rows || !c.output || c.top_k == 0U || c.rows == 0U ||
+        c.width != args.outputs || c.grouped_stride < args.outputs || c.output_stride < args.outputs ||
+        c.grouped != args.image || c.exact != args.image_from || c.nan_seen != args.nan_seen || c.failure != args.failure ||
+        (args.arithmetic != Arithmetic::pretile_fp16 && !c.assignment_weights) || c.rows > kSparseDecodeRows)
+        return false;
+    if (!args.has_tail) return true;
+    if (c.rows != 1U || !r1_tail::admits(args.tail, 1U, args.outputs)) return false;
+    const auto tail = r1_tail::footprint(args.tail, 1U, args.outputs);
+    const auto rows = std::size_t{c.rows} * c.top_k;
+    const r1_tail::Range used[] = {
+        r1_tail::range_of(c.grouped, r1_tail::strided_elements(static_cast<unsigned>(rows), c.grouped_stride, c.width),
+                          sizeof(std::uint16_t)),
+        r1_tail::range_of(c.exact, r1_tail::strided_elements(static_cast<unsigned>(rows), c.grouped_stride, c.width),
+                          sizeof(float)),
+        r1_tail::range_of(c.output, c.width, sizeof(float)),
+        r1_tail::range_of(c.combine_rows, rows, sizeof(std::uint32_t)),
+        r1_tail::range_of(c.assignment_weights, rows, sizeof(float)),
+        r1_tail::range_of(c.nan_seen, 1U, sizeof(unsigned)),
+        r1_tail::range_of(args.arrivals, args.outputs / core::microscaled_pretile::kWideColumns, sizeof(unsigned)),
+    };
+    for (const auto& w : tail.writes) {
+        if (!w.valid) return false;
+        for (const auto& u : used)
+            if (!u.valid || r1_tail::overlap(w, u)) return false;
+    }
+    // The tail reads (weights, residual) must not be a range the down or the combine writes.
+    for (const auto& r : tail.reads)
+        for (unsigned i = 0U; i < 3U; ++i)
+            if (!r.valid || r1_tail::overlap(r, used[i])) return false;
+    return true;
+}
+
+template <packed::MatrixFormat Format>
+inline hipError_t launch_image_combine(const DownImageCombineArgs& args, hipStream_t stream) {
+    static_assert(Format == packed::MatrixFormat::nvfp4 || Format == packed::MatrixFormat::mxfp8);
+    if (!fits(args) || !args.image_from || !args.image || !args.nan_seen ||
+        reinterpret_cast<std::uintptr_t>(args.image) % alignof(std::uint32_t) != 0U || !admits_image_combine(args))
+        return hipErrorInvalidValue;
+    if (args.arithmetic == Arithmetic::pretile_fp16) return launch_tiles<ImageCombineBinding<Format, false>>(args, stream);
+    return launch_tiles<ImageCombineBinding<Format, true>>(args, stream);
 }
 
 // The CSR bounds every live descriptor to one M16 panel and clears the

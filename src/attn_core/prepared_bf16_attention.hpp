@@ -306,14 +306,21 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         wmma = wmma.for_window(args.rows, visible);
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
+        // A one-row step the WMMA route does not admit keeps the incumbent flash (39.6 vs 42.5 us per sliding-window
+        // visit on the lane flash, gfx1151 trace 12-05) when that flash takes the lane's split count: a replay derives
+        // small_row_key_splits(position, 1, window) on the device; an eager step (host position, the serve decode
+        // outside a graph capture) must have been given exactly the lane's count, and only the row route (@6) takes
+        // that host-position form. Multi-row windows keep lanes.
+        if (!wmma.enabled && args.rows == 1U && (device_position || (wmma.row_schedule && splits == lane_splits)))
+            return std::nullopt;
         if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))
             return std::nullopt;
         PreparedSequenceLaneTable table{device_position, {}};
         if constexpr (DensePagedPieces<Policy>) table.pages = args.pages;
-        // A request can move between a singleton submission and a cohort.
-        // On this trial, both use packed flash below the same live crossover.
+        // Above the route's crossover a singleton and a cohort row both run the WMMA kernel; below it a singleton
+        // takes the incumbent flash and a cohort row the packed lane flash (TURBO/FAST only).
         const bool filter_short = wmma.enabled && (device_position ||
-            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window)));
+            (wmma.row_schedule && hip_decode_wmma_short(args.first_position, args.window, wmma.short_keys())));
         return launch_prepared_lane_attention<Policy>(args, table, args.rows, lane_splits, stream,
                                                       workspace.data(), lane_ws, wmma, filter_short);
     }
@@ -765,6 +772,9 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
     const dim3 grid(count, base.kv_heads, splits);
     constexpr bool can_pack = packed_decode::supported<Policy> &&
         requires(const Lanes& table) { table.continues_window(1U); };
+    // A policy with kPackedDecodeOnly never instantiates the flash_lanes fallback (it spills at its head dim): with
+    // packed decode off the launch is refused and the caller keeps its own route.
+    constexpr bool packed_only = can_pack && requires { requires Policy::kPackedDecodeOnly; };
     const bool packed = can_pack && packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
     bool used_wmma = false;
     auto status = hipSuccess;
@@ -778,7 +788,7 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
                     using ShortLanes = packed_decode::WmmaShortLanes<Lanes>;
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (packed_decode::flash<Policy, PreparedBf16Args, ShortLanes>),
                         grid, dim3(packed_decode::threads<Policy>), 0, stream,
-                        base, (ShortLanes{lanes, wmma.independent_rows}), count, workspace, lane_ws);
+                        base, (ShortLanes{lanes, wmma.independent_rows, wmma.short_keys()}), count, workspace, lane_ws);
                     status = hipGetLastError();
                 }
             }
@@ -789,8 +799,12 @@ hipError_t launch_prepared_lane_attention(PreparedBf16Args base, Lanes lanes, un
         }
     }
     if (!packed) {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
-                             0, stream, base, lanes, workspace, lane_ws);
+        if constexpr (packed_only) {
+            return hipErrorNotSupported;
+        } else {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_lanes<Policy, Lanes>), grid, dim3(Shape::threads),
+                                 0, stream, base, lanes, workspace, lane_ws);
+        }
     }
     if (!used_wmma) status = hipGetLastError();
     if constexpr (DensePagedPieces<Policy> && requires { Policy::kPairedPagedKv; }) {

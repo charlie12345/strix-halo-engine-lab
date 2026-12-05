@@ -16,6 +16,7 @@
 #include "strix/lowprec/grouped_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/profile/moe_prefill.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 
 #if !defined(__CUDACC__) || defined(__HIPCC__)
 #include "moe_core/grouped_microscaled.hpp"
@@ -413,6 +414,13 @@ struct Workspace {
     grouped_microscaled::Arithmetic arithmetic{};
     // Small-M plan-driven arena of the block-scaled decode / verify launch (empty: off; moe_core/expert_small_m.hpp).
     expert_small_m::Workspace small_m{};
+#if defined(__HIPCC__)
+    // Optional one-row MoE tail (post convolution + residual add) for the short-WMMA image route: where admitted, the
+    // down launch also runs the combine and this tail as its per-panel epilogue (grouped_microscaled::launch_image_combine)
+    // and *down_tail_done is set; otherwise it stays false and the caller runs its own convolution and add.
+    const grouped_microscaled::DownTail* down_tail{};
+    bool* down_tail_done{};
+#endif
 };
 
 struct WorkspaceElements {
@@ -621,9 +629,12 @@ inline PretileProgram bind_pretile_program(grouped_microscaled::Schedule schedul
         unsigned rows, weight::microscaled::MatrixFormat format, const Workspace& workspace,
         lowprec::GroupedDecodeCapability caps, bool prefill, bool has_projection_override) {
     using namespace grouped_microscaled;
-    if (caps.hip_fp16 && rows != 0U && (prefill || rows <= kPretileDecodeRows) &&
-        format == weight::microscaled::MatrixFormat::nvfp4) {
-        const auto candidate = pretile_schedule(rows, prefill);
+    // FP16 serves every height. A row's FP16 bits do not depend on the pass height (each schedule runs the same
+    // K16 chain), but FP16 and BF16 differ, so a height cliff made a row's bits depend on which rows shared its
+    // pass: a served verify pass is lanes x (1 + depth) plus admitted rows, which crosses 64 with request timing.
+    // Decode passes above kPretileDecodeRows take the prefill geometry, which pretile_tile_capacity provisions.
+    if (caps.hip_fp16 && rows != 0U && format == weight::microscaled::MatrixFormat::nvfp4) {
+        const auto candidate = pretile_schedule(rows, prefill || rows > kPretileDecodeRows);
         const char* reason = !register_wmma::sparse_device() ? "device has no pretile WMMA schedule" : nullptr;
         if (!reason && candidate == Schedule::short_wmma) reason = short_wmma_refusal<Config, Backend>(rows);
         if (!reason) reason = wide_wmma_refusal<Config, Backend>(rows, format, workspace, has_projection_override);
@@ -1042,6 +1053,7 @@ struct Visit {
     grouped_w4a4::Args mx_gate_up{}, mx_down{};
     bool token_image_ready = false;
     unsigned* down_arrivals{};
+    unsigned* image_arrivals{};  // Short-WMMA image down with the combine epilogue (one zeroed word per panel).
 };
 
 // Admit the whole visit before any submission. The resident path also does this before routing and planning.
@@ -1163,8 +1175,10 @@ inline typename Backend::Status enqueue_visit(
     const DevicePlan& plan, std::span<const float> input, std::span<float> output,
     Workspace workspace, const Visit& visit, typename Backend::Stream stream,
     [[maybe_unused]] const unsigned* offsets = nullptr) {
-    const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down, token_image_ready, down_arrivals] = visit;
+    const auto& [need, assignments, gate_up, down, mx_gate_up, mx_down, token_image_ready, down_arrivals,
+                 image_arrivals] = visit;
     (void)down_arrivals;
+    (void)image_arrivals;
     constexpr unsigned gate_width = 2U * Config::intermediate;
     [[maybe_unused]] const auto status_at = [&](const char* stage, typename Backend::Status status) {
         return block_scaled_status<Backend>(plan.block_scaled_decode, plan.physical_layer, plan.rows,
@@ -1367,12 +1381,33 @@ inline typename Backend::Status enqueue_visit(
                 imaged.image_from = workspace.fp32.data();
                 imaged.image = workspace.bf16.data();
                 imaged.nan_seen = workspace.nan_seen;
-                status = project_image<Config, Backend>(plan.physical_layer, imaged, stream);
-                if (status != Backend::success) return status;
                 const grouped_rows::CombineImageArgs combine{
                     workspace.bf16.data(), workspace.fp32.data(), workspace.nan_seen, Config::hidden,
                     plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows, Config::top_k, Config::hidden,
                     output.data(), Config::hidden, plan.failure};
+                // Combine (+ one-row tail) as the per-panel epilogue of the short down: same stores, two nodes fewer.
+                if (image_arrivals) {
+                    using enum weight::microscaled::MatrixFormat;
+                    grouped_microscaled::DownImageCombineArgs fused{};
+                    static_cast<grouped_microscaled::DownImageArgs&>(fused) = imaged;
+                    fused.combine = combine;
+                    fused.arrivals = image_arrivals;
+                    if (workspace.down_tail && plan.rows == 1U) {
+                        fused.tail = *workspace.down_tail;
+                        fused.has_tail = true;
+                    }
+                    if (!grouped_microscaled::admits_image_combine(fused) && fused.has_tail) fused.has_tail = false;
+                    if (grouped_microscaled::admits_image_combine(fused)) {
+                        const auto fmt = Config::format(plan.physical_layer);
+                        status = fmt == nvfp4 ? grouped_microscaled::launch_image_combine<nvfp4>(fused, stream)
+                                              : grouped_microscaled::launch_image_combine<mxfp8>(fused, stream);
+                        if (status == Backend::success && fused.has_tail && workspace.down_tail_done)
+                            *workspace.down_tail_done = true;
+                        return status;
+                    }
+                }
+                status = project_image<Config, Backend>(plan.physical_layer, imaged, stream);
+                if (status != Backend::success) return status;
                 if (gate_up.arithmetic == grouped_microscaled::Arithmetic::pretile_fp16)
                     return grouped_rows::combine_down_image<false>(combine, stream);
                 return Backend::combine_image(combine, stream);
@@ -1651,6 +1686,16 @@ inline typename Backend::Status enqueue_resident(
                     if (short_wmma) {
                         workspace.nan_seen = route.scratch.data();
                         args.sparse_nan_seen = workspace.nan_seen;
+                        // Panel arrivals of the combine epilogue after the nan word and the verdict word.
+                        const auto panels = Config::hidden / core::microscaled_pretile::kWideColumns;
+                        constexpr std::size_t first = device_grouped::kRegisterVerdictWord + 1U;
+                        if (activated && (format == nvfp4 || format == mxfp8) &&
+                            grouped_microscaled::image_combine_enabled() &&
+                            Config::hidden % core::microscaled_pretile::kWideColumns == 0U &&
+                            route.scratch.size() >= first + panels) {
+                            args.sparse_panels = panels;
+                            visit.image_arrivals = args.sparse_arrivals = route.scratch.data() + first;
+                        }
                     } else {
                         const auto panels = Config::hidden / grouped_microscaled::sparse_output_panel();
                         if (activated && grouped_microscaled::sparse_down_combine() && route.scratch.size() >= panels) {
@@ -1679,18 +1724,33 @@ inline typename Backend::Status enqueue_resident(
                      gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
                      down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
     }
-    auto status = select(logits, bias, route, rows, stream);
-    if (status != Backend::success) return status_at("expert routing", status);
-    status = [&] {
+    serve::step_family(serve::StepFamily::moe_route, stream);  // STRIX_STEP_FAMILY_TIMER (a static load when off)
+    // A route hook that can run the sparse plan as its own epilogue (select.sparse_plan, HIP) replaces the
+    // selection + materialize_sparse pair by one launch with the same stores; otherwise the two stages below.
+    std::optional<typename Backend::Status> routed_plan;
 #if defined(__HIPCC__)
-        if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
-            if (sparse_plan)
-                return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);
-        }
+    if constexpr (requires { select.sparse_plan(args, stream); }) {
+        if (sparse_plan) routed_plan = select.sparse_plan(args, stream);
+    }
 #endif
-        return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
-    }();
-    if (status != Backend::success) return status_at("CSR materialization", status);
+    if (routed_plan) {
+        if (*routed_plan != Backend::success) return status_at("expert routing + CSR materialization", *routed_plan);
+    } else {
+        auto status = select(logits, bias, route, rows, stream);
+        if (status != Backend::success) return status_at("expert routing", status);
+        serve::step_family(serve::StepFamily::moe_plan, stream);
+        status = [&] {
+#if defined(__HIPCC__)
+            if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
+                if (sparse_plan)
+                    return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);
+            }
+#endif
+            return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
+        }();
+        if (status != Backend::success) return status_at("CSR materialization", status);
+    }
+    serve::step_family(serve::StepFamily::moe_experts, stream);
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if (projection_override) {
             if (workspace.calibration) return Backend::invalid_value;

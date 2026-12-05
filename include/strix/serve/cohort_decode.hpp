@@ -379,11 +379,15 @@ public:
         std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
         std::span<const std::span<const std::uint32_t>> stops, std::span<std::uint32_t> keep,
         std::span<std::uint32_t> usable) {
+        resident_reply_waits().begin();
         verify_resident_greedy(groups, tokens, top, stops, keep, usable);
-        return {0U, true};
+        return {0U, true, resident_reply_waits().blocked()};
     }
     virtual void collect_resident_greedy(ResidentTicket& ticket) { ticket.collected = true; }
     [[nodiscard]] virtual bool lags_resident_greedy() const { return false; }
+    // True when the backend's attention plan or graph key reads the host context band of the round (the lagged
+    // commit gate then keeps a lag window inside one band, LagRoundView::plan_by_band).
+    [[nodiscard]] virtual bool plans_by_context_band() const { return false; }
     // A lagging backend (lags_resident_greedy) enqueues a round whose groups carry the host's last committed view: it
     // reads each lane's position and anchor token from its device-advanced state instead. After collect, two words per
     // group (position, anchor token) name what the device used; the cohort checks them against its committed lane at
@@ -1318,7 +1322,7 @@ private:
 
     CohortBackend& backend_;
     LaggedCommitGate lag_gate_{spec_lagged_commit_enabled()};
-    std::array<std::uint64_t, 7U> lag_blocks_{};
+    std::array<std::uint64_t, kLagBlockCount> lag_blocks_{};
     // Rounds enqueued under the lagged commit and not yet read (oldest first), each in its own reply slot. The spans
     // given to submit_resident_greedy point into the slot's storage, which lives until the round is committed.
     struct LaggedRound {
@@ -1337,6 +1341,9 @@ private:
     void flush_lagged_round(std::uint64_t external_queued);
     // Reads, decides and commits the oldest lagged round; a lane that ended since gets keep 0 (commit_or_abort).
     void finish_lagged_round();
+    // Finishes the lanes held in lag_ended_ (ended in a lagged round while a later round of theirs was in flight).
+    void finish_lagged_ended();
+    std::vector<Lane*> lag_ended_;
     // Appends a lane's emitted ids through max_tokens / stop and publishes them; true = the request ends here.
     // `before` = ids before the call, `published` = ids handed to the publisher.
     bool emit_ids(Lane& l, std::span<const std::uint32_t> emitted, std::size_t& before, std::size_t& published);

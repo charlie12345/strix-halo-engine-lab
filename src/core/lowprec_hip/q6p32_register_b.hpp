@@ -5,8 +5,8 @@
 // Mechanism: one CTA owns 64 output columns (four waves of 16 = four tiled panels) and up to 16/32/48 activation
 // rows. Activations go through LDS once per K64 stage (FP32 rows are rounded to BF16 while staging); the weights never
 // do. Lane half h reads the whole K32 block h of its column for the stage straight from the tiled image (16 B codes,
-// 8 B high bits, FP16 scale) and unpacks exact BF16 codes; every lane then reads block b's fragments and scale from
-// the half-b lane of its column (ds_bpermute). Weight words of the next two stages are in flight during the current
+// 8 B high bits, FP16 scale) and unpacks exact BF16 codes; the two halves then swap words and scale (v_permlanex16,
+// VALU, no LDS) so every lane holds both blocks. Weight words of the next two stages are in flight during the current
 // stage's WMMAs. Each K32 block is a two-WMMA chain from zero scaled by its group scale into the FP32 accumulator
 // (scale after accumulate; the format has one scale per 32 inputs). K is cut into shape-only logical slices: rows <= 16
 // run them on separate CTAs and the last CTA of a column tile to arrive sums them in ascending order (integer ticket);
@@ -37,20 +37,26 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices: a function of the shape only. The most slices (<= kMaxSlices = 6) that divide the K64 stages
-// and leave each slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 6.
-// Eight slices at K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
-inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U;
-[[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
-    const unsigned stages = inputs / kStageK;
+// Logical K slices of one tensor: a function of its shape (and the device's compute-unit count) only, so a row's bits
+// never depend on the live height. The most slices (<= kMaxSlices) that divide the K64 stages, leave each slice
+// >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices <= units x kCtasPerUnit, where
+// units is hipDeviceAttributeMultiprocessorCount (20 on gfx1151: work-group processors). Measured on gfx1151 (quiet
+// turns w6portQ3/Q4, hot R1 kernel): q 3072 x 2304 at 6 slices (288 CTAs) 20-21 us, at 2 slices (96 CTAs) 18-19 us,
+// the reference kernel 18.2 us; kv 1024 x 2304 at 6 slices (96 CTAs) 8 us (reference 10.0).
+// On 20 units (120 CTAs): kv -> 6, q -> 2, wo 2304 x 3072 (36 tiles, 48 stages) -> 3.
+// The unit count is an input, so the bits are stable per device but differ between devices with another unit count
+// (TURBO lever): never compare W6 register-B receipts across such devices as bit-identical.
+inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kCtasPerUnit = 6U;
+[[nodiscard]] constexpr unsigned tensor_slices(unsigned outputs, unsigned inputs, unsigned compute_units) noexcept {
+    const unsigned stages = inputs / kStageK, tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
     for (unsigned slices = kMaxSlices; slices > 1U; --slices)
-        if (stages % slices == 0U && stages / slices >= kMinSliceStages) return slices;
+        if (stages % slices == 0U && stages / slices >= kMinSliceStages &&
+            std::size_t{tiles} * slices <= std::size_t{compute_units} * kCtasPerUnit)
+            return slices;
     return 1U;
 }
-// Physical slices (CTAs along K) of one launch: only split-height launches (rows <= 16) spread K over CTAs.
-[[nodiscard]] constexpr unsigned slices_for(unsigned rows, unsigned inputs) noexcept {
-    return rows > kSplitRows ? 1U : logical_slices(inputs);
-}
+static_assert(tensor_slices(1024U, 2304U, 20U) == 6U && tensor_slices(3072U, 2304U, 20U) == 2U &&
+              tensor_slices(2304U, 3072U, 20U) == 3U);
 
 struct Sink {
     float* data;
@@ -76,6 +82,7 @@ struct Job {
     const std::uint8_t* tiled;  // resident tiled Q6P32 image
     Sink sink;
     unsigned first_cta;         // first CTA of this job in the launch grid
+    unsigned slices;            // logical K slices of this tensor (tensor_slices)
     float* partials;            // [slice][rows][64 x launch CTAs], split launches only
     // One per 64-column tile; zero between launches (the last arriver resets it). Launches of one image must be
     // stream-ordered (one resident stream per image, as every resident projection here): two launches of the same
@@ -111,10 +118,9 @@ __device__ __forceinline__ void unit_codes(std::uint32_t low0, std::uint32_t low
     }
 }
 
-// Word of lane `source_lane` (byte address source_lane * 4): one ds_bpermute, no per-lane select afterwards.
-__device__ __forceinline__ std::uint32_t from_lane(unsigned source_byte, std::uint32_t word) {
-    return static_cast<std::uint32_t>(
-        __builtin_amdgcn_ds_bpermute(static_cast<int>(source_byte), static_cast<int>(word)));
+// Word of the same column in the other lane half (lane xor 16): one v_permlanex16 (VALU, no LDS queue entry).
+__device__ __forceinline__ std::uint32_t other_half(std::uint32_t word) {
+    return __builtin_amdgcn_permlanex16(word, word, 0x76543210U, 0xfedcba98U, false, false);
 }
 
 __device__ __forceinline__ Bf16x16 fragment(const std::uint32_t (&words)[8]) {
@@ -129,22 +135,37 @@ __device__ __forceinline__ Bf16x16 lds_fragment(const std::uint16_t* row) {
     return out;
 }
 
-// Eight activations of one row as BF16 words (FP32 rows rounded as the BF16 row copy rounds them).
-__device__ __forceinline__ uint4 stage_words(const std::uint16_t* row) { return *reinterpret_cast<const uint4*>(row); }
-__device__ __forceinline__ uint4 stage_words(const float* row) {
-    const float4 a = *reinterpret_cast<const float4*>(row), b = *reinterpret_cast<const float4*>(row + 4);
-    const auto pack = [](float lo, float hi) {
-        return std::uint32_t{attn::cache_rows::encode(lo)} | (std::uint32_t{attn::cache_rows::encode(hi)} << 16U);
-    };
-    return make_uint4(pack(a.x, a.y), pack(a.z, a.w), pack(b.x, b.y), pack(b.z, b.w));
+// Eight activations of one row, loaded raw (the load stays in flight) and packed as BF16 words when staged (FP32 rows
+// are rounded as the BF16 row copy rounds them).
+struct RawRow {
+    uint4 lo, hi;
+};
+__device__ __forceinline__ RawRow load_row(const std::uint16_t* row) {
+    return {*reinterpret_cast<const uint4*>(row), {}};
+}
+__device__ __forceinline__ RawRow load_row(const float* row) {
+    return {*reinterpret_cast<const uint4*>(row), *reinterpret_cast<const uint4*>(row + 4)};
+}
+template <class Activation>
+__device__ __forceinline__ uint4 stage_words(const RawRow& raw) {
+    if constexpr (sizeof(Activation) == sizeof(std::uint16_t)) {
+        return raw.lo;
+    } else {
+        const auto pack = [](std::uint32_t lo, std::uint32_t hi) {
+            return std::uint32_t{attn::cache_rows::encode(__builtin_bit_cast(float, lo))} |
+                   (std::uint32_t{attn::cache_rows::encode(__builtin_bit_cast(float, hi))} << 16U);
+        };
+        return make_uint4(pack(raw.lo.x, raw.lo.y), pack(raw.lo.z, raw.lo.w), pack(raw.hi.x, raw.hi.y),
+                          pack(raw.hi.z, raw.hi.w));
+    }
 }
 
 // All jobs read the same activation rows; grid x = concatenated 64-column CTAs of the jobs, z = physical slices.
-template <class Activation, unsigned RowTile, unsigned Slices>
+template <class Activation, unsigned RowTile, bool Split>
 __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__ x, Batch batch, unsigned rows,
                                                  unsigned inputs) {
     constexpr unsigned kFragments = RowTile / 16U, kPitch = kStageK + 8U;
-    static_assert(Slices == 1U || RowTile == kSplitRows);
+    static_assert(!Split || RowTile == kSplitRows);
     __shared__ std::uint16_t xs[RowTile][kPitch];
     __shared__ unsigned last_arriver;
     unsigned index = 0U;
@@ -156,9 +177,10 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     // Columns past the matrix read its last column (never stored); the tiled image covers whole 16-column panels.
     const unsigned source_column = column < job.sink.columns ? column : job.sink.columns - 1U;
     const unsigned row0 = blockIdx.y * RowTile;
-    const unsigned stages = inputs / kStageK, per_logical = stages / logical_slices(inputs);
-    const unsigned per_slice = stages / Slices;
-    const unsigned first = blockIdx.z * per_slice, last = first + per_slice;
+    const unsigned stages = inputs / kStageK, per_logical = stages / job.slices;
+    // Split: z = logical slice (jobs with fewer slices than the grid's z extent leave the extra CTAs at once).
+    if (Split && blockIdx.z >= job.slices) return;
+    const unsigned first = Split ? blockIdx.z * per_logical : 0U, last = Split ? first + per_logical : stages;
     const unsigned pitch = gridDim.x * kCtaColumns;  // partial row pitch (split launches)
     const unsigned slot = blockIdx.x * kCtaColumns + 16U * wave + c;
 
@@ -180,18 +202,26 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     fetch(first, q_next, h_next, d_next);
     if (first + 1U < last) fetch(first + 1U, q_after, h_after, d_after);
     const unsigned stage_row = tid / 8U, stage_col = (tid % 8U) * 8U;
+    // Activation words of the next stage are loaded one stage ahead (issued before the weight prefetch), so the stage
+    // barrier waits only for the LDS store, not for a global load issued right before it.
+    RawRow x_next[kFragments];
+    const auto load_x = [&](unsigned stage) {
+#pragma unroll
+        for (unsigned f = 0U; f < kFragments; ++f) {
+            const unsigned row = row0 + 16U * f + stage_row;
+            x_next[f] = row < rows ? load_row(x + std::size_t{row} * inputs + stage * kStageK + stage_col) : RawRow{};
+        }
+    };
+    load_x(first);
 
     // Outer loop: logical slices of this CTA's K range; inner loop: their K64 stages (no per-stage slice test).
     for (unsigned slice_end = first + per_logical; slice_end <= last; slice_end += per_logical) {
         for (unsigned stage = slice_end - per_logical; stage < slice_end; ++stage) {
 #pragma unroll
-            for (unsigned f = 0U; f < kFragments; ++f) {
-                const unsigned row = row0 + 16U * f + stage_row;
-                const uint4 v = row < rows ? stage_words(x + std::size_t{row} * inputs + stage * kStageK + stage_col)
-                                           : make_uint4(0U, 0U, 0U, 0U);
-                *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = v;
-            }
+            for (unsigned f = 0U; f < kFragments; ++f)
+                *reinterpret_cast<uint4*>(&xs[16U * f + stage_row][stage_col]) = stage_words<Activation>(x_next[f]);
             __syncthreads();
+            if (stage + 1U < last) load_x(stage + 1U);
             const uint4 q = q_next;
             const uint2 h = h_next;
             const std::uint32_t d_own = d_next;
@@ -199,24 +229,30 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             h_next = h_after;
             d_next = d_after;
             if (stage + 2U < last) fetch(stage + 2U, q_after, h_after, d_after);
-            // This half decodes its block (units 0 and 1). Block b's fragments are read from the lane of half b holding
-            // the same column (ds_bpermute from lane c + 16 b): every lane, own half included, takes the owner's words,
-            // so no per-lane select and no fragment re-assembly.
-            std::uint32_t own0[8], own1[8];
+            // This half decodes its block (units 0 and 1); the other half's block arrives by one lane-half exchange per
+            // word (v_permlanex16: VALU, so the 34 ds_bpermute per stage no longer queue on LDS issue). Block b's
+            // fragments: own words on half b, exchanged words on the other half (the same values as before).
+            std::uint32_t own0[8], own1[8], other0[8], other1[8];
             unit_codes(q.x, q.y, h.x, own0);
             unit_codes(q.z, q.w, h.y, own1);
 #pragma unroll
+            for (unsigned i = 0U; i < 8U; ++i) {
+                other0[i] = other_half(own0[i]);
+                other1[i] = other_half(own1[i]);
+            }
+            const std::uint32_t d_other = other_half(d_own);
+#pragma unroll
             for (unsigned block = 0U; block < 2U; ++block) {
-                const unsigned owner = 4U * (c + 16U * block);
+                const bool mine = half == block;
                 std::uint32_t words0[8], words1[8];
 #pragma unroll
                 for (unsigned i = 0U; i < 8U; ++i) {
-                    words0[i] = from_lane(owner, own0[i]);
-                    words1[i] = from_lane(owner, own1[i]);
+                    words0[i] = mine ? own0[i] : other0[i];
+                    words1[i] = mine ? own1[i] : other1[i];
                 }
                 const Bf16x16 w0 = fragment(words0), w1 = fragment(words1);
                 const auto d = static_cast<float>(
-                    __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(from_lane(owner, d_own))));
+                    __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(mine ? d_own : d_other)));
 #pragma unroll
                 for (unsigned f = 0U; f < kFragments; ++f) {
                     const std::uint16_t* xr = &xs[16U * f + c][32U * block];
@@ -230,7 +266,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             __syncthreads();
         }
         // End of a logical slice inside this CTA: fold it in ascending slice order (the split path's order).
-        if constexpr (Slices == 1U) {
+        if constexpr (!Split) {
             const bool lead = slice_end == per_logical;
 #pragma unroll
             for (unsigned f = 0U; f < kFragments; ++f) {
@@ -241,7 +277,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
         }
     }
     // acc[f][j] -> row row0 + 16 f + 2 j + half, this lane's column.
-    if constexpr (Slices == 1U) {
+    if constexpr (!Split) {
 #pragma unroll
         for (unsigned f = 0U; f < kFragments; ++f)
 #pragma unroll
@@ -260,7 +296,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
         __syncthreads();
         if (tid == 0U) {
             const unsigned seen = atomicAdd(&job.tickets[tile], 1U);
-            last_arriver = seen == Slices - 1U ? 1U : 0U;
+            last_arriver = seen == job.slices - 1U ? 1U : 0U;
             if (last_arriver != 0U) job.tickets[tile] = 0U;
         }
         __syncthreads();
@@ -272,8 +308,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             if (row >= rows) continue;
             const float* cell = job.partials + std::size_t{row} * pitch + slot;
             float sum = __builtin_nontemporal_load(cell);
-#pragma unroll
-            for (unsigned s = 1U; s < Slices; ++s)
+            for (unsigned s = 1U; s < job.slices; ++s)
                 sum += __builtin_nontemporal_load(cell + std::size_t{s} * rows * pitch);
             job.sink.store(row, column, sum);
         }
@@ -283,15 +318,18 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
 }  // namespace kernel
 
 // Per projection state of the lever: the tiled image it reads and its ticket counters (no weight copy).
-// Single-stream invariant: the tickets here and the partials of the Workspace are not shared safely between streams;
-// one Image (and its Binding) is run by one stream at a time.
 class Binding {
 public:
     [[nodiscard]] static std::unique_ptr<Binding> bind(const std::uint8_t* tiled, unsigned outputs, unsigned inputs,
                                                        gpu::Stream stream) {
         if (!tiled || outputs == 0U || inputs == 0U || inputs % kStageK != 0U) return {};
         const unsigned tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
-        auto binding = std::unique_ptr<Binding>(new Binding(tiled, outputs, inputs, tiles));
+        int device = 0, units = 0;
+        if (hipGetDevice(&device) != hipSuccess ||
+            hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess || units <= 0)
+            return {};
+        auto binding = std::unique_ptr<Binding>(new Binding(tiled, outputs, inputs, tiles,
+            tensor_slices(outputs, inputs, static_cast<unsigned>(units))));
         const std::vector<unsigned> zero(tiles, 0U);
         gpu::copy(binding->tickets_.data(), zero.data(), zero.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::synchronize(stream);
@@ -299,11 +337,19 @@ public:
     }
 
     [[nodiscard]] unsigned inputs() const noexcept { return inputs_; }
+    [[nodiscard]] unsigned slices() const noexcept { return slices_; }
+
+    // Grid z extent of a launch: the most slices of its tensors at split heights, 1 above them.
+    [[nodiscard]] static unsigned launch_slices(std::span<const Binding* const> bindings, unsigned rows) noexcept {
+        unsigned slices = 1U;
+        if (rows <= kSplitRows)
+            for (const auto* binding : bindings) slices = std::max(slices, binding->slices_);
+        return slices;
+    }
 
     // Split scratch of one launch over `bindings` at `rows` (pitch = all CTAs of the launch).
     [[nodiscard]] static std::size_t partial_floats(std::span<const Binding* const> bindings, unsigned rows) noexcept {
-        if (bindings.empty()) return 0U;
-        const unsigned slices = slices_for(rows, bindings.front()->inputs_);
+        const unsigned slices = launch_slices(bindings, rows);
         if (slices == 1U) return 0U;
         unsigned tiles = 0U;
         for (const auto* binding : bindings) tiles += binding->tiles_;
@@ -335,37 +381,29 @@ public:
             const auto& binding = *bindings[i];
             if (binding.inputs_ != inputs) return hipErrorInvalidValue;
             batch.jobs[i] = {binding.tiled_, {outputs[i], pitches[i], binding.outputs_, epilogue, softcap}, ctas,
-                             partials, binding.tickets_.data()};
+                             binding.slices_, partials, binding.tickets_.data()};
             ctas += binding.tiles_;
         }
         batch.count = static_cast<unsigned>(bindings.size());
-        const auto run = [&]<unsigned RowTile, unsigned Slices>() {
-            const dim3 grid(ctas, (rows + RowTile - 1U) / RowTile, Slices);
-            hipLaunchKernelGGL((kernel::project<Activation, RowTile, Slices>), grid, dim3(128), 0, stream, x, batch,
+        const unsigned slices = launch_slices(bindings, rows);
+        const auto run = [&]<unsigned RowTile, bool Split>() {
+            const dim3 grid(ctas, (rows + RowTile - 1U) / RowTile, Split ? slices : 1U);
+            hipLaunchKernelGGL((kernel::project<Activation, RowTile, Split>), grid, dim3(128), 0, stream, x, batch,
                                rows, inputs);
             return hipGetLastError();
         };
-        const unsigned s = slices_for(rows, inputs);
-        switch (s) {
-            case 6U: return run.template operator()<kSplitRows, 6U>();
-            case 5U: return run.template operator()<kSplitRows, 5U>();
-            case 4U: return run.template operator()<kSplitRows, 4U>();
-            case 3U: return run.template operator()<kSplitRows, 3U>();
-            case 2U: return run.template operator()<kSplitRows, 2U>();
-            default: break;
-        }
-        static_assert(kMaxSlices == 6U, "one split instantiation per slice count");
-        if (rows <= 16U) return run.template operator()<16U, 1U>();
-        if (rows <= 32U || rows > 48U) return run.template operator()<32U, 1U>();
-        return run.template operator()<48U, 1U>();
+        if (slices > 1U) return run.template operator()<kSplitRows, true>();
+        if (rows <= 16U) return run.template operator()<16U, false>();
+        if (rows <= 32U || rows > 48U) return run.template operator()<32U, false>();
+        return run.template operator()<48U, false>();
     }
 
 private:
-    Binding(const std::uint8_t* tiled, unsigned outputs, unsigned inputs, unsigned tiles)
-        : tiled_(tiled), outputs_(outputs), inputs_(inputs), tiles_(tiles), tickets_(tiles) {}
+    Binding(const std::uint8_t* tiled, unsigned outputs, unsigned inputs, unsigned tiles, unsigned slices)
+        : tiled_(tiled), outputs_(outputs), inputs_(inputs), tiles_(tiles), slices_(slices), tickets_(tiles) {}
 
     const std::uint8_t* tiled_;
-    unsigned outputs_, inputs_, tiles_;
+    unsigned outputs_, inputs_, tiles_, slices_;
     gpu::Buffer<unsigned> tickets_;
 };
 

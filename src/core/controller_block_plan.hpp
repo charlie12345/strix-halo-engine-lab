@@ -130,4 +130,58 @@ inline bool admits(const Args& a, unsigned row_limit = kMaxRows) noexcept {
     return true;
 }
 
+// Controllers of one visit that share their row count (the q / k / v layer inputs): one launch, the stream in the grid's
+// z dimension. Each stream keeps its own Args (weights, rows, scratch), so its stored values are those of its own
+// two-launch form; the streams run concurrently, so what one writes is apart from everything another touches.
+inline constexpr unsigned kMaxStreams = 3U;
+struct Streams {
+    Args args[kMaxStreams];
+    unsigned count;
+};
+
+inline bool streams_admit(const Streams& s, unsigned row_limit = kMaxRows) noexcept {
+    if (s.count == 0U || s.count > kMaxStreams) return false;
+    for (unsigned i = 0; i < s.count; ++i)
+        if (!admits(s.args[i], row_limit) || s.args[i].rows != s.args[0].rows || s.args[i].width != s.args[0].width)
+            return false;
+    const std::size_t rows_bytes = std::size_t{s.args[0].rows} * s.args[0].width * sizeof(float);
+    const std::size_t scratch_bytes = scratch_elements_for(s.args[0].rows, s.args[0].width) * sizeof(float);
+    for (unsigned i = 0; i < s.count; ++i)
+        for (unsigned j = 0; j < s.count; ++j) {
+            if (i == j) continue;
+            const Args& a = s.args[i];
+            const Args& b = s.args[j];
+            const float* const reads[] = {b.raw, b.bank0, b.bank1, b.message, b.output};
+            for (const float* p : reads)
+                if (p && (detail::overlaps(a.output, rows_bytes, p, rows_bytes) ||
+                          detail::overlaps(a.scratch, scratch_bytes, p, rows_bytes)))
+                    return false;
+            if (detail::overlaps(a.output, rows_bytes, b.scratch, scratch_bytes) ||
+                detail::overlaps(a.scratch, scratch_bytes, b.scratch, scratch_bytes))
+                return false;
+        }
+    return true;
+}
+
+// One-launch form of one row (a controller site): the down and gate blocks of every stream in one grid,
+// (kDownBlocks + width / kGateOutputs, 1, count). The down blocks of a stream count themselves on the stream's counter;
+// that stream's gate blocks wait for kDownBlocks, then count on, and the last one runs the final norm and returns the
+// counter to zero. Every wait is on blocks of a lower linear block index (dispatched first). `counters` holds count
+// device words that are zero before the launch (zero them once at allocation; every launch leaves them zero).
+inline bool one_launch_admits(const Streams& s, const unsigned* counters, unsigned row_limit = kMaxRows) noexcept {
+    if (!counters || reinterpret_cast<std::uintptr_t>(counters) % alignof(unsigned) != 0U) return false;
+    if (!streams_admit(s, row_limit) || s.args[0].rows != 1U) return false;
+    const std::size_t counter_bytes = std::size_t{s.count} * sizeof(unsigned);
+    const std::size_t row_bytes = std::size_t{s.args[0].width} * sizeof(float);
+    const std::size_t scratch_bytes = scratch_elements_for(1U, s.args[0].width) * sizeof(float);
+    for (unsigned i = 0; i < s.count; ++i) {
+        const Args& a = s.args[i];
+        const float* const rows[] = {a.raw, a.bank0, a.bank1, a.message, a.output};
+        for (const float* p : rows)
+            if (p && detail::overlaps(counters, counter_bytes, p, row_bytes)) return false;
+        if (detail::overlaps(counters, counter_bytes, a.scratch, scratch_bytes)) return false;
+    }
+    return true;
+}
+
 }  // namespace strix::core::controller_block

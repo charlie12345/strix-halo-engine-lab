@@ -28,6 +28,7 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_enumerator.hpp",
     "include/strix/device/intel_enumerator.hpp",
     "include/strix/device/runtime.hpp",
+    "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
     "include/strix/dist/gpu_direct.hpp",
@@ -82,6 +83,7 @@ NATIVE_HEADERS = {
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
     "src/attn_core/recurrent_gated_rms.hpp",
+    "src/attn_core/output_gate_hip.hpp",  # HIP body and launch of the shared sigmoid output gate.
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/prepared_gqa_residual_hip.hpp",  # HIP launch of the lane post convolution with the residual add.
     "src/attn_core/hip_decode_wmma.hpp",  # HIP WMMA decode / verify attention body and its launch.

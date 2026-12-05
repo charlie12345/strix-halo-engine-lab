@@ -137,8 +137,12 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
     if (explicit_w8a8 && (hip || !lossy || formats.head != int8_row))
         throw std::invalid_argument("the fixed W8A8 head requires CUDA INT8 weights under FAST or TURBO");
     if (explicit_w8a8 || selected(levers.head)) out.head = formats.head;
+    // CUDA all-rows INT8 head (W8A16 up to 16 rows, per-row W8A8 above): TURBO default; FAST opt-in until gate v2
+    // passes. STRIX_CUDA_TENSOR_HEAD_ALL_ROWS=0/1 wins. Under FAST it replaces the fixed A16 head with the row band.
+    const bool head_all_rows = !hip &&
+        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", tier.profile == Name::turbo, EnvFlagMatch::exact);
     if (out.head == int8_row)
-        out.head_activation = explicit_w8a8 ? fixed_int8 : cuda_fast ? fixed_bf16 : by_rows;
+        out.head_activation = explicit_w8a8 ? fixed_int8 : cuda_fast && !head_all_rows ? fixed_bf16 : by_rows;
     if (selected(levers.attention)) {
         out.qkvr = formats.qkvr;
         out.wo = formats.wo;
@@ -156,8 +160,9 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
         out.activation8 = false;
     }
     out.cuda_head_activation8 = !hip && out.head == int8_row && out.head_activation == by_rows;
-    out.cuda_head_all_rows = out.cuda_head_activation8 &&
-        envcfg::flag("STRIX_CUDA_TENSOR_HEAD_ALL_ROWS", false, EnvFlagMatch::exact);
+    // The row-banded INT8 head serves every row count (no FP32-reduction BF16 head above 32 rows, the wide verify
+    // passes of C8..C64 speculation).
+    out.cuda_head_all_rows = out.cuda_head_activation8 && head_all_rows;
     out.wide_bf16_head = selected(levers.wide_bf16_head) && !hip;
     // One read for the CLI and the server: the padded MMA head for narrow widths (pad columns are never picked).
     out.pad_narrow_head = lossy && !hip &&

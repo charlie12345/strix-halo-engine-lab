@@ -79,6 +79,9 @@ struct HipEngineOptions {
     std::uint32_t layer_end = 0;
     bool packed_paged_kv = true;  // independent of the single-session cache
     DecodeKv decode_kv = DecodeKv::exact;
+    // Full-attention decode on the shared prepared BF16 core (strix/qwen35/decode_attn_core.hpp: FAST / TURBO opt-in,
+    // STRIX_QWEN35_DECODE_ATTN_CORE through decode_attn_core::resolve). false (EXACT, the default): dense_decode.
+    bool decode_attn_core = false;
     std::optional<unsigned> kv_bf16_tail{};  // unset follows the recorded policy and its legacy environment override
     // Fully committed multi-slot prefill rows. Zero disables the independent group window.
     std::uint32_t slot_group_rows = 0;

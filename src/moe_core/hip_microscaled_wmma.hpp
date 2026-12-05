@@ -155,7 +155,7 @@ __device__ __forceinline__ core::microscaled_pretile::Nvfp4::Tile16 word_fragmen
 __device__ __forceinline__ gemm::Frag fp16_weight_fragment(const core::microscaled_pretile::Nvfp4::Tile16& tile) {
     const unsigned byte = tile.scale_code;
     const auto scale_bits = byte >= 8U && byte < 127U
-        ? static_cast<std::uint16_t>((byte << 7U) + 0x1C00U)
+        ? fp16_bits_of_normal_e4m3(byte)
         : ops::to_f16(core::microscaled_pretile::Nvfp4::decode_scale(tile.scale_code));
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
     const auto scale = __builtin_bit_cast(_Float16, scale_bits);
@@ -735,10 +735,18 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
     // Depth 2 assumes K is a positive multiple of the K64 stage (project_decode's clamped tail loads).
     if (depth == 2U && (args.inputs < kRegisterDecodeStageK || args.inputs % kRegisterDecodeStageK != 0U))
         return hipErrorInvalidValue;
+    // A per-panel finish counts one CTA per (tile, panel): launch_short never asks it for the persistent grid.
+    // Host side: a binding with a device finish declares kPanelFinish (a host requires-expression cannot see the call).
+    constexpr bool has_finish = requires { Binding::kPanelFinish; } ||
+                                requires { Binding::template finish<waves * kWaveThreads>(args); };
     if (width != 0U) {
-        if (depth == 2U)
-            return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
-        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
+        if constexpr (has_finish) {
+            return hipErrorInvalidValue;
+        } else {
+            if (depth == 2U)
+                return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 2U>(args, stream, width);
+            return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, true, 1U>(args, stream, width);
+        }
     }
     if (depth == 2U)
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);
@@ -762,7 +770,8 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
         const bool fp16 = args.arithmetic == Arithmetic::pretile_fp16;
         if (fp16 || args.nvfp4_pretile) {
             const auto config = short_persistent_config();
-            constexpr bool has_finish = requires { Binding::template finish<waves * kWaveThreads>(args); };
+            constexpr bool has_finish = requires { Binding::kPanelFinish; } ||
+                                        requires { Binding::template finish<waves * kWaveThreads>(args); };
             const unsigned width = has_finish || !config.persistent() ? 0U
                 : short_persistent::launch_width(panels * args.count,
                                                  hip::arch::detail::current_device_caps().compute_units,

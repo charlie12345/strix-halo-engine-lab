@@ -1,11 +1,13 @@
 #pragma once
 
 #include "core/pointwise.hpp"
+#include "core/residual_image_pool.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/exec/step_lanes.hpp"
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/device_decode_mailbox.hpp"
 #include "strix/session/step_replay.hpp"
+#include "strix/spec/draft_input_ring.hpp"
 
 #include <algorithm>
 #include <concepts>
@@ -47,6 +49,72 @@ struct GreedyWindowPicks {
     __device__ unsigned window_keep(unsigned lane) const { return keeps[lane]; }
     __device__ unsigned draft(unsigned lane, unsigned row) const { return drafts[std::size_t{lane} * stride + row]; }
 };
+
+// The window trait over the device greedy prefix of a mixed round: target picks by row (any row picks functor, e.g.
+// core::ResidentGreedy::DevicePicks), the prefix pass's lane row starts and keeps, and the drafter's next proposals
+// (`stride` per drafter lane; a pick with a failure or an out-of-vocabulary token ends the lane's chain). It feeds the
+// drafter's input ring (spec::WriteDraftRing, strix/spec/draft_input_ring.hpp).
+template <class RowPicks, class Draft>
+struct DraftWindowPicks {
+    RowPicks picks;
+    const std::uint32_t* starts;
+    const std::uint32_t* keeps;
+    const Draft* drafts;
+    unsigned stride;
+    unsigned vocabulary;
+
+    __device__ unsigned operator()(unsigned row) const { return picks(row); }
+    __device__ unsigned window_start(unsigned lane) const { return starts[lane]; }
+    __device__ unsigned window_keep(unsigned lane) const { return keeps[lane]; }
+    __device__ unsigned draft(unsigned lane, unsigned i) const {
+        if (i >= stride) return vocabulary;
+        const auto& pick = drafts[std::size_t{lane} * stride + i];
+        return pick.failure != 0U ? vocabulary : pick.token;
+    }
+};
+
+// Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT): pointwise over the lanes of the
+// planned N+1 window, each lane's table rows [starts[lane], starts[lane + 1]) take the ring's newest entry of
+// `slots[lane]` (bonus, then chained drafts) at positions spec::draft_ring_window_start(entry) + i, when the entry is
+// ready, its lease matches expected[lane] (spec::matches_round_draft) and its chain covers the window. A lane whose
+// starts are not monotone or leave the table (`capacity` rows), or that does not qualify, keeps its rows and sets
+// fallback[lane] = 1: the host runs it synchronously. fallback[] is written only for such lanes: the caller clears it
+// before the launch. Integration (other owner): the table-side call goes in the speculative graph's lagged prepare,
+// on the stream after spec::AdvanceDraftRingHead and before the target pass; the decoder's
+// lagged_round_inputs_from_ring is the host form of the same mapping.
+struct ApplyDraftRingRows {
+    exec::CohortTableRow* table;
+    const std::uint32_t* starts;  // lanes + 1
+    const std::uint32_t* slots;
+    const spec::RoundFrontier* expected;
+    spec::DraftRingView ring;
+    std::uint32_t* fallback;
+    unsigned lanes;
+    unsigned capacity;  // rows of `table`
+
+    __device__ void operator()(std::size_t index) const {
+        if (index >= lanes) return;
+        const auto lane = static_cast<unsigned>(index);
+        const auto start = starts[lane];
+        const auto end = starts[lane + 1U];
+        bool taken = false;
+        if (start <= end && end <= capacity) {
+            auto* window = table + start;
+            taken = spec::apply_draft_ring_window(ring, slots[lane], expected[lane], end - start,
+                [window](unsigned i, std::uint32_t token, std::uint32_t position) {
+                    window[i].token = token;
+                    window[i].position = position;
+                });
+        }
+        if (!taken) fallback[lane] = 1U;
+    }
+};
+
+// Launch of ApplyDraftRingRows over `lanes` lanes on `stream` (the integrator's call site, see above).
+inline void enqueue_draft_ring_rows(const ApplyDraftRingRows& apply, device::native::Stream stream) {
+    if (apply.lanes == 0U) return;
+    device::native::check(core::pointwise::elements(apply.lanes, apply, stream), "apply draft ring rows");
+}
 
 // The source is from the current target's picks. An invalid pick will
 // fail current-round validation; use a valid embedding address meanwhile.
@@ -138,6 +206,24 @@ struct SnapshotDecodePicks {
 
     __device__ void operator()(std::size_t row) const {
         destination[row] = picks(static_cast<unsigned>(row));
+    }
+};
+
+// The decode reply of one step as one launch (STRIX_SERVE_COPY_FOLD): element r < rows is the pick of row r, then the
+// status words, then the auxiliary word, at the reply offsets the two separate device copies wrote (same words).
+template <class Picks>
+struct SnapshotDecodeReply {
+    Picks picks;
+    std::uint32_t* destination;
+    const unsigned* status;
+    const unsigned* auxiliary;
+    std::size_t rows;
+    std::size_t status_words;
+
+    __device__ void operator()(std::size_t element) const {
+        if (element < rows) destination[element] = picks(static_cast<unsigned>(element));
+        else if (element < rows + status_words) destination[element] = status[element - rows];
+        else destination[element] = *auxiliary;
     }
 };
 
@@ -340,6 +426,13 @@ private:
     template <class Picks>
     static void snapshot(Stream stream, std::span<unsigned> tokens, Picks picks, unsigned* flags,
                          std::span<const unsigned> status, const unsigned* auxiliary) {
+        if (core::copy_fold_enabled() && flags == tokens.data() + tokens.size()) {
+            const std::size_t words = tokens.size() + status.size() + (auxiliary ? 1U : 0U);
+            device::native::check(core::pointwise::elements(words,
+                SnapshotDecodeReply<Picks>{picks, tokens.data(), status.data(), auxiliary, tokens.size(), status.size()},
+                stream), "snapshot decode reply");
+            return;
+        }
         device::native::check(core::pointwise::elements(tokens.size(),
             SnapshotDecodePicks<Picks>{picks, tokens.data()}, stream), "snapshot decode picks");
         if (!status.empty())

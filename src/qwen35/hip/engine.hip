@@ -3,6 +3,7 @@
 #include "../../attn_core/dense_decode_flash.hpp"
 #include "../../attn_core/cache_shadow.hpp"
 #include "../../attn_core/split_decode.hpp"
+#include "decode_attn_core_hip.hpp"
 #include "../../core/dense_linear.hpp"
 #include "../../core/hip_range_weight_loader.hpp"
 #include "../../core/hip_row_compaction.hpp"
@@ -629,6 +630,18 @@ void HipEngine::Impl::load(const std::string& path) {
         alloc0(&split_ws, attn_core::split_decode::scratch_floats<256, 6, kSplitTile>(kMaxRows, cfg.kv_heads,
                                                                                      opt.max_positions) * 4U);
         alloc0(&kv8_fail, 4U);
+    }
+    core_group = decode_attn_core::route_group(opt.decode_attn_core, D, cfg.heads, cfg.kv_heads, false);
+    if (core_group && !decode_attn_core::available()) core_group = 0;  // packed decode off: dense_decode kept
+    if (opt.decode_attn_core && !opt.quiet)
+        std::printf("%s: %s (head_dim %u, %u / %u heads)\n", decode_attn_core::kIdentity,
+                    core_group ? "on" : "not served (geometry or packed decode off), dense_decode kept", D, cfg.heads, cfg.kv_heads);
+    if (core_group) {
+        core_ws_floats = decode_attn_core::workspace_floats(cfg.heads);
+        alloc0(&core_ws, core_ws_floats * 4U);
+        alloc0(&core_fail, 4U);
+        alloc0(&core_zero, std::size_t(decode_attn_core::kDim) * 2U);
+        core_fill_cus = decode_attn_core::split_fill_cus();
     }
     if (!opt.quiet)
         std::printf("loaded %.2f GiB (layers %u, hidden %u, vocab %u, GDN layers %u)\n", double(loader.total()) / double(1ULL << 30),

@@ -1,6 +1,7 @@
 #include "strix/serve/resident_arithmetic.hpp"
 #include "inkling2_mini_serve.hpp"
 #include "inkling2_mini_drafters.hpp"
+#include "inkling2_mini_serve_preset.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "inkling2_mini_config.hpp"
 #include "inkling2_mini_schedule.hpp"
@@ -134,6 +135,11 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
     out.weight_options.tier.backend = resolved.backend;
+    // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
+    // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
+    out.weight_options.preset_gate = bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile,
+        out.dflash_off, no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr,
+        out.weight_options.tier.env, mini_serve_preset::export_preset_switch, &kv_request).preset_gate;
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
@@ -159,8 +165,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
         kMiniDecodeStepSettings, &std::cerr);
-    // STRIX_SERVE_PRESET=wide: the wide served configuration as one switch set (FAST or TURBO; explicit values win).
-    const bool serve_preset = bind_mini_serve_preset(requested_tier, out.weight_options.tier.env, &std::cerr);
+    // STRIX_SERVE_PRESET tier stage: wide binds here as one switch set (FAST or TURBO; explicit values win).
+    const bool serve_preset =
+        bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;
@@ -354,13 +361,13 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
-    // HIP FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard.
-    // CUDA keeps the price per width without a floor (mini_served_speculation_floor, RTX receipts 12-04).
-    config.speculation_floor = mini_served_speculation_floor(hip, windows, opt.tier);
-    // CUDA keeps the fixed cohort plan (one target row per lane above one lane): zero-flag FAST without it drafted at
-    // every width and lost C8 -25 % / C32 -33 % against the plan (RTX receipts 12-04, ids equal). HIP drafts at the
-    // floor at every width (its rows hold without the plan).
-    config.fixed_cohort_plan = !hip;
+    // FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard. CUDA
+    // binds the floor and drops the fixed cohort plan only with its wide verify implementation (graphed verify passes
+    // above the verify rows on the padded ladder + the tensor head at every row count): the 12-04 CUDA losses (floor
+    // C64 -53 %, no plan C32 -33 %) were eager wide verify passes and per-row-count captures, not the drafts.
+    const bool cuda_wide_verify = !hip && serve::wide_mixed_graphs_enabled();
+    config.speculation_floor = mini_served_speculation_floor(hip || cuda_wide_verify, windows, opt.tier);
+    config.fixed_cohort_plan = !hip && !cuda_wide_verify;
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;

@@ -7,11 +7,13 @@
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/profile/tensor_w6.hpp"
+#include "strix/profile/drafter.hpp"
 #include "strix/profile/switch_set.hpp"
 #include "strix/serve/serve_switches.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/serve/resident_head_policy.hpp"
+#include "strix/serve/resident_kv.hpp"
 #include "strix/serve/resident_kv_format.hpp"
 #include "strix/serve/resident_kv_regime.hpp"
 #include "strix/spec/block_draft_policy.hpp"
@@ -644,60 +646,112 @@ inline constexpr std::array<profile::Lever, 48> kMiniLevers{{
 
 // STRIX_SERVE_PRESET=wide (FAST or TURBO profile, default OFF): the wide served configuration as one switch set (shared
 // profile::switch_set; an explicit member value wins). Members: paged K/V (STRIX_INK_KV_PAGED=1; with pages and no --kv
-// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2), INT8 head, W8 attention, INT8 drafter, and the serve switches that
-// bind once the tree defines them (fixed served depth, wide mixed graphs, W4A4 MoE decode; strix/serve/serve_switches.hpp).
+// the K/V request is --kv nvfp4-recip, the reciprocal-scale paged16 writer kv-nvfp4-g16-paged16-mae-v2, where the
+// backend qualifies it; paged BF16 on CUDA until ticket i30-e3_kvgate qualifies paged quantised K/V), INT8 head,
+// W8 attention, INT8 drafter, and the serve switches that the tree defines (wide mixed graphs;
+// strix/serve/serve_switches.hpp, which also exports the bound serve switches to the process environment). The fixed
+// served depth (STRIX_SERVE_FIXED_DEPTH) is opt-in: it lost C8 throughput in the wide configuration. CUDA members below: tensor-core MoE at every width.
 // Absent members are listed in the receipt so a ticket sets them explicitly.
-inline constexpr std::array<profile::switch_set::Member, 7> kMiniServePresetMembers{{
+inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetMembers{{
     {"STRIX_INK_KV_PAGED", "1"},
     {"STRIX_INK_TENSOR_HEAD", "1"},
     {"STRIX_INK_TENSOR_ATTENTION", "1"},
     {"STRIX_INK_TENSOR_DRAFT", "1"},
-    {"STRIX_SERVE_FIXED_DEPTH", "1"},
     {"STRIX_SERVE_WIDE_MIXED_GRAPHS", "1"},
-    {"STRIX_INK_MOE_W4A4_DECODE", "1"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePreset{"STRIX_SERVE_PRESET", "wide", "serve-preset",
                                                            kMiniServePresetMembers};
 inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
-// TURBO members of the same set (bound only under --profile turbo): W6 register-B K64 decode projection.
-inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboMembers{{
-    {"STRIX_INK_W6_REGISTER_B", "1"},
+// TURBO members of the same set (bound only under --profile turbo; HIP only): W6 register-B K64 decode projection
+// on the tiled W6 attention images it requires. CUDA skips them (switch_set member backend).
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetTurboMembers{{
+    {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
+    {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};
+// TURBO members bound only on the HIP backend: the block drafter's split-KV window attention (shared drafter lever,
+// strix/profile/drafter.hpp; it refuses on any other drafter, so the CUDA preset never binds it).
+inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetTurboHipMembers{{
+    {profile::drafter::kSplitKvWindowEnv, "1", "hip"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_PRESET", "wide",
+                                                                   "serve-preset-turbo-hip",
+                                                                   kMiniServePresetTurboHipMembers};
+// CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
+// block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
+// waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4,
+// moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
+// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE.
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
+    {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1", "cuda"},
+    {"STRIX_MOE_EXPERT_GEMM", "w4a4", "cuda"},
+}};
+inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
+                                                               kMiniServePresetCudaMembers};
 
 // A member is present when it is a lever of this profile, the K/V paging switch (read by mini_kv_paged), or a serve
 // switch the tree defines (serve::kServeSwitches).
 [[nodiscard]] inline bool mini_serve_preset_member_present(std::string_view env) {
-    if (env == "STRIX_INK_KV_PAGED" || serve::serve_switch_defined(env)) return true;
+    if (env == "STRIX_INK_KV_PAGED" || env == profile::drafter::kSplitKvWindowEnv || serve::serve_switch_defined(env))
+        return true;
     for (const auto& lever : kMiniLevers)
         if (lever.env == env) return true;
     return false;
 }
 
-// The one binder the command line and the server call (CLI values = server values): STRIX_SERVE_PRESET=wide binds the
+// The wide sub-binder of the one STRIX_SERVE_PRESET dispatcher (bind_mini_serve_preset,
+// src/inkling2/inkling2_mini_serve_preset.hpp; the command line and the server call only the dispatcher, which sends
+// 'wide' here and 'turbo-wide' to the serve_preset table): STRIX_SERVE_PRESET=wide binds the
 // set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
 // Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
 // STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
-[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, profile::Lookup& env,
-                                                 std::ostream* receipt = nullptr) {
+[[nodiscard]] inline bool bind_mini_wide_preset(profile::Name requested_tier, std::string_view backend,
+                                                profile::Lookup& env, std::ostream* receipt = nullptr) {
+    const profile::Lookup given = env;  // before the set binds: members set here are explicit, not defaults
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
-    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt);
+    env = profile::switch_set::bind(std::move(env), kMiniServePreset, mini_serve_preset_member_present, receipt,
+                                    backend);
     if (on && requested_tier == profile::Name::turbo)
-        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present, receipt);
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurbo, mini_serve_preset_member_present,
+                                        receipt, backend);
+    if (on && requested_tier == profile::Name::turbo && backend == "hip")
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetTurboHip, mini_serve_preset_member_present,
+                                        receipt, backend);
+    if (on && backend == "cuda")
+        env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present,
+                                        receipt, backend);
+    // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
+    if (on)
+        (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },
+                                           [&given](const char* key) { return profile::environment(given, key) != nullptr; });
     return on;
 }
 
 // The set's K/V default follows the resolved paging: an unset --kv becomes nvfp4-recip on CUDA (plain nvfp4 on HIP,
-// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). An
-// explicit --kv always wins.
-inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
+// which has no reciprocal writer) only when K/V is paged (with STRIX_INK_KV_PAGED=0 the backend default stays). The
+// word is admitted by the same backend qualification the resident decoder applies at startup
+// (serve::resident_kv_backend_decline, strix/serve/resident_kv.hpp): a form that backend still declines (CUDA paged
+// quantised K/V, ticket i30-e3_kvgate, unless its probe switch is on) is replaced by the qualified paged BF16 K/V, so
+// the preset always starts. An explicit --kv always wins (and meets the decline as requested).
+inline constexpr std::string_view kMiniServePresetQualifiedKv = "bf16";
+[[nodiscard]] inline std::string_view mini_serve_preset_kv_word(std::string_view backend, profile::Name tier) {
+    const std::string_view word = backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4");
+    session::kv_precision::Request candidate;
+    session::kv_precision::set(candidate, word, "STRIX_SERVE_PRESET");
+    const bool cuda = backend == "cuda";
+    const auto form = mini_kv_form(resolve_mini_kv(tier, candidate, backend, true));
+    const bool probe = cuda && serve::cuda_paged_quantized_kv_probe();
+    return serve::resident_kv_backend_decline(form, true, cuda, probe) == serve::ResidentKvDecline::none
+               ? word : kMiniServePresetQualifiedKv;
+}
+
+inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend, profile::Name tier,
                                  session::kv_precision::Request& kv_request) {
     if (!on || !paged || kv_request.given()) return;
-    session::kv_precision::set(kv_request, backend == "cuda" ? kMiniServePresetKv : std::string_view("nvfp4"),
-                               "STRIX_SERVE_PRESET");
+    session::kv_precision::set(kv_request, mini_serve_preset_kv_word(backend, tier), "STRIX_SERVE_PRESET");
 }
 
 // Paging + K/V request of the command line and the server in one call: the set pages K/V by default, then its K/V
@@ -706,7 +760,7 @@ inline void mini_serve_preset_kv(bool on, bool paged, std::string_view backend,
                                                unsigned host_tail_rows, session::kv_precision::Request& kv_request,
                                                bool plan_default) {
     const bool paged = mini_kv_paged(backend, tier, host_tail_rows, kv_request, plan_default || preset);
-    mini_serve_preset_kv(preset, paged, backend, kv_request);
+    mini_serve_preset_kv(preset, paged, backend, tier, kv_request);
     return paged;
 }
 

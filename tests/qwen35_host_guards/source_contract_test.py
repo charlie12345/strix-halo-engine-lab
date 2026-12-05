@@ -17,7 +17,8 @@ assert destructor.index("hipStreamSynchronize") < destructor.index("hipFree")
 for member in ("codes", "deltas", "g", "u"):
     assert f"fr(wide.{member})" in destructor
 for line in impl.splitlines():
-    if "linear(" in line or "glu(" in line:
+    # Word boundary: only the dense linear()/glu() calls, not attend_core_linear() or attend_linear().
+    if re.search(r"\b(?:linear|glu)\(", line):
         assert line.rstrip().endswith(", stream, wide, iu4);")  # every dense call carries both engine-owned scratches
 
 cuda_root = root / "src/qwen35/cuda"

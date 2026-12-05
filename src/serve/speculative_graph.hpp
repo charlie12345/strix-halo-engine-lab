@@ -162,6 +162,11 @@ public:
         return true;
     }
 
+    // Device-side order: `stream` waits until this copy has read its source (no host block).
+    void enqueue_ready_wait(device::native::Stream stream) const { ready_.enqueue_wait(stream); }
+
+    [[nodiscard]] bool pending() const noexcept { return pending_; }
+
     void drain() noexcept {
         if (pending_) {
             try {

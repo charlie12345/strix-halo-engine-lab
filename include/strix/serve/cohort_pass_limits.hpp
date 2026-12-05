@@ -163,10 +163,15 @@ struct WideRoundInputs {
 
 // Convolution tapes of the served slots 1.. (slot 0 binds its own). The
 // incumbent tapes them under the verify rows lever or a wide verify limit.
-// On CUDA an admitted wide plan also stages every lane's history tape; its
-// slot tapes match slot 0's rows (one tape offset for every slot) and hold
-// one wide lane. HIP keeps the incumbent rule (slot bytes and multi-slot
-// window programs unchanged).
+// On CUDA every served slot tapes its window whenever slot 0 does, with slot
+// 0's rows (one tape offset for every slot; the mixed and wide programs read
+// each lane's tape through the slot directory). Without it a partial commit
+// on a slot other than 0 restores the checkpoint and replays the kept rows
+// serially on the host, one lane after another: at fixed depth almost every
+// lane is partial, so the round paid ~15 ms per lane (C8 x256, 392 replays,
+// 8.8 s of a 15 s run). The taped rebuild is the slot 0 contract (copies of
+// the recorded input rows), so the kept ids are unchanged. HIP keeps the
+// incumbent rule (slot bytes and multi-slot window programs unchanged).
 struct ServedSlotTapes {
     bool slot_windows = false;     // served verify windows are on
     bool model_tapes = false;      // the model binds served slot tapes
@@ -181,12 +186,21 @@ struct ServedSlotTapes {
 [[nodiscard]] constexpr bool served_slot_tapes(ServedSlotTapes in) noexcept {
     const bool incumbent = in.verify_rows || (in.wide_limit && in.slot0_rows != 0U);
     const bool wide = in.cuda && in.wide_plan && in.slot0_rows == in.slot_rows && in.slot_rows >= WideVerifyPlan::lane_rows;
-    return in.slot_windows && in.model_tapes && (incumbent || wide);
+    const bool cuda_windows = in.cuda && in.slot0_rows >= 2U && in.slot0_rows == in.slot_rows;
+    return in.slot_windows && in.model_tapes && (incumbent || wide || cuda_windows);
 }
 
 // HIP: an admitted wide plan alone binds no served slot tapes.
 static_assert(!served_slot_tapes({true, true, false, false, true, 8U, 8U, false}));
 static_assert(served_slot_tapes({true, true, false, false, true, 8U, 8U, true}));
+// CUDA: served windows tape every slot without the verify rows lever or a wide plan; HIP does not.
+static_assert(served_slot_tapes({true, true, false, false, false, 8U, 8U, true}));
+static_assert(!served_slot_tapes({true, true, false, false, false, 8U, 8U, false}));
+// No slot 0 tape, a row mismatch, served windows off or the model setting off: no slot tapes.
+static_assert(!served_slot_tapes({true, true, false, false, false, 0U, 8U, true}));
+static_assert(!served_slot_tapes({true, true, false, false, false, 8U, 16U, true}));
+static_assert(!served_slot_tapes({false, false, false, false, false, 8U, 8U, true}));
+static_assert(!served_slot_tapes({true, false, false, false, false, 8U, 8U, true}));
 
 // Candidate for wide packed serving. The slot reservation is independent of
 // the rows executed by one pass.

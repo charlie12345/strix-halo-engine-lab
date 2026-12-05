@@ -1,8 +1,10 @@
 #include "strix/serve/cohort_session.hpp"
 #include "strix/serve/cohort_host_timing.hpp"
 #include "strix/serve/step_budget.hpp"
+#include "strix/serve/step_family_timer.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/serve/job_sampling.hpp"
+#include "strix/serve/spec_lagged_commit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -92,6 +94,11 @@ struct CohortSession::HostTiming {
             const auto& r = rows[i];
             const auto ns = [](std::int64_t value) { return static_cast<long long>(value); };
             const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+            // STRIX_SPEC_LAGGED_COMMIT only: off, the line stays byte-identical to the one before the switch.
+            char spec[128] = "";
+            if (spec_lagged_commit_enabled())
+                std::snprintf(spec, sizeof spec, " spec_rounds=%u spec_fence_waits_per_round=%.3f", r.spec_rounds,
+                    r.spec_rounds ? static_cast<double>(r.spec_fence_waits) / static_cast<double>(r.spec_rounds) : 0.0);
             std::fprintf(stderr,
                 "strix-cohort-host/v1 step=%llu lanes=%zu rows=%zu score_lanes=%zu native_lanes=%zu "
                 "prompt_rows=%llu admitted=%zu finished=%u "
@@ -100,16 +107,14 @@ struct CohortSession::HostTiming {
                 "verify_end_ns=%lld decision_end_ns=%lld commit_end_ns=%lld output_start_ns=%lld "
                 "output_end_ns=%lld step_end_ns=%lld turn_end_ns=%lld readback_ns=%lld waits=%u mailbox_waits=%u "
                 "draft_jobs=%zu prepared=%u reused=%zu advance_allowed=%u published=%zu output_calls=%zu "
-                "passes=%u replays=%u captures=%u h2d_bytes=%llu d2h_bytes=%llu pipeline=%u "
-                "spec_rounds=%u spec_fence_waits_per_round=%.3f\n",
+                "passes=%u replays=%u captures=%u h2d_bytes=%llu d2h_bytes=%llu pipeline=%u%s\n",
                 count(r.step), r.lanes, r.rows, r.score_lanes, r.native_lanes, count(r.prompt_rows), r.admitted, r.finished,
                 ns(r.turn_start), ns(r.step_start), ns(r.admission_end), ns(r.proposal_start), ns(r.proposal_end),
                 ns(r.plan_end), ns(r.verify_start), ns(r.first_submit), ns(r.verify_end), ns(r.decision_end),
                 ns(r.commit_end), ns(r.output_start), ns(r.output_end), ns(r.step_end), ns(r.turn_end),
                 ns(r.readback_ns), r.waits, r.mailbox_waits, r.draft_jobs, unsigned{r.prepared}, r.reused,
                 unsigned{r.advance_allowed}, r.published, r.output_calls, r.passes, r.replays, r.captures, count(r.h2d_bytes), count(r.d2h_bytes),
-                unsigned{host_pipeline_enabled()}, r.spec_rounds,
-                r.spec_rounds ? static_cast<double>(r.spec_fence_waits) / static_cast<double>(r.spec_rounds) : 0.0);
+                unsigned{host_pipeline_enabled()}, spec);
         }
         if (dropped) std::fprintf(stderr, "strix-cohort-host/v1 dropped=%zu\n", dropped);
         used = dropped = 0;
@@ -470,6 +475,7 @@ void CohortSession::turn(SessionRuntime& owner) {
     if (ran_step) {
         if (owner_.scheduler_admin) apply_scheduler();
         const auto waiting = cycle_receipt_enabled() ? queue_.snapshot().queued : (queue_.has_queued_work() ? 1U : 0U);
+        step_family_round_begin();  // STRIX_STEP_FAMILY_TIMER (a static load when off)
         if (budget) {
             const StepBudget::Scope budget_scope(budget);
             cohort_.step(waiting, timing);
@@ -477,6 +483,7 @@ void CohortSession::turn(SessionRuntime& owner) {
         } else {
             cohort_.step(waiting, timing);
         }
+        step_family_round_end();
         if (timing) timing->step_end = CohortHostStep::now();
         if (owner_.scheduler_admin || owner_.scheduler_metrics) publish_scheduler();
     } else if (owner_.idle && owner.live() == 0 && !owner.reservation()) {

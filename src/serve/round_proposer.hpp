@@ -37,7 +37,8 @@ public:
     // dspark / dflash: the resolved sidecar file / block drafter directory (empty: not bound; at least one is set).
     RoundProposer(Decoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
-                         bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward)
+                         bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward,
+                         const profile::Lookup& draft_env = {})
         : decoder_(decoder), positions_(positions), resident_lanes_(lane_slots), admitted_(cohort_forward ? lane_slots : 0U),
           block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
           price_round_drafts_(serve::cohort_schedule_calibration_enabled(tier == profile::Name::standard) &&
@@ -52,7 +53,7 @@ public:
             ? plan.reserve(0U, lane_slots, WideVerifyPlan::lane_rows) / WideVerifyPlan::lane_rows : 0U;
         if (!dflash.empty())
             dflash_.emplace(DFlashTarget{decoder}, dflash, tier, typename Binding::BlockSplit{},
-                            mixed_dflash ? lane_slots : 1U, cohort_rows, wide_lanes);
+                            mixed_dflash ? lane_slots : 1U, cohort_rows, wide_lanes, draft_env);
         if (!dspark_ && !dflash_) throw std::invalid_argument("served lane binding: no drafter");
         const bool block_round = mixed_dflash_ && dflash_ && dflash_->batches_lane_drafts();
         if (block_round && wide_lanes != 0U)
@@ -358,6 +359,27 @@ public:
         }
     }
 
+    // Lagged round N+1 (STRIX_SPEC_LAGGED_COMMIT): the drafter's reconciled ring (host view) and device ring, and
+    // the lookahead seeded from the ring head. Without a DFlash ring (DSpark sidecar, switch off): nullopt / 0.
+    [[nodiscard]] std::optional<spec::DraftRingView> reconciled_draft_ring() const override {
+        if (resident_sidecar_ || !dflash_) return std::nullopt;
+        return dflash_->reconciled_draft_ring();
+    }
+    [[nodiscard]] std::optional<spec::DraftRingView> device_draft_ring() const {
+        if (resident_sidecar_ || !dflash_) return std::nullopt;
+        return dflash_->device_draft_ring();
+    }
+    [[nodiscard]] std::uint64_t prepare_from_draft_ring(std::span<const ::strix::session::SlotRows> windows,
+                                                        std::span<const std::uint32_t> starts, bool resident,
+                                                        unsigned wide_lanes = 0U) override {
+        if (!admitted_.empty() && (!wide_round_ || !resident)) return 0U;
+        if (resident_sidecar_ || !dflash_ || !block_round_available() || block_reply_pending_) return 0U;
+        if (!wide_round_ && !std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); }))
+            return 0U;
+        return dflash_->prepare_round_lookahead_from_ring(windows, starts, decoder_.cohort_draft_tap_rows(),
+                                                          resident, wide_lanes);
+    }
+
     [[nodiscard]] const char* drafters_name() const noexcept {
         return dspark_ && dflash_ ? "dspark+dflash2 (selector)" : dflash_ ? "dflash2" : "dspark";
     }
@@ -406,6 +428,11 @@ private:
     void observe_wide_reply(std::span<const unsigned> top, std::span<const unsigned> keep,
                             std::span<const unsigned> usable, std::span<const std::span<const unsigned>> stops) override {
         dflash_->observe_wide_reply(top, keep, usable, stops);
+    }
+    unsigned reconcile_resident_inputs(std::span<const unsigned> top, std::span<const unsigned> keep,
+                                       std::span<const unsigned> usable,
+                                       std::span<const std::span<const unsigned>> stops) override {
+        return resident_sidecar_ || !dflash_ ? 0U : dflash_->reconcile_resident_round_inputs(top, keep, usable, stops);
     }
     void finish_resident_inputs(std::span<const ::strix::session::SlotRows> windows,
                                 std::span<const std::uint32_t> usable, bool consumed) override {

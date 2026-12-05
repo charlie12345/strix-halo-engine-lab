@@ -1,0 +1,207 @@
+// STRIX_SERVE_PRESET binder (strix/profile/serve_preset.hpp) through the one Inkling entry point used by the command
+// line and the server (bind_mini_turbo_wide_preset, through the dispatcher): CLI = server parity, explicit switches win, every member on one
+// receipt line, refusal outside the preset backend or under another explicit tier, process-environment export.
+#include "inkling2/inkling2_mini_serve_preset.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+
+namespace mini = strix::inkling2;
+namespace prof = strix::profile;
+namespace sp = strix::profile::serve_preset;
+
+int g_failures = 0;
+void check(bool ok, const std::string& what) {
+    if (ok) return;
+    ++g_failures;
+    std::cerr << "FAIL: " << what << '\n';
+}
+
+struct FakeEnv {
+    std::map<std::string, std::string> values;
+    std::map<std::string, std::string> exported;
+    prof::Lookup lookup() {
+        return [this](const char* key) -> const char* {
+            const auto it = values.find(key);
+            return it == values.end() ? nullptr : it->second.c_str();
+        };
+    }
+    prof::Export put() {
+        return [this](const char* key, const char* value) {
+            exported[key] = value;
+            return true;
+        };
+    }
+};
+
+struct Outcome {
+    std::optional<prof::Name> tier;
+    std::string receipt;
+    std::map<std::string, std::string> exported;
+    bool active = false;
+};
+
+// The command line's call shape (apps/inkling2_mini_cli.hpp): explicit `--speculation off` and `--dflash off`.
+Outcome cli_shape(FakeEnv env, std::string_view backend, std::optional<prof::Name> tier, bool dflash_off,
+                  bool speculation_off) {
+    std::ostringstream log;
+    auto lookup = env.lookup();
+    const auto binding = mini::bind_mini_turbo_wide_preset(backend, tier, dflash_off, speculation_off, &log, lookup,
+                                                           env.put());
+    return {tier, log.str(), env.exported, binding.active()};
+}
+
+// The server's call shape (src/inkling2/inkling2_mini_serve.cpp): --no-mtp or --speculation off, --dflash off.
+Outcome server_shape(FakeEnv env, std::string_view backend, std::optional<prof::Name> tier, bool dflash_off,
+                     bool no_mtp, std::optional<bool> explicit_speculation) {
+    std::ostringstream log;
+    auto lookup = env.lookup();
+    const auto binding = mini::bind_mini_turbo_wide_preset(backend, tier, dflash_off,
+        no_mtp || explicit_speculation == std::optional<bool>(false), &log, lookup, env.put());
+    return {tier, log.str(), env.exported, binding.active()};
+}
+
+bool throws(const std::function<void()>& run, std::string_view needle) {
+    try {
+        run();
+    } catch (const std::invalid_argument& error) {
+        return std::string_view(error.what()).find(needle) != std::string_view::npos;
+    }
+    return false;
+}
+
+}  // namespace
+
+int main() {
+    const auto& members = mini::mini_serve_preset::kTurboWideMembers;
+
+    // Inactive: nothing exported, no receipt, tier untouched.
+    {
+        FakeEnv env;
+        const auto out = cli_shape(env, "hip", std::nullopt, false, false);
+        check(!out.active && out.exported.empty() && out.receipt.empty() && !out.tier, "unset preset is inert");
+        env.values[sp::kEnv] = "off";
+        check(!cli_shape(env, "hip", std::nullopt, false, false).active, "preset=off is inert");
+    }
+
+    // Active on HIP: every member exported with its preset value, TURBO bound, one receipt line naming all of them.
+    {
+        FakeEnv env;
+        env.values[sp::kEnv] = "turbo-wide";
+        const auto out = cli_shape(env, "hip", std::nullopt, false, false);
+        check(out.active, "turbo-wide binds on HIP");
+        check(out.tier == prof::Name::turbo, "turbo-wide binds the TURBO tier");
+        check(out.exported.size() == members.size(), "every member exported");
+        for (const auto& member : members) {
+            const auto it = out.exported.find(std::string(member.env));
+            check(it != out.exported.end() && it->second == member.value, "member exported: " + std::string(member.env));
+            check(out.receipt.find(" " + std::string(member.env) + "=" + std::string(member.value) + "(preset)") !=
+                      std::string::npos, "receipt names " + std::string(member.env));
+        }
+        for (const auto pending : mini::mini_serve_preset::kTurboWidePending) {
+            check(out.receipt.find(std::string(pending)) != std::string::npos, "receipt names pending " + std::string(pending));
+            check(!out.exported.contains(std::string(pending)), "pending switch never exported");
+        }
+        check(out.receipt.rfind("strix-serve-preset/v1 preset=turbo-wide backend=hip tier=turbo(preset) "
+                                "drafter=block(preset)", 0) == 0, "receipt head: " + out.receipt);
+        check(std::count(out.receipt.begin(), out.receipt.end(), '\n') == 1, "receipt is one line");
+        check(env.exported.empty(), "the caller's copy is untouched (fixture sanity)");
+        check(out.exported.at("STRIX_SPEC_FIXED_DEPTH") == "7" && out.exported.at("STRIX_SERVE_FIXED_DEPTH") == "1",
+              "K = 7 at every width");
+    }
+
+    // Explicit switches win and are not re-exported; explicit --profile turbo is kept.
+    {
+        FakeEnv env;
+        env.values[sp::kEnv] = "turbo-wide";
+        env.values["STRIX_DRAFT_W6"] = "0";
+        env.values["STRIX_SPEC_FIXED_DEPTH"] = "4";
+        const auto out = cli_shape(env, "hip", prof::Name::turbo, false, false);
+        check(!out.exported.contains("STRIX_DRAFT_W6") && !out.exported.contains("STRIX_SPEC_FIXED_DEPTH"),
+              "explicit switches are not overwritten");
+        check(out.exported.size() == members.size() - 2U, "the other members still export");
+        check(out.receipt.find(" STRIX_DRAFT_W6=0(explicit)") != std::string::npos &&
+              out.receipt.find(" STRIX_SPEC_FIXED_DEPTH=4(explicit)") != std::string::npos, "receipt marks explicit");
+        check(out.receipt.find("tier=turbo(explicit)") != std::string::npos, "explicit turbo kept");
+    }
+
+    // Refusals: another backend, host execution, another explicit tier, an unknown preset.
+    {
+        FakeEnv env;
+        env.values[sp::kEnv] = "turbo-wide";
+        check(throws([&] { (void)cli_shape(env, "cuda", std::nullopt, false, false); }, "applies only to backend hip"),
+              "CUDA refused");
+        check(throws([&] { (void)cli_shape(env, "", std::nullopt, false, false); }, "(got host)"), "host refused");
+        check(throws([&] { (void)server_shape(env, "cuda", std::nullopt, false, false, std::nullopt); },
+                     "applies only to backend hip"), "server CUDA refused");
+        check(throws([&] { (void)cli_shape(env, "hip", prof::Name::fast, false, false); }, "binds --profile turbo"),
+              "explicit FAST refused");
+        check(throws([&] { (void)server_shape(env, "hip", prof::Name::standard, false, false, std::nullopt); },
+                     "binds --profile turbo"), "explicit EXACT refused");
+        env.values[sp::kEnv] = "turbo-narrow";
+        check(throws([&] { (void)cli_shape(env, "hip", std::nullopt, false, false); }, "is not a preset"),
+              "unknown preset refused");
+    }
+
+    // CLI = server: the same request resolves to the same tier, exports and receipt through both call shapes.
+    {
+        FakeEnv env;
+        env.values[sp::kEnv] = "turbo-wide";
+        env.values["STRIX_HIP_MOE_FP16"] = "0";
+        struct Case { std::optional<prof::Name> tier; bool dflash_off, cli_spec_off, no_mtp; std::optional<bool> spec; };
+        const Case cases[] = {
+            {std::nullopt, false, false, false, std::nullopt},
+            {prof::Name::turbo, false, false, false, true},
+            {std::nullopt, true, false, false, std::nullopt},
+            {std::nullopt, false, true, false, false},
+            {std::nullopt, false, true, true, std::nullopt},
+        };
+        for (const auto& c : cases) {
+            const auto cli = cli_shape(env, "hip", c.tier, c.dflash_off, c.cli_spec_off);
+            const auto server = server_shape(env, "hip", c.tier, c.dflash_off, c.no_mtp, c.spec);
+            check(cli.tier == server.tier && cli.exported == server.exported && cli.receipt == server.receipt,
+                  "CLI = server: " + cli.receipt + " vs " + server.receipt);
+        }
+        check(cli_shape(env, "hip", std::nullopt, true, false).receipt.find("drafter=off(explicit)") != std::string::npos,
+              "explicit drafter off is stated");
+    }
+
+    // Process environment: the default lookup and export (what both launchers use).
+    {
+#if defined(_WIN32)
+        _putenv_s(sp::kEnv, "turbo-wide");
+#else
+        ::setenv(sp::kEnv, "turbo-wide", 1);
+        ::setenv("STRIX_DECODE_STEP_REPLAY", "0", 1);
+#endif
+        std::optional<prof::Name> tier;
+        std::ostringstream log;
+        prof::Lookup process;
+        const auto binding = mini::bind_mini_turbo_wide_preset("hip", tier, false, false, &log, process);
+        check(binding.active() && tier == prof::Name::turbo, "process binder active");
+        const char* w6 = std::getenv("STRIX_DRAFT_W6");
+        check(w6 && std::string_view(w6) == "1", "process environment carries the preset value");
+#if !defined(_WIN32)
+        const char* replay = std::getenv("STRIX_DECODE_STEP_REPLAY");
+        check(replay && std::string_view(replay) == "0", "process explicit value survives");
+#endif
+    }
+
+    if (g_failures != 0) {
+        std::cerr << g_failures << " failure(s)\n";
+        return 1;
+    }
+    std::cout << "PASS inkling2-mini-serve-preset: " << members.size() << " members, "
+              << mini::mini_serve_preset::kTurboWidePending.size() << " pending, CLI = server\n";
+    return 0;
+}

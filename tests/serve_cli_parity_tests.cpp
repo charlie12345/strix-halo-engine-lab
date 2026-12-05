@@ -5,6 +5,7 @@
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
 #include "strix/profile/drafter.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 
 #include <array>
@@ -193,6 +194,27 @@ void qwen27() {
         check(cli.speculation_off && server.mtp_source.empty() &&
               plan("draft.gguf", "0", complete).speculation_off && plan("none", nullptr, complete).speculation_off,
               "Qwen 27B: an explicit or environment opt-out disables lookup and MTP");
+    }
+    // Full-attention decode on the shared prepared BF16 core: the CLI (decode / spec under the implicit FAST preset,
+    // cohort without a profile) and the HTTP server (no profile) resolve STRIX_QWEN35_DECODE_ATTN_CORE through the same
+    // shared lever row; only an explicit EXACT / quality CLI profile refuses it.
+    for (const char* raw : {static_cast<const char*>(nullptr), "0", "1", "true"}) {
+        const strix::profile::Lookup env = [raw](const char* key) -> const char* {
+            return std::string_view(key) == q::decode_attn_core::kEnv ? raw : nullptr;
+        };
+        const auto value = [](const q::decode_attn_core::Resolved& r) -> sp::Config {
+            return {{"decode_attn_core", r.admission.on ? "1" : "0"}};
+        };
+        const auto cli = q::decode_attn_core::resolve_entry(strix::profile::Name::fast, env);
+        const auto server = q::decode_attn_core::resolve_entry(std::nullopt, env);
+        gate("qwen27/hip/decode-attn-core", value(cli), value(server), {});
+        const bool on = raw && std::string_view(raw) == "1";
+        check(cli.admission.on == on && server.admission.on == on, "Qwen decode attention core: only \"1\" turns it on");
+        const auto exact = q::decode_attn_core::resolve_entry(strix::profile::Name::standard, env);
+        check(!exact.admission.on && (exact.admission.refused != nullptr) == on,
+              "Qwen decode attention core: EXACT stays on dense_decode (refused when requested)");
+        check(q::decode_attn_core::resolve_entry(strix::profile::Name::turbo, env).admission.on == on,
+              "Qwen decode attention core: TURBO admits as FAST");
     }
     q::HipDenseSpecArgs pair;
     const auto packed = q::resolve_hip_dense_layer_spec("target.gguf", pair, false, nullptr);

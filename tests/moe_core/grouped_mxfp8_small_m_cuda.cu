@@ -3,8 +3,14 @@
 // scales per 32 inputs. Per row count: the expert-sorted plan (moe_core::expert_tile_plan::build_host), the token image
 // quantised once on the device, launch_small_m with the policy select_small_m_tile picks. Checks:
 // 0. the device activation quantiser bitwise the host rule (act_block_exponent / act_block_inverse, E4M3 RN satfinite);
-// 1. bitwise against a host MXFP8 reference in k32 order (each 32-input block's exact product sum x 2^(sw + sx - 254) rounded
-//    to FP32, blocks added in ascending order in FP32, then * fl(expert scale * row scale));
+// 1. against the exact MXFP8 product sum (each 32-input block's exact E4M3 product sum x 2^(sw + sx - 254), summed in
+//    double, then * fl(expert scale * row scale)): every output within 2^-14 of its absolute product sum. Bitwise against
+//    a host FP32 chain is not the contract: PTX defines mma.sync ... kind::mxf8f6f4.block_scale as D = (A x scale_A) *
+//    (B x scale_B) + C with FP32 C/D but leaves the internal accumulation precision and the order in which products, block
+//    scales and C are combined unspecified, and the RTX PRO (12-05 10:10) differs from a per-block FP32 chain even where
+//    every block sum is exact in FP32. The bound is far below any operand, scale or fragment layout error (those give
+//    errors of the order of the result; measured worst err/bound 0.0645). Bitwise stays the contract of checks 0, 2, 3.
+//    Even experts hold E4M3 codes of FP4 values, odd experts random non-NaN bytes (wide block sums);
 // 2. row-r invariance across M: every (token r, slot k) output bitwise equal to the 512-row run;
 // 3. every policy (16x32, 16x64, 64x64, 128x64) bitwise the selected one; BF16 store = RNE of FP32 store; padding rows never
 //    stored.
@@ -217,7 +223,8 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
     }
     check(bf_ok, "BF16 store bitwise RNE of the FP32 store", tokens, K);
 
-    unsigned mismatched = 0;
+    unsigned checked = 0, out_of_bound = 0;
+    double worst = 0.0;
     std::map<std::uint32_t, std::vector<float>> result;
     const unsigned G = K / sm::kBlock;
     for (unsigned s = 0; s < p.padded; ++s) {
@@ -228,23 +235,30 @@ std::map<std::uint32_t, std::vector<float>> run(unsigned tokens, unsigned K, con
         const auto& ws = bank.scales[e];
         auto& row = result[a];
         row.assign(got.begin() + std::ptrdiff_t(std::size_t{s} * kOut), got.begin() + std::ptrdiff_t((std::size_t{s} + 1U) * kOut));
-        const float m = bank.scale[e] * row_scale[t];
+        const double md = static_cast<double>(bank.scale[e] * row_scale[t]);
         for (unsigned o = 0; o < kOut; ++o) {
-            float acc = 0.F;
+            double sum = 0.0, magnitude = 0.0;
             for (unsigned b = 0; b < G; ++b) {
-                double block = 0.0;  // 32 products of E4M3 pairs: exact in double
-                for (unsigned k = 32U * b; k < 32U * (b + 1U); ++k)
-                    block += e4m3_value(wc[std::size_t{o} * K + k]) * e4m3_value(qc[std::size_t{t} * K + k]);
-                block = std::ldexp(block, static_cast<int>(ws[std::size_t{o} * G + b]) + static_cast<int>(qs[std::size_t{t} * G + b]) - 254);
-                acc = acc + static_cast<float>(block);
+                double block = 0.0, abs_block = 0.0;  // 32 products of E4M3 pairs: exact in double
+                for (unsigned k = 32U * b; k < 32U * (b + 1U); ++k) {
+                    const double product = e4m3_value(wc[std::size_t{o} * K + k]) * e4m3_value(qc[std::size_t{t} * K + k]);
+                    block += product;
+                    abs_block += std::fabs(product);
+                }
+                const int shift = static_cast<int>(ws[std::size_t{o} * G + b]) + static_cast<int>(qs[std::size_t{t} * G + b]) - 254;
+                sum += std::ldexp(block, shift);
+                magnitude += std::ldexp(abs_block, shift);
             }
-            const float want = acc * m;
-            if (std::memcmp(&want, &row[o], 4U) != 0) ++mismatched;
+            ++checked;
+            const double err = std::fabs(static_cast<double>(row[o]) - sum * md);
+            const double bound = std::ldexp(magnitude * md, -14);
+            if (!(err <= bound)) ++out_of_bound;
+            if (bound > 0.0) worst = std::max(worst, err / bound);
         }
     }
-    std::printf("rows %u K %u tile_rows %u policy BM %u BN %u: host-reference bit mismatches %u of %zu\n", tokens, K,
-                p.tile_rows, selected.rows, selected.outputs, mismatched, result.size() * kOut);
-    check(mismatched == 0U, "bitwise the host MXFP8 reference (FP32 accumulate, k32 order)", tokens, K);
+    std::printf("rows %u K %u tile_rows %u policy BM %u BN %u: out of bound %u of %u outputs (worst err/bound %.3g)\n", tokens,
+                K, p.tile_rows, selected.rows, selected.outputs, out_of_bound, checked, worst);
+    check(out_of_bound == 0U, "every output within 2^-14 of the absolute product sum (block-scaled MMA contract)", tokens, K);
 
     CK(cudaFree(dtokens)); CK(cudaFree(drs)); CK(cudaFree(dcodes)); CK(cudaFree(dscales)); CK(cudaFree(dindex));
     CK(cudaFree(dplan)); CK(cudaFree(dout));
@@ -272,9 +286,11 @@ int main() {
         for (unsigned e = 0; e < kExperts; ++e) {
             bank.codes.emplace_back(std::size_t{kOut} * K);
             bank.scales.emplace_back(std::size_t{kOut} * K / sm::kBlock);
+            static constexpr std::uint8_t kFp4Codes[8] = {0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C};  // E4M3 of 0 .. 6
             for (auto& b : bank.codes.back()) {
                 b = static_cast<std::uint8_t>(byte(rng));
-                if ((b & 0x7FU) == 0x7FU) b = static_cast<std::uint8_t>(b ^ 1U);  // no NaN codes
+                if (e % 2U == 0U) b = static_cast<std::uint8_t>(kFp4Codes[b & 7U] | (b & 0x80U));  // exact block sums
+                else if ((b & 0x7FU) == 0x7FU) b = static_cast<std::uint8_t>(b ^ 1U);              // no NaN codes
             }
             for (auto& b : bank.scales.back()) b = static_cast<std::uint8_t>(sc(rng));
             bank.scale.push_back(0.0123F * static_cast<float>(1U + e % 3U));

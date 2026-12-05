@@ -17,6 +17,7 @@
 //        [--temperature 0] [--top-k 0] [--top-p 1] [--min-p 0] [--seed 0] [--print-ids]
 #include "strix/env_flags.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/serve/cohort_decode.hpp"
@@ -230,6 +231,8 @@ int main(int argc, char** argv) {
         opt.quiet = true;
         if (prefill_rows) opt.prefill_rows = prefill_rows;
         opt.packed_rows = packed_rows;
+        // No profile in this benchmark: STRIX_QWEN35_DECODE_ATTN_CORE=1 is itself the FAST-class opt-in (default off).
+        opt.decode_attn_core = q::decode_attn_core::resolve(std::nullopt);
         opt.packed_paged_kv = paged_kv;  // linear slot K/V (default here): lone prompt groups run the wide prefill window
         if (paged_kv) opt.prefill_rows = packed_rows;  // paged K/V uses the packed width (as the served path)
         opt.max_positions = static_cast<std::uint32_t>(std::max<std::uint64_t>(max_pos, longest + max_tokens + 64U));

@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <array>
 #include <vector>
 
 namespace strix::serve {
@@ -447,6 +448,13 @@ public:
     std::uint32_t rows_per_forward() const override { return rows_; }
     std::uint32_t rows_per_round() const override { return round_rows_; }
     bool aborts_verify_lanes() const override { return true; }
+    // The resident decoders plan attention from attn::DecodeRequestShape (context_band in the graph key): a decoder
+    // that does not say otherwise is treated as band-planned, which only narrows the lagged stretch.
+    [[nodiscard]] bool plans_by_context_band() const override {
+        if constexpr (requires(const Decoder& decoder) { decoder.plans_by_context_band(); })
+            return decoder_->plans_by_context_band();
+        return true;
+    }
     std::uint32_t max_positions() const override { return context_; }
 
     [[nodiscard]] bool prefill_emits_first() const override { return emits_first_; }
@@ -935,7 +943,9 @@ public:
         if constexpr (kMixed && requires(const Decoder& decoder) { decoder.admits_resident_round_inputs(stop_ids); }) {
             if constexpr (requires(Decoder& decoder) { decoder.discard_resident_preview(); })
                 decoder_->discard_resident_preview();
-            const bool admitted = !staged_ && lanes_binding_ && decoder_->admits_resident_round_inputs(stop_ids) &&
+            if constexpr (kDeviceLag) settle_device_lag();
+            const bool admitted = (!staged_ || lagged_round_admits(lanes)) && lanes_binding_ &&
+                                  decoder_->admits_resident_round_inputs(stop_ids) &&
                                   lanes_binding_->reserve_resident_round(lanes);
             if (!admitted) discard_decode_advance();
             return admitted;
@@ -957,6 +967,25 @@ public:
                 }))
                 throw std::invalid_argument("fixed KV cohort: invalid resident greedy round");
             require_prefill_idle();
+            if (can_stage_lagged()) {
+                // Round N stays staged as the ring head; round N+1 goes to each lane's lag slot. Checked before N
+                // moves: a refused or invalid round N+1 leaves N pending and committable.
+                if (!lagged_groups_match(groups))
+                    throw std::logic_error("fixed KV cohort: lagged round does not match the pending round");
+                validate_decode_groups(groups, tokens, top);
+                stage_lagged_over_head(groups);
+                stage_lagged_ = true;
+                try {
+                    verify_mixed(groups, tokens, top, stops, keep, usable);
+                } catch (...) {
+                    stage_lagged_ = false;
+                    throw;
+                }
+                stage_lagged_ = false;
+                return;
+            }
+            if (spec_lagged_commit_enabled() && staged_ && verify_pending_)
+                throw std::logic_error("fixed KV cohort: resident round over an uncommitted round");
             discard_staged(true);
             withdraw();
             validate_decode_groups(groups, tokens, top);
@@ -1077,7 +1106,70 @@ public:
 
     void commit(std::span<const std::uint32_t> keep) override { finish_verify(keep, false); }
     void commit_or_abort(std::span<const std::uint32_t> keep) override { finish_verify(keep, true); }
-    void discard_verify() override { before_work(); }
+    void discard_verify() override {
+        if constexpr (kDeviceLag) {
+            lag_stage_.reset();
+            decoder_->discard_deferred_reply();
+        }
+        before_work();
+    }
+
+    // STRIX_SPEC_LAGGED_COMMIT on a decoder with device lag (kDeviceLag: the CUDA resident decoder): round N+1 is
+    // submitted over the staged, read, uncommitted round N and its reply is collected later. Exact by construction:
+    // - N+1 lags (lag slot, reply deferred) only when the drafter's reconciled ring covers every window and each
+    //   starts at its head's full-acceptance frontier; the window rows are the ring's (bonus + chained drafts).
+    // - Otherwise (a partial keep in N, no ring entry, a refused lag shape) N+1 is a sync block: it is staged after
+    //   N commits, at the committed frontier, with the ring's rows or, without them, N's bonus as anchor.
+    [[nodiscard]] bool lags_resident_greedy() const override {
+        if constexpr (kDeviceLag) return spec_lagged_commit_enabled() && decoder_->lags_resident_rounds();
+        return false;
+    }
+
+    ResidentTicket submit_resident_greedy(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                          std::span<std::uint32_t> top,
+                                          std::span<const std::span<const std::uint32_t>> stops,
+                                          std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
+        if constexpr (kDeviceLag) {
+            if (lags_resident_greedy()) return submit_device_lag(groups, tokens, top, stops, keep, usable);
+        }
+        return CohortBackend::submit_resident_greedy(groups, tokens, top, stops, keep, usable);
+    }
+
+    void collect_resident_greedy(ResidentTicket& ticket) override {
+        if constexpr (kDeviceLag) {
+            if (!ticket.collected) {
+                if (lag_stage_ && lag_stage_->id == ticket.slot) realize_lag_stage();
+                else if (decoder_->deferred_reply_pending() && lag_reply_id_ == ticket.slot) collect_lag_reply();
+                ticket.waited = lag_waited(ticket.slot);
+                ticket.collected = true;
+                return;
+            }
+        }
+        ticket.collected = true;
+    }
+
+    // True for a decoder whose resident rounds lag on the device (the CUDA resident decoder; HIP keeps false at run
+    // time through lags_resident_rounds()).
+    [[nodiscard]] static constexpr bool device_lag_capable() noexcept { return kDeviceLag; }
+
+    // Counters of the device lag (tests, receipts): rounds submitted lagged, sync blocks, blocked reply reads.
+    struct DeviceLagCounters {
+        std::uint64_t lagged = 0U, sync_blocks = 0U, deferred = 0U, blocked = 0U, reads = 0U;
+    };
+    [[nodiscard]] const DeviceLagCounters& device_lag_counters() const noexcept { return lag_counters_; }
+    // Lagged commit: a keep-0 abort of round N+1 while round N is still staged (N stays pending for its commit).
+    [[nodiscard]] bool lagged_round_staged() const noexcept { return lag_head_.has_value(); }
+    void abort_lagged() {
+        if constexpr (kLaggedStage) {
+            if (!lag_head_) throw std::logic_error("fixed KV cohort: no lagged round to abort");
+            require_prefill_idle();
+            if (mixed_staged_) decoder_->abort_lagged_slot_rows(std::span<const SlotRows>(mixed_lanes_));
+            mixed_staged_ = false;
+            restore_lag_head();
+        } else {
+            throw std::logic_error("fixed KV cohort: no lagged round to abort");
+        }
+    }
     [[nodiscard]] bool selected_commit_pending() const override {
         if constexpr (kSelectedCommit) return mixed_staged_ && decoder_->selected_commit_pending();
         return false;
@@ -1092,6 +1184,12 @@ private:
                        std::span<const std::uint32_t> terminal = {}) {
         if (!verify_pending_) throw std::logic_error("fixed KV cohort: commit without a pending verify window");
         require_prefill_idle();
+        if constexpr (kLaggedStage) {
+            if (lag_head_) {
+                commit_lag_head(keep, allow_abort);
+                return;
+            }
+        }
         if (keep.size() != groups_.size())
             throw std::logic_error("fixed KV cohort: commit needs one kept count per verify group");
         for (std::size_t g = 0; g < groups_.size(); ++g) {
@@ -1115,10 +1213,10 @@ private:
                             throw std::logic_error("fixed KV cohort: missing staged terminal tokens");
                         decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_, terminal);
                     } else {
-                        decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_);
+                        commit_mixed_lanes();
                     }
                 } else {
-                    decoder_->commit_slot_rows(mixed_lanes_, window_tokens_, mixed_keep_);
+                    commit_mixed_lanes();
                 }
                 mixed_staged_ = false;
                 staged_ = false;
@@ -1645,6 +1743,33 @@ private:
             { view.selected_commit_pending() } -> std::convertible_to<bool>;
             decoder.commit_slot_rows(lanes, words, words, words);
         };
+    // Lagged speculative commit (STRIX_SPEC_LAGGED_COMMIT, EXACT, default off): a decoder whose slots keep a depth-2
+    // ring of staged windows (session::RowAppendState append(..., lag = true)) stages resident round N+1 on the lag slot
+    // over the uncommitted round N. Committing N through commit_slot_rows promotes a lane's lagged window when the lane
+    // keeps all of N's rows, and otherwise restores it before N's prefix is committed; abort_lagged_slot_rows rolls the
+    // lagged windows back (keep 0) while N stays staged.
+    static constexpr bool kLaggedStage = kMixed &&
+        requires(Decoder& decoder, std::span<const SlotRows> lanes, std::span<std::uint32_t> ids,
+                 std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                 std::span<std::uint32_t> keep) {
+            decoder.stage_resident_slot_rows(lanes, ids, top, stops, keep, keep, bool{});
+            decoder.abort_lagged_slot_rows(lanes);
+        };
+    // Device-positioned lag: N+1 logically starts at committed + keep_N. The decoder repairs (re-runs at that
+    // frontier, bitwise equal to the synchronous stage there) the lagged window of a lane whose head keeps fewer rows
+    // than staged, and reports per slot whether a window is still staged after the head's commit.
+    static constexpr bool kPositionedLag = kLaggedStage &&
+        requires(const Decoder& decoder) { { decoder.slot_lag_kept(std::uint32_t{}) } -> std::convertible_to<bool>; };
+    // Device lag: the decoder defers a resident round's reply and seeds a lagged round from its drafter's ring.
+    static constexpr bool kDeviceLag = kPositionedLag &&
+        requires(Decoder& decoder, std::span<const SlotRows> lanes, std::span<std::uint32_t> tokens, bool& at) {
+            { decoder.lags_resident_rounds() } -> std::convertible_to<bool>;
+            decoder.defer_resident_reply(true);
+            { decoder.deferred_reply_pending() } -> std::convertible_to<bool>;
+            { decoder.collect_deferred_reply() } -> std::convertible_to<bool>;
+            decoder.discard_deferred_reply();
+            { decoder.lagged_ring_inputs(lanes, tokens, at) } -> std::convertible_to<bool>;
+        };
     // Backends with readable final rows in their staged pass can commit every
     // lane together, including one-row sampled and plain lanes.
     static constexpr bool kStageWholeRound = kMixed && requires {
@@ -2042,12 +2167,18 @@ private:
     }
 
     void discard_stage() {
+        if constexpr (kLaggedStage) {
+            if (lag_head_) {
+                // Last staged, first restored: the lagged round, then the head below.
+                if (mixed_staged_) decoder_->abort_lagged_slot_rows(std::span<const SlotRows>(mixed_lanes_));
+                mixed_staged_ = false;
+                restore_lag_head();
+            }
+        }
         if constexpr (kMixed) {
             if (mixed_staged_) {
                 mixed_keep_.assign(mixed_lanes_.size(), 0U);
-                decoder_->commit_slot_rows(std::span<const SlotRows>(mixed_lanes_),
-                                           std::span<const std::uint32_t>(window_tokens_),
-                                           std::span<const std::uint32_t>(mixed_keep_));
+                commit_mixed_lanes();
                 mixed_staged_ = false;
                 staged_ = false;
                 return;
@@ -2143,8 +2274,17 @@ private:
                         decoder_->stage_wide_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable,
                                                        mixed_score_readers_);
                     else throw std::logic_error("fixed KV cohort: no wide resident score reader");
-                } else if (!usable.empty())
-                    decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
+                } else if (!usable.empty()) {
+                    if constexpr (kLaggedStage) {
+                        if (stage_lagged_)
+                            decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable,
+                                                               true);
+                        else
+                            decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
+                    } else {
+                        decoder_->stage_resident_slot_rows(lanes, window_tokens_, packed_top, stops, keep, usable);
+                    }
+                }
                 else if constexpr (kMixedScoreReaderSet)
                     decoder_->stage_slot_rows_with_score_readers(lanes, window_tokens_, packed_top,
                                                                   mixed_score_readers_, stops, keep);
@@ -2181,6 +2321,22 @@ private:
                 for (std::size_t row = 0; row < window_.size(); ++row) top[window_rows_[row]] = one_top_[row];
             }
         } catch (...) {
+            if constexpr (kLaggedStage) {
+                if (stage_lagged_ && lag_head_) {
+                    // The lagged stage failed: a decoder stage that threw unwound its own lag windows; one that
+                    // completed is rolled back here (a failing rollback poisons the decoder lanes). Round N is the
+                    // pending round again, still committable.
+                    if (mixed_staged_) {
+                        try {
+                            decoder_->abort_lagged_slot_rows(std::span<const SlotRows>(mixed_lanes_));
+                        } catch (...) {
+                        }
+                    }
+                    mixed_staged_ = false;
+                    restore_lag_head();
+                    throw;
+                }
+            }
             try {
                 discard_staged();
             } catch (...) {
@@ -2189,6 +2345,254 @@ private:
             throw;
         }
         verify_pending_ = true;
+    }
+
+    // Commits mixed_lanes_ with mixed_keep_. A lane whose lagged window was dropped by its head's commit (restored
+    // under a partial keep, or under a host cut with device-positioned lag) holds no staged rows any more: it is left
+    // out, and it may only keep zero rows. A repaired window commits any prefix.
+    void commit_mixed_lanes() {
+        if (lag_dropped_.empty()) {
+            decoder_->commit_slot_rows(std::span<const SlotRows>(mixed_lanes_),
+                                       std::span<const std::uint32_t>(window_tokens_),
+                                       std::span<const std::uint32_t>(mixed_keep_));
+            return;
+        }
+        for (std::size_t i = 0; i < mixed_lanes_.size(); ++i)
+            if (lag_dropped_[i] != 0U && mixed_keep_[i] != 0U)  // refused before any lane is committed
+                throw std::logic_error("fixed KV cohort: a lagged window restored by its head keeps zero rows");
+        std::vector<SlotRows> lanes;
+        std::vector<std::uint32_t> tokens, keep;
+        std::size_t at = 0;
+        for (std::size_t i = 0; i < mixed_lanes_.size(); ++i) {
+            const auto rows = mixed_lanes_[i].rows;
+            if (lag_dropped_[i] == 0U) {
+                lanes.push_back(mixed_lanes_[i]);
+                keep.push_back(mixed_keep_[i]);
+                tokens.insert(tokens.end(), window_tokens_.begin() + static_cast<std::ptrdiff_t>(at),
+                              window_tokens_.begin() + static_cast<std::ptrdiff_t>(at + rows));
+            }
+            at += rows;
+        }
+        lag_dropped_.clear();
+        if (!lanes.empty())
+            decoder_->commit_slot_rows(std::span<const SlotRows>(lanes), std::span<const std::uint32_t>(tokens),
+                                       std::span<const std::uint32_t>(keep));
+    }
+
+    // The resident round may be staged on the lag slot over the pending round: switch on, a decoder with the ring, a
+    // whole mixed round staged (no one-row decode lanes, no score reads, no selected commit) and no lagged round yet.
+    [[nodiscard]] bool can_stage_lagged() const {
+        if constexpr (kLaggedStage) {
+            if (!spec_lagged_commit_enabled() || lag_head_ || !verify_pending_ || !mixed_staged_ ||
+                !window_.empty() || mixed_scores_ready_ || !lag_dropped_.empty())
+                return false;
+            if constexpr (kSelectedCommit)
+                if (decoder_->selected_commit_pending()) return false;
+            return std::ranges::none_of(windows_, &Window::reads_scores);
+        }
+        return false;
+    }
+
+    // Round N+1 (groups) covers the slots of the pending round N in the same order and reads no scores.
+    [[nodiscard]] bool lagged_groups_match(std::span<const CohortGroup> groups) const {
+        if (groups.size() != mixed_lanes_.size()) return false;
+        for (std::size_t i = 0; i < groups.size(); ++i)
+            if (groups[i].lane != mixed_lanes_[i].slot || groups[i].reads_scores) return false;
+        return true;
+    }
+
+    [[nodiscard]] bool lag_waited(unsigned id) const noexcept {
+        for (const auto& [ticket, waited] : lag_waits_)
+            if (ticket == id) return waited;
+        return true;
+    }
+    void note_lag_wait(unsigned id, bool waited) noexcept {
+        lag_waits_[id % lag_waits_.size()] = {id, waited};
+        ++lag_counters_.reads;
+        if (waited) ++lag_counters_.blocked;
+    }
+
+    void collect_lag_reply() {
+        if constexpr (kDeviceLag) {
+            const auto id = lag_reply_id_;
+            note_lag_wait(id, decoder_->collect_deferred_reply());
+        }
+    }
+
+    // Before any other backend work on the lanes: the sync-block round is staged and every deferred reply read.
+    void settle_device_lag() {
+        if constexpr (kDeviceLag) {
+            if (lag_stage_ && !(staged_ && verify_pending_)) realize_lag_stage();
+            if (decoder_->deferred_reply_pending()) collect_lag_reply();
+        }
+    }
+
+    // Runs one resident round with its reply deferred (read at collect).
+    void verify_deferred(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                         std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                         std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, unsigned id) {
+        if constexpr (kDeviceLag) {
+            decoder_->defer_resident_reply(true);
+            try {
+                verify_resident_greedy(groups, tokens, top, stops, keep, usable);
+            } catch (...) {
+                decoder_->defer_resident_reply(false);
+                throw;
+            }
+            decoder_->defer_resident_reply(false);
+            if (decoder_->deferred_reply_pending()) {
+                lag_reply_id_ = id;
+                ++lag_counters_.deferred;
+            } else {
+                note_lag_wait(id, resident_reply_waits().blocked());
+            }
+            lag_prev_groups_.assign(groups.begin(), groups.end());
+            lag_prev_top_ = top;
+            lag_prev_keep_ = keep;
+        }
+    }
+
+    // The sync block: round N committed, the held round is staged at the committed frontier and read now.
+    void realize_lag_stage() {
+        if constexpr (kDeviceLag) {
+            if (staged_ && verify_pending_)
+                throw std::logic_error("fixed KV cohort: a held lagged round needs its head committed");
+            auto held = std::move(*lag_stage_);
+            lag_stage_.reset();
+            resident_reply_waits().begin();
+            verify_resident_greedy(held.groups, held.tokens, held.top, held.stops, held.keep, held.usable);
+            note_lag_wait(held.id, resident_reply_waits().blocked());
+            lag_prev_groups_ = std::move(held.groups);
+            lag_prev_top_ = held.top;
+            lag_prev_keep_ = held.keep;
+        }
+    }
+
+    ResidentTicket submit_device_lag(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
+                                     std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                     std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
+        if constexpr (kDeviceLag) {
+            settle_device_lag();
+            const unsigned id = ++lag_ticket_;
+            resident_reply_waits().begin();
+            if (!(staged_ && verify_pending_)) {
+                // Nothing in flight: the round itself, its reply deferred.
+                verify_deferred(groups, tokens, top, stops, keep, usable, id);
+                return {id, false, true};
+            }
+            // Round N is staged and read. N+1's windows from the drafter's ring, when it covers them.
+            lag_lanes_.clear();
+            for (const auto& group : groups) lag_lanes_.push_back({group.lane, group.rows});
+            lag_tokens_.assign(tokens.begin(), tokens.end());
+            bool at_head = false;
+            const bool ring = can_stage_lagged() && lagged_groups_match(groups) &&
+                decoder_->lagged_ring_inputs(std::span<const SlotRows>(lag_lanes_), lag_tokens_, at_head);
+            if (ring && at_head) {
+                ++lag_counters_.lagged;
+                verify_deferred(groups, lag_tokens_, top, stops, keep, usable, id);
+                return {id, false, true};
+            }
+            // Sync block: held until N commits. Without ring rows, each window's anchor is N's bonus (its pick at
+            // the kept row); the rows after it are proposals only (the target's greedy picks decide the ids).
+            if (!ring) {
+                std::size_t at = 0U, at_prev = 0U;
+                for (std::size_t i = 0; i < groups.size(); ++i) {
+                    if (i < lag_prev_groups_.size() && lag_prev_groups_[i].lane == groups[i].lane &&
+                        i < lag_prev_keep_.size() && lag_prev_keep_[i] != 0U)
+                        lag_tokens_[at] = lag_prev_top_[at_prev + lag_prev_keep_[i] - 1U];
+                    at += groups[i].rows;
+                    if (i < lag_prev_groups_.size()) at_prev += lag_prev_groups_[i].rows;
+                }
+            }
+            ++lag_counters_.sync_blocks;
+            lag_stage_.emplace(LagStage{id, std::vector<CohortGroup>(groups.begin(), groups.end()), lag_tokens_, top,
+                                        keep, usable, std::vector<std::span<const std::uint32_t>>(stops.begin(),
+                                                                                                    stops.end())});
+            return {id, false, true};
+        }
+        return {};
+    }
+
+    // Admission of a resident round while round N is staged: the same conditions stage_lagged_over_head checks, on
+    // the proposals (one greedy proposal per lane of N, same order).
+    [[nodiscard]] bool lagged_round_admits(std::span<const CohortProposal> lanes) const {
+        if (!can_stage_lagged() || lanes.size() != mixed_lanes_.size()) return false;
+        for (std::size_t i = 0; i < lanes.size(); ++i)
+            if (lanes[i].lane != mixed_lanes_[i].slot || lanes[i].output != CohortOutput::greedy ||
+                lanes[i].sampler != nullptr)
+                return false;
+        return true;
+    }
+
+    // Moves the pending round N into lag_head_ when round N+1 (groups) covers the same slots in the same order.
+    bool stage_lagged_over_head(std::span<const CohortGroup> groups) {
+        if constexpr (kLaggedStage) {
+            if (!can_stage_lagged() || !lagged_groups_match(groups)) return false;
+            lag_head_.emplace(LagHead{std::move(mixed_lanes_), std::move(window_tokens_), std::move(groups_),
+                                      std::move(windows_)});
+            mixed_lanes_.clear();
+            window_tokens_.clear();
+            mixed_staged_ = false;  // staged_ stays: the decoder holds the head
+            withdraw();
+            return true;
+        }
+        return false;
+    }
+
+    // Undo of stage_lagged_over_head once the lagged round is gone: the head is the pending round again.
+    void restore_lag_head() {
+        if constexpr (kLaggedStage) {
+            withdraw();
+            auto head = std::move(*lag_head_);
+            lag_head_.reset();
+            mixed_lanes_ = std::move(head.lanes);
+            window_tokens_ = std::move(head.tokens);
+            groups_ = std::move(head.groups);
+            windows_ = std::move(head.windows);
+            mixed_staged_ = true;
+            verify_pending_ = true;
+        }
+    }
+
+    // Commit of round N under a lagged round N+1: one commit_slot_rows call, whose ring promotes the lagged window of a
+    // lane that keeps all its rows and restores it otherwise (then commits the kept prefix as the synchronous path).
+    void commit_lag_head(std::span<const std::uint32_t> keep, bool allow_abort) {
+        if constexpr (kLaggedStage) {
+            auto& head = *lag_head_;
+            if (keep.size() != head.groups.size())
+                throw std::logic_error("fixed KV cohort: commit needs one kept count per verify group");
+            for (std::size_t g = 0; g < head.groups.size(); ++g) {
+                if (!allow_abort && keep[g] == 0U)
+                    throw std::logic_error("fixed KV cohort: a commit must keep the guaranteed row");
+                if (keep[g] > head.windows.at(head.groups[g]).rows)
+                    throw std::logic_error("fixed KV cohort: a window keeps at most its staged rows");
+            }
+            std::vector<std::uint32_t> head_keep(head.lanes.size(), 0U);
+            for (std::size_t g = 0; g < head.groups.size(); ++g)
+                if (head.windows[head.groups[g]].lane != kNoLane) head_keep[head.groups[g]] = keep[g];
+            lag_dropped_.reserve(mixed_lanes_.size());  // no allocation after the decoder commit
+            decoder_->commit_slot_rows(std::span<const SlotRows>(head.lanes),
+                                       std::span<const std::uint32_t>(head.tokens),
+                                       std::span<const std::uint32_t>(head_keep));
+            // Lanes are in the same order in both rounds (stage_lagged_over_head).
+            lag_dropped_.assign(mixed_lanes_.size(), 0U);
+            bool any_dropped = false;
+            for (std::size_t i = 0; i < head.lanes.size(); ++i) {
+                bool dropped = head_keep[i] != head.lanes[i].rows;
+                // A decoder with device-positioned lag windows repairs a lane's window at committed + keep (it then
+                // commits any prefix); only the lanes it reports dropped (keep 0 under a host cut) keep zero rows.
+                if constexpr (kPositionedLag) dropped = !decoder_->slot_lag_kept(head.lanes[i].slot);
+                if (mixed_staged_ && dropped) lag_dropped_[i] = any_dropped = true;
+            }
+            if (!any_dropped) lag_dropped_.clear();
+            lag_head_.reset();
+            if (!mixed_staged_) {  // the lagged stage never completed: nothing is staged now
+                staged_ = false;
+                lag_dropped_.clear();
+                withdraw();
+                flush_releases();
+            }
+        }
     }
 
     void withdraw() noexcept {
@@ -2265,6 +2669,34 @@ private:
     std::vector<std::uint32_t> mixed_top_, mixed_keep_;
     bool mixed_staged_ = false;
     bool mixed_scores_ready_ = false;
+    // kLaggedStage: round N (the ring head) while round N+1 is staged on the lag slots; lag_dropped_ marks the lanes of
+    // N+1 whose window the head's partial commit restored; stage_lagged_ routes verify_mixed to the lag slot.
+    struct LagHead {
+        std::vector<SlotRows> lanes;
+        std::vector<std::uint32_t> tokens;
+        std::vector<std::uint32_t> groups;
+        std::vector<Window> windows;
+    };
+    std::optional<LagHead> lag_head_;
+    std::vector<std::uint8_t> lag_dropped_;
+    bool stage_lagged_ = false;
+    // Device lag (kDeviceLag): the sync-block round waiting for its head's commit, the deferred reply's ticket,
+    // round N's picks and keeps (the caller's storage, live until N + 2) and the waits per ticket.
+    struct LagStage {
+        unsigned id = 0U;
+        std::vector<CohortGroup> groups;
+        std::vector<std::uint32_t> tokens;
+        std::span<std::uint32_t> top, keep, usable;
+        std::vector<std::span<const std::uint32_t>> stops;
+    };
+    std::optional<LagStage> lag_stage_;
+    unsigned lag_ticket_ = 0U, lag_reply_id_ = 0U;
+    std::array<std::pair<unsigned, bool>, 4U> lag_waits_{};
+    std::vector<CohortGroup> lag_prev_groups_;
+    std::span<const std::uint32_t> lag_prev_top_, lag_prev_keep_;
+    std::vector<std::uint32_t> lag_tokens_;
+    std::vector<SlotRows> lag_lanes_;
+    DeviceLagCounters lag_counters_;
     std::vector<std::uint32_t> pending_releases_;  // kReleases: lanes released while a window was staged
     std::vector<CohortSample> round_samples_;      // kRoundSamples: the round's entries with score rows for lanes
     std::vector<float> logits_;

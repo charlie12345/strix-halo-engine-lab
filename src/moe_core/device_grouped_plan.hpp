@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <span>
 
 namespace strix::moe_core::device_grouped {
@@ -257,21 +258,25 @@ __global__ void materialize(Args a) {
 // At most 64 token-major assignments fit in two bit planes. An expert's
 // popcount gives its CSR length, and the popcount below an assignment gives
 // its source-order rank. The expert scan and descriptor writes need one CTA.
-template<unsigned Experts, unsigned TopK, bool TokenImage, bool ClearArrivals>
-__global__ __launch_bounds__(Experts < kSparseAssignments ? kSparseAssignments : Experts)
-void materialize_sparse(Args a) {
+inline constexpr unsigned sparse_plan_threads(unsigned experts) {
+    return experts < kSparseAssignments ? kSparseAssignments : experts;
+}
+
+// One chunk of the BF16 token image (blockDim.x elements): the extra CTAs of materialize_sparse<TokenImage>.
+__device__ __forceinline__ void sparse_token_image_chunk(const Args& a, unsigned chunk) {
+    const auto index = std::size_t{chunk} * blockDim.x + threadIdx.x;
+    if (index < std::size_t{a.rows} * a.workspace.hidden)
+        a.workspace.bf16[index] = weight::scalar_float::bf16_encode(a.sparse_token_input[index]);
+}
+
+// The planning CTA of materialize_sparse (blockDim.x == sparse_plan_threads(Experts)). Also bound as the last-arrival
+// epilogue of the grouped router/top-k launch (SparsePlanAfterRoute below): same body, same stores.
+template<unsigned Experts, unsigned TopK, bool ClearArrivals>
+__device__ __forceinline__ void sparse_plan_block(const Args& a) {
     using Policy = CsrPolicy<Experts, TopK>;
     constexpr unsigned kWaves = Experts / 32U;
     __shared__ unsigned masks[2][Experts], starts[Experts], totals[2][kWaves], failure;
     const unsigned t = threadIdx.x;
-    if constexpr (TokenImage) {
-        if (blockIdx.x != 0U) {
-            const auto index = std::size_t{blockIdx.x - 1U} * blockDim.x + t;
-            if (index < std::size_t{a.rows} * a.workspace.hidden)
-                a.workspace.bf16[index] = weight::scalar_float::bf16_encode(a.sparse_token_input[index]);
-            return;
-        }
-    }
     if constexpr (ClearArrivals)
         for (unsigned panel = t; panel < a.sparse_panels; panel += blockDim.x)
             a.sparse_arrivals[panel] = 0U;
@@ -344,11 +349,55 @@ void materialize_sparse(Args a) {
     }
 }
 
+template<unsigned Experts, unsigned TopK, bool TokenImage, bool ClearArrivals>
+__global__ __launch_bounds__(sparse_plan_threads(Experts))
+void materialize_sparse(Args a) {
+    if constexpr (TokenImage) {
+        if (blockIdx.x != 0U) {
+            sparse_token_image_chunk(a, blockIdx.x - 1U);
+            return;
+        }
+    }
+    sparse_plan_block<Experts, TopK, ClearArrivals>(a);
+}
+
+// materialize_sparse as the epilogue of the grouped BF16 router/top-k launch (route_wave_kernel.hpp
+// bf16_route_topk_hip, After hook): CTA b < image_chunks writes token-image chunk b before its projection; the
+// last-arrival CTA runs sparse_plan_block after the selection. Same expressions and stores as the separate launch.
+// Admission (host): enqueue_sparse's checks (down panel arrivals cleared by the same block), the planner's failure word is the router's
+// arrival ticket (the plan then writes its verdict there, as the separate launch did), and the CTA shape matches.
+template<unsigned Experts, unsigned TopK>
+struct SparsePlanAfterRoute {
+    Args args;
+    unsigned image_chunks;  // 0 without a token image
+    static constexpr unsigned kThreads = sparse_plan_threads(Experts);
+    __device__ void before() const {
+        if (blockIdx.x < image_chunks) sparse_token_image_chunk(args, blockIdx.x);
+    }
+    __device__ void after() const {
+        __syncthreads();  // the selecting wave's ids / weights / status stores, block scope
+        sparse_plan_block<Experts, TopK, true>(args);  // clears sparse_panels words (none when 0)
+    }
+    static std::optional<SparsePlanAfterRoute> bind(const Args& a, const unsigned* arrivals, unsigned blocks,
+                                                    unsigned threads) {
+        if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a) ||
+            (a.sparse_panels != 0U && !a.sparse_arrivals) || a.out.failure != arrivals || threads != kThreads)
+            return std::nullopt;
+        unsigned chunks = 0U;
+        if (a.sparse_token_input) {
+            const auto need = (std::uint64_t{a.rows} * a.workspace.hidden - 1U) / kThreads + 1U;
+            if (need > blocks) return std::nullopt;
+            chunks = static_cast<unsigned>(need);
+        }
+        return SparsePlanAfterRoute{a, chunks};
+    }
+};
+
 template<unsigned Experts, unsigned TopK>
 inline hipError_t enqueue_sparse(const Args& a, hipStream_t stream) {
     if (!fits(a) || a.experts != Experts || a.top_k != TopK || a.register_selected || !fits_sparse_decode(a))
         return hipErrorInvalidValue;
-    constexpr unsigned threads = std::max(Experts, kSparseAssignments);
+    constexpr unsigned threads = sparse_plan_threads(Experts);
     if (a.sparse_panels != 0U && !a.sparse_arrivals) return hipErrorInvalidValue;
     const auto blocks = a.sparse_token_input
         ? (std::uint64_t{a.rows} * a.workspace.hidden - 1U) / threads + 2U : 1U;

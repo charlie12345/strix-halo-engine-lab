@@ -1,12 +1,15 @@
 // Host test of STRIX_SERVE_WIDE_MIXED_GRAPHS (default off): a verify-kind mixed pass above the model's verify rows
 // gets a padded width class from the shared ladder up to the pass budget (on), and keeps the incumbent clamp (off).
 #include "strix/exec/cohort_programs.hpp"
+#include "strix/exec/step_lanes.hpp"
 #include "strix/serve/mixed_verify.hpp"
 #include "strix/serve/proposal_depth.hpp"
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -26,6 +29,41 @@ int main() {
     constexpr std::uint32_t verify_rows = 8U;
     unsetenv("STRIX_SERVE_WIDE_MIXED_GRAPHS");
     check(!strix::serve::wide_mixed_graphs_enabled(), "default off", 0U, 0U);
+    // Pad rows of a padded rung: the window table marks every row past the live rows invalid (no step_valid, so no
+    // K/V append, no sample, no id) and points them at the first live slot/position (no foreign slot is read).
+    namespace ex = strix::exec;
+    for (std::uint32_t live = verify_rows + 1U; live <= 512U; ++live) {
+        const auto rung = padded_verify_width(live, 512U);
+        check(rung >= live && rung <= 512U, "rung holds live rows", live, 512U);
+        std::vector<ex::CohortWindow> windows;
+        std::vector<std::uint32_t> tokens(live, 7U);
+        for (std::uint32_t left = live, slot = 0U; left != 0U; ++slot) {
+            const auto rows = left < 8U ? left : 8U;
+            windows.push_back({slot, 100U, rows, false});
+            left -= rows;
+        }
+        std::vector<ex::CohortTableRow> table(rung);
+        const auto sub = ex::fill_cohort_window_table(table, windows, tokens, 128U, 4096U);
+        check(sub.header.active_rows == live && sub.header.width == rung, "header live/rung", live, rung);
+        for (std::uint32_t r = live; r < rung; ++r)
+            check(table[r].flags == 0U && table[r].token == 0U && table[r].slot == windows.front().slot,
+                  "pad row inert", r, rung);
+    }
+    // The tier binds the default: FAST/TURBO on, EXACT off; an explicit value wins either way.
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::fast);
+    check(strix::serve::wide_mixed_graphs_enabled(), "fast default on", 0U, 0U);
+    strix::serve::unbind_wide_mixed_graphs_default();
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::turbo);
+    check(strix::serve::wide_mixed_graphs_enabled(), "turbo default on", 0U, 0U);
+    bool threw = false;
+    try { strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::standard); } catch (const std::logic_error&) { threw = true; }
+    check(threw, "second bind with another tier throws", 0U, 0U);
+    setenv("STRIX_SERVE_WIDE_MIXED_GRAPHS", "0", 1);
+    check(!strix::serve::wide_mixed_graphs_enabled(), "explicit off wins", 0U, 0U);
+    unsetenv("STRIX_SERVE_WIDE_MIXED_GRAPHS");
+    strix::serve::unbind_wide_mixed_graphs_default();
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::standard);
+    check(!strix::serve::wide_mixed_graphs_enabled(), "default tier off", 0U, 0U);
     for (const std::uint32_t budget : {16U, 32U, 64U, 128U, 256U, 512U}) {
         // Non-verify kinds and rows within the verify rows are unchanged by the switch.
         check(mixed_graph_capacity(false, budget, verify_rows, false) == budget, "decode kind keeps budget", 0U, budget);

@@ -54,6 +54,7 @@ template <class Lanes>
 struct WmmaShortLanes : Lanes {
     static constexpr bool kWmmaShortSingletons = true;
     bool independent;
+    unsigned short_keys;  // HipDecodeWmma::short_keys() of the paired WMMA launch
 
     __device__ bool continues_window(unsigned index) const {
         return !independent && Lanes::continues_window(index);
@@ -63,8 +64,10 @@ struct WmmaShortLanes : Lanes {
 template <class Policy>
 inline constexpr bool lowbit_paged = [] {
     if constexpr (DensePagedPieces<Policy> && requires { Policy::kv_form; }) {
+        // The E4M3 group-32 form decodes through the same read_piece as the 4-bit forms; without it the FP8 KV
+        // (--kv fp8) took the spilling flash_lanes fallback.
         return Policy::kv_form == kv::Form::int4_g16 || Policy::kv_form == kv::Form::nvfp4_g16_row ||
-               Policy::kv_form == kv::Form::nvfp4_g16_paged;
+               Policy::kv_form == kv::Form::nvfp4_g16_paged || Policy::kv_form == kv::Form::e4m3_e8m0_g32;
     }
     return false;
 }();
@@ -166,7 +169,7 @@ __global__ __launch_bounds__(threads<Policy>) void flash(BaseArgs base, Lanes la
     auto args = prepared_lane_args<Policy>(base, lanes, first);
     args.rows = rows;
     if constexpr (requires { Lanes::kWmmaShortSingletons; }) {
-        if (!hip_decode_wmma_short(args.first_position, args.window)) return;
+        if (!hip_decode_wmma_short(args.first_position, args.window, lanes.short_keys)) return;
     }
     if (!Policy::valid(args)) {
         if (threadIdx.x == 0U && split == 0U) atomicOr(base.failure, 2U);

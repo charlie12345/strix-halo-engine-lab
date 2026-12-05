@@ -318,6 +318,80 @@ void check_grouped(std::mt19937& rng) {
               << int{m[1].header.base} << '/' << int{m[2].header.base} << ", rows 1..17/32/33/63/64 == standalone bitwise)"
               << " grouped_digest=" << std::hex << grouped_digest << " standalone_digest=" << single_digest << std::dec << '\n';
 
+    // Member inputs: q, k and v read different activation rows and share one launch. Each output equals the
+    // standalone entry on its own input bitwise; at a fixed slice count the split form equals the per-member split.
+    {
+        std::vector<std::unique_ptr<Buffer<float>>> inputs;
+        for (std::size_t p = 0; p < outputs.size(); ++p) {
+            std::vector<float> xp(max_rows * k);
+            for (auto& v : xp) v = act(rng);
+            inputs.push_back(std::make_unique<Buffer<float>>(xp.size()));
+            inputs.back()->upload(xp);
+        }
+        namespace small = core::f16_tile_gemm::small_m;
+        const auto compare = [&](const char* what, unsigned rows) {
+            hip_check(hipDeviceSynchronize(), "member inputs sync");
+            for (std::size_t p = 0; p < outputs.size(); ++p) {
+                std::vector<float> a(rows * outputs[p]), b(rows * outputs[p]);
+                grouped[p]->download(a);
+                single[p]->download(b);
+                if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0)
+                    throw std::runtime_error(std::string("SP4 member-input ") + what + " projection " + std::to_string(p) +
+                                             " rows " + std::to_string(rows) + " differs from its own input's launch");
+            }
+        };
+        for (const unsigned rows : {1U, 2U, 7U, 15U, 16U, 17U, 33U, 64U}) {
+            std::vector<core::InputRowProjection<core::ResidentRowProjection>> members;
+            for (std::size_t p = 0; p < outputs.size(); ++p)
+                members.push_back({inputs[p]->data, {views[p], static_cast<unsigned>(outputs[p]), grouped[p]->data}});
+            hip_check(core::enqueue_resident_sp4_member_inputs<capacity>(k, rows, members, nullptr,
+                          core::LowBitArithmetic::f16_group_scale), "sp4 member inputs");
+            for (std::size_t p = 0; p < outputs.size(); ++p)
+                hip_check(core::enqueue_resident_q8_rows(views[p], static_cast<unsigned>(outputs[p]), inputs[p]->data, rows,
+                                                         single[p]->data, nullptr, core::LowBitArithmetic::f16_group_scale),
+                          "sp4 standalone own input");
+            compare("grouped", rows);
+            // An aliased output (member 1 writes over member 0's input) is refused by the admission status.
+            auto aliased = members;
+            aliased[1].projection.output = inputs[0]->data;
+            if (core::enqueue_resident_sp4_member_inputs<capacity>(k, rows, aliased, nullptr,
+                    core::LowBitArithmetic::f16_group_scale) == hipSuccess)
+                throw std::runtime_error("SP4 member inputs admitted an output aliasing another member's input");
+        }
+        unsigned panels = 0U;
+        for (const auto n : outputs) panels += core::sp4_projection_panels(static_cast<unsigned>(n));
+        const auto partial_floats = core::sp4_split_k_partial_floats(core::kSp4SplitKMaxRows, panels, 4U);
+        Buffer<float> partials(partial_floats);
+        const std::span<float> workspace(partials.data, partial_floats);
+        for (const unsigned rows : {1U, 16U}) {
+            core::f16_tile_gemm::Q8ProjectionGroup<capacity> group{};
+            small::OuterScales<capacity> outer{};
+            small::MemberInputs<capacity> member_inputs{};
+            for (std::size_t p = 0; p < outputs.size(); ++p) {
+                outer.value[group.count] = std::ldexp(1.0F, m[p].header.base);
+                member_inputs.a[group.count] = inputs[p]->data;
+                group.append({w[p]->data, static_cast<unsigned>(outputs[p]), grouped[p]->data});
+            }
+            for (const unsigned slices : {2U, 4U}) {
+                hip_check(slices == 2U ? small::gemm_sp4_split<2U>(nullptr, rows, k, group, outer, workspace, nullptr, member_inputs)
+                                       : small::gemm_sp4_split<4U>(nullptr, rows, k, group, outer, workspace, nullptr, member_inputs),
+                          "sp4 member-input split");
+                for (std::size_t p = 0; p < outputs.size(); ++p) {
+                    core::f16_tile_gemm::Q8ProjectionGroup<capacity> one{};
+                    small::OuterScales<capacity> one_outer{{std::ldexp(1.0F, m[p].header.base)}};
+                    one.append({w[p]->data, static_cast<unsigned>(outputs[p]), single[p]->data});
+                    hip_check(slices == 2U ? small::gemm_sp4_split<2U>(inputs[p]->data, rows, k, one, one_outer, workspace, nullptr)
+                                           : small::gemm_sp4_split<4U>(inputs[p]->data, rows, k, one, one_outer, workspace, nullptr),
+                              "sp4 per-member split");
+                }
+                compare(slices == 2U ? "split2" : "split4", rows);
+            }
+        }
+        std::cout << "sp4 member-input check PASS (q/k/v 3072/1024/1024 x " << k
+                  << ", three inputs, rows 1/2/7/15/16/17/33/64 == own-input standalone bitwise; split 2/4 rows 1/16"
+                  << " == per-member split bitwise; aliased output refused)\n";
+    }
+
     // Force the shared dispatch to split a group with partial panels and different outer scales.
     constexpr unsigned rows = 2U;
     constexpr std::array tails{65U, 129U, 1U};

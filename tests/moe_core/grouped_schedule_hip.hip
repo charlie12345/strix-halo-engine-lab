@@ -8,7 +8,7 @@
 // interleaved twice (A B C .. A B C ..), and GB/s over the distinct expert bytes. Exit 1 on a failed check.
 // With --bench-sparse: the two gfx1151 sparse WMMA geometries.
 // With --bench-sparse-v4: resident CSR/image, gate/up, down and combine on fixed routes.
-// With --bench-pretile-fp16: same-bank BF16/FP16 ABBA and singleton identity through M64.
+// With --bench-pretile-fp16: same-bank BF16/FP16 ABBA and singleton identity, decode and prefill heights 1 .. 257.
 // With --bench-pretile-wide: resident NVFP4 at 16/32/64 decode rows and 257 prefill rows. Use a kernel trace to split
 // each visit's time by stage. The first call of each shape compares complete results to the staged BF16 reference.
 #include <hip/hip_runtime.h>
@@ -557,17 +557,25 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
         constexpr auto bf16 = grouped::Arithmetic::bf16;
         constexpr auto fp16 = grouped::Arithmetic::pretile_fp16;
         bool differed = false;
-        for (const unsigned n : {1U, 2U, 4U, 8U, 9U, 16U, 17U, 32U, 33U, 64U, C::max_rows}) {
+        // Decode (verify) passes above kPretileDecodeRows stay on FP16 too: a served pass height depends on request
+        // timing, so an FP16/BF16 cliff there made a row's bits depend on its neighbours. Heights 65 and 257 run
+        // as decode and as prefill; each must admit FP16 and match the singleton row bits.
+        struct Height { unsigned rows; bool prefill; };
+        for (const Height height : {Height{1U, false}, Height{2U, false}, Height{4U, false}, Height{8U, false},
+                                        Height{9U, false}, Height{16U, false}, Height{17U, false}, Height{32U, false},
+                                        Height{33U, false}, Height{64U, false}, Height{65U, false}, Height{65U, true},
+                                        Height{C::max_rows, false}, Height{C::max_rows, true}}) {
+            const unsigned n = height.rows;
+            const bool prefill = height.prefill;
             const auto full_ids = std::span(routes.ids).first(n * kTopK);
-            const bool prefill = n == C::max_rows;
-            const auto schedule = grouped::pretile_schedule(n, prefill);
+            const auto schedule = grouped::pretile_schedule(n, prefill || n > grouped::kPretileDecodeRows);
             const auto program = dispatch::bind_pretile_program<C>(
                 prefill ? grouped::Schedule::automatic : grouped::Schedule::sparse_decode, n, F,
                 {.bf16 = {}, .fp32 = {}, .activation = {d.act, std::size_t{assignments} * kInter}, .sparse_pretile = pretile},
                 {.activation = strix::lowprec::MatrixClass::bf16, .min_rows = 1U, .max_rows = 64U,
                  .register_wmma = false, .includes_verify = true, .hip_fp16 = true}, prefill, false);
             if (!program.fp16() || program.schedule != schedule) {
-                std::cerr << "FP16 pretile admission failed at " << n << " rows\n";
+                std::cerr << "FP16 pretile admission failed at " << n << " rows prefill=" << prefill << '\n';
                 ok = false;
                 break;
             }
@@ -581,7 +589,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 // Output fingerprint per row count: run-time levers that keep the bits print the same value.
                 std::uint64_t fnv = 14695981039346656037ULL;
                 for (const float x : actual) fnv = (fnv ^ std::bit_cast<std::uint32_t>(x)) * 1099511628211ULL;
-                std::cout << "fp16 output rows=" << n << " fnv=" << std::hex << fnv << std::dec << '\n';
+                std::cout << "fp16 output rows=" << n << " prefill=" << prefill << " fnv=" << std::hex << fnv << std::dec << '\n';
             }
             // Gate: the straight-line and loop one-stage bodies give the same bits (same K16 order).
             for (const int straight : {0, 1}) {
@@ -614,7 +622,7 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
                 return host_copy(failure.data(), 1U)[0] == 0U &&
                        std::memcmp(single.data(), actual.data() + offset, kHidden * sizeof(float)) == 0;
             };
-            if (!matches_singleton(n - 1U) || (n > 64U && !matches_singleton(63U))) {
+            if (!matches_singleton(n - 1U) || (n > 64U && (!matches_singleton(63U) || !matches_singleton(64U)))) {
                 std::cerr << "FP16 singleton identity failed at " << n << " rows\n";
                 ok = false;
                 break;
@@ -625,6 +633,24 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             require_hip(submit(n, schedule, bf16), "BF16 pretile control");
             const auto control = host_copy(output.data(), output_elements);
             differed |= actual != control;
+            {
+                // Closeness gate: FP16 arithmetic is lossy versus the BF16 control but must stay near it (gfx1151:
+                // rel_l2 ~0.0077 at every height; a wrong block-scale rebias gave 0.567 and garbage tokens).
+                double err = 0.0, ref = 0.0;
+                for (std::size_t i = 0U; i < output_elements; ++i) {
+                    const double e = double(actual[i]) - double(control[i]);
+                    err += e * e;
+                    ref += double(control[i]) * double(control[i]);
+                }
+                const double rel = ref > 0.0 ? std::sqrt(err / ref) : std::sqrt(err);
+                std::cout << "fp16 vs bf16 rows=" << n << " prefill=" << prefill << " rel_l2=" << rel << '\n';
+                if (!(rel < 2e-2)) {
+                    std::cerr << "FP16 pretile output far from the BF16 control at " << n << " rows (rel_l2 " << rel
+                              << ")\n";
+                    ok = false;
+                    break;
+                }
+            }
             if (host_copy(failure.data(), 1U)[0] != 0U || !finite_f32(control)) {
                 std::cerr << "BF16 control failed at " << n << " rows\n";
                 ok = false;

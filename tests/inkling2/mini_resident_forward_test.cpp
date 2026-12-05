@@ -753,6 +753,58 @@ bool check_draft_tap_frontier() {
 
 }  // namespace
 
+// Copy fold (STRIX_SERVE_COPY_FOLD): the folded walk reads the same bytes as the copying incumbent, so every output row
+// and the committed state are bitwise equal, with the 8 block copies, the loop entry save and its 2 restores gone.
+struct CountingRingBackend : RingBackend {
+    unsigned copies = 0;
+    template <class T>
+    void copy(std::span<const T> source, std::span<T> output) {
+        ++copies;
+        RingBackend::copy(source, output);
+    }
+};
+
+bool check_copy_fold_bitwise() {
+    struct Lane {
+        Lane()
+            : plan(kRingEnd, 2U), keys(plan.kv_elements_per_plane()), values(keys.size()),
+              histories(plan.convolution_elements()), history_backup(histories.size()),
+              scratch(mini_resident_activation_elements(2U)), kv_backup(mini_resident_max_kv_checkpoint_elements()),
+              state(plan, {keys, values}, histories), forward(backend, state, {scratch, history_backup, kv_backup}) {}
+        MiniSessionStatePlan plan;
+        std::vector<std::uint16_t> keys, values;
+        std::vector<float> histories, history_backup, scratch;
+        std::vector<std::uint16_t> kv_backup;
+        CountingRingBackend backend;
+        MiniResidentSessionState state;
+        MiniResidentForward<CountingRingBackend> forward;
+    };
+    auto run = [](int fold, std::vector<float>& outputs, Lane& lane) {
+        strix::core::copy_fold_fixture_override() = fold;
+        std::array<float, 2U * kHiddenWidth> input{}, output{};
+        unsigned first = 0U;
+        for (const unsigned rows : {2U, 1U, 1U, 2U, 1U}) {
+            for (unsigned i = 0; i < rows * kHiddenWidth; ++i)
+                input[i] = static_cast<float>(first + i / kHiddenWidth) + static_cast<float>(i % kHiddenWidth) / 512.0F;
+            lane.backend.reset_trace();
+            lane.backend.bank_index = 0;
+            lane.forward.append({first, rows}, std::span<const float>(input).first(std::size_t{rows} * kHiddenWidth),
+                                std::span(output).first(std::size_t{rows} * kHiddenWidth));
+            outputs.insert(outputs.end(), output.begin(), output.begin() + std::ptrdiff_t{rows} * kHiddenWidth);
+            first += rows;
+        }
+        strix::core::copy_fold_fixture_override() = -1;
+    };
+    Lane incumbent, folded;
+    std::vector<float> want, got;
+    run(0, want, incumbent);
+    run(1, got, folded);
+    constexpr unsigned kAppends = 5U, kFolded = 8U + 1U + 2U;
+    return want.size() == got.size() && equal_rows(want, got) && equal_rows(incumbent.histories, folded.histories) &&
+           incumbent.keys == folded.keys && incumbent.values == folded.values &&
+           incumbent.backend.copies == folded.backend.copies + kAppends * kFolded;
+}
+
 int main() {
     constexpr auto schedule = mini_schedule();
     static_assert(MiniDSparkTapPlan::index(5) == 0U && schedule[5].physical_layer == 5U);
@@ -862,6 +914,7 @@ int main() {
             head_backend.finish_calls != 2U) return 15;
     }
     if (!check_ring_append()) return 16;
+    if (!check_copy_fold_bitwise()) return 30;
     if (!check_discarded_capture()) return 19;
     if (!check_draft_tap_frontier()) return 20;
     if (!check_single_row_window_without_tape()) return 29;

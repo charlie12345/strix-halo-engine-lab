@@ -9,8 +9,12 @@ struct HipDecodeWmma {
     static constexpr unsigned panel_queries = 16U;
     static constexpr unsigned query_pack = 2U * panel_queries;
     static constexpr auto identity = "attn.hip.decode-wmma-bq32@4";
-    static constexpr auto row_identity = "attn.hip.decode-wmma-bq16-row@5";
+    static constexpr auto row_identity = "attn.hip.decode-wmma-bq16-row@6";
     static constexpr unsigned min_decode_keys = 2048U;
+    // Row mode (@6): one decode row admits WMMA from 512 visible keys, so a 1024-key sliding window packs its GQA
+    // group into one BQ16 panel with four key streams (gfx1151 no-model bench 12-05: window 1024, 31.2 -> 23.9 us)
+    // instead of the per-head lane flash. Shorter rows keep the lane flash.
+    static constexpr unsigned row_min_decode_keys = 512U;
 
     bool enabled = false;
     bool independent_rows = false;
@@ -54,10 +58,12 @@ struct HipDecodeWmma {
     // A verified row can reuse the same keys even in a short context.
     // For ordinary one-row decode, reserve the trial for long key spans.
     // Independent queries share no window: each one packs as a single row.
+    // The one-row crossover of this route; the WMMA launch and its short-row lane launch filter rows by it.
+    [[nodiscard]] constexpr unsigned short_keys() const { return row_schedule ? row_min_decode_keys : min_decode_keys; }
     [[nodiscard]] constexpr HipDecodeWmma for_window(unsigned rows, unsigned visible_keys) const {
         auto result = *this;
         result.max_window_rows = independent_rows ? 1U : rows;
-        result.enabled = enabled && (result.max_window_rows > 1U || visible_keys >= min_decode_keys);
+        result.enabled = enabled && (result.max_window_rows > 1U || visible_keys >= short_keys());
         return result;
     }
 };

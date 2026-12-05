@@ -181,7 +181,7 @@ public:
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
                      bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
-                     CliGroupedMoeRequest grouped_moe = {})
+                     CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& draft_env = {})
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -221,7 +221,8 @@ public:
         if (dspark) drafter_.emplace(decoder_, load.positions, dspark);
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
-            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier);
+            dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier,
+                strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, draft_env);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
@@ -636,7 +637,8 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
     }
     std::unique_ptr<MiniResidentDFlash> draft;
     if (options.dflash) {
-        draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile);
+        draft = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder}, options.dflash, options.tier.profile,
+            strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, options.weights.tier.env);
         std::cerr << "strix-dflash-gate/v1 scores first-proposal-preselector\n";
     }
     if (mini_route_prune(options.tier)) std::cerr << "Inkling route_prune " << kMiniRoutePrune << '\n';
@@ -1123,7 +1125,7 @@ int main(int argc, char** argv) {
                             block_scaled_moe_decode, served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
-                                options.cuda_fixed_grouped_bound));
+                                options.cuda_fixed_grouped_bound), options.weights.tier.env);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

@@ -143,7 +143,8 @@ inline constexpr std::array<Row, 20> kRows{{
       detail::D(detail::kShadowRead, Gate::none, "E4M3-RNE shadow, explicit")}},
     // Inkling2 mini: paged writer and prepared attention reader. HIP gate v2 (route=kv vs paged BF16, gfx1151, 36
     // held-out windows, 2,268 rows): int8 FAST+TURBO PASS (replay KL 0.0002), int4 / nvfp4 TURBO PASS only (FAST fails
-    // 11 / 12 windows, flip ratio 2.83 / 2.97), fp8 FAST+TURBO PASS but slower than int8 (no packed decode body).
+    // 11 / 12 windows, flip ratio 2.83 / 2.97), fp8 FAST+TURBO PASS, measured on the spilling fallback reader; the
+    // packed decode body now reads fp8 too (gate and timing on that reader pending).
     // At 131,072 context BF16 admitted 20 slots, INT8 39, INT4 / NVFP4 64. Use the gated tier candidates
     // under resident memory pressure. At 4K the served INT8 timing trailed BF16, which also met the slot target.
     {Engine::inkling, Backend::hip, "inkling2-hip", kvp::Precision::bf16, {}, kvp::bit(kvp::Precision::fp8),

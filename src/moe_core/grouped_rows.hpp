@@ -160,8 +160,9 @@ struct ImageOperand {
 };
 #endif
 
+// Returns the stored value (a per-channel consumer fused after the combine continues from it).
 template <class Operand, bool Weighted = true>
-__device__ __forceinline__ void combine_column(const typename Operand::Args& args, typename Operand::State state,
+__device__ __forceinline__ float combine_column(const typename Operand::Args& args, typename Operand::State state,
                                                std::size_t row, std::size_t column) {
     float sum = 0.0F;
     for (unsigned slot = 0; slot < args.top_k; ++slot) {
@@ -174,7 +175,9 @@ __device__ __forceinline__ void combine_column(const typename Operand::Args& arg
             sum = __fadd_rn(sum, rounded_bf16<true>(Operand::load(args, state, offset)));
         }
     }
-    args.output[row * args.output_stride + column] = rounded_bf16<true>(sum);
+    const float stored = rounded_bf16<true>(sum);
+    args.output[row * args.output_stride + column] = stored;
+    return stored;
 }
 
 // The one combine: failure guard, grid traversal, expert order, weight-first product, adds and final round.

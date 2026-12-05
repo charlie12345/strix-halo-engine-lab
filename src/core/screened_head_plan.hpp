@@ -192,6 +192,18 @@ inline PlaneView make_view(const ResidentPlan& plan, const void* data, const voi
 // Off switch of every binding (EXACT: same token and status either way). STRIX_SCREENED_HEAD=0 restores the full head.
 inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
 
+// Plane code width of the BF16 binding (EXACT at every width: the bound is rigorous, so a narrower plane only changes how
+// many rows the BF16 rescore keeps). STRIX_SCREENED_HEAD_BITS=8 (default) | 4 | 2. Measured on gfx1151 (inkling2 C1 EXACT,
+// K 2304, 201024 rows): 4 bits reads 1296 instead of 2448 B per row, pass 1 2181 -> 1801 us, pass 2 5.7 -> 7.3 us, same
+// ids; the served route screens verify lanes (4-8) on this plane, which is not yet measured at 4 bits, so 8 stays default.
+inline unsigned plane_bits() {
+    static const unsigned bits = [] {
+        constexpr unsigned table[] = {8U, 4U, 2U};
+        return table[env_choice("STRIX_SCREENED_HEAD_BITS", 0U, {"8", "4", "2"})];
+    }();
+    return bits;
+}
+
 // ---- Lanes: several independent activation rows against the same head (cohort lanes, verify rows). ----
 // Lane l has its own x (x + l * x_stride), its own State, candidate list, bounds and stored G(y), and its own pick
 // (emitted as row l). Pass 1 reads each plane row once for a group of up to kMaxPass1Lanes lanes (the bytes that make the
@@ -419,11 +431,16 @@ struct RescoreState {
 };
 static_assert(sizeof(RescoreState) == 16U, "rescore state is four 32-bit words");
 
-// Scratch: RescoreState[lanes] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] | y[lanes][max(capacity, rows)].
-// The state and histogram parts (`cleared` bytes from the start) are zeroed by every enqueue before its first launch.
+// Scratch: RescoreState[lanes] | done[lanes][kRescoreDoneWords] | hist[lanes][2][kRescoreBins] | ids[lanes][capacity] |
+// y[lanes][max(capacity, rows)]. The state, block-counter and histogram parts (`cleared` bytes from the start) are zeroed
+// by every enqueue before its first launch. done[lane][digit - 1] counts the finished histogram blocks of that digit (the
+// last one runs the digit's select, hip_screened_head.hpp rescore_hist_kernel); done[lane][2] counts the finished pass-2
+// blocks of the lane (the last one runs the lane's scatter, rescore_pass2_scatter_kernel).
+inline constexpr unsigned kRescoreDoneWords = 3U;
 struct RescoreLayout {
     std::size_t hist, ids, y, cleared, bytes;
     std::size_t hist_stride, ids_stride, y_stride;
+    std::size_t done = 0U;
 };
 constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigned lanes) noexcept {
     if (lanes == 0U || lanes > kMaxRescoreLanes) return {};
@@ -431,14 +448,16 @@ constexpr RescoreLayout rescore_layout(unsigned rows, unsigned capacity, unsigne
     constexpr std::size_t hist_stride = 2U * kRescoreBins;
     const auto ids_bytes = up(std::uint64_t{capacity} * 4U);
     const auto y_bytes = up(std::uint64_t{std::max(rows, capacity)} * 4U);
-    const auto hist = up(std::uint64_t{lanes} * sizeof(RescoreState));
+    const auto done = std::uint64_t{lanes} * sizeof(RescoreState);
+    const auto hist = up(done + std::uint64_t{lanes} * kRescoreDoneWords * sizeof(unsigned));
     const auto ids = hist + std::uint64_t{lanes} * hist_stride * 4U;
     const auto y = ids + lanes * ids_bytes;
     const auto bytes = y + lanes * y_bytes;
     if (bytes > std::numeric_limits<std::size_t>::max()) return {};
     return {static_cast<std::size_t>(hist), static_cast<std::size_t>(ids), static_cast<std::size_t>(y),
             static_cast<std::size_t>(ids), static_cast<std::size_t>(bytes), hist_stride,
-            static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U)};
+            static_cast<std::size_t>(ids_bytes / 4U), static_cast<std::size_t>(y_bytes / 4U),
+            static_cast<std::size_t>(done)};
 }
 
 // Blocks per lane of the histogram and compaction passes (each thread visits 8 rows of a 256-thread block).

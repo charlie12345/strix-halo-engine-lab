@@ -1,3 +1,4 @@
+#include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
@@ -2486,7 +2487,90 @@ void cuda_served_route_incumbent() {
 
 } // namespace
 
+// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds the head-only sp4t) keeps its
+// measured band (kMiniSp4GateDecodeBand: gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
+// arm lowers to sp4t-attn, the cell states it, and the pack is not required.
+void preset_gate_band() {
+    struct Case {
+        strix::weight::WeightLoadExtent extent;
+        std::string_view device;
+        bool in_band;
+    };
+    const Case cases[] = {
+        {{2286U, 1U}, "gfx1151", true},  {{8230U, 1U}, "gfx1151", true},  {{4096U, 1U}, "gfx1151", true},
+        {{2285U, 1U}, "gfx1151", false}, {{8231U, 1U}, "gfx1151", false}, {{4096U, 8U}, "gfx1151", false},
+        {{4096U, 1U}, "sm_120", false},  {{262144U, 1U}, "gfx1151", false},
+    };
+    for (const auto& c : cases) {
+        mini::MiniWeightOptions options;
+        options.qualify = &strix::weight::kAttentionGateHeadSP4TPolicy;
+        options.qualify_decode_only = true;
+        options.preset_gate = true;
+        strix::profile::Entry cell;
+        cell.value = "sp4t-attn-gate";
+        cell.status = strix::profile::Status::explicit_env;
+        mini::mini_preset_gate_admission(options, cell, c.device, c.extent);
+        if (c.in_band) {
+            require(options.require_decode_pack && options.preset_gate && cell.value == "sp4t-attn-gate" &&
+                        options.qualify == &strix::weight::kAttentionGateHeadSP4TPolicy,
+                    "inside the band the preset gate arm runs and requires its pack");
+        } else {
+            require(!options.require_decode_pack && !options.preset_gate && cell.value == "sp4t-attn" &&
+                        cell.requested == "sp4t-attn-gate" && cell.reason.find("band") != std::string::npos &&
+                        options.qualify == &strix::weight::kAttentionHeadSP4TPolicy,
+                    "outside the band the preset gate arm lowers to sp4t-attn with a decline");
+        }
+    }
+    // Not applied (another arm took the matrices): declined loudly, never reported as the gate.
+    mini::MiniWeightOptions other;
+    other.preset_gate = true;
+    strix::profile::Entry cell;
+    cell.value = "0";
+    mini::mini_preset_gate_admission(other, cell, "gfx1151", {4096U, 1U});
+    require(!other.preset_gate && cell.value == "0" && cell.requested == "sp4t-attn-gate" &&
+                cell.reason.find("not applied") != std::string::npos,
+            "a preset gate arm that did not apply is declined");
+    // Explicit (not preset-bound): no band check.
+    mini::MiniWeightOptions own;
+    own.qualify = &strix::weight::kAttentionGateHeadSP4TPolicy;
+    strix::profile::Entry own_cell;
+    own_cell.value = "sp4t-attn-gate";
+    mini::mini_preset_gate_admission(own, own_cell, "gfx1151", {262144U, 8U});
+    require(own_cell.value == "sp4t-attn-gate" && !own.require_decode_pack, "an explicit gate arm keeps its own admission");
+}
+
+// Every preset member's prerequisites are bound too: the turbo-wide image (all members, as the option stage binds
+// them) goes through the real profile resolution and the resident tensor-weight admission of the command line and the
+// server (resolve_mini_profile + mini_tensor_weights), which refuse a member whose prerequisite lever is missing
+// (e.g. W6 register-B without the tiled W6 attention). Generic: no member list is repeated here.
+void preset_members_admitted() {
+    std::optional<strix::profile::Name> tier;
+    strix::profile::Lookup env = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_SERVE_PRESET" ? "turbo-wide" : nullptr;
+    };
+    (void)mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, env,
+                                               [](const char*, const char*) { return true; });
+    require(tier == strix::profile::Name::turbo, "turbo-wide binds TURBO");
+    for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
+        const char* v = strix::profile::environment(env, std::string(member.env).c_str());
+        require(v != nullptr && std::string_view(v) == member.value, "every member is in the bound lookup");
+    }
+    mini::MiniWeightOptions options;
+    options.tier.profile = tier;
+    options.tier.backend = "hip";
+    options.tier.env = env;
+    try {
+        const auto resolution = mini::resolve_mini_profile(options, true);
+        (void)mini::mini_tensor_weights(resolution, true);
+    } catch (const std::invalid_argument& error) {
+        std::cerr << "turbo-wide member refused: " << error.what() << '\n';
+        require(false, "every turbo-wide member's prerequisites are bound (resolution + tensor weights admit the set)");
+    }
+}
+
 int main(int argc, char** argv) try {
+    preset_members_admitted();
+    preset_gate_band();
     test_resident_screen_identity();
     test_packed_head_role_arbitration();
     cuda_served_route_incumbent();

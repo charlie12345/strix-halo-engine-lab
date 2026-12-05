@@ -85,7 +85,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
         format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,
-                                 std::nullopt, candidate, policy, group_attention_rows, register_b);
+                                 std::nullopt, candidate, policy, group_attention_rows, false,
+                                 strix::weight::W6PostScale::off, register_b);
     const auto a8 = lp::tensor_w8a8_activation(format, device.caps, k);
     const bool native = !fixed_bf16 && candidate && a8 == lp::TensorActivation::e4m3_row;
     const bool automatic_fp8 = !fixed_bf16 && lp::tensor_cuda_fp8_attention(format, schedule, device.caps, k);
@@ -118,7 +119,8 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         if (!weight::subslice(slice, {0U, std::size_t{narrow_outputs} * k * 2U}, narrow_source))
             throw std::runtime_error("could not slice the tiled W6 panel tail fixture");
         narrow_image = rp::Image::load(format, device, narrow_source, narrow_outputs, k, stream, false, schedule,
-                                       std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, register_b);
+                                       std::nullopt, false, lp::TensorActivationPolicy::by_rows, false, false,
+                                       strix::weight::W6PostScale::off, register_b);
         other_image = narrow_image.get();
     }
     const std::array<const rp::Image*, 2U> images{image.get(), other_image};
@@ -213,7 +215,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
         return width_banded && rows <= lp::kTensorW8A16MaxRows ? 1U : 0U;
     };
     std::array<std::vector<float>, 2U> references;
-    for (const auto rows : {64U, 16U, 1U, 32U, 8U, 32U, 64U, 1U}) {
+    // Register-B serves every height in chunks of 64: a 65-row call must replay the same row bits (a served round's
+    // height depends on request timing, so a height-dependent operand makes two identical runs differ).
+    std::vector<unsigned> replay_rows{64U, 16U, 1U, 32U, 8U, 32U, 64U, 1U};
+    if (register_b && m >= 65U) replay_rows.insert(replay_rows.begin(), 65U);  // the reference holds all 65 rows
+    for (const auto rows : replay_rows) {
         gpu::check(image->project(x.data(), rows, y.data(), pitch, lp::TensorEpilogue::raw, work, stream),
                    "run attention projection width replay");
         gpu::copy(output.data(), y.data(), std::size_t{rows} * pitch * sizeof(float), gpu::device_to_host, stream);
@@ -230,6 +236,17 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                 return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
             })) throw std::runtime_error("attention projection replay changed bits with M");
         }
+    }
+    if (register_b && m >= 65U) {
+        // Row 64 of the 65-row call (its 1-row tail chunk) equals the same activation projected alone.
+        gpu::check(image->project(x.data() + std::size_t{64U} * k, 1U, y.data(), pitch, lp::TensorEpilogue::raw, work,
+                                  stream), "project register-B tail row alone");
+        gpu::copy(output.data(), y.data(), n * sizeof(float), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        const auto tail = references[0].begin() + static_cast<std::ptrdiff_t>(64U) * pitch;
+        if (!std::equal(tail, tail + n, output.begin(), [](float a, float b) {
+            return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b);
+        })) throw std::runtime_error("register-B tail row changed bits with its call height");
     }
     if (fixed_bf16) {
         for (const auto row : {7U, 16U, 31U, 32U, 63U}) {

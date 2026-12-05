@@ -75,6 +75,33 @@ hipError_t enqueue_hip_bf16_embedding_step(const std::uint16_t* table, const Inp
     bf16_embedding_step_kernel<Width, Input><<<dim3((Width + 255U) / 256U, rows), dim3(256U), 0, stream>>>(table, input, output);
     return hipGetLastError();
 }
+
+// Row fills of the embedding gathers above as a norm prologue (ops::norm::enqueue_rms_bf16_rows_prologue): row r's
+// values are the same widened BF16 table words; thread t stores the columns t + k blockDim.x. Device: the device token
+// word with device_token_embedding_kernel's out-of-vocabulary row-0 rule. Step: bf16_embedding_step_kernel's token.
+struct Bf16EmbeddingDeviceRowFill {
+    const std::uint16_t* table;
+    const std::uint32_t* id;
+    unsigned vocabulary;
+    __device__ void operator()(unsigned, float* y, unsigned width) const {
+        const auto token = *id < vocabulary ? *id : 0U;
+        for (unsigned c = threadIdx.x; c < width; c += blockDim.x)
+            y[c] = numeric::bf16_bits::bf16_to_float(table[std::size_t{token} * width + c]);
+    }
+};
+template <class Input>
+struct Bf16EmbeddingStepFill {
+    const std::uint16_t* table;
+    const Input* input;
+    __device__ void operator()(unsigned row, float* y, unsigned width) const {
+        const auto token = [&] {
+            if constexpr (std::is_same_v<Input, exec::StepBlock>) return input->row[row].token;
+            else return input[row].token;
+        }();
+        for (unsigned c = threadIdx.x; c < width; c += blockDim.x)
+            y[c] = numeric::bf16_bits::bf16_to_float(table[std::size_t{token} * width + c]);
+    }
+};
 #endif
 
 }  // namespace strix::core

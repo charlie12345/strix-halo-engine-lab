@@ -98,23 +98,48 @@
         }
         if (route_.packed_moe && !grouped_decode) {
             const auto prune = mini_route_prune_for_visit(route_prune_, chunk_kind_, visit.logical_layer);
-            enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
+            const auto packed = [&](const auto& packed_tail) {
+                enqueue_packed_decode(layer, rows, input, logits, bias, output, buffers, matrices, planned.failure,
 #if defined(__HIPCC__)
-                                  router,
+                                      router,
 #endif
-                                  prune, planned.combine_rows, planned.assignment_weights, tail,
-                                  {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
+                                      prune, planned.combine_rows, planned.assignment_weights, packed_tail,
+                                      {moe_bf16_.span().size(), packed_route_scratch, moe_fp32_.span()});
+            };
+#if defined(__HIPCC__)
+            // The R1 tail only on the route moe_tail_enabled admitted it for; else the caller's nodes run.
+            if constexpr (Tail::enabled) {
+                if (!packed_moe_tail()) {
+                    packed(moe_core::r1_tail::NoTail{});
+                    return;
+                }
+                if (moe_tail_done_) *moe_tail_done_ = true;
+            }
+#endif
+            packed(tail);
             return;
         }
+#if defined(__HIPCC__)
+        if constexpr (std::is_same_v<Tail, moe_core::grouped_microscaled::DownTail>) {
+            workspace.down_tail = &tail;
+            workspace.down_tail_done = moe_tail_done_;
+        } else if constexpr (Tail::enabled) {
+            throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
+        }
+#else
         if constexpr (Tail::enabled) throw std::logic_error("Inkling 2 Mini: MoE tail without the packed route");
+#endif
 #if defined(__HIPCC__)
         if (moe_core::grouped_microscaled::pretile_descriptor_rows(schedule) != 0U)
             planned.tile_capacity = tiles_;
-        const auto fused_route = moe_core::try_enqueue_grouped_bf16_route_topk<
-            MiniRoutePolicy, detail::MiniMoeMath, moe::RouteWaveTraits<true, true>>(
-            schedule, rows, kHiddenWidth, input.data(), router.data(), logits.data(), bias.data(),
-            buffers.ids.data(), buffers.weights.data(), buffers.status.data(), planned.failure, stream_,
-            dense_policy_.hip_fused_router());
+        const MiniGroupedRoute grouped_route{schedule, rows, input.data(), router.data(), logits.data(), bias.data(),
+                                             buffers.ids.data(), buffers.weights.data(), buffers.status.data(),
+                                             planned.failure, dense_policy_.hip_fused_router()};
+        // Deferred: the resident route hook launches it (with the sparse plan as its epilogue when admitted).
+        const bool defer_route = MiniGroupedRoute::enabled() && !gate_route_tap_ && !weights_.sp3_experts() &&
+            format != weight::microscaled::MatrixFormat::affine4 && grouped_route.admits();
+        const auto fused_route = defer_route ? std::optional<hipError_t>{hipSuccess}
+                                             : grouped_route.enqueue(stream_);
         if (fused_route) {
             check(*fused_route);
         } else {
@@ -135,13 +160,15 @@
                                                                          matrices, csr, planned, workspace, stream_,
                                                                          gate_route_tap_, {},
                                                                          integer_moe<MiniMoeNarrowConfig>(layer),
-                                                                         schedule, fused_route.has_value()));
+                                                                         schedule, fused_route.has_value(),
+                                                                         defer_route ? &grouped_route : nullptr));
         else
             check(enqueue_mini_hip_resident_moe(layer, rows, input, logits, bias, output, buffers,
                                                 matrices, csr, planned, workspace, stream_, gate_route_tap_,
                                                 iu4 ? moe_core::grouped_iu4a4::Selection{&iu4_images_[layer]}
                                                     : moe_core::grouped_iu4a4::Selection{}, integer_moe<MiniMoeConfig>(layer),
-                                                schedule, fused_route.has_value()));
+                                                schedule, fused_route.has_value(),
+                                                defer_route ? &grouped_route : nullptr));
 #else
         // BF16 tile panel (STRIX_CUDA_MOE_BF16_PANEL=1, default off; moe_core grouped_dispatch bf16_panel_descriptor_rows):
         // FAST decode / verify chunks on BF16 operands re-cut the plan by the mean rows per expert; same bits. The re-cut

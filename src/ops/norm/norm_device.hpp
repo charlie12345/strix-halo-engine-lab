@@ -89,12 +89,20 @@ __device__ __forceinline__ void rmsnorm_row_regs(float* s, const float* xr, floa
             a = square_step<square_form_of<Traits>()>(a, v[k]);
         }
     }
+    // Every lane loads its weights (index clamped into the row) and then selects: a load under the per-lane i < n
+    // branch waits for its own round trip before the next one is issued; these issue together.
 #pragma unroll
-    for (unsigned k = 0; k < Regs; ++k) {
-        const unsigned i = threadIdx.x + k * L;
-        wv[k] = 1.0F;
-        if constexpr (weighted) {
-            if (w && i < n) wv[k] = Traits::load(w, wt, i);
+    for (unsigned k = 0; k < Regs; ++k) wv[k] = 1.0F;
+    if constexpr (weighted) {
+        if (w != nullptr && n != 0U) {
+            float x[Regs];
+#pragma unroll
+            for (unsigned k = 0; k < Regs; ++k) {
+                const unsigned i = threadIdx.x + k * L;
+                x[k] = Traits::load(w, wt, i < n ? i : n - 1U);
+            }
+#pragma unroll
+            for (unsigned k = 0; k < Regs; ++k) wv[k] = threadIdx.x + k * L < n ? x[k] : 1.0F;
         }
     }
     const float ss = Traits::template reduce<L>(s, a);
@@ -243,6 +251,54 @@ __global__ void rmsnorm_strided_kernel(const typename Traits::Input* x, std::siz
     static_assert(std::is_same_v<typename Traits::Output, float>);
     __shared__ float s[L];
     const std::size_t row = blockIdx.x;
+    rmsnorm_row<Traits, L, false>(s, x + row * x_stride, nullptr, nullptr, w, wt, n, eps, y + row * y_stride, row * n, NoStore{});
+}
+
+// rmsnorm_strided_kernel in place on a row its own block first fills: prologue(row, y_row, n) stores the row's n values to
+// y_row (thread t the values t + k L, the same lanes the row function reads them with), then the row function runs on
+// y_row as the in-place one-member call does (x = y). The same bits as the fill launch followed by
+// rmsnorm_strided_kernel<Traits, L>(y, y_stride, ..., y, y_stride); one launch instead of two.
+template <class Traits, unsigned L, class Prologue>
+__global__ void rmsnorm_strided_prologue_kernel(Prologue prologue, const typename Traits::Scale* w,
+                                                typename Traits::ScaleFormat wt, unsigned n, float eps,
+                                                typename Traits::Output* y, std::size_t y_stride) {
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    __shared__ float s[L];
+    const std::size_t row = blockIdx.x;
+    float* yr = y + row * y_stride;
+    prologue(static_cast<unsigned>(row), yr, n);
+    __syncthreads();
+    rmsnorm_row<Traits, L, false>(s, yr, nullptr, nullptr, w, wt, n, eps, yr, row * n, NoStore{});
+}
+
+// K norms of the same shape (rows, n, strides; each its own input, scale and output) in one launch: blockIdx.y = the
+// member, blockIdx.x = the row; each block runs rmsnorm_strided_kernel's row function on its member's operands (the same
+// bits). The member's pointers are chosen by compare-select over the kernel arguments (no indexed private array).
+template <class Traits, unsigned K>
+struct StridedNormSet {
+    const typename Traits::Input* x[K];
+    const typename Traits::Scale* w[K];
+    typename Traits::Output* y[K];
+};
+template <class Traits, unsigned L, unsigned K>
+__global__ void rmsnorm_strided_set_kernel(StridedNormSet<Traits, K> set, std::size_t x_stride,
+                                           typename Traits::ScaleFormat wt, unsigned n, float eps, std::size_t y_stride) {
+    static_assert(std::is_same_v<typename Traits::Input, float>);
+    static_assert(std::is_same_v<typename Traits::Output, float>);
+    __shared__ float s[L];
+    const std::size_t row = blockIdx.x;
+    const unsigned member = blockIdx.y;
+    auto x = set.x[0];
+    auto w = set.w[0];
+    auto y = set.y[0];
+#pragma unroll
+    for (unsigned k = 1; k < K; ++k) {
+        if (member == k) {
+            x = set.x[k];
+            w = set.w[k];
+            y = set.y[k];
+        }
+    }
     rmsnorm_row<Traits, L, false>(s, x + row * x_stride, nullptr, nullptr, w, wt, n, eps, y + row * y_stride, row * n, NoStore{});
 }
 

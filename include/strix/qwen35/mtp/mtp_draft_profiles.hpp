@@ -39,6 +39,10 @@ struct MtpDraftTarget {
     // prompt+output, --mtp-draft-context-vocab) or keep the full head. A context head can never propose a first-seen
     // token, which caps acceptance on short prompts; a target without a profiled context head keeps the full Q8 head.
     bool context_draft_vocab = true;
+    // Default draft depth when the target's verify window does not yet amortise wider windows (0: the bundle's depth
+    // and window rows). Measured on Qwen4 C1: depth 1 beats plain, depth 3 does not until the window rows are
+    // weight-shared (per-row Q5_1 down, rows projections); the controller still runs inside this cap.
+    std::uint32_t default_draft_depth = 0;
 };
 inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, true};  // models/qwen3.8-flash-next.toml
 // models/qwen4-35b-a3b.toml (same pack architecture, its own geometry: drafts never cross targets). Its drafted rows
@@ -46,7 +50,7 @@ inline constexpr MtpDraftTarget mtp_flash_next_target{"qwen4exp", 48U, 2560U, tr
 // (qwen_lever::prompt_capability); a bound native drafter bundle turns that route on by default (hip_decode_options).
 inline constexpr MtpDraftTarget mtp_qwen4_35b_a3b_target{"qwen4exp",
     static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::layers),
-    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false};
+    static_cast<std::uint64_t>(model_data::qwen4_35b_a3b::dims::hidden), true, true, false, 1U};
 
 struct MtpDraftProfile {
     std::string_view name;

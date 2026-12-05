@@ -3,6 +3,7 @@
 #include "strix/model_content_hash.hpp"
 #include "strix/pair/link.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
+#include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
 #include "strix/serve/cohort_pass_limits.hpp"
@@ -117,6 +118,8 @@ Options parse(int argc, char** argv) {
         else if (flag == "--trace-steps") o.trace = true;
         else throw std::invalid_argument("unknown option " + std::string(flag));
     }
+    // The CLI apps' one resolver (decode / spec pass their profile, cohort and this server have none: FAST column).
+    o.engine.decode_attn_core = q::decode_attn_core::resolve(std::nullopt);
     o.engine.packed_rows = sv::bind_wide_cohort_rows("STRIX_QWEN_HIP_WIDE_ROWS", o.engine.packed_rows, 64U, explicit_packed_rows,
         o.tensor_pair ? "fixed-tensor-pair-width" : nullptr);
     if (!q::HipEngine::supports_packed_rows(o.engine.packed_rows))

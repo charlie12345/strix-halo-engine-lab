@@ -1,6 +1,7 @@
 #pragma once
 
 #if defined(__HIPCC__)
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/hip_token_sampling_device.hpp"
 #else
 #include "strix/cuda/token_sampling_device.hpp"
@@ -223,6 +224,9 @@ public:
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+#if defined(__HIPCC__)
+            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << screen_->plane_bits();
+#endif
             if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
                           << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
@@ -756,6 +760,8 @@ public:
     // `lanes`: the configured slot count (startup configuration, never the live width).
     void bind_mixed_verify_profile(profile::Name tier, unsigned lanes = 1U) {
         cheap_mixed_verify_ = cheap_mixed_verify(tier);
+        serve::bind_wide_mixed_graphs_default(tier);
+        wide_mixed_graphs_ = serve::wide_mixed_graphs_enabled();
         const auto repair = resolve_fused_history_repair(tier, lanes);
         fused_history_repair_ = repair.on;
         std::fprintf(stderr, "strix-history-repair/v2 model=%s fused=%u origin=%s lanes=%u cheap_mixed_verify=%u\n",
@@ -783,6 +789,164 @@ public:
                                   std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
                                   std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) {
         stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+    }
+
+    // Lagged resident round (STRIX_SPEC_LAGGED_COMMIT, serve::FixedKvCohort kLaggedStage): with lag, the round is
+    // staged on each slot's lag slot over its uncommitted head (session::RowAppendState append(..., lag = true)), at
+    // the head's full-acceptance frontier, with checkpoints of its own. The ring restores the lagged window whenever
+    // the head keeps fewer rows, so the frontier is the only position the lagged rows can be committed at. The lagged
+    // round verifies the cohort's tokens as given (no device-chained draft, no preview): keep and usable are the
+    // guaranteed row, and its reply is read inside the pass. Without lag: the call above.
+    void stage_resident_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
+                                  std::span<std::uint32_t> top, std::span<const std::span<const std::uint32_t>> stops,
+                                  std::span<std::uint32_t> keep, std::span<std::uint32_t> usable, bool lag) {
+        if (!lag) {
+            stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+            return;
+        }
+        if (std::ranges::any_of(lanes, [&](const auto& lane) {
+                const auto& state = slots_.at(lane.slot)->state();
+                return !state.staged() || state.lagged() || state.overrun();
+            }))
+            throw std::logic_error("resident decoder: a lagged round needs a staged head on every lane");
+        stage_lag_ = true;
+        try {
+            stage_mixed_slots(lanes, tokens, top, false, stops, keep, usable, tokens);
+        } catch (...) {
+            stage_lag_ = false;
+            lag_ring_round_ = false;
+            throw;
+        }
+        stage_lag_ = false;
+        lag_ring_round_ = false;
+    }
+
+    // Lagged round N+1 from the drafter's input ring (STRIX_SPEC_LAGGED_COMMIT, EXACT; host form of
+    // serve::ApplyDraftRingRows). For each planned window, takes the ring's newest entry of the slot when it is ready,
+    // its lease matches `expected` and its chain covers the window: tokens = bonus + chained drafts, start =
+    // spec::draft_ring_window_start(entry) (the entry's own frontier; the same before and after N's head commits). Writes `tokens` (sum of rows) and
+    // `starts` (one per lane) and returns true when every lane is covered; false = the round stays synchronous
+    // (stage_resident_slot_rows(..., lag) with host tokens). `ring` is the drafter's reconciled host view
+    // (RoundProposer::reconciled_draft_ring()).
+    [[nodiscard]] bool lagged_round_inputs_from_ring(std::span<const ::strix::session::SlotRows> lanes,
+                                                     const spec::DraftRingView& ring,
+                                                     std::span<const spec::RoundFrontier> expected,
+                                                     std::span<std::uint32_t> tokens,
+                                                     std::span<std::uint32_t> starts) const {
+        if (expected.size() != lanes.size() || starts.size() != lanes.size()) return false;
+        std::size_t at = 0U;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& lane = lanes[i];
+            if (at + lane.rows > tokens.size()) return false;
+            auto* out = tokens.data() + at;
+            std::uint32_t first = 0U;
+            const bool covered = spec::apply_draft_ring_window(ring, lane.slot, expected[i], lane.rows,
+                [&](unsigned row, std::uint32_t token, std::uint32_t position) {
+                    out[row] = token;
+                    if (row == 0U) first = position;
+                });
+            if (!covered || !layout_.admits_sequence(first, lane.rows)) return false;
+            starts[i] = first;
+            at += lane.rows;
+        }
+        return at == tokens.size();
+    }
+
+    // Device-positioned lag (serve::FixedKvCohort kPositionedLag): after the head's commit, true while the slot holds
+    // a staged window (the lagged window promoted under a full keep); false for an overrun stub (keep 0 only).
+    [[nodiscard]] bool slot_lag_kept(std::uint32_t slot) const {
+        const auto& state = slots_.at(slot)->state();
+        return state.staged() && !state.overrun();
+    }
+
+    // STRIX_SPEC_LAGGED_COMMIT on the CUDA resident backend: round N+1 may be submitted before round N is committed
+    // (serve::FixedKvCohort submits it over the staged head and collects the deferred reply later).
+    [[nodiscard]] bool lags_resident_rounds() const noexcept {
+#if defined(__HIPCC__)
+        return false;
+#else
+        return spec_lagged_commit_enabled() && speculative_round_draft_ != nullptr;
+#endif
+    }
+
+    // Lagged round N+1 inputs from the drafter's reconciled ring (round N read, not committed). Fills `tokens` (the
+    // planned windows) when every lane is covered; `at_head_frontier` is then true when every window starts at its
+    // head's full-acceptance frontier (committed + staged rows), the only position a lagged window may take, and the
+    // next lagged stage is seeded from the ring. False: no ring inputs (the caller's synchronous form).
+    [[nodiscard]] bool lagged_ring_inputs(std::span<const ::strix::session::SlotRows> lanes,
+                                          std::span<std::uint32_t> tokens, bool& at_head_frontier) {
+        lag_ring_round_ = false;
+        at_head_frontier = false;
+        if (!speculative_round_draft_) return false;
+        const auto ring = speculative_round_draft_->reconciled_draft_ring();
+        if (!ring) return false;
+        lag_ring_expected_.clear();
+        lag_ring_starts_.assign(lanes.size(), 0U);
+        for (const auto& lane : lanes) {
+            const auto* entry = spec::newest_draft_ring_entry(*ring, lane.slot);
+            if (entry == nullptr) return false;
+            // The lease is checked against the target's sequence and the drafter's reconciled frontier by
+            // prepare_from_draft_ring.
+            lag_ring_expected_.push_back(entry->next.frontier);
+        }
+        if (!lagged_round_inputs_from_ring(lanes, *ring, lag_ring_expected_, tokens, lag_ring_starts_)) return false;
+        at_head_frontier = true;
+        for (std::size_t i = 0; i < lanes.size(); ++i) {
+            const auto& state = slots_.at(lanes[i].slot)->state();
+            // One position convention: the ring start is the entry's frontier, which is the head's start + keep_N
+            // while the head is staged and the committed rows once it committed.
+            const auto* entry = spec::newest_draft_ring_entry(*ring, lanes[i].slot);
+            if (!spec::draft_ring_start_matches(*entry, static_cast<std::uint32_t>(state.committed()), !state.staged()))
+                throw std::logic_error("lagged commit: the draft ring start differs from the lane's committed rows");
+            at_head_frontier = at_head_frontier && lag_ring_starts_[i] == state.committed() + state.staged_rows();
+        }
+        lag_ring_round_ = at_head_frontier;
+        return true;
+    }
+
+    // Deferred reply of the last resident round (defer_resident_reply). collect_deferred_reply() queries the slot's
+    // fence first, blocks only when the copy has not landed, reads picks and prefixes from that slot, runs the rest
+    // of the pass and frees the slot. Returns whether the host blocked. A failed read retires the round's lanes.
+    void defer_resident_reply(bool on) noexcept { defer_reply_ = on; }
+    [[nodiscard]] bool deferred_reply_pending() const noexcept { return deferred_reply_.has_value(); }
+    bool collect_deferred_reply() {
+        if (!deferred_reply_) return false;
+        auto round = std::move(*deferred_reply_);
+        deferred_reply_.reset();
+        bool blocked = true;
+        try {
+#if !defined(__HIPCC__)
+            auto& graph = *speculative_round_graph_;
+            backend_.programs().finish_speculative_round([&] {
+                const bool landed = graph.reply_ready(round.slot);
+                blocked = !landed;
+                return graph.wait_reply(round.slot);
+            });
+            round.tail(true);
+            graph.collect_reply(round.slot);
+#endif
+        } catch (...) {
+            for (const auto& lane : round.lanes)
+                if (auto* state = slots_.at(lane.slot)->active_state()) state->poison();
+            discard_deferred_reply();
+            throw;
+        }
+        return blocked;
+    }
+    void discard_deferred_reply() noexcept {
+        deferred_reply_.reset();
+        lag_ring_round_ = false;
+#if !defined(__HIPCC__)
+        if (speculative_round_graph_) speculative_round_graph_->discard_reply();
+#endif
+    }
+
+    // Rolls back each lane's lagged window (keep 0) while its head stays staged.
+    void abort_lagged_slot_rows(std::span<const ::strix::session::SlotRows> lanes) {
+        for (const auto& lane : lanes) {
+            auto& state = slots_.at(lane.slot)->state();
+            if (state.lagged()) state.abort_lagged(backend_.programs());
+        }
     }
 
     void stage_wide_slot_rows(std::span<const ::strix::session::SlotRows> lanes, std::span<std::uint32_t> tokens,
@@ -2362,8 +2526,20 @@ private:
     }
 
     // A pick-only verify and a mixed cohort use the same device head output.
+    // STRIX_STEP_FAMILY_TIMER: every LM head projection (all paths: cohort scores, verify head, single row, screened
+    // rows) opens `head` and closes into `head_readout`, so head = projection kernels only and head_readout_stamps
+    // per round = head projections per round, except in the per-row fallback, where the nested spans stamp
+    // head_readout once per row plus once (launch counts cover captured nodes only; eager launches count 0).
+    template <class S>
+    struct HeadFamilySpan {
+        S stream;
+        explicit HeadFamilySpan(S s) noexcept : stream(s) { serve::step_family(serve::StepFamily::head, s); }
+        ~HeadFamilySpan() { serve::step_family(serve::StepFamily::head_readout, stream); }
+    };
+
     void enqueue_screened_rows(const float* input, unsigned rows, core::ResidentGreedy& greedy,
                               bool readback = true) {
+        const HeadFamilySpan<decltype(stream_.get())> head_span(stream_.get());
 #if defined(__HIPCC__)
         greedy.enqueue_produced_rows(rows, [&](HipGreedyRowsReply* replies) {
             return screen_->enqueue_lanes(input, rows, Model::hidden_width, replies, stream_.get(),
@@ -2479,8 +2655,13 @@ private:
             screen_.emplace(packed_candidate_rows(image.matrix(), image.format()), Model::output_vocabulary,
                             Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
         } else {
+#if defined(__HIPCC__)
+            const unsigned bits = core::screened_head_plan::plane_bits();
+#else
+            const unsigned bits = 8U;  // the CUDA binding keeps the measured 8-bit plane
+#endif
             screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width,
-                            Model::logit_softcap, stream_.get(), 8U, lanes);
+                            Model::logit_softcap, stream_.get(), bits, lanes);
         }
     }
 
@@ -2911,16 +3092,19 @@ private:
     bool slot0_taps_stale_{false};  // a slot-0 row ran in a grouped forward (no tap store) since the slot's reset
     std::uint64_t slot0_sequence_{0};  // reset_slot(0) calls (slot0_sequence)
     void stage_cohort_group(unsigned slot, AppendState& state, ::strix::session::KvAppendChunk chunk) {
-        if (mixed_history_.size() < slot_capacity_) {
-            mixed_history_.resize(slot_capacity_);
-            mixed_kv_.resize(slot_capacity_);
+        // A lagged window keeps its own checkpoints: the head's are live until the head commits.
+        auto& histories = stage_lag_ ? mixed_lag_history_ : mixed_history_;
+        auto& kvs = stage_lag_ ? mixed_lag_kv_ : mixed_kv_;
+        if (histories.size() < slot_capacity_) {
+            histories.resize(slot_capacity_);
+            kvs.resize(slot_capacity_);
         }
-        auto& history = mixed_history_.at(slot);
-        auto& kv = mixed_kv_.at(slot);
+        auto& history = histories.at(slot);
+        auto& kv = kvs.at(slot);
         if (!history)
             history = std::make_unique<device::native::Buffer<float>>(session::cache_buffer_elements<float>(layout_.convolution_elements()));
         if (!kv) kv = std::make_unique<device::native::Buffer<std::uint16_t>>(Model::kv_checkpoint_elements());
-        staged_groups_.push_back({&state, chunk, history->span(), kv->span()});
+        staged_groups_.push_back({&state, chunk, history->span(), kv->span(), stage_lag_});
     }
 
     [[nodiscard]] const float* active_slot_scores() const {
@@ -2952,10 +3136,19 @@ private:
             auto capacity = mixed_verify_rows_;
 #if !defined(__HIPCC__)
             capacity = serve::mixed_graph_capacity(kind == ResidentAppendKind::verify, capacity, kMaxVerifyRows,
-                                                   serve::wide_mixed_graphs_enabled());
+                                                   wide_mixed_graphs_);
 #endif
-            if (serve::dense_verify_buckets_enabled())
-                return cohort_policy_.limit_padding(rows, serve::padded_verify_width(rows, capacity));
+            if (serve::dense_verify_buckets_enabled()) {
+                const auto padded = serve::padded_verify_width(rows, capacity);
+#if !defined(__HIPCC__)
+                // A wide verify pass keeps its ladder rung (48..512): one graph per rung instead of one capture per
+                // live row count (102 captures and 1-1.6 s cycles at C64, t60-r1 R1ON.err). The caller keeps the
+                // rung only inside the live rows' arithmetic band (dense_policy_.graph_width).
+                if (kind == ResidentAppendKind::verify && rows > kMaxVerifyRows && wide_mixed_graphs_)
+                    return padded;
+#endif
+                return cohort_policy_.limit_padding(rows, padded);
+            }
 
             static const bool pad_depth = serve::dynamic_draft_depth_enabled();
             if (!resident && pad_depth) {
@@ -2967,7 +3160,7 @@ private:
         }
         const auto width = cohort_policy_.decode_width(rows, mixed_verify_rows_);
 #if !defined(__HIPCC__)
-        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !serve::wide_mixed_graphs_enabled())
+        if (width > kMaxVerifyRows && kind == ResidentAppendKind::verify && !wide_mixed_graphs_)
             return rows;
 #endif
         return width;
@@ -3017,7 +3210,7 @@ private:
                 refresh_directory |= !tape || entry.base != reinterpret_cast<std::uint64_t>(tape);
                 taped = std::min(taped, i);
             }
-            mixed_windows_.push_back({lanes[i].slot, state.committed(), lanes[i].rows, records});
+            mixed_windows_.push_back({lanes[i].slot, groups_[i].chunk.first_position, lanes[i].rows, records});
         }
         if (refresh_directory) publish_slot_directory();
         return taped;
@@ -3403,6 +3596,7 @@ private:
     std::uint64_t speculative_round_history_epoch_ = 0U;
     bool speculative_round_allocation_failed_ = false;
     bool cheap_mixed_verify_ = false;
+    bool wide_mixed_graphs_ = false;  // STRIX_SERVE_WIDE_MIXED_GRAPHS read once at bind_mixed_verify_profile
     bool fused_history_repair_ = false;
     bool mixed_history_repair_unavailable_ = false;
     std::optional<serve::SpeculativeRoundHostBuffer<serve::RepairTapedHistory>> mixed_repair_host_;
@@ -3438,6 +3632,21 @@ private:
     std::vector<typename AppendState::StagedPrefix> mixed_prefixes_;
     std::vector<std::unique_ptr<device::native::Buffer<float>>> mixed_history_;
     std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> mixed_kv_;
+    // Checkpoints of lagged windows (stage_resident_slot_rows(..., lag)); stage_lag_ marks the lagged stage.
+    std::vector<std::unique_ptr<device::native::Buffer<float>>> mixed_lag_history_;
+    std::vector<std::unique_ptr<device::native::Buffer<std::uint16_t>>> mixed_lag_kv_;
+    bool stage_lag_ = false;
+    // STRIX_SPEC_LAGGED_COMMIT: ring-seeded lagged round (lagged_ring_inputs) and the deferred reply of a round.
+    bool lag_ring_round_ = false;
+    bool defer_reply_ = false;
+    std::vector<spec::RoundFrontier> lag_ring_expected_;
+    std::vector<std::uint32_t> lag_ring_starts_;
+    struct DeferredReply {
+        unsigned slot = 0U;
+        std::vector<::strix::session::SlotRows> lanes;
+        std::function<void(bool)> tail;
+    };
+    std::optional<DeferredReply> deferred_reply_;
     std::uint64_t mixed_passes_ = 0, mixed_calls_ = 0, mixed_rows_ = 0, mixed_lanes_ = 0, mixed_screened_ = 0;
     void taps_skip_group(std::span<const unsigned> slots) noexcept {
         if (cohort_tap_rows_ == 0U && !draft_taps_.span().empty() &&

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/residual_image_pool.hpp"
 #include "exec/hip_decode_small_ops.hpp"
 
 #include "inkling2_mini_calibration.hpp"
@@ -7,6 +8,7 @@
 #include "inkling2_mini_messages.hpp"
 #include "inkling2_mini_state.hpp"
 #include "strix/lowprec/contract.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/serve/step_stage_clock.hpp"
 
 #include <algorithm>
@@ -283,6 +285,9 @@ private:
             for (auto& input : attention_input_) input = take();
             operator_output_ = take();
             residual_ = take();
+            pool_images_[0] = hidden_;
+            pool_images_[1] = entry_hidden_;
+            for (std::size_t b = 0; b < block_storage_.size(); ++b) pool_images_[2U + b] = block_storage_[b];
         }
 
         // Visits [first, last) (default: the whole walk). first > 0: the seam images of mini_seam_layout(first) are
@@ -302,6 +307,14 @@ private:
             } else if constexpr (requires { backend_.prepare_paged_attention(*session_, chunk_); }) {
                 backend_.prepare_paged_attention(*session_, chunk_);
             }
+            // Copy fold (core/residual_image_pool.hpp): whole walks only; a pipeline seam keeps the fixed arena layout of
+            // mini_seam_layout.
+            fold_ = core::copy_fold_enabled() && first == 0U && last == kLogicalVisits;
+            if (fold_) {
+                block_images_.fill(Pool::none);
+                hidden_image_ = pool_.hold(0U);
+            }
+            family(serve::StepFamily::other);
             if (first == 0U) {
                 backend_.copy(embeddings, hidden_);
             } else {
@@ -312,6 +325,7 @@ private:
             }
             MiniLayers::run(*this, first, last);
             if (last != kLogicalVisits) return;
+            family(serve::StepFamily::head);  // final read, norm and the caller's LM head up to the next stamp
             bool output_ready = false;
             if constexpr (requires { backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output); })
                 output_ready = backend_.try_output_read_norm(blocks(), hidden_, readout_[0], output);
@@ -324,8 +338,15 @@ private:
         }
 
         void save_core_entry() {
-            backend_.copy(MiniConstRows(hidden_), entry_hidden_);
             entry_blocks_ = block_count_;
+            if (fold_) {
+                // The loop entry visit starts a residual block (static_assert below): hidden is only read until its
+                // block hand-over, so the entry pins the hidden image instead of copying it.
+                entry_image_ = pool_.hold(hidden_image_);
+                entry_hidden_ = pool_images_[entry_image_];
+                return;
+            }
+            backend_.copy(MiniConstRows(hidden_), entry_hidden_);
         }
 
         void capture_previous_pass(unsigned) {
@@ -336,6 +357,15 @@ private:
         }
 
         void restore_core_entry() {
+            if (fold_) {
+                for (unsigned b = entry_blocks_; b < block_count_; ++b)
+                    pool_.release(std::exchange(block_images_[b], Pool::none));
+                pool_.release(hidden_image_);
+                hidden_image_ = pool_.hold(entry_image_);
+                hidden_ = pool_images_[hidden_image_];
+                block_count_ = entry_blocks_;
+                return;
+            }
             backend_.copy(MiniConstRows(entry_hidden_), hidden_);
             // Those prefix block images were never overwritten by the pass.
             block_count_ = entry_blocks_;
@@ -343,7 +373,19 @@ private:
 
         // Binding of the shared step-budget clock (STRIX_SERVE_STEP_BUDGET; a null load when off).
         void stage(serve::StepStage at) {
-            if constexpr (requires { backend_.stream(); }) serve::step_stage(at, backend_.stream());
+            if constexpr (requires { backend_.stream(); }) {
+                serve::step_stage(at, backend_.stream());
+                using F = serve::StepFamily;
+                const F family = at == serve::StepStage::controller ? F::controller
+                               : at == serve::StepStage::attention ? F::attn_prologue
+                               : at == serve::StepStage::convolution ? F::conv_residual
+                               : at == serve::StepStage::moe ? F::moe_route : F::other;
+                serve::step_family(family, backend_.stream());
+            }
+        }
+        // Binding of the family timer (STRIX_STEP_FAMILY_TIMER; a static load when off).
+        void family(serve::StepFamily at) {
+            if constexpr (requires { backend_.stream(); }) serve::step_family(at, backend_.stream());
         }
 
         void run_layer(LayerVisit visit) {
@@ -376,8 +418,21 @@ private:
                 input_ready = try_layer_read_norm(hidden_, site, queries, visit, MessagePath::query);
                 if (!input_ready) residual_read(hidden_, site, queries);
             }
-            if (!input_ready) {
+            if (!input_ready && full && visit.pass == 0U) {
+                // The three pass-0 norms of a full-attention visit as one launch where the backend admits it.
                 const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
+                const std::array<MiniConstRows, 3> raw{q_raw, readout_[1], readout_[2]};
+                const std::array<MiniMutableRows, 3> normalized{attention_input_[0], attention_input_[1],
+                                                                attention_input_[2]};
+                if constexpr (requires { backend_.try_layer_input_set(visit, raw, normalized); })
+                    input_ready = backend_.try_layer_input_set(visit, raw, normalized);
+            }
+            if (!input_ready) {
+                family(serve::StepFamily::dense_proj);
+                const MiniConstRows q_raw = physical == 0U ? hidden_ : readout_[0];
+                // The q / k / v controllers are independent: the backend may launch them as one controller site.
+                constexpr bool site_batch = requires { backend_.begin_controller_batch(); };
+                if constexpr (site_batch) if (separate) backend_.begin_controller_batch();
                 backend_.layer_input(visit, MessagePath::query, q_raw, previous, attention_input_[0]);
                 if (separate) {
                     backend_.layer_input(visit, MessagePath::key, full ? readout_[1] : q_raw, previous,
@@ -385,6 +440,7 @@ private:
                     backend_.layer_input(visit, MessagePath::value, full ? readout_[2] : q_raw, previous,
                                          attention_input_[2]);
                 }
+                if constexpr (site_batch) if (separate) backend_.end_controller_batch();
             }
             const MiniConstRows query = attention_input_[0], key = attention_input_[separate ? 1U : 0U],
                                 value = attention_input_[separate ? 2U : 0U];
@@ -399,13 +455,21 @@ private:
             const bool block_start = starts_residual_block(visit);
             // One decode row with no convolution tape: the backend may run the output projection, its round, the
             // attention post convolution and the residual add as one launch (attention_tail, the mirror of moe_tail).
-            bool tailed = false, attended = false;
+            bool tailed = false, attended = false, mlp_read = false, mlp_normed = false;
+            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
             if constexpr (!Batched && requires { backend_.attention_tail_enabled(); }) {
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
                 if (chunk_.rows == 1U && visit_state_.tape[path].empty() && backend_.attention_tail_enabled()) {
+                    // An add visit may also run the MoE-site readout below in the tail launch (readout.done).
+                    // On a pass-0 site the epilogue may also store the MoE input norm (readout.normed).
+                    typename std::remove_cvref_t<decltype(backend_)>::TailReadout readout{
+                        blocks(), mlp_site, readout_[0], attention_input_[0]};
                     tailed = backend_.attention_tail(visit, chunk_, query, key, value, visit_state_, operator_output_,
                                                      visit_state_.history[path], residual_,
-                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_));
+                                                     block_start ? MiniConstRows{} : MiniConstRows(hidden_),
+                                                     block_start ? nullptr : &readout);
+                    mlp_read = readout.done;
+                    mlp_normed = readout.normed;
                     attended = true;
                 }
             }
@@ -416,9 +480,18 @@ private:
             stage(serve::StepStage::convolution);
             if (block_start) {
                 if (!tailed) convolve(visit, MiniConvolutionStream::attention, operator_output_, residual_);
-                const auto block = block_storage_[block_count_];
-                backend_.copy(MiniConstRows(hidden_), block);
-                blocks_[block_count_++] = block;
+                if (fold_) {
+                    // Block hand-over: the committed block is the hidden image itself (read-only from here); hidden
+                    // continues in a free arena image, first written by this visit's MoE sum.
+                    pool_.release(std::exchange(block_images_[block_count_], hidden_image_));
+                    blocks_[block_count_++] = hidden_;
+                    hidden_image_ = pool_.acquire();
+                    hidden_ = pool_images_[hidden_image_];
+                } else {
+                    const auto block = block_storage_[block_count_];
+                    backend_.copy(MiniConstRows(hidden_), block);
+                    blocks_[block_count_++] = block;
+                }
             } else if (!tailed) {
                 convolve_add(visit, MiniConvolutionStream::attention, operator_output_, residual_, hidden_,
                              residual_, true, false);
@@ -426,9 +499,12 @@ private:
 
             stage(serve::StepStage::controller);
             // Attention has retired its reads before these scratch images are reused.
-            const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
-            if (!try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
+            // mlp_normed: attention_input_[0] already holds the layer-input norm of the readout (the transition's bits).
+            if (mlp_read && !mlp_normed) {
+                backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
+            } else if (!mlp_read && !try_layer_read_norm(residual_, mlp_site, 1U, visit, MessagePath::moe)) {
                 residual_read(residual_, mlp_site, 1U);
+                family(serve::StepFamily::dense_proj);
                 backend_.layer_input(visit, MessagePath::moe, MiniConstRows(readout_[0]), previous, attention_input_[0]);
             }
             stage(serve::StepStage::moe);
@@ -593,6 +669,15 @@ private:
         std::array<MiniConstRows, kPhysicalLayers / kResidualBlockLayers> blocks_{};
         unsigned block_count_ = 0;
         unsigned entry_blocks_ = 0;
+        // Copy fold state: hidden, entry and the block images as indices of the arena images they reference.
+        static constexpr std::size_t kFoldImages = 2U + kPhysicalLayers / kResidualBlockLayers;
+        using Pool = core::ResidualImagePool<kFoldImages>;
+        static_assert(kCoreFirst % kResidualBlockLayers == 0U, "copy fold: the loop entry must start a residual block");
+        std::array<MiniMutableRows, kFoldImages> pool_images_{};
+        Pool pool_{};
+        std::array<unsigned, kPhysicalLayers / kResidualBlockLayers> block_images_{};
+        unsigned hidden_image_ = Pool::none, entry_image_ = Pool::none;
+        bool fold_ = false;
     };
 
     Backend& backend_;

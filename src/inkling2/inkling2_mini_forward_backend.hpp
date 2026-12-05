@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/controller_fusion.hpp"
+#include "strix/serve/step_family_timer_device.hpp"
 #include "strix/serve/resident_expert_route.hpp"
 
 #include "serve/resident_attention_weights.hpp"
@@ -195,6 +196,10 @@ public:
                 "Inkling 2 Mini: reserve CUDA dense rows");
         }
 #endif
+#if defined(__HIPCC__)
+        // ReadoutTail's block counter starts at zero; every launch returns it to zero.
+        check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
+#endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
                 const auto matrices = weights_.experts(layer);
@@ -208,6 +213,10 @@ public:
             }
             check(bind_mini_convolution_weights(weights_, lag_weights_.data(), stream_));
             mini_gpu::clear(zero_padding_.data(), zero_padding_.span().size_bytes(), stream_);
+#if defined(__HIPCC__)
+            // The one-launch controller site's counters start at zero; every launch returns them to zero.
+            mini_gpu::clear(controller_site_counters_.data(), controller_site_counters_.span().size_bytes(), stream_);
+#endif
             start_chunk(0U, MiniAppendKind::prefill);
             mini_gpu::synchronize(stream_);
         } catch (...) {
@@ -490,8 +499,8 @@ public:
         // the same grouped block-scaled body (m16n8k64 mxf4nvf4, small-M tile policy of sm120/grouped_w4a4_layout.hpp)
         // instead of the scalar rows launch. Same refusals as the explicit image; EXACT never binds a W4A4 class.
         // The body comes from the shared expert GEMM table (moe_core/expert_gemm_select.hpp) for the decode / verify
-        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, opt-in (STRIX_MOE_EXPERT_GEMM=w4a4) until the
-        // device gate passes. The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
+        // regime: NVFP4 (W4A4) and MXFP8 (coda) x sm_120 x small-M / mid, STRIX_MOE_EXPERT_GEMM=w4a4 (bound by the
+        // CUDA wide preset). The shared dispatch picks the body per launch (expert_small_m::selected); this adapter only
         // binds the block-scaled image (same admission predicate as the explicit switch) and reserves the arena.
         if (enabled && w4a4_decode_rows_selected(mx) && !moe_decode_image_ &&
             mini_grouped::block_scaled_decode_refusal(block_scaled_decode_request()) == nullptr) {
@@ -926,10 +935,33 @@ public:
     bool fused_controller(core::controller_block::Args args) {
         if (!serve::controller_fusion_enabled()) return false;
 #if defined(__HIPCC__)
+        namespace block = core::controller_block;
         args.norm_epsilon = kMiniHipRmsEpsilon;
         const auto row_limit = controller_rows().fused_row_limit();
-        if (!core::controller_block::admits(args, row_limit)) return false;
-        check(core::controller_block::enqueue(args, stream_, row_limit));
+        if (!block::admits(args, row_limit)) return false;
+        if (controller_site_switch_ && args.rows == 1U) {
+            if (controller_batch_open_) {
+                // A controller of the open site batch: its own scratch region, launched by end_controller_batch.
+                if (controller_batch_.count < block::kMaxStreams) {
+                    block::Args stream = args;
+                    stream.scratch = controller_site_scratch_.data() + controller_batch_.count * kControllerSiteStride;
+                    stream.scratch_elements = kControllerSiteStride;
+                    if (block::admits(stream, row_limit)) {
+                        controller_batch_.args[controller_batch_.count++] = stream;
+                        return true;
+                    }
+                }
+            } else {
+                block::Streams site{};
+                site.args[0] = args;
+                site.count = 1U;
+                if (block::one_launch_admits(site, controller_site_counters_.data(), row_limit)) {
+                    check(block::enqueue_site(site, controller_site_counters_.data(), stream_, row_limit));
+                    return true;
+                }
+            }
+        }
+        check(block::enqueue(args, stream_, row_limit));
 #else
         args.norm_epsilon = kMiniController.epsilon;
         const bool wide = dense_policy_.prefers_cuda_controller(chunk_kind_, args.rows);
@@ -939,6 +971,33 @@ public:
         return true;
     }
 
+    // The controllers of one site (the q / k / v layer inputs of a visit) between these two calls: on HIP, one-row fused
+    // controllers are held and launched together as one controller site launch (core::controller_block::enqueue_site,
+    // blockIdx.z = controller; STRIX_HIP_CONTROLLER_SITE=0 keeps one launch pair per controller). The site's outputs
+    // are read only after end_controller_batch.
+    void begin_controller_batch() {
+#if defined(__HIPCC__)
+        controller_batch_ = {};
+        controller_batch_open_ = controller_site_switch_;
+#endif
+    }
+
+    void end_controller_batch() {
+#if defined(__HIPCC__)
+        namespace block = core::controller_block;
+        controller_batch_open_ = false;
+        const block::Streams site = controller_batch_;
+        controller_batch_ = {};
+        if (site.count == 0U) return;
+        const auto row_limit = controller_rows().fused_row_limit();
+        if (block::one_launch_admits(site, controller_site_counters_.data(), row_limit)) {
+            check(block::enqueue_site(site, controller_site_counters_.data(), stream_, row_limit));
+            return;
+        }
+        for (unsigned i = 0; i < site.count; ++i) check(block::enqueue(site.args[i], stream_, row_limit));
+#endif
+    }
+
     void rms(const float* input, const std::uint16_t* scale, float* output, unsigned rows) {
 #if defined(__HIPCC__)
         check(enqueue_mini_hip_rms({input, scale, output, rows, kHiddenWidth, kHiddenWidth, kHiddenWidth}, stream_));
@@ -946,6 +1005,47 @@ public:
         check(enqueue_mini_cuda_rmsnorm(input, scale, output, rows, stream_));
 #endif
     }
+
+#if defined(__HIPCC__)
+    // rms(output, scale, output, rows) on rows that `fill` writes in the same launch (an embedding gather as the norm's
+    // prologue: ops::norm::enqueue_rms_bf16_rows_prologue, the same bits). false = not admitted (STRIX_HIP_EMBED_NORM_FOLD=0
+    // or that shape): the caller keeps its gather and rms() launches.
+    template <class Fill>
+    bool try_fill_rms(const Fill& fill, const std::uint16_t* scale, float* output, unsigned rows) {
+        static const bool enabled = envcfg::flag("STRIX_HIP_EMBED_NORM_FOLD", true);
+        if (!enabled || rows == 0U || rows > kMaxContext) return false;
+        const auto status = ops::norm::enqueue_rms_bf16_rows_prologue(
+            ops::norm::Bf16RmsRows{output, scale, output, rows, kHiddenWidth, kHiddenWidth, kHiddenWidth}, fill,
+            kMiniHipRmsEpsilon, stream_);
+        if (status == hipErrorNotSupported) return false;
+        check(status);
+        return true;
+    }
+
+    // The pass-0 layer inputs of a full-attention visit (query, key and value: three gains, the rms() bits each) as one
+    // launch (ops::norm::enqueue_rms_bf16_rows_set); false = not admitted (the caller keeps the three layer_input calls).
+    // Default on; STRIX_INK_HIP_RMS_SET=0 keeps the three launches.
+    bool try_layer_input_set(LayerVisit visit, const std::array<MiniConstRows, 3>& inputs,
+                             const std::array<MiniMutableRows, 3>& outputs) {
+        static const bool enabled = env_flag_default_on("STRIX_INK_HIP_RMS_SET");
+        if (!enabled || visit.pass != 0U || !valid_mini_visit(visit)) return false;
+        constexpr std::array paths{MessagePath::query, MessagePath::key, MessagePath::value};
+        const auto rows = rows_of(inputs[0]);
+        if (rows == 0U || rows > kMaxContext) return false;
+        std::array<ops::norm::Bf16RmsRows, paths.size()> set{};
+        for (std::size_t q = 0; q < paths.size(); ++q) {
+            const auto elements = std::size_t{rows} * kHiddenWidth;
+            if (inputs[q].size() != elements || outputs[q].size() != elements) return false;
+            const auto* gain = weights_.bf16(mini_layer_parameter(
+                visit.physical_layer, mini_input_norm_suffix(visit, paths[q]))).data();
+            set[q] = {inputs[q].data(), gain, outputs[q].data(), rows, kHiddenWidth, kHiddenWidth, kHiddenWidth};
+        }
+        const auto status = ops::norm::enqueue_rms_bf16_rows_set(set, kMiniHipRmsEpsilon, stream_);
+        if (status == hipErrorNotSupported) return false;
+        check(status);
+        return true;
+    }
+#endif
 
     void norm(MiniConstRows input, std::string_view scale_name, MiniMutableRows output) {
         rms(input.data(), weights_.bf16(scale_name).data(), output.data(), rows_of(input));
@@ -1286,10 +1386,17 @@ public:
 #if defined(__HIPCC__)
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
-    [[nodiscard]] bool moe_tail_enabled() const noexcept {
-        return moe_tail_ && route_.packed_moe && chunk_rows_ == 1U && !wide_grouped_decode_.hip_fp16 &&
+    [[nodiscard]] bool packed_moe_tail() const noexcept {
+        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
+    }
+    // The grouped route (short-WMMA image down) takes the same tail as the per-panel epilogue of its down launch
+    // (moe_core::grouped_microscaled::launch_image_combine, STRIX_HIP_MOE_IMAGE_COMBINE); where that launch does not
+    // admit it, moe_tail runs the incumbent convolution and add after moe().
+    [[nodiscard]] bool moe_tail_enabled() const noexcept {
+        return moe_tail_ && chunk_rows_ == 1U &&
+               (packed_moe_tail() || moe_core::grouped_microscaled::image_combine_enabled());
     }
 
     // moe(), then convolve(moe stream) and add(residual, conv, sum, BF16 round) as one down-combine launch: the tail
@@ -1305,7 +1412,18 @@ public:
             mini_post_convolution_weights(lag_weights_.data(), visit, true), history.data(), conv_output.data(),
             residual.data(), sum.data(), attn_core::kPreparedGqaPostConvolutionRound, true,
         };
+        static_assert(kConvTaps == moe_core::grouped_microscaled::kDownTailTaps);
+        bool done = false;
+        moe_tail_done_ = &done;
+        struct Reset { bool*& slot; ~Reset() { slot = nullptr; } } reset{moe_tail_done_};
         moe_with(visit, input, moe_output, tail);
+        if (done) return;
+        // The incumbent nodes (MiniResidentDecoder convolve_add on the MoE stream: add(residual, conv), BF16 sum).
+        constexpr auto moe = MiniConvolutionStream::moe;
+        if (!try_convolve_add(visit, moe, MiniConstRows(moe_output), history, conv_output, residual, sum, false, true)) {
+            convolve(visit, moe, MiniConstRows(moe_output), history, conv_output);
+            add(residual, MiniConstRows(conv_output), sum, true);
+        }
     }
 
     // The attention mirror of moe_tail: one decode row whose output projection stores its rounded row and, in the same
@@ -1317,9 +1435,27 @@ public:
     // Returns false when the stage was not admitted: attention ran unchanged and the caller convolves and adds.
     // STRIX_ATTN_TAIL=0 keeps the separate round, convolution and add.
     [[nodiscard]] bool attention_tail_enabled() const noexcept { return attention_tail_switch_ && chunk_rows_ == 1U; }
+    //
+    // `readout` (optional, an add visit only): the residual readout residual_read(readout->blocks, conv_output,
+    // readout->site, {readout->output}) would run right after, as the tail launch's last-block epilogue where the
+    // switch and residual_mix::tail_readout_admits allow it. On a pass-0 site the read+norm fusion admits, the same
+    // epilogue also stores the layer-input RMS of the readout into readout->normalized (the bits of the transition
+    // launch try_layer_read_norm would run; residual_mix::tail_readout_norm_admits); without `normalized` such a site
+    // keeps its transition launch. readout->done is set when the readout ran (readout->normed when the norm ran too);
+    // otherwise the caller reads as before.
+    struct TailReadout {
+        std::span<const MiniConstRows> blocks;
+        std::string_view site;
+        MiniMutableRows output;
+        MiniMutableRows normalized{};
+        bool done = false;
+        bool normed = false;
+    };
     bool attention_tail(LayerVisit visit, MiniResidentChunk chunk, MiniConstRows query, MiniConstRows key,
                         MiniConstRows value, const MiniResidentVisitState& state, MiniMutableRows output,
-                        MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend) {
+                        MiniMutableRows history, MiniMutableRows conv_output, MiniConstRows addend,
+                        TailReadout* readout = nullptr) {
+        if (readout) readout->done = readout->normed = false;
         const bool add = !addend.empty();
         if (!attention_tail_enabled() || rows_of(query) != 1U || history.size() != (kConvTaps - 1U) * kHiddenWidth ||
             output.size() != kHiddenWidth || conv_output.size() != kHiddenWidth ||
@@ -1343,15 +1479,69 @@ public:
             attention(visit, chunk, query, key, value, state, output);
             return false;
         }
+        std::optional<core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>> read_tail;
+        const bool norm_site = visit.pass == 0U && residual_read_norm_enabled(conv_output);
+        if (readout && add && tail_readout_switch_ && (!norm_site || !readout->normalized.empty())) {
+            core::residual_mix::MixArgs mix{};
+            const std::array outputs{readout->output};
+            const auto queries = weights_.f32(readout->site);
+            // The readout output is written by the last block only: no other byte of the launch may share it.
+            const auto read_out =
+                moe_core::r1_tail::range_of(readout->output.data(), readout->output.size(), sizeof(float));
+            bool fused = core::residual_mix::bind_residual_read(mix, readout->blocks, conv_output, queries,
+                                                                std::span<const MiniMutableRows>(outputs),
+                                                                kHiddenWidth, kMaxContext, 1e-6F) &&
+                         core::residual_mix::tail_readout_admits(mix) &&
+                         !moe_core::r1_tail::overlap(read_out, out);
+            for (const auto& r : f.reads) fused = fused && !moe_core::r1_tail::overlap(r, read_out);
+            for (const auto& w : f.writes) fused = fused && !moe_core::r1_tail::overlap(w, read_out);
+            for (const auto& block : readout->blocks)
+                fused = fused && !moe_core::r1_tail::overlap(
+                                     moe_core::r1_tail::range_of(block.data(), block.size(), sizeof(float)), read_out);
+            core::residual_mix::TransitionNormAfter after{};
+            if (fused && norm_site) {
+                // The layer-input RMS of the MoE site (try_layer_read_norm's gain and epsilon), stored by the last block
+                // only: its image may share no byte with the launch's other images or the readout row.
+                after = {{weights_.bf16(mini_layer_parameter(visit.physical_layer,
+                                                             mini_input_norm_suffix(visit, MessagePath::moe))).data(),
+                          readout->normalized.data()},
+                         kMiniHipRmsEpsilon};
+                const auto norm_out = moe_core::r1_tail::range_of(readout->normalized.data(),
+                                                                  readout->normalized.size(), sizeof(float));
+                fused = readout->normalized.size() == kHiddenWidth &&
+                        core::residual_mix::tail_readout_norm_admits(mix, after.norm) &&
+                        !moe_core::r1_tail::overlap(norm_out, out) && !moe_core::r1_tail::overlap(norm_out, read_out) &&
+                        !moe_core::r1_tail::overlap(norm_out, moe_core::r1_tail::range_of(
+                                                                  queries.data(), queries.size(), sizeof(float)));
+                for (const auto& r : f.reads) fused = fused && !moe_core::r1_tail::overlap(r, norm_out);
+                for (const auto& w : f.writes) fused = fused && !moe_core::r1_tail::overlap(w, norm_out);
+                for (const auto& block : readout->blocks)
+                    fused = fused && !moe_core::r1_tail::overlap(
+                                         moe_core::r1_tail::range_of(block.data(), block.size(), sizeof(float)), norm_out);
+            }
+            if (fused) read_tail.emplace(core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>{
+                tail, mix, tail_readout_counter_.data(), after});
+        }
         attention_tail_ = &tail;
+        attention_readout_tail_ = read_tail ? &*read_tail : nullptr;
         attention_tail_ran_ = false;
         try {
             attention(visit, chunk, query, key, value, state, output);
         } catch (...) {
             attention_tail_ = nullptr;
+            attention_readout_tail_ = nullptr;
             throw;
         }
         attention_tail_ = nullptr;
+        attention_readout_tail_ = nullptr;
+        if (readout && read_tail && attention_tail_ran_) {
+            readout->done = true;
+            readout->normed = read_tail->after.norm.output != nullptr;
+            if (readout->normed) {
+                exec::record_fusion_site(exec::FusionSite::read_norm);
+                exec::record_fusion_site(exec::FusionSite::read_norm_queries, 1U);
+            }
+        }
         return attention_tail_ran_;
     }
 #endif
@@ -1776,13 +1966,31 @@ private:
     bool bank_batch_ = mini_residual_bank_batch_switch();
     bool moe_tail_ = mini_moe_tail_switch();
 #if defined(__HIPCC__)
+    bool* moe_tail_done_ = nullptr;  // Set by moe_with when a launch consumed the MoE tail (moe_tail only).
+#endif
+#if defined(__HIPCC__)
     // attention_tail(): the switch, and the tail of the one attention call in flight (set only inside attention_tail).
     bool attention_tail_switch_ = env_flag_default_on("STRIX_ATTN_TAIL");
     const moe_core::r1_tail::ConvResidualTail<kConvTaps>* attention_tail_{};
     bool attention_tail_ran_ = false;
+    // attention_tail() with a readout request: the residual readout of the next site as the tail launch's last-block
+    // epilogue (core::residual_mix::ReadoutTail). Default on: plain C1 E/F ids equal to main, -40 nodes/token
+    // (gfx1151, sgap-fuseK1 turn). STRIX_HIP_TAIL_READOUT=0 keeps the separate residual_mix::mix launch.
+    bool tail_readout_switch_ = env_flag_default_on("STRIX_HIP_TAIL_READOUT");
+    mini_gpu::Buffer<unsigned> tail_readout_counter_{1U};
+    const core::residual_mix::ReadoutTail<moe_core::r1_tail::ConvResidualTail<kConvTaps>, core::residual_mix::TransitionNormAfter>* attention_readout_tail_{};
 #endif
     // The bank whose message rows the last batch produced (the controller scratch after one controller row).
     std::array<const float*, 2> batched_bank_{};
+    // One-row controller sites as one launch (fused_controller, begin/end_controller_batch): the switch, the held
+    // controllers of the open site, one 16-byte aligned scratch region per controller and the per-controller counters.
+    static constexpr std::size_t kControllerSiteStride =
+        (core::controller_block::scratch_elements_for(1U, kHiddenWidth) + 3U) / 4U * 4U;
+    bool controller_site_switch_ = env_flag_default_on("STRIX_HIP_CONTROLLER_SITE");
+    bool controller_batch_open_ = false;
+    core::controller_block::Streams controller_batch_{};
+    mini_gpu::Buffer<float> controller_site_scratch_{core::controller_block::kMaxStreams * kControllerSiteStride};
+    mini_gpu::Buffer<unsigned> controller_site_counters_{core::controller_block::kMaxStreams};
 #endif
     MiniResidentRoute route_{};
     serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};

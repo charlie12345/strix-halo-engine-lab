@@ -8,6 +8,7 @@
 #include "core/ordered_fp.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
+#include <array>
 #include <limits>
 #endif
 
@@ -127,6 +128,67 @@ template <class Traits = Bf16RoundedNumeratorTraits>
 hipError_t enqueue_rms_bf16_rows_rounded_numerator(const Bf16RmsRows& args, float epsilon,
                                                           RmsRowsReduction reduction, hipStream_t stream) {
     return detail::enqueue_rms_bf16_rows<Traits>(args, epsilon, reduction, stream);
+}
+
+// enqueue_rms_bf16_rows<Traits>(parallel) in place on rows that `prologue` fills in the same launch
+// (rmsnorm_strided_prologue_kernel): args.input must be args.output (the in-place call it replaces); prologue(row, y, n)
+// is a device functor storing row `row`'s n FP32 values at y with the lane-strided split (thread t: t + k 256).
+// hipErrorNotSupported: widths of at most 256 (the wave-rows form), the caller keeps its two launches.
+template <class Traits = Bf16ScaleSqrtDivTraits, class Prologue>
+hipError_t enqueue_rms_bf16_rows_prologue(const Bf16RmsRows& args, const Prologue& prologue, float epsilon,
+                                          hipStream_t stream) {
+    constexpr unsigned lanes = 256;
+    if (args.width <= lanes) return hipErrorNotSupported;
+    if (!args.output || args.input != args.output || args.rows == 0 || args.rows > 0x7FFFFFFFU ||
+        args.width > std::numeric_limits<unsigned>::max() - lanes || args.output_row < args.width ||
+        args.input_row != args.output_row ||
+        args.rows > std::numeric_limits<std::size_t>::max() / sizeof(float) / args.output_row)
+        return hipErrorInvalidValue;
+    rmsnorm_strided_prologue_kernel<Traits, lanes, Prologue><<<dim3(args.rows), lanes, 0, stream>>>(
+        prologue, args.scale, 0, args.width, epsilon, args.output, args.output_row);
+    return hipGetLastError();
+}
+
+// K parallel norms of one shape (the same rows, width and strides; each member its own input, scale and output) as one
+// launch with each member's bits of enqueue_rms_bf16_rows<Traits>(member, parallel): the block form
+// (rmsnorm_strided_set_kernel, the row function of rmsnorm_strided_kernel<Traits, 256>), so widths above 256 only.
+// hipErrorNotSupported: not that shape, or a member's output overlaps another member's input or output (the members run
+// concurrently; one member's in-place norm is admitted as in the one-member form). The caller keeps its K launches then.
+template <class Traits = Bf16ScaleSqrtDivTraits, std::size_t K>
+hipError_t enqueue_rms_bf16_rows_set(const std::array<Bf16RmsRows, K>& members, float epsilon, hipStream_t stream) {
+    static_assert(K >= 1U && K <= 4U);
+    constexpr unsigned lanes = 256;
+    const auto& a = members[0];
+    if (a.width <= lanes) return hipErrorNotSupported;
+    const auto bytes = [](const Bf16RmsRows& m, bool out) {
+        const auto* p = reinterpret_cast<const unsigned char*>(out ? static_cast<const float*>(m.output) : m.input);
+        const auto stride = out ? m.output_row : m.input_row;
+        return std::array<const unsigned char*, 2>{p, p + ((std::size_t{m.rows} - 1U) * stride + m.width) * sizeof(float)};
+    };
+    const auto overlap = [](std::array<const unsigned char*, 2> u, std::array<const unsigned char*, 2> v) {
+        return u[0] < v[1] && v[0] < u[1];
+    };
+    StridedNormSet<Traits, static_cast<unsigned>(K)> set{};
+    for (std::size_t m = 0; m < K; ++m) {
+        const auto& b = members[m];
+        if (b.rows != a.rows || b.width != a.width || b.input_row != a.input_row || b.output_row != a.output_row)
+            return hipErrorNotSupported;
+        // The one-member contract (the same checks as enqueue_rms_bf16_rows), then cross-member disjointness.
+        if (!b.input || !b.output || b.rows == 0 || b.rows > 0x7FFFFFFFU ||
+            b.width > std::numeric_limits<unsigned>::max() - lanes || b.input_row < b.width ||
+            b.output_row < b.width || b.rows > std::numeric_limits<std::size_t>::max() / sizeof(float) / b.input_row ||
+            b.rows > std::numeric_limits<std::size_t>::max() / sizeof(float) / b.output_row ||
+            (b.input == b.output && b.input_row != b.output_row)) return hipErrorInvalidValue;
+        for (std::size_t j = 0; j < K; ++j)
+            if (j != m && (overlap(bytes(b, true), bytes(members[j], false)) ||
+                           overlap(bytes(b, true), bytes(members[j], true)))) return hipErrorNotSupported;
+        set.x[m] = b.input;
+        set.w[m] = b.scale;
+        set.y[m] = b.output;
+    }
+    rmsnorm_strided_set_kernel<Traits, lanes, static_cast<unsigned>(K)><<<dim3(a.rows, static_cast<unsigned>(K)), lanes, 0, stream>>>(
+        set, a.input_row, 0, a.width, epsilon, a.output_row);
+    return hipGetLastError();
 }
 
 #endif

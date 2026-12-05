@@ -366,25 +366,29 @@ int main(int argc,char** argv) try {
             require(built_map.count(key) && (key=="--mtp-draft-vocab"?built_map[key]=="auto:draft-vocab":built_map[key]==expected),
                 "registry bundle equals the recipe option");
         }
-        // Qwen4-35B-A3B verifies in the batched window (HC rows included: Q8_0 injection trait) but without the A8
-        // expert union (its EXACT MoE is the per-row chain): the same bundle minus exactly those options.
+        // Qwen4-35B-A3B verifies in the batched window (HC rows: Q8_0 injection trait; routed union: the exact grouped
+        // profile without A8) with the full Q8 draft head and draft depth 1 (window rows 2).
         inputs.sidecar="qwen4-35b-a3b-mtp-q8_0.gguf";inputs.vocabulary_dir.clear();
         const auto q4=profile_mtp_bundle_arguments(*find_mtp_draft_profile("qwen4-base"),inputs);
-        bool window=false,union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
-        for(const auto& argument:q4.argv) {
-            window|=argument=="--mtp-target-window-rows";
-            union_rows|=argument.starts_with("--mtp-window-expert-union");
+        bool union_rows=false,hyper_rows=false,context_head=false,chain=false,pinned=false;
+        std::map<std::string,std::string> q4_map;
+        for(std::size_t k=0;k<q4.argv.size();++k) {
+            const auto& argument=q4.argv[k];
+            union_rows|=argument=="--mtp-window-expert-union";
             hyper_rows|=argument=="--mtp-window-hyper-mix";
             context_head|=argument=="--mtp-draft-context-vocab" || argument=="--mtp-draft-q4";
             chain|=argument=="--mtp-draft-chain";
             pinned|=argument==std::string(find_mtp_draft_profile("qwen4-base")->sidecar_sha256);
+            if(argument.starts_with("--") && k+1<q4.argv.size() && !q4.argv[k+1].starts_with("--")) q4_map[argument]=q4.argv[k+1];
         }
         // kept: the union (Qwen4 window rows on the exact grouped profile) and the HC rows (Q8_0 injection trait);
         // dropped: the draft vocabulary (2 words) and the context head (context vocab 2 words, Q4 head switch 1 or 2
         // words): the full Q8 draft head
-        require(window && union_rows && hyper_rows && !context_head && chain && pinned &&
+        require(union_rows && hyper_rows && !context_head && chain && pinned &&
                 (q4.argv.size()+5U==built.argv.size() || q4.argv.size()+6U==built.argv.size()),
             "the Qwen4 registry bundle drops exactly the draft vocabulary and context head options");
+        require(q4_map["--mtp-candidate-depth"]=="1" && q4_map["--mtp-target-window-rows"]=="2" &&
+                q4_map["--mtp-target-window-rows-set"]=="2", "the Qwen4 registry bundle drafts at depth 1 (2-row window)");
     }
     write(sidecar,"bad");refuses([&]{parse(base);});
     const auto cache=dir/"cache";int dumps=0;

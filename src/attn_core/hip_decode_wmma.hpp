@@ -151,7 +151,7 @@ inline constexpr bool wmma_contiguous_window = [] {
 template <WmmaPanels Mode, class Policy, class BaseArgs, class Lanes>
 __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
     BaseArgs base, Lanes lanes, unsigned count, float* workspace, std::size_t lane_ws,
-    bool singletons, bool filter_short) {
+    bool singletons, unsigned short_keys) {
     using S = typename Policy::Shape;
     using Tile = HipDecodeWmmaTile<S::group>;
     constexpr unsigned D = S::dim, G = S::group, F = S::frags;
@@ -180,7 +180,7 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
 
     auto args = prepared_lane_args<Policy>(base, lanes, first);
     args.rows = rows;
-    if (filter_short && rows == 1U && hip_decode_wmma_short(args.first_position, args.window)) {
+    if (short_keys != 0U && rows == 1U && hip_decode_wmma_short(args.first_position, args.window, short_keys)) {
         // A singleton tile can also be the tail of a multi-tile verify window.
         // Its fallback launch sees the whole window and will skip that row.
         const bool verify_tail = !singletons && first != 0U && lanes.continues_window(first);
@@ -542,7 +542,7 @@ hipError_t launch_wmma(BaseArgs base, Lanes lanes, unsigned count, unsigned spli
     const auto launch = [&]<WmmaPanels Mode> {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, (flash_wmma<Mode, Policy, BaseArgs, Lanes>),
                             grid, dim3(wmma_waves * wave_width), 0, stream, base, lanes, count, workspace, lane_ws,
-                            max_rows == 1U, filter_short);
+                            max_rows == 1U, filter_short ? wmma.short_keys() : 0U);
         const auto status = hipGetLastError();
         if (status == hipSuccess) note_hip_decode_wmma<wmma_kv_form<Policy>, Mode>(wmma.row_schedule);
         return status;

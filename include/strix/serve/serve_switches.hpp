@@ -4,19 +4,62 @@
 // by the change that introduces it in the tree, so a set reports it as (bound) / (explicit) once it exists and as
 // (absent) before. Engine lever tables list their own switches; this list holds the serve-core ones only.
 
+#include "strix/env_flags.hpp"
+
 #include <array>
+#include <cstdlib>
+#include <string>
 #include <string_view>
 
 namespace strix::serve {
 
-// Empty until the fixed served depth (STRIX_SERVE_FIXED_DEPTH), wide mixed graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS) and
-// W4A4 MoE decode (STRIX_INK_MOE_W4A4_DECODE) switches are in the tree; each adds its name in its own change.
-inline constexpr std::array<std::string_view, 0> kServeSwitches{};
+// STRIX_SERVE_FIXED_DEPTH (strix/serve/fixed_kv_cohort.hpp FixedServeDepth) and STRIX_SERVE_WIDE_MIXED_GRAPHS
+// (strix/serve/mixed_verify.hpp) are read from the process environment by the serve core. The MoE decode member of the
+// wide set is an engine lever (STRIX_INK_MOE_BLOCK_SCALED_DECODE), not a serve switch.
+// STRIX_MOE_EXPERT_GEMM (moe_core/expert_gemm_select.hpp) is the shared MoE core's body override, read the same way.
+inline constexpr std::array<std::string_view, 3> kServeSwitches{
+    "STRIX_SERVE_FIXED_DEPTH",
+    "STRIX_SERVE_WIDE_MIXED_GRAPHS",
+    "STRIX_MOE_EXPERT_GEMM",
+};
 
 [[nodiscard]] constexpr bool serve_switch_defined(std::string_view env) noexcept {
     for (const auto name : kServeSwitches)
         if (name == env) return true;
     return false;
+}
+
+// The serve switches are read by the serve core from the process environment (cached at first read), not from a
+// profile lookup: a switch set that bound one into its lookup exports it here, once, before the first read. An
+// explicit process value is never replaced; an exported value records as a default (envcfg::note_default_export).
+// The one exporter of a serve preset's switches (STRIX_SERVE_PRESET: the wide switch set and the serve_preset table
+// both write through it). An explicit process value is never replaced (returns true: the value is already there). A
+// value the preset bound records as a default (envcfg::note_default_export); `user_value` (explicit in the caller's
+// lookup, not in the process) records as the user's own value.
+inline bool export_switch(const char* key, const char* value, bool user_value = false) {
+    if (envcfg::lookup_unrecorded(key) != nullptr) return true;
+#if defined(_WIN32)
+    const bool ok = ::_putenv_s(key, value) == 0;
+#else
+    const bool ok = ::setenv(key, value, 0) == 0;
+#endif
+    if (ok && !user_value) envcfg::note_default_export(key, value);
+    return ok;
+}
+
+// `lookup(name)` returns the bound value or nullptr; `explicit_value(name)` says the caller's lookup held the value
+// before the set bound it (receipt and effective config call it set, not default). Returns the number exported.
+template <class LookupFn, class ExplicitFn = bool (*)(const char*)>
+inline std::size_t export_serve_switches(const LookupFn& lookup,
+                                         const ExplicitFn& explicit_value = [](const char*) { return false; }) {
+    std::size_t exported = 0;
+    for (const auto name : kServeSwitches) {
+        const std::string key(name);
+        const char* value = lookup(key.c_str());
+        if (value == nullptr || *value == '\0' || envcfg::lookup_unrecorded(key.c_str()) != nullptr) continue;
+        if (export_switch(key.c_str(), value, explicit_value(key.c_str()))) ++exported;
+    }
+    return exported;
 }
 
 }  // namespace strix::serve

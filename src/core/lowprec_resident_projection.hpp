@@ -471,9 +471,11 @@ public:
         const bool wide = rows > kTensorW6SmallRows;
 #if defined(__HIPCC__)
         (void)logical_rows;
-        // TURBO register-B W6: one launch for every projection of the group (decode heights only). The group has no
+        // TURBO register-B W6: one launch for every projection of the group per chunk of at most kMaxRows rows, at
+        // every height. A taller call must not fall back to the incumbent operand: a row's bits would then depend on
+        // how many rows share its call (a served round's height varies with request timing). The group has no
         // softcap argument, so a bf16_softcap request is refused here (and at the top of project_group).
-        if (epilogue != TensorEpilogue::bf16_softcap && rows <= hip_backend::w6_register_b::kMaxRows && images.size() <= hip_backend::w6_register_b::kernel::kMaxJobs &&
+        if (epilogue != TensorEpilogue::bf16_softcap && images.size() <= hip_backend::w6_register_b::kernel::kMaxJobs &&
             std::all_of(images.begin(), images.end(), [&](const Image* image) {
                 return image && image->register_b_ && image->inputs_ == first_image.inputs_;
             })) {
@@ -792,7 +794,8 @@ private:
     [[nodiscard]] std::optional<gpu::Status> project_register_b(const float* input, unsigned rows, float* output,
         unsigned output_pitch, TensorEpilogue epilogue, Workspace& work, gpu::Stream stream, float softcap) const {
         using hip_backend::w6_register_b::Binding;
-        if (!register_b_ || rows > hip_backend::w6_register_b::kMaxRows) return std::nullopt;
+        // Every height, in chunks of at most kMaxRows (launch_rows): a row's bits never depend on its call's height.
+        if (!register_b_) return std::nullopt;
         const Binding* const one[] = {register_b_.get()};
         for (unsigned first = 0U; first < rows;) {
             const unsigned live = Binding::launch_rows(one, rows - first, work.partials.span().size());

@@ -310,6 +310,12 @@ __global__ void __launch_bounds__(128) tail_kernel(View w, const float* x, float
 #undef GEMV_ROWS_ROW_GROUP
 #undef GEMV_ROWS_INPUT_ROW
 #undef GEMV_ROWS_STORE
+    // A tail with a whole-launch consumer (residual_mix::ReadoutTail) runs it after every store of the block; a tail
+    // without one compiles to the incumbent kernel.
+    if constexpr (requires { tail.block_epilogue(); }) {
+        static_assert(Tail::kBlockThreads == 128U);
+        tail.block_epilogue();
+    }
 }
 
 // The caller validates the view (one matrix of a chunk format, aligned input, one live row) and the tail's footprint

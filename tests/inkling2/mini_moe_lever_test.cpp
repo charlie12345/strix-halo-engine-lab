@@ -905,8 +905,8 @@ void test_ladder() {
         require(prompt(profile::Name::fast, "sm_120", lo, "0", sealed_run(lo)) == A::bf16, "the off switch stands in the band");
     }
 
-    // strix-serve resolves under a model preset, which admits only ready cells: the server selects what the CLI
-    // selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
+    // strix-serve resolves under a model preset, which admits only ready cells (and a provisional column its
+    // startup-scope row admits): the server selects what the CLI selects for the same prompt (BF16 tile on gfx1151 in every tier since TURBO carries no iu4 cell).
     {
         const PresetEnv preset;
         for (const std::uint64_t tokens : {1148ULL, 2048ULL, 4307ULL, 8234ULL, 32758ULL})

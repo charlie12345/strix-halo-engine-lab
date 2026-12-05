@@ -455,7 +455,16 @@ reads the whole prompt by prefill and takes the first id from its final row, as
 the command line does. While another lane decodes it runs a prompt in 128-row
 pieces cut inside those chunks only at 16-row wave tiles and never shorter than
 17 rows, where every row keeps its route forms, so the answer does not depend
-on other requests. The CUDA command line prefills in 8192-row chunks on the
+on other requests. A CUDA FAST or TURBO server instead carries the prompt
+rows inside the same forward as the decoding lanes (co-forward,
+`STRIX_INK_CO_FORWARD`, lever `serve.chunked-prefill`): a provisional default
+bound by a CUDA startup row, so decode no longer waits for each prompt (C64
+speculation off: prompt time 11.1 s -> 0.56 s, 462.6 -> 552.9 tok/s, ids
+equal 8d307dd9000f). It is bit-changing until its mixed-workload identity
+receipt: EXACT never runs it, HIP declines it with a strix-decline/v1 line,
+and `STRIX_INK_CO_FORWARD=0` turns it off; the startup line prints
+`co_forward_requested`. See docs/optimizations.md#inkling-cuda-co-forward.
+The CUDA command line prefills in 8192-row chunks on the
 EXACT profile and in 2048-row chunks on the others. An
 explicit `--prefill-rows` without `--slots` also caps the served lanes at that
 many rows, as before. The server's startup line prints `served_route` (`off`

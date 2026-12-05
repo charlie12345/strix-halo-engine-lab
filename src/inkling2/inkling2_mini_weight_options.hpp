@@ -934,7 +934,6 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     mini_defer_vision_recipe(tier);  // image input only: re-admitted and checked by the image opener
     require_mini_expert_consumer(tier, native_execution);
     static_cast<void>(mini_controller_one_plane(tier));
-    static_cast<void>(mini_lowbit_turbo(tier));
     attn_core::turbo_prefill::admit_tier(tier.profile == profile::Name::turbo);
     if (core::resident_lowbit_arithmetic(tier) != kMiniLowBitArithmetic && !native_execution)
         throw std::invalid_argument("the low-bit arithmetic candidate requires native HIP execution");

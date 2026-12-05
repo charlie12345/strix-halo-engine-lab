@@ -3551,6 +3551,10 @@ public:
     }
 
     void release(std::uint32_t lane) override {
+        // A lane is released (retired, captured) only when no unread round still writes its window.
+        for (const auto& round : rounds_)
+            check(std::ranges::find(round.lanes, lane) == round.lanes.end(),
+                  "lagged commit: a lane is not released while a round of it is in flight");
         device_.at(lane).valid = false;
         ProposalDepthFixture::release(lane);
     }
@@ -3568,7 +3572,10 @@ public:
                                           std::span<const std::span<const std::uint32_t>> stops,
                                           std::span<std::uint32_t> keep, std::span<std::uint32_t> usable) override {
         if (!lags_) return CohortBackend::submit_resident_greedy(groups, tokens, top, stops, keep, usable);
-        if (!rounds_.empty()) ++lagged_submits;
+        if (!rounds_.empty()) {
+            ++lagged_submits;
+            if (lagged_submits == fail_submit_at) throw std::runtime_error("injected submit failure");
+        }
         return enqueue(groups, tokens, top, stops, keep, usable, true);
     }
 
@@ -3590,7 +3597,10 @@ public:
     }
 
     [[nodiscard]] std::span<const std::uint32_t> resident_round_anchors(const ResidentTicket& ticket) const override {
-        return rounds_.at(ticket.slot - first_slot_).anchors;
+        auto& anchors = rounds_.at(ticket.slot - first_slot_).anchors;
+        // Injected device frontier drift: the anchor of the first group no longer names the committed lane.
+        if (++anchor_reads == corrupt_anchor_at && !anchors.empty()) anchors[0] += 1U;
+        return anchors;
     }
 
     void commit_or_abort(std::span<const std::uint32_t> accept) override {
@@ -3619,11 +3629,15 @@ public:
     }
 
     void discard_verify() override {
+        ++discards;
         rounds_.clear();
         for (auto& lane : device_) lane.valid = false;
     }
 
     std::uint64_t lagged_submits = 0U, aborted_lanes = 0U, resident_rounds = 0U, steady_reads = 0U, steady_waits = 0U;
+    std::uint64_t fail_submit_at = 0U, corrupt_anchor_at = 0U, discards = 0U;
+    mutable std::uint64_t anchor_reads = 0U;
+    [[nodiscard]] std::size_t unread() const noexcept { return rounds_.size(); }
 
 private:
     struct DeviceLane {
@@ -3632,7 +3646,8 @@ private:
         bool valid = false;
     };
     struct Round {
-        std::vector<std::uint32_t> lanes, top, keep, usable, anchors;
+        std::vector<std::uint32_t> lanes, top, keep, usable;
+        mutable std::vector<std::uint32_t> anchors;
         std::vector<std::vector<std::uint32_t>> windows;
         std::span<std::uint32_t> top_out, keep_out, usable_out;
         bool landed = false, read = false;
@@ -3772,6 +3787,36 @@ void test_lagged_commit() {
                   "lagged commit steady C8: fence waits ~0 per round");
         }
         if (name == "EOS C4") check(lag.aborted != 0U, "lagged commit " + name + ": a lagged stop cancels its next window");
+    }
+    // A submit failure with a round queued, and an anchor mismatch: every unread round is dropped (discard_verify)
+    // and its lanes fail; nothing stays queued, no lane is released while in flight (release check above).
+    for (const bool anchor : {false, true}) {
+        LaggedResidentFixture backend(4U, true);
+        if (anchor) backend.corrupt_anchor_at = 6U;
+        else backend.fail_submit_at = 5U;
+        CohortConfig cfg;
+        cfg.context_draft = false;
+        cfg.device_greedy_prefix = true;
+        cfg.prompt_group.max_members = backend.lanes();
+        cfg.dynamic_draft_depth = true;
+        cfg.learn_cost = false;
+        cfg.accept_prior = 0.9;
+        cfg.prior = {32.0, 1.0, 0.0, 0.0};
+        cfg.lagged_commit = true;
+        CohortDecoder decoder(backend, cfg);
+        for (std::uint32_t i = 0; i < 4U; ++i) decoder.submit({i, {i + 1U, 2U}, 200U, {}});
+        bool threw = false;
+        try {
+            decoder.run();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        const std::string name = anchor ? "anchor mismatch" : "submit failure";
+        check(threw == anchor, "lagged commit " + name + ": a broken contract is rethrown, a failure is not");
+        check(backend.unread() == 0U && backend.discards != 0U, "lagged commit " + name + ": unread rounds discarded");
+        std::size_t failed = 0U;
+        for (const auto& result : decoder.take_finished()) failed += result.error.empty() ? 0U : 1U;
+        check(failed == 4U, "lagged commit " + name + ": every lane of the dropped rounds fails");
     }
 }
 

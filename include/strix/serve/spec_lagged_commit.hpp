@@ -52,6 +52,30 @@ struct LagRoundView {
     unsigned window_rows = 0U;         // rows one round can commit per lane (draft + bonus)
 };
 
+// The reply waits of one synchronous resident round on this thread (P3a: a read counts as a fence wait only when
+// the host really blocked). begin() before the round; wait_reply() notes each read; blocked() is true when a read
+// blocked or none was noted (a backend that does not report counts as waited).
+class ResidentReplyWaits {
+public:
+    void begin() noexcept {
+        seen_ = false;
+        blocked_ = false;
+    }
+    void note(bool blocked) noexcept {
+        seen_ = true;
+        blocked_ = blocked_ || blocked;
+    }
+    [[nodiscard]] bool blocked() const noexcept { return !seen_ || blocked_; }
+
+private:
+    bool seen_ = false, blocked_ = false;
+};
+
+[[nodiscard]] inline ResidentReplyWaits& resident_reply_waits() noexcept {
+    static thread_local ResidentReplyWaits waits;
+    return waits;
+}
+
 class LaggedCommitGate {
 public:
     static constexpr unsigned kSlots = 2U;  // double-buffered reply slots

@@ -757,11 +757,13 @@ public:
             const bool landed = lagged && native_reply_->copy.poll();
             if (!landed) native_reply_->copy.wait();
             CohortHostTimingScope::note_spec_round(!landed);
+            resident_reply_waits().note(!landed);
             return native_reply_->host.host().front();
         }
         const bool landed = lagged && reply_.ready();
         if (!landed) reply_.wait();
         CohortHostTimingScope::note_spec_round(!landed);
+        resident_reply_waits().note(!landed);
         return host_status_.host().front();
     }
 

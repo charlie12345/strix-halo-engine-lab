@@ -2537,7 +2537,9 @@ bool CohortDecoder::emit_ids(Lane& l, std::span<const std::uint32_t> emitted, st
 CohortDecoder::Lane* CohortDecoder::lagged_lane(const CohortGroup& group) const {
     if (group.lane >= lanes_.size()) return nullptr;
     Lane* lane = lanes_[group.lane].get();
-    return lane && lane->order + 1U == group.generation && !lane->result.cancelled ? lane : nullptr;
+    if (!lane || lane->order + 1U != group.generation || lane->result.cancelled) return nullptr;
+    // A lane that ended in an earlier lagged round: its later windows are cancelled (keep 0).
+    return std::ranges::find(lag_ended_, lane) == lag_ended_.end() ? lane : nullptr;
 }
 
 void CohortDecoder::flush_lagged_round(std::uint64_t external_queued) {
@@ -2584,14 +2586,22 @@ void CohortDecoder::finish_lagged_round() {
     const auto n = r.groups.size();
     std::vector<Lane*> members(n, nullptr);
     for (std::size_t k = 0; k < n; ++k) members[k] = lagged_lane(r.groups[k]);
+    // Drops every unread round (this one and the queued one) and fails their live lanes; lanes that already ended in
+    // an earlier lagged round finish with their ids.
     const auto fail = [&](const std::exception& ex) {
+        std::vector<Lane*> live_members;
+        const auto add = [&](const CohortGroup& group) {
+            Lane* l = lagged_lane(group);
+            if (l != nullptr && std::ranges::find(live_members, l) == live_members.end()) live_members.push_back(l);
+        };
+        for (const auto& group : r.groups) add(group);
+        for (unsigned q = 0; q < lag_queued_; ++q)
+            for (const auto& group : lag_rounds_[lag_queue_[q]].groups) add(group);
         lag_queued_ = 0U;
         lag_gate_.drop_unread();
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        std::vector<Lane*> live_members;
-        for (std::size_t k = 0; k < n; ++k)
-            if (members[k] != nullptr && lagged_lane(r.groups[k]) == members[k]) live_members.push_back(members[k]);
         fail_lanes(live_members, std::string("verify: ") + ex.what(), retryable_failure(ex));
+        finish_lagged_ended();
     };
     try {
         backend_.collect_resident_greedy(r.ticket);
@@ -2613,7 +2623,9 @@ void CohortDecoder::finish_lagged_round() {
             r.commit[k] = r.keep[k];
         }
         backend_.commit_or_abort(r.commit);
-    } catch (const std::logic_error&) {
+    } catch (const std::logic_error& ex) {
+        // A broken contract (anchor mismatch, invalid prefix): no unread round stays queued behind it.
+        fail(ex);
         throw;
     } catch (const std::exception& ex) {
         fail(ex);
@@ -2639,7 +2651,31 @@ void CohortDecoder::finish_lagged_round() {
         rows_ += rows;
         base += rows;
     }
-    for (Lane* l : ended) finish(*l);
+    // A lane that ended here and is a member of a queued round in flight is not released (retired, captured) while
+    // the device still writes that round: it is held in lag_ended_ (its window there is cancelled, keep 0), the queued
+    // rounds are read, and it is finished after them.
+    bool held = false;
+    for (Lane* l : ended) {
+        bool queued = false;
+        for (unsigned q = 0; q < lag_queued_ && !queued; ++q)
+            queued = std::ranges::any_of(lag_rounds_[lag_queue_[q]].groups,
+                                         [&](const CohortGroup& group) { return lagged_lane(group) == l; });
+        if (queued) {
+            lag_ended_.push_back(l);
+            held = true;
+        } else {
+            finish(*l);
+        }
+    }
+    if (held)
+        while (lag_queued_ != 0U) finish_lagged_round();
+    if (lag_queued_ == 0U) finish_lagged_ended();
+}
+
+void CohortDecoder::finish_lagged_ended() {
+    auto held = std::move(lag_ended_);
+    lag_ended_.clear();
+    for (Lane* l : held) finish(*l);
 }
 
 CycleCost CohortDecoder::cost() const { return fitted_cost(sums_, config_, live()); }
@@ -5214,16 +5250,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             try {
                 next.ticket = backend_.submit_resident_greedy(next.groups, next.tokens, next.top, next.stops, next.keep,
                                                               next.usable);
-            } catch (const std::logic_error&) {
-                throw;
             } catch (const std::exception& ex) {
-                // The unread round's lanes are this round's lanes (membership is fixed while a round lags).
+                // The unread round's lanes are this round's lanes (membership is fixed while a round lags): drop every
+                // unread round and fail them; a broken contract is rethrown with nothing queued.
                 lag_queued_ = 0U;
                 lag_gate_.drop_unread();
                 verification_ = std::move(scratch);
                 cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
                 const std::vector<Lane*> failed(run.begin(), run.end());
                 fail_lanes(failed, std::string("verify: ") + ex.what(), retryable_failure(ex));
+                finish_lagged_ended();
+                if (dynamic_cast<const std::logic_error*>(&ex) != nullptr) throw;
                 return;
             }
             verification_ = std::move(scratch);
@@ -5269,7 +5306,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                     backend_.collect_resident_greedy(ticket);
                     if (lag_gate_.enabled()) {
                         (void)lag_gate_.enqueued();
-                        (void)lag_gate_.consumed(true);
+                        (void)lag_gate_.consumed(ticket.waited);
                     }
                 }
                 if (std::ranges::any_of(std::views::iota(std::size_t{0}, n), [&](std::size_t k) {

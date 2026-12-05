@@ -5,8 +5,8 @@
 // Mechanism: one CTA owns 64 output columns (four waves of 16 = four tiled panels) and up to 16/32/48 activation
 // rows. Activations go through LDS once per K64 stage (FP32 rows are rounded to BF16 while staging); the weights never
 // do. Lane half h reads the whole K32 block h of its column for the stage straight from the tiled image (16 B codes,
-// 8 B high bits, FP16 scale) and unpacks exact BF16 codes; every lane then reads block b's fragments and scale from
-// the half-b lane of its column (ds_bpermute). Weight words of the next two stages are in flight during the current
+// 8 B high bits, FP16 scale) and unpacks exact BF16 codes; the two halves then swap words and scale (v_permlanex16,
+// VALU, no LDS) so every lane holds both blocks. Weight words of the next two stages are in flight during the current
 // stage's WMMAs. Each K32 block is a two-WMMA chain from zero scaled by its group scale into the FP32 accumulator
 // (scale after accumulate; the format has one scale per 32 inputs). K is cut into shape-only logical slices: rows <= 16
 // run them on separate CTAs and the last CTA of a column tile to arrive sums them in ascending order (integer ticket);
@@ -118,10 +118,9 @@ __device__ __forceinline__ void unit_codes(std::uint32_t low0, std::uint32_t low
     }
 }
 
-// Word of lane `source_lane` (byte address source_lane * 4): one ds_bpermute, no per-lane select afterwards.
-__device__ __forceinline__ std::uint32_t from_lane(unsigned source_byte, std::uint32_t word) {
-    return static_cast<std::uint32_t>(
-        __builtin_amdgcn_ds_bpermute(static_cast<int>(source_byte), static_cast<int>(word)));
+// Word of the same column in the other lane half (lane xor 16): one v_permlanex16 (VALU, no LDS queue entry).
+__device__ __forceinline__ std::uint32_t other_half(std::uint32_t word) {
+    return __builtin_amdgcn_permlanex16(word, word, 0x76543210U, 0xfedcba98U, false, false);
 }
 
 __device__ __forceinline__ Bf16x16 fragment(const std::uint32_t (&words)[8]) {
@@ -207,24 +206,30 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             h_next = h_after;
             d_next = d_after;
             if (stage + 2U < last) fetch(stage + 2U, q_after, h_after, d_after);
-            // This half decodes its block (units 0 and 1). Block b's fragments are read from the lane of half b holding
-            // the same column (ds_bpermute from lane c + 16 b): every lane, own half included, takes the owner's words,
-            // so no per-lane select and no fragment re-assembly.
-            std::uint32_t own0[8], own1[8];
+            // This half decodes its block (units 0 and 1); the other half's block arrives by one lane-half exchange per
+            // word (v_permlanex16: VALU, so the 34 ds_bpermute per stage no longer queue on LDS issue). Block b's
+            // fragments: own words on half b, exchanged words on the other half (the same values as before).
+            std::uint32_t own0[8], own1[8], other0[8], other1[8];
             unit_codes(q.x, q.y, h.x, own0);
             unit_codes(q.z, q.w, h.y, own1);
 #pragma unroll
+            for (unsigned i = 0U; i < 8U; ++i) {
+                other0[i] = other_half(own0[i]);
+                other1[i] = other_half(own1[i]);
+            }
+            const std::uint32_t d_other = other_half(d_own);
+#pragma unroll
             for (unsigned block = 0U; block < 2U; ++block) {
-                const unsigned owner = 4U * (c + 16U * block);
+                const bool mine = half == block;
                 std::uint32_t words0[8], words1[8];
 #pragma unroll
                 for (unsigned i = 0U; i < 8U; ++i) {
-                    words0[i] = from_lane(owner, own0[i]);
-                    words1[i] = from_lane(owner, own1[i]);
+                    words0[i] = mine ? own0[i] : other0[i];
+                    words1[i] = mine ? own1[i] : other1[i];
                 }
                 const Bf16x16 w0 = fragment(words0), w1 = fragment(words1);
                 const auto d = static_cast<float>(
-                    __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(from_lane(owner, d_own))));
+                    __builtin_bit_cast(_Float16, static_cast<std::uint16_t>(mine ? d_own : d_other)));
 #pragma unroll
                 for (unsigned f = 0U; f < kFragments; ++f) {
                     const std::uint16_t* xr = &xs[16U * f + c][32U * block];

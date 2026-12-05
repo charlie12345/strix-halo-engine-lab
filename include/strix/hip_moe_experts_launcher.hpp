@@ -49,6 +49,14 @@ struct HipMoeExpertsLauncherConfig {
     moe_core::RoutePrune prefill_moe_route_prune{};
 };
 
+// q4mtp-moe: the known-window routed rows profile without A8 (moe_experts_known_window_rows_*): EXACT grouped gate/up
+// over the window's (row, slot) pairs plus the per-row moe-wave-rows down, bitwise the serial moe-wave-rows chain of
+// every row. Selected when no A8 arithmetic is configured; the A8 / Q5_1 union profiles keep their kernels.
+[[nodiscard]] inline bool moe_exact_window_rows_profile(const HipMoeExpertsLauncherConfig& c) noexcept {
+    return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
+        !c.q51_slot_parallel_down && c.wave_rows && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
+}
+
 void register_hip_moe_experts_kernel_variant(
     const ModelContract& model,
     const ExecutionBindingRequest& request,

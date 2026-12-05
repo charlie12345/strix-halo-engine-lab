@@ -761,6 +761,7 @@ if(BUILD_TESTING)
     set_tests_properties(strix-hip-hw-contract-tests PROPERTIES LABELS "cpu;weight;moe")
 
     add_executable(strix-moe-exact-grouped-order-tests tests/moe_exact_grouped_order_tests.cpp)
+    target_include_directories(strix-moe-exact-grouped-order-tests PRIVATE include)
     target_compile_features(strix-moe-exact-grouped-order-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-moe-exact-grouped-order-tests)
     add_test(NAME strix-moe-exact-grouped-order-tests COMMAND strix-moe-exact-grouped-order-tests)

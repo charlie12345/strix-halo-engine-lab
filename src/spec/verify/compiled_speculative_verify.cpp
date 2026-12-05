@@ -479,13 +479,17 @@ bool known_gdn_id(const KnownWindowGeometry& g, std::string_view id) {
 // Serial routed-expert arithmetic the union reproduces: the float profile
 // (slot-parallel Q5_1 down) or the A8 profile (Q5_1 A8 down, optional Q8_0
 // A8 down and Q5_K A8 gate/up layers), read from the serial kernel id.
-struct RoutedUnionProfile { bool a8 = false, q5k = false, q80 = false; };
+// exact: the serial chain without any A8 / Q5_1 arithmetic (moe-wave-rows D1); the union runs the EXACT grouped gate/up
+// and per-row down of the same serial kernels (hip_moe_experts_launcher.hip moe_exact_window_rows_profile).
+struct RoutedUnionProfile { bool a8 = false, q5k = false, q80 = false, exact = false; };
 std::optional<RoutedUnionProfile> routed_union_profile(const KnownWindowGeometry& g, std::string_view id) {
     const std::string base=g.moe_experts_base();
     constexpr std::string_view suffix=".deferred-status-v1.q51-slot-parallel-v1"
         ".grouped-exact-q51-down-v1.q4k-a8g32-gateup-v2";
     if(id==std::string(base)+std::string(suffix) ||
        id==std::string(base)+".batched-slot-activation-v1"+std::string(suffix)) return RoutedUnionProfile{};
+    if(id==std::string(base)+".deferred-status-v1" || id==std::string(base)+".batched-slot-activation-v1.deferred-status-v1")
+        return RoutedUnionProfile{false,false,false,true};
     const auto prefix=std::string(base)+".batched-slot-activation-v1.deferred-status-v1";
     for(const bool q5k:{false,true}) for(const bool q80:{false,true}) {
         if(q5k && !q80) continue; // serial config: Q5_K requires the complete Q5_1/Q8_0 A8 down profile
@@ -579,7 +583,11 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         // STRIX_GSQ_WINDOW_EXPERTS=0 (diagnostic): GSQ routed experts stay out of windows (per-op serial fallback).
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
-        const bool admitted=bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
+        // Exact profile: gate == up in the grouped projection's wave set (Q4_K, Q5_K, Q8_0), down in the per-row
+        // wave-rows set (Q4_K, Q5_K, Q5_1, Q8_0).
+        const bool admitted=profile.exact ?
+            (down ? (type==12U || type==13U || type==7U || type==8U) : ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type))) :
+            bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}
         const auto geometry=gguf::tensor_type_geometry(tensor.ggml_type);

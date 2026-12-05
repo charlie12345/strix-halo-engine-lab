@@ -56,6 +56,20 @@ inline constexpr std::uint32_t prefill_max_top_k = 16;
     std::uint32_t experts, std::uint32_t top_k) {
     return scratch_layout(rows, experts, top_k).bytes;
 }
+// q4mtp-moe exact routed rows (no A8) inside the same window workspace: Summary at 0, status word, per-expert counts
+// (reused as the fill cursor), offsets (experts + 1) and the (row, slot) pair lists. Always within scratch_layout's
+// bytes (it holds the counts, offsets and more than one pair-sized array), checked by the launcher and the host test.
+struct ExactUnionLayout { std::uint64_t status = 0, counts = 0, offsets = 0, pairs = 0, bytes = 0; };
+[[nodiscard]] inline ExactUnionLayout exact_union_layout(std::uint32_t rows, std::uint32_t experts, std::uint32_t top_k) {
+    (void)scratch_layout(rows, experts, top_k);  // the same admitted geometry
+    ExactUnionLayout out;
+    out.status = sizeof(Summary);
+    out.counts = 256U;
+    out.offsets = out.counts + 4ULL * experts;
+    out.pairs = out.offsets + 4ULL * (experts + 1U);
+    out.bytes = out.pairs + 4ULL * rows * top_k;
+    return out;
+}
 [[nodiscard]] inline std::uint64_t prefill_scratch_bytes(std::uint32_t rows,
     std::uint32_t experts, std::uint32_t top_k) {
     return scratch_layout(rows, experts, top_k, true).bytes;

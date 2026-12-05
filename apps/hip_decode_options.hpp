@@ -2012,7 +2012,11 @@ inline void validate_resolved_mtp_cli(const Options& o) {
         if(!absent.empty())
             throw std::invalid_argument("MTP target windows require resolved D1 and explicit paired wave8 GDN configuration; missing "+absent);
     }
-    if(o.mtp.enabled && o.mtp.window_expert_union) {
+    // Without any A8 / Q5_1 union arithmetic the union is the exact grouped profile (hip_moe_experts_launcher.hpp
+    // moe_exact_window_rows_profile): the moe-wave-rows D1 serial chain is all it needs.
+    const bool exact_union=!o.q4k_a8g32_gate_up && !o.grouped_exact_q51_down && !o.q51_slot_parallel_down &&
+        o.moe_wave_rows && o.deferred_moe_status;
+    if(o.mtp.enabled && o.mtp.window_expert_union && !exact_union) {
         const auto absent=missing({{o.q4k_a8g32_gate_up,"--q4k-a8g32-gate-up"},{o.grouped_exact_q51_down,"--grouped-exact-q51-down"},
             {o.q51_slot_parallel_down,"--q51-slot-parallel-down"},{o.deferred_moe_status,"--deferred-moe-status"}});
         if(!absent.empty())

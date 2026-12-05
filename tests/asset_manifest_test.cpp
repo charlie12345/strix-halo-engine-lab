@@ -77,8 +77,8 @@ void draft_targets() {
           strix::mtp_draft_backend_min_probability(q, strix::MtpDraftBackend::hip) == 0.5F);
     // both targets verify drafted rows in the batched window (Qwen4 through the capability prompt route)
     check(strix::find_mtp_draft_profile("base")->target.batched_verify && q->target.batched_verify);
-    // the Qwen4 window verifies without the A8 expert union (its EXACT MoE is the per-row chain)
-    check(strix::find_mtp_draft_profile("base")->target.window_expert_union && !q->target.window_expert_union);
+    // both windows run the routed expert union (Qwen4: the exact grouped profile without A8)
+    check(strix::find_mtp_draft_profile("base")->target.window_expert_union && q->target.window_expert_union);
     check(strix::find_mtp_draft_profile("base")->target.window_hyper_rows && !q->target.window_hyper_rows);
 }
 int main() try {

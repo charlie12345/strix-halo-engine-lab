@@ -5769,7 +5769,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     if (startup_cost && !wide_round && !fixed_serve && config_.learn_cost && !captured && !captured_draft && !window_step &&
         !unpriced_floor && std::ranges::find(keep, 0U) == keep.end()) {
         // Charge an attempted draft even if the native drafter returned
-        // fewer rows. Learn only already calibrated arms; no blind probes.
+        // fewer rows. Learn calibrated arms and full-width shapes priced at a
+        // covering quote (their first round records their own quote); no blind probes.
         const auto committed = std::accumulate(keep.begin(), keep.end(), 0.0);
         startup_cost->observe(measured_choice.shape, decode_ms, committed);
     }

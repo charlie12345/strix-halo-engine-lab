@@ -165,11 +165,13 @@ public:
         // quoted ones, or a prefix trimmed by lane acceptance) is priced at
         // the cheapest quoted full-width shape that covers it: no shallower,
         // no fewer rows. Its round then records its own quote. Partial-width
-        // shapes still need their own quote or a probe.
+        // shapes still need their own quote, and a probing round keeps the
+        // incumbent probe at the first-layer price.
         const auto first_layer = drafts_.find({1U, width, width});
         for (const auto& candidate : candidates) {
             auto price = drafts_.find(candidate.shape);
-            if (price == drafts_.end() && candidate.shape.draft_lanes == width) price = covering_quote(candidate.shape);
+            if (price == drafts_.end() && !probe && candidate.shape.draft_lanes == width)
+                price = covering_quote(candidate.shape);
             if (price == drafts_.end()) {
                 if (!probe) continue;
                 const double trial_ms = first_layer != drafts_.end() && candidate.shape.draft_lanes == width
@@ -220,7 +222,8 @@ private:
         for (auto it = drafts_.begin(); it != drafts_.end(); ++it) {
             const auto& quoted = it->first;
             if (quoted.draft_lanes != shape.draft_lanes || quoted.depth < shape.depth ||
-                quoted.draft_rows < shape.draft_rows || !(it->second.ms > 0.0))
+                quoted.draft_rows < shape.draft_rows || !(it->second.ms > 0.0) ||
+                it->second.draft_ms >= plain_ms_)
                 continue;
             if (best == drafts_.end() || it->second.ms < best->second.ms) best = it;
         }

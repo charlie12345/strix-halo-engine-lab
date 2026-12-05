@@ -1048,12 +1048,14 @@ public:
     // program, so each phase keeps the weight image (head included) its solo program reads. The phases may differ:
     // a fixed low-bit decode head beside the BF16 prompt head is one identity per phase. Co-forward binds where each
     // phase reads one image for every row count and cohort width it can carry, so the schedule (which pieces and
-    // which decode widths share an iteration) cannot move a row onto another image.
+    // which decode widths share an iteration) cannot move a row onto another image. A low-bit timing table needs no
+    // refusal: each phase pass selects its arithmetic from its own phase, live lanes and rows, as the solo pass does
+    // (the fused co-forward pass had one mixed shape).
     void set_co_forward(bool enabled) {
         const auto images = co_forward_phase_images();
         co_forward_enabled_ = enabled && served_cli_route_ && !weights_.has_alternate_experts() &&
             !tensor_formats_.attention_policy().retain_bf16() &&
-            decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !lowbit_timing_ && !backend_.integer_prefill() &&
+            decode_rows_ > 1U && prefill_rows_ > 1U && kv_windows_supported() && !backend_.integer_prefill() &&
             images.has_value();
         co_forward_images_ = images.value_or(CoForwardPhaseImages{});
     }

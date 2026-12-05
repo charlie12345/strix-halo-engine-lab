@@ -9,7 +9,8 @@
 
 namespace strix::cuda::core::attn {
 
-inline constexpr std::uint32_t kNativeSplitHeadDim = 256;
+// The native split body serves the native-path users (strix/attn/head_shapes.hpp).
+inline constexpr std::uint32_t kNativeSplitHeadDim = strix::attn::head_shapes::kNativeHeadDim;
 
 struct DecodeInput {
     // Q is [row][head][dim], or [row][head][Q | gate] for sigmoid_interleaved.

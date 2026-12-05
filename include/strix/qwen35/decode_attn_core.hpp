@@ -4,7 +4,7 @@
 // The engine keeps its prep (attn_core::dense_decode::prep<256>: q/k RMSNorm, NeoX partial RoPE, BF16 cache write); the
 // shared core (attn_core/prepared_bf16_attention.hpp, PreparedBf16Policy<256, heads / kv_heads, false, false>) attends
 // over the same [position][kv_head][256] BF16 cache (paged slot caches through attn_core/prepared_bf16_pointer_pages.hpp),
-// and the shared sigmoid gate (attn_core/output_gate.hpp) applies the output gate after. The core's split-K partition and
+// and the shared sigmoid gate (attn_core/output_gate_hip.hpp) applies the output gate after. The core's split-K partition and
 // merge differ from dense_decode's 8-wave stride merge, so the route changes bits: EXACT never takes it (the resolver
 // refuses the switch there), and the engine keeps dense_decode whenever the option is off (the default).
 // Opt-in until its GPU gate v2 receipt (wave ticket attnshare-qwen) exists; then it becomes the FAST / TURBO default.

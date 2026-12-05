@@ -82,6 +82,7 @@ NATIVE_HEADERS = {
     "src/attn_core/masks.hpp",
     "src/attn_core/prepared_bf16_attention.hpp",
     "src/attn_core/recurrent_gated_rms.hpp",
+    "src/attn_core/output_gate_hip.hpp",  # HIP body and launch of the shared sigmoid output gate.
     "src/attn_core/prepared_gqa_glue_hip.hpp",  # HIP body and launch of the grouped prepared-GQA decode glue.
     "src/attn_core/prepared_gqa_residual_hip.hpp",  # HIP launch of the lane post convolution with the residual add.
     "src/attn_core/hip_decode_wmma.hpp",  # HIP WMMA decode / verify attention body and its launch.

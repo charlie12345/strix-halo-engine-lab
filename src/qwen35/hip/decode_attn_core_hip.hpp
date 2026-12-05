@@ -6,7 +6,7 @@
 // No kernel of its own: the core's packed decode lanes (launch_prepared_lane_attention -> packed_decode::flash, one lane per
 // window row, consecutive lanes tiled; combine_lanes for split rows) over PreparedBf16Policy<256, group, false, false>,
 // for slot pages the shared pointer-paged policy and lane table (attn_core/prepared_bf16_pointer_pages.hpp), then
-// output_gate::apply_sigmoid (attn_core/output_gate.hpp). The plain dense flash form of the core (flash_prefill) is not
+// output_gate::apply_sigmoid (attn_core/output_gate_hip.hpp). The plain dense flash form of the core (flash_prefill) is not
 // used: at Dim 256 it spills (~300 VGPRs, ~650 B scratch per lane on gfx1151), the packed decode kernel does not.
 // Key split: the per-row decode partition of the lanes; with STRIX_HIP_DECODE_SPLIT_FILL (FAST / TURBO) the batch
 // split planner's fill for the step's live requests (prepared_lane_split_fill), as the core's own decode lanes.
@@ -14,7 +14,7 @@
 // dense_decode (available()).
 
 #include "attn_core/hip_decode_wmma.hpp"
-#include "attn_core/output_gate.hpp"
+#include "attn_core/output_gate_hip.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "attn_core/prepared_bf16_pointer_pages.hpp"
 #include "strix/qwen35/decode_attn_core.hpp"

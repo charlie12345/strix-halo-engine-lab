@@ -287,8 +287,8 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U, bool adapti
     sp::ArmSelector sel(cfg);
     sel.add(d0, "bundled");
     sel.add(d1, "block");
-    const std::array offers{sp::ChainArm{.kind = sp::DraftArmKind::sidecar},
-                            sp::ChainArm{.kind = sp::DraftArmKind::block}};
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block}};
     sel.bind_context_drafters(bc.adaptive_draft, offers);
     sel.commit(w.prompt);
     std::vector<std::uint32_t> out{w.response[0]};
@@ -1281,8 +1281,8 @@ void test_adaptive_draft() {
     bool sidecar_available = true;
     const auto sidecar = selector.add("sidecar", 0.0, [&](auto, auto) { return sidecar_available; });
     const auto block = selector.add("block");
-    const std::array offers{sp::ChainArm{.kind = sp::DraftArmKind::sidecar},
-                            sp::ChainArm{.kind = sp::DraftArmKind::block}};
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block}};
     selector.bind_context_drafters(policy, offers);
     AS_CHECK(selector.begin_pass(boundary - 1U) == block, "short context takes block even if sidecar is registered first");
     selector.end_pass_count(block, 1U, 1.0);

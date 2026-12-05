@@ -4658,7 +4658,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const bool ready = lazy_round_binding || !round_proposer || !batch_speculate || draft_cap == 0U ||
             backend_.round_draft_ready(decode_ids[k], l.position);
         rooms[k] = spec::round_proposal_room({left, room_pos, window_cap, draft_cap, one_row || !ready});
-        if (!l.request.selection)
+        // A startup trial measures its requested shape. Apply request-level
+        // acceptance caps only when spending a quote on live text.
+        if (!startup_trial && !l.request.selection)
             rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }

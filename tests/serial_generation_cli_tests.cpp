@@ -26,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -637,7 +638,29 @@ static void decode_form_cases() {
     static_assert(resolve_decode_form(true, false, false) && !resolve_decode_form(false, false, false));
 }
 
-int main() try {
+void adaptive_draft_case() {
+    const auto plain = run({"1", "1", "1", "1", "1", "1", "1", "1", "--generate", "16",
+                            "--temperature", "0", "--speculation", "off"});
+    const auto plain_inputs = inputs;
+    const auto generated_end = plain.out.find("timing ");
+    auto adaptive_family = family;
+    adaptive_family.adaptive_draft = strix::spec::resolve_adaptive_draft("auto", true, 4, 12, {3U, 1U});
+    arm_a.drafts = arm_b.drafts = 0;
+    offer_arms = true;
+    const auto adaptive = run({"1", "1", "1", "1", "1", "1", "1", "1", "--generate", "16",
+                               "--temperature", "0", "--speculation", "auto"}, adaptive_family);
+    offer_arms = false;
+    check(plain.code == 0 && generated_end != std::string::npos && adaptive.code == 0 &&
+          adaptive.out.starts_with(plain.out.substr(0, generated_end)) && inputs == plain_inputs &&
+          arm_a.drafts > 0 && arm_b.drafts > 0,
+          "adaptive CLI switches drafters at the frontier and commits the target-only IDs");
+}
+
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string_view(argv[1]) == "--adaptive-draft") {
+        adaptive_draft_case();
+        return 0;
+    }
     decode_form_cases();
     chunk_fallback_cases();
     chunk_fallback_cli_cases();
@@ -751,16 +774,7 @@ int main() try {
           "two drafters: the selector receipt names both arms");
     check(tunes == 2 && seeds == 2, "two drafters: one BlockDrafter per arm, each tuned and seeded by the engine");
     check(arm_a.accepted > 0 && arm_a.accepted == arm_b.accepted, "two drafters: every pass reaches both chains");
-    auto adaptive_family = family;
-    adaptive_family.adaptive_draft = strix::spec::resolve_adaptive_draft("auto", true, 4, 12, {3U, 1U});
-    arm_a.drafts = arm_b.drafts = 0;
-    offer_arms = true;
-    const auto adaptive = run({"1", "1", "1", "1", "1", "1", "1", "1", "--generate", "16",
-                               "--temperature", "0", "--speculation", "auto"}, adaptive_family);
-    offer_arms = false;
-    check(adaptive.code == 0 && adaptive.out.starts_with(plain.out.substr(0, generated_end)) &&
-          inputs == plain_inputs && arm_a.drafts > 0 && arm_b.drafts > 0,
-          "adaptive CLI switches drafters at the frontier and commits the target-only IDs");
+    adaptive_draft_case();
     tunes = seeds = 0;
     const auto diagnostic = repeated("verify");
     check(diagnostic.code == 0 && diagnostic.out.starts_with(plain.out.substr(0, generated_end)) && tunes == 0 &&

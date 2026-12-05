@@ -4402,6 +4402,7 @@ if(BUILD_TESTING)
     target_include_directories(strix-serial-generation-cli-tests BEFORE PRIVATE tests/stubs/cuda_status)
     strix_target_warnings(strix-serial-generation-cli-tests)
     add_test(NAME strix-serial-generation-cli-tests COMMAND strix-serial-generation-cli-tests)
+    add_test(NAME strix-adaptive-draft-cli-tests COMMAND strix-serial-generation-cli-tests --adaptive-draft)
 
     add_executable(strix-qgate-runner-tests tests/qgate_runner_tests.cpp)
     target_link_libraries(strix-qgate-runner-tests PRIVATE strix_serve)

@@ -375,8 +375,9 @@ template<class SharedBudget>
 inline ProjectionChoice choose_projection(const view::Args& args, bool nvfp4, SharedBudget shared_budget,
                                           tall::NarrowMode narrow = tall::NarrowMode::off) {
     if (args.schedule == view::Schedule::automatic && tall::narrow_takes(narrow, args.max_tile_rows)) {
-        const tall::FormId id = tall::select_narrow(args.max_tile_rows);
-        if (tall::fits(args, id, nvfp4, shared_budget())) return {ProjectionKind::tall, tall_projection_launch(args, nvfp4, id), id};
+        tall::FormId id{};
+        if (tall::resolve_narrow(args, nvfp4, shared_budget(), id))
+            return {ProjectionKind::tall, tall_projection_launch(args, nvfp4, id), id};
     }
     const bool tile = output_tile(args.outputs, args.max_tile_rows) == kTileOutputs;
     const bool wide = args.max_tile_rows > kRowsPerTile;
@@ -549,10 +550,11 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
     constexpr tall::Layout L = tall::layout(F, Operand::kNvfp4);
     static_assert(tall::valid(F, Operand::kNvfp4));
     constexpr unsigned kWM = F.warp_m_blocks(), kWN = F.warp_n_blocks();
-    constexpr bool kChunked = F.chunked_scales;  // (a constexpr member read inside a lambda is not a constant expression)
+    // (a constexpr member read inside a lambda is not a constant expression)
+    constexpr bool kChunked = F.chunked_scales, kStaged = F.staged_scales;
     constexpr bool kActWhole = tall::act_chunks_whole(F);
     constexpr unsigned kActLoads = tall::act_chunks_per_thread(F), kCodeLoads = tall::code_chunks_per_thread(F);
-    constexpr unsigned kColumns = tall::decode_columns(F), kPairs = kColumns / 2U;
+    constexpr unsigned kColumns = tall::decode_columns(F), kPairs = kColumns / 2U, kJobs = tall::decode_jobs(F);
     constexpr unsigned kCodeBytes = kColumns * L.code_tile / 16U, kWords = kCodeBytes / 4U;
     constexpr std::size_t kCodeStride = std::size_t{L.code_row};  // global code bytes per stage of one weight row
     constexpr std::size_t kScaleStride = F.k_slab / Operand::kBlockColumns;
@@ -687,25 +689,36 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
         }
     }
 
-    // Decode job: kColumns inputs of one output per stage. Its scale byte of stage s: staged_scale(s) (staged scales), or a
-    // direct global byte prefetched one iteration ahead into `ahead`.
+    // Decode jobs: kJobs x kColumns consecutive inputs of one output per stage (job j: tall::decode_job(F, thread, j)). The
+    // scale byte of job j at stage s: staged_scale(s, j) (staged scales), or a direct global byte prefetched one iteration
+    // ahead into ahead[j]; scale_step[j] = job j's block minus job 0's block.
     const tall::DecodeJob job = tall::decode_job(F, thread);
+    unsigned scale_step[kJobs];
+#pragma unroll
+    for (unsigned j = 0; j < kJobs; ++j)
+        scale_step[j] = tall::decode_job(F, thread, j).column / static_cast<unsigned>(Operand::kBlockColumns) -
+                        job.column / static_cast<unsigned>(Operand::kBlockColumns);
     const unsigned scale_first =
         tall::scale_offset(L, scale_pitch, job.output, job.column / static_cast<unsigned>(Operand::kBlockColumns));
     const unsigned chunk_first = F.chunked_scales
         ? tall::chunk_offset(F, L, Operand::kNvfp4, 0U, job.output, job.column / static_cast<unsigned>(Operand::kBlockColumns))
         : 0U;
-    const auto staged_scale = [&](unsigned stage) {
+    const auto staged_scale = [&](unsigned stage, unsigned j) {
         if constexpr (kChunked)
             return smem[chunk_first + ((stage / tall::kScaleChunkStages) % 2U) * tall::chunk_buffer_bytes(F, Operand::kNvfp4) +
-                        (stage % tall::kScaleChunkStages) * tall::scale_stage_bytes(F, Operand::kNvfp4)];
+                        (stage % tall::kScaleChunkStages) * tall::scale_stage_bytes(F, Operand::kNvfp4) + scale_step[j]];
         else
-            return smem[scale_first + stage * kScaleStride];
+            return smem[scale_first + stage * kScaleStride + scale_step[j]];
     };
     const std::uint8_t* scale_src = source.tile16_address(first_output + job.output, job.column).scale_code;
-    std::uint8_t ahead = 0U;
-    const auto decode = [&](unsigned stage, std::uint8_t scale_code) {
-        const std::uint8_t* raw = smem + tall::slot(F, stage) * L.stage_bytes + tall::decode_code_offset(L, job);
+    std::uint8_t ahead[kJobs]{};
+    const auto load_ahead = [&](unsigned stage) {
+#pragma unroll
+        for (unsigned j = 0; j < kJobs; ++j) ahead[j] = scale_src[std::size_t{stage} * kScaleStride + scale_step[j]];
+    };
+    const auto decode_job = [&](unsigned stage, unsigned j, std::uint8_t scale_code) {
+        const tall::DecodeJob part = tall::decode_job(F, thread, j);
+        const std::uint8_t* raw = smem + tall::slot(F, stage) * L.stage_bytes + tall::decode_code_offset(L, part);
         std::uint32_t words[kWords];
         if constexpr (kWords == 1U) {
             words[0] = *reinterpret_cast<const std::uint32_t*>(raw);
@@ -730,10 +743,20 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
             decode_words<Shift>(source, words, scale_code, decoded);
         }
         auto* slab = reinterpret_cast<uint4*>(smem + L.ring_bytes + tall::slab(stage) * L.slab_bytes +
-                                              tall::slab_offset(L, job.output, job.column));
+                                              tall::slab_offset(L, part.output, part.column));
 #pragma unroll
         for (unsigned i = 0; i < kPairs / 4U; ++i)
             slab[i] = make_uint4(decoded[4U * i], decoded[4U * i + 1U], decoded[4U * i + 2U], decoded[4U * i + 3U]);
+    };
+    // Every job of stage `stage`; direct scales read ahead[] (the caller refills it after the decode).
+    const auto decode = [&](unsigned stage) {
+#pragma unroll
+        for (unsigned j = 0; j < kJobs; ++j) {
+            if constexpr (kStaged)
+                decode_job(stage, j, staged_scale(stage, j));
+            else
+                decode_job(stage, j, ahead[j]);
+        }
     };
 
     // A warp whose rows all lie past the tile issues no ldmatrix or MMA (warp-uniform; its outputs are never stored). A
@@ -764,7 +787,7 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
     };
 
     const unsigned steps = args.inputs / F.k_slab;
-    if constexpr (!F.staged_scales) ahead = *scale_src;
+    if constexpr (!F.staged_scales) load_ahead(0U);
     if constexpr (F.chunked_scales) {
         scale_chunk(0U);
         if (tall::chunk_count(F, args.inputs) > 1U) scale_chunk(1U);
@@ -776,12 +799,9 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
     }
     ptx::cp_async_wait<static_cast<int>(tall::prologue_pending(F))>();
     __syncthreads();
-    if constexpr (F.staged_scales) {
-        decode(0U, staged_scale(0U));
-    } else {
-        decode(0U, ahead);
-        if (steps > 1U) ahead = scale_src[kScaleStride];
-    }
+    decode(0U);
+    if constexpr (!F.staged_scales)
+        if (steps > 1U) load_ahead(1U);
     for (unsigned s = 0; s < steps; ++s) {
         ptx::cp_async_wait<static_cast<int>(tall::loop_pending(F))>();
         __syncthreads();  // stage s + 1 landed for all; every warp is past stage s - 1 (its slot and slab are free)
@@ -793,11 +813,10 @@ __global__ __launch_bounds__(tall::form(Id).threads(), tall::form(Id).min_blocks
 #pragma unroll 1
         for (unsigned phase = 0; phase < 2U; ++phase) {  // decode stage s + 1 and multiply stage s, in the warp row's order
             if ((phase == 0U) == decode_first) {
-                if constexpr (F.staged_scales) {
-                    if (s + 1U < steps) decode(s + 1U, staged_scale(s + 1U));
-                } else if (s + 1U < steps) {
-                    decode(s + 1U, ahead);
-                    if (s + 2U < steps) ahead = scale_src[std::size_t{s + 2U} * kScaleStride];
+                if (s + 1U < steps) {
+                    decode(s + 1U);
+                    if constexpr (!F.staged_scales)
+                        if (s + 2U < steps) load_ahead(s + 2U);
                 }
             } else if (warp_live) {
                 compute(s);
@@ -949,6 +968,10 @@ inline cudaError_t launch_tall(const ProjectionChoice& choice, const view::Args&
         return launch_tall_form<Format, tall::FormId::r256_k32_s3, Pdl>(args, stream, budget, choice.geometry);
     case tall::FormId::r16_k32_s6:
         return launch_tall_form<Format, tall::FormId::r16_k32_s6, Pdl>(args, stream, budget, choice.geometry);
+    case tall::FormId::r64_k64_s4:
+        return launch_tall_form<Format, tall::FormId::r64_k64_s4, Pdl>(args, stream, budget, choice.geometry);
+    case tall::FormId::r16_k64_s8:
+        return launch_tall_form<Format, tall::FormId::r16_k64_s8, Pdl>(args, stream, budget, choice.geometry);
     default: return cudaErrorInvalidValue;
     }
 }

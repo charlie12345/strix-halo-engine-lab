@@ -49,7 +49,8 @@ void check(bool ok, const char* what, tall::FormId id, bool nvfp4) {
 
 constexpr tall::FormId kForms[] = {tall::FormId::r128_k32_s4, tall::FormId::r128_k32_s3, tall::FormId::r128_w16_k32_s4,
                                    tall::FormId::r64_k32_s4, tall::FormId::r128_n4_k32_s4,
-                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3, tall::FormId::r16_k32_s6};
+                                   tall::FormId::r128_k32_s4_direct, tall::FormId::r256_k32_s3, tall::FormId::r16_k32_s6,
+                                   tall::FormId::r64_k64_s4, tall::FormId::r16_k64_s8};
 constexpr std::size_t kSm120OptinShared = 99U * 1024U;
 
 static_assert(tall::valid(tall::form(tall::FormId::r128_k32_s4), true));
@@ -71,7 +72,9 @@ void plans(tall::FormId id, bool nvfp4) {
     const tall::Form f = tall::form(id);
     const tall::Layout l = tall::layout(f, nvfp4);
     check(tall::valid(f, nvfp4), "form valid", id, nvfp4);
-    check(l.smem <= kSm120OptinShared, "shared bytes within 99 KiB", id, nvfp4);
+    // Deep-K forms with MXFP8 codes exceed the opt-in (16-byte code tiles): fits() refuses them and resolve() takes the k32 twin.
+    const bool deep_mxfp8 = !nvfp4 && tall::shallow_twin(id) != id;
+    check(deep_mxfp8 ? l.smem > kSm120OptinShared : l.smem <= kSm120OptinShared, "shared bytes within 99 KiB", id, nvfp4);
     check(l.act_pitch % 16U == 0U && (l.act_pitch / 16U) % 2U == 1U, "activation pitch odd 16-byte units", id, nvfp4);
     check(l.slab_pitch % 16U == 0U && (l.slab_pitch / 16U) % 2U == 1U, "slab pitch odd 16-byte units", id, nvfp4);
 
@@ -106,8 +109,8 @@ void plans(tall::FormId id, bool nvfp4) {
     check(once, "copies cover activation rows and codes exactly once", id, nvfp4);
 
     std::vector<unsigned> decoded(std::size_t{tall::kOutputs} * f.k_slab, 0U), slab(l.slab_bytes, 0U);
-    for (unsigned t = 0; t < f.threads(); ++t) {
-        const auto job = tall::decode_job(f, t);
+    for (unsigned t = 0; t < f.threads(); ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
+        const auto job = tall::decode_job(f, t, dj);
         const unsigned read = tall::decode_code_offset(l, job), bytes = tall::decode_code_bytes(l, job);
         const unsigned write = tall::slab_offset(l, job.output, job.column);
         const bool inside = job.output < tall::kOutputs && job.column + job.columns <= f.k_slab &&
@@ -136,14 +139,14 @@ void operands(tall::FormId id, bool nvfp4, unsigned live) {
     const tall::Layout l = tall::layout(f, nvfp4);
     // Tag of an activation half: 1 + row * 4096 + k; of a decoded weight half: 1 + (1 << 24) + output * 4096 + k.
     std::vector<std::uint32_t> act(l.act_bytes / 2U, kPad), slab(l.slab_bytes / 2U, kPad);
-    for (unsigned t = 0; t < f.threads(); ++t) {
+    for (unsigned t = 0; t < f.threads(); ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
         for (unsigned j = 0; j < tall::act_chunks_per_thread(f); ++j) {
             if (!tall::act_chunk_live(f, t, j)) continue;
             const auto c = tall::act_chunk(f, t, j);
             for (unsigned h = 0; h < 8U; ++h)
                 act[tall::act_offset(l, c.row, c.part) / 2U + h] = c.row < live ? 1U + c.row * 4096U + 8U * c.part + h : kZero;
         }
-        const auto job = tall::decode_job(f, t);
+        const auto job = tall::decode_job(f, t, dj);
         for (unsigned c = 0; c < job.columns; ++c)
             slab[tall::slab_offset(l, job.output, job.column) / 2U + c] = 1U + (1U << 24U) + job.output * 4096U + job.column + c;
     }
@@ -314,8 +317,11 @@ bool schedule(tall::Form f, unsigned steps, bool decode_first) {
 void selection() {
     const tall::FormId none = tall::FormId::r128_k32_s4;
     bool ok = tall::select(0U) == tall::FormId::r128_k32_s4 && tall::select(128U) == tall::FormId::r128_k32_s4 &&
-              tall::select(65U) == tall::FormId::r128_k32_s4 && tall::select(64U) == tall::FormId::r64_k32_s4 &&
-              tall::select(17U) == tall::FormId::r64_k32_s4;
+              tall::select(65U) == tall::FormId::r128_k32_s4 && tall::select(64U) == tall::FormId::r64_k64_s4 &&
+              tall::select(17U) == tall::FormId::r64_k64_s4 &&
+              tall::shallow_twin(tall::FormId::r64_k64_s4) == tall::FormId::r64_k32_s4 &&
+              tall::shallow_twin(tall::FormId::r16_k64_s8) == tall::FormId::r16_k32_s6 &&
+              tall::shallow_twin(tall::FormId::r128_k32_s4) == tall::FormId::r128_k32_s4;
     check(ok, "select: 128-row CTAs, 64-row CTAs when no tile exceeds 64 rows", none, true);
     ok = tall::row_slices(tall::form(tall::FormId::r64_k32_s4), 128U) == 2U &&
          tall::row_slices(tall::form(tall::FormId::r128_k32_s4), 0U) == 1U &&
@@ -403,10 +409,15 @@ void selection() {
             ok = ok && direct == 71808U && staged == 105088U && tall::resolve(big, nvfp4, 96U * 1024U, got) &&
                  got == tall::FormId::r128_k32_s4_direct;
         big.max_tile_rows = 64U;
-        const tall::Form f64 = tall::form(tall::FormId::r64_k32_s4);
+        const tall::Form f64 = tall::form(tall::FormId::r64_k32_s4), d64 = tall::form(tall::FormId::r64_k64_s4);
         const std::size_t b64 = tall::shared_bytes(f64, tall::layout(f64, nvfp4), big.inputs, nvfp4);
-        ok = ok && tall::resolve(big, nvfp4, b64, got) && got == tall::FormId::r64_k32_s4 &&
+        const std::size_t deep = tall::shared_bytes(d64, tall::layout(d64, nvfp4), big.inputs, nvfp4);
+        ok = ok && deep > b64 && tall::resolve(big, nvfp4, deep, got) && got == tall::FormId::r64_k64_s4 &&
+             tall::resolve(big, nvfp4, deep - 1U, got) && got == tall::FormId::r64_k32_s4 &&
+             tall::resolve(big, nvfp4, b64, got) && got == tall::FormId::r64_k32_s4 &&
              !tall::resolve(big, nvfp4, b64 - 1U, got);
+        // sm_120 opt-in: the deep form fits NVFP4 (92,288 B), MXFP8 codes do not (106,496 B: the k32 twin runs).
+        ok = ok && (deep <= kSm120OptinShared) == nvfp4 && deep == (nvfp4 ? 92288U : 106496U);
         check(ok, "budget thresholds: staged r128 >= its bytes, direct twin below, none under the direct bytes", none, nvfp4);
     }
     ok = mma::microscaled::kRowsPerTile == tall::kMaxRows;
@@ -461,8 +472,8 @@ void chunked_scales(tall::FormId id, bool nvfp4, unsigned inputs, std::uintptr_t
     // (s k_slab + column) / block columns of its output (what a direct global load reads).
     ok = true;
     for (unsigned s = 0; s < steps; ++s)
-        for (unsigned t = 0; t < f.threads(); ++t) {
-            const tall::DecodeJob job = tall::decode_job(f, t);
+        for (unsigned t = 0; t < f.threads(); ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
+            const tall::DecodeJob job = tall::decode_job(f, t, dj);
             const unsigned read = tall::chunk_read_offset(f, l, nvfp4, s, job.output, job.column);
             const unsigned block = (s * f.k_slab + job.column) / bc;
             ok = ok && read < total && images[s / tall::kScaleChunkStages][read] == job.output * 4096U + block &&
@@ -476,8 +487,8 @@ void chunked_scales(tall::FormId id, bool nvfp4, unsigned inputs, std::uintptr_t
         for (unsigned w0 = 0; w0 < f.threads(); w0 += 32U) {
             unsigned word_of_bank[32];
             for (unsigned& b : word_of_bank) b = ~0U;
-            for (unsigned t = w0; t < w0 + 32U; ++t) {
-                const tall::DecodeJob job = tall::decode_job(f, t);
+            for (unsigned t = w0; t < w0 + 32U; ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
+                const tall::DecodeJob job = tall::decode_job(f, t, dj);
                 const unsigned word = tall::chunk_read_offset(f, l, nvfp4, s, job.output, job.column) / 4U;
                 unsigned& seen = word_of_bank[word % 32U];
                 ok = ok && (seen == ~0U || seen == word);
@@ -537,8 +548,8 @@ void scales(tall::FormId id, bool nvfp4, unsigned inputs, std::uintptr_t scale_a
     // block every input of the job belongs to (a direct load reads tile16_address(output, s k_slab + column).scale_code).
     ok = true;
     for (unsigned s = 0; s < inputs / f.k_slab; ++s)
-        for (unsigned t = 0; t < f.threads(); ++t) {
-            const tall::DecodeJob job = tall::decode_job(f, t);
+        for (unsigned t = 0; t < f.threads(); ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
+            const tall::DecodeJob job = tall::decode_job(f, t, dj);
             const unsigned first = tall::scale_offset(l, pitch, job.output, job.column / block_columns);
             const unsigned block = (s * f.k_slab + job.column) / block_columns;
             ok = ok && first + s * stride == tall::scale_offset(l, pitch, job.output, block) &&
@@ -551,8 +562,8 @@ void scales(tall::FormId id, bool nvfp4, unsigned inputs, std::uintptr_t scale_a
     for (unsigned w0 = 0; w0 < f.threads(); w0 += 32U) {
         unsigned word_of_bank[32];
         for (unsigned& b : word_of_bank) b = ~0U;
-        for (unsigned t = w0; t < w0 + 32U; ++t) {
-            const tall::DecodeJob job = tall::decode_job(f, t);
+        for (unsigned t = w0; t < w0 + 32U; ++t) for (unsigned dj = 0; dj < tall::decode_jobs(f); ++dj) {
+            const tall::DecodeJob job = tall::decode_job(f, t, dj);
             const unsigned word = tall::scale_offset(l, pitch, job.output, job.column / block_columns) / 4U;
             unsigned& seen = word_of_bank[word % 32U];
             ok = ok && (seen == ~0U || seen == word);
@@ -597,7 +608,7 @@ void wide_cut() {
     check(ok, "tile cut: default below the mean-rows threshold, wide at and above it", none, true);
     ok = tall::select(129U) == tall::FormId::r256_k32_s3 && tall::select(256U) == tall::FormId::r256_k32_s3 &&
          tall::select(128U) == tall::FormId::r128_k32_s4 && tall::select(0U) == tall::FormId::r128_k32_s4 &&
-         tall::select(64U) == tall::FormId::r64_k32_s4;
+         tall::select(64U) == tall::FormId::r64_k64_s4;
     check(ok, "select: a wide cut takes the 256-row form, narrower cuts as before", none, true);
     // The 256-row form: 1 slice per tile, the 128-row fallback 2; unknown bound = the default cut.
     const tall::Form wide = tall::form(tall::FormId::r256_k32_s3), narrow = tall::form(tall::FormId::r128_k32_s4);
@@ -754,7 +765,7 @@ void plan_tile() {
             const auto on = mma::microscaled::choose_projection(args, nvfp4, budget);
             args.max_tile_rows = std::min(512U, incumbent);
             const auto off = mma::microscaled::choose_projection(args, nvfp4, budget);
-            ok = ok && on.kind == mma::microscaled::ProjectionKind::tall && on.tall_id == id && on.geometry.blocks[1] == 1U &&
+            ok = ok && on.kind == mma::microscaled::ProjectionKind::tall && on.tall_id == (nvfp4 ? tall::FormId::r64_k64_s4 : id) && on.geometry.blocks[1] == 1U &&
                  off.kind == mma::microscaled::ProjectionKind::tall &&
                  (off.tall_id == tall::FormId::r128_k32_s4 || off.tall_id == tall::FormId::r128_k32_s4_direct) &&
                  tall::layout(tall::form(id), nvfp4).smem < tall::layout(tall::form(tall::FormId::r128_k32_s4), nvfp4).smem;
@@ -772,7 +783,7 @@ void narrow() {
     check(ok, "r16: one m16 block, 256 threads, 64 activation chunks on threads 0..63", id, true);
     // Incumbent forms: whole chunks per thread, so their copy loops are unchanged (no guard compiled in).
     for (const auto other : kForms) {
-        if (other == id) continue;
+        if (other == id || other == tall::FormId::r16_k64_s8) continue;
         const tall::Form g = tall::form(other);
         if (!tall::act_chunks_whole(g) || tall::act_chunks_per_thread(g) * g.threads() != tall::act_chunks(g) ||
             g.min_blocks != 1U)
@@ -820,7 +831,7 @@ void narrow() {
             const auto on = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::narrow);
             const auto off = mma::microscaled::choose_projection(args, nvfp4, budget, tall::NarrowMode::off);
             ok = tall::fits(args, id, nvfp4, kSm120OptinShared) && on.kind == mma::microscaled::ProjectionKind::tall &&
-                 on.tall_id == id && on.geometry.blocks[0] == 18U && on.geometry.blocks[1] == 1U &&
+                 on.tall_id == (nvfp4 ? tall::FormId::r16_k64_s8 : id) && on.geometry.blocks[0] == 18U && on.geometry.blocks[1] == 1U &&
                  on.geometry.blocks[2] == 64U && on.geometry.threads[0] == 256U &&
                  off.kind == mma::microscaled::ProjectionKind::decode &&
                  mma::microscaled::needs_tall_budget(args, tall::NarrowMode::narrow) &&
@@ -831,7 +842,7 @@ void narrow() {
     // Rows above 16 keep the incumbent selection; an explicit staged schedule or no shared budget keeps the decode body.
     args.inputs = 2304U;
     args.max_tile_rows = 17U;
-    ok = mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).tall_id == tall::FormId::r64_k32_s4;
+    ok = mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).tall_id == tall::FormId::r64_k64_s4;
     args.max_tile_rows = 8U;
     args.schedule = view::Schedule::staged;
     ok = ok && mma::microscaled::choose_projection(args, true, budget, tall::NarrowMode::narrow).kind ==
@@ -866,7 +877,7 @@ int main() {
         std::printf("grouped_tall_plan_test: FAIL (%d)\n", failures);
         return 1;
     }
-    std::printf("grouped_tall_plan_test: PASS (8 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
+    std::printf("grouped_tall_plan_test: PASS (10 forms x 2 formats: layout, copies, decode, operands, stores, ring schedule, "
                 "chunked scales, wide cut, CSR publication, narrow policy, plan tile)\n");
     return 0;
 }

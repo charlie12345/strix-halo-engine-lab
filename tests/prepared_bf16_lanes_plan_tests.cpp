@@ -128,6 +128,9 @@ void wide_step_launch_keeps_the_set_tiles() {
     const std::size_t per = dense::lane_workspace_floats(kHeads, kDim);
     check(dense::step_lanes_per_launch(128U, 8U, 40U * per, kHeads, kDim, true) == 32U, "a partial launch ends on a set");
     check(dense::step_lanes_per_launch(40U, 8U, 40U * per, kHeads, kDim, true) == 40U, "a whole round is one launch");
+    check(dense::step_row_lanes_per_launch(64U, 8U, 64U * per, kHeads, kDim) == 16U &&
+          dense::step_row_lanes_per_launch(64U, 1U, 64U * per, kHeads, kDim) == 64U &&
+          dense::step_row_lanes_per_launch(64U, 8U, 8U * per, kHeads, kDim) == 8U, "row mode keeps its incumbent plan");
     check(dense::step_lane_launch_count(49U, 0U, 49U, true) == 48U && dense::step_lane_launch_count(49U, 48U, 49U, true) == 1U,
           "a lone tail lane keeps its own launch");
     check(dense::step_lane_launch_count(49U, 0U, 49U, false) == 49U, "same route: the tail lane joins the launch");

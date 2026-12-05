@@ -1025,15 +1025,18 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     const unsigned splits = fill != 0U ? lane_key_splits(visible - 1U, window, fill)
                           : eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
-    bool packed_wmma = false;
+    bool packed_wmma = false, row_mode = false;
     if constexpr (packed_decode::wmma_supported<Policy>) {
-        // Device descriptors have no inline lane array: one grid covers every row (independent queries or verify
-        // windows) whose private split region fits (step_lanes_per_launch).
-        // The launch route must run WMMA: the packed non-WMMA flash tiles rows in fixed segments of the launch.
-        packed_wmma = wmma.for_window(image.count, visible).admits(packed_decode::wmma_kv_form<Policy>) &&
-                      packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
+        // Device descriptors have no inline lane array. Row mode keeps its incumbent plan (step_row_lanes_per_launch).
+        // Verify windows take one grid for every row whose private split region fits (step_lanes_per_launch) when the
+        // launch route runs WMMA: the packed non-WMMA flash tiles rows in fixed segments of the launch.
+        const bool packed = packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
+        row_mode = packed && wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>);
+        packed_wmma = packed && !wmma.independent_rows &&
+                      wmma.for_window(image.count, visible).admits(packed_decode::wmma_kv_form<Policy>);
     }
-    const auto per_launch = step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
+    const auto per_launch = row_mode ? step_row_lanes_per_launch(image.count, splits, workspace.size(), heads, dim)
+                                     : step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {
@@ -1058,7 +1061,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             }
         }
     }
-    lanes.tile_period = step_lane_tile_period(per_launch);
+    lanes.tile_period = packed_wmma ? step_lane_tile_period(per_launch) : 0U;
     const bool split_singleton_set = packed_wmma && !wmma.for_window(1U, visible).enabled;
     for (unsigned begin = 0, count = 0; begin < image.count; begin += count) {
         count = step_lane_launch_count(image.count, begin, per_launch, split_singleton_set);

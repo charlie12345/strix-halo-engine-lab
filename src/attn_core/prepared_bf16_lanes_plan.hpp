@@ -47,6 +47,15 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
 // set keeps that set's query tiles (step_lane_tile_period), so the launch size changes only the launch count.
 inline constexpr unsigned kStepLaneLaunchRows = 64U;
 
+// Row mode (independent rows, one-row tiles) keeps its incumbent plan: every row when it does not split, otherwise
+// the lanes whose regions fit in the incumbent 16-lane workspace (a wider workspace does not widen it).
+constexpr unsigned step_row_lanes_per_launch(unsigned count, unsigned splits, std::size_t workspace, unsigned heads,
+                                             unsigned dim) {
+    if (splits <= 1U) return count;
+    const unsigned fit = lanes_per_launch(workspace, heads, dim);
+    return fit < count ? fit : count;
+}
+
 // Tile period of a step launch of `per_launch` lanes: a launch wider than kMaxPreparedBf16Lanes starts a WMMA query
 // tile at every multiple of kMaxPreparedBf16Lanes, exactly where the incumbent's 16-lane sets started one (a window
 // that straddled a set boundary keeps its two tiles), so every row keeps its bits. 0 = launch boundaries only.

@@ -19,7 +19,9 @@ namespace strix::moe_core::short_persistent {
 inline constexpr unsigned kMaxCtasPerCu = 16U;  // 4-wave CTAs: 64 waves per WGP pair of CUs at most
 inline constexpr unsigned kMaxDepth = 2U;       // K64 stages in flight per lane
 inline constexpr unsigned kAutoDepth = 0U;      // depth chosen per launch by resolve_depth
-inline constexpr unsigned kAutoDepthMaxRows = 2U;  // two stages win at <= 2 rows per expert, lose from 4 (c1_h1b)
+// Auto takes one stage at every row count: with the straight-line one-stage body (c1_h1e) two stages tie at r1 and
+// lose at r2 (fixture c1h1e-abba). 0 = no row count selects two stages; STRIX_HIP_MOE_SHORT_DEPTH=2 still forces it.
+inline constexpr unsigned kAutoDepthMaxRows = 0U;
 
 struct Config {
     unsigned ctas_per_cu = 0U;  // 0: off, the one-CTA-per-item grid

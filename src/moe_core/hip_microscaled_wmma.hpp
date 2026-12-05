@@ -61,15 +61,24 @@ inline unsigned short_depth_switch() {
     return depth == 0U ? 1U : depth;
 }
 
-// STRIX_HIP_MOE_SHORT_STRAIGHT=1: one-stage short body with the four K16 steps of a K64 stage as straight-line
-// code (default off; bits unchanged: same K16 order and WMMA operands). Receipt once per process.
+// Straight-line one-stage short body (c1_h1e): the four K16 steps of a K64 stage as one block, the default (bits
+// unchanged: same K16 order and WMMA operands). STRIX_HIP_MOE_SHORT_STRAIGHT=0 is the tester OFF switch. Tests may
+// set short_straight_override (0 / 1) to compare both bodies in one process.
+inline int short_straight_override = -1;
 inline bool short_straight_switch() {
-    static const bool enabled = [] {
-        const bool on = envcfg::flag("STRIX_HIP_MOE_SHORT_STRAIGHT", false, EnvFlagMatch::exact);
-        if (on) std::fprintf(stderr, "strix-hip-moe-short straight=1 identity=unchanged\n");
-        return on;
+    static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SHORT_STRAIGHT", true, EnvFlagMatch::exact);
+    return short_straight_override >= 0 ? short_straight_override != 0 : enabled;
+}
+
+// STRIX_HIP_MOE_SHORT_LDS_PAD=<bytes>: dynamic LDS reserved per short-schedule CTA (default 0). It only caps CTAs per
+// WGP (occupancy) at run time; the kernel never touches it, so bits are unchanged. Receipt once per process.
+inline unsigned short_occupancy_lds() {
+    static const unsigned bytes = [] {
+        const unsigned value = envcfg::number<unsigned>("STRIX_HIP_MOE_SHORT_LDS_PAD", 0U, 0U, 60U * 1024U);
+        if (value != 0U) std::fprintf(stderr, "strix-hip-moe-short lds_pad=%u identity=unchanged\n", value);
+        return value;
     }();
-    return enabled;
+    return bytes;
 }
 
 // Persistent trait of the short schedule (default off): CTAs per CU walk the (expert tile, panel) items, and the
@@ -670,7 +679,7 @@ inline hipError_t launch_decode(const typename Binding::Args& args, hipStream_t 
     STRIX_HIP_LAUNCH(Rdna3Layout,
         kernel<Binding, SparseWaves, Cached, Pretiled, Early, Short, SharedA, PanelRows, Fp16, PanelColumns, Persistent,
                Depth, Straight>
-            <<<grid, threads, 0, stream>>>(args));
+            <<<grid, threads, Short ? short_occupancy_lds() : 0U, stream>>>(args));
     return hipGetLastError();
 }
 
@@ -714,8 +723,12 @@ inline hipError_t launch_short_pretile(const typename Binding::Args& args, hipSt
     }
     if (depth == 2U)
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 2U>(args, stream);
-    if (straight)
+    if (straight) {
+        // Receipt where the straight body is actually taken (the persistent and depth-2 bodies ignore the switch).
+        static const bool receipt = (std::fprintf(stderr, "strix-hip-moe-short straight=1 body=one-stage identity=unchanged\n"), true);
+        (void)receipt;
         return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16, columns, false, 1U, true>(args, stream);
+    }
     return launch_decode<Binding, waves, false, true, true, true, true, 0U, Fp16>(args, stream);
 }
 

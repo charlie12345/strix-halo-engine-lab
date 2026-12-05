@@ -30,7 +30,7 @@ int main() {
     static_assert(!sp::Config{17U, 1U}.valid());
     static_assert(!sp::Config{2U, 3U}.valid());
     static_assert(sp::Config{0U, sp::kAutoDepth}.valid());
-    static_assert(sp::resolve_depth(sp::kAutoDepth, 1U) == 2U && sp::resolve_depth(sp::kAutoDepth, 2U) == 2U);
+    static_assert(sp::resolve_depth(sp::kAutoDepth, 1U) == 1U && sp::resolve_depth(sp::kAutoDepth, 2U) == 1U);
     static_assert(sp::resolve_depth(sp::kAutoDepth, 3U) == 1U && sp::resolve_depth(sp::kAutoDepth, 8U) == 1U);
     static_assert(sp::resolve_depth(sp::kAutoDepth, 0U) == 1U);
     static_assert(sp::resolve_depth(1U, 1U) == 1U && sp::resolve_depth(2U, 8U) == 2U);

@@ -577,6 +577,25 @@ bool bench_sparse_resident(const Experts& expert_bank, const Device& d, std::mt1
             require_hip(submit(n, schedule, fp16), "FP16 batch");
             const auto actual = host_copy(output.data(), output_elements);
             const auto failure_code = host_copy(failure.data(), 1U)[0];
+            {
+                // Output fingerprint per row count: run-time levers that keep the bits print the same value.
+                std::uint64_t fnv = 14695981039346656037ULL;
+                for (const float x : actual) fnv = (fnv ^ std::bit_cast<std::uint32_t>(x)) * 1099511628211ULL;
+                std::cout << "fp16 output rows=" << n << " fnv=" << std::hex << fnv << std::dec << '\n';
+            }
+            // Gate: the straight-line and loop one-stage bodies give the same bits (same K16 order).
+            for (const int straight : {0, 1}) {
+                grouped::register_wmma::short_straight_override = straight;
+                require_hip(hipMemset(output.data(), 0xff, output.span().size_bytes()), "FP16 sentinel");
+                require_hip(submit(n, schedule, fp16), "FP16 straight arm");
+                const auto arm = host_copy(output.data(), output_elements);
+                if (std::memcmp(arm.data(), actual.data(), arm.size() * sizeof(float)) != 0) {
+                    std::cerr << "FP16 straight=" << straight << " bits differ at " << n << " rows\n";
+                    ok = false;
+                }
+            }
+            grouped::register_wmma::short_straight_override = -1;
+            if (!ok) break;
             const auto tail = host_copy(output.data() + output_elements, output.span().size() - output_elements);
             if (failure_code != 0U || !finite_f32(actual) ||
                 !std::ranges::all_of(tail, [](float x) { return std::bit_cast<unsigned>(x) == 0xffffffffU; })) {

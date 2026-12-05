@@ -454,16 +454,25 @@ bool prepared_row_pages(strix::kv::Form form, bool bench, unsigned slots = 512U,
         append(image(first, 8U, 0U, a.get()), batch_pages, wmma);
         Runtime::synchronize();
         if (!same_output(8U)) return false;
-        if (wmma.invariant_window) {
-            // Window mode: every row of the 8-row window has the bits of that row alone and of a 3 + 5 split.
-            for (unsigned row = 0U; row < 8U; ++row) append(image(first + row, 1U, row, b.get()), batch_pages, wmma);
+    }
+    if (wmma.invariant_window) {
+        // Window mode: every row of an 8-row window has the bits of that row alone and of a 3 + 5 split. The second
+        // window crosses a 16-key tile (rows with other first tiles: merge rotation); a ring window also moves the
+        // lower edge per row.
+        const auto invariant = [&](unsigned at) {
+            append(image(at, 8U, 0U, a.get()), batch_pages, wmma);
+            for (unsigned row = 0U; row < 8U; ++row) append(image(at + row, 1U, row, b.get()), batch_pages, wmma);
             Runtime::synchronize();
             if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) != 0) return false;
-            append(image(first, 3U, 0U, b.get()), batch_pages, wmma);
-            append(image(first + 3U, 5U, 3U, b.get()), batch_pages, wmma);
+            append(image(at, 3U, 0U, b.get()), batch_pages, wmma);
+            append(image(at + 3U, 5U, 3U, b.get()), batch_pages, wmma);
             Runtime::synchronize();
-            if (*failure.get() != 0U || std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) != 0) return false;
-        }
+            return *failure.get() == 0U && std::memcmp(a.get(), b.get(), 8U * width * sizeof(float)) == 0;
+        };
+        const unsigned crossing = first + 8U + (12U - (first + 8U) % 16U) % 16U;
+        if (!invariant(first)) return false;
+        if (crossing > first + 8U) append(image(first + 8U, crossing - first - 8U, 0U, b.get()), batch_pages, wmma);
+        if (!invariant(crossing)) return false;
     }
     if (wmma.enabled && !wrapped && form == strix::kv::Form::bf16) {
         constexpr unsigned rows = 8U;

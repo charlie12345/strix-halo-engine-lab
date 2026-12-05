@@ -28,6 +28,7 @@ NATIVE_HEADERS = {
     "include/strix/device/hip_enumerator.hpp",
     "include/strix/device/intel_enumerator.hpp",
     "include/strix/device/runtime.hpp",
+    "include/strix/serve/step_family_timer_device.hpp",  # CUDA/HIP stamp kernel of the step family timer.
     "include/strix/device/width_graphs.hpp",
     "include/strix/dist/communicator_hip.hpp",
     "include/strix/dist/gpu_direct.hpp",

@@ -6,7 +6,7 @@
 
 #include "strix/serve/step_family_timer.hpp"
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#if STRIX_FAMILY_DEVICE
 
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>

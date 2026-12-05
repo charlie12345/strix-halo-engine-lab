@@ -28,7 +28,15 @@
 #include <mutex>
 #include <string>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+// A device compiler (nvcc, or clang in HIP mode). A host test that only defines __HIPCC__ over a runtime stub
+// (tests/stubs/hip_archguard) gets the host half and the no-op hooks.
+#if defined(__CUDACC__) || (defined(__HIPCC__) && defined(__HIP__))
+#define STRIX_FAMILY_DEVICE 1
+#else
+#define STRIX_FAMILY_DEVICE 0
+#endif
+
+#if STRIX_FAMILY_DEVICE
 #define STRIX_FAMILY_HD __host__ __device__
 #else
 #define STRIX_FAMILY_HD
@@ -227,10 +235,15 @@ inline void step_family_round_end() noexcept {
 
 }  // namespace strix::serve
 
-#if !defined(__CUDACC__) && !defined(__HIPCC__)
+#if !STRIX_FAMILY_DEVICE
 namespace strix::serve {
 // Host compilers: no device stamps.
 template <class Stream>
 inline void step_family(StepFamily, Stream) noexcept {}
+inline void step_family_prepare() noexcept {}
+struct StepFamilyCopyScope {
+    template <class Stream>
+    explicit StepFamilyCopyScope(Stream) noexcept {}
+};
 }  // namespace strix::serve
 #endif

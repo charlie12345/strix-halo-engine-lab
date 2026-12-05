@@ -165,6 +165,44 @@ bool register_b_arm() {
     return value != nullptr && std::string_view(value) == "1";
 }
 
+// Register-B row bits across call heights on off-grid weights (random BF16 exponents, so the per-block scales are not
+// powers of two and the register-B operand differs from the incumbent BF16(d x code) operand): the first 64 rows of a
+// 65-row and a 130-row call equal a 64-row call, and repeating the 130-row call repeats its bits. A served round's
+// height depends on request timing, so any height-dependent operand makes two identical runs disagree.
+void w6_register_b_height_replay(hipStream_t stream) {
+    namespace rp = lp::resident_projection;
+    constexpr unsigned n = 1024U, k = 2304U, tall = 130U;
+    std::vector<std::uint16_t> weights(std::size_t{n} * k);
+    std::uint32_t state = 0x2b7e1516U;
+    for (auto& bits : weights) {
+        state = state * 1664525U + 1013904223U;
+        bits = static_cast<std::uint16_t>(0x3800U | ((state >> 12U) & 0x87ffU));
+    }
+    const auto bytes = std::as_bytes(std::span(weights));
+    const strix::weight::Slice source{strix::weight::memory_source(bytes), {0U, bytes.size()}};
+    const auto image = rp::Image::load(lp::TensorWeight::w6_group32, rp::Device::current(), source, n, k, stream,
+        false, lp::TensorSchedule::w6_tiled_attention, std::nullopt, false, lp::TensorActivationPolicy::by_rows, false,
+        true);
+    if (!image->register_b_bound()) throw std::runtime_error("register-B did not bind");
+    const auto input = values(tall, k, 29U);
+    const DeviceBuffer<float> x{input}, y(std::size_t{tall} * n);
+    rp::WorkspaceShape scratch;
+    image->include_workspace(scratch, tall);
+    rp::Workspace work(scratch);
+    const auto run = [&](unsigned rows) {
+        hip_check(image->project(x.data(), rows, y.data(), n, lp::TensorEpilogue::raw, work, stream), "register-B rows");
+        std::vector<std::uint32_t> out(std::size_t{rows} * n);
+        hip_check(hipStreamSynchronize(stream), "finish register-B rows");
+        hip_check(hipMemcpy(out.data(), y.data(), out.size() * sizeof(float), hipMemcpyDeviceToHost), "read rows");
+        return out;
+    };
+    const auto base = run(64U);
+    const auto tall1 = run(tall), tall2 = run(tall), mid = run(65U);
+    if (!std::equal(base.begin(), base.end(), tall1.begin()) || !std::equal(base.begin(), base.end(), mid.begin()))
+        throw std::runtime_error("register-B row bits changed with the call height (64 vs 65/130 rows)");
+    if (tall1 != tall2) throw std::runtime_error("register-B repeated call changed bits");
+}
+
 void w6_projection_bench(hipStream_t stream, lp::TensorSchedule override_schedule) {
     namespace rp = lp::resident_projection;
     namespace core = strix::core;
@@ -349,6 +387,7 @@ int main(int argc, char** argv) try {
             for (const unsigned k : {1152U, 2304U})
                 strix::test::tensor_projection_fixture(lp::TensorWeight::w6_group32, stream.handle, false,
                                                        lp::TensorSchedule::w6_tiled_attention, k);
+            w6_register_b_height_replay(stream.handle);
             std::cout << "TENSOR_PROJECTION W6 REGISTER-B HEIGHT REPLAY HIP PASS\n";
             return 0;
         }

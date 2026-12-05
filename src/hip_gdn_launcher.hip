@@ -903,8 +903,10 @@ __device__ __forceinline__ float gdn_rows_tree_add(float lower, float upper) {
     return result;
 }
 // Trellis has an FP32-only output binding.
-template <class Output> struct GdnInputTrellis {};
-template <> struct GdnInputTrellis<float> { static constexpr bool dense_trellis_inputs = true; };
+// A partial specialization keeps the trait a template member (an explicit specialization is a
+// non-template class whose requires-only use trips -Wunused-const-variable under -Werror).
+template <class Output, bool = std::is_same_v<Output, float>> struct GdnInputTrellis {};
+template <class Output> struct GdnInputTrellis<Output, true> { static constexpr bool dense_trellis_inputs = true; };
 
 // qkv, z (and Q8 beta/alpha) segments from BF16 rows to BF16-rounded workspaces.
 template <unsigned Rows, class Output = float> struct GdnInputRowsSite : GdnInputTrellis<Output> {

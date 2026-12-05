@@ -360,13 +360,13 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
     config.resident_drafts_with_lookup = native_block_round;
     config.batch_coupled_drafts_only = native_block_round;
     config.adaptive_draft_depth = native_block_round && spec::served_block_adaptive_width_enabled();
-    // HIP FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard.
-    // CUDA keeps the price per width without a floor (mini_served_speculation_floor, RTX receipts 12-04).
-    config.speculation_floor = mini_served_speculation_floor(hip, windows, opt.tier);
-    // CUDA keeps the fixed cohort plan (one target row per lane above one lane): zero-flag FAST without it drafted at
-    // every width and lost C8 -25 % / C32 -33 % against the plan (RTX receipts 12-04, ids equal). HIP drafts at the
-    // floor at every width (its rows hold without the plan).
-    config.fixed_cohort_plan = !hip;
+    // FAST/TURBO: speculation ON at every width, a priced plain drafts at the floor under the live loss guard. CUDA
+    // binds the floor and drops the fixed cohort plan only with its wide verify implementation (graphed verify passes
+    // above the verify rows on the padded ladder + the tensor head at every row count): the 12-04 CUDA losses (floor
+    // C64 -53 %, no plan C32 -33 %) were eager wide verify passes and per-row-count captures, not the drafts.
+    const bool cuda_wide_verify = !hip && serve::wide_mixed_graphs_enabled();
+    config.speculation_floor = mini_served_speculation_floor(hip || cuda_wide_verify, windows, opt.tier);
+    config.fixed_cohort_plan = !hip && !cuda_wide_verify;
     config.lane_speculation.model_only = windows && lane_policy.model_only;
     config.lane_speculation.cost_policy = lane_policy.cost_policy;
     config.lane_speculation.round_proposer = lane_policy.round_proposer;

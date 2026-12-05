@@ -74,8 +74,10 @@ namespace strix::inkling2 {
 // floor drafting unquoted wide rounds at 7.2-7.4 ms/token against plain 0.93-1.33. The command line keeps its
 // singleton route. STRIX_SERVE_BLOCK_ROUTE and STRIX_SERVE_SPEC_FLOOR override either binding.
 [[nodiscard]] constexpr bool mini_served_measured_cohort(bool hip) noexcept { return hip; }
-[[nodiscard]] constexpr bool mini_served_speculation_floor(bool hip, bool windows, profile::Name tier) noexcept {
-    return hip && windows && (tier == profile::Name::fast || tier == profile::Name::turbo);
+// `wide_verify`: the backend serves verify passes above the verify rows graphed (HIP always; CUDA with the wide mixed
+// verify graphs, the FAST/TURBO default since gap-c64spec). Without them the CUDA floor lost (receipts above).
+[[nodiscard]] constexpr bool mini_served_speculation_floor(bool wide_verify, bool windows, profile::Name tier) noexcept {
+    return wide_verify && windows && (tier == profile::Name::fast || tier == profile::Name::turbo);
 }
 
 using MiniDrafterRequest = spec::dflash::DrafterPairRequest;

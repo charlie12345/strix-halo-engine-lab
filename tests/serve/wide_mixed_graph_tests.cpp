@@ -26,6 +26,16 @@ int main() {
     constexpr std::uint32_t verify_rows = 8U;
     unsetenv("STRIX_SERVE_WIDE_MIXED_GRAPHS");
     check(!strix::serve::wide_mixed_graphs_enabled(), "default off", 0U, 0U);
+    // The tier binds the default: FAST/TURBO on, EXACT off; an explicit value wins either way.
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::fast);
+    check(strix::serve::wide_mixed_graphs_enabled(), "fast default on", 0U, 0U);
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::turbo);
+    check(strix::serve::wide_mixed_graphs_enabled(), "turbo default on", 0U, 0U);
+    setenv("STRIX_SERVE_WIDE_MIXED_GRAPHS", "0", 1);
+    check(!strix::serve::wide_mixed_graphs_enabled(), "explicit off wins", 0U, 0U);
+    unsetenv("STRIX_SERVE_WIDE_MIXED_GRAPHS");
+    strix::serve::bind_wide_mixed_graphs_default(strix::profile::Name::standard);
+    check(!strix::serve::wide_mixed_graphs_enabled(), "default tier off", 0U, 0U);
     for (const std::uint32_t budget : {16U, 32U, 64U, 128U, 256U, 512U}) {
         // Non-verify kinds and rows within the verify rows are unchanged by the switch.
         check(mixed_graph_capacity(false, budget, verify_rows, false) == budget, "decode kind keeps budget", 0U, budget);

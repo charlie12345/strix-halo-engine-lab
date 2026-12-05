@@ -1,6 +1,7 @@
 #pragma once
 
 #if !defined(__HIPCC__)
+#include "strix/serve/mixed_verify.hpp"
 #include "serve/resident_attention_layout.hpp"
 #endif
 
@@ -53,6 +54,11 @@ inline MiniServeCohort make_mini_device_cohort(
     // Lazy resident KV: bind the backend fact (HIP gfx1151 integrated -> default ON; CUDA -> eager) before any
     // budget read, one receipt line with the value and its origin. An explicit STRIX_SERVE_KV_LAZY=0/1 wins.
     const auto kv_lazy = mini_gpu::bind_served_kv_lazy(std::cerr);
+    // Wide mixed verify graphs follow the tier (FAST/TURBO on) before any width, budget or prewarm read.
+    serve::bind_wide_mixed_graphs_default(opt.tier);
+    std::cerr << "strix-wide-mixed-graph-default/v1 tier_default=" << (profile::includes_fast(opt.tier) ? 1 : 0)
+              << " enabled=" << (serve::wide_mixed_graphs_enabled() ? 1 : 0) << '
+';
     const auto arithmetic = serve::ResidentArithmeticPolicy::bound(opt.tier, kServeHip, opt.cuda_fixed_grouped_bound);
     if (!kServeHip)
         wide_grouped_moe = arithmetic.bind_grouped_decode(wide_grouped_moe, kMiniWideGroupedMoe, std::cerr);

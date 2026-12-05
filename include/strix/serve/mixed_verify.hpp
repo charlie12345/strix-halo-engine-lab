@@ -4,6 +4,7 @@
 #include "strix/engine_profile.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string_view>
 
@@ -48,14 +49,22 @@ struct FusedHistoryRepair {
     return position < tap_capacity ? std::min(rows, tap_capacity - position) : 0U;
 }
 
-// STRIX_SERVE_WIDE_MIXED_GRAPHS=1 (default off, testers): a mixed verify pass whose append kind is verify and whose
-// rows exceed the model's verify rows (CUDA FAST/TURBO fix the kind, so a C8 drafted pass of 9..budget rows) keeps
-// a padded width class up to the pass budget instead of running eagerly. The class comes from the shared ladder
-// (padded_verify_width / CohortProgramPolicy::class_width); padding rows are masked by the cohort table, so the live
-// rows keep their bits. Off: the verify capacity stays clamped to the verify rows (incumbent).
+// STRIX_SERVE_WIDE_MIXED_GRAPHS: a mixed verify pass whose append kind is verify and whose rows exceed the model's
+// verify rows (CUDA FAST/TURBO fix the kind, so a C8 drafted pass of 9..budget rows) keeps a padded width class up to
+// the pass budget instead of running eagerly. The class comes from the shared ladder (padded_verify_width); padding
+// rows are masked by the cohort table, so the live rows keep their bits. Default: ON in FAST/TURBO once a decoder
+// binds its tier (bind_wide_mixed_graphs_default), OFF otherwise (EXACT, unbound tools); "1"/"0" override.
+// Off: the verify capacity stays clamped to the verify rows (incumbent), so drafted rows above it run eagerly.
+[[nodiscard]] inline std::atomic<bool>& wide_mixed_graphs_default_slot() noexcept {
+    static std::atomic<bool> fast_family{false};
+    return fast_family;
+}
+inline void bind_wide_mixed_graphs_default(profile::Name tier) noexcept {
+    wide_mixed_graphs_default_slot().store(profile::includes_fast(tier), std::memory_order_relaxed);
+}
 [[nodiscard]] inline bool wide_mixed_graphs_enabled() {
-    static const bool enabled = envcfg::flag("STRIX_SERVE_WIDE_MIXED_GRAPHS", false, EnvFlagMatch::exact);
-    return enabled;
+    return envcfg::flag("STRIX_SERVE_WIDE_MIXED_GRAPHS",
+                        wide_mixed_graphs_default_slot().load(std::memory_order_relaxed), EnvFlagMatch::exact);
 }
 
 // Graph capacity of a mixed verify pass: the verify kind is clamped to the model's verify rows unless the wide

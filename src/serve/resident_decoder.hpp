@@ -756,6 +756,7 @@ public:
     // `lanes`: the configured slot count (startup configuration, never the live width).
     void bind_mixed_verify_profile(profile::Name tier, unsigned lanes = 1U) {
         cheap_mixed_verify_ = cheap_mixed_verify(tier);
+        serve::bind_wide_mixed_graphs_default(tier);
         const auto repair = resolve_fused_history_repair(tier, lanes);
         fused_history_repair_ = repair.on;
         std::fprintf(stderr, "strix-history-repair/v2 model=%s fused=%u origin=%s lanes=%u cheap_mixed_verify=%u\n",
@@ -2954,8 +2955,17 @@ private:
             capacity = serve::mixed_graph_capacity(kind == ResidentAppendKind::verify, capacity, kMaxVerifyRows,
                                                    serve::wide_mixed_graphs_enabled());
 #endif
-            if (serve::dense_verify_buckets_enabled())
-                return cohort_policy_.limit_padding(rows, serve::padded_verify_width(rows, capacity));
+            if (serve::dense_verify_buckets_enabled()) {
+                const auto padded = serve::padded_verify_width(rows, capacity);
+#if !defined(__HIPCC__)
+                // A wide verify pass keeps its ladder rung (48..512): one graph per rung instead of one capture per
+                // live row count (102 captures and 1-1.6 s cycles at C64, t60-r1 R1ON.err). The caller keeps the
+                // rung only inside the live rows' arithmetic band (dense_policy_.graph_width).
+                if (kind == ResidentAppendKind::verify && rows > kMaxVerifyRows && serve::wide_mixed_graphs_enabled())
+                    return padded;
+#endif
+                return cohort_policy_.limit_padding(rows, padded);
+            }
 
             static const bool pad_depth = serve::dynamic_draft_depth_enabled();
             if (!resident && pad_depth) {

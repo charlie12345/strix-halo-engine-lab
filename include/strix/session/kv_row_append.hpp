@@ -722,8 +722,10 @@ public:
     template <class Backend, class Work, class Validate, class AfterSubmit = std::nullptr_t>
     void append(Backend& backend, KvAppendChunk chunk, std::span<float> history_checkpoint,
                 std::span<std::uint16_t> kv_checkpoint, Work work, Validate validate, AfterSubmit after_submit = nullptr,
-                bool stage = false) {
-        require_append(chunk);
+                bool stage = false, bool lag = false) {
+        if (lag) require_lagged_append(chunk, history_checkpoint, kv_checkpoint);
+        else require_append(chunk);
+        stage = stage || lag;
         if (history_checkpoint.size() < history_.size())
             throw std::invalid_argument("incomplete resident history checkpoint workspace");
         ensure_pages(chunk);
@@ -758,8 +760,10 @@ public:
         const auto backups = make_kv_backups(chunk, kv_checkpoint);
         // A tape covers only a staged append whose KV writes cannot evict
         // committed rows. In this case the history checkpoint has fixed addresses.
+        // A lagged window never overwrites the tape of a taped head window.
         const bool tape = stage && chunk.rows <= tape_rows_ && backups.front().saved.empty() &&
-                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint);
+                          !spans_overlap(tape_, histories) && !spans_overlap(tape_, kv_checkpoint) &&
+                          !(lag && pending_->taped);
         const auto checkpoint_history = [&] { backend.copy(std::span<const float>(history_), histories); };
         bool graph_checkpoint = false;
         if constexpr (requires { backend.captures_window_checkpoint(); })
@@ -829,7 +833,8 @@ public:
             poison();
             throw;
         }
-        if (stage) pending_.emplace(Pending{chunk.rows, histories, backups, false, tape});
+        if (lag) lagged_.emplace(Pending{chunk.rows, histories, backups, false, tape});
+        else if (stage) pending_.emplace(Pending{chunk.rows, histories, backups, false, tape});
         else committed_ += chunk.rows;
     }
 
@@ -873,7 +878,8 @@ public:
     // The device work already rebuilt a shorter prefix from the tape and the
     // checkpoint. The caller checked the completion and the reply's lease.
     void publish_resident_tape(unsigned keep) {
-        if (poisoned_ || !pending_ || !pending_->taped || pending_->external || keep == 0U || keep > pending_->rows)
+        if (poisoned_ || !pending_ || !pending_->taped || pending_->external || lagged_ || keep == 0U ||
+            keep > pending_->rows)
             throw std::invalid_argument("invalid resident taped prefix");
         staged_commit_counters().count_resident_tape(keep, pending_->rows);
         committed_ += keep;
@@ -890,7 +896,8 @@ public:
         const bool replay_prefix = staged_prefix_needs_replay(keep);
         staged_commit_counters().count(keep, pending_->rows, pending_->taped);
         try {
-            if (copy_staged_prefix(backend, keep)) backend.finish();
+            const bool lag_copied = settle_lag(backend, keep);
+            if (copy_staged_prefix(backend, keep, *pending_) || lag_copied) backend.finish();
             pending_.reset();
             if (replay_prefix) {
                 const auto replay_begin = std::chrono::steady_clock::now();
@@ -901,7 +908,9 @@ public:
             } else {
                 committed_ = first + keep;
             }
+            pending_ = std::exchange(lagged_, std::nullopt);
         } catch (...) {
+            lagged_.reset();
             poison();
             drain_or_poison([&] { backend.finish(); });
             throw;
@@ -938,14 +947,17 @@ public:
                 throw std::invalid_argument("resident staged prefix tokens do not match its window");
         }
         try {
+            // A lagged window over a partially kept head is rolled back first (last staged, first restored).
+            bool lag_copied = false;
+            for (const auto& prefix : prefixes) lag_copied |= prefix.state->settle_lag(backend, prefix.keep);
             bool repaired = false;
             if constexpr (!std::is_same_v<Repair, std::nullptr_t>) repaired = repair(prefixes);
-            bool copied = repaired;
+            bool copied = repaired || lag_copied;
             for (const auto& prefix : prefixes) {
                 auto& state = *prefix.state;
                 if (!state.staged_prefix_needs_replay(prefix.keep) &&
                     !(repaired && !state.staged_history_repair(prefix.keep).empty()))
-                    copied |= state.copy_staged_prefix(backend, prefix.keep);
+                    copied |= state.copy_staged_prefix(backend, prefix.keep, *state.pending_);
             }
             if (copied) backend.finish();
             for (const auto& prefix : prefixes) {
@@ -957,13 +969,14 @@ public:
                 } else {
                     staged_commit_counters().count(prefix.keep, state.pending_->rows, state.pending_->taped);
                     state.committed_ += prefix.keep;
-                    state.pending_.reset();
+                    state.pending_ = std::exchange(state.lagged_, std::nullopt);
                 }
             }
         } catch (...) {
             for (const auto& prefix : prefixes) {
                 prefix.state->poison();
                 prefix.state->pending_.reset();
+                prefix.state->lagged_.reset();
             }
             try { backend.finish(); } catch (...) {}
             throw;
@@ -1020,6 +1033,27 @@ public:
         committed_ += keep;
     }
 
+    // Depth-2 ring of staged windows. A lagged window (round N+1) is staged by append(..., lag = true) on top of the
+    // uncommitted head (round N) at the frontier its full acceptance would reach, with its own checkpoints. Committing
+    // the head with keep == rows promotes the lagged window to head; with keep < rows the lagged window is an overrun:
+    // it is restored first (LIFO), the head commits exactly as without it, and the overrun stays as a head that admits
+    // only keep 0. abort_lagged() rolls the lagged window back while the head is still staged.
+    bool lagged() const { return lagged_.has_value(); }
+    bool overrun() const { return pending_ && pending_->overrun; }
+
+    template <class Backend>
+    void abort_lagged(Backend& backend) {
+        if (poisoned_ || !lagged_ || lagged_->overrun) throw std::invalid_argument("no resident lagged window");
+        try {
+            if (copy_staged_prefix(backend, 0U, *lagged_)) backend.finish();
+            lagged_.reset();
+        } catch (...) {
+            poison();
+            drain_or_poison([&] { backend.finish(); });
+            throw;
+        }
+    }
+
 private:
     struct KvBackup {
         std::span<std::uint16_t> target;
@@ -1032,10 +1066,39 @@ private:
         KvBackups kv;
         bool external;  // pending window: nothing to restore, commit by publication
         bool taped;
+        bool overrun = false;  // lagged window already rolled back under a partially kept head: keep 0 only
     };
 
+    void require_lagged_append(KvAppendChunk chunk, std::span<const float> history_checkpoint,
+                               std::span<const std::uint16_t> kv_checkpoint) const {
+        if (poisoned_ || !pending_ || pending_->external || pending_->overrun || lagged_ ||
+            chunk.first_position != committed_ + pending_->rows || !plan_.admits(chunk.first_position, chunk.rows))
+            throw std::invalid_argument("invalid resident lagged append frontier");
+        // The head and lagged windows together evict no ring row live at the head's frontier, so the lagged window
+        // saves no ring row and a partially kept head finds every row it keeps visible.
+        const KvAppendChunk both{committed_, pending_->rows + chunk.rows};
+        for (const auto visit : Plan::visits())
+            if (overwrites_committed_row(plan_.visit(visit), both))
+                throw std::invalid_argument("resident lagged window would evict a row of the head's window");
+        bool shared = spans_overlap(history_checkpoint, pending_->history) ||
+                      spans_overlap(kv_checkpoint, pending_->history);
+        for (const auto& backup : pending_->kv)
+            shared = shared || spans_overlap(history_checkpoint, backup.saved) || spans_overlap(kv_checkpoint, backup.saved);
+        if (shared) throw std::invalid_argument("lagged checkpoint shares the head window's checkpoint");
+    }
+
+    // Before the head commits keep rows: a lagged window that the keep overruns is restored (enqueued) and becomes
+    // an overrun stub. Returns whether copies were enqueued.
+    template <class Backend>
+    bool settle_lag(Backend& backend, unsigned keep) {
+        if (!lagged_ || lagged_->overrun || keep == pending_->rows) return false;
+        const bool copied = copy_staged_prefix(backend, 0U, *lagged_);
+        lagged_.emplace(Pending{lagged_->rows, {}, {}, false, false, true});
+        return copied;
+    }
+
     void validate_staged_prefix(unsigned keep) const {
-        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows)
+        if (poisoned_ || !pending_ || pending_->external || keep > pending_->rows || (pending_->overrun && keep != 0U))
             throw std::invalid_argument("invalid resident staged prefix");
     }
 
@@ -1044,10 +1107,10 @@ private:
     }
 
     template <class Backend>
-    bool copy_staged_prefix(Backend& backend, unsigned keep) {
-        if (keep == pending_->rows) return false;
-        if (pending_->taped) advance_histories(backend, pending_->history, keep);
-        else restore(backend, pending_->history, pending_->kv);
+    bool copy_staged_prefix(Backend& backend, unsigned keep, const Pending& window) {
+        if (keep == window.rows || window.overrun) return false;
+        if (window.taped) advance_histories(backend, window.history, keep);
+        else restore(backend, window.history, window.kv);
         return true;
     }
 
@@ -1138,6 +1201,7 @@ private:
     std::span<float> history_;
     std::span<float> tape_;
     std::optional<Pending> pending_;
+    std::optional<Pending> lagged_;  // second ring slot: staged on top of pending_
     unsigned committed_ = 0;
     unsigned tape_rows_ = 0;
     unsigned taping_ = 0;  // rows of the staged chunk whose work records the tape, else 0

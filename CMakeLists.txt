@@ -4420,6 +4420,11 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-session-conv-tape-tests)
     add_test(NAME strix-session-conv-tape-tests COMMAND strix-session-conv-tape-tests)
 
+    add_executable(strix-session-lag-ring-tests tests/session_lag_ring_tests.cpp)
+    target_link_libraries(strix-session-lag-ring-tests PRIVATE strix_core)
+    strix_target_warnings(strix-session-lag-ring-tests)
+    add_test(NAME strix-session-lag-ring-tests COMMAND strix-session-lag-ring-tests)
+
     add_executable(strix-session-state-memory-tests tests/session_state_memory_tests.cpp)
     target_link_libraries(strix-session-state-memory-tests PRIVATE strix_core)
     strix_target_warnings(strix-session-state-memory-tests)

@@ -76,6 +76,7 @@ template <class P, class Lanes>
 hipError_t lanes(attn_core::dense::PreparedBf16Args base, Lanes table, const Window& w, const Resources& r,
                  hipStream_t stream) {
     namespace dense = attn_core::dense;
+    static_assert(dense::packed_decode::supported<P>, "decode lanes need the packed decode body (no spilling flash_lanes)");
     if (w.rows == 0U || w.rows > kMaxWindowRows || base.cache_slots < w.first_position + w.rows)
         return hipErrorInvalidValue;
     base.split_fill = dense::prepared_lane_split_fill(r.fill, r.fill.live_requests, w.kv_heads);

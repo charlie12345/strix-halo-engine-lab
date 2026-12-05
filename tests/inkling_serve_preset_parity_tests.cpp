@@ -261,7 +261,7 @@ int main() {
                             const bool cuda_set = s.receipt.find("[serve-preset-cuda] wide members:") != std::string::npos;
                             check(backend == "cuda" ? cuda_set &&
                                           s.receipt.find("STRIX_INK_MOE_BLOCK_SCALED_DECODE=1(bound)") != std::string::npos &&
-                                          s.receipt.find("STRIX_MOE_EXPERT_GEMM") == std::string::npos
+                                          s.receipt.find("STRIX_MOE_EXPERT_GEMM=w4a4(bound)") != std::string::npos
                                                     : !cuda_set,
                                   "CUDA tensor-core MoE members " + tag);
                         }
@@ -367,7 +367,8 @@ int main() {
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH")) == "1" &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
-              envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") == nullptr,
+              envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&
+              std::string_view(envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM")) == "w4a4",
           "serve switches exported");
     std::cout << "inkling serve preset parity: " << cases << " cases, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

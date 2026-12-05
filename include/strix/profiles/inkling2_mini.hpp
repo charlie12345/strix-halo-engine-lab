@@ -676,11 +676,12 @@ inline constexpr profile::switch_set::Set kMiniServePresetTurboHip{"STRIX_SERVE_
                                                                    kMiniServePresetTurboHipMembers};
 // CUDA members of the same set (FAST and TURBO, backend cuda only): tensor-core MoE at every served width. The
 // block-scaled NVFP4/MXFP8 decode and verify image (STRIX_INK_MOE_BLOCK_SCALED_DECODE, sm_120; its FAST default
-// waits for gate v2). HIP keeps its own MoE. Pending, not bound: the small-M / mid block-scaled expert bodies
-// (STRIX_MOE_EXPERT_GEMM=w4a4, moe_core/expert_gemm_select.hpp) until their device test passes bitwise again (the
-// grouped MXFP8 small-M check fails on sm_120); set it explicitly to try it.
-inline constexpr std::array<profile::switch_set::Member, 1> kMiniServePresetCudaMembers{{
+// waits for gate v2) and the small-M / mid block-scaled expert bodies (STRIX_MOE_EXPERT_GEMM=w4a4,
+// moe_core/expert_gemm_select.hpp; the grouped MXFP8 small-M device test checks every output within 2^-14 of the
+// exact product sum, the NVFP4 one bitwise). HIP keeps its own MoE.
+inline constexpr std::array<profile::switch_set::Member, 2> kMiniServePresetCudaMembers{{
     {"STRIX_INK_MOE_BLOCK_SCALED_DECODE", "1"},
+    {"STRIX_MOE_EXPERT_GEMM", "w4a4"},
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRESET", "wide", "serve-preset-cuda",
                                                                kMiniServePresetCudaMembers};

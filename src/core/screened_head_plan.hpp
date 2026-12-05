@@ -193,6 +193,17 @@ inline PlaneView make_view(const ResidentPlan& plan, const void* data, const voi
 // Off switch of every binding (EXACT: same token and status either way). STRIX_SCREENED_HEAD=0 restores the full head.
 inline bool enabled() { return env_flag_default_on("STRIX_SCREENED_HEAD"); }
 
+// Plane code width of the BF16 binding (EXACT for every choice: the bound is rigorous at any width, so a narrower plane
+// only changes how many rows the BF16 rescore keeps). STRIX_SCREENED_HEAD_BITS=8 (default) | 4 | 2. Bytes per plane
+// row at width 2304: 2448 (8) / 1296 (4) / 720 (2).
+inline unsigned plane_bits() {
+    static const unsigned bits = [] {
+        constexpr unsigned table[] = {8U, 4U, 2U};
+        return table[env_choice("STRIX_SCREENED_HEAD_BITS", 0U, {"8", "4", "2"})];
+    }();
+    return bits;
+}
+
 // ---- Lanes: several independent activation rows against the same head (cohort lanes, verify rows). ----
 // Lane l has its own x (x + l * x_stride), its own State, candidate list, bounds and stored G(y), and its own pick
 // (emitted as row l). Pass 1 reads each plane row once for a group of up to kMaxPass1Lanes lanes (the bytes that make the

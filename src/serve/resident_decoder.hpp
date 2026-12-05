@@ -224,6 +224,9 @@ public:
         std::cerr << Model::log_name << " head " << Model::head_field(head_);
         if (head_.screened && screen_) {
             std::cerr << " plane_mib " << (screen_->device_bytes() >> 20U);
+#if defined(__HIPCC__)
+            if (!uses_packed_screen_weights()) std::cerr << " plane_bits " << core::screened_head_plan::plane_bits();
+#endif
             if (uses_packed_screen_weights())
                 std::cerr << " candidate_format " << tensor_weights_->head->matrix().storage.name
                           << " identity " << core::screened_head_plan::kPackedCandidateIdentity;
@@ -2653,7 +2656,7 @@ private:
                             Model::hidden_width, Model::logit_softcap, stream_.get(), lanes);
         } else {
             screen_.emplace(Model::unembed(weights_).data(), Model::output_vocabulary, Model::hidden_width,
-                            Model::logit_softcap, stream_.get(), 8U, lanes);
+                            Model::logit_softcap, stream_.get(), core::screened_head_plan::plane_bits(), lanes);
         }
     }
 

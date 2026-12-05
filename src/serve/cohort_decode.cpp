@@ -5170,13 +5170,20 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // A backend failure of the verify or commit fails every lane of this forward (selections discarded, lanes
     // released, budget returned) and leaves the decoder usable; the next step starts clean. Every lane is retired even
     // when a backend release throws (each finish() frees its lane first); the first such error is rethrown once.
+    // A phase-program step publishes its riders between its two programs (forward below).
+    bool riders_published = false;
+    CohortVerifyWork rider_work{};
     const auto fail_forward = [&](const char* what, const std::exception& ex) {
         for (std::size_t k = 0; k < n; ++k)
             if (auto& selection = run[k]->request.selection) selection->discard();
         verification_ = std::move(scratch);
         cleanup_keeping_contract_error([&] { backend_.discard_verify(); });
-        std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
-        run.insert(run.end(), rider_run.begin(), rider_run.end());
+        // Riders published before the decode program failed are decoding lanes now: one that ended on its first id
+        // finishes with `done`, the others fail with the round.
+        if (!riders_published)
+            std::erase_if(done, [&](const auto& entry) { return std::ranges::find(rider_run, entry.first) != rider_run.end(); });
+        for (Lane* rider : rider_run)
+            if (std::ranges::none_of(done, [rider](const auto& entry) { return entry.first == rider; })) run.push_back(rider);
         for (const auto& g : wnd.grants) run.push_back(lanes_[g.lane].get());
         wnd.grants.clear();
         fail_lanes(run, std::string(what) + ": " + ex.what(), retryable_failure(ex));
@@ -5359,7 +5366,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                 (round.greedy_keep[k] == 0U || round.greedy_keep[k] > round.resident_usable[k]));
                     })) throw std::logic_error("cohort backend: invalid resident proposal prefix");
                 device_prefixes = !resident_sampled;
-            } else if (riders.empty()) {
+            } else if (riders.empty() || phase_programs) {
+                // Phase programs run the prompt pieces and the decode rows as two programs in this order (the
+                // prompt program never reads a decode lane). The finished prompts' first ids are published between
+                // them, so the decode program is not on their first-token path; the device work and its order are
+                // those of verify_with_prompts, so every row keeps its bits. A retried forward does not run the
+                // published pieces again.
+                if (!riders.empty() && !riders_published) {
+                    backend_.verify_with_prompts(riders, {}, {}, {});
+                    rider_work = backend_.verify_work();
+                    riders_published = true;
+                    advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
+                }
                 if (config_.device_greedy_prefix && n > 1U && tokens.size() > n && wnd.grants.empty() &&
                     std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler || lane->request.selection; })) {
                     round.stops.clear();
@@ -5399,6 +5417,12 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
         receipt.verify_ms = time_model_round ? now_ms() - measured_verify_begin : millis(stamp() - verify_begin);
         if (riders.empty() || co_forward) work = backend_.verify_work();
+        if (riders_published) {  // the prompt program's passes belong to this step's work
+            work.physical_rows += rider_work.physical_rows;
+            work.max_pass_rows = std::max(work.max_pass_rows, rider_work.max_pass_rows);
+            work.passes += rider_work.passes;
+            work.eager += rider_work.eager;
+        }
         if (timing) {
             timing->verify_end = CohortHostStep::now();
             timing->passes = work.passes;
@@ -5408,7 +5432,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             timing->d2h_bytes = work.d2h_bytes;
             timing->prepared = overlap.prepared();
         }
-        if (!riders.empty()) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
+        if (!riders.empty() && !riders_published) advance_riders(t0, config_.timeline ? timeline_now_ms() - t0 : 0.0);
     } catch (const std::logic_error& ex) {  // contract violations stay fatal after the cleanup
         cleanup_keeping_contract_error([&] { fail_forward("verify", ex); });
         throw;

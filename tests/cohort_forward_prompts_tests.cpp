@@ -80,6 +80,18 @@ public:
     void verify(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "verify with an open window");
+        if (std::exchange(phase_open_, false) && !groups.empty()) {
+            // The decode program of a phase step: the prompt program ran just before it (the step's first ids are
+            // published between them), and both programs share the step's physical rows and members.
+            const auto cap = limits_.co_forward_rows != 0U ? limits_.co_forward_rows : rows_;
+            check(phase_prompt_rows_ + tokens.size() <= cap, "phase step within its physical row limit");
+            check(limits_.members == 0U || phase_members_ + groups.size() <= limits_.members,
+                  "phase step within its member limit");
+            last_mixed_verify_rows = tokens.size();
+            last_mixed_decode_lanes = groups.size();
+            max_mixed_rows = std::max(max_mixed_rows, phase_prompt_rows_ + tokens.size());
+            ++mixed_with_groups;
+        }
         run_groups(groups, tokens, top);
         check(tokens.size() <= rows_, "verify within rows_per_forward");
         for (const auto& group : groups) max_verify_rows = std::max(max_verify_rows, group.rows);
@@ -117,6 +129,9 @@ public:
         ++forwards;
         ++mixed_forwards;
         mixed_with_groups += groups.empty() ? 0U : 1U;
+        phase_open_ = limits_.phase_programs && groups.empty();
+        phase_prompt_rows_ = prompt;
+        phase_members_ = prompts.size();
     }
     bool device_drafts() const override { return offer_drafts; }
     void propose(const CohortProposal& offer, std::vector<std::uint32_t>& ids, std::vector<double>& probability) override {
@@ -180,6 +195,8 @@ private:
     std::uint32_t lanes_, rows_;
     ForwardPromptRows limits_;
     bool whole_;
+    bool phase_open_ = false;  // a phase step's prompt program ran; its decode program comes next
+    std::size_t phase_prompt_rows_ = 0, phase_members_ = 0;
     std::vector<std::vector<std::uint32_t>> ctx_;
     std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>> window_;
     std::map<std::uint32_t, std::uint32_t> final_;
@@ -874,6 +891,7 @@ public:
         scratch_lane_ = lane;
         scratch_pick_ = next_id(ctx_[lane]);
         ++prompt_calls;
+        verifies_since_prompt = 0;
         max_piece = std::max<std::size_t>(max_piece, tokens.size());
     }
     std::uint32_t prefill_top(std::uint32_t lane) override {
@@ -884,6 +902,7 @@ public:
                 std::span<std::uint32_t> top) override {
         check(window_.empty(), "phase lane: verify with an open window");
         scratch_lane_ = kNoLane;  // the decode program reuses the prefill scratch
+        ++verifies_since_prompt;
         std::size_t base = 0;
         for (const auto& g : groups) {
             auto c = ctx_.at(g.lane);
@@ -899,7 +918,7 @@ public:
     }
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
-        if (!prompts.empty() && !groups.empty()) ++mixed_steps;
+        if (!prompts.empty()) ++rider_calls;
         CohortBackend::verify_with_prompts(prompts, groups, tokens, top);
     }
     void commit(std::span<const std::uint32_t> keep) override {
@@ -913,7 +932,7 @@ public:
     void release(std::uint32_t lane) override { ctx_.at(lane).clear(); }
 
     PhaseProgram program{};
-    std::uint64_t prompt_calls = 0, mixed_steps = 0;
+    std::uint64_t prompt_calls = 0, rider_calls = 0, verifies_since_prompt = 0;
     std::size_t max_piece = 0;
 
 private:
@@ -979,12 +998,28 @@ void phase_program_staggered(int kind, bool on) {
     CohortConfig cfg;
     cfg.prompt_slice = 8U;
     CohortDecoder dec(be, cfg);
+    // A late prompt's first id is published before any decode program runs after its last piece (the decode rows
+    // of its step are not on its first-token path).
+    std::uint64_t late_firsts = 0, late_firsts_after_verify = 0;
+    const auto first_watch = [&](CohortRequest& r) {
+        r.publish = [&, seen = false](std::span<const std::uint32_t>) mutable {
+            if (!std::exchange(seen, true)) {
+                ++late_firsts;
+                if (kind == 0 && lane_be.verifies_since_prompt != 0U) ++late_firsts_after_verify;
+            }
+            return true;
+        };
+    };
+    auto b_watched = b, c_watched = c;
+    first_watch(b_watched);
+    first_watch(c_watched);
     dec.submit(a);
     for (int i = 0; i < 3; ++i) dec.step();
-    dec.submit(b);
+    dec.submit(b_watched);
     dec.step();
-    dec.submit(c);
+    dec.submit(c_watched);
     dec.run();
+    check(late_firsts == 2U && late_firsts_after_verify == 0U, name + ": a late first id precedes the decode program");
     const auto results = dec.take_finished();
     check(results.size() == 3U, name + ": every request finishes");
     for (const auto& r : results) {
@@ -992,11 +1027,11 @@ void phase_program_staggered(int kind, bool on) {
         check(r.error.empty() && r.ids == solo(q), name + ": ids == solo for " + std::to_string(r.id));
     }
     if (on) {
-        const bool mixed = kind == 2 || lane_be.mixed_steps != 0U;  // packed: forward_prompt_passes counts its phase steps
+        const bool mixed = kind == 2 || lane_be.rider_calls != 0U;  // packed: forward_prompt_passes counts its phase steps
         check(dec.forward_prompt_passes() >= 4U && mixed, name + ": prompt pieces ran in decode steps");
         if (kind != 2) check(lane_be.max_piece <= 8U, name + ": a piece is one solo prefill call");
     } else {
-        check(dec.forward_prompt_passes() == 0U && lane_be.mixed_steps == 0U,
+        check(dec.forward_prompt_passes() == 0U && lane_be.rider_calls == 0U,
               name + ": off: prompts keep passes of their own");
     }
 }

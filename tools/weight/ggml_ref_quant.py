@@ -5,6 +5,7 @@
   quant_q4_k(x)  x float32 [rows, K], K % 256 == 0 -> bytes   (ggml quantize_row_q4_K_ref, make_qkx2_quants)
   quant_iq4_nl(x) x float32 [rows, K], K % 32 == 0 -> bytes   (ggml quantize_row_iq4_nl_ref: no imatrix, ntry 7)
   dequant_q5_1 / dequant_q4_k / dequant_iq4_nl                   (ggml dequantize_row_*)
+  dequant_q5_k / dequant_q6_k / dequant_q8_0                     (dequantize only: read published packs' experts)
 
 The algorithms are ggml's reference ones, vectorised over blocks. Rounding is RNE like ggml's nearest_int for the
 scale search and truncation of (x + 0.5) for Q5_1, as in ggml. Sums are numpy reductions, so a block whose choice sits
@@ -143,6 +144,57 @@ def dequant_q4_k(raw, rows, k):
     qs = b[:, 16:].reshape(nb, 4, 32)
     q = np.stack([qs & 0x0F, qs >> 4], axis=2).reshape(nb, 8, 32).astype(np.float32)
     return (q * (d * sc)[:, :, None] - (m * mn)[:, :, None]).reshape(rows, k)
+
+
+def _k4_scales(s):
+    """ggml get_scale_min_k4 for the 8 sub-blocks of a Q4_K / Q5_K block: s = the 12 scale bytes (uint16)."""
+    nb = s.shape[0]
+    sc = np.empty((nb, 8), np.float32)
+    mn = np.empty((nb, 8), np.float32)
+    sc[:, 0:4], mn[:, 0:4] = s[:, 0:4] & 63, s[:, 4:8] & 63
+    sc[:, 4:8] = (s[:, 8:12] & 0x0F) | ((s[:, 0:4] >> 6) << 4)
+    mn[:, 4:8] = (s[:, 8:12] >> 4) | ((s[:, 4:8] >> 6) << 4)
+    return sc, mn
+
+
+def dequant_q5_k(raw, rows, k):
+    """ggml dequantize_row_q5_K: block 176 bytes = d, dmin (f16), scales[12], qh[32], qs[128]."""
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 176)
+    nb = b.shape[0]
+    d = b[:, 0:2].copy().view(np.float16).astype(np.float32)
+    m = b[:, 2:4].copy().view(np.float16).astype(np.float32)
+    sc, mn = _k4_scales(b[:, 4:16].astype(np.uint16))
+    qh = b[:, 16:48]                                   # bit g of qh[l] = high bit of value l of sub-block g
+    qs = b[:, 48:].reshape(nb, 4, 32)
+    lo = np.stack([qs & 0x0F, qs >> 4], axis=2).reshape(nb, 8, 32)
+    hi = (qh[:, None, :] >> np.arange(8, dtype=np.uint8)[None, :, None]) & 1
+    q = (lo | (hi << 4)).astype(np.float32)
+    return (q * (d * sc)[:, :, None] - (m * mn)[:, :, None]).reshape(rows, k)
+
+
+def dequant_q6_k(raw, rows, k):
+    """ggml dequantize_row_q6_K: block 210 bytes = ql[128], qh[64], scales[16] (int8), d (f16)."""
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 210)
+    nb = b.shape[0]
+    ql = b[:, 0:128].reshape(nb, 2, 64)
+    qh = b[:, 128:192].reshape(nb, 2, 32)
+    sc = b[:, 192:208].copy().view(np.int8).astype(np.float32).reshape(nb, 2, 8)
+    d = b[:, 208:210].copy().view(np.float16).astype(np.float32)
+    q = np.empty((nb, 2, 4, 32), np.int16)
+    q[:, :, 0] = (ql[:, :, :32] & 0x0F) | (((qh >> 0) & 3) << 4)
+    q[:, :, 1] = (ql[:, :, 32:] & 0x0F) | (((qh >> 2) & 3) << 4)
+    q[:, :, 2] = (ql[:, :, :32] >> 4) | (((qh >> 4) & 3) << 4)
+    q[:, :, 3] = (ql[:, :, 32:] >> 4) | (((qh >> 6) & 3) << 4)
+    q = (q - 32).astype(np.float32).reshape(nb, 2, 4, 2, 16)   # value l of quarter j uses scale is = l // 16 + 2 j
+    s = sc.reshape(nb, 2, 4, 2)                                # scale index 2 j + l // 16 within the 128-half
+    return (q * (d[:, :, None, None] * s)[..., None]).reshape(rows, k)
+
+
+def dequant_q8_0(raw, rows, k):
+    """ggml dequantize_row_q8_0: block 34 bytes = d (f16), qs[32] (int8)."""
+    b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+    d = b[:, 0:2].copy().view(np.float16).astype(np.float32)
+    return (b[:, 2:].copy().view(np.int8).astype(np.float32) * d).reshape(rows, k)
 
 
 # ----------------------------------------------------------------------------- IQ4_NL

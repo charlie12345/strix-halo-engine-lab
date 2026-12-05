@@ -293,6 +293,27 @@ def _route_flips(a, b, arm_path, ref_path="reference"):
             "rms_weight_delta": (math.sqrt(sq_weight_delta / matched) if matched else 0.0) if finite_weights else None}
 
 
+def merge_flips(parts):
+    """Several free-running nulls -> one null flip record: slots and ids summed (the pooled rate is their mean for equal
+    slots), per-layer counts summed, max of the max weight delta, RMS over all matched weights. One part: itself."""
+    if len(parts) == 1:
+        return parts[0]
+    if len({(p["records"], p["rows"], p["slots"]) for p in parts}) != 1:
+        raise GateError("free-running nulls cover different router calls")
+    per = {}
+    for p in parts:
+        for k, v in p["per_layer"].items():
+            s = per.setdefault(k, [0, 0])
+            s[0] += v[0]
+            s[1] += v[1]
+    slots, ids = sum(p["slots"] for p in parts), sum(p["ids"] for p in parts)
+    finite = all(p["finite_weights"] for p in parts)
+    return {"slots": slots, "ids": ids, "rate": ids / slots if slots else 0.0, "per_layer": per,
+            "records": parts[0]["records"], "rows": parts[0]["rows"], "finite_weights": finite, "nulls": len(parts),
+            "max_abs_weight_delta": max(p["max_abs_weight_delta"] for p in parts) if finite else None,
+            "rms_weight_delta": math.sqrt(sum(p["rms_weight_delta"] ** 2 for p in parts) / len(parts)) if finite else None}
+
+
 def flip_ratio(cand, null):
     if null["rate"] == 0.0:
         return 1.0 if cand["rate"] == 0.0 else float("inf")
@@ -1528,6 +1549,13 @@ def verify_promotion_pair(records, case, arm, info, baseline, labels_sha, expect
 
 def qual(a):
     """option_qual adapter: reduce every case's REF vs CAND / NULL logits, check replay receipts, count free flips."""
+    # --null-free may repeat (several free-running nulls, e.g. three seeds): the window bars average the free nulls like
+    # the replay --null list and the free flip rate is theirs pooled. a.null_free stays the first (every single-null
+    # path, receipt and JSON key unchanged); the extra free nulls run on the plain route-file path only.
+    free_all = a.null_free if isinstance(a.null_free, list) else ([a.null_free] if a.null_free else [])
+    a.null_free_all, a.null_free = list(free_all), (free_all[0] if free_all else None)
+    if len(free_all) > 1 and getattr(a, "trace_diag", None):
+        raise GateError("several --null-free arms need route files (not --trace-diag)")
     frozen_path = getattr(a, "r4_frozen", None)
     r4_opts = ("r4_sha256", "r4_regime", "reference_identity", "r4_diagnostic",
                "r4_intake", "r4_intake_sha256", "r4_runs", "r4_runs_sha256")
@@ -1772,7 +1800,10 @@ def qual(a):
         if moe:
             if not (a.cand_free and a.null_free):
                 raise GateError(f"{case}: MoE routes present: --cand-free and --null-free arms are required")
-            arms = [a.ref, a.cand, *a.null, a.cand_free, a.null_free]
+            extra_free = a.null_free_all[1:]
+            if extra_free and (intake or promotion or null_envelope is not None):
+                raise GateError(f"{case}: several --null-free arms are supported on the plain route-file path only")
+            arms = [a.ref, a.cand, *a.null, a.cand_free, *a.null_free_all]
             if len(set(arms)) != len(arms):
                 raise GateError(f"{case}: replayed and free-running qualification arms must be distinct")
             if not intake:
@@ -1781,14 +1812,21 @@ def qual(a):
                                 "null": [check_replay(ref_r, route_receipt(err(n), f"{case}.{n}"), ref_route, f"{case}.{n}", null=True)
                                          for n in a.null]}
                 w["replay"] = replay[case]
-                f = {"cand": route_flips(ref_route, route(a.cand_free), opener),
-                     "null": route_flips(ref_route, route(a.null_free), opener)}
+                null_flips = [route_flips(ref_route, route(n), opener) for n in a.null_free_all]
+                f = {"cand": route_flips(ref_route, route(a.cand_free), opener), "null": merge_flips(null_flips)}
                 check_free_record(ref_r, ref_route, f["cand"], f"{case}.{a.ref}")
-                for key, arm in (("cand", a.cand_free), ("null", a.null_free)):
+                for counts, arm in ((f["cand"], a.cand_free), *zip(null_flips, a.null_free_all)):
                     what = f"{case}.{arm}"
-                    check_free_record(route_receipt(err(arm), what), route(arm), f[key], what, null=key == "null")
+                    check_free_record(route_receipt(err(arm), what), route(arm), counts, what, null=arm != a.cand_free)
             fc, fc_info = reduce(logit(a.ref), logit(a.cand_free), **kw)
             fn, fn_info = reduce(logit(a.ref), logit(a.null_free), **kw)
+            fn_extra = []
+            for n in extra_free:
+                x, x_info = reduce(logit(a.ref), logit(n), **kw)
+                if (x["nonfinite_r"].any() or x_info.get("ref_unscored_nonfinite") or x["nonfinite_c"].any()
+                        or x_info.get("cand_unscored_nonfinite")):
+                    raise GateError(f"{case}.{n}: non-finite free-running null logits")
+                fn_extra.append(x)
             if intake:
                 for arm, info in ((a.cand_free, fc_info), (a.null_free, fn_info)):
                     if info.get("ref_sha256") != validated[a.ref] or info.get("cand_sha256") != validated[arm]:
@@ -1801,13 +1839,13 @@ def qual(a):
                 raise GateError(f"{case}: non-finite reference logits")
             if fn["nonfinite_c"].any() or fn_info.get("cand_unscored_nonfinite") or not f["null"]["finite_weights"]:
                 raise GateError(f"{case}: non-finite free-running null logits or router weights")
-            null_moved(f"{case} free-running", [float(fn["kl_rc"].mean())])
+            null_moved(f"{case} free-running", [float(x["kl_rc"].mean()) for x in (fn, *fn_extra)])
             if null_envelope is not None:
                 check_null_envelope(case, [a.null_free], [fn], null_envelope)
             if fc["nonfinite_c"].any() or fc_info.get("cand_unscored_nonfinite") or not f["cand"]["finite_weights"]:
                 nonfinite_free.append(case)
             else:
-                free = score_window(case, fc, [fn], w["class"], limits)
+                free = score_window(case, fc, [fn, *fn_extra], w["class"], limits)
                 if r4_frozen is not None:
                     free["r4_reference"] = reference
                 free_windows.append(free)
@@ -1918,6 +1956,8 @@ def qual(a):
                                 "prompt_lengths": sorted(promotion_lengths)}
         if replay:
             doc.update(cand_free=a.cand_free, null_free=a.null_free)
+            if len(a.null_free_all) > 1:
+                doc["null_free_all"] = a.null_free_all
         with open(a.json, "w", encoding="utf-8", opener=opener) as f:
             f.write(json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n")
     stdout = sys.stdout
@@ -2358,7 +2398,7 @@ def main(argv=None):
     q.add_argument("--null", action="append", required=True)
     q.add_argument("--null-control-witness", metavar="JSON", help="bind captured nulls to the exact baseline and an applied order control")
     q.add_argument("--cand-free")
-    q.add_argument("--null-free")
+    q.add_argument("--null-free", action="append", help="free-running null arm (repeat: several seeds, averaged)")
     q.add_argument("--cases", nargs="*")
     q.add_argument("--format", default="steps", choices=["steps", "spool", "spool-tail", "head"])
     q.add_argument("--manifest", help="NAME TOKENS IDS_PATH [ARMS] rows (needed by head, spool-tail and --trace-diag)")

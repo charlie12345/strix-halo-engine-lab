@@ -2295,6 +2295,7 @@ static int run_decode_entry(
     catalog_config.hc_q8_injection = options.hc_q8_injection;
     catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
+    catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;

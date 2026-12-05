@@ -931,6 +931,7 @@ int run(int argc, char** argv) {
     if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
     o.decode_iu4 = load_profile.decode_iu4;
     o.decode_q6 = load_profile.decode_q6;
+    o.moe_route_bf16 = load_profile.moe_route_bf16;
     strix::profile::apply(profile);  // environment levers the profile sets (pf_mha), before any forward reads them
     std::cout << profile.describe() << "regime " << hp::device_name(regime.device) << " / " << hp::topology_name(regime.topology)
               << " / prompt " << regime.prompt_tokens << "\n" << std::flush;

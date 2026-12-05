@@ -3267,8 +3267,9 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     auto rows = p.rows;
     rows.route_bf16 = config.prefill_moe_route_bf16;
     rows.route_i8 = rows.route_bf16 && strix::moe_route_i8_enabled();
-    if (rows.route_bf16 && (!config.prefill_f16wmma || gsq || prefill_merge_commit(gsq)!=1U))
-        throw std::invalid_argument("MoE route BF16 requires fast DA16 prefill and MC=1");
+    if (rows.route_bf16 && (!config.prefill_f16wmma || gsq || prefill_merge_commit(gsq)!=1U ||
+        (p.down_type != 7U && p.down_type != 8U)))
+        throw std::invalid_argument("MoE route BF16 requires the Q5_1/Q8_0 DA16 writer and MC=1");
     if (prefill_merge_commit(gsq)) rows.unsafe = prefill_admission_word(stream);
     // RoutePrune (FAST, default off): supported on the DA16 merge+commit tail only (MC 1), whose merge skips pruned slots.
     const bool prune = config.prefill_moe_route_prune.active();
@@ -3318,6 +3319,8 @@ void known_moe_prefill_enqueue(std::uint32_t count, const HipMoeExpertsLauncherC
     // flag run here instead (same accumulation, status and header bits).
     if (prune && (moe_q4k_a8::known_rows::prefill_fused_merge() || !moe_q4k_a8::known_rows::prefill_certificate_produced()))
         throw std::invalid_argument("MoE route prune: this call did not take the certified merge+commit tail");
+    if (rows.route_bf16 && !moe_q4k_a8::known_rows::prefill_certificate_produced())
+        throw std::invalid_argument("MoE route BF16 requires the certified merge+commit tail");
     if (moe_q4k_a8::known_rows::prefill_fused_merge()) {
         // The fused tail writes PrefillRows::clear; the commit reads the accumulation view: they must be the same rows.
         if (reinterpret_cast<std::uintptr_t>(p.rows.clear.base) != reinterpret_cast<std::uintptr_t>(p.device.accumulation.base) ||

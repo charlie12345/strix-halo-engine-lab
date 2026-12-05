@@ -2090,6 +2090,18 @@ inline bool moe_da16_writer_supported(const ModelContract& model, const ModelMan
     }
     return geometry && formats;
 }
+inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::string& error) {
+    o.moe_decode_dot2 = false;
+    const auto* dot2 = o.product_profile.find("moe_decode_dot2");
+    if (!dot2 || dot2->value != "1" || !(profile::applied(dot2->status) ||
+        dot2->status == profile::Status::explicit_env || dot2->status == profile::Status::explicit_cli)) return;
+    const auto tier = o.product_profile.profile;
+    o.moe_decode_dot2 = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
+        gfx1151 && o.moe_wave_rows && !o.mtp.enabled && (!o.http_serve || pinned_http_single_route(o)) &&
+        !o.http_batch && o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U && !paired;
+    if (!o.moe_decode_dot2)
+        error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
+}
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -2188,6 +2200,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         result.environment[std::string(profile::turbo::kCacheNamespaceEnv)] = o.product_profile.cache_namespace();
         break;
     }
+    resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -2604,6 +2617,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << "\",\"prefill_profile\":\"" << numerical_profile_name(numerical_profile_pair(o).prefill) << "\",\"numerical_profile_pair_identity\":" << numerical_profile_pair_identity(numerical_profile_pair(o))
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
+        << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             serve::Json(moe_prefill_storage_name(o.prefill_moe_route_bf16)).dump() : "null")

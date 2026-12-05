@@ -33,6 +33,7 @@ struct Stream {
 };
 constexpr unsigned T = 8192U, Rows = 64U, Guard = 16U;
 constexpr std::uint32_t Poison = 0x7fa12345U;
+constexpr double WmmaRelativeL2SquaredLimit = 0.0001;
 using Views = QsaRowsInputViews<Rows>;
 // Distinct payloads, signed zeros, both subnormal signs, normals and overflow operands.
 constexpr std::array<std::uint16_t, 16> special{
@@ -120,8 +121,11 @@ void operand_diagnostics(const std::vector<std::uint16_t>& operands, const std::
         double fp64_panel = 0.0;
         for (unsigned f = 0U; f < 16U; ++f)
             fp64_panel += oracle_bf16(operands[k + f]) * oracle_bf16(operands[width + k + f]);
-        panel_mismatches += static_cast<unsigned>(static_cast<double>(panel) != fp64_panel);
-        if (panel != 0.0F || outer != previous || feedback != previous_feedback || static_cast<double>(panel) != fp64_panel)
+        // For one panel the relative-L2 bound reduces to squared relative error.
+        const double delta = static_cast<double>(panel) - fp64_panel;
+        const bool panel_ok = delta * delta <= WmmaRelativeL2SquaredLimit * fp64_panel * fp64_panel;
+        panel_mismatches += static_cast<unsigned>(!panel_ok);
+        if (panel != 0.0F || outer != previous || feedback != previous_feedback || !panel_ok)
             std::cerr << "INDEX_OPERAND_STEP k=" << k << " panel=" << panel << " fp64_panel=" << fp64_panel
                 << " fp32_outer=" << outer << " native_feedback=" << feedback << '\n';
         previous = outer; previous_feedback = feedback;
@@ -531,7 +535,7 @@ void run(unsigned kind, unsigned repetitions, hipStream_t stream) {
         }
         error.print(kind, std::to_string(o));
         if (kind == 0U || kind == 3U)
-            require(error.norm > 0.0 && error.sq <= 0.0001 * error.norm,
+            require(error.norm > 0.0 && error.sq <= WmmaRelativeL2SquaredLimit * error.norm,
                 "WMMA FP64 relative-L2 exceeds 1% arithmetic sanity bound");
     }
     totals[0].print(kind, "q"); totals[1].print(kind, "k");

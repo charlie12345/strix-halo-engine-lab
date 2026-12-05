@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
+#include <type_traits>
 
 namespace strix::exec { struct StepBlock; }
 
@@ -218,12 +219,19 @@ struct RouteAfterProjection {
     __device__ unsigned row(unsigned wave) const { return first + wave; }
 };
 
-template <unsigned Bucket, bool Grouped, class Policy, class Math, class Traits>
+// After: a grouped-launch hook (e.g. device_grouped::SparsePlanAfterRoute): before() runs in every CTA ahead of the
+// projection, after() in the last-arrival CTA once the selection has stored. NoRouteAfter = the incumbent launch.
+struct NoRouteAfter {};
+
+template <unsigned Bucket, bool Grouped, class Policy, class Math, class Traits, class After = NoRouteAfter>
 __global__ __launch_bounds__(128) void bf16_route_topk_hip(
     core::dense_linear::View view, const float* input, float* logits, const float* bias,
-    std::uint32_t* ids, float* weights, unsigned* status, unsigned* arrivals, unsigned rows) {
+    std::uint32_t* ids, float* weights, unsigned* status, unsigned* arrivals, unsigned rows, After after = {}) {
     namespace dense = core::dense_linear;
     constexpr auto format = core::weight_decode::Format::bf16;
+    constexpr bool hooked = !std::is_same_v<After, NoRouteAfter>;
+    static_assert(Grouped || !hooked, "bf16_route_topk_hip: the After hook needs the grouped arrival");
+    if constexpr (hooked) after.before();
     // Give each wave one output. This keeps fewer FP32 row accumulators
     // and weight fragments live in the fused projection/selection kernel.
     dense::body<Bucket, 1U, format, dense::Epilogue::store_tight_rows>(
@@ -246,13 +254,14 @@ __global__ __launch_bounds__(128) void bf16_route_topk_hip(
         for (unsigned first = 0U; first < rows; first += RouteAfterProjection::kWaves)
             route_wave_body<Policy::value, Math, Traits, RouteAfterProjection>(
                 logits, bias, ids, weights, status, rows, {first});
+        if constexpr (hooked) after.after();
     }
 }
 
 }  // namespace detail
 
 inline bool hip_bf16_route_topk_enabled() {
-    static const bool enabled = ::strix::env_flag_default_off("STRIX_HIP_MOE_ROUTE_TOPK");
+    static const bool enabled = ::strix::env_flag_default_on("STRIX_HIP_MOE_ROUTE_TOPK");
     return enabled;
 }
 
@@ -280,15 +289,18 @@ std::optional<hipError_t> try_enqueue_bf16_route_topk(
     return hipGetLastError();
 }
 
-// Same BF16 dense body and checked selector as the separate launches. The
-// caller supplies a zeroed visit word for arrivals, distinct from router status.
-// The subsequent CSR sets the visit word to its final failure verdict.
-template <class Policy, class Math, class Traits>
-std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
+// Grid of the grouped router/top-k launch (one output per wave, four waves per CTA).
+template <class Policy>
+constexpr unsigned grouped_route_topk_blocks() {
+    return (Policy::value.experts - 1U) / detail::RouteAfterProjection::kWaves + 1U;
+}
+inline constexpr unsigned kGroupedRouteTopkThreads = detail::RouteAfterProjection::kWaves * 32U;
+
+// Host admission of try_enqueue_grouped_bf16_route_topk (no launch).
+inline bool grouped_bf16_route_topk_admits(
     grouped_microscaled::Schedule schedule, unsigned rows, unsigned width, const float* input,
-    const std::uint16_t* router, float* logits, const float* bias, std::uint32_t* ids, float* weights,
-    unsigned* status, unsigned* arrivals, hipStream_t stream, bool tight_router) {
-    static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
+    const std::uint16_t* router, const float* logits, const float* bias, const std::uint32_t* ids,
+    const float* weights, const unsigned* status, const unsigned* arrivals, bool tight_router) {
     static const bool enabled = envcfg::flag("STRIX_HIP_MOE_SPARSE_ROUTE_TOPK", false, EnvFlagMatch::exact);
     const bool fused = schedule == grouped_microscaled::Schedule::short_wmma || enabled;
     if (!fused || !tight_router || !grouped_microscaled::is_sparse_decode(schedule) ||
@@ -296,18 +308,31 @@ std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
         !input || !router || reinterpret_cast<std::uintptr_t>(input) % 16U != 0U ||
         reinterpret_cast<std::uintptr_t>(router) % 16U != 0U || !logits || !bias || !ids || !weights ||
         !status || !arrivals || status == arrivals)
-        return std::nullopt;
+        return false;
     namespace arch = hip::arch;
-    if (arch::target_from_name(arch::detail::current_device_caps().arch) != arch::Target::Gfx1151)
+    return arch::target_from_name(arch::detail::current_device_caps().arch) == arch::Target::Gfx1151;
+}
+
+// Same BF16 dense body and checked selector as the separate launches. The
+// caller supplies a zeroed visit word for arrivals, distinct from router status.
+// The subsequent CSR sets the visit word to its final failure verdict.
+template <class Policy, class Math, class Traits, class After = detail::NoRouteAfter>
+std::optional<hipError_t> try_enqueue_grouped_bf16_route_topk(
+    grouped_microscaled::Schedule schedule, unsigned rows, unsigned width, const float* input,
+    const std::uint16_t* router, float* logits, const float* bias, std::uint32_t* ids, float* weights,
+    unsigned* status, unsigned* arrivals, hipStream_t stream, bool tight_router, const After& after = {}) {
+    static_assert(moe::validate(Policy::value) == nullptr && Traits::checked_status);
+    if (!grouped_bf16_route_topk_admits(schedule, rows, width, input, router, logits, bias, ids, weights, status,
+                                        arrivals, tight_router))
         return std::nullopt;
     constexpr unsigned experts = Policy::value.experts;
     constexpr unsigned waves = detail::RouteAfterProjection::kWaves;
     const core::dense_linear::View view{reinterpret_cast<const std::uint8_t*>(router), width, experts,
                                         std::size_t{width} * sizeof(*router)};
     const auto launch = [&]<unsigned Bucket>() {
-        hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits>),
-                           dim3((experts - 1U) / waves + 1U), dim3(waves * 32U), 0, stream,
-                           view, input, logits, bias, ids, weights, status, arrivals, rows);
+        hipLaunchKernelGGL((detail::bf16_route_topk_hip<Bucket, true, Policy, Math, Traits, After>),
+                           dim3(grouped_route_topk_blocks<Policy>()), dim3(waves * 32U), 0, stream,
+                           view, input, logits, bias, ids, weights, status, arrivals, rows, after);
         return hipGetLastError();
     };
     if (rows == 1U) return launch.template operator()<1U>();

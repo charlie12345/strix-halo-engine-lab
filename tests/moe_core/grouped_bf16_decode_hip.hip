@@ -230,8 +230,88 @@ struct Fixture {
                         std::memcmp(ref_logits.data(), actual_logits.data(), ref_logits.size() * sizeof(float)) == 0,
                         "fused router logits, picks, weights or status", n, 0U);
             }
+            check_route_plan(n, router.data());
         }
         std::puts("fused router PASS");
+    }
+
+    // The sparse plan as the router/top-k epilogue (SparsePlanAfterRoute) == fused router + materialize_sparse: every
+    // CSR table, descriptor, the token image, the nan word, the verdict and the router outputs, byte for byte.
+    void check_route_plan(unsigned n, const std::uint16_t* router) const {
+        using Traits = moe::RouteWaveTraits<true, true>;
+        const auto schedule = gm::register_wmma::short_wmma_enabled() ? gm::Schedule::short_wmma
+                                                                     : gm::Schedule::sparse_decode;
+        csr::Args args{
+            ids.data(), route_weights.data(), status.data(), n, Shape::top_k, Shape::experts,
+            gm::kSparseDecodeRows, matrices.data(),
+            {offsets.data(), touched.data(), experts.data(), begins.data(), rows.data(), slots.data()},
+            {weights.data(), combine.data(), gate_up.data(), down.data(), count.data(), failure.data(), kTiles},
+            {bf16.data(), fp32.data(), Shape::hidden, Shape::intermediate}};
+        args.sparse_token_input = input.data();
+        args.sparse_nan_seen = nan_seen.data();
+        if (!csr::fits_sparse_decode(args)) return;
+        struct Snapshot {
+            std::vector<unsigned> u;
+            std::vector<std::uint16_t> image;
+            std::vector<csr::TileRows> tiles;
+            std::vector<float> f;
+        };
+        const auto assignments = std::size_t{n} * Shape::top_k;
+        const auto run = [&](bool epilogue) {
+            for (const auto* d : {&offsets, &touched, &experts, &begins, &rows, &slots, &combine, &count, &nan_seen})
+                d->poison();
+            ids.poison();
+            status.poison();
+            weights.poison();
+            route_weights.poison();
+            gate_up.poison();
+            down.poison();
+            bf16.poison();
+            check(hipMemset(failure.data(), 0, sizeof(unsigned)), "clear router arrival");
+            if (epilogue) {
+                using After = csr::SparsePlanAfterRoute<Shape::experts, Shape::top_k>;
+                const auto after = After::bind(args, failure.data(), strix::moe_core::grouped_route_topk_blocks<Route>(),
+                                               strix::moe_core::kGroupedRouteTopkThreads);
+                require(after.has_value(), "route plan epilogue admission", n, 0U);
+                const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits, After>(
+                    schedule, n, Shape::hidden, input.data(), router, logits.data(), bias.data(), ids.data(),
+                    route_weights.data(), status.data(), failure.data(), nullptr, true, *after);
+                require(fused.has_value(), "route plan launch admitted", n, 0U);
+                check(*fused, "route plan launch");
+            } else {
+                const auto fused = strix::moe_core::try_enqueue_grouped_bf16_route_topk<Route, Math, Traits>(
+                    schedule, n, Shape::hidden, input.data(), router, logits.data(), bias.data(), ids.data(),
+                    route_weights.data(), status.data(), failure.data(), nullptr, true);
+                require(fused.has_value(), "router launch admitted", n, 0U);
+                check(*fused, "router launch");
+                check(csr::enqueue_sparse<Shape::experts, Shape::top_k>(args, nullptr), "sparse CSR");
+            }
+            check(hipDeviceSynchronize(), "route plan sync");
+            Snapshot shot;
+            for (const auto* d : {&offsets, &touched, &experts, &begins, &rows, &slots, &combine, &count, &nan_seen,
+                                  &failure, &ids, &status}) {
+                const auto v = d->download(d->span().size());
+                shot.u.insert(shot.u.end(), v.begin(), v.end());
+            }
+            shot.image = bf16.download(std::size_t{n} * Shape::hidden);
+            for (const auto* d : {&gate_up, &down}) {
+                const auto v = d->download(d->span().size());
+                shot.tiles.insert(shot.tiles.end(), v.begin(), v.end());
+            }
+            for (const auto* d : {&weights, &route_weights}) {
+                const auto v = d->download(assignments);
+                shot.f.insert(shot.f.end(), v.begin(), v.end());
+            }
+            return shot;
+        };
+        const auto ref = run(false);
+        for (unsigned rep = 0U; rep < 3U; ++rep) {
+            const auto got = run(true);
+            require(ref.u == got.u && ref.image == got.image &&
+                        std::memcmp(ref.tiles.data(), got.tiles.data(), ref.tiles.size() * sizeof(csr::TileRows)) == 0 &&
+                        std::memcmp(ref.f.data(), got.f.data(), ref.f.size() * sizeof(float)) == 0,
+                    "route plan epilogue != router + materialize_sparse", n, rep);
+        }
     }
 
     template<packed::MatrixFormat Format>

@@ -1679,18 +1679,30 @@ inline typename Backend::Status enqueue_resident(
                      gate.rows, gate.outputs, gate.stages ? gate.stages : grouped_w4a4::decode_tile_stages(gate.rows),
                      down.rows, down.outputs, down.stages ? down.stages : grouped_w4a4::decode_tile_stages(down.rows));
     }
-    auto status = select(logits, bias, route, rows, stream);
-    if (status != Backend::success) return status_at("expert routing", status);
-    status = [&] {
+    // A route hook that can run the sparse plan as its own epilogue (select.sparse_plan, HIP) replaces the
+    // selection + materialize_sparse pair by one launch with the same stores; otherwise the two stages below.
+    std::optional<typename Backend::Status> routed_plan;
 #if defined(__HIPCC__)
-        if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
-            if (sparse_plan)
-                return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);
-        }
+    if constexpr (requires { select.sparse_plan(args, stream); }) {
+        if (sparse_plan) routed_plan = select.sparse_plan(args, stream);
+    }
 #endif
-        return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
-    }();
-    if (status != Backend::success) return status_at("CSR materialization", status);
+    if (routed_plan) {
+        if (*routed_plan != Backend::success) return status_at("expert routing + CSR materialization", *routed_plan);
+    } else {
+        auto status = select(logits, bias, route, rows, stream);
+        if (status != Backend::success) return status_at("expert routing", status);
+        status = [&] {
+#if defined(__HIPCC__)
+            if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
+                if (sparse_plan)
+                    return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);
+            }
+#endif
+            return Backend::template materialize<Config::experts, Config::top_k>(args, route.scratch, stream);
+        }();
+        if (status != Backend::success) return status_at("CSR materialization", status);
+    }
     if constexpr (!std::is_same_v<ProjectionOverride, std::nullptr_t>)
         if (projection_override) {
             if (workspace.calibration) return Backend::invalid_value;

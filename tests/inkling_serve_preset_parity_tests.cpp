@@ -422,8 +422,7 @@ int main() {
                 }
             }
         check(startup == 6U, "every preset claim started");
-        std::cout << "inkling serve preset startup: " << startup << " claims admitted
-";
+        std::cout << "inkling serve preset startup: " << startup << " claims admitted\n";
     }
     std::cout << "inkling serve preset parity: " << cases << " cases, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

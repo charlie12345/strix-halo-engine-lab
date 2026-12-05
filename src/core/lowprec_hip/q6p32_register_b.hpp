@@ -37,20 +37,25 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices: a function of the shape only. The most slices (<= kMaxSlices = 6) that divide the K64 stages
-// and leave each slice >= 4 stages (two prefetched stages plus work): K2304 (36 stages) -> 6, K3072 (48) -> 6.
-// Eight slices at K3072 measured slower (wo R1 kernel min 28 us vs 25 at 4-6; quiet turn w6portQ 12-05).
-inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U;
-[[nodiscard]] constexpr unsigned logical_slices(unsigned inputs) noexcept {
-    const unsigned stages = inputs / kStageK;
+// Logical K slices of one tensor: a function of its shape (and of the device's CTA capacity) only, so a row's bits never
+// depend on the live height. The CU count is an input: bits are stable per device, not across devices with a
+// different CU count (TURBO lever; do not compare W6 register-B receipts across such devices as bit-identical).
+// The most slices (<= kMaxSlices) that divide the K64 stages, leave each slice >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices within one resident round of CTAs:
+// with the ISA receipt (VGPR 105 for the split instantiations -> 13 waves per SIMD, 2 SIMDs per CU, 4 waves per CTA)
+// a CU holds kResidentCtasPerCu = 6 split CTAs; a grid past CUs x 6 runs a second, mostly empty round.
+// Examples on 40 CUs (240 resident CTAs): kv 1024 x 2304 (16 tiles) -> 6; q 3072 x 2304 (48 tiles) -> 4 (6 would be
+// 288 CTAs); wo 2304 x 3072 (36 tiles, 48 stages) -> 6 (216 CTAs).
+inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kResidentCtasPerCu = 6U;
+[[nodiscard]] constexpr unsigned tensor_slices(unsigned outputs, unsigned inputs, unsigned compute_units) noexcept {
+    const unsigned stages = inputs / kStageK, tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
     for (unsigned slices = kMaxSlices; slices > 1U; --slices)
-        if (stages % slices == 0U && stages / slices >= kMinSliceStages) return slices;
+        if (stages % slices == 0U && stages / slices >= kMinSliceStages &&
+            std::size_t{tiles} * slices <= std::size_t{compute_units} * kResidentCtasPerCu)
+            return slices;
     return 1U;
 }
-// Physical slices (CTAs along K) of one launch: only split-height launches (rows <= 16) spread K over CTAs.
-[[nodiscard]] constexpr unsigned slices_for(unsigned rows, unsigned inputs) noexcept {
-    return rows > kSplitRows ? 1U : logical_slices(inputs);
-}
+static_assert(tensor_slices(1024U, 2304U, 40U) == 6U && tensor_slices(3072U, 2304U, 40U) == 4U &&
+              tensor_slices(2304U, 3072U, 40U) == 6U);
 
 struct Sink {
     float* data;
@@ -76,6 +81,7 @@ struct Job {
     const std::uint8_t* tiled;  // resident tiled Q6P32 image
     Sink sink;
     unsigned first_cta;         // first CTA of this job in the launch grid
+    unsigned slices;            // logical K slices of this tensor (tensor_slices)
     float* partials;            // [slice][rows][64 x launch CTAs], split launches only
     // One per 64-column tile; zero between launches (the last arriver resets it). Launches of one image must be
     // stream-ordered (one resident stream per image, as every resident projection here): two launches of the same
@@ -140,11 +146,11 @@ __device__ __forceinline__ uint4 stage_words(const float* row) {
 }
 
 // All jobs read the same activation rows; grid x = concatenated 64-column CTAs of the jobs, z = physical slices.
-template <class Activation, unsigned RowTile, unsigned Slices>
+template <class Activation, unsigned RowTile, bool Split>
 __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__ x, Batch batch, unsigned rows,
                                                  unsigned inputs) {
     constexpr unsigned kFragments = RowTile / 16U, kPitch = kStageK + 8U;
-    static_assert(Slices == 1U || RowTile == kSplitRows);
+    static_assert(!Split || RowTile == kSplitRows);
     __shared__ std::uint16_t xs[RowTile][kPitch];
     __shared__ unsigned last_arriver;
     unsigned index = 0U;
@@ -156,9 +162,10 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
     // Columns past the matrix read its last column (never stored); the tiled image covers whole 16-column panels.
     const unsigned source_column = column < job.sink.columns ? column : job.sink.columns - 1U;
     const unsigned row0 = blockIdx.y * RowTile;
-    const unsigned stages = inputs / kStageK, per_logical = stages / logical_slices(inputs);
-    const unsigned per_slice = stages / Slices;
-    const unsigned first = blockIdx.z * per_slice, last = first + per_slice;
+    const unsigned stages = inputs / kStageK, per_logical = stages / job.slices;
+    // Split: z = logical slice (jobs with fewer slices than the grid's z extent leave the extra CTAs at once).
+    if (Split && blockIdx.z >= job.slices) return;
+    const unsigned first = Split ? blockIdx.z * per_logical : 0U, last = Split ? first + per_logical : stages;
     const unsigned pitch = gridDim.x * kCtaColumns;  // partial row pitch (split launches)
     const unsigned slot = blockIdx.x * kCtaColumns + 16U * wave + c;
 
@@ -230,7 +237,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             __syncthreads();
         }
         // End of a logical slice inside this CTA: fold it in ascending slice order (the split path's order).
-        if constexpr (Slices == 1U) {
+        if constexpr (!Split) {
             const bool lead = slice_end == per_logical;
 #pragma unroll
             for (unsigned f = 0U; f < kFragments; ++f) {
@@ -241,7 +248,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
         }
     }
     // acc[f][j] -> row row0 + 16 f + 2 j + half, this lane's column.
-    if constexpr (Slices == 1U) {
+    if constexpr (!Split) {
 #pragma unroll
         for (unsigned f = 0U; f < kFragments; ++f)
 #pragma unroll
@@ -260,7 +267,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
         __syncthreads();
         if (tid == 0U) {
             const unsigned seen = atomicAdd(&job.tickets[tile], 1U);
-            last_arriver = seen == Slices - 1U ? 1U : 0U;
+            last_arriver = seen == job.slices - 1U ? 1U : 0U;
             if (last_arriver != 0U) job.tickets[tile] = 0U;
         }
         __syncthreads();
@@ -272,8 +279,7 @@ __global__ __launch_bounds__(128, 6) void project(const Activation* __restrict__
             if (row >= rows) continue;
             const float* cell = job.partials + std::size_t{row} * pitch + slot;
             float sum = __builtin_nontemporal_load(cell);
-#pragma unroll
-            for (unsigned s = 1U; s < Slices; ++s)
+            for (unsigned s = 1U; s < job.slices; ++s)
                 sum += __builtin_nontemporal_load(cell + std::size_t{s} * rows * pitch);
             job.sink.store(row, column, sum);
         }
@@ -291,7 +297,12 @@ public:
                                                        gpu::Stream stream) {
         if (!tiled || outputs == 0U || inputs == 0U || inputs % kStageK != 0U) return {};
         const unsigned tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
-        auto binding = std::unique_ptr<Binding>(new Binding(tiled, outputs, inputs, tiles));
+        int device = 0, units = 0;
+        if (hipGetDevice(&device) != hipSuccess ||
+            hipDeviceGetAttribute(&units, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess || units <= 0)
+            return {};
+        auto binding = std::unique_ptr<Binding>(new Binding(tiled, outputs, inputs, tiles,
+            tensor_slices(outputs, inputs, static_cast<unsigned>(units))));
         const std::vector<unsigned> zero(tiles, 0U);
         gpu::copy(binding->tickets_.data(), zero.data(), zero.size() * sizeof(unsigned), gpu::host_to_device, stream);
         gpu::synchronize(stream);
@@ -299,11 +310,19 @@ public:
     }
 
     [[nodiscard]] unsigned inputs() const noexcept { return inputs_; }
+    [[nodiscard]] unsigned slices() const noexcept { return slices_; }
+
+    // Grid z extent of a launch: the most slices of its tensors at split heights, 1 above them.
+    [[nodiscard]] static unsigned launch_slices(std::span<const Binding* const> bindings, unsigned rows) noexcept {
+        unsigned slices = 1U;
+        if (rows <= kSplitRows)
+            for (const auto* binding : bindings) slices = std::max(slices, binding->slices_);
+        return slices;
+    }
 
     // Split scratch of one launch over `bindings` at `rows` (pitch = all CTAs of the launch).
     [[nodiscard]] static std::size_t partial_floats(std::span<const Binding* const> bindings, unsigned rows) noexcept {
-        if (bindings.empty()) return 0U;
-        const unsigned slices = slices_for(rows, bindings.front()->inputs_);
+        const unsigned slices = launch_slices(bindings, rows);
         if (slices == 1U) return 0U;
         unsigned tiles = 0U;
         for (const auto* binding : bindings) tiles += binding->tiles_;
@@ -335,37 +354,29 @@ public:
             const auto& binding = *bindings[i];
             if (binding.inputs_ != inputs) return hipErrorInvalidValue;
             batch.jobs[i] = {binding.tiled_, {outputs[i], pitches[i], binding.outputs_, epilogue, softcap}, ctas,
-                             partials, binding.tickets_.data()};
+                             binding.slices_, partials, binding.tickets_.data()};
             ctas += binding.tiles_;
         }
         batch.count = static_cast<unsigned>(bindings.size());
-        const auto run = [&]<unsigned RowTile, unsigned Slices>() {
-            const dim3 grid(ctas, (rows + RowTile - 1U) / RowTile, Slices);
-            hipLaunchKernelGGL((kernel::project<Activation, RowTile, Slices>), grid, dim3(128), 0, stream, x, batch,
+        const unsigned slices = launch_slices(bindings, rows);
+        const auto run = [&]<unsigned RowTile, bool Split>() {
+            const dim3 grid(ctas, (rows + RowTile - 1U) / RowTile, Split ? slices : 1U);
+            hipLaunchKernelGGL((kernel::project<Activation, RowTile, Split>), grid, dim3(128), 0, stream, x, batch,
                                rows, inputs);
             return hipGetLastError();
         };
-        const unsigned s = slices_for(rows, inputs);
-        switch (s) {
-            case 6U: return run.template operator()<kSplitRows, 6U>();
-            case 5U: return run.template operator()<kSplitRows, 5U>();
-            case 4U: return run.template operator()<kSplitRows, 4U>();
-            case 3U: return run.template operator()<kSplitRows, 3U>();
-            case 2U: return run.template operator()<kSplitRows, 2U>();
-            default: break;
-        }
-        static_assert(kMaxSlices == 6U, "one split instantiation per slice count");
-        if (rows <= 16U) return run.template operator()<16U, 1U>();
-        if (rows <= 32U || rows > 48U) return run.template operator()<32U, 1U>();
-        return run.template operator()<48U, 1U>();
+        if (slices > 1U) return run.template operator()<kSplitRows, true>();
+        if (rows <= 16U) return run.template operator()<16U, false>();
+        if (rows <= 32U || rows > 48U) return run.template operator()<32U, false>();
+        return run.template operator()<48U, false>();
     }
 
 private:
-    Binding(const std::uint8_t* tiled, unsigned outputs, unsigned inputs, unsigned tiles)
-        : tiled_(tiled), outputs_(outputs), inputs_(inputs), tiles_(tiles), tickets_(tiles) {}
+    Binding(const std::uint8_t* tiled, unsigned outputs, unsigned inputs, unsigned tiles, unsigned slices)
+        : tiled_(tiled), outputs_(outputs), inputs_(inputs), tiles_(tiles), slices_(slices), tickets_(tiles) {}
 
     const std::uint8_t* tiled_;
-    unsigned outputs_, inputs_, tiles_;
+    unsigned outputs_, inputs_, tiles_, slices_;
     gpu::Buffer<unsigned> tickets_;
 };
 

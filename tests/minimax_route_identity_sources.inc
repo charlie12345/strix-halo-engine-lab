@@ -115,7 +115,7 @@
 {"include/strix/spec/lane/draft_width.hpp", 0xba3e41fef31164d5ULL},
 {"include/strix/spec/lane/lane_speculation.hpp", 0xe795686f1c80c227ULL},
 {"include/strix/spec/lane/propose_round.hpp", 0xf4db5d16ac994c9dULL},
-{"include/strix/spec/lane/round_depth.hpp", 0x614e463a189115cbULL},
+{"include/strix/spec/lane/round_depth.hpp", 0x744cb2d6ab07c164ULL},
 {"include/strix/spec/lookup/consensus_copy.hpp", 0x291d8a5b42c5d8bdULL},
 {"include/strix/spec/lookup/context_proposer.hpp", 0x048906db4e0be708ULL},
 {"include/strix/spec/lookup/index.hpp", 0xc2f7f4f5882304a6ULL},

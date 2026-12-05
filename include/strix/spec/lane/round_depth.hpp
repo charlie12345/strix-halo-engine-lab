@@ -161,9 +161,15 @@ public:
         if (plain_ms_ == 0.0) return best;
         // Use the cheapest full-width geometry as a price for trying more
         // work at the same width. Partial-width grants need their own quote.
+        // A full-width shape without its own quote (a depth between the
+        // quoted ones, or a prefix trimmed by lane acceptance) is priced at
+        // the cheapest quoted full-width shape that covers it: no shallower,
+        // no fewer rows. Its round then records its own quote. Partial-width
+        // shapes still need their own quote or a probe.
         const auto first_layer = drafts_.find({1U, width, width});
         for (const auto& candidate : candidates) {
-            const auto price = drafts_.find(candidate.shape);
+            auto price = drafts_.find(candidate.shape);
+            if (price == drafts_.end() && candidate.shape.draft_lanes == width) price = covering_quote(candidate.shape);
             if (price == drafts_.end()) {
                 if (!probe) continue;
                 const double trial_ms = first_layer != drafts_.end() && candidate.shape.draft_lanes == width
@@ -208,6 +214,17 @@ private:
     };
     static void update(double& estimate, double sample) {
         estimate += (estimate > 0.0 ? 0.25 : 1.0) * (sample - estimate);
+    }
+    [[nodiscard]] std::map<Shape, Price>::const_iterator covering_quote(const Shape& shape) const {
+        auto best = drafts_.end();
+        for (auto it = drafts_.begin(); it != drafts_.end(); ++it) {
+            const auto& quoted = it->first;
+            if (quoted.draft_lanes != shape.draft_lanes || quoted.depth < shape.depth ||
+                quoted.draft_rows < shape.draft_rows || !(it->second.ms > 0.0))
+                continue;
+            if (best == drafts_.end() || it->second.ms < best->second.ms) best = it;
+        }
+        return best;
     }
     double plain_ms_ = 0.0;
     std::map<Shape, Price> drafts_;

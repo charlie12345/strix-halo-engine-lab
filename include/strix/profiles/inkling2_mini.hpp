@@ -350,6 +350,9 @@ inline constexpr std::string_view kMiniPromptBatch = "inkling2-mini-prompt-batch
 inline constexpr std::string_view kMiniRoutePrune = "inkling2-mini-route-prune@1";
 // HIP fused router/top-k with the K-split projection (moe_core::RouteProjection::cta_per_expert): another FP32 summation
 // order of the router logits, so expert picks may change. Explicit FAST/TURBO opt-in until its gate v2 receipt.
+// Scope: the grouped fused router of decode / verify visits (rows <= kSparseDecodeRows, tight BF16 router, gfx1151);
+// a visit that does not admit the fused router (prompt chunks, STRIX_HIP_MOE_ROUTE_PLAN=0 with the separate
+// projection) keeps the wave-per-expert logits, so the identity names the decode router only.
 inline constexpr std::string_view kMiniRouteKsplit = "moe.route.ksplit-cta@1";
 inline constexpr std::string_view kMiniIntegerPrefillDense = "integer.prefill.dense@1";
 inline constexpr std::string_view kMiniIntegerPrefillMoe = "integer.prefill.moe@1";

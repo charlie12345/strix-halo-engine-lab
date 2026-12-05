@@ -970,6 +970,7 @@ int main(int argc, char** argv) {
             options.generation.sampling, options.generation.sampler_options, mini_resident_sampling_tier(options.tier.profile));
         const bool route_prune = mini_route_prune(options.tier);
         const bool block_scaled_moe_decode = mini_block_scaled_moe_decode(options.tier, kMiniBuildBackend);
+        const bool route_ksplit = mini_route_ksplit(options.tier, kMiniBuildBackend);
         require_mini_route_prune_decode(route_prune, options.generation.packed_decode);
         bool plain_program = false;  // the verifying route's one-row steps on the CUDA step program
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
@@ -1074,7 +1075,7 @@ int main(int argc, char** argv) {
                        controller_one_plane = mini_controller_one_plane(options.tier),
                        projected_bias = mini_attn_projected_bias(options.tier),
                        screened_head = mini_screened_head(options.tier),
-                       route_prune, block_scaled_moe_decode, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
+                       route_prune, block_scaled_moe_decode, route_ksplit, verify_rows = mini_speculation_verify_rows(mini_verify_rows(options.tier), speculating)](
                           const serve::SerialGenerationLoad& load) {
             // The drafter loads only when this request may draft (the shared CLI's resolved mode, or SCL's lookahead
             // branches).
@@ -1127,8 +1128,7 @@ int main(int argc, char** argv) {
                             block_scaled_moe_decode, served_block_verify, expert_width_route,
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
-                                options.cuda_fixed_grouped_bound), options.weights.tier.env,
-                            mini_route_ksplit(options.tier, kMiniBuildBackend));
+                                options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

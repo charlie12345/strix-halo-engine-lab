@@ -938,6 +938,7 @@ inline profile::Resolution resolve_mini_profile(const MiniWeightOptions& options
     static_cast<void>(mini_attn_projected_bias(tier));
     static_cast<void>(mini_screened_head(tier));
     static_cast<void>(mini_verify_rows(tier));
+    static_cast<void>(mini_route_ksplit(tier, "hip"));  // the tier refusal only; the backend decline is configure's
     if (mini_route_prune(tier) && !native_execution)
         throw std::invalid_argument("STRIX_INK_ROUTE_PRUNE=1 requires native Inkling execution");
     mini_defer_vision_recipe(tier);  // image input only: re-admitted and checked by the image opener

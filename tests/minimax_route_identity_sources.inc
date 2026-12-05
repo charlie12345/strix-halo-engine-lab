@@ -356,7 +356,7 @@
 {"src/moe_core/route_serial_plan.hpp", 0x47fef0e04989208dULL},
 {"src/moe_core/route_tap_hip.hpp", 0x04662d82c55a3968ULL},
 {"src/moe_core/route_wave_grid.hpp", 0x7590d6154a257f2bULL},
-{"src/moe_core/route_wave_kernel.hpp", 0x52f017309d616d0fULL},
+{"src/moe_core/route_wave_kernel.hpp", 0x7586e00821030d89ULL},
 {"src/moe_core/route_wave_split.hpp", 0xb1a91fc533a078c5ULL},
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},

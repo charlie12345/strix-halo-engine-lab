@@ -815,6 +815,17 @@ struct WaveRows {
     }
 };
 
+// A tail input given as a callable is produced only when stream_rows calls it: after the wave's first weight loads
+// were issued (deferred paired-down staging, down_combine_ranked). A value is used as is.
+template <class TailInput>
+__device__ __forceinline__ auto resolve_tail_input(TailInput tail_input) {
+    if constexpr (std::is_invocable_v<TailInput>) {
+        return tail_input();
+    } else {
+        return tail_input;
+    }
+}
+
 // The tail chunk at k of row `row` (0 .. Outputs - 1) of the wave's rows.
 template <class Operand, unsigned Columns>
 __device__ __forceinline__ void load_tail_chunk(const WaveRows<Operand, Columns>& row_of, unsigned row, unsigned k,
@@ -860,6 +871,7 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
     if (k < full) load_chunk<Operand>(rows, k, chunk, row_of.stream_weights);
     if (ahead) load_tail_chunk<Operand>(row_of, sub, tail_k, tail);
     if (k + span < full) load_chunk<Operand>(rows, k + span, next, row_of.stream_weights);
+    [[maybe_unused]] const auto tail_values = resolve_tail_input(tail_input);
     while (k < full) {
         if constexpr (Trim && std::is_same_v<Operand, packed::PackedOperand<packed::MatrixFormat::nvfp4>>) {
             decode_chunk<true>(weights, chunk, input, k, out);
@@ -887,7 +899,7 @@ __device__ __forceinline__ void stream_rows(const Operand& weights, const WaveRo
             if constexpr (std::is_same_v<TailInput, std::nullptr_t>) {
                 decode_chunk(weights, tail, input, tail_k, one);
             } else {
-                decode_chunk(weights, tail, tail_input, tail_k, one);
+                decode_chunk(weights, tail, tail_values, tail_k, one);
             }
             acc = one[0];
         }
@@ -1160,6 +1172,9 @@ __device__ __forceinline__ void dot_rows_with(const packed::PackedMatrix& matrix
     } else
 #endif
     {
+#if defined(__HIPCC__)
+        (void)resolve_tail_input(tail_input);  // a deferred staging callable runs (and reaches its barrier) once
+#endif
         gemv::lane_chunks<2U>(width, lane, [&](unsigned k) {
             const float a0 = input_bf16(input[k]);
             const float a1 = input_bf16(input[k + 1U]);
@@ -1490,13 +1505,21 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[m
     const unsigned group = Paired ? paired_down_group(wave) : 0U;
     const unsigned offset = group * DownColumns;
 #if defined(__HIPCC__)
-    DownTailInput<staged_input_chunk(Format)> staged_input{};
-    if constexpr (Paired) {
+    // Deferred staging (TailAhead, gfx1151 ISA of the paired kernel): staging first put the id load, the activation
+    // tail load, the barrier, a reload of the id and the expert descriptor load in series before the first weight load.
+    // With Deferred the wave issues its weight loads first and stages (same LDS words, same barrier, once per wave)
+    // from stream_rows; a wave that loads no weights stages after the slot loop. The decoded values are unchanged.
+    constexpr bool kDeferred = Paired && TailAhead;
+    [[maybe_unused]] bool staged_done = false;
+    const auto stage_now = [&]() {
         const unsigned slot = paired_down_slot(wave);
         const auto* input = args.activation + std::size_t{slot} * args.intermediate;
-        staged_input = stage_down_tail<Format>(input, args.intermediate, slot, group, lane, stage_stride,
-                                               args.ids[slot] < args.experts);
-    }
+        staged_done = true;
+        return stage_down_tail<Format>(input, args.intermediate, slot, group, lane, stage_stride,
+                                       args.ids[slot] < args.experts);
+    };
+    DownTailInput<staged_input_chunk(Format)> staged_input{};
+    if constexpr (Paired && !kDeferred) staged_input = stage_now();
 #endif
     for (unsigned slot = Paired ? paired_down_slot(wave) : wave; slot < TopK; slot += kWarps) {
         if constexpr (Paired) {
@@ -1511,6 +1534,14 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[m
             dot_rows_with<Format, DownColumns, TailAhead, Trim>(
                 args.matrices[expert].down, col + offset, 0U, live - offset, input, args.intermediate, lane, projected,
                 nullptr, staged_input, args.stream_weights);
+        if constexpr (kDeferred) {
+            dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col + offset, 0U,
+                                                                live - offset, input, args.intermediate, lane,
+                                                                projected, nullptr, stage_now, args.stream_weights);
+        } else if constexpr (Paired) {
+            dot_rows_with<Format, DownColumns, TailAhead, Trim>(args.matrices[expert].down, col + offset, 0U, live - offset,
+                                                          input, args.intermediate, lane, projected, nullptr,
+                                                          staged_input, args.stream_weights);
         } else {
             dot_rows_with<Format, DownColumns, TailAhead, Trim>(
                 args.matrices[expert].down, col, 0U, live, input, args.intermediate, lane, projected, nullptr, nullptr,
@@ -1528,6 +1559,12 @@ __device__ __forceinline__ void down_combine_ranked(Args args, Rank rank_of, [[m
             }
         }
     }
+#if defined(__HIPCC__)
+    if constexpr (kDeferred) {
+        static_assert(TopK <= kWarps, "one slot per wave: every wave reaches the staging barrier exactly once");
+        if (!staged_done) (void)stage_now();
+    }
+#endif
     if constexpr (kTail || Paired) {
         const unsigned i = threadIdx.x;
         const bool owner = i < kColumns && i < live;

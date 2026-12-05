@@ -134,6 +134,9 @@ __global__ __launch_bounds__(256) void prepared_gqa_cuda_glue(
     unsigned first_row, bool wide, bool write_cache) {
     using Plan = attn_core::PreparedGqaGluePlan<Shape>;
     static_assert(Shape::kHeadWidth == 128U);
+    // Launched with programmatic stream serialization (launch_pdl): every read of the predecessor's projections,
+    // positions, histories and caches follows this wait; nothing before it touches global memory.
+    (void)pdl_wait();
     __shared__ float reductions[Plan::kThreads];
     __shared__ float warp_squares[8];
     const unsigned lane = threadIdx.x;
@@ -255,9 +258,12 @@ cudaError_t enqueue_prepared_gqa_glue(const attn_core::PreparedGqaGlueArgs& a, u
         const dim3 grid(Plan::kBlocks, count);
         const auto step = lanes ? *lanes : PreparedGqaStepLanes{};
         const auto destination = write_cache ? cache_lanes : PreparedGqaCacheLanes{};
+        cudaError_t submitted = cudaSuccess;
         const auto submit = [&]<bool Full, bool Packed>() {
-            prepared_gqa_cuda_glue<Shape, Full, Lanes, Packed><<<grid, 256, 0, stream>>>(
-                a, batch, step, destination, first, wide, write_cache);
+            // Programmatic dependent launch: the prologue's launch overlaps the predecessor's tail; the kernel waits
+            // (griddepcontrol.wait) at entry. Graph capture keeps the programmatic edge.
+            submitted = launch_pdl(prepared_gqa_cuda_glue<Shape, Full, Lanes, Packed, Extent>, grid, dim3(256U), stream,
+                                   a, batch, step, destination, first, wide, write_cache);
         };
         if (a.full) {
             if (packed) submit.template operator()<true, true>();
@@ -266,7 +272,7 @@ cudaError_t enqueue_prepared_gqa_glue(const attn_core::PreparedGqaGlueArgs& a, u
             if (packed) submit.template operator()<false, true>();
             else submit.template operator()<false, false>();
         }
-        return cudaGetLastError();
+        return submitted;
     };
     if (lanes)
         return launch.template operator()<true>(Batch<1U>{}, 0U, rows,

@@ -2024,6 +2024,7 @@ flash_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Flash shape, Prepare
 
 __global__ void merge_prepared_step_lane_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                                state::LaneView lanes, const float* workspace) {
+    (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
     if (!state::lane_writes(lanes, row)) {
         clear_decode_lane(d, images.out, row, 1U);
@@ -2081,6 +2082,7 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
 __global__ void merge_planned_step_tiles(AttentionDims d, PreparedBf16LaneImages images,
                                         state::LaneView lanes, const float* workspace, unsigned partial_rows,
                                         bool one_full_window) {
+    (void)pdl_wait();  // programmatic launch: the split tiles' workspace is read after the wait
     const unsigned row = blockIdx.y, head = blockIdx.x, component = threadIdx.x;
     if (!state::lane_writes(lanes, row)) return; // already cleared by the cache store
     const auto query = std::size_t{row} * d.heads + head;
@@ -2387,9 +2389,9 @@ cudaError_t launch_planned_step_tiles(const AttentionDims& d, const PreparedBf16
         d, shape, images, lanes, tiles, workspace, partial_rows, planning.direct_bf16_output);
     const auto status = cudaGetLastError();
     if (status != cudaSuccess || plan.splits == 1U) return status;
-    merge_planned_step_tiles<<<dim3(d.heads, lanes.lanes.lanes), d.head_dim, 0, stream>>>(
-        d, images, lanes.lanes, workspace, partial_rows, planning.one_full_window);
-    return cudaGetLastError();
+    return launch_pdl(merge_planned_step_tiles, dim3(d.heads, lanes.lanes.lanes), dim3(d.head_dim), stream,
+                      d, images, lanes.lanes, static_cast<const float*>(workspace), partial_rows,
+                      planning.one_full_window);
 }
 
 template <int KeyBlock>
@@ -2527,8 +2529,8 @@ cudaError_t launch_packed_prepared_step_lanes(const AttentionDims& d, const Prep
     flash_prepared_step_lane_tiles<TileRows, true, Packed><<<dim3(d.kv_heads, rows, splits), threads, 0, stream>>>(
         d, shape, images, lanes, workspace);
     if (auto status = cudaGetLastError(); status != cudaSuccess) return status;
-    merge_prepared_step_lane_tiles<<<dim3(d.heads, rows), d.head_dim, 0, stream>>>(d, images, lanes.lanes, workspace);
-    const auto status = cudaGetLastError();
+    const auto status = launch_pdl(merge_prepared_step_lane_tiles, dim3(d.heads, rows), dim3(d.head_dim), stream,
+                                   d, images, lanes.lanes, static_cast<const float*>(workspace));
     static const bool trace = envcfg::flag("STRIX_DECODE_GRAPH_STATS", false);
     if (trace && status == cudaSuccess) {
         static thread_local std::bitset<DecodeLaneTile::rows> seen[2];

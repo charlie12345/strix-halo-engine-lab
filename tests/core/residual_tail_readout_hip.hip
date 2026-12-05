@@ -129,7 +129,7 @@ bool run(const Case& test, std::mt19937& random) {
     };
     // Incumbent: tail launch, then the readout launch.
     const auto incumbent = bind(cur_a, out_a);
-    good = ok(dl::enqueue_tight_row_tail<strix::weight_decode::Format::bf16>(view, d_x, proj_a, AddTail{d_add, cur_a},
+    good = ok(dl::enqueue_tight_row_tail<strix::core::weight_decode::Format::bf16>(view, d_x, proj_a, AddTail{d_add, cur_a},
                                                                              nullptr)) &&
            ok(mix::launch_mix(incumbent, nullptr)) && ok(hipDeviceSynchronize());
     // Fused: one launch.
@@ -141,7 +141,7 @@ bool run(const Case& test, std::mt19937& random) {
     const mix::ReadoutTail<AddTail> tail{AddTail{d_add, cur_b}, fused_args, counter};
     if (test.replays == 0U) {
         for (unsigned r = 0; r < 3U && good; ++r)
-            good = ok(dl::enqueue_tight_row_tail<strix::weight_decode::Format::bf16>(view, d_x, proj_b, tail, nullptr));
+            good = ok(dl::enqueue_tight_row_tail<strix::core::weight_decode::Format::bf16>(view, d_x, proj_b, tail, nullptr));
         good = good && ok(hipDeviceSynchronize());
     } else {
         hipStream_t stream{};
@@ -149,7 +149,7 @@ bool run(const Case& test, std::mt19937& random) {
         hipGraphExec_t exec{};
         good = good && ok(hipStreamCreate(&stream)) &&
                ok(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal)) &&
-               ok(dl::enqueue_tight_row_tail<strix::weight_decode::Format::bf16>(view, d_x, proj_b, tail, stream)) &&
+               ok(dl::enqueue_tight_row_tail<strix::core::weight_decode::Format::bf16>(view, d_x, proj_b, tail, stream)) &&
                ok(hipStreamEndCapture(stream, &graph)) && ok(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         for (unsigned r = 0; r < test.replays && good; ++r) good = ok(hipGraphLaunch(exec, stream));
         good = good && ok(hipStreamSynchronize(stream));

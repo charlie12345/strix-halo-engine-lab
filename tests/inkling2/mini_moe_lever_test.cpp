@@ -990,9 +990,12 @@ struct FakeDecoder {
     int image_calls = 0, screen_builds = 0;
     bool image = false, runs = true, fold = false, folds = true, projected = false, builds = true;
     unsigned verify = 0U, verifies = 2U;  // selected verify rows level; highest level this backend admits (0: declines)
-    bool prune = false, block_scaled_decode = false, expert_turbo = false;
+    bool prune = false, block_scaled_decode = false, expert_turbo = false, refuses_block_scaled = false;
     void set_expert_gemm_turbo(bool turbo) { expert_turbo = turbo; }
-    void enable_block_scaled_moe_decode() { block_scaled_decode = true; }
+    void enable_block_scaled_moe_decode() {
+        if (refuses_block_scaled) throw std::invalid_argument("STRIX_INK_MOE_BLOCK_SCALED_DECODE: no SM120 image");
+        block_scaled_decode = true;
+    }
     void set_route_prune(bool selected) { prune = selected; }
     bool ksplit = false;
     void set_route_ksplit(bool selected) { ksplit = selected; }
@@ -1899,6 +1902,22 @@ void test_block_scaled_moe_decode() {
                     "the TURBO column binds the decoder on the CUDA build only");
             require(decoder.expert_turbo == decoder.block_scaled_decode,
                     "the shared expert GEMM table sees the TURBO tier only where the column binds the image");
+            // A CUDA device or build without the SM120 image: the column default declines (the load continues with
+            // FAST's MoE and the table's FAST tier); an explicit request still refuses.
+            FakeDecoder refusing;
+            refusing.refuses_block_scaled = true;
+            static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
+                false, false, false, false, 0U, false, 0U, false, true, true));
+            require(!refusing.block_scaled_decode && !refusing.expert_turbo,
+                    "the TURBO column default declines on a device without the block-scaled image");
+            bool refused = false;
+            try {
+                static_cast<void>(mini::configure_mini_decoder(refusing, strix::moe_core::grouped_w4a4::Activations::bf16,
+                    false, false, false, false, 0U, false, 0U, false, true, false));
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            require(refused, "an explicit block-scaled request still refuses on a device without the image");
         }
         request.env = [](const char* key) -> const char* {
             return std::string_view(key) == "STRIX_INK_MOE_BLOCK_SCALED_DECODE" ? "1" : nullptr;

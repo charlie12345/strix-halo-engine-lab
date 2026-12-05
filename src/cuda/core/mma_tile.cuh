@@ -1010,8 +1010,9 @@ inline tall::NarrowMode narrow_mode() {
 // Receipt of the real narrow bind (the policy line above prints on the first launch of any shape, prefill included): the
 // first launch the policy takes per resolved form (or the decode body) prints its row bound, routed mean, shape and form
 // once per row regime ("decode" = the form did not fit the device's shared budget and the incumbent body ran). The
-// regimes are a bound of kNarrowRows (one CTA row slice) and a wider bound taken by its routed mean (row slices), so a
-// decode bind at rows<=64 prints even when the same form already bound at startup with rows<=1; per format.
+// regimes are a bound <= kNarrowRows (one CTA row slice) and a wider bound (row slices), so a decode bind at rows<=64
+// prints even when the same form already bound at startup with rows<=1 (a served one-row bind stays the startup line);
+// per format.
 inline void narrow_bind_receipt(const view::Args& args, bool nvfp4, tall::NarrowMode narrow, const ProjectionChoice& choice) {
     if (args.schedule != view::Schedule::automatic ||
         !tall::narrow_takes(narrow, args.max_tile_rows, args.mean_tile_rows))

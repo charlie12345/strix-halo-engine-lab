@@ -748,7 +748,17 @@ MiniDecoderLevers configure_mini_decoder(Decoder& decoder, moe_core::grouped_w4a
     decoder.set_expert_gemm_turbo(block_scaled_moe_decode && expert_gemm_turbo);
     if constexpr (requires { decoder.set_route_ksplit(route_ksplit); }) decoder.set_route_ksplit(route_ksplit);
     else if (route_ksplit) throw std::invalid_argument("STRIX_HIP_MOE_ROUTE_KSPLIT: this decoder has no fused router");
-    if (block_scaled_moe_decode) decoder.enable_block_scaled_moe_decode();
+    if (block_scaled_moe_decode && !expert_gemm_turbo) {
+        decoder.enable_block_scaled_moe_decode();  // explicit request: a refusal refuses the load
+    } else if (block_scaled_moe_decode) {
+        // The TURBO column default (expert_gemm_turbo = the image comes from the column): a device or build without
+        // the SM120 image declines it (the decoder already recorded the strix-decline/v1 line) and keeps FAST's MoE.
+        try {
+            decoder.enable_block_scaled_moe_decode();
+        } catch (const std::invalid_argument&) {
+            decoder.set_expert_gemm_turbo(false);
+        }
+    }
     decoder.set_moe_w4a4(moe_w4a4);
     decoder.set_prompt_fp8_attention(fp8_attention);
     decoder.set_attention_projected_bias(attn_projected_bias);

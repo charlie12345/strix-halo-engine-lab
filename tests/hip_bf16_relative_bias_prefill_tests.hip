@@ -1,6 +1,6 @@
 // TURBO prefill attention port (attn_core/bf16_relative_bias_prefill.hpp) vs the incumbent prefill flash
 // (dense::append_prepared_bf16, Inkling prefill policy) on the same operands: the port is lossy (BF16 Q and P), so the
-// check is a bound, plus failure word 0 and identical KV caches. Exit 77 without a device.
+// check is a bound, plus failure word 0 and identical KV caches; and chunk invariance (bits). Exit 77 without a device.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "attn_core/bf16_relative_bias_prefill.hpp"
@@ -116,6 +116,62 @@ int run_case(unsigned first, unsigned rows, unsigned window, unsigned seed) {
     return ok ? 0 : 1;
 }
 
+// Chunk invariance: the served cohort sends every prompt row to this route whatever the height of its window
+// (inkling2 MiniTurboPrefillRows::prompt), and the scheduler picks the chunking, so a row's bits must not depend on
+// it. One call over all rows against the same rows appended in chunks (including 1..16-row remainders): equal bits.
+int run_chunks(unsigned first, unsigned rows, unsigned window, unsigned seed, std::vector<unsigned> cuts) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> n(0.0F, 1.0F);
+    const unsigned slots = first + rows;
+    std::vector<float> q(std::size_t{rows} * kHeads * kDim), k(std::size_t{rows} * kKvHeads * kDim), v(k.size()),
+        bias(std::size_t{rows} * kHeads * kExtent), sinks(std::size_t{rows} * kHeads);
+    for (auto& x : q) x = n(rng);
+    for (auto& x : k) x = n(rng);
+    for (auto& x : v) x = n(rng);
+    for (auto& x : bias) x = 0.5F * n(rng);
+    for (auto& x : sinks) x = n(rng);
+    std::vector<std::uint16_t> prefix(std::size_t{slots} * kKvHeads * kDim, 0U);
+    for (std::size_t i = 0; i < std::size_t{first} * kKvHeads * kDim; ++i) prefix[i] = static_cast<std::uint16_t>(0x3C00U + ((i * 2654435761U >> 22U) & 0x3FFU));
+    std::vector<std::uint16_t> zero(kDim, 0U);
+    float *dq = upload(q), *dk = upload(k), *dv = upload(v), *db = upload(bias), *ds = upload(sinks);
+    std::uint16_t *ck[2] = {upload(prefix), upload(prefix)}, *cv[2] = {upload(prefix), upload(prefix)}, *dz = upload(zero);
+    float* out[2] = {};
+    unsigned* fail[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        CHECK_HIP(hipMalloc(&out[i], q.size() * sizeof(float)));
+        CHECK_HIP(hipMalloc(&fail[i], sizeof(unsigned)));
+        CHECK_HIP(hipMemset(fail[i], 0, sizeof(unsigned)));
+    }
+    const std::size_t qrow = std::size_t{kHeads} * kDim, krow = std::size_t{kKvHeads} * kDim, brow = std::size_t{kHeads} * kExtent;
+    {
+        const strix::attn_core::PreparedGqaAttentionRows r{dq, dk, dv, db, ds, out[0], first, rows};
+        CHECK_HIP(tp::append_turbo_prefill<Policy>(kKvHeads, window, kExtent, r, {ck[0], cv[0], dz, slots, false},
+                                                   fail[0], nullptr));
+    }
+    cuts.push_back(rows);
+    unsigned begin = 0U;
+    for (const unsigned end : cuts) {
+        const strix::attn_core::PreparedGqaAttentionRows r{dq + begin * qrow, dk + begin * krow, dv + begin * krow,
+            db + begin * brow, ds + std::size_t{begin} * kHeads, out[1] + begin * qrow, first + begin, end - begin};
+        CHECK_HIP(tp::append_turbo_prefill<Policy>(kKvHeads, window, kExtent, r, {ck[1], cv[1], dz, slots, false},
+                                                   fail[1], nullptr));
+        begin = end;
+    }
+    CHECK_HIP(hipDeviceSynchronize());
+    std::vector<float> a(q.size()), b(q.size());
+    unsigned fa = 0, fb = 0;
+    CHECK_HIP(hipMemcpy(a.data(), out[0], a.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(b.data(), out[1], b.size() * 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(&fa, fail[0], 4, hipMemcpyDeviceToHost));
+    CHECK_HIP(hipMemcpy(&fb, fail[1], 4, hipMemcpyDeviceToHost));
+    const bool same = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    const bool ok = fa == 0U && fb == 0U && same;
+    std::printf("TURBO_PREFILL_CHUNKS first=%u rows=%u window=%u pieces=%zu: bits %s fail=%u/%u %s
+", first, rows,
+                window, cuts.size(), same ? "equal" : "DIFF", fa, fb, ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -126,5 +182,8 @@ int main() {
     rc |= run_case(1500U, 257U, 0U, 2U);
     rc |= run_case(1500U, 130U, 1024U, 3U);
     rc |= run_case(37U, 65U, 0U, 4U);
+    rc |= run_chunks(0U, 200U, 0U, 5U, {1U, 17U, 33U, 97U, 113U, 177U});
+    rc |= run_chunks(1500U, 257U, 0U, 6U, {16U, 80U, 81U, 145U, 241U});
+    rc |= run_chunks(1500U, 130U, 1024U, 7U, {5U, 64U, 70U, 128U});
     return rc;
 }

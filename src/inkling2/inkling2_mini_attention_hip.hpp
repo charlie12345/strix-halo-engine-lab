@@ -43,10 +43,21 @@ inline bool mini_hip_prefill_rows(unsigned rows, unsigned splits) {
     return rows > attn_core::dense::kKeySplitMaxRows && splits <= 1U;
 }
 
+// Which rows a caller hands to the TURBO prefill route. by_count: the single-session callers (rows above
+// kKeySplitMaxRows, one split). prompt / generated: the served cohort names the pass kind, so a row takes one
+// arithmetic whatever the height of its window. TURBO is lossy against the incumbent, and a prompt window's height
+// follows the scheduler (chunk budget, sliding-window cuts), so a count rule made a prompt row's bits timing dependent.
+enum class MiniTurboPrefillRows : unsigned char { by_count, prompt, generated };
+
 // TURBO STRIX_HIP_TURBO_PREFILL_ATTN (attn_core/bf16_relative_bias_prefill.hpp): the prefill route runs the ported
-// reference kernel over the bias image.
-inline bool mini_hip_turbo_prefill(unsigned rows, unsigned splits, const std::uint32_t* device_position) {
-    return mini_hip_prefill_rows(rows, splits) && !device_position && attn_core::turbo_prefill::enabled();
+// reference kernel over the bias image. Its row bits do not depend on the window's first row or height (absolute key
+// blocks, per-row masks, fully masked blocks add exact zeros).
+inline bool mini_hip_turbo_prefill(unsigned rows, unsigned splits, const std::uint32_t* device_position,
+                                   MiniTurboPrefillRows kind = MiniTurboPrefillRows::by_count) {
+    if (device_position || !attn_core::turbo_prefill::enabled()) return false;
+    if (kind == MiniTurboPrefillRows::prompt) return rows != 0U;
+    if (kind == MiniTurboPrefillRows::generated) return false;
+    return mini_hip_prefill_rows(rows, splits);
 }
 
 }  // namespace detail
@@ -85,9 +96,10 @@ template <bool ProducersCheckBiasAndSinks = false>
 inline hipError_t enqueue_mini_hip_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache, unsigned* failure,
     hipStream_t stream, std::span<float> workspace = {}, unsigned splits = 1,
-    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
-    if (detail::mini_hip_turbo_prefill(rows.count, splits, device_position))
+    if (detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy,
                                                               ProducersCheckBiasAndSinks>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, kv_written);
@@ -103,9 +115,10 @@ inline hipError_t enqueue_mini_hip_attention(
 inline hipError_t enqueue_mini_hip_paged_attention(
     LayerVisit visit, const MiniHipAttentionRows& rows, const MiniHipAttentionCache& cache,
     MiniVisitKvCache kv, unsigned* failure, hipStream_t stream, std::span<float> workspace, unsigned splits,
-    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {}) {
+    const std::uint32_t* device_position = nullptr, bool kv_written = false, attn::HipDecodeWmma wmma = {},
+    detail::MiniTurboPrefillRows turbo = detail::MiniTurboPrefillRows::by_count) {
     if (!valid_mini_hip_attention_rows(visit, rows)) return hipErrorInvalidValue;
-    if (kv.form == kv::Form::bf16 && detail::mini_hip_turbo_prefill(rows.count, splits, device_position))
+    if (kv.form == kv::Form::bf16 && detail::mini_hip_turbo_prefill(rows.count, splits, device_position, turbo))
         return attn_core::turbo_prefill::append_turbo_prefill<detail::MiniHipAttentionPrefillPolicy, true>(
             kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, rows, cache, failure, stream, kv_written,
             kv.pages, kv.form);

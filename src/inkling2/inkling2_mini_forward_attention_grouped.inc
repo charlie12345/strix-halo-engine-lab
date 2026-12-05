@@ -109,8 +109,10 @@
             return !step && !device_position && !programs_.active_window_lanes() && !cohort_capture;
         };
         const auto share_kv = [&](const MiniResidentAttentionGroup& group) {
+            // Prompt rows under the TURBO prefill route keep that route at every height (launch below).
             return share_decode_kv_ && fixed_packed && host_attention_positions() && route_.attention_rows == 1U &&
-                   group.chunk.rows > 1U && group.chunk.rows <= dense::kMaxCohortDecodeRows;
+                   group.chunk.rows > 1U && group.chunk.rows <= dense::kMaxCohortDecodeRows &&
+                   !(chunk_kind_ == MiniAppendKind::prefill && attn_core::turbo_prefill::enabled());
         };
         // Admit every lane before any preparation writes.
         const auto admit = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -161,13 +163,18 @@
                 return dense::append_prepared_bf16_cohort<detail::MiniHipAttentionPolicy, true>(
                     kKvHeads, mini_prepared_gqa_window(visit), kRelativeExtent, image_of(group, base), cache,
                     failure, stream_, attention_partials_.span(), {}, attention_wmma);
+            // Prompt rows take the TURBO prefill route (when bound) at every window height, generated rows never.
+            const auto turbo_rows = chunk_kind_ == MiniAppendKind::prefill ? detail::MiniTurboPrefillRows::prompt
+                                                                         : detail::MiniTurboPrefillRows::generated;
             const auto launch = [&](const auto& window) {
                 const auto window_splits = key_splits(window);
                 if (group.state.kv.pages)
                     return enqueue_mini_hip_paged_attention(visit, window, cache, group.state.kv,
-                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
+                        failure, stream_, workspace(window_splits), window_splits, device_position, kv_write.written,
+                        attention_wmma, turbo_rows);
                 return enqueue_mini_hip_attention<true>(visit, window, cache, failure, stream_,
-                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma);
+                    workspace(window_splits), window_splits, device_position, kv_write.written, attention_wmma,
+                    turbo_rows);
             };
             // A window changes the key tile limits and, on HIP, the Split-K
             // partition. Use each query's decode geometry in verification.

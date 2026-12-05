@@ -32,23 +32,32 @@ inline constexpr std::array<std::string_view, 3> kServeSwitches{
 // The serve switches are read by the serve core from the process environment (cached at first read), not from a
 // profile lookup: a switch set that bound one into its lookup exports it here, once, before the first read. An
 // explicit process value is never replaced; an exported value records as a default (envcfg::note_default_export).
-// `lookup(name)` returns the bound value or nullptr. Returns the number of switches exported.
-template <class LookupFn>
-inline std::size_t export_serve_switches(const LookupFn& lookup) {
+// The one exporter of a serve preset's switches (STRIX_SERVE_PRESET: the wide switch set and the serve_preset table
+// both write through it). An explicit process value is never replaced (returns true: the value is already there). A
+// value the preset bound records as a default (envcfg::note_default_export); `user_value` (explicit in the caller's
+// lookup, not in the process) records as the user's own value.
+inline bool export_switch(const char* key, const char* value, bool user_value = false) {
+    if (envcfg::lookup_unrecorded(key) != nullptr) return true;
+#if defined(_WIN32)
+    const bool ok = ::_putenv_s(key, value) == 0;
+#else
+    const bool ok = ::setenv(key, value, 0) == 0;
+#endif
+    if (ok && !user_value) envcfg::note_default_export(key, value);
+    return ok;
+}
+
+// `lookup(name)` returns the bound value or nullptr; `explicit_value(name)` says the caller's lookup held the value
+// before the set bound it (receipt and effective config call it set, not default). Returns the number exported.
+template <class LookupFn, class ExplicitFn = bool (*)(const char*)>
+inline std::size_t export_serve_switches(const LookupFn& lookup,
+                                         const ExplicitFn& explicit_value = [](const char*) { return false; }) {
     std::size_t exported = 0;
     for (const auto name : kServeSwitches) {
         const std::string key(name);
         const char* value = lookup(key.c_str());
         if (value == nullptr || *value == '\0' || envcfg::lookup_unrecorded(key.c_str()) != nullptr) continue;
-#if defined(_WIN32)
-        const int rc = ::_putenv_s(key.c_str(), value);
-#else
-        const int rc = ::setenv(key.c_str(), value, 0);
-#endif
-        if (rc == 0) {
-            envcfg::note_default_export(key.c_str(), value);
-            ++exported;
-        }
+        if (export_switch(key.c_str(), value, explicit_value(key.c_str()))) ++exported;
     }
     return exported;
 }

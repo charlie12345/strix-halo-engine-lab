@@ -121,10 +121,11 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
                  generation.tokenize_file || generation.generate_requested || generation.logits ||
                  generation.sampling_requested))
         throw std::invalid_argument("gate mode takes no prompt, --tokenize, --generate, --logits or sampling options");
-    // STRIX_SERVE_PRESET: the shared binder (same call as the server), before anything reads its switches.
-    (void)bind_mini_serve_preset(native ? backend : std::string_view{}, options.weights.tier.profile,
+    // STRIX_SERVE_PRESET: the one dispatcher (same calls as the server). Option stage, before anything reads the
+    // switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
+    (void)bind_mini_serve_preset_options(native ? backend : std::string_view{}, options.weights.tier.profile,
         options.dflash_off, generation.speculation_requested && generation.speculation == serve::CliSpeculation::off,
-        &std::cerr);
+        &std::cerr, options.weights.tier.env);
     if (native && !gate && !options.forced_verify_rows && !generation.tokenize_file && !options.weights.tier.profile)
         options.weights.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     if (!generation.tokenize_file) options.weights.tier.backend = backend;
@@ -135,7 +136,7 @@ inline Options parse(int argc, char** argv, const serve::SerialGenerationFamily&
             kMiniDecodeStepSettings, &std::cerr);
         options.generation.packed_decode = options.decode_step.packed_decode(options.generation.packed_decode);
     }
-    // STRIX_SERVE_PRESET=wide: the same shared binder as the server (members, paged default, K/V request, receipt).
+    // STRIX_SERVE_PRESET tier stage (same call as the server): wide binds here (members, paged default, K/V, receipt).
     const bool serve_preset = !generation.tokenize_file &&
         bind_mini_serve_preset(options.weights.tier.profile.value_or(profile::Name::standard), backend,
                                options.weights.tier.env, &std::cerr);

@@ -4,6 +4,7 @@
 // (set on/off, explicit member overrides, --kv given/absent, STRIX_INK_KV_PAGED explicit, profile exact/fast/turbo,
 // CUDA/HIP) and checks identical members, K/V request, paged flag, K/V resolution and refusal; and that both sources
 // call the shared binder (no private copy of the set binding).
+#include "inkling2/inkling2_mini_serve_preset.hpp"
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 
@@ -117,6 +118,35 @@ Outcome cli(const Env& env, std::optional<std::string> kv, std::string_view back
     }
 }
 
+// Both STRIX_SERVE_PRESET stages of the one dispatcher, in the order the command line and the server call them: the
+// option stage (turbo-wide binds, unknown refused) with the explicit --profile, the model default when none was given
+// or bound, then the tier stage (wide binds). Process exports are discarded (the test lookup carries every value).
+struct Dispatch {
+    bool refused = false;
+    std::string error;
+    std::optional<profile::Name> tier;
+    bool wide = false;
+    std::string receipt;
+    bool operator==(const Dispatch&) const = default;
+};
+Dispatch dispatch(const Env& env, std::string_view backend, std::optional<profile::Name> tier) {
+    Dispatch d;
+    profile::Lookup lookup = lookup_of(env);
+    std::ostringstream receipt;
+    try {
+        (void)bind_mini_serve_preset_options(backend, tier, false, false, &receipt, lookup,
+                                             [](const char*, const char*) { return true; });
+        if (!tier) tier = profile::parse(model_data::inkling2_mini::presets::default_);
+        d.wide = bind_mini_serve_preset(*tier, backend, lookup, &receipt);
+        d.tier = tier;
+    } catch (const std::invalid_argument& e) {
+        d.refused = true;
+        d.error = e.what();
+    }
+    d.receipt = receipt.str();
+    return d;
+}
+
 std::string source(const char* rel) {
     std::ifstream in(std::string(STRIX_SOURCE_DIR) + "/" + rel);
     std::stringstream s;
@@ -127,6 +157,39 @@ std::string source(const char* rel) {
 }  // namespace
 
 int main() {
+    // One dispatcher: {wide, turbo-wide, junk} x {command line, server} x {cuda, hip}. Neither sub-binder refuses the
+    // other's value; an unknown value is refused once (by the dispatcher); CLI = server for every cell.
+    for (const char* value : {"wide", "turbo-wide", "junk"})
+        for (const char* backend : {"cuda", "hip"})
+            for (const auto tier : std::array<std::optional<profile::Name>, 3>{std::nullopt, profile::Name::fast,
+                                                                               profile::Name::turbo}) {
+                const Env env{{"STRIX_SERVE_PRESET", value}};
+                const auto c = dispatch(env, backend, tier), s = dispatch(env, backend, tier);
+                const std::string cell = std::string(value) + "/" + backend + "/" +
+                                         (tier ? profile::name(*tier) : std::string("default"));
+                check(c == s, "dispatcher CLI = server " + cell);
+                const std::string_view v(value), b(backend);
+                if (v == "junk") {
+                    check(c.refused && c.error.find("is not a preset") != std::string::npos, "unknown refused " + cell);
+                } else if (v == "turbo-wide") {
+                    const bool ok = b == "hip" && (!tier || *tier == profile::Name::turbo);
+                    check(c.refused != ok, "turbo-wide admission " + cell);
+                    check(c.error.find("expects wide") == std::string::npos, "wide binder ignores turbo-wide " + cell);
+                    if (ok)
+                        check(c.tier == profile::Name::turbo && !c.wide &&
+                                  c.receipt.find("strix-serve-preset/v1 preset=turbo-wide") != std::string::npos &&
+                                  c.receipt.find("[serve-preset") == std::string::npos,
+                              "turbo-wide binds only its table " + cell);
+                } else {
+                    check(c.error.find("is not a preset") == std::string::npos, "turbo-wide table ignores wide " + cell);
+                    if (tier) {
+                        check(!c.refused && c.wide && c.receipt.find("strix-serve-preset/v1") == std::string::npos,
+                              "wide binds only its set " + cell);
+                        check((c.receipt.find("[serve-preset-cuda]") != std::string::npos) == (b == "cuda"),
+                              "wide CUDA members only on cuda " + cell);
+                    }
+                }
+            }
     const Env base_off{};
     const Env base_on{{"STRIX_SERVE_PRESET", "wide"}};
     // TURBO adds the W6 register-B member; FAST does not; an explicit value wins.

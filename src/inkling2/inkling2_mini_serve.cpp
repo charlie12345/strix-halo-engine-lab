@@ -135,9 +135,10 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     if (resolved.backend.empty()) resolved.backend = backends.hip ? "hip" : "cuda";
     out.weight_options.tier.backend = resolved.backend;
-    // STRIX_SERVE_PRESET: the shared binder (same call as the command line), before anything reads its switches.
-    (void)bind_mini_serve_preset(resolved.backend, out.weight_options.tier.profile, out.dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr);
+    // STRIX_SERVE_PRESET: the one dispatcher (same calls as the command line). Option stage, before anything reads
+    // the switches: turbo-wide binds here (and its tier when none was requested); an unknown value is refused here.
+    (void)bind_mini_serve_preset_options(resolved.backend, out.weight_options.tier.profile, out.dflash_off,
+        no_mtp || explicit_speculation == std::optional<bool>(false), &std::cerr, out.weight_options.tier.env);
     if (!out.weight_options.tier.profile)
         out.weight_options.tier.profile = profile::parse(model_data::inkling2_mini::presets::default_);
     // The configured lanes (--slots, else the lane rows): a startup fact, the ceiling the cohort may reach.
@@ -163,8 +164,9 @@ ResolvedService resolve(const serve::ServiceSelection& selection, const MiniServ
     }
     out.weight_options.tier.env = out.decode_step.bind(std::move(out.weight_options.tier.env),
         kMiniDecodeStepSettings, &std::cerr);
-    // STRIX_SERVE_PRESET=wide: the wide served configuration as one switch set (FAST or TURBO; explicit values win).
-    const bool serve_preset = bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
+    // STRIX_SERVE_PRESET tier stage: wide binds here as one switch set (FAST or TURBO; explicit values win).
+    const bool serve_preset =
+        bind_mini_serve_preset(requested_tier, resolved.backend, out.weight_options.tier.env, &std::cerr);
     auto resolution = resolve_mini_profile(out.weight_options, true);
     out.packed_decode_flag = out.packed_decode_flag || resolution.selected(kMiniPackedVariant);
     out.tier = resolution.profile;

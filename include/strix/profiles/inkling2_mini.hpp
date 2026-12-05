@@ -695,12 +695,15 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
     return false;
 }
 
-// The one binder the command line and the server call (CLI values = server values): STRIX_SERVE_PRESET=wide binds the
+// The wide sub-binder of the one STRIX_SERVE_PRESET dispatcher (bind_mini_serve_preset,
+// src/inkling2/inkling2_mini_serve_preset.hpp; the command line and the server call only the dispatcher, which sends
+// 'wide' here and 'turbo-wide' to the serve_preset table): STRIX_SERVE_PRESET=wide binds the
 // set's members into `env` (explicit members win; one receipt line). Refused outside FAST / TURBO (EXACT stays exact).
 // Returns whether the set is on; the caller passes it as the paging default of mini_kv_paged (an explicit
 // STRIX_INK_KV_PAGED still wins there) and then calls mini_serve_preset_kv with the resolved paging.
-[[nodiscard]] inline bool bind_mini_serve_preset(profile::Name requested_tier, std::string_view backend,
-                                                 profile::Lookup& env, std::ostream* receipt = nullptr) {
+[[nodiscard]] inline bool bind_mini_wide_preset(profile::Name requested_tier, std::string_view backend,
+                                                profile::Lookup& env, std::ostream* receipt = nullptr) {
+    const profile::Lookup given = env;  // before the set binds: members set here are explicit, not defaults
     const bool on = profile::switch_set::requested(env, kMiniServePreset);
     if (on && requested_tier != profile::Name::fast && requested_tier != profile::Name::turbo)
         throw std::invalid_argument("STRIX_SERVE_PRESET=wide requires --profile fast (or turbo)");
@@ -713,7 +716,9 @@ inline constexpr profile::switch_set::Set kMiniServePresetCuda{"STRIX_SERVE_PRES
     if (on && backend == "cuda")
         env = profile::switch_set::bind(std::move(env), kMiniServePresetCuda, mini_serve_preset_member_present, receipt);
     // Serve-core members are read from the process environment: export the bound ones (an explicit value stays).
-    if (on) (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); });
+    if (on)
+        (void)serve::export_serve_switches([&env](const char* key) { return profile::environment(env, key); },
+                                           [&given](const char* key) { return profile::environment(given, key) != nullptr; });
     return on;
 }
 

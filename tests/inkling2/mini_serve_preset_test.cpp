@@ -1,5 +1,5 @@
 // STRIX_SERVE_PRESET binder (strix/profile/serve_preset.hpp) through the one Inkling entry point used by the command
-// line and the server (bind_mini_serve_preset): CLI = server parity, explicit switches win, every member on one
+// line and the server (bind_mini_turbo_wide_preset, through the dispatcher): CLI = server parity, explicit switches win, every member on one
 // receipt line, refusal outside the preset backend or under another explicit tier, process-environment export.
 #include "inkling2/inkling2_mini_serve_preset.hpp"
 
@@ -55,8 +55,9 @@ struct Outcome {
 Outcome cli_shape(FakeEnv env, std::string_view backend, std::optional<prof::Name> tier, bool dflash_off,
                   bool speculation_off) {
     std::ostringstream log;
-    const auto binding = mini::bind_mini_serve_preset(backend, tier, dflash_off, speculation_off, &log,
-                                                      env.lookup(), env.put());
+    auto lookup = env.lookup();
+    const auto binding = mini::bind_mini_turbo_wide_preset(backend, tier, dflash_off, speculation_off, &log, lookup,
+                                                           env.put());
     return {tier, log.str(), env.exported, binding.active()};
 }
 
@@ -64,8 +65,9 @@ Outcome cli_shape(FakeEnv env, std::string_view backend, std::optional<prof::Nam
 Outcome server_shape(FakeEnv env, std::string_view backend, std::optional<prof::Name> tier, bool dflash_off,
                      bool no_mtp, std::optional<bool> explicit_speculation) {
     std::ostringstream log;
-    const auto binding = mini::bind_mini_serve_preset(backend, tier, dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false), &log, env.lookup(), env.put());
+    auto lookup = env.lookup();
+    const auto binding = mini::bind_mini_turbo_wide_preset(backend, tier, dflash_off,
+        no_mtp || explicit_speculation == std::optional<bool>(false), &log, lookup, env.put());
     return {tier, log.str(), env.exported, binding.active()};
 }
 
@@ -184,7 +186,8 @@ int main() {
 #endif
         std::optional<prof::Name> tier;
         std::ostringstream log;
-        const auto binding = mini::bind_mini_serve_preset("hip", tier, false, false, &log);
+        prof::Lookup process;
+        const auto binding = mini::bind_mini_turbo_wide_preset("hip", tier, false, false, &log, process);
         check(binding.active() && tier == prof::Name::turbo, "process binder active");
         const char* w6 = std::getenv("STRIX_DRAFT_W6");
         check(w6 && std::string_view(w6) == "1", "process environment carries the preset value");

@@ -178,15 +178,12 @@ public:
                                              ? max_rows_ : std::min(max_rows_, verify_limit)) : 1U)) * kLogicalVisits),
           zero_padding_(kHeadWidth), programs_(*this, stream_, step_graphs) {
 #if !defined(__HIPCC__)
-        const bool split_rows = env_flag_default_off("STRIX_DENSE_ROWS_SPLIT_K");
-        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND");
-            split_rows || (enable && std::string_view(enable) == "1")) {
+        if (const char* enable = strix::envcfg::text("STRIX_INKLING_K1BIND"); enable && std::string_view(enable) == "1") {
             int units = 0;
             check(cudaDeviceGetAttribute(&units, cudaDevAttrMultiProcessorCount, mini_gpu::current_device()));
             if (units <= 0) throw std::runtime_error("Inkling 2 Mini: invalid CUDA SM count");
             rows_profile_.emplace();
             rows_profile_->units = static_cast<unsigned>(units);
-            if (split_rows) rows_split_scratch_.emplace(std::size_t{kVocabulary} * cuda_core::kBf16RowsSplitChains);
         }
         if (max_rows_ > cuda_core::kMaxShortRows) {
             big_context_.reset(cuda_core::dense_big_ctx_create());
@@ -230,10 +227,8 @@ public:
     // certificate declares, on this backend's stream and dense context. `planes_report` observes each dispatch.
     [[nodiscard]] detail::MiniPreparedCudaBackend attention_operand_backend(int* planes_report = nullptr) const {
         const auto route = cuda_dense_rows();
-        const auto split = rows_split_scratch_ && chunk_kind_ != MiniAppendKind::prefill
-            ? cuda_core::Bf16RowsSplit{step_projection_profile(), rows_split_scratch_->span()} : cuda_core::Bf16RowsSplit{};
         return detail::mini_attention_backend(stream_, big_context_.get(), weights_.attention_certificate(),
-                                              planes_report, nullptr, route, cuda_rows_profile(route), split);
+                                              planes_report, nullptr, route, cuda_rows_profile(route));
     }
 #endif
 #if !defined(__HIPCC__)
@@ -1837,7 +1832,6 @@ private:
     mini_gpu::Buffer<std::uint16_t> zero_padding_;
 #if !defined(__HIPCC__)
     std::optional<device::Profile> rows_profile_;
-    std::optional<mini_gpu::Buffer<float>> rows_split_scratch_;
     std::unique_ptr<cuda_core::BigCtx, decltype(&cuda_core::dense_big_ctx_destroy)>
         big_context_{nullptr, cuda_core::dense_big_ctx_destroy};
 #endif

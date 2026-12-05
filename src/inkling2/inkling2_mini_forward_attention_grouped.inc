@@ -260,8 +260,7 @@
         const auto prepare_with = [&](const auto& body) {
             if (rows_profile_ && rows == 1U && !lowbit_chunk() && !integer_dense && !tensor_layer) {
                 const detail::MiniResidentGqaBackend<detail::MiniPreparedCudaProjectionBatch> batch{
-                    {native, rows, *rows_profile_,
-                     rows_split_scratch_ ? rows_split_scratch_->span() : std::span<float>{}}, adapter.null_applications};
+                    {native, rows, *rows_profile_, std::span<float>{}}, adapter.null_applications};
                 return body(batch);
             }
             return body(adapter);

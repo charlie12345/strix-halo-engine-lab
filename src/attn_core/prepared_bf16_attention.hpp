@@ -304,6 +304,10 @@ std::optional<hipError_t> try_launch_prepared_sequence_wmma(const typename Polic
         const auto bound = args.window == 0U ? args.cache_slots : std::min(args.window, args.cache_slots);
         const auto visible = device_position ? bound : last - mask::window_lo(last, args.window) + 1U;
         wmma = wmma.for_window(args.rows, visible);
+        // A window the WMMA route does not admit keeps the incumbent flash (the lanes it would take instead are
+        // bitwise the same output, hip_prepared_bf16_lanes_tests, but slower for one row: 42.5 vs 39.6 us per
+        // sliding-window visit, gfx1151 trace 12-05).
+        if (!wmma.enabled) return std::nullopt;
         const auto lane_ws = lane_workspace_floats(args.kv_heads * Shape::group, Shape::dim);
         const auto lane_splits = device_position ? splits : lane_key_splits(last, args.window);
         if (lane_splits > splits || (args.rows > 1U && lane_splits > 1U && workspace.size() / args.rows < lane_ws))

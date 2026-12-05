@@ -155,6 +155,12 @@ int main() try {
         q8_inject.q8m("blk.0.hc_attn_inject.weight", q4.hidden_size * q4.hc_count, q4.hc_count);
         const auto qi = qwen_lever::prompt_capability(q4, q8_inject.m, full_decode());
         expect(qi.hyper_rows && qi.gdn_rows && qi.admitted(), "Q8_0 HC injection admits the HC rows: " + qi.first_missing);
+        // hc-q8-inject off: capability() refuses hc-typed on a Q8_0 injection (qwen_lever_capability_tests 1b), so the
+        // window plan never admits HC rows for that pack (refused at admission, before any launcher prepare).
+        auto lever_off = full_decode(); lever_off.hyper_typed = false; lever_off.hyper_q8_output = false;
+        const auto qo = qwen_lever::prompt_capability(q4, q8_inject.m, lever_off);
+        expect(!qo.hyper_rows && qo.admitted() && qo.first_missing.find("hyper-connection") != std::string::npos,
+            "Q8_0 HC injection with hc-q8-inject off: no HC rows: " + qo.first_missing);
         auto no_head = full_decode(); no_head.lm_head_q8 = false;
         expect(!qwen_lever::prompt_capability(q4, file, no_head).head_rows, "head rows need the virtual Q8 head");
         // Flash Next file at its own geometry is admitted by the same rules (no geometry special case).

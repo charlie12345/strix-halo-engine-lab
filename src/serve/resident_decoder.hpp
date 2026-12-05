@@ -2525,7 +2525,8 @@ private:
     // A pick-only verify and a mixed cohort use the same device head output.
     // STRIX_STEP_FAMILY_TIMER: every LM head projection (all paths: cohort scores, verify head, single row, screened
     // rows) opens `head` and closes into `head_readout`, so head = projection kernels only and head_readout_stamps
-    // per round = head projections per round (launch counts cover captured nodes only; eager launches count 0).
+    // per round = head projections per round, except in the per-row fallback, where the nested spans stamp
+    // head_readout once per row plus once (launch counts cover captured nodes only; eager launches count 0).
     template <class S>
     struct HeadFamilySpan {
         S stream;

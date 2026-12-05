@@ -37,24 +37,24 @@ namespace gpu = strix::device::native;
 inline constexpr std::string_view kIdentity = lowprec::w6::kRegisterBIdentity;
 inline constexpr unsigned kStageK = 64U, kCtaColumns = 64U, kMaxRows = 64U, kSplitRows = 16U;
 
-// Logical K slices of one tensor: a function of its shape (and the device's CTA capacity) only, so a row's bits
+// Logical K slices of one tensor: a function of its shape (and the device's compute-unit count) only, so a row's bits
 // never depend on the live height. The most slices (<= kMaxSlices) that divide the K64 stages, leave each slice
-// >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices within one resident round of
-// CTAs. ISA receipt: VGPR 105 for the split kernel -> 13 waves per SIMD, 2 SIMDs per CU, 4 waves per CTA -> a CU
-// holds kResidentCtasPerCu = 6 split CTAs; a grid past CUs x 6 runs a second, mostly empty round.
-// On 40 CUs (240 resident CTAs): kv 1024 x 2304 (16 tiles) -> 6; q 3072 x 2304 (48 tiles) -> 4 (6 would be 288
-// CTAs); wo 2304 x 3072 (36 tiles, 48 stages) -> 6 (216 CTAs).
-inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kResidentCtasPerCu = 6U;
+// >= kMinSliceStages stages (two prefetched stages plus work) and keep tiles x slices <= units x kCtasPerUnit, where
+// units is hipDeviceAttributeMultiprocessorCount (20 on gfx1151: work-group processors). Measured on gfx1151 (quiet
+// turns w6portQ3/Q4, hot R1 kernel): q 3072 x 2304 at 6 slices (288 CTAs) 20-21 us, at 2 slices (96 CTAs) 18-19 us,
+// the reference kernel 18.2 us; kv 1024 x 2304 at 6 slices (96 CTAs) 8 us (reference 10.0).
+// On 20 units (120 CTAs): kv -> 6, q -> 2, wo 2304 x 3072 (36 tiles, 48 stages) -> 3.
+inline constexpr unsigned kMaxSlices = 6U, kMinSliceStages = 4U, kCtasPerUnit = 6U;
 [[nodiscard]] constexpr unsigned tensor_slices(unsigned outputs, unsigned inputs, unsigned compute_units) noexcept {
     const unsigned stages = inputs / kStageK, tiles = (outputs + kCtaColumns - 1U) / kCtaColumns;
     for (unsigned slices = kMaxSlices; slices > 1U; --slices)
         if (stages % slices == 0U && stages / slices >= kMinSliceStages &&
-            std::size_t{tiles} * slices <= std::size_t{compute_units} * kResidentCtasPerCu)
+            std::size_t{tiles} * slices <= std::size_t{compute_units} * kCtasPerUnit)
             return slices;
     return 1U;
 }
-static_assert(tensor_slices(1024U, 2304U, 40U) == 6U && tensor_slices(3072U, 2304U, 40U) == 4U &&
-              tensor_slices(2304U, 3072U, 40U) == 6U);
+static_assert(tensor_slices(1024U, 2304U, 20U) == 6U && tensor_slices(3072U, 2304U, 20U) == 2U &&
+              tensor_slices(2304U, 3072U, 20U) == 3U);
 
 struct Sink {
     float* data;

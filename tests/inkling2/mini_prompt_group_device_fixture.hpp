@@ -306,7 +306,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
         profile::Inputs inputs;
         inputs.profile = profile::Name::turbo;
         inputs.env = [](const char* name) -> const char* {
-            for (const auto& member : kTurboWideMembers)
+            for (const auto& member : mini_serve_preset::kTurboWideMembers)
                 if (member.env == name) return member.value.data();
             return nullptr;
         };

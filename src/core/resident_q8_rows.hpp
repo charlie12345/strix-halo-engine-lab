@@ -376,6 +376,41 @@ inline row_transforms::Status enqueue_resident_sp4_member_inputs(
         members.front().input, width, rows, projections.size(), [&](std::size_t m) { return projections[m]; }, inputs,
         stream, sp4_split_k);
 }
+
+// One decode row of ONE resident SP4 projection, the separate Bf16Round of its output and a per-channel store tail
+// (moe_core::r1_tail stage / finish, optionally residual_mix::ReadoutTail) as one launch
+// (f16_tile_gemm::small_m::gemm_sp4_round_tail): the launch enqueue_resident_q8_projections makes for this one-member
+// list at one row (unsplit, partial tile), then the round's store and the tail. Admitted where that list is admitted
+// and its split plan keeps the unsplit chain. The caller admits the tail's footprint and its disjointness from input,
+// weights and projection.output.
+// STRIX_HIP_SP4_ROW_TAIL=1 before startup lets a caller run its SP4 output projection with its store tail (bound by
+// the turbo-wide plain preset); unset or 0 keeps the separate projection, round and tail launches.
+inline bool sp4_row_tail_enabled() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_ROW_TAIL", false);
+    return enabled;
+}
+
+inline bool resident_sp4_row_tail_admits(const float* input, unsigned width, const ResidentRowProjection& projection,
+                                         LowBitArithmetic arithmetic, Sp4SplitKWorkspace sp4_split_k = {}) {
+    if (!is_resident_sp4(projection) || sp4_split_k.compute_units != 0U ||
+        !f16_tile_gemm::small_m::sp4_stage_live_rows(1U))
+        return false;
+    const std::array list{projection};
+    return resident_q8_projections_admitted<1U>(input, width, 1U, list, arithmetic, sp4_split_k);
+}
+
+template <class Tail>
+inline std::optional<hipError_t> try_enqueue_resident_sp4_row_tail(const float* input, unsigned width,
+                                                                  const ResidentRowProjection& projection,
+                                                                  const Tail& tail, hipStream_t stream,
+                                                                  LowBitArithmetic arithmetic,
+                                                                  Sp4SplitKWorkspace sp4_split_k = {}) {
+    if (!resident_sp4_row_tail_admits(input, width, projection, arithmetic, sp4_split_k)) return std::nullopt;
+    const auto& matrix = std::get<weight::ResidentMatrixView>(projection.weights);
+    return f16_tile_gemm::small_m::gemm_sp4_round_tail(
+        input, width, f16_tile_gemm::Q8Projection{matrix.bytes.data(), projection.outputs, projection.output},
+        std::ldexp(1.0F, matrix.outer_exponent), tail, stream);
+}
 #endif
 
 inline row_transforms::Status enqueue_resident_q8_softcap_head(

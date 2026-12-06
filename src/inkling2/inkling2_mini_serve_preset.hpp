@@ -87,10 +87,14 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
 // Plain decode (drafter or speculation off): SP4 attention projections, output gate and head (the gate arm,
 // band-checked at load) in place of the W6 attention images. gfx1151 C1 6.4K, same binary: plain 43.4 (W6) -> 46.0
 // tok/s, while the speculative round loses with SP4 attention (94.5 -> 81.1 tok/s), so only the plain set binds it.
-inline constexpr std::array<sp::Member, 3> kTurboWidePlainMembers{{
+// The SP4 projections refill their weight ring after the stage's WMMAs, and the SP4 output projection carries its round,
+// post convolution, residual add and next readout (+ RMS) as one launch (both bit-equal to the separate schedule).
+inline constexpr std::array<sp::Member, 5> kTurboWidePlainMembers{{
     {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
     {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    {"sp4-refill-after", "STRIX_HIP_SP4_REFILL_AFTER", "1"},
+    {"sp4-row-tail", "STRIX_HIP_SP4_ROW_TAIL", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).

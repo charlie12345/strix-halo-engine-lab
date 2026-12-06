@@ -5052,6 +5052,18 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix-hip-sp4-rows-tests PRIVATE strix-weight "${STRIX_HIP_RUNTIME_LIBRARY}")
         strix_target_warnings(strix-hip-sp4-rows-tests)
         add_test(NAME strix-hip-sp4-rows-tests COMMAND strix-hip-sp4-rows-tests)
+        # SP4 output projection with its store tail (refill policy, round + conv/add + readout/RMS epilogue) == the
+        # separate launches, bitwise; the Inkling 2 Mini HIP engine's floating-point options.
+        add_executable(strix-hip-sp4-row-tail-test tests/core/sp4_row_tail_hip.hip)
+        set_target_properties(strix-hip-sp4-row-tail-test PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-sp4-row-tail-test PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-sp4-row-tail-test PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -ffp-contract=off
+            -fno-fast-math -fdenormal-fp-math=ieee -fhip-fp32-correctly-rounded-divide-sqrt)
+        target_link_libraries(strix-hip-sp4-row-tail-test PRIVATE strix-weight strix_tiled_core
+            "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-sp4-row-tail-test)
+        add_test(NAME strix-hip-sp4-row-tail-test COMMAND strix-hip-sp4-row-tail-test)
         # F9 recur: the rows launch against single-row step launches (padded strides, distinct gate rows); GPU run lanes only.
         add_executable(strix-hip-recur-gated-delta-rows-tests tests/recur_gated_delta_rows_hip_tests.hip)
         set_target_properties(strix-hip-recur-gated-delta-rows-tests PROPERTIES

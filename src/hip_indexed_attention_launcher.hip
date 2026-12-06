@@ -5760,7 +5760,8 @@ void launch_qsa_rows_input(bool prefetch, bool a8, const QsaRowsInputViews<Rows>
 }
 template <WeightKind Kind, unsigned Rows, class InputType = float>
 void launch_qsa_rows_output_storage(bool wave8, bool a8, const QsaRowsOutputViews<Rows>& views, const void* weights,
-    std::uint32_t width, std::uint32_t hidden, hipStream_t stream, bool f16 = false, bool g64 = false) {
+    std::uint32_t width, std::uint32_t hidden, hipStream_t stream, bool f16 = false, bool g64 = false,
+    q8_rows::OperandForm form = q8_rows::OperandForm::F16Product) {
     if constexpr (Kind != WeightKind::q8_0 && Rows <= 8U) if (a8 && q8_rows::dense_a8_type(kind_ggml_type(Kind))) {
         QsaOutputRowsSite<Rows, InputType> site{};
         site.segments = q8_rows::segments({{weights, hidden}});
@@ -5784,7 +5785,7 @@ void launch_qsa_rows_output_storage(bool wave8, bool a8, const QsaRowsOutputView
         site.segments = q8_rows::segments({{weights, hidden}});
         for (unsigned r = 0; r < Rows; ++r) { site.input[r] = views.input[r]; site.output[r] = views.output[r]; }
         site.width = width; site.outputs = hidden;
-        q8_rows::launch_prefill(site, a8, f16, stream, false, g64);
+        q8_rows::launch_prefill(site, a8, f16, stream, false, g64, form);
         return;
     }
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(linear_float_to_bf16_rows_kernel<Kind, Rows>), dim3(hidden), dim3(kThreads), 0,
@@ -5792,9 +5793,10 @@ void launch_qsa_rows_output_storage(bool wave8, bool a8, const QsaRowsOutputView
 }
 template <WeightKind Kind, unsigned Rows>
 void launch_qsa_rows_output(bool wave8, bool a8, const QsaRowsOutputViews<Rows>& views, const void* weights,
-    std::uint32_t width, std::uint32_t hidden, hipStream_t stream, bool f16 = false, bool g64 = false) {
-    if (views.compact) launch_qsa_rows_output_storage<Kind, Rows, std::uint16_t>(wave8,a8,views,weights,width,hidden,stream,f16,g64);
-    else launch_qsa_rows_output_storage<Kind, Rows, float>(wave8,a8,views,weights,width,hidden,stream,f16,g64);
+    std::uint32_t width, std::uint32_t hidden, hipStream_t stream, bool f16 = false, bool g64 = false,
+    q8_rows::OperandForm form = q8_rows::OperandForm::F16Product) {
+    if (views.compact) launch_qsa_rows_output_storage<Kind, Rows, std::uint16_t>(wave8,a8,views,weights,width,hidden,stream,f16,g64,form);
+    else launch_qsa_rows_output_storage<Kind, Rows, float>(wave8,a8,views,weights,width,hidden,stream,f16,g64,form);
 }
 
 template <class Launch>
@@ -7001,7 +7003,8 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     }
     dispatch_weight_kind(tensors.out.manifest->ggml_type, [&](auto kind) {
         launch_qsa_rows_output<decltype(kind)::value, Rows>(config.wave8_q8_output, config.dense_a8_projections, out,
-            reinterpret_cast<const void*>(tensors.out.runtime->address), a.attention_width, a.hidden, stream, config.dense_f16_prefill, config.dense_g64_prefill || config.prefill_g64_out);
+            reinterpret_cast<const void*>(tensors.out.runtime->address), a.attention_width, a.hidden, stream, config.dense_f16_prefill,
+            config.dense_g64_prefill || config.prefill_g64_out, q8_rows::prefill_operand_form(config.prefill_q8_bf16));
     });
     check_hip(hipGetLastError(), "QSA known-window output projection launch");
 }
@@ -7209,7 +7212,8 @@ unsigned enqueue_qsa_prefill_dense_inputs(const std::vector<QsaKnownRows<8U>>& t
         if (!mask) return 0U;
         for (unsigned r = 0; r < W; ++r) site->input[r] = reinterpret_cast<const void*>(tiles[first + r / 8U].row[r % 8U].input.address);
         site->width = a.hidden; site->outputs = site->segments.first[site->segments.count];
-        q8_rows::launch_prefill(*site, true, config.dense_f16_prefill, hip_execution_stream(), false, g64);
+        q8_rows::launch_prefill(*site, true, config.dense_f16_prefill, hip_execution_stream(), false, g64,
+            q8_rows::prefill_operand_form(config.prefill_q8_bf16));
         check_hip(hipGetLastError(), "QSA prefill dense A8 input projection launch");
         return mask;
     };
@@ -7243,7 +7247,7 @@ template <class View> bool qsa_prefill_uniform(const std::vector<QsaKnownRows<8U
 // (FP16 when dense_f16_prefill and not g64) in one tiled launch; then the 64-row groups of those rows run the other
 // (BF16 indexer) matrices with the Q8_0 ones skipped, as after the 256-row launches. Returns the rows done (0: not taken).
 std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
-    if (!q8_rows::tiled::site_enabled(4U) || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
+    if (config.prefill_q8_bf16 || !q8_rows::tiled::site_enabled(4U) || !config.dense_f16_prefill || config.dense_g64_prefill || config.prefill_g64_in) return 0U;
     const auto n = static_cast<std::uint32_t>(tiles.size() * 8U);
     const std::uint32_t rows = n / 256U * 256U + (n % 256U >= 128U ? 128U : 0U);
     if (rows < q8_rows::tiled::min_rows() || rows < 128U) return 0U;
@@ -7287,7 +7291,7 @@ std::uint32_t enqueue_qsa_prefill_tiled_inputs(const std::vector<QsaKnownRows<8U
 template <class InputType>
 std::uint32_t enqueue_qsa_prefill_tiled_output_storage(const std::vector<QsaKnownRows<8U>>& tiles, const HipIndexedAttentionLauncherConfig& config) {
     // (Every route with dense_f16_prefill but the capability FP16 families is dense A8, so the FP16 flag alone admits.)
-    if (!q8_rows::tiled::site_enabled(8U) || !config.dense_f16_prefill ||
+    if (config.prefill_q8_bf16 || !q8_rows::tiled::site_enabled(8U) || !config.dense_f16_prefill ||
         (config.dense_g64_prefill || config.prefill_g64_out))
         return 0U;
     const auto& a = tiles[0].row[0];

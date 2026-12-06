@@ -162,8 +162,11 @@ inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillCapGdn = 256U, kFastPrefillCapQsa = 512U, kFastPrefillCapShared = 1024U,
     kFastPrefillCapHc = 2048U,
     kFastPrefillCapF16 = kFastPrefillCapGdn | kFastPrefillCapQsa | kFastPrefillCapShared | kFastPrefillCapHc;
+// The optional Q8 operand form qualifies the admitted WMMA families under a distinct numerical identity.
+inline constexpr std::uint32_t kFastPrefillCapQ8Bf16 = 4096U;
+inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16;
 // Components the capability prompt route may carry on a non-fast profile.
-inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillMoeKQuant | kFastPrefillCapF16;
+inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillMoeKQuant | kFastPrefillCapWmma;
 
 // Prefill/decode arithmetic pair. The prompt prefill may run a different (prefill) profile from
 // the decode/MTP windows; decode always runs `decode`. A pair is admitted when both profiles are
@@ -188,6 +191,7 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
             (!(pair.fast_components & kFastPrefillMoeRouteBF16) || (pair.fast_components & kFastPrefillMoe)) &&
             (pair.fast_components & (kFastPrefillDense | kFastPrefillDense8)) != (kFastPrefillDense | kFastPrefillDense8);
     return (pair.fast_components & ~kFastPrefillCapabilityRoute) == 0U &&
+        (!(pair.fast_components & kFastPrefillCapQ8Bf16) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
 }
 // Identity of a pair. A pure pair keeps the identity of its single profile, so records that
@@ -224,6 +228,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
                 hash ^= (word >> (8U * i)) & 0xffU;
                 hash *= 0x100000001b3ULL;
             }
+    if (pair.fast_components & kFastPrefillCapQ8Bf16)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3132334b38465150ULL} /* PQF8K321 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
     return hash;
 }
 } // namespace strix

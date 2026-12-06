@@ -77,7 +77,10 @@ struct PackFacts {
 void bind_api(sv::ApiConfig& config, const Options& options, const PackFacts& pack);
 
 [[nodiscard]] const char* usage();
-[[nodiscard]] sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst);
+// prompt_slice: the verify rows (kMaxVerifyRows) or, with the pair's prompt windows, the context (a whole prompt is one
+// lone piece, the one-node slot serve's rule).
+[[nodiscard]] sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst,
+                                                   std::uint32_t prompt_slice);
 
 struct SessionAssets {
     std::unique_ptr<sv::SessionService> pair;

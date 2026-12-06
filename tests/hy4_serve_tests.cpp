@@ -76,11 +76,15 @@ void mixed_round_binding() {
         "STRIX_HY4_ROUND_PROPOSER=1;family:STRIX_HY4_LANE_SPEC=0+STRIX_SERVE_LANE_SPEC_MAX_LIVE=4");
     env::apply(arms, arms.arms[2]);
     for (std::size_t i = 0; i < 3U; ++i) env::set_env(arms.arms[0].kv[i].first, std::nullopt);
-    const auto schedule = h::layer_pair_schedule({}, true);
+    const auto schedule = h::layer_pair_schedule({}, true, 8U);
     sv::validate_prompt_pieces(schedule, {1U, 0U}, schedule.prompt_slice);
     check(schedule.prompt_slice == 8U && schedule.prompt_slice_decoding == 0U &&
               schedule.forward_prompts && schedule.burst_admission,
           "the paired producer's ordinary eight-row pass is a valid unsplit prompt binding");
+    const auto windowed = h::layer_pair_schedule({}, false, 8192U);
+    sv::validate_prompt_pieces(windowed, {}, windowed.prompt_slice);
+    check(windowed.prompt_slice == 8192U && windowed.prompt_slice_decoding == 0U,
+          "the pair's prompt windows take a whole prompt as one lone piece (the one-node slot serve's rule)");
     const h::PackFacts mtp{.next_token_block = true};
     const std::vector<std::string> args{"--slots", "8", "--profile", "exact"};
     const auto baseline = h::effective_config(h::parse_options(args), mtp).dump();
@@ -246,10 +250,25 @@ void shell_tests(const std::filesystem::path& root) {
         dense.cli.emplace_back("prompt_rows", "2048");
         check(strix::hy4::forward_profile(hp::resolve(regime, dense)->resolution).prompt_rows == 2048U,
               "explicit window wins over the Q8 candidate schedule");
-        try {
-            (void)hp::resolve({hp::Device::gfx1151, hp::Topology::pair, 8192}, dense);
-            check(false, "layer pair verify-row server does not admit the tiled Q8 candidate");
-        } catch (const std::invalid_argument&) {}
+        {
+            auto pair_inputs = dense;
+            pair_inputs.cli.clear();
+            const auto pair = hp::resolve({hp::Device::gfx1151, hp::Topology::pair, 8192}, pair_inputs);
+            const auto pair_loaded = strix::hy4::forward_profile(pair->resolution);
+            check(pair_loaded.prompt_q8_f16 && pair_loaded.prompt_rows == 4096U,
+                  "the layer pair admits the tiled Q8 candidate with the shared window preset");
+            check(hp::pair_prompt_rows(pair->resolution.profile, 4096U, true, false) == 4096U,
+                  "the tiled Q8 candidate takes the layer pair's prompt windows");
+        }
+        check(hp::pair_prompt_rows(sp::Name::standard, 4096U, false, true) == 0U &&
+                  hp::pair_prompt_rows(sp::Name::standard, 4096U, true, true) == 0U,
+              "EXACT keeps the layer pair's verify rows (even with an explicit window)");
+        check(hp::pair_prompt_rows(sp::Name::fast, 4096U, false, false) == 0U &&
+                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, false, false) == 0U,
+              "the FAST / TURBO default keeps the layer pair's verify rows");
+        check(hp::pair_prompt_rows(sp::Name::fast, 2048U, false, true) == 2048U &&
+                  hp::pair_prompt_rows(sp::Name::turbo, 4096U, true, false) == 4096U,
+              "an explicit window or the tiled Q8 candidate selects the pair's prompt windows in FAST / TURBO");
         auto tensor = regime;
         tensor.tensor_split = true;
         try {

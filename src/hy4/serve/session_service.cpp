@@ -329,9 +329,9 @@ sv::Json effective_config(const Options& options, const PackFacts& pack) {
     return out;
 }
 
-sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst) {
+sv::CohortConfig layer_pair_schedule(sv::PrefillGroupPolicy grouping, bool burst, std::uint32_t prompt_slice) {
     sv::CohortConfig schedule;
-    schedule.prompt_slice = hipbind::rows::kMaxVerifyRows;
+    schedule.prompt_slice = prompt_slice;
     schedule.prompt_share = 0;
     schedule.prompt_group = grouping;
     schedule.burst_admission = burst;

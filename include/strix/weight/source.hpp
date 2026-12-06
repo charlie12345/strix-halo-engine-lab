@@ -1,6 +1,7 @@
 #pragma once
 #include "types.hpp"
 #include <bit>
+#include <filesystem>
 #include <istream>
 #include <optional>
 namespace strix::weight {
@@ -29,6 +30,7 @@ struct Source {
 };
 Digest256 digest_bytes(std::span<const Byte>);
 Status open_source(const std::string&, std::shared_ptr<const Source>&, std::string shard = {});
+Status open_source_path(const std::filesystem::path&, std::shared_ptr<const Source>&, std::string shard = {});
 // Device and file number of an opened file: equal keys name one file, whatever its names.
 struct FileKey {
   std::uint64_t device{}, file{};

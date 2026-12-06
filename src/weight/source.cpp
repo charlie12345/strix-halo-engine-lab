@@ -39,6 +39,14 @@ struct FileClose {
 };
 using FileHandle = std::unique_ptr<std::FILE, FileClose>;
 
+std::string file_shard_name(const std::filesystem::path& path) {
+    try { return path.filename().generic_string(); }
+    catch (const std::filesystem::filesystem_error&) {
+        const auto utf8 = path.filename().generic_u8string();
+        return {utf8.begin(), utf8.end()};
+    }
+}
+
 class FileSource final : public Source {
     struct Snapshot { std::array<std::uint64_t,6> words{}; bool operator==(const Snapshot&) const = default; };
     std::FILE* file_; std::uint64_t size_; std::string shard_; Snapshot snapshot_;
@@ -63,15 +71,20 @@ public:
         size_ = snapshot_.words[0];
         (void)file.release();
     }
-    explicit FileSource(const std::string& path,std::string shard) : file_(std::fopen(path.c_str(),"rb")), size_(0),
-        shard_(shard.empty()?std::filesystem::path(path).filename().generic_string():std::move(shard)) {
-        if (!file_) throw std::runtime_error("cannot open source");
-        try {
-            snapshot_=snapshot();size_=snapshot_.words[0];
+    explicit FileSource(const std::filesystem::path& path, std::string shard)
+        : FileSource(open_file(path), shard.empty() ? file_shard_name(path) : std::move(shard)) {
 #ifndef _WIN32
-            LoaderCapture::record(path,fileno(file_));
+        LoaderCapture::record(path.string(), fileno(file_));
 #endif
-        }catch(...){std::fclose(file_);throw; }
+    }
+    static FileHandle open_file(const std::filesystem::path& path) {
+#ifdef _WIN32
+        FileHandle file(_wfopen(path.c_str(), L"rb"));
+#else
+        FileHandle file(std::fopen(path.c_str(), "rb"));
+#endif
+        if (!file) throw std::runtime_error("cannot open source");
+        return file;
     }
     ~FileSource() override { std::fclose(file_); }
     FileKey key() const {
@@ -365,7 +378,7 @@ Digest256 digest_bytes(std::span<const Byte> bytes) {return digest(bytes);}
 namespace {
 struct PinnedSource {
     std::mutex mutex;
-    std::string path;
+    std::filesystem::path path;
     std::shared_ptr<const Source> source;
     std::size_t uses = 0;
 };
@@ -397,18 +410,26 @@ std::size_t SourcePin::uses() const {
     return pin.uses;
 }
 Status open_source(const std::string& path,std::shared_ptr<const Source>& out,std::string shard) {
-    {
+    try { return open_source_path(std::filesystem::path(path), out, std::move(shard)); }
+    catch (const std::exception& e) { return {Error::malformed, e.what()}; }
+}
+Status open_source_path(const std::filesystem::path& path, std::shared_ptr<const Source>& out, std::string shard) {
+    try {
         auto& pin = pinned_source();
-        std::lock_guard lock(pin.mutex);
-        if (pin.source && path == pin.path) {  // the held file, under the shard name this path gives
-            if (shard.empty()) shard = std::filesystem::path(path).filename().generic_string();
-            out = shard == pin.source->shard_name() ? pin.source : namespace_source(pin.source, std::move(shard));
-            ++pin.uses;
-            return {Error::ok, {}};
+        {
+            std::lock_guard lock(pin.mutex);
+            if (pin.source && path.native() == pin.path.native()) {
+                if (shard.empty()) shard = file_shard_name(path);
+                out = shard == pin.source->shard_name() ? pin.source : namespace_source(pin.source, std::move(shard));
+                ++pin.uses;
+                return {Error::ok, {}};
+            }
         }
+        out = std::make_shared<FileSource>(path, std::move(shard));
+        return {Error::ok, {}};
+    } catch (const std::exception& e) {
+        return {Error::malformed, e.what()};
     }
-    try {auto source=std::make_shared<FileSource>(path,std::move(shard));out=std::move(source);return {Error::ok,{}};}
-    catch(const std::exception& e){return {Error::malformed,e.what()};}
 }
 std::shared_ptr<const Source> memory_source(std::span<const Byte> bytes,std::string shard) {return std::make_shared<MemorySource>(bytes,std::move(shard));}
 std::shared_ptr<const Source> view_source(std::span<const Byte> bytes,std::shared_ptr<const void> owner,std::string shard){return std::make_shared<ViewSource>(bytes,std::move(owner),std::move(shard));}

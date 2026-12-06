@@ -31,6 +31,11 @@ struct AdmissionRequest {
 Status index_gguf(std::shared_ptr<const Source>, TensorIndex&);
 Status namespace_index(TensorIndex&, std::string shard);
 Status index_gguf(const gguf::FileInfo&, std::shared_ptr<const Source>, TensorIndex&);
+// Read the container header before admission, without staging any tensor payloads.
+Status load_gguf(const std::shared_ptr<const Source>&, gguf::FileInfo&, const gguf::Limits& = {});
+// Project one tensor for callers that admit a subset, with their existing identity namespace.
+Status index_gguf_tensor(const gguf::FileInfo&, const gguf::TensorInfo&, const std::shared_ptr<const Source>&,
+                         RawTensor&, const Digest256& header = {});
 Status index_safetensors(std::shared_ptr<const Source>, TensorIndex&);
 struct SafetensorsIndexLimits {
   static constexpr std::size_t default_header_bytes = 64U * 1024U * 1024U;

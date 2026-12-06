@@ -328,7 +328,7 @@ __device__ __forceinline__ void down_chains(const unsigned char* row_weights,con
 }
 // Down of one CSR batch (<= 16 assignments) for Waves 16-row tiles of the hidden output, width =
 // max_rows. Grid x = batch, y = row tile.
-template<bool Q51,unsigned Waves,bool Q4K=false,bool Round=false>
+template<bool Q51,unsigned Waves,bool Q4K=false,bool Round=false,bool Compact=false>
 __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned char* weights,PrefillRows view,unsigned hidden,unsigned width) {
     constexpr unsigned Outs=16U*Waves,Groups=(Q4K?c1_max_rows:max_rows)/32U;
     const auto& csr=view.csr;
@@ -366,6 +366,10 @@ __global__ __launch_bounds__(32U*Waves) void down_prefill_wmma(const unsigned ch
 #pragma unroll
     for(unsigned e=0;e<8U;++e)if(2U*e+h<count) {
         const unsigned a=2U*e+h;
-        at(view.rawdots,row_of[a])[slot_of[a]*hidden+row]=Round?strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(result[e],nullptr,row):result[e];
+        auto* const raw=at(view.rawdots,row_of[a]);
+        const unsigned index=slot_of[a]*hidden+row;
+        if constexpr(Compact)
+            ::strix::moe_route_bf16_store(reinterpret_cast<std::uint16_t*>(raw),index,result[e]);
+        else raw[index]=Round?strix::ops::glu::epilogue<strix::ops::glu::Round::bf16>(result[e],nullptr,row):result[e];
     }
 }

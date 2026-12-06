@@ -111,6 +111,8 @@ struct CohortPrompt {
     bool reads_scores = false;  // retain this prompt score over the decode program
 };
 
+enum class ForwardRowRole : std::uint8_t { decode = 1U, verify = 2U, prompt = 4U };
+
 // Flat binding order for a mixed resident pass. Score rows are the trailing
 // rows of this member (all verify rows, or the final row of a complete prompt).
 struct CohortForwardMember {
@@ -118,6 +120,12 @@ struct CohortForwardMember {
     std::span<const std::uint32_t> tokens;
     std::uint32_t scores;
     bool first;
+    ForwardRowRole role = ForwardRowRole::decode;
+    bool reads_scores = false;
+    bool prompt_window = false;  // A held-back prompt on the verify route.
+    std::uint32_t live_lanes = 0;
+    std::uint64_t prompt_rows = 0;
+    std::uint64_t positions = 0;
 };
 
 struct CohortPrefillScope {
@@ -462,6 +470,8 @@ public:
     // target remains usable when a draft KV slot or its committed taps are absent.
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
+    // Whether the greedy drafter at this frontier can use the wide verifier's proposal layout.
+    [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     // A backend can skip the whole round hook when every proposal is already
     // resolved and the hook would do no work or change either rank's state.
     [[nodiscard]] virtual bool proposal_round_is_local(std::span<const CohortProposal>) const { return false; }
@@ -562,6 +572,10 @@ public:
         return prompt_route_class(rows);
     }
     virtual void prefill_group(std::span<const CohortPrompt> members);
+    // Length of the leading group that can use one physical packed prefill pass. A return below two
+    // declines packing. Each piece must have the state and terminal scores of its scoped solo prefill.
+    [[nodiscard]] virtual std::size_t packable_prompt_prefix(std::span<const CohortPrompt>) const { return 0U; }
+    virtual void prefill_packed_prompts(std::span<const CohortPrompt> members);
     // Prompt rows inside the decode forward. forward_prompt_rows: the limits (default: none, prompts run in passes of
     // their own). verify_with_prompts runs both phases in one scheduler step and appends each member's tokens as
     // prefill(lane, tokens, first) would, plus verify(groups, tokens, top) (groups may be empty: a forward of prompt
@@ -983,6 +997,8 @@ struct CohortConfig {
     // the backend's CohortBackend::forward_prompt_rows ride in the decode round's forward (oldest first, after every
     // decoding lane's verify rows) instead of passes of their own. A backend with no limits keeps its own passes.
     bool forward_prompts = true;
+    // Pack concurrent cold prefill pieces into a certified single pass (STRIX_SERVE_PACK_PROMPT_CHUNKS=0/1).
+    bool pack_prompt_chunks = false;
     // Off restores the previous prompt-first row grants and ignores the optional limits.
     bool unified_token_budget = true;
     // Zero lets the backend's admitted capacity set that limit.
@@ -1033,6 +1049,7 @@ struct CohortConfig {
         bool select_by_live = false;
         spec::ArmSelectorConfig selector{};
         spec::ArmSelectorConfig arm_selector{};  // policy between drafters of one request
+        spec::AdaptiveDraftPolicy adaptive_draft{};
         std::shared_ptr<const LaneDepthCosts> depth_costs{};  // explicit table or frozen work prior
         std::shared_ptr<const LaneDepthCalibration> startup_depth_calibration{};
         std::shared_ptr<const LaneDepthCosts> startup_depth_costs{};  // greedy singleton only

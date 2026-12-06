@@ -32,6 +32,14 @@ using Geometry = hc::WideGeometry<strix::model::narrow<unsigned>(data::dims::hid
 static_assert(Geometry::width == 10240U && Geometry::stages == 320U && Geometry::stage_pitch == 40U);
 static_assert(Geometry::rank_blocks == 10U && Geometry::down_pack_halves == 320U * 10240U);
 static_assert(Geometry::up_pack_halves == 4U * 2560U * 320U);
+static_assert(Geometry::width_blocks == 320U && Geometry::stream_stages == 80U);
+// The split-K tile policy the hyper-mix bodies were written for (16 waves x 32 lanes x float4).
+using Split = hc::SplitTiles<Geometry>;
+static_assert(Split::tile == 640U && Split::parts == 5U && Split::part == 128U && Split::tile_blocks == 20U &&
+              Split::part_blocks == 4U && Split::tiles_per_stream == 4U);
+using Fast = hc::GeometryList<Geometry>;
+static_assert(hc::find_geometry(Fast{}, 2560U, 4U, 320U) == 0U && hc::find_geometry(Fast{}, 2048U, 4U, 256U) == Fast::size);
+static_assert(hc::has_width(Fast{}, 10240U) && !hc::has_width(Fast{}, 8192U));
 
 }  // namespace
 

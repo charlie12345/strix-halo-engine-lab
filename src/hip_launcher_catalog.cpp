@@ -4,6 +4,10 @@
 #include "strix/hip_integer_projection_runtime.hpp"
 #include "strix/execution_tensor_access.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/q51_grouped_down_contract.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -257,6 +261,7 @@ HipHyperMixLauncherConfig with_ext(HipHyperMixLauncherConfig hyper, const HipLau
 }
 HipMoeExpertsLauncherConfig with_ext(HipMoeExpertsLauncherConfig experts, const HipLauncherCatalogConfig& catalog) {
     experts.wave_rows = catalog.moe_wave_rows;
+    experts.decode_bf16_dot2 = catalog.moe_decode_dot2;
     experts.wave_pair = catalog.moe_wave_rows && catalog.moe_wave_pair;
     return experts;
 }
@@ -294,7 +299,10 @@ moe_route_config(
 // Metadata-only admission. Physical ranges and generations are checked by
 // the HC bundle before publishing its first launcher or enqueueing any work.
 void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
-    const ExecutionRuntimeResources* resources) {
+    const ExecutionRuntimeResources* resources, const hc_tile::Geometry& geometry) {
+    if (!hc_tile::kernel_admits(geometry))
+        throw std::invalid_argument(
+            "HC deferred normalization requires the HC tile geometry its kernels are built for");
     if (!resources || !resources->model_manifest || !resources->tensor_access ||
         compiled.logical_rows != 1U || compiled.request_concurrency != 1U || compiled.device_graph_inputs ||
         compiled.bindings.bindings.size() != compiled.execution.steps.size() ||
@@ -320,13 +328,26 @@ void validate_deferred_hc_catalog_model(const CompiledSerialExecution& compiled,
             return resources->model_manifest->tensors[access->tensor_indices.front()];
         };
         const auto& norm = tensor(0U);const auto& up = tensor(2U);
-        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{10240U} ||
-            norm.byte_size != 40960U || !lane_chain_hyper_output_eligible(up,2560U,4U,320U,0U))
+        if (norm.ggml_type != 0U || norm.dimensions != std::vector<std::uint64_t>{geometry.width()} ||
+            norm.byte_size != geometry.normalized_bytes() ||
+            !lane_chain_hyper_output_eligible(up,geometry.hidden,geometry.streams,geometry.rank,0U))
             throw std::invalid_argument("HC deferred normalization requires F32 wide norm and eligible Q8 up for every mixer");
         ++count;
     }
-    if (count != 97U)
-        throw std::invalid_argument("HC deferred normalization requires all 97 canonical mixers without fallback");
+    if (count != geometry.mixers())
+        throw std::invalid_argument("HC deferred normalization requires every canonical mixer without fallback");
+}
+
+// Wide HC geometry the split-K HC projection kernels are instantiated for (the same description the HIP
+// hyper-mix launcher binds: models/qwen3.8-flash-next.toml).
+constexpr std::uint32_t kHcSplitkHidden = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::dims::hidden);
+constexpr std::uint32_t kHcSplitkStreams = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::hc::count);
+constexpr std::uint32_t kHcSplitkRank = model::narrow<std::uint32_t>(model_data::qwen3_8_flash_next::hc::lowrank);
+
+// A contract value wider than 32 bits saturates, so it fails every 32-bit envelope below.
+constexpr std::uint32_t dim32(std::uint64_t value) {
+    return value > std::numeric_limits<std::uint32_t>::max() ? std::numeric_limits<std::uint32_t>::max()
+                                                            : static_cast<std::uint32_t>(value);
 }
 
 void validate_numerical_catalog_config(const ModelContract& model, const HipLauncherCatalogConfig& config) {
@@ -352,11 +373,21 @@ void validate_numerical_catalog_config(const ModelContract& model, const HipLaun
     if (config.numerical_profile == DecodeNumericalProfile::exact_v5) return;
     if (config.splitk_hyper_projection != numerical_profile_hc_splitk(config.numerical_profile) ||
         config.splitk_hyper_projection_fp64 || config.enable_device_graph_inputs ||
-        config.activation != HipActivationStorage::bf16 || !config.deferred_moe_status ||
-        model.hidden_size != 2560 || model.hc_count != 4 || model.hc_lowrank != 320 ||
-        model.moe_intermediate_size != 640 || model.num_experts != 512 ||
-        model.num_experts_per_token != 10 || model.hidden_layers != 48)
+        config.activation != HipActivationStorage::bf16 || !config.deferred_moe_status || model.hidden_layers == 0U)
         throw std::invalid_argument("HIP catalog numerical profile requires matching canonical eager BF16 arithmetic");
+    // Each requested component is admitted against the model's own shape. The HC split-K/deferred kernels are
+    // compiled for the wide HC geometry of a model description; the routed A8 recipes take runtime H/I/E/K inside
+    // the shared C1 A8 and Q5_1 grouped-down contracts (their weight content is admitted at load and launch).
+    if ((config.splitk_hyper_projection || config.splitk_deferred_norm) &&
+        (model.hidden_size != kHcSplitkHidden || model.hc_count != kHcSplitkStreams || model.hc_lowrank != kHcSplitkRank))
+        throw std::invalid_argument("HIP catalog HC split-K profile requires the compiled wide HC geometry");
+    if (config.a8_down_q51 || config.a8_down_q80 || config.q5k_a8g32_gate_up) {
+        const auto h = dim32(model.hidden_size), i = dim32(model.moe_intermediate_size),
+                   e = dim32(model.num_experts), k = dim32(model.num_experts_per_token);
+        if (!moe_q4k_a8::fits_c1({h, i, e, k}))
+            throw std::invalid_argument("HIP catalog routed A8 profile requires a geometry inside the C1 A8 envelope");
+        (void)q51_grouped_down::required_bytes({h, i, e, k});
+    }
 }
 
 }  // namespace
@@ -447,8 +478,7 @@ void register_complete_hip_kernel_catalog(
         (!config.parallel_hyper_mix || !config.staged_hyper_projections || !config.fused_staged_hyper_mix ||
          !config.typed_hyper_projection || !config.prefetch_typed_hyper_rows ||
          config.splitk_hyper_projection || config.splitk_hyper_projection_fp64 ||
-         config.activation != HipActivationStorage::bf16 || model.hidden_size != 2560 ||
-         model.hc_count != 4 || model.hc_lowrank != 320 || model.hidden_layers != 48 ||
+         config.activation != HipActivationStorage::bf16 || !hc_tile::kernel_admits(hc_tile::of(model)) ||
          model.bytes_bf16 != 2 || model.bytes_fp32 != 4 ||
          config.enable_device_graph_inputs || request.device_graph_inputs || request.require_graph_safe ||
          request.logical_rows != 1 || request.request_concurrency != 1))
@@ -614,7 +644,7 @@ HipLauncherCatalog::HipLauncherCatalog(
     const ModelContract& model,
     HipLauncherCatalogConfig config,
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head)
-    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
+    : device_graph_inputs_(config.enable_device_graph_inputs), deferred_moe_status_(config.deferred_moe_status), splitk_deferred_norm_(config.splitk_deferred_norm), hc_geometry_(hc_tile::of(model)), alternate_lm_head_(std::move(alternate_lm_head)), elementwise_(
           elementwise_config(
               model,
               config.activation)),
@@ -704,7 +734,7 @@ register_for_compiled_execution(
     ExecutionLauncherRegistry& registry,
     const ExecutionRuntimeResources* resources,
     std::shared_ptr<HipGdnIslands> gdn_islands, bool perform_device_setup) {
-    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources);
+    if (splitk_deferred_norm_) validate_deferred_hc_catalog_model(compiled,resources,hc_geometry_);
     if (gdn_islands && (device_graph_inputs_ || alternate_lm_head_ || !deferred_moe_status_ || !resources ||
         (gdn_config_.wave8_q8_input_projections != gdn_config_.wave8_q8_output_projection) ||
         !gdn_island_recurrent_layout_admitted(gdn_config_.recurrent_layout)))

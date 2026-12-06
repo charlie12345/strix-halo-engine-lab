@@ -4,8 +4,10 @@
   quant_q5_1(x)  x float32 [rows, K], K % 32 == 0  -> bytes   (ggml quantize_row_q5_1_ref)
   quant_q4_k(x)  x float32 [rows, K], K % 256 == 0 -> bytes   (ggml quantize_row_q4_K_ref, make_qkx2_quants)
   quant_iq4_nl(x) x float32 [rows, K], K % 32 == 0 -> bytes   (ggml quantize_row_iq4_nl_ref: no imatrix, ntry 7)
+  quant_q5_k(x)  x float32 [rows, K], K % 256 == 0 -> bytes   (ggml quantize_row_q5_K_ref, make_qkx2_quants nmax 31)
+  quant_q6_k(x)  x float32 [rows, K], K % 256 == 0 -> bytes   (ggml quantize_row_q6_K_ref, make_qx_quants nmax 32)
   dequant_q5_1 / dequant_q4_k / dequant_iq4_nl                   (ggml dequantize_row_*)
-  dequant_q5_k / dequant_q6_k / dequant_q8_0                     (dequantize only: read published packs' experts)
+  dequant_q5_k / dequant_q6_k / dequant_q8_0                     (published packs' experts; Q5_K/Q6_K also ours)
 
 The algorithms are ggml's reference ones, vectorised over blocks. Rounding is RNE like ggml's nearest_int for the
 scale search and truncation of (x + 0.5) for Q5_1, as in ggml. Sums are numpy reductions, so a block whose choice sits
@@ -127,6 +129,114 @@ def quant_q4_k(x):
     out[:, 2:4] = m16.view(np.uint8).reshape(-1, 2)
     out[:, 4:16] = scales
     out[:, 16:] = qs
+    return out.tobytes()
+
+
+def _k4_pack_scales(ls, lm):
+    """The 12 scale bytes of a Q4_K / Q5_K block from 6-bit sub-block scales ls and mins lm [nb, 8]."""
+    scales = np.zeros((ls.shape[0], 12), dtype=np.uint8)
+    scales[:, 0:4] = ls[:, 0:4] | ((ls[:, 4:8] >> 4) << 6)
+    scales[:, 4:8] = lm[:, 0:4] | ((lm[:, 4:8] >> 4) << 6)
+    scales[:, 8:12] = (ls[:, 4:8] & 0x0F) | ((lm[:, 4:8] & 0x0F) << 4)
+    return scales
+
+
+def quant_q5_k(x):
+    """ggml quantize_row_q5_K_ref: block 176 bytes = d, dmin (f16), scales[12], qh[32], qs[128]; sub-block scales from
+    make_qkx2_quants(nmax 31, rmin -0.5, rdelta 0.1, nstep 15) with weights av_x + |x|."""
+    rows, k = x.shape
+    if k % QK_K:
+        raise ValueError("Q5_K needs K % 256 == 0")
+    xb = np.ascontiguousarray(x, dtype=np.float32).reshape(-1, 8, 32)
+    nb = xb.shape[0]
+    X = xb.reshape(-1, 32)
+    av = np.sqrt((X * X).sum(1) / np.float32(32))
+    sc, mins, _ = _make_qkx2(X, av[:, None] + np.abs(X), nmax=31, rmin=-0.5, rdelta=0.1, nstep=15)
+    sc, mins = sc.reshape(nb, 8), mins.reshape(nb, 8)
+    max_scale, max_min = sc.max(1), mins.max(1)
+    with np.errstate(divide="ignore"):
+        inv_s = np.where(max_scale > 0, np.float32(63) / max_scale, 0).astype(np.float32)
+        inv_m = np.where(max_min > 0, np.float32(63) / max_min, 0).astype(np.float32)
+    ls = np.minimum(63, _rint(inv_s[:, None] * sc)).astype(np.uint8)
+    lm = np.minimum(63, _rint(inv_m[:, None] * mins)).astype(np.uint8)
+    d16 = (max_scale / np.float32(63)).astype(np.float16)
+    m16 = (max_min / np.float32(63)).astype(np.float16)
+    d_sub = d16.astype(np.float32)[:, None] * ls.astype(np.float32)
+    m_sub = m16.astype(np.float32)[:, None] * lm.astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        Lq = _rint((xb + m_sub[:, :, None]) / np.where(d_sub == 0, 1, d_sub)[:, :, None])
+    Lq = np.where((d_sub == 0)[:, :, None], 0, np.clip(Lq, 0, 31)).astype(np.uint8)  # [nb, 8 sub-blocks, 32]
+    qh = np.zeros((nb, 32), dtype=np.uint8)
+    for g in range(8):                                   # bit g of qh[l] = high bit of value l of sub-block g
+        qh |= ((Lq[:, g, :] >> 4) & 1) << g
+    lo = (Lq & 0x0F).reshape(nb, 4, 2, 32)
+    qs = (lo[:, :, 0, :] | (lo[:, :, 1, :] << 4)).reshape(nb, 128)
+    out = np.empty((nb, 176), dtype=np.uint8)
+    out[:, 0:2] = d16.view(np.uint8).reshape(-1, 2)
+    out[:, 2:4] = m16.view(np.uint8).reshape(-1, 2)
+    out[:, 4:16] = _k4_pack_scales(ls, lm)
+    out[:, 16:48] = qh
+    out[:, 48:] = qs
+    return out.tobytes()
+
+
+def _make_qx(X, nmax=32):
+    """ggml make_qx_quants(n, nmax, x, L, rmse_type 1, qw NULL) over rows of X [B, n]: the scale only (weights x^2,
+    19 iscale trials -(nmax + 0.1 is) / max, is in -9..9)."""
+    f = np.float32
+    idx = np.abs(X).argmax(1)
+    mx = X[np.arange(X.shape[0]), idx]
+    zero = np.abs(mx) < f(1e-15)
+    mxs = np.where(zero, f(1), mx).astype(f)
+    W = X * X
+
+    def trial(iscale):
+        l = np.clip(_rint(iscale[:, None] * X), -nmax, nmax - 1).astype(f)
+        return (W * X * l).sum(1), (W * l * l).sum(1)
+
+    sumlx, suml2 = trial((f(-nmax) / mxs).astype(f))
+    scale = np.where(suml2 > 0, sumlx / np.where(suml2 > 0, suml2, f(1)), f(0)).astype(f)
+    best = scale * sumlx
+    for s in range(-9, 10):
+        if s == 0:
+            continue
+        lx, l2 = trial((-(f(nmax) + f(0.1) * f(s)) / mxs).astype(f))
+        upd = (l2 > 0) & (lx * lx > best * l2)
+        sc = lx / np.where(l2 > 0, l2, f(1))
+        scale = np.where(upd, sc, scale).astype(f)
+        best = np.where(upd, sc * lx, best).astype(f)
+    return np.where(zero, f(0), scale)
+
+
+def quant_q6_k(x):
+    """ggml quantize_row_q6_K_ref: block 210 bytes = ql[128], qh[64], scales[16] (int8), d (f16)."""
+    rows, k = x.shape
+    if k % QK_K:
+        raise ValueError("Q6_K needs K % 256 == 0")
+    f = np.float32
+    xb = np.ascontiguousarray(x, dtype=f).reshape(-1, 16, 16)  # [blocks, sub-block, 16]
+    nb = xb.shape[0]
+    sc = _make_qx(xb.reshape(-1, 16)).reshape(nb, 16)
+    ia = np.abs(sc).argmax(1)
+    max_scale = sc[np.arange(nb), ia]
+    empty = np.abs(max_scale) < f(1e-15)
+    iscale = np.where(empty, f(0), f(-128) / np.where(empty, f(1), max_scale)).astype(f)
+    d16 = np.where(empty, f(0), f(1) / np.where(empty, f(1), iscale)).astype(np.float16)
+    ls = np.minimum(127, _rint(iscale[:, None] * sc)).astype(np.int8)
+    dsub = d16.astype(f)[:, None] * ls.astype(f)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        L = _rint(xb / np.where(dsub == 0, f(1), dsub)[:, :, None])
+    L = np.where((dsub == 0)[:, :, None], 0, np.clip(L, -32, 31)) + 32
+    L = np.where(empty[:, None, None], 0, L).astype(np.uint8).reshape(nb, 2, 4, 32)  # [nb, half, quarter, 32]
+    ql = np.empty((nb, 2, 64), dtype=np.uint8)
+    ql[:, :, :32] = (L[:, :, 0] & 0x0F) | ((L[:, :, 2] & 0x0F) << 4)
+    ql[:, :, 32:] = (L[:, :, 1] & 0x0F) | ((L[:, :, 3] & 0x0F) << 4)
+    qh = (L[:, :, 0] >> 4) | ((L[:, :, 1] >> 4) << 2) | ((L[:, :, 2] >> 4) << 4) | ((L[:, :, 3] >> 4) << 6)
+    out = np.empty((nb, 210), dtype=np.uint8)
+    out[:, 0:128] = ql.reshape(nb, 128)
+    out[:, 128:192] = qh.reshape(nb, 64)
+    out[:, 192:208] = np.where(empty[:, None], 0, ls).astype(np.int8).view(np.uint8)
+    out[:, 208:210] = d16.view(np.uint8).reshape(-1, 2)
     return out.tobytes()
 
 

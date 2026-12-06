@@ -171,7 +171,8 @@ void refuse_foreign_geometry(const gguf::FileInfo& info, const std::string& part
     };
     if ((arch && *arch != qx::kShape.architecture) || mismatch(key("embedding_length").c_str(), kHidden) ||
         blocks_mismatch() || mismatch(key("expert_count").c_str(), kExperts) ||
-        mismatch(key("expert_used_count").c_str(), kTopK)) {
+        mismatch(key("expert_used_count").c_str(), kTopK) ||
+        (qwen_packs::has_h32_experts(info) && mismatch(key("expert_feed_forward_length").c_str(), kFfn))) {
         const auto hidden = number(key("embedding_length").c_str()), blocks = number(key("block_count").c_str());
         const qx::Shape* other = arch && hidden && blocks ? qx::shape_for(*arch, *hidden, *blocks) : nullptr;
         throw std::runtime_error("CUDA Qwen engine build '" + std::string(qx::kShape.name) + "' reads that shape only; " +
@@ -744,7 +745,8 @@ struct Prefill::Impl : BlockFields {
 #if !defined(__CUDA_ARCH__)
 void Prefill::Impl::upload_model() {
     // Retain admission of the original merged headers. `info` below describes device storage after transcode.
-    admission = qwen_packs::admit_model(cfg.model_gguf,qwen_packs::expert_arithmetic_name(cfg.expert_arithmetic));
+    if (!admission.pack)
+        admission = qwen_packs::admit_model(cfg.model_gguf,qwen_packs::expert_arithmetic_name(cfg.expert_arithmetic));
     if(cfg.expert_arithmetic!=qwen_packs::ExpertArithmetic::incumbent && cfg.forms.moe_mma)
         throw std::invalid_argument("explicit GSQ expert arithmetic: single-chain moe_mma composition unqualified");
     if (!admission.pack) throw std::runtime_error("Qwen weight pack not admitted: " + admission.reason);
@@ -1619,6 +1621,15 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     }
 #endif
     m.cfg = qwen_options::resolve_route(config);
+    const bool h32 = m.cfg.expert_arithmetic == qwen_packs::ExpertArithmetic::h32_iq4_nl;
+    if (h32) {
+        const auto inventory = qwen_packs::read_model_inventory(m.cfg.model_gguf);
+        m.admission = qwen_packs::admit_cuda_h32(inventory);
+        if (!m.admission.pack) throw std::invalid_argument(m.admission.reason);
+        refuse_foreign_geometry(inventory, m.cfg.model_gguf);
+        if (m.cfg.expert_narrow || m.cfg.turbo_onfly_nvfp4 || m.cfg.prefill_allocation || m.cfg.qsa_kv_fp16)
+            throw std::invalid_argument("CUDA H32 IQ4_NL requires the native pack images");
+    }
     if (m.cfg.qsa_kv_fp16 && (!m.cfg.decode || m.cfg.export_state || m.cfg.forms.qsa_mma))
         throw std::invalid_argument("FP16 QSA K/V requires resident decode and FP32 attention");
     m.route_policy = *m.cfg.route_policy; // frozen before device work; no second environment lookup
@@ -1665,6 +1676,8 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     }
     const tiered::AllocationBudget budget(m.plan.card.free, m.plan.decision.budget);
     if (m.plan.decision.mode == strix::residency::Mode::tiered) {
+        if (h32)
+            throw std::invalid_argument("CUDA H32 IQ4_NL requires --expert-residency full (tiered host experts use A8)");
         if (m.route_policy.enabled)
             throw std::runtime_error("expert residency: tiered declines BF16 route storage (the host gather writes FP32 raw dots; "
                                      "qwen_moe.cu merge_kernel<true> reads BF16): use --expert-residency full or unset STRIX_QWEN_MOE_ROUTE_BF16");

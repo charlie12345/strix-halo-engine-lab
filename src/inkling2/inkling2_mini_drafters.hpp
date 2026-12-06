@@ -53,8 +53,9 @@ namespace strix::inkling2 {
 [[nodiscard]] inline spec::AdaptiveDraftPolicy mini_adaptive_draft(profile::Name tier) {
     namespace data = model_data::inkling2_mini::drafter::policy::adaptive;
     const auto* setting = envcfg::text(spec::kAdaptiveDraftControl);
+    const auto* table = envcfg::text(spec::kAdaptiveTableControl);  // declared (default) | verify
     return spec::resolve_adaptive_draft(setting ? setting : "", profile::includes_fast(tier),
-        data::block_rows, data::sidecar_from, mini_depth_by_live(tier).rows);
+        data::block_rows, data::sidecar_from, mini_depth_by_live(tier).rows, table ? table : "");
 }
 
 [[nodiscard]] inline std::vector<spec::ChainArm> mini_draft_arms(spec::ChainDrafter* sidecar,

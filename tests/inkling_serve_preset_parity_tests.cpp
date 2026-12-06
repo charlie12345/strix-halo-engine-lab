@@ -9,6 +9,7 @@
 #include "strix/profiles/inkling2_mini.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/serve/resident_kv.hpp"
+#include "strix/spec/draft/fixed_depth.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -55,6 +56,7 @@ profile::Lookup lookup_of(const Env& env) {
     // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
     // previous case exported (an explicit value in `env` is still read through the lookup).
     unsetenv("STRIX_SERVE_FIXED_DEPTH");
+    unsetenv("STRIX_SERVE_DECODING_GROUP_ROWS");
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -231,9 +233,32 @@ int main() {
                   "CUDA TURBO program binds the W8A8 row band");
             check(cuda_turbo ? (depth && std::string_view(depth) == "512") : (!depth || std::string_view(depth) != "512"),
                   "CUDA TURBO program binds the 512-row fixed depth band");
+            const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
+            check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
+                  "CUDA TURBO program binds the 8192-row decoding prompt groups");
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
+    }
+    // C1 depth 7 on the CUDA TURBO program is an explicit rehearsal, never a preset member: the 512-row band
+    // (STRIX_SERVE_FIXED_DEPTH) applies from two lanes, so C1 names the chain depth itself (STRIX_SPEC_FIXED_DEPTH=7).
+    // The resolver passes the explicit value through on both paths; without it the preset binds no chain depth.
+    {
+        Env c1 = base_on;
+        c1["STRIX_SPEC_FIXED_DEPTH"] = "7";
+        for (const Env* env : std::array<const Env*, 2>{&base_on, &c1}) {
+            const auto s = server(*env, std::nullopt, "cuda", profile::Name::turbo);
+            const auto c = cli(*env, std::nullopt, "cuda", profile::Name::turbo);
+            check(s == c && !s.refused, "C1 depth rehearsal: CLI = server");
+            profile::Lookup lookup = lookup_of(*env);
+            std::ostringstream receipt;
+            static_cast<void>(bind_mini_serve_preset(profile::Name::turbo, "cuda", lookup, &receipt));
+            const char* chain = profile::environment(lookup, "STRIX_SPEC_FIXED_DEPTH");
+            check(env == &c1 ? (chain && std::string_view(chain) == "7") : chain == nullptr,
+                  "C1 chain depth 7 is explicit only (the CUDA TURBO preset binds none)");
+        }
+        static_assert(spec::draft::fixed_depth_k(7U, {.max_block = 8U, .max_rows = 8U, .remaining = 64U}) == 7U,
+                      "C1: an explicit K = 7 drafts 7 rows in an 8-row block");
     }
     Env base_override = base_on;
     base_override["STRIX_INK_TENSOR_HEAD"] = "0";
@@ -296,6 +321,8 @@ int main() {
                                           program &&
                                       (s.receipt.find("STRIX_CUDA_DECODE_LANE_ROWS8=1(bound)") != std::string::npos) ==
                                           program &&
+                                      (s.receipt.find("STRIX_SERVE_DECODING_GROUP_ROWS=8192(bound)") !=
+                                       std::string::npos) == program &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);
@@ -406,6 +433,7 @@ int main() {
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
     check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") == nullptr &&
+              envcfg::lookup_unrecorded("STRIX_SERVE_DECODING_GROUP_ROWS") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&

@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <iostream>
@@ -1160,29 +1161,56 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
                                                 expert_gemm::Body body, typename Backend::Stream stream) {
     static_assert(sizeof(ExpertWeights) == 2U * sizeof(weight::microscaled::PackedMatrix), "ExpertWeights = {gate_up, down}");
     const bool mx = Config::format(plan.physical_layer) == weight::microscaled::MatrixFormat::mxfp8;
-    const bool fused_body = body == expert_gemm::Body::grouped_fused;
+    const auto rule = mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations);
+    float gate_cap = 0.0F, up_cap = 0.0F;  // the softcapped SwiGLU caps of the configuration (0: another form)
+    if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+        if (Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+            expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
+                                         Config::Activation::up_cap)) {
+            gate_cap = Config::Activation::gate_cap;
+            up_cap = Config::Activation::up_cap;
+        }
+    }
+    // Fused-body form admission (expert_small_m::fused_decline) before anything is enqueued: a form the fused body does not
+    // implement runs the split small-M body of the same plan. The decline is recorded once per reason and instantiation in
+    // the process decline log, and only when the split body is admitted too (otherwise the launch is refused below).
+    bool fused_body = body == expert_gemm::Body::grouped_fused;
+    auto decline = expert_small_m::FusedDecline::none;
+    if (fused_body) {
+        constexpr bool has_fused = requires { Backend::small_m_fused; };
+        const bool arena_fits = workspace.small_m.arena.size() >=
+            expert_small_m::layout(plan.rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate, true).bytes;
+        decline = expert_small_m::fused_decline(
+            {has_fused, std::is_same_v<typename Config::Combine, Bf16Combine>, mx, gate_cap, up_cap, rule, arena_fits});
+        fused_body = decline == expert_small_m::FusedDecline::none;
+    }
     const auto l = expert_small_m::layout(plan.rows, Config::top_k, Config::experts, Config::hidden, Config::intermediate,
                                             fused_body);
     if (workspace.small_m.arena.size() < l.bytes || matrices.size() != Config::experts) return Backend::invalid_value;
+    if (decline != expert_small_m::FusedDecline::none) {
+        static std::array<std::atomic<bool>, expert_small_m::kFusedDeclines> noted{};
+        if (!noted[static_cast<std::size_t>(decline)].exchange(true, std::memory_order_relaxed))
+            profile::record_decline({std::string(expert_gemm::kOverrideEnv), "fused",
+                                     std::string(expert_gemm::name(mx ? expert_gemm::Body::grouped_mxfp8
+                                                                      : expert_gemm::Body::grouped_w4a4)),
+                                     profile::DeclineOrigin::backend, {},
+                                     expert_small_m::fused_decline_reason(decline)}, std::cerr);
+    }
     auto* const arena = workspace.small_m.arena.data();
     typename Backend::SmallMArgs a{mx, ids.data(), plan.rows, Config::top_k, Config::experts, Config::hidden,
                                    Config::intermediate, plan.combine_rows.data(), plan.assignment_weights.data(),
                                    plan.failure, &matrices.data()->gate_up, arena, input.data(),
-                                   mx ? nullptr : workspace.nvfp4.data(),
-                                   mx ? grouped_w4a4::ScaleRule::nearest : grouped_w4a4::scale_rule(plan.activations)};
-    if constexpr (requires { Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
-        if ((!mx || fused_body) && Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
-            expert_activation::fits_form(expert_activation::Form::softcapped_swiglu, Config::Activation::gate_cap,
-                                         Config::Activation::up_cap)) {
-            a.gate_cap = Config::Activation::gate_cap;
-            a.up_cap = Config::Activation::up_cap;
-        }
+                                   mx ? nullptr : workspace.nvfp4.data(), rule};
+    // The split MXFP8 body runs its activation as a separate launch (no caps in the gate-up epilogue).
+    if (!mx || fused_body) {
+        a.gate_cap = gate_cap;
+        a.up_cap = up_cap;
     }
     if (fused_body) {
-        if constexpr (requires { Backend::small_m_fused; } && std::is_same_v<typename Config::Combine, Bf16Combine>)
-            return Backend::small_m_fused(a, output.data(), stream);
-        else
-            return Backend::invalid_value;
+        // Admitted above: a refusal from here on (invalid input, or a launch error after the prologue was enqueued) is a
+        // step error, never a fallback, since the fused body may already have written the arena.
+        if constexpr (requires { Backend::small_m_fused; }) return Backend::small_m_fused(a, output.data(), stream);
+        else return Backend::invalid_value;
     }
     auto* const fp32 = reinterpret_cast<float*>(arena + l.fp32);
     auto* const bf16 = reinterpret_cast<std::uint16_t*>(arena + l.bf16);

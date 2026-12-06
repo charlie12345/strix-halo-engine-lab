@@ -7,6 +7,7 @@
 // Batch-width invariance: replays the same prompt + generated tokens as verify windows of T = 2..STRIX_QWEN_TMAX (default 8, up to 16) rows from a fresh
 // prefill and requires every row's argmax and logits digest to equal the serial step's. With a ref file (node greedy
 // tokens, comma/space separated), the serial tokens must equal its first G entries.
+#include "strix/cuda/qwen_options.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/cuda/qwen_turbo.hpp"
 #include "qwen_decode_test_plan.hpp"
@@ -78,6 +79,20 @@ int main(int argc_all, char** argv_all) {
     c.release_by_layer = false;
     c.decode = true;
     if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    // The test's legacy positional interface keeps its incumbent settings.
+    // The H32 asset has a profile-governed binding shared with serving.
+    const auto inventory = strix::qwen_packs::read_model_inventory(c.model_gguf);
+    if (strix::qwen_packs::has_h32_experts(inventory) ||
+        inventory.find_metadata(strix::moe_core::h32::metadata_key)) {
+        namespace options = strix::cuda::qwen_options;
+        options::Request request;
+        request.engine = c;
+        request.profile = turbo.profile;
+        request.inputs = turbo.inputs;
+        request.blocks_typed = true;
+        request.auto_mtp = false;
+        c = options::resolve(request, options::Entry::cli).config;
+    }
     const auto prompt_all = tokens_of(argv[4]);
     const auto n = static_cast<std::uint64_t>(std::atoll(argv[5]));
     const auto g = static_cast<std::uint32_t>(std::atoi(argv[6]));

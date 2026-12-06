@@ -393,8 +393,8 @@ function(strix_qwen_cuda_shape suffix shape_id)
         endif()
     endforeach()
     target_compile_definitions(${lib} PUBLIC STRIX_QWEN_EXP_SHAPE=${shape_id})
-    # The binaries a model run needs: serve, prefill service, logits (also writes the TURBO pack), decode e2e (smoke).
-    foreach(app strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-qwen-logits qwen_decode_e2e)
+    # Runtime binaries and the teacher-forced gate for the same compiled shape.
+    foreach(app strix-cuda-qwen-serve strix-cuda-qwen-prefill-service strix-cuda-qwen-logits qwen_decode_e2e qwen_tf_logits)
         get_target_property(app_srcs ${app} SOURCES)
         add_executable(${app}${suffix} ${app_srcs})
         foreach(prop INCLUDE_DIRECTORIES COMPILE_OPTIONS COMPILE_DEFINITIONS CUDA_ARCHITECTURES)

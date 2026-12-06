@@ -18,10 +18,15 @@ namespace strix::serve {
 // (strix/serve/mixed_verify.hpp) are read from the process environment by the serve core. The MoE decode member of the
 // wide set is an engine lever (STRIX_INK_MOE_BLOCK_SCALED_DECODE), not a serve switch.
 // STRIX_MOE_EXPERT_GEMM (moe_core/expert_gemm_select.hpp) is the shared MoE core's body override, read the same way.
-inline constexpr std::array<std::string_view, 3> kServeSwitches{
+// STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): the chained served round of a managed fixed-depth cohort.
+// STRIX_SERVE_DECODING_GROUP_ROWS (CohortConfig::decoding_group_rows, serve/cohort_decode.cpp) is the row budget of
+// one prompt group beside decoding lanes.
+inline constexpr std::array<std::string_view, 5> kServeSwitches{
     "STRIX_SERVE_FIXED_DEPTH",
     "STRIX_SERVE_WIDE_MIXED_GRAPHS",
     "STRIX_MOE_EXPERT_GEMM",
+    "STRIX_SERVE_ROUND_CHAIN",
+    "STRIX_SERVE_DECODING_GROUP_ROWS",
 };
 
 [[nodiscard]] constexpr bool serve_switch_defined(std::string_view env) noexcept {

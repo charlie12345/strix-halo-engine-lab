@@ -53,6 +53,7 @@ GGML_H32_IQ4_NL = ggml_ref_quant.GGML_STRIX_H32_IQ4_NL
 TYPE_NAMES = {GGML_H32_IQ4_NL: "H32_IQ4_NL", GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
 PACKS = ("bf16", "q8_0", "q4_k", "h32_iq4_nl")
+H32_EXPERT_BASIS = "h32-iq4-nl-v1"
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
 # to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
@@ -839,6 +840,8 @@ def write(p, path, tc, tok, blocks, nextn, ple):
     add_meta(g, tc, tok, blocks, nextn, ple)
     if p.ple_proj_q8:
         g.kv(ARCH + ".ple.projection_pack", STR, PLE_PROJECTION_PACK)
+    if p.pack == "h32_iq4_nl":
+        g.kv("strix.expert_basis", STR, H32_EXPERT_BASIS)
     for name, shape, gtype, prod in p.items:
         g.add(name, shape, gtype, nbytes(shape, gtype), prod)
     g.write()
@@ -907,7 +910,7 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if ple_proj_q8:
         rec["main"]["ple_projection_pack"] = PLE_PROJECTION_PACK
     if pack == "h32_iq4_nl":
-        rec["main"]["expert_basis"] = "h32-iq4-nl-v1"
+        rec["main"]["expert_basis"] = H32_EXPERT_BASIS
     if hi:
         rec["main"]["q8_0_experts"] = hi
     if raised:

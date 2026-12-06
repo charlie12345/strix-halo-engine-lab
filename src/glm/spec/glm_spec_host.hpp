@@ -159,7 +159,7 @@ struct MtpOut {
     std::vector<float> h;  // h' [4096]: recycled as the next step's hidden
     ArgMax top;            // rank-local argmax (merge across ranks with argmax_merge)
 };
-// Indexer sharing across draft steps (config index_share_for_mtp_iteration = true, vLLM/SGLang; design notes 6.1 default):
+// Indexer sharing across draft steps (design notes 6.1 default):
 // the catch-up pass (step 0) selects per row; each later single-row draft step reuses the pools selected by the last
 // catch-up row (P0 complete pools at its position) and attends to them plus every position from 4 * P0 to its own
 // (the tail grown by the draft rows: <= 3 + K - 1 positions). Up to 2,051 visible tokens this equals fresh selection.

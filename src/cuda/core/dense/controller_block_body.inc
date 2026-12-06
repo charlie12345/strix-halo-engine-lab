@@ -35,7 +35,7 @@ struct SiteControllers {
 
 template <class Source, bool Banks = false>
 __global__ void __launch_bounds__(core::controller_block::kThreads)
-controller_down_kernel(const __grid_constant__ Source source) {
+controller_output_projection_kernel(const __grid_constant__ Source source) {
     const core::controller_block::Args& a = source.at();
     namespace plan = core::controller_block;
     constexpr unsigned kWidth = kControllerWidth, kIn = 2U * kWidth;

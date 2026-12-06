@@ -2,7 +2,7 @@
 #include "strix/hip_serving_greedy_backend.hpp"
 #include "strix/hip_shared_serving_cohort.hpp"
 #include "strix/hip_setup_quiescence.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/runtime_allocator.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -183,7 +183,7 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         }
         for(std::size_t previous=0;previous<row;++previous) {
             cohort_require(member.session!=members[previous].session && member.scope.stream!=members[previous].scope.stream &&
-                member.resources->ple_lookup!=members[previous].resources->ple_lookup &&
+                member.resources->ple_embedding_lookup!=members[previous].resources->ple_embedding_lookup &&
                 member.resources->ple_prefetch!=members[previous].resources->ple_prefetch,
                 "serving cohort sessions share stream, history, PLE or session metadata");
         }
@@ -227,13 +227,13 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         cohort_check(hipPeekAtLastError(),"serving cohort stale error before submission");
         for(std::size_t row=0;row<targets.size();++row) {
             const auto& member=members[row]; const auto& resources=*member.resources;
-            if(resources.ple_lookup && resources.ple_hash_contract && resources.ple_prefetch) {
+            if(resources.ple_embedding_lookup && resources.ple_history_hash_contract && resources.ple_prefetch) {
                 const auto found=std::find_if(member.serial->execution.steps.begin(),member.serial->execution.steps.end(),
                     [](const auto& step){return step.op==SerialOp::ple;});
                 cohort_require(found!=member.serial->execution.steps.end(),"serving cohort PLE resources have no PLE step");
-                start_ple_lookup_prefetch(*resources.ple_hash_contract,found->id,targets[row].input.token,
+                start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract,found->id,targets[row].input.token,
                     targets[row].input.position,*resources.model_manifest,*resources.model_weights,*resources.tensor_access,
-                    *resources.session_state_layout,*resources.session_state_memory,*resources.ple_lookup,*resources.ple_prefetch);
+                    *resources.session_state_layout,*resources.session_state_memory,*resources.ple_embedding_lookup,*resources.ple_prefetch);
             }
         }
         for(std::size_t step=0;step<steps;++step) {
@@ -310,7 +310,7 @@ void HipServingCohort::execute(std::span<ServingCohortTarget> targets) {
         if(submitted) { s.failed=true; s.guard->recover_or_fail_stop(); }
         for(std::size_t row=0;row<targets.size();++row) {
             const auto& resources=*members[row].resources;
-            if(resources.ple_lookup && resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+            if(resources.ple_embedding_lookup && resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
             targets[row].selected.reset();
             if(submitted) native[row]->poison_cohort_target();
             else native[row]->publish_cohort_target(targets[row].input,{});

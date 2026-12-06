@@ -117,7 +117,7 @@ STRIX_MOE_ROUTE_HD inline float route_logit_score(RouteScore score, float z) {
 // the row's bias class. x: [rows][hidden]; weight: [experts][hidden]; bias spans: [experts] (bias_image may be empty
 // when image_rows is empty). Outputs: scores [rows][experts], ids / weights [rows][top_k].
 template <class Dot, class Math>
-void route_project_rows_ref(const RoutePolicy& policy, std::span<const float> x, std::size_t rows, std::size_t hidden,
+void router_logit_projection_rows_ref(const RoutePolicy& policy, std::span<const float> x, std::size_t rows, std::size_t hidden,
                             std::span<const float> weight, std::span<const float> bias, std::span<const float> bias_image,
                             std::span<const std::uint8_t> image_rows, std::span<float> scores,
                             std::span<std::uint32_t> ids, std::span<float> weights) {

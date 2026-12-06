@@ -137,7 +137,7 @@ Lin make_lin(unsigned N, unsigned K, unsigned bits) {
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     Lin l;
-    sok(strix_weights_prepare_parts(g_ctx, &p, &g_st, &l.w), "prepare");
+    sok(strix_stage_resident_weights_parts(g_ctx, &p, &g_st, &l.w), "prepare");
     l.N = N;
     l.K = K;
     l.bits = bits;

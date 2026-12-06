@@ -161,11 +161,28 @@ struct Builder {
 };
 
 // Prompt-route operands of a contract laid out like the converter's output (beta/alpha F32 like the q4_k pack).
-ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0) {
+// hc: also the typed Q8 hyper-connection chain (Q8_0 up/down, F32 inject; tests/qwen_lever_capability_tests.cpp layout),
+// so the capability prompt route admits the HC family.
+ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0, bool hc = false) {
     const auto g = KnownWindowGeometry::of(c);
     Builder b;
+    const auto hc_width = c.hidden_size * c.hc_count;
+    const auto add_hc = [&](const std::string& stem, bool inject) {
+        b.q8m(stem + "up.weight", c.hc_lowrank, hc_width);
+        b.q8m(stem + "down.weight", hc_width, c.hc_lowrank);
+        if (inject) b.add(stem + "inject.weight", {hc_width, c.hc_count}, 0U, 4U * hc_width * c.hc_count);
+    };
     for (std::uint32_t l = 0; l < c.hidden_layers; ++l) {
         const auto p = "blk." + std::to_string(l) + ".";
+        if (hc) {
+            const auto hc_first = b.m.tensors.size();
+            add_hc(p + "hc_attn_", true);
+            add_hc(p + "hc_ffn_", true);
+            for (auto i = hc_first; i < b.m.tensors.size(); ++i) {
+                b.m.tensors[i].layer = l;
+                b.m.tensors[i].role = TensorRole::dense_projection;
+            }
+        }
         const auto first = b.m.tensors.size();
         if ((l + 1U) % c.full_attention_interval != 0U) {
             b.q8m(p + "attn_qkv.weight", g.hidden, g.gdn_qkv_rows());
@@ -191,6 +208,10 @@ ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_ov
         b.q8m(p + "ffn_up_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_down_shexp.weight", g.shared_intermediate, g.hidden);
         b.add(p + "ffn_gate_inp_shexp.weight", {g.hidden}, 0U, 4U * g.hidden);
+    }
+    if (hc) {
+        add_hc("output_hc_", false);
+        b.m.tensors[b.m.tensors.size() - 2U].role = b.m.tensors.back().role = TensorRole::dense_projection;
     }
     b.q8m("output.weight", g.hidden, c.vocab_size);
     b.m.tensors.back().role = TensorRole::output_head;
@@ -299,9 +320,9 @@ int main() try {
             6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN bytes");
         expect(g.gdn_q8_large_projection_bytes() == 2560ULL / 32ULL * 34ULL * (10240ULL + 6144ULL) +
             6144ULL / 32ULL * 34ULL * 2560ULL, "FN GDN large bytes");
-        const auto qsa_attention = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
-        expect(g.qsa_projection_bytes() == qsa_attention + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL), "FN QSA bytes");
-        expect(g.qsa_bf16_indexer_projection_bytes() == qsa_attention + 2560ULL * (512ULL + 128ULL) * 2ULL, "FN QSA bf16 bytes");
+        const auto indexed_key_attention = 2560ULL / 32ULL * 34ULL * (12288ULL + 512ULL + 512ULL) + 6144ULL / 32ULL * 34ULL * 2560ULL;
+        expect(g.qsa_projection_bytes() == indexed_key_attention + 2560ULL / 32ULL * 34ULL * (512ULL + 128ULL), "FN QSA bytes");
+        expect(g.qsa_bf16_indexer_projection_bytes() == indexed_key_attention + 2560ULL * (512ULL + 128ULL) * 2ULL, "FN QSA bf16 bytes");
         expect(g.hyper_projection_bytes(false) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL) + 10240ULL * 4ULL * 4ULL &&
             g.hyper_projection_bytes(true) == 2ULL * (10240ULL / 32ULL * 34ULL * 320ULL), "FN hyper bytes");
         expect(g.head_bytes(248320U) == 2560ULL / 32ULL * 34ULL * 248320ULL, "FN head bytes");
@@ -399,7 +420,7 @@ int main() try {
         const auto f16 = qwen_lever::prompt_f16_families(q4, p, full_decode());
         expect(f16.families == strix::kFastPrefillCapF16, "Qwen4: GDN, QSA, shared and HC families handed over");
         for (const char* site : {" gdn_in=engaged", " gdn_out=engaged", " qsa_qkv=engaged", " qsa_out=engaged",
-                 " shared_gate_up=engaged", " shared_down=engaged",
+                 " shared_expert_gate_and_up=engaged", " shared_down=engaged",
                  " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2"})
             expect(f16.receipt.find(site) != std::string::npos, std::string("receipt names") + site + ": " + f16.receipt);
         expect(qwen_lever::prompt_f16_width(64U) && qwen_lever::prompt_f16_width(8192U) && !qwen_lever::prompt_f16_width(0U) &&
@@ -413,7 +434,7 @@ int main() try {
         const auto of = qwen_lever::prompt_f16_families(odd, p, full_decode());
         expect(!(of.families & strix::kFastPrefillCapShared) && (of.families & strix::kFastPrefillCapGdn) &&
             of.receipt.find(" shared_down=declined:width-544") != std::string::npos &&
-            of.receipt.find(" shared_gate_up=declined:family-width") != std::string::npos,
+            of.receipt.find(" shared_expert_gate_and_up=declined:family-width") != std::string::npos,
             "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
         // The QSA output reaches launch_dense_f16 on this route only through the decode wave8 Q8_0 output organization
         // (no dense A8): without it the QSA family is declined, so neither receipt nor identity claims FP16 rows.
@@ -766,7 +787,7 @@ int main() try {
                 expect(((pair.fast_components & kFastPrefillCapHcInjectNorm) != 0U) == fold_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(no_fold)) == fold_on &&
                     (!fold_on || !numerical_profile_pair_admitted(no_hc)),
-                    "HC fold requires admitted HC and has its own identity: " + what);
+                    "HC fold requires admitted HC and has its own identity: " + what + " (" + cli.options.capability_prompt_f16_receipt + ")");
                 if (fold) {
                     const auto& receipt = cli.options.capability_prompt_f16_receipt;
                     expect(receipt.find(fold_on ? "hc_inject_norm=launcher-gated" : "hc_inject_norm=declined") != std::string::npos,
@@ -791,7 +812,7 @@ int main() try {
                     numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
                     numerical_profile_pair_identity(pair) == numerical_profile_pair_identity(numerical_profile_pair(scored.options)) &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(hc_incumbent)) == hc_on,
-                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what);
+                    "HC INT8 tier, incumbent identity and CLI/server/teacher parity: " + what + " (" + cli.options.capability_prompt_f16_receipt + ")");
                 if (hc_down_i8) {
                     auto master = prompt;
                     master.prefill_exact_fp16 = true;

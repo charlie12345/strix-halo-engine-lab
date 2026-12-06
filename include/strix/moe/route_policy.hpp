@@ -221,7 +221,7 @@ struct RouteStridedFmaXor32 {
 };
 
 template <class Dot, class Math>
-RouteScorePair route_project_sigmoid_ref(std::span<const float> hidden, std::span<const float> weight, float bias) {
+RouteScorePair router_logit_projection_sigmoid_ref(std::span<const float> hidden, std::span<const float> weight, float bias) {
     return route_sigmoid_score_pair<Math>(Dot::dot_ref(hidden, weight), bias);
 }
 

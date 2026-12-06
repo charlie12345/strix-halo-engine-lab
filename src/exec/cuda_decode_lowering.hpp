@@ -82,7 +82,7 @@ struct GroupedPlanLeaf {
     GroupedPhase phase;
 };
 
-struct GroupedDecodePlan {
+struct ExpertBatchDecodePlan {
     moe_core::device_grouped::Args args;
     std::span<unsigned> scratch;
     unsigned* route_status;
@@ -90,7 +90,7 @@ struct GroupedDecodePlan {
 
 // Scratch added to the existing resident route and BF16 activation images.
 // R1 needs at most one tile per selected expert.
-struct GroupedDecodeScratch {
+struct ExpertBatchDecodeScratch {
     std::span<unsigned> words;
     std::span<float> values;
     std::span<moe_core::device_grouped::TileRows> descriptors;
@@ -103,7 +103,7 @@ struct GroupedDecodeScratch {
         return std::size_t{top_k} * (1U + std::max(hidden, 2U * intermediate));
     }
 
-    [[nodiscard]] GroupedDecodePlan bind(unsigned experts, unsigned top_k, unsigned rows_per_tile,
+    [[nodiscard]] ExpertBatchDecodePlan bind(unsigned experts, unsigned top_k, unsigned rows_per_tile,
                                          const moe_core::device_grouped::ExpertWeights* matrices,
                                          unsigned* ids, float* weights, unsigned* failure,
                                          std::uint16_t* bf16, unsigned hidden, unsigned intermediate) const {
@@ -254,7 +254,7 @@ template <unsigned Experts, unsigned TopK>
 #endif
 
 template <class Add, class Clear>
-void lower_grouped_decode(const moe_core::device_grouped::Args& plan, std::span<unsigned> scratch,
+void lower_expert_batch_decode(const moe_core::device_grouped::Args& plan, std::span<unsigned> scratch,
                           weight::microscaled::MatrixFormat format, const float* input, float* output,
                           float gate_cap, float up_cap, const Add& add, const Clear& clear) {
     if (plan.rows != 1U || scratch.size() != 2U * std::size_t{plan.experts} + 2U)
@@ -269,11 +269,11 @@ void lower_grouped_decode(const moe_core::device_grouped::Args& plan, std::span<
     const auto gate_width = 2U * w.intermediate;
     add(moe_core::grouped_rows::GatherArgs{input, w.hidden, plan.csr.rows, plan.top_k,
                                           w.hidden, w.bf16, w.hidden, out.failure}, false);
-    add(GroupedProjection{{out.gate_up, out.tile_capacity, w.hidden, gate_width, out.tile_count, out.failure, 1U},
+    add(BatchedExpertProjection{{out.gate_up, out.tile_capacity, w.hidden, gate_width, out.tile_count, out.failure, 1U},
                           format}, false);
     add(GroupedActivation{{w.fp32, w.bf16, plan.top_k, w.intermediate, gate_width, w.intermediate, out.failure},
                           gate_cap, up_cap}, false);
-    add(GroupedProjection{{out.down, out.tile_capacity, w.intermediate, w.hidden, out.tile_count, out.failure, 1U},
+    add(BatchedExpertProjection{{out.down, out.tile_capacity, w.intermediate, w.hidden, out.tile_count, out.failure, 1U},
                           format}, false);
     add(moe_core::grouped_rows::CombineArgs{w.fp32, w.hidden, out.combine_rows, out.assignment_weights, plan.rows,
                                            plan.top_k, w.hidden, output, w.hidden, out.failure}, false);

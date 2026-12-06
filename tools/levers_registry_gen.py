@@ -43,7 +43,7 @@ SITE_TIERS = {
     # docs/engine/scheduling/multi-request-cohort.md: merged QSA part 2 is bitwise equal.
     "STRIX_COHORT_QSA2_MERGED": "exact",
     # docs/getting-started/engine-reference.md: GDN window columns retain identical outputs and state.
-    "STRIX_GDN_WINDOW_COLUMNS": "exact",
+    "STRIX_GDN_ROW_SPAN_COLUMNS": "exact",
     # docs/decisions/decision-register.md X-007: bit-exact split-K normalized rows.
     "STRIX_HC_ROWS_FUSED_NORM": "exact",
     # docs/optimizations.md#qwen-qsa: exact stages and batch scheduling.

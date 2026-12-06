@@ -15,7 +15,7 @@ void expect(bool condition, const char* message) {
 
 constexpr std::size_t rows = 4;
 constexpr std::uint32_t heads = 2;
-using Hashes = std::array<strix::PleHashResult, rows>;
+using Hashes = std::array<strix::PleHistoryHashResult, rows>;
 using Ids = std::array<std::uint32_t, rows * heads>;
 
 // CPU copy oracle for the caller's deferred gather: one distinct byte per head.
@@ -91,7 +91,7 @@ int main() {
         deferred == tail, "short staged extent rejects without changing fallback");
     expect(accept_staged_gather(hashes, 0, ids, true, deferred) == 0 && deferred == tail,
         "invalid head geometry rejects without changing fallback");
-    expect(accept_staged_gather(hashes, strix::PleHashContract::maximum_heads + 1U, ids, true, deferred) == 0 &&
+    expect(accept_staged_gather(hashes, strix::PleHistoryHashContract::maximum_heads + 1U, ids, true, deferred) == 0 &&
         deferred == tail, "oversized head geometry rejects without changing fallback");
     deferred = {1};
     expect(accept_staged_gather(std::span(hashes).first(2), heads, ids, true, deferred) == 2 && deferred.empty(),

@@ -1220,7 +1220,7 @@ template <typename In>
 void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint32_t K, std::uint32_t E, const void* w,
     std::uint32_t width, std::uint32_t outs, const std::uint32_t* offsets, const std::uint32_t* pairs, ExactAddr<float> out,
     std::uint32_t out_offset, const std::uint32_t* status, hipStream_t stream) {
-#define STRIX_EXACT_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_grouped_projection_kernel<In, WeightKind::kind_name>), \
+#define STRIX_EXACT_CASE(kind_name) STRIX_HIP_LAUNCH_GGL(Wave32, HIP_KERNEL_NAME(exact_batched_expert_projection_kernel<In, WeightKind::kind_name>), \
     dim3(outs / kExactOut, E), dim3(32U * kExactWaves), 0, stream, input, K, w, width, outs, offsets, pairs, out, out_offset, status)
     switch (kind) {
     case WeightKind::f32: STRIX_EXACT_CASE(f32); break;
@@ -2773,8 +2773,8 @@ KnownMoeRowsPrepared prepare_known_moe_rows(std::span<const ExecutionDispatchCon
             row.resources->tensor_access != first.resources->tensor_access ||
             row.resources->session_state_layout != first.resources->session_state_layout ||
             row.resources->session_state_memory != head.resources->session_state_memory ||
-            row.resources->ple_lookup != head.resources->ple_lookup ||
-            row.resources->ple_hash_contract != head.resources->ple_hash_contract ||
+            row.resources->ple_embedding_lookup != head.resources->ple_embedding_lookup ||
+            row.resources->ple_history_hash_contract != head.resources->ple_history_hash_contract ||
             row.resources->ple_prefetch != head.resources->ple_prefetch ||
             row.session_state_layout != first.session_state_layout || row.session_state_memory != head.session_state_memory ||
             row.session_state_memory != row.resources->session_state_memory ||

@@ -24,7 +24,7 @@ struct View {
 struct Roles {
     std::uint32_t hidden, gdn_value_width, attention_width, gdn_key_width;
     [[nodiscard]] constexpr View gdn_qkv() const { return {hidden, 2U * gdn_key_width + gdn_value_width}; }
-    [[nodiscard]] constexpr View gdn_gate() const { return {hidden, gdn_value_width}; }
+    [[nodiscard]] constexpr View gdn_decay_input() const { return {hidden, gdn_value_width}; }
     [[nodiscard]] constexpr View attention_query_gate() const { return {hidden, 2U * attention_width}; }
     // GDN output: value_heads x value_head_dim -> hidden.
     [[nodiscard]] constexpr View gdn_output() const { return {gdn_value_width, hidden}; }

@@ -324,7 +324,7 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
 #if defined(__HIPCC__)
         if (narrow && moe_core::grouped_microscaled::register_wmma::wide_pretile_enabled()) {
             const auto& device = strix::hip::arch::detail::current_device_caps();
-            decoder.set_wide_grouped_decode(lowprec::grouped_decode_capability(
+            decoder.set_wide_expert_batch_decode(lowprec::expert_batch_decode_capability(
                 lowprec::capabilities(lowprec::device_for_gfx(device.arch))));
         }
 #endif

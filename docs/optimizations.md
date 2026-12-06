@@ -742,7 +742,7 @@ Populate the file-backed PLE n-gram table once more right before the HTTP server
 
 ### Prompt-group PLE gather staging
 
-**Engine:** `qwen`. **Control:** `STRIX_PLE_STAGE_SERVE`. **Default:** ON.
+**Engine:** `qwen`. **Control:** `STRIX_PLE_PREPARED_ROWS_SERVE`. **Default:** ON.
 
 In a prompt group, gather the next segment's PLE rows on a stage thread into the other staging slot while the current segment gathers inline.
 
@@ -750,7 +750,7 @@ In a prompt group, gather the next segment's PLE rows on a stage thread into the
 - **Automatic selection:** Every multi-segment prompt group.
 - **Fallback notice:** None; a stage that does not match position, every row id and the table source is discarded and the rows are gathered inline.
 - **Exactness evidence:** Token ids and prompt/final committed-state digests equal ON vs OFF (solo 8K and 8x1024 groups).
-- **Off switch:** STRIX_PLE_STAGE_SERVE=0
+- **Off switch:** STRIX_PLE_PREPARED_ROWS_SERVE=0
 - **Measured gain:** Inline PLE gather of a cold first 8x1024 group 183 vs 403 ms. 8x1024 makespan in two paired legs: 25.30 vs 25.19 s (within noise). Warm per-segment gathers are 10-50 ms, so the ceiling is about 1 % of a group.
 - **Implementation / evidence:** `src/hip_ple_launcher.hip` (`stage_serve`), `include/strix/ple_staged_gather.hpp`
 
@@ -849,8 +849,8 @@ gather itself is unchanged and finds the pages ready or joins them in flight.
   Kernel 7.4.0-rc1 on the measuring node.
 - **Diagnostics:** `STRIX_PLE_GAP_WITNESS=1` (see the rolling controls above) prints the uncovered stream interval
   per eager decode step.
-- **Implementation / evidence:** [backend](../src/ple_lookup.cpp), [route gate](../apps/hip_decode_token_main.cpp),
-  [witness](../include/strix/ple_gap_witness.hpp), [tests](../tests/ple_lookup_tests.cpp)
+- **Implementation / evidence:** [backend](../src/ple_embedding_lookup.cpp), [route gate](../apps/hip_decode_token_main.cpp),
+  [witness](../include/strix/ple_gap_witness.hpp), [tests](../tests/ple_embedding_lookup_tests.cpp)
 
 <a id="qwen-defaults"></a>
 
@@ -6144,7 +6144,7 @@ the inline copy work list. Receipt staged_rows counts the full accepted block.
 Copy semantics, numerical identities, worker-error fallback and slot events are
 unchanged. CPU acceptance/fallback regression coverage is provided by
 `strix-ple-staged-gather-tests`; native local CI passed the PLE launcher and staged-gather
-fixtures. The staged versus `STRIX_PLE_STAGE_PREFETCH=0` gathered-byte comparison
+fixtures. The staged versus `STRIX_PLE_PREPARED_ROWS_PREFETCH=0` gathered-byte comparison
 remains open and nonblocking; the fixtures do not establish that comparison.
 
 ## Exact bundle control and reservation contract
@@ -6310,7 +6310,7 @@ BUILD_HIP/strix-hip-moe-wmma-prefill-tests direct-b
 BUILD_HIP/strix-hip-moe-wmma-prefill-tests direct-b-timing 15
 ```
 
-Timing byte-checks the production `project_prefill_f16x_da16_mg` specialization
+Timing byte-checks the production `project_quantized_prefill_f16x_da16_mg` specialization
 against direct-B at the resolved tune, including every output/status/maxima/CSR
 byte and the complete DA16 image. Both timed kernels include last-CTA completion.
 Arrival counters and maxima are reset before each launch, outside the interval.
@@ -6792,7 +6792,7 @@ relative and sink projections stay BF16.
 **Engine:** shared (HIP). **Control:** a model's qualification arm `weights.attention_head.sp4t@1` with a calibrated
 `strix.sp4t` pack (`STRIX_LOWBIT_PACK`). **Default:** inactive unless a model loads SP4 attention projections.
 
-**Shared home:** `resident_q8_projections_admitted` / `enqueue_resident_q8_projections` (`src/core/resident_q8_rows.hpp`):
+**Shared home:** `resident_q8_weight_projections_admitted` / `enqueue_resident_q8_weight_projections` (`src/core/resident_q8_rows.hpp`):
 a run of `strix.sp4t` projections sharing one input (query, key and value of one visit) is one small-M
 `gemm_sp4<Capacity>` launch, each projection scaled by its tensor's 2^base, admitted under the group-scale form only
 (as the standalone SP4 entry). Policy `weights.attention_head.sp4t@1` (tagged attention roles and the head in
@@ -6808,7 +6808,7 @@ a run of `strix.sp4t` projections sharing one input (query, key and value of one
 | model | SP4 grouped projections |
 |---|---|
 | inkling2-mini | bound (explicit decode-only arm, HIP) |
-| qwen3.8-flash-next, qwen3.8-27b, deepseek-v4.1-flash, glm-5.3-flash, minimax-m3.1-flash, hy4-flash, nemotron-3.5-bolt-e4b | not bound: no calibrated `strix.sp4t` pack of their attention projections; reachable through `enqueue_resident_q8_projections` on HIP (CUDA has no SP4 consumer) |
+| qwen3.8-flash-next, qwen3.8-27b, deepseek-v4.1-flash, glm-5.3-flash, minimax-m3.1-flash, hy4-flash, nemotron-3.5-bolt-e4b | not bound: no calibrated `strix.sp4t` pack of their attention projections; reachable through `enqueue_resident_q8_weight_projections` on HIP (CUDA has no SP4 consumer) |
 
 <a id="inkling2-served-chunk-ladder"></a>
 
@@ -6840,14 +6840,14 @@ Without `--prefill-rows`, the CUDA server loads the command line's chunk (8192 r
 
 ## Inkling 2 Mini CUDA served decode: packed lone-lane MoE form
 
-**Engine:** `inkling2-mini` (CUDA server). **Control:** --packed-decode / --grouped-decode (CLI and CUDA server). **Default:** ON (CUDA, every tier): every decode row on the packed one-row body; a cohort pass runs its rows in microscaled_r1::launch_rows (<= 16 rows per launch, each row the bits of a one-row launch).
+**Engine:** `inkling2-mini` (CUDA server). **Control:** --packed-decode / --expert-batch-decode (CLI and CUDA server). **Default:** ON (CUDA, every tier): every decode row on the packed one-row body; a cohort pass runs its rows in microscaled_r1::launch_rows (<= 16 rows per launch, each row the bits of a one-row launch).
 
-The CUDA server builds its decoder with the command line's decode form: every decode row runs the packed one-row MoE body, a cohort pass in one rows launch per 16 rows, so every lane's bits equal its lone run at any cohort width. The grouped tile stays as the explicit --grouped-decode switch, in no tier's defaults. The served ids change against main's grouped server. CLI == server ids stay open: the server serves the held-back route (the last prompt token decoded as the first decode row), the CLI emits the first id from its prefill chunk.
+The CUDA server builds its decoder with the command line's decode form: every decode row runs the packed one-row MoE body, a cohort pass in one rows launch per 16 rows, so every lane's bits equal its lone run at any cohort width. The grouped tile stays as the explicit --expert-batch-decode switch, in no tier's defaults. The served ids change against main's grouped server. CLI == server ids stay open: the server serves the held-back route (the last prompt token decoded as the first decode row), the CLI emits the first id from its prefill chunk.
 
 - **Shared home:** include/strix/serve/decode_form.hpp (serve::resolve_decode_form); src/moe_core/microscaled_r1.hpp (packed one-row body, launch_rows).
 - **Tier and regime:** EXACT reference (the CLI's EXACT decode form; the served ids change from main's grouped bits); RTX PRO server, 8 slots, C1 and C8.
 - **Exactness evidence:** EXACT reference = the CLI's packed decode form. The served EXACT ids CHANGE against main's grouped server (q20 / q35: DIFFER); every lane equals its lone run at any width (q39 / q41 / q42: C8 lanes == C1 8/8, FAST == EXACT; CUDA fixture run_r1_rows: every launch_rows row == a one-row launch). CLI == server (fixed defect): the CUDA server runs the command line's route by default (served route row kMiniServedCliRoute, builtin 1; STRIX_INK_SERVED_CLI_ROUTE=0 = the former held-back route, where the last prompt token was the first decode row: q43 1/8 ids equal to the CLI). It prefills every prompt row on the CLI's calls and emits the first id from the final prefill row: q45 8/8 server ids == CLI ids (same rendering, reasoning_effort none) at the held-back route's speed (C1 102.1 vs 103.0 tok/s, C8 209.5-215.1 vs 213.0-213.3, gap 177-180 vs 177-179 ms, slot bytes equal); q44 fixture: served prefill == CLI prefill bitwise (first id, scores, KV, histories, 4 decode steps; pieces included). The served EXACT ids change from the held-back route's to the CLI's. A HIP server runs the route only with STRIX_INK_SERVED_CLI_ROUTE=1. Main's grouped server was not CLI == server either (q20). HIP (gfx1151, C8, 8 prompts x 256 tokens, EXACT): the default served route's ids equal the command line route's (receipts S9 == EB8 == EB8z, 8/8); main's held-back cohort route with grouped decode (EA8) differs in 7 of 8 prompts, so the HIP served EXACT ids also change, to the CLI's.
-- **Off switch:** --grouped-decode.
+- **Off switch:** --expert-batch-decode.
 - **Measured gain:** RTX PRO 6000 server (context 34816, 8 slots, EXACT): C1 decode 66.5 tok/s (main's grouped served form, q36) -> 100.2 tok/s (q42) / 100.7 tok/s (q43); C8 aggregate 166.8 tok/s (aa53a1a07, q27) -> 207.0 / 212.2 / 212.6 tok/s (q42, 3 reps). Ticket q42.
 - **Preconditions:** CUDA server; HIP server: only through the served route lever row (refuses the flags).
 

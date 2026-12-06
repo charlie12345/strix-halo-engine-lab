@@ -23,7 +23,7 @@
 #include <string>
 #include <string_view>
 
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/row_budget.hpp"
 

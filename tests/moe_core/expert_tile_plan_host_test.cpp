@@ -39,7 +39,7 @@ void reference(const std::vector<int>& ids, unsigned experts, etp::Plan p, std::
     tiles[2u * p.max_ctas] = live;
 }
 
-// Reference tile by TOKEN count (vLLM 7cb5dae22 inkling2/nvidia/ops/trtllm_bmm.py:66 _TILES, tokens <= 4096 here).
+// Reference tile selection by token count, for at most 4096 tokens.
 unsigned reference_tile(unsigned tokens) {
     return tokens <= 8u ? 8u : tokens <= 128u ? 16u : tokens <= 384u ? 32u : tokens <= 768u ? 64u : tokens <= 4096u ? 128u : 256u;
 }

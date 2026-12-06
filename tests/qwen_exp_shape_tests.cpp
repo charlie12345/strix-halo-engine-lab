@@ -33,7 +33,7 @@ static_assert(qx::kFlashNext.index_budget == 2048 && qx::kFlashNext.compress_rat
 static_assert(qx::kFlashNext.experts == 512 && qx::kFlashNext.top_k == 10 && qx::kFlashNext.ffn == 640);
 static_assert(qx::kFlashNext.shared_ffn == 640 && qx::kFlashNext.vocab == 248320);
 static_assert(qx::kFlashNext.ple_heads == 16 && qx::kFlashNext.ple_head_dim() == 160);
-static_assert(qx::kFlashNext.ple_hash_base == 20000000 && qx::kFlashNext.ple_hash_seed == 1234);
+static_assert(qx::kFlashNext.ple_history_hash_base == 20000000 && qx::kFlashNext.ple_history_hash_seed == 1234);
 static_assert(qx::kFlashNext.architecture == "qwen4exp" && qx::kFlashNext.shape_suffix.empty());
 
 // Qwen4-35B-A3B (models/qwen4-35b-a3b.toml, q4_map SPEC §0).
@@ -44,7 +44,7 @@ static_assert(qx::kQwen4_35b.gdn_value_width() == 4096 && qx::kQwen4_35b.gdn_con
 static_assert(qx::kQwen4_35b.qsa_heads == 16 && qx::kQwen4_35b.qsa_group() == 8 && qx::kQwen4_35b.index_top_k() == 512);
 static_assert(qx::kQwen4_35b.experts == 256 && qx::kQwen4_35b.top_k == 8 && qx::kQwen4_35b.ffn == 512);
 static_assert(qx::kQwen4_35b.shared_ffn == 512 && qx::kQwen4_35b.ple_head_dim() == 128);
-static_assert(qx::kQwen4_35b.ple_hash_base == 10000000 && qx::kQwen4_35b.ple_hash_divisor == 512);
+static_assert(qx::kQwen4_35b.ple_history_hash_base == 10000000 && qx::kQwen4_35b.ple_history_hash_divisor == 512);
 static_assert(qx::kQwen4_35b.architecture == "qwen4exp" && !qx::kQwen4_35b.shape_suffix.empty());
 
 // The engine's divisibility assumptions, for every shape (tiles of 256 features, HC tiles of 16 x 128, Q8 blocks).

@@ -15,12 +15,12 @@
 //           line to be EQUAL and every requested file to provide compatible records.
 //   --verify-window-only compares the prepared small-window union with serial one-row identity,
 //   then times R=1..8 against the incumbent decode plan on the same routes. R=1 is a control.
-//   --grouped-decode-only compares grouped gate/up and down against packed rows at R=8/17/32/33/64.
+//   --expert-batch-decode-only compares grouped gate/up and down against packed rows at R=8/17/32/33/64.
 //   --small-union-only checks the compact CUDA window against serial packed rows, then times it against
 //   the incumbent packed dispatch with the same route trace (uniform, correlated, or --routes FILE).
 
 #include "cuda/core/common.cuh"
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 #include "moe_core/route_wave_kernel.hpp"
 #include "../moe_core/route_replay.hpp"
 #include "../moe_core/verify_union_reference.hpp"
@@ -707,7 +707,7 @@ void run_verify_windows(Bench& b, int iters, bool check_only, const std::vector<
 
 template <MatrixFormat F>
 void run_small_union(int iters, bool check_only, const std::vector<std::vector<RouteSample>>& recorded) {
-    namespace decode = strix::moe_core::grouped_decode;
+    namespace decode = strix::moe_core::expert_batch_decode;
     constexpr unsigned max_rows = r1::verify_union::max_rows;
     constexpr auto route_words = decode::compact_tile_bytes(max_rows, kTop, kExperts) / sizeof(unsigned);
     constexpr auto projections = std::size_t{max_rows} * kTop * kHidden;
@@ -731,7 +731,7 @@ void run_small_union(int iters, bool check_only, const std::vector<std::vector<R
     resources.template operator()<false>();
     auto* route_scratch = device<unsigned>(route_words);
     auto* projection_scratch = device<float>((projections + 1U) / 2U);
-    const r1::GroupedDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
+    const r1::ExpertBatchDecodeWorkspace scratch{std::size_t{max_rows} * kTop * kInter,
                                              {route_scratch, route_words},
                                              {projection_scratch, (projections + 1U) / 2U}};
     cudaStream_t stream{};
@@ -884,7 +884,7 @@ void run_small_union(int iters, bool check_only, const std::vector<std::vector<R
 }
 
 template <MatrixFormat F>
-void run_grouped_decode(int iters, bool check_only) {
+void run_expert_batch_decode(int iters, bool check_only) {
     constexpr unsigned capacity = 64U;
     const auto b = make<F>(capacity);
     cudaStream_t stream{};
@@ -893,7 +893,7 @@ void run_grouped_decode(int iters, bool check_only) {
         check(r1::launch_rows<F, kTop>(args, stream, rows, capacity, false, false), "packed rows");
     };
     const auto candidate = [&](r1::Args args, unsigned rows) {
-        check(r1::launch_grouped_decode<F, kTop>(args, rows, std::size_t{capacity} * kTop * kInter, stream),
+        check(r1::launch_expert_batch_decode<F, kTop>(args, rows, std::size_t{capacity} * kTop * kInter, stream),
               "grouped decode");
     };
     const auto activation_count = std::size_t{capacity} * kTop * kInter;
@@ -930,7 +930,7 @@ void run_grouped_decode(int iters, bool check_only) {
                                same(download(b.a.output, output_count), download(b.b.output, output_count));
             char detail[128];
             std::snprintf(detail, sizeof(detail), "%s R=%u routes=%s", name<F>(), rows, routes);
-            verdict("GROUPED_DECODE", equal, detail);
+            verdict("EXPERT_BATCH_DECODE", equal, detail);
         };
         compare(visits[0], "uniform");
         compare(visits[1], "correlated");
@@ -953,7 +953,7 @@ void run_grouped_decode(int iters, bool check_only) {
             };
             const auto a = record(incumbent), c = record(candidate);
             const auto [rows_us, grouped_us] = time_pair(stream, a, c, visits.size(), iters);
-            std::printf("TIME GROUPED_DECODE %s R=%u rows_us=%.2f grouped_us=%.2f\n", name<F>(), rows, rows_us, grouped_us);
+            std::printf("TIME EXPERT_BATCH_DECODE %s R=%u rows_us=%.2f grouped_us=%.2f\n", name<F>(), rows, rows_us, grouped_us);
         }
         for (const auto& visit : visits) {
             check(cudaFree(const_cast<unsigned*>(visit.ids)), "free cohort ids");
@@ -1008,18 +1008,18 @@ int main(int argc, char** argv) try {
         else if (!std::strcmp(argv[i], "--check-only")) check_only = true;
         else if (!std::strcmp(argv[i], "--verify-window-only")) verify_only = true;
         else if (!std::strcmp(argv[i], "--small-union-only")) small_union_only = true;
-        else if (!std::strcmp(argv[i], "--grouped-decode-only") || !std::strcmp(argv[i], "--cohort-gate-only")) cohort_only = true;
+        else if (!std::strcmp(argv[i], "--expert-batch-decode-only") || !std::strcmp(argv[i], "--cohort-gate-only")) cohort_only = true;
         else if (!std::strcmp(argv[i], "--routes") && i + 1 < argc) recorded.push_back(strix::test::read_routes(argv[++i], kExperts, kTop, kMax, kSets));
-        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only | --grouped-decode-only | --small-union-only] [--routes FILE]...");
+        else throw std::invalid_argument("usage: [--iters N] [--check-only] [--verify-window-only | --expert-batch-decode-only | --small-union-only] [--routes FILE]...");
     }
     if (small_union_only) {
         if (verify_only || cohort_only) throw std::invalid_argument("--small-union-only is a standalone mode");
         run_small_union<MatrixFormat::nvfp4>(iters, check_only, recorded);
         run_small_union<MatrixFormat::mxfp8>(iters, check_only, recorded);
     } else if (cohort_only) {
-        if (verify_only || !recorded.empty()) throw std::invalid_argument("--grouped-decode-only takes synthetic routes");
-        run_grouped_decode<MatrixFormat::nvfp4>(iters, check_only);
-        run_grouped_decode<MatrixFormat::mxfp8>(iters, check_only);
+        if (verify_only || !recorded.empty()) throw std::invalid_argument("--expert-batch-decode-only takes synthetic routes");
+        run_expert_batch_decode<MatrixFormat::nvfp4>(iters, check_only);
+        run_expert_batch_decode<MatrixFormat::mxfp8>(iters, check_only);
     } else {
         run<MatrixFormat::nvfp4>(iters, check_only, verify_only, recorded);
         run<MatrixFormat::mxfp8>(iters, check_only, verify_only, recorded);

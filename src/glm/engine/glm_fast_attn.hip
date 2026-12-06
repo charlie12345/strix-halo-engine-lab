@@ -47,7 +47,7 @@ TB::Mat mat(const Linear& l) { return TB::Mat{l.raw.trellis, l.raw.suh, l.raw.sv
 // the trellis image. The same input rows, the same output placement as the Tier B group they replace.
 bool sp4_on(const CallCtx& c, const Linear& l) { return c.decode && c.split_cols == 0 && l.has_sp4(); }
 void sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr, hipStream_t s) {
-    const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, s, strix::core::LowBitArithmetic::f16_group_scale);
+    const auto st = strix::core::enqueue_resident_q8_weight_projections<4>(x, width, rows, pr, s, strix::core::LowBitArithmetic::f16_group_scale);
     if (st != hipSuccess) throw std::runtime_error("fast attention: SP4 decode launch refused (geometry or alignment)");
 }
 void sp4_one(const Linear& l, const float* x, unsigned rows, float* out, hipStream_t s) {

@@ -6,6 +6,7 @@ import http.server
 import io
 import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 import threading
@@ -15,6 +16,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools"))
 import serve_bench as sb  # noqa: E402
+import serve_host_health as health  # noqa: E402
 
 # A recorded-form server log: the older cycle line exactly as the greedy runtime prints it (with the optional
 # witness suffix), between unrelated lines. Four lanes at 4 rows each, then the tail of the burst.
@@ -43,6 +45,38 @@ batch cycle sessions=4 groups=1 rows=16 solo=0 emitted=99 ms=1.000000 begin_ns=1
 def cycle(lanes, rows, ms, emitted=None, prompt=False):
     return dict(form="serve", lanes=lanes, rows=rows, useful=rows, pad=0, emitted=rows if emitted is None else emitted,
                 ms=ms, prompt=prompt, draft_ms=0.0, verify_ms=ms, host_ms=0.0, draft_rows=None, begin_ns=0, end_ns=0)
+
+
+class HostHealth(unittest.TestCase):
+    def test_session_rejects_slow_load_and_pressure(self):
+        memory = "some avg10=0 avg60=0 avg300=0 total=4\nfull avg10=0 avg60=0 avg300=0 total=1\n"
+        clean = {"mem_available_kib": 1000, "pressure": {"memory": memory, "io": memory}}
+        io_only = {"mem_available_kib": 1000, "pressure": {"memory": memory, "io": memory.replace("total=4", "total=5")}}
+        pressured = {"mem_available_kib": 999, "pressure": {"memory": memory.replace("total=4", "total=9"), "io": None}}
+        arms = [health.arm_record(clean, io_only, load, 0) for load in (40000, 38000, 42000)]
+        arms.append(health.arm_record(clean, pressured, 90000, 0))
+        median_ms, verdicts = health.check_session(arms)
+        self.assertEqual(median_ms, 41000)
+        self.assertEqual([arm["valid"] for arm in verdicts], [True, True, True, False])
+        self.assertEqual(arms[0]["pressure_delta_us"]["io"]["some"], 1)
+        self.assertEqual(arms[-1]["pressure_delta_us"]["memory"]["some"], 5)
+        self.assertEqual(len(verdicts[-1]["reasons"]), 3)
+
+    def test_missing_and_duplicate_load_receipts(self):
+        absent = {"mem_available_kib": None, "pressure": {"memory": None, "io": None}}
+        log_line = "[engine] serve startup stage=model_load begin_ns=100 end_ns=30000100 elapsed_ms=30.000000\n"
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp:
+            log = Path(temp) / "server.log"
+            self.assertIsNone(health.model_load_ms(log))
+            log.write_text(log_line, encoding="utf-8")
+            self.assertEqual(health.model_load_ms(log), 30.0)
+            self.assertIsNone(health.model_load_ms(log, not_before_ns=101))
+            log.write_text(log_line * 2, encoding="utf-8")
+            self.assertIsNone(health.model_load_ms(log))
+        median_ms, verdicts = health.check_session([health.arm_record(absent, absent, None, 1)])
+        self.assertIsNone(median_ms)
+        self.assertFalse(verdicts[0]["valid"])
+        self.assertEqual(len(verdicts[0]["reasons"]), 6)
 
 
 class CycleParsing(unittest.TestCase):
@@ -78,7 +112,8 @@ class CycleParsing(unittest.TestCase):
         self.assertAlmostEqual(steady["physical_rows_per_cycle"], 16.0)
 
     def test_replay_arrival_mix_excludes_ttft_and_uses_only_counted_passes(self):
-        log = """serve startup ready_ns=100
+        log = """[engine] serve startup stage=model_load begin_ns=100 end_ns=30000100 elapsed_ms=30.000000
+serve startup ready_ns=100
 serve startup ready_ns=100 first_token_ns=100000100 ready_to_first_token_ms=100
 serve cycle seq=1 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=99 prompt=1 forwards=1
 serve cycle seq=2 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards=2 slot_digest=0000000000000021 rng_digest=0000000000000045
@@ -100,6 +135,8 @@ serve cycle seq=3 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards
         self.assertEqual((report["steady"]["tokens_per_pass"], report["steady"]["pass_cycles"]), (3.0, 1))
         self.assertEqual((report["observed_peak_lanes"], report["cycle_digests"][0]["slot_digest"]), (2, "0000000000000021"))
         self.assertEqual(report["startup"]["ready_to_first_token_ms"], 100.0)
+        self.assertEqual(report["startup"]["model_load_ms"], 30.0)
+        self.assertEqual(sb.parse_startup(log.splitlines()[0]), {"model_load_ms": 30.0})
         self.assertIsNone(sb.parse_startup("serve startup ready_ns=100"))
         self.assertIsNone(sb.request_metrics(dict(first, emission_trace_valid=False))["decode_tok_s"])
         self.assertIsNone(sb.request_metrics(dict(first, emission_times_ns=[1], emission_counts=[6]))["decode_tok_s"])
@@ -118,7 +155,8 @@ serve cycle seq=3 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards
 
     def test_cohort_work_and_full_response_latency(self):
         first = SERVE_LOG.splitlines()[0]
-        suffix = " admission_ms=2.5 prompt_rows=4 queue_depth=7 physical_cap=32 graph_replays=1 d2h_bytes=16"
+        suffix = (" admission_ms=2.5 prompt_rows=4 queue_depth=7 physical_cap=32 graph_replays=1 d2h_bytes=16"
+                  " unaccounted_ms=-0.25 majflt=0 minflt=2 nivcsw=1 process_page_faults=-1 thread_context_switches=-1")
         cycles = sb.parse_cycles(first + suffix + "\n" + first + suffix + "\n")
         event = dict(arrival=0.0, token_times=[1.0, 1.5], finished=2.0, tokens=2)
         report = sb.burst_report(1, 2, [event], cycles, 1)
@@ -128,6 +166,11 @@ serve cycle seq=3 lanes=2 rows=6 useful=6 pad=0 emitted=6 ms=8 prompt=0 forwards
         self.assertEqual(report["cohort_work"]["admission_ms"], 5.0)
         self.assertEqual(report["cohort_work"]["queue_depth"], 7)
         self.assertEqual(report["cohort_work"]["d2h_bytes"], 32)
+        self.assertEqual(report["cohort_work"]["unaccounted_ms"], -0.5)
+        self.assertEqual(report["cohort_work"]["minflt"], 4)
+        self.assertNotIn("process_page_faults", report["cohort_work"])
+        cycles = sb.parse_cycles(first + suffix + "\n" + first)
+        self.assertNotIn("minflt", sb.burst_report(1, 2, [event], cycles, 1)["cohort_work"])
 
 
 class Fit(unittest.TestCase):

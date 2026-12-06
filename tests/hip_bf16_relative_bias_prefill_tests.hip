@@ -1,9 +1,9 @@
-// TURBO prefill attention port (attn_core/turbo_prefill_rel_attn.hpp) vs the incumbent prefill flash
+// TURBO prefill attention port (attn_core/bf16_relative_bias_prefill.hpp) vs the incumbent prefill flash
 // (dense::append_prepared_bf16, Inkling prefill policy) on the same operands: the port is lossy (BF16 Q and P), so the
 // check is a bound, plus failure word 0 and identical KV caches. Exit 77 without a device.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
-#include "attn_core/turbo_prefill_rel_attn.hpp"
+#include "attn_core/bf16_relative_bias_prefill.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -94,7 +94,7 @@ int run_case(unsigned first, unsigned rows, unsigned window, unsigned seed) {
         CHECK_HIP(hipMemset(fail[0], 0, sizeof(unsigned)));
         const tp::Args args{dq, out[0], db, ds, fail[0], rows, kHeads, kExtent, first, window, Policy::kScaleLog2};
         const dim3 grid(kKvHeads, (rows + tp::kBlockQ - 1U) / tp::kBlockQ);
-        tp::turbo_prefill_rel_attn_kernel<kDim, kGroup, tp::SlotKv, kGroup>
+        tp::bf16_relative_bias_prefill_kernel<kDim, kGroup, tp::SlotKv, kGroup>
             <<<grid, tp::kThreads * kGroup>>>(args, tp::SlotKv{ck[1], cv[1], kKvHeads, slots, false});
         CHECK_HIP(hipGetLastError());
         CHECK_HIP(hipMemcpy(grouped.data(), out[0], grouped.size() * sizeof(float), hipMemcpyDeviceToHost));

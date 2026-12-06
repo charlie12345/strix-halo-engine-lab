@@ -487,7 +487,7 @@ const TrellisSite& TrellisContext::prepare(TrellisPack& pack, const std::string&
     t.columns = host.columns;
     const auto st = lib_stream(nullptr);
     strix_weights w = nullptr;
-    lib_check(strix_weights_prepare(impl_->context, &t, &st, &w), "prepare " + pack_name);
+    lib_check(strix_stage_resident_weights(impl_->context, &t, &st, &w), "prepare " + pack_name);
     check(hipDeviceSynchronize(), "prepare sync");
     TrellisSite s;
     s.weights = w;

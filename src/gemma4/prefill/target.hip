@@ -781,7 +781,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
         const bool side = !b.profile && !stage_b && lever_enabled(lever_side_stream);
         if (side) { b.reserve_exl3(n); b.side_ready(); result.levers |= lever_side_stream; }
         const auto pn = n * c.layers * c.ple_dim;
-        const auto ple_stage = [&] {
+        const auto ple_prepared_rows = [&] {
             b.dot("ple_model", w.ple_model, b.residual.as<float>(), b.ple.as<float>(), n, false, true);
             hipLaunchKernelGGL(scale_ple, dim3((pn + 255U) / 256U), dim3(256), 0, b.queue, b.ple.as<float>(), pn);
             launched();
@@ -792,7 +792,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (!b.fuse) b.finite(b.ple, pn);
         };
         bool ple_pending = side, ple_queued = !side;
-        if (!side) ple_stage();
+        if (!side) ple_prepared_rows();
         // Descriptors are immutable for the chunk: upload every layer's reads
         // and the producers' writes once instead of draining the queue before a
         // synchronous upload in each layer. The canonical kernel also reads the
@@ -905,7 +905,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             if (a.producer == l) {
                 if (side) {
                     b.on_side(b.joined, kv); checked(hipStreamWaitEvent(b.queue, b.joined, 0));
-                    if (!ple_queued) { b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+                    if (!ple_queued) { b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
                 }
                 else kv();
             }
@@ -989,7 +989,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
             }
             });
             b.dot(name + "o", y.o, b.att.as<float>(), b.out.as<float>(), live);
-            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_stage); ple_queued = true; }
+            if (!ple_queued) { b.fork(); b.on_side(b.ple_done, ple_prepared_rows); ple_queued = true; }
             if (ple_pending) { checked(hipStreamWaitEvent(b.queue, b.ple_done, 0)); ple_pending = false; }
             if (!b.add(b.out, y.post_attention_norm, live, {}, y.pre_ffn_norm)) b.norm(b.residual, y.pre_ffn_norm, b.x, live, c.hidden);
             if (b.stats.linears == Linears::exact && b.exl3_ffn(name, y.gate, y.up, y.down, live)) {

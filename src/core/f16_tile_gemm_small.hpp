@@ -338,7 +338,7 @@ struct ProjectionTile {
     const float* a;
     unsigned rows, K;
     std::size_t w_row_bytes;
-    const Q8Projection* projection;
+    const Q8WeightProjection* projection;
 
     __device__ __forceinline__ unsigned columns() const { return projection->outputs; }
     __device__ __forceinline__ const std::uint8_t* row(unsigned column) const {
@@ -386,7 +386,7 @@ struct Sp4ProjectionTile : ProjectionTile {
 template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false, class Inputs = SharedInput,
           Refill RefillPolicy = Refill::incumbent>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
-void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
+void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8WeightProjectionGroup<Capacity> group,
                 OuterScales<Capacity> outer, Inputs inputs = {}) {
     const unsigned panel = blockIdx.x;
     unsigned index = 0U;
@@ -403,7 +403,7 @@ static_assert(kProjectionPanel % kWaveColumns == 0U);
 template <unsigned Capacity, class Inputs = SharedInput, Refill RefillPolicy = Refill::incumbent>
 __global__ __launch_bounds__(32)
 void sp4_single_wave_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                            Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer, Inputs inputs = {}) {
+                            Q8WeightProjectionGroup<Capacity> group, OuterScales<Capacity> outer, Inputs inputs = {}) {
     const unsigned panel = blockIdx.x / kSp4WavesPerPanel;
     unsigned index = 0U;
     while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
@@ -435,7 +435,7 @@ struct Sp4RoundTailTile : Sp4ProjectionTile {
 
 template <class Tail, Refill RefillPolicy>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
-void sp4_round_tail_kernel(const float* a, unsigned K, std::size_t w_row_bytes, Q8Projection projection, float outer,
+void sp4_round_tail_kernel(const float* a, unsigned K, std::size_t w_row_bytes, Q8WeightProjection projection, float outer,
                            Tail tail) {
     const Sp4RoundTailTile<Tail> tile{{{a, 1U, K, w_row_bytes, &projection}, outer}, &tail};
     run<Sp4Operand, 1U, true, false, RefillPolicy>(tile, 0U, blockIdx.x * kProjectionPanel);
@@ -471,7 +471,7 @@ struct Sp4SplitProjectionTile {
 template <unsigned Capacity, bool LiveRowsOnly, unsigned Slices, class Inputs = SharedInput>
 __global__ __launch_bounds__(128)
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                Q8ProjectionGroup<Capacity> group, float* partials, Inputs inputs = {}) {
+                Q8WeightProjectionGroup<Capacity> group, float* partials, Inputs inputs = {}) {
     static_assert(Slices == 2U || Slices == 4U);
     static_assert(kProjectionPanel == kSp4SplitKPanel && Sp4Operand::kSuperK == kSp4SplitKStage &&
                   Schedule<1U>::kRows == kSp4SplitKMaxRows);
@@ -490,7 +490,7 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
 
 template <unsigned Capacity, unsigned Slices>
 __global__ __launch_bounds__(kSp4SplitKPanel)
-void sp4_reduce_kernel(unsigned rows, Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer,
+void sp4_reduce_kernel(unsigned rows, Q8WeightProjectionGroup<Capacity> group, OuterScales<Capacity> outer,
                        const float* partials) {
     const unsigned panel = blockIdx.x, r = blockIdx.y;
     unsigned index = 0U;
@@ -506,7 +506,7 @@ void sp4_reduce_kernel(unsigned rows, Q8ProjectionGroup<Capacity> group, OuterSc
 
 template <class Storage, unsigned RowTiles, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
-void lowbit_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group) {
+void lowbit_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8WeightProjectionGroup<Capacity> group) {
     const unsigned panel = blockIdx.x;
     unsigned index = 0U;
     while (index + 1U < group.count && panel >= group.first_panel[index + 1U]) ++index;
@@ -517,7 +517,7 @@ void lowbit_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_
 }
 
 template <class Storage, unsigned RowTiles, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
-inline void launch(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group, hipStream_t stream) {
+inline void launch(const float* a, unsigned rows, unsigned K, const Q8WeightProjectionGroup<Capacity>& group, hipStream_t stream) {
     const dim3 grid(group.first_panel[group.count], (rows + 16U * RowTiles - 1U) / (16U * RowTiles));
     const auto w_row_bytes = static_cast<std::size_t>(Storage::row_bytes(K));
     STRIX_HIP_LAUNCH(Rdna3Layout, lowbit_kernel<Storage, RowTiles, Capacity, Policy><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group));
@@ -526,7 +526,7 @@ inline void launch(const float* a, unsigned rows, unsigned K, const Q8Projection
 // rows >= 1, K % 128 == 0: 16-row blocks, or one 32-row block per 32 rows when `wide_block` (the caller's device plan,
 // core/resident_row_plan.hpp lowbit_wide_block; speed only: both blocks give the same bits per row).
 template <class Storage, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
-inline hipError_t gemm_lowbit(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+inline hipError_t gemm_lowbit(const float* a, unsigned rows, unsigned K, const Q8WeightProjectionGroup<Capacity>& group,
                               hipStream_t stream, bool wide_block = false) {
     static_assert(Capacity <= 32U);
     if (wide_block) launch<Storage, 2U, Capacity, Policy>(a, rows, K, group, stream);
@@ -564,7 +564,7 @@ inline bool sp4_refill_after() {
 // row_tiles (1, 2 or 4) sets the 16-row tiles of a CTA past the live-rows schedule; every tile runs its row's one-row
 // K chain on the shared weight fragment, so the bits do not depend on it.
 template <unsigned Capacity, class Inputs = SharedInput>
-inline hipError_t gemm_sp4_tiles(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+inline hipError_t gemm_sp4_tiles(const float* a, unsigned rows, unsigned K, const Q8WeightProjectionGroup<Capacity>& group,
                                  const OuterScales<Capacity>& outer, hipStream_t stream, unsigned row_tiles,
                                  Inputs inputs = {}) {
     static_assert(Capacity <= 32U);
@@ -609,7 +609,7 @@ inline hipError_t gemm_sp4_tiles(const float* a, unsigned rows, unsigned K, cons
 // gemm_sp4 + Bf16Round + the tail's own launch(es). The caller admits the tail's footprint and its disjointness from
 // `a`, the weights and projection.output. nullopt: not that call (STRIX_SP4_LIVE_ROWS=0, K % 128 != 0, no outputs).
 template <class Tail>
-inline std::optional<hipError_t> gemm_sp4_round_tail(const float* a, unsigned K, const Q8Projection& projection,
+inline std::optional<hipError_t> gemm_sp4_round_tail(const float* a, unsigned K, const Q8WeightProjection& projection,
                                                      float outer, const Tail& tail, hipStream_t stream) {
     if (!sp4_stage_live_rows(1U) || K == 0U || K % Sp4Operand::kSuperK != 0U || projection.outputs == 0U)
         return std::nullopt;
@@ -625,14 +625,14 @@ inline std::optional<hipError_t> gemm_sp4_round_tail(const float* a, unsigned K,
 }
 
 template <unsigned Capacity, class Inputs = SharedInput>
-inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8WeightProjectionGroup<Capacity>& group,
                            const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
                            Inputs inputs = {}) {
     return gemm_sp4_tiles(a, rows, K, group, outer, stream, wide_block ? 2U : 1U, inputs);
 }
 
 template <unsigned Slices, unsigned Capacity, class Inputs = SharedInput>
-inline hipError_t gemm_sp4_split(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+inline hipError_t gemm_sp4_split(const float* a, unsigned rows, unsigned K, const Q8WeightProjectionGroup<Capacity>& group,
                                  const OuterScales<Capacity>& outer, std::span<float> partials, hipStream_t stream,
                                  Inputs inputs = {}) {
     static_assert(Capacity <= 32U && (Slices == 2U || Slices == 4U));

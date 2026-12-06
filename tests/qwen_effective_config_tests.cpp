@@ -37,7 +37,7 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include <limits>
 #include <set>
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include <filesystem>
 #include <chrono>
 #include <optional>
@@ -160,7 +160,7 @@ strix::kernels::KernelRegistry config_test_registry(
                 shape,
                 measured_seconds);
         using namespace strix;
-        using namespace q8_projection_organization;
+        using namespace q8_weight_projection_organization;
         if (step.op==SerialOp::gated_delta_net) {
             if(request.wave8_q8_gdn_input) variant.id+=gdn_wave8_marker;
             if(request.wave8_q8_gdn_output) variant.id+=gdn_output_wave8_marker;
@@ -2394,7 +2394,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
             compact.tails = 200000000U;
             const YarnPrefillOwnerGeometry geometry{true,671088640U,993280U,decode,672081920U};
             append_yarn_owner_requirements(sized,model,state,compact.model_backing,compact,geometry);
-            expect(compact.owners.at("qsa_selection_maxima")==0 &&
+            expect(compact.owners.at("sparse_key_selection_maxima")==0 &&
                 compact.owners.at("qsa_batch_maxima_growth_peak")==0,
                 "compact YaRN removes embedded maxima owners");
             expect(compact.owners.at("qsa_score_ring")+compact.owners.at("terminal_logits_stripes")+
@@ -2653,7 +2653,7 @@ void yarn_admission_tests(const gguf::FileInfo& info, const ModelManifest& manif
     }
     for (const auto* knob : {"STRIX_PLE_ROLLING_POSITIONS","STRIX_PLE_ROLLING_CAP_BYTES",
             "STRIX_PLE_RECLAIM_DECODE_BYTES","STRIX_PLE_RECLAIM_AHEAD_ROWS",
-            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_STAGE_PREFETCH","STRIX_PLE_ROLLING_STATS",
+            "STRIX_PLE_RECLAIM_STRICT","STRIX_PLE_PREPARED_ROWS_PREFETCH","STRIX_PLE_ROLLING_STATS",
             "STRIX_PLE_DIRECT_IO","STRIX_PLE_DIRECT_IO_STATS"}) {
         auto controls=request.environment; controls[knob]="1";
         expect(yarn_environment_refusal(controls,2).empty(),"YaRN classifies documented PLE controls as no rotary");
@@ -3459,7 +3459,7 @@ void t16k_admission_tests(const RequestedOptions& original, const ModelContract&
 }
 void long_context_admission_tests(const RequestedOptions& original, const ModelContract& model,
     const gguf::FileInfo& info, ModelManifest manifest, const PrefillCapabilities& capabilities) {
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     ManifestTensor table;
     table.name = "ple.ngram_table.weight";
     table.role = TensorRole::ngram_table;
@@ -3553,7 +3553,7 @@ void long_context_admission_tests(const RequestedOptions& original, const ModelC
             {{config.table_offset + 4096U,config.table_offset + 8192U}});
         const auto plan = ple_reclaim::plan_prompt(config,contract,original.options.tokens);
         std::set<std::uint64_t> touched;
-        std::array<std::uint32_t,PleHashContract::maximum_ngram - 1U> previous{};
+        std::array<std::uint32_t,PleHistoryHashContract::maximum_ngram - 1U> previous{};
         const auto count = contract.ngram_size - 1U;
         std::fill_n(previous.begin(),count,contract.eos_token_id);
         std::size_t row_index = 0;

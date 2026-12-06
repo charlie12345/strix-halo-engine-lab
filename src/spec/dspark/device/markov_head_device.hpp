@@ -17,7 +17,7 @@ struct Bf16Matrix {
     }
 };
 
-struct Q8Matrix {
+struct Q8WeightGrid {
     const std::uint8_t* data;
     std::size_t stride;
     __device__ float load(std::size_t row, unsigned column) const {

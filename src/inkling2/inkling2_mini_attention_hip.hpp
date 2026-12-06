@@ -2,7 +2,7 @@
 
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "attn_core/prepared_bf16_cohort.hpp"
-#include "attn_core/turbo_prefill_rel_attn.hpp"
+#include "attn_core/bf16_relative_bias_prefill.hpp"
 #include "strix/session/resident_kv_pages.hpp"
 #include "inkling2_mini_attention_prepare.hpp"
 #include "inkling2_mini_state.hpp"
@@ -43,7 +43,7 @@ inline bool mini_hip_prefill_rows(unsigned rows, unsigned splits) {
     return rows > attn_core::dense::kKeySplitMaxRows && splits <= 1U;
 }
 
-// TURBO STRIX_HIP_TURBO_PREFILL_ATTN (attn_core/turbo_prefill_rel_attn.hpp): the prefill route runs the ported
+// TURBO STRIX_HIP_TURBO_PREFILL_ATTN (attn_core/bf16_relative_bias_prefill.hpp): the prefill route runs the ported
 // reference kernel over the bias image.
 inline bool mini_hip_turbo_prefill(unsigned rows, unsigned splits, const std::uint32_t* device_position) {
     return mini_hip_prefill_rows(rows, splits) && !device_position && attn_core::turbo_prefill::enabled();

@@ -36,6 +36,7 @@ enum class SmallWeightKind { f32 };
 template <SmallWeightKind Kind> __device__ float load_small_weight(const void* w, std::uint32_t i) {
     static_assert(Kind == SmallWeightKind::f32); return static_cast<const float*>(w)[i];
 }
+namespace attn = strix::attn;  // attn::norm_rope_append (hip_qsa_prefill_stages.inc)
 #include "../src/hip_qsa_prefill_stages.inc"
 #include "../src/hip_qsa_scatter.inc"
 namespace qsa_shape = strix::qsa_shape;

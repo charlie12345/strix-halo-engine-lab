@@ -1247,7 +1247,7 @@ inline void validate_resolved_prefix_roundtrip(const Options& options) {
 
 // New organizations overlay the resolved base; the base's qualification does
 // not qualify the overlay. Manual/fallback modes must supply prerequisites.
-inline void validate_resolved_q8_projection_organization(const Options& options) {
+inline void validate_resolved_q8_weight_projection_organization(const Options& options) {
     if (options.wave8_q8_gdn_output && !options.virtual_q8_gdn_output)
         throw std::invalid_argument("wave8 Q8 GDN output requires virtual Q8 GDN output");
     if (options.prefetch_q8_lm_head && !options.virtual_q8_lm_head)
@@ -2954,9 +2954,9 @@ inline Options parse_options(
             const auto value = equals != std::string_view::npos ? argument.substr(equals + 1U) :
                 (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{});
             if (value.empty()) throw std::invalid_argument("--q8-decode-layout requires native or planes4");
-            const auto layout = q8_projection_organization::resolve_decode_layout(value);
+            const auto layout = q8_weight_projection_organization::resolve_decode_layout(value);
             options.product_profile_inputs.cli.emplace_back("q8_decode_layout",
-                q8_projection_organization::decode_layout_name(layout));
+                q8_weight_projection_organization::decode_layout_name(layout));
             continue;
         }
         // These switches alter arithmetic only; they must not claim an explicit

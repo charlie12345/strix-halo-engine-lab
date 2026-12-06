@@ -50,6 +50,7 @@
 #include "qwen_tier_adapter.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/residency/hybrid_budget.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include <filesystem>
 #include <optional>
 #include "strix/cuda/vram_guard.hpp"
@@ -689,7 +690,7 @@ struct Prefill::Impl : BlockFields {
     const std::uint8_t* ple_table_dev = nullptr;
     std::uint64_t ple_table_rows = 0;
     std::uint32_t ple_table_type = 0;
-    pm::PleHashContract ple_contract{};
+    pm::PleHistoryHashContract ple_contract{};
 
     // ---- MTP predictor cache rows (sidecar)
     bool mtp = false;
@@ -1169,7 +1170,7 @@ void Prefill::Impl::upload_ple() {
     void* d = nullptr;
     ck(cudaHostGetDevicePointer(&d, ple_table_host, 0), "PLE device view");
     ple_table_dev = static_cast<const std::uint8_t*>(d);
-    ple_contract = pm::ple_hash_contract();
+    ple_contract = pm::ple_history_hash_contract();
 }
 
 void Prefill::Impl::upload_mtp() {
@@ -1663,6 +1664,7 @@ ResidencyPlan plan_residency(const Config& config) {
 }
 
 Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
+    const serve::StartupStage model_load{"model_load"};
     auto& m = *impl_;
 #if STRIX_QWEN_EXP_SHAPE != 0
     {   // A described shape's build (cmake STRIX_QWEN_CUDA_SHAPES): opt-in admission + one startup receipt line.
@@ -1676,7 +1678,7 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
             qx::kShape.architecture.data(), qx::kShape.hidden, qx::kShape.layers, qx::kShape.gdn_layers(),
             qx::kShape.qsa_layers(), qx::kShape.qsa_heads, qx::kShape.qsa_kv_heads, qx::kShape.gdn_value_heads,
             qx::kShape.hc_rank, qx::kShape.experts, qx::kShape.top_k, qx::kShape.ffn, qx::kShape.shared_ffn,
-            qx::kShape.ple_heads, qx::kShape.ple_head_dim(), static_cast<unsigned long long>(qx::kShape.ple_hash_base));
+            qx::kShape.ple_heads, qx::kShape.ple_head_dim(), static_cast<unsigned long long>(qx::kShape.ple_history_hash_base));
     }
 #endif
     m.cfg = qwen_options::resolve_route(config);
@@ -2082,7 +2084,7 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         if (l == 1) {
             // PLE (one-based layer 2): host hashing, device gather from the mapped table, key/value projections, tail
             for (std::uint32_t i = 0; i < count; ++i)
-                pm::ple_hash_rows(ple_contract, seg[i].tokens, seg[i].rows, seg[i].p0, seg[i].s->ngram,
+                pm::ple_history_hash_rows(ple_contract, seg[i].tokens, seg[i].rows, seg[i].p0, seg[i].s->ngram,
                                   ple_ids_host + std::uint64_t{seg[i].offset} * pm::kPleHeads);
             ck(cudaMemcpyAsync(ple_ids, ple_ids_host, std::uint64_t{rows} * pm::kPleHeads * 8, cudaMemcpyHostToDevice, stream),
                "ple ids");
@@ -2718,7 +2720,7 @@ void Prefill::Impl::commit_one(SessionState& s, std::uint32_t keep) {
         pm::launch_ple_conv_rollback(s.ple_before, ple_keys + off * pm::kExpanded, pm::kExpanded, keep, s.ple_conv, stream);
         s.ngram[0] = s.ngram_before[0];
         s.ngram[1] = s.ngram_before[1];
-        pm::ple_hash_rows(ple_contract, s.window_tokens.data(), keep, s.window_position, s.ngram, ple_ids_host);
+        pm::ple_history_hash_rows(ple_contract, s.window_tokens.data(), keep, s.window_position, s.ngram, ple_ids_host);
     }
     std::swap(s.gdn_state, s.gdn_other);
     if (s.held) {
@@ -3067,7 +3069,7 @@ std::vector<StepResult> Prefill::verify_cohort(const std::vector<CohortRows>& co
                     m.seg_table_pinned[i] = SegTable{ss.gdn_state, ss.gdn_other, ss.gdn_conv, ss.ple_conv, ss.conv_before, ss.ple_before};
                 }
             for (const auto& sg : segs)
-                pm::ple_hash_rows(m.ple_contract, sg.tokens, sg.rows, sg.p0, sg.s->ngram,
+                pm::ple_history_hash_rows(m.ple_contract, sg.tokens, sg.rows, sg.p0, sg.s->ngram,
                                   m.ple_ids_host + std::uint64_t{sg.offset} * pm::kPleHeads);
             const auto& seg = it->second.seg;
             if (seg.size() == 1) {  // QSA in the graph: this window's maps, then one launch

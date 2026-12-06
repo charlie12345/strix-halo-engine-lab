@@ -26,7 +26,7 @@ std::size_t checked_product(std::size_t a, std::size_t b) {
 }
 }
 
-std::size_t q8_matrix_bytes(core::Q8Rows matrix) {
+std::size_t q8_weight_grid_bytes(core::Q8Rows matrix) {
     if (!matrix.data || !matrix.rows || !matrix.width || matrix.width % 32U ||
         matrix.row_bytes != weight::Q8Storage::row_bytes(matrix.width))
         throw std::invalid_argument("Intel reference requires packed Q8_0 matrix rows");

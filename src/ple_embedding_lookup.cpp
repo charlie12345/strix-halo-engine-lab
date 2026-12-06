@@ -1,4 +1,4 @@
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/iq4_nl.hpp"
 #include "strix/ggml_dequant.hpp"
 #include "strix/ple_reclaim.hpp"
@@ -92,7 +92,7 @@ std::uint64_t checked_add(
 
 }  // namespace
 
-PleHashContract build_ple_hash_contract(
+PleHistoryHashContract build_ple_history_hash_contract(
     const ModelContract& model) {
     if (const auto error = model.validate();
         !error.empty()) {
@@ -102,15 +102,15 @@ PleHashContract build_ple_hash_contract(
     const auto head_count64 =
         model.ple_head_count();
     if (model.ngram_size >
-            PleHashContract::maximum_ngram ||
+            PleHistoryHashContract::maximum_ngram ||
         head_count64 >
-            PleHashContract::maximum_heads ||
+            PleHistoryHashContract::maximum_heads ||
         model.ngram_size < 2) {
         throw std::invalid_argument(
             "PLE hash geometry exceeds fixed runtime bounds");
     }
 
-    PleHashContract contract;
+    PleHistoryHashContract contract;
     contract.ngram_size =
         static_cast<std::uint32_t>(
             model.ngram_size);
@@ -181,14 +181,14 @@ PleHashContract build_ple_hash_contract(
     return contract;
 }
 
-PleHashResult hash_ple_token(
-    const PleHashContract& contract,
+PleHistoryHashResult hash_ple_token(
+    const PleHistoryHashContract& contract,
     std::uint32_t token_id,
     std::span<const std::uint32_t> previous_context) {
     if (contract.ngram_size < 2 ||
         contract.head_count == 0 ||
         contract.head_count >
-            PleHashContract::maximum_heads ||
+            PleHistoryHashContract::maximum_heads ||
         previous_context.size() !=
             static_cast<std::size_t>(
                 contract.ngram_size - 1U)) {
@@ -196,7 +196,7 @@ PleHashResult hash_ple_token(
             "PLE token hash context does not match contract");
     }
 
-    std::array<std::uint64_t, PleHashContract::maximum_ngram> context{};
+    std::array<std::uint64_t, PleHistoryHashContract::maximum_ngram> context{};
     context[0] =
         token_id;
 
@@ -221,7 +221,7 @@ PleHashResult hash_ple_token(
                 : token;
     }
 
-    PleHashResult result;
+    PleHistoryHashResult result;
     result.row_count =
         contract.head_count;
     result.context_count =
@@ -279,9 +279,9 @@ PleHashResult hash_ple_token(
     return result;
 }
 
-void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint32_t> tokens,
-    std::span<const std::uint32_t> previous, std::span<PleHashResult> out) {
-    if (contract.ngram_size < 2 || contract.ngram_size > PleHashContract::maximum_ngram ||
+void hash_ple_tokens(const PleHistoryHashContract& contract, std::span<const std::uint32_t> tokens,
+    std::span<const std::uint32_t> previous, std::span<PleHistoryHashResult> out) {
+    if (contract.ngram_size < 2 || contract.ngram_size > PleHistoryHashContract::maximum_ngram ||
         previous.size() != contract.ngram_size - 1U || out.size() != tokens.size())
         throw std::invalid_argument("PLE parallel hash geometry mismatch");
     const auto workers = std::min<std::size_t>(8U, tokens.size());
@@ -289,7 +289,7 @@ void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint3
     const auto hash = [&](std::size_t worker) {
         try {
             const auto first = tokens.size() * worker / workers, last = tokens.size() * (worker + 1U) / workers;
-            std::array<std::uint32_t, PleHashContract::maximum_ngram - 1U> context{};
+            std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> context{};
             for (std::size_t i = 0; i < previous.size(); ++i)
                 context[i] = first + i < previous.size() ? previous[first + i] : tokens[first + i - previous.size()];
             for (auto r = first; r < last; ++r) {
@@ -308,8 +308,8 @@ void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint3
     for (const auto& error : errors) if (error) std::rethrow_exception(error);
 }
 
-std::uint64_t ple_hash_contract_identity(
-    const PleHashContract& contract) noexcept {
+std::uint64_t ple_history_hash_contract_identity(
+    const PleHistoryHashContract& contract) noexcept {
     std::uint64_t hash = 14695981039346656037ULL;
     const auto mix = [&](std::uint64_t value) {
         for (unsigned shift = 0; shift < 64; shift += 8) {
@@ -330,8 +330,8 @@ std::uint64_t ple_hash_contract_identity(
     return hash;
 }
 
-void start_ple_lookup_prefetch(
-    const PleHashContract& contract,
+void start_ple_embedding_lookup_prefetch(
+    const PleHistoryHashContract& contract,
     std::uint32_t ple_step_id,
     std::uint32_t input_token_id,
     std::uint64_t position,
@@ -340,14 +340,14 @@ void start_ple_lookup_prefetch(
     const ExecutionTensorAccessPlan& tensor_access,
     const SerialSessionStateLayout& state_layout,
     const SessionStateMemoryBinding& state_memory,
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch,
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch,
     bool preissue) {
     if (prefetch.active) {
         throw std::logic_error("PLE prefetch already active");
     }
     if (backend.implementation_identity() == 0 ||
-        ple_hash_contract_identity(contract) == 0) {
+        ple_history_hash_contract_identity(contract) == 0) {
         throw std::invalid_argument(
             "PLE prefetch requires initialized backend/hash contract");
     }
@@ -388,7 +388,7 @@ void start_ple_lookup_prefetch(
 
     std::array<
         std::uint32_t,
-        PleHashContract::maximum_ngram - 1> previous{};
+        PleHistoryHashContract::maximum_ngram - 1> previous{};
     if (position == 0) {
         std::fill_n(
             previous.begin(),
@@ -408,7 +408,7 @@ void start_ple_lookup_prefetch(
             std::span<const std::uint32_t>(
                 previous.data(), context_count));
 
-    PleLookupRequest request;
+    PleEmbeddingLookupRequest request;
     request.row_ids =
         std::span<const std::uint64_t>(
             hashed.row_ids.data(), hashed.row_count);
@@ -441,16 +441,16 @@ void start_ple_lookup_prefetch(
     prefetch.active = true;
     // Pre-issue: start this step's reads now, while the host still enqueues the work ahead of the PLE op.
     // Only reads move earlier; the lookup above and its later finish() are unchanged.
-    if (auto* mapped = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
-        preissue && mapped && FileMappedPleLookupBackend::preissue_enabled())
+    if (auto* mapped = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(&backend);
+        preissue && mapped && FileMappedPleEmbeddingLookupBackend::preissue_enabled())
         mapped->preissue(std::span<const std::uint64_t>(hashed.row_ids.data(), hashed.row_count));
 }
 
-PleHashResult finish_ple_lookup_prefetch(
+PleHistoryHashResult finish_ple_embedding_lookup_prefetch(
     std::uint32_t input_token_id,
     std::uint64_t position,
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch,
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch,
     std::span<std::byte> destination) {
     if (!prefetch.active ||
         prefetch.handle == 0 ||
@@ -478,9 +478,9 @@ PleHashResult finish_ple_lookup_prefetch(
     return hash;
 }
 
-void cancel_ple_lookup_prefetch(
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch) noexcept {
+void cancel_ple_embedding_lookup_prefetch(
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch) noexcept {
     if (prefetch.active && prefetch.handle != 0) {
         backend.cancel(prefetch.handle);
     }
@@ -523,7 +523,7 @@ std::uint64_t checked_mul_lookup(
 
 }  // namespace
 
-bool stage_file_mapped_iq4_nl_raw(const PleLookupRequest& request, std::size_t heads, std::size_t stride,
+bool stage_file_mapped_iq4_nl_raw(const PleEmbeddingLookupRequest& request, std::size_t heads, std::size_t stride,
                                  std::span<std::byte> destination) {
     if (!request.table_manifest || !request.table_runtime || request.table_manifest->ggml_type != 20U) return false;
     const auto& tensor = *request.table_manifest;
@@ -533,7 +533,7 @@ bool stage_file_mapped_iq4_nl_raw(const PleLookupRequest& request, std::size_t h
     // The device half stores are one element per thread. Keep the source
     // head and the anchor index within the same existing staging stride.
     constexpr std::size_t max_slots = 1024U * 1024U;
-    if (!heads || heads > PleHashContract::maximum_heads || request.row_ids.empty() ||
+    if (!heads || heads > PleHistoryHashContract::maximum_heads || request.row_ids.empty() ||
         request.row_ids.size() > max_slots || request.row_ids.size() % heads ||
         request.row_bytes < 64U || request.row_bytes > 512U || request.row_bytes % 64U ||
         stride % alignof(std::uint32_t) || stride < heads * (request.row_bytes + sizeof(std::uint32_t)) ||
@@ -584,13 +584,13 @@ bool stage_file_mapped_iq4_nl_raw(const PleLookupRequest& request, std::size_t h
     return true;
 }
 
-bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size_t heads, std::size_t stride,
+bool gather_file_mapped_iq4_nl_unique(const PleEmbeddingLookupRequest& request, std::size_t heads, std::size_t stride,
                                     std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults) {
     constexpr std::size_t scratch_limit = 16U * 1024U * 1024U;
     if (!request.table_manifest || request.table_manifest->ggml_type != 20U) return false;
     const auto* reclaim = ple_reclaim::active();
     if (reclaim && reclaim->rolling()) return false;
-    if (!heads || heads > PleHashContract::maximum_heads || !request.row_bytes ||
+    if (!heads || heads > PleHistoryHashContract::maximum_heads || !request.row_bytes ||
         request.row_bytes > stride / heads || request.row_ids.size() % heads || !workers || workers > 8U)
         throw std::invalid_argument("invalid unique PLE gather geometry");
     const auto rows = request.row_ids.size() / heads;
@@ -616,13 +616,13 @@ bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size
     }
 
     const auto row_bytes = static_cast<std::size_t>(request.row_bytes);
-    constexpr auto batch = static_cast<std::size_t>(PleHashContract::maximum_heads);
+    constexpr auto batch = static_cast<std::size_t>(PleHistoryHashContract::maximum_heads);
     workers = std::min(workers, (unique.size() + batch - 1U) / batch);
     std::array<std::exception_ptr, 8> errors{};
     std::array<std::uint64_t, 8> faults{};
     const auto gather = [&](std::size_t worker) {
         try {
-            FileMappedPleLookupBackend backend;
+            FileMappedPleEmbeddingLookupBackend backend;
             for (std::size_t first = worker * batch; first < unique.size(); first += workers * batch) {
                 auto selected = request;
                 selected.row_ids = std::span<const std::uint64_t>(unique).subspan(first, std::min(batch, unique.size() - first));
@@ -652,7 +652,7 @@ bool gather_file_mapped_iq4_nl_unique(const PleLookupRequest& request, std::size
 }
 
 std::uint64_t
-FileMappedPleLookupBackend::implementation_identity() const noexcept {
+FileMappedPleEmbeddingLookupBackend::implementation_identity() const noexcept {
     return file_mapped_ple_backend_identity;
 }
 
@@ -805,7 +805,7 @@ std::uint64_t prepare_paged_ple_table(const MappedModelFile& file, const Manifes
 
 // A batch retains one token's raw rows. Workers copy into disjoint destinations
 // so the caller can keep using the same ordered BF16 expansion and GPU staging.
-struct FileMappedPleLookupBackend::PagedRead {
+struct FileMappedPleEmbeddingLookupBackend::PagedRead {
     explicit PagedRead(const Pending& pending)
         : table(reinterpret_cast<const std::byte*>(pending.table_address)),
           row_bytes(static_cast<std::size_t>(pending.stored_row_bytes)),
@@ -827,7 +827,7 @@ struct FileMappedPleLookupBackend::PagedRead {
     struct Pool;
     const std::byte* table;
     std::size_t row_bytes;
-    std::array<std::uint64_t, PleHashContract::maximum_heads> ids;
+    std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> ids;
     std::vector<std::byte> bytes;
     const std::size_t count;
     std::size_t next = 0, remaining;
@@ -836,7 +836,7 @@ struct FileMappedPleLookupBackend::PagedRead {
     std::condition_variable done;
 };
 
-struct FileMappedPleLookupBackend::PagedRead::Pool {
+struct FileMappedPleEmbeddingLookupBackend::PagedRead::Pool {
     static Pool& shared(unsigned requested) {
         const auto limit = requested ? requested :
             std::clamp(std::thread::hardware_concurrency(), 1U, ple_paged_max_readers);
@@ -928,16 +928,16 @@ private:
     bool stopping = false;
 };
 
-PleLookupHandle
-FileMappedPleLookupBackend::start(
-    const PleLookupRequest& request) {
+PleEmbeddingLookupHandle
+FileMappedPleEmbeddingLookupBackend::start(
+    const PleEmbeddingLookupRequest& request) {
     if (pending_.active) {
         throw std::logic_error(
             "file-mapped PLE backend already has an active lookup");
     }
     if (request.row_ids.empty() ||
         request.row_ids.size() >
-            PleHashContract::maximum_heads ||
+            PleHistoryHashContract::maximum_heads ||
         request.row_bytes == 0 ||
         request.table_manifest == nullptr ||
         request.table_runtime == nullptr) {
@@ -1031,12 +1031,12 @@ FileMappedPleLookupBackend::start(
     return pending_.handle;
 }
 
-void FileMappedPleLookupBackend::finish(
-    PleLookupHandle handle,
+void FileMappedPleEmbeddingLookupBackend::finish(
+    PleEmbeddingLookupHandle handle,
     std::span<std::byte> destination) {
     // A pre-issue of this lookup never outlives finish(), on every exit path.
     struct JoinPreissue {
-        FileMappedPleLookupBackend& backend;
+        FileMappedPleEmbeddingLookupBackend& backend;
         ~JoinPreissue() { backend.join_preissue(); }
     } join_preissue_on_exit{*this};
     if (!pending_.active ||
@@ -1164,7 +1164,7 @@ void FileMappedPleLookupBackend::finish(
     pending_ = {};
 }
 
-struct FileMappedPleLookupBackend::PreissueWorker {
+struct FileMappedPleEmbeddingLookupBackend::PreissueWorker {
     std::mutex mutex;
     std::condition_variable wake;
     std::thread thread;
@@ -1216,28 +1216,28 @@ const char* preissue_environment(const char* name) noexcept {
 }
 }  // namespace
 
-bool FileMappedPleLookupBackend::preissue_enabled_from(const char* preissue, const char* defaults, const char* baseline) noexcept {
+bool FileMappedPleEmbeddingLookupBackend::preissue_enabled_from(const char* preissue, const char* defaults, const char* baseline) noexcept {
     if ((baseline && std::strcmp(baseline, "1") == 0) || (defaults && defaults[0] == '0')) return false;
     return !(preissue && std::strcmp(preissue, "0") == 0);
 }
 
-bool FileMappedPleLookupBackend::preissue_enabled() noexcept {
+bool FileMappedPleEmbeddingLookupBackend::preissue_enabled() noexcept {
     static const bool on = preissue_enabled_from(preissue_environment("STRIX_PLE_PREISSUE"),
         preissue_environment("STRIX_QPF2K_DEFAULTS"), preissue_environment("STRIX_BASELINE"));
     return on;
 }
 
-FileMappedPleLookupBackend::FileMappedPleLookupBackend() : FileMappedPleLookupBackend(ple_paged_enabled()) {}
-FileMappedPleLookupBackend::FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios)
+FileMappedPleEmbeddingLookupBackend::FileMappedPleEmbeddingLookupBackend() : FileMappedPleEmbeddingLookupBackend(ple_paged_enabled()) {}
+FileMappedPleEmbeddingLookupBackend::FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios)
     : page_heads_(page_heads), inflight_ios_(inflight_ios) {
     if (inflight_ios > ple_paged_max_readers) throw std::invalid_argument("paged PLE reader cap exceeds maximum");
 }
-FileMappedPleLookupBackend::~FileMappedPleLookupBackend() {
+FileMappedPleEmbeddingLookupBackend::~FileMappedPleEmbeddingLookupBackend() {
     join_preissue();
     if (paged_read_) paged_read_->wait();
 }
 
-void FileMappedPleLookupBackend::preissue(std::span<const std::uint64_t> rows) noexcept {
+void FileMappedPleEmbeddingLookupBackend::preissue(std::span<const std::uint64_t> rows) noexcept {
     try {
         if (!preissue_route_ || !pending_.active || rows.empty() || prompt_view_) return;
         // The same source finish() will use; non-owned (mmap) sources gain nothing and are left alone.
@@ -1260,12 +1260,12 @@ void FileMappedPleLookupBackend::preissue(std::span<const std::uint64_t> rows) n
     } catch (...) {}
 }
 
-void FileMappedPleLookupBackend::join_preissue() noexcept {
+void FileMappedPleEmbeddingLookupBackend::join_preissue() noexcept {
     if (preissue_) preissue_->wait();
 }
 
-void FileMappedPleLookupBackend::cancel(
-    PleLookupHandle handle) noexcept {
+void FileMappedPleEmbeddingLookupBackend::cancel(
+    PleEmbeddingLookupHandle handle) noexcept {
     join_preissue();
     if (pending_.active &&
         handle != 0 &&
@@ -1278,7 +1278,7 @@ void FileMappedPleLookupBackend::cancel(
     }
 }
 
-std::uint64_t PlannedPleLookupBackend::cache_reservation_bytes(PlannedPleLookupPolicy policy) {
+std::uint64_t PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(PlannedPleEmbeddingLookupPolicy policy) {
     if ((policy.cache_capacity_rows == 0) != (policy.cache_byte_budget == 0))
         throw std::invalid_argument("PLE row cache requires both capacity and byte budget");
     if (policy.cache_capacity_rows > std::numeric_limits<std::size_t>::max() / sizeof(CacheSlot) ||
@@ -1287,18 +1287,18 @@ std::uint64_t PlannedPleLookupBackend::cache_reservation_bytes(PlannedPleLookupP
     return checked_add_lookup(policy.cache_byte_budget,
         checked_mul_lookup(policy.cache_capacity_rows, sizeof(CacheSlot)));
 }
-PlannedPleCacheStats PlannedPleLookupBackend::cache_stats() const noexcept { return cache_counters_; }
-void PlannedPleLookupBackend::cache_count(std::uint64_t& counter) noexcept {
+PlannedPleCacheStats PlannedPleEmbeddingLookupBackend::cache_stats() const noexcept { return cache_counters_; }
+void PlannedPleEmbeddingLookupBackend::cache_count(std::uint64_t& counter) noexcept {
     if (counter == std::numeric_limits<std::uint64_t>::max()) cache_counters_.saturated = true;
     else ++counter;
 }
-void PlannedPleLookupBackend::cache_touch(std::size_t slot) noexcept {
+void PlannedPleEmbeddingLookupBackend::cache_touch(std::size_t slot) noexcept {
     const auto previous = cache_slots_[slot].valid ? cache_slots_[slot].age : cache_rows_;
     for (auto& other : cache_slots_)
         if (other.valid && other.age < previous) ++other.age;
     cache_slots_[slot].age = 0;
 }
-void PlannedPleLookupBackend::cache_admit(const PleLookupRequest& request) {
+void PlannedPleEmbeddingLookupBackend::cache_admit(const PleEmbeddingLookupRequest& request) {
     if (!policy_.cache_capacity_rows) return;
     const auto& m = *request.table_manifest;
     const auto& r = *request.table_runtime;
@@ -1319,7 +1319,7 @@ void PlannedPleLookupBackend::cache_admit(const PleLookupRequest& request) {
     cache_table_bytes_ = m.byte_size; cache_table_rows_ = m.dimensions[1];
     cache_rows_ = std::min(policy_.cache_capacity_rows, policy_.cache_byte_budget / cache_row_bytes_);
 }
-void PlannedPleLookupBackend::cache_insert(std::uint64_t row, const std::byte* bytes) noexcept {
+void PlannedPleEmbeddingLookupBackend::cache_insert(std::uint64_t row, const std::byte* bytes) noexcept {
     std::size_t chosen = 0;
     for (std::size_t i = 0; i < static_cast<std::size_t>(cache_rows_); ++i) {
         if (cache_slots_[i].valid && cache_slots_[i].row == row) { cache_touch(i); return; }
@@ -1336,9 +1336,9 @@ void PlannedPleLookupBackend::cache_insert(std::uint64_t row, const std::byte* b
     cache_count(cache_counters_.inserted);
 }
 
-PlannedPleLookupBackend::PlannedPleLookupBackend(
+PlannedPleEmbeddingLookupBackend::PlannedPleEmbeddingLookupBackend(
     SparseLookupIoSource& source,
-    PlannedPleLookupPolicy policy, std::shared_ptr<const void> source_owner)
+    PlannedPleEmbeddingLookupPolicy policy, std::shared_ptr<const void> source_owner)
     : source_(&source),
       policy_(policy), source_owner_(std::move(source_owner)) {
     if (policy_.cpu_helper_threads > 8U)
@@ -1356,7 +1356,7 @@ PlannedPleLookupBackend::PlannedPleLookupBackend(
 }
 
 std::uint64_t
-PlannedPleLookupBackend::implementation_identity() const noexcept {
+PlannedPleEmbeddingLookupBackend::implementation_identity() const noexcept {
     constexpr std::uint64_t base =
         0x504c45504c414e31ULL;
     const auto legacy = base ^
@@ -1378,9 +1378,9 @@ PlannedPleLookupBackend::implementation_identity() const noexcept {
     return hash ? hash : 1;
 }
 
-PleLookupHandle
-PlannedPleLookupBackend::start(
-    const PleLookupRequest& request) {
+PleEmbeddingLookupHandle
+PlannedPleEmbeddingLookupBackend::start(
+    const PleEmbeddingLookupRequest& request) {
     if (pending_.active) {
         throw std::logic_error(
             "planned PLE backend already has an active lookup");
@@ -1388,7 +1388,7 @@ PlannedPleLookupBackend::start(
     if (source_ == nullptr ||
         request.row_ids.empty() ||
         request.row_ids.size() >
-            PleHashContract::maximum_heads ||
+            PleHistoryHashContract::maximum_heads ||
         request.row_bytes == 0 ||
         request.table_manifest == nullptr ||
         request.table_runtime == nullptr) {
@@ -1448,8 +1448,8 @@ PlannedPleLookupBackend::start(
     }
 
     cache_admit(request);
-    std::array<std::uint64_t, PleHashContract::maximum_heads> missing_rows{};
-    std::array<std::size_t, PleHashContract::maximum_heads> cached_slots{};
+    std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> missing_rows{};
+    std::array<std::size_t, PleHistoryHashContract::maximum_heads> cached_slots{};
     cached_slots.fill(std::numeric_limits<std::size_t>::max());
     std::size_t missing_count = 0;
     for (std::size_t output = 0; output < request.row_ids.size(); ++output) {
@@ -1537,8 +1537,8 @@ PlannedPleLookupBackend::start(
     return handle;
 }
 
-void PlannedPleLookupBackend::finish(
-    PleLookupHandle handle,
+void PlannedPleEmbeddingLookupBackend::finish(
+    PleEmbeddingLookupHandle handle,
     std::span<std::byte> destination) {
     if (!pending_.active ||
         handle == 0 ||
@@ -1641,8 +1641,8 @@ void PlannedPleLookupBackend::finish(
                 static_cast<std::size_t>(row * current.row_bytes));
 }
 
-void PlannedPleLookupBackend::cancel(
-    PleLookupHandle handle) noexcept {
+void PlannedPleEmbeddingLookupBackend::cancel(
+    PleEmbeddingLookupHandle handle) noexcept {
     if (!pending_.active ||
         handle == 0 ||
         handle != pending_.handle) {

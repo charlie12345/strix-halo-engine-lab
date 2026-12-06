@@ -1,12 +1,12 @@
 // Host checks of the shared PLE gather fixture (tests/ple_gather_fixture.hpp) for Q5_1 and Q8_0 tables: row sizes and
 // tails, little-endian reads, the BF16 rounding anchors, the scalar oracle against the engine's host decode
-// (ggml_dequant + BF16 RNE) and FileMappedPleLookupBackend, out-of-range and non-finite guards, the converter bytes,
+// (ggml_dequant + BF16 RNE) and FileMappedPleEmbeddingLookupBackend, out-of-range and non-finite guards, the converter bytes,
 // and the pinned digest of the standard case the CUDA gather test (tests/cuda/qwen_plemtp_tests.cu) runs.
 
 #include "ple_gather_fixture.hpp"
 
 #include "strix/ggml_dequant.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -115,11 +115,11 @@ void test_oracle_vs_backend(std::uint32_t type) {
     b.storage = strix::RuntimeTensorStorage::file_mapped;
     b.address = reinterpret_cast<std::uintptr_t>(c.table.bytes.data());
     b.bytes = c.table.bytes.size();
-    strix::FileMappedPleLookupBackend backend;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
     const std::size_t width = static_cast<std::size_t>(c.heads) * pg::kCaseHeadDim;
     std::vector<std::uint16_t> got(c.expected.size());
     for (std::uint32_t t = 0; t < c.tokens; ++t) {
-        strix::PleLookupRequest q;
+        strix::PleEmbeddingLookupRequest q;
         q.row_ids = std::span<const std::uint64_t>(c.ids.data() + static_cast<std::size_t>(t) * c.heads, c.heads);
         q.row_bytes = pg::kCaseHeadDim * 2U;
         q.table_manifest = &m;
@@ -127,7 +127,7 @@ void test_oracle_vs_backend(std::uint32_t type) {
         const auto handle = backend.start(q);
         backend.finish(handle, std::as_writable_bytes(std::span(got.data() + t * width, width)));
     }
-    expect(got == c.expected, std::string(type_name(type)) + " oracle gather == FileMappedPleLookupBackend");
+    expect(got == c.expected, std::string(type_name(type)) + " oracle gather == FileMappedPleEmbeddingLookupBackend");
 }
 
 void test_tails_and_guards(std::uint32_t type) {
@@ -164,8 +164,8 @@ void test_tails_and_guards(std::uint32_t type) {
         b.storage = strix::RuntimeTensorStorage::file_mapped;
         b.address = reinterpret_cast<std::uintptr_t>(bad_table.bytes.data());
         b.bytes = bad_table.bytes.size();
-        strix::FileMappedPleLookupBackend backend;
-        strix::PleLookupRequest q;
+        strix::FileMappedPleEmbeddingLookupBackend backend;
+        strix::PleEmbeddingLookupRequest q;
         q.row_ids = one;
         q.row_bytes = 96U * 2U;
         q.table_manifest = &m;

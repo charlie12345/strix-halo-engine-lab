@@ -16,7 +16,7 @@
 #include "strix/levers.hpp"
 #include "moe_core/compact_route_plan.hpp"
 #include "moe_core/route_block_scores.hpp"
-#include "moe_core/route_project_kernel.hpp"
+#include "moe_core/router_logit_projection_kernel.hpp"
 
 #include "strix/ds41_moe.hpp"
 #include "strix/dist/staged_ready_hip.hpp"
@@ -1232,7 +1232,7 @@ __device__ __forceinline__ void build_routes_body(const BuildRoutesView& view) {
 
 __global__ __launch_bounds__(64) void build_routes_kernel(BuildRoutesView view) { build_routes_body(view); }
 
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 
 __host__ __device__ grouped::CompactSplitPlan compact_split_plan(const BuildRoutesView& view) {
     return {view.ids, view.rows * view.top_k, view.top_k, view.first, view.end, view.base, view.split,
@@ -1266,7 +1266,7 @@ __global__ __launch_bounds__(256) void combine_kernel(CombineView view) {
 // The block (4 waves, 4 experts) stages the window rows of x in LDS a chunk at a time and every lane
 // loads its weights of the chunk ahead of the products; the order of each lane's sum is unchanged.
 constexpr unsigned router_waves = 4U, router_chunk = 512U;
-// The lane chain and butterfly of every router form: the shared unfused projection chain (strix/moe/route_project.hpp).
+// The lane chain and butterfly of every router form: the shared unfused projection chain (strix/moe/router_logit_projection.hpp).
 using Ds41RouterDot = strix::moe::RouteLaneDot<strix::moe::RouteAccMulAdd, 32U>;
 struct RouterXor {
     __device__ __forceinline__ float operator()(float v, int d) const { return __shfl_xor(v, d, 32); }
@@ -1346,7 +1346,7 @@ __global__ __launch_bounds__(256) void router_scores_wave_kernel(RouterView view
         }
 }
 
-// Router scores, one wave per (expert, row): the shared F3 projection form (moe_core/route_project_kernel.hpp) with
+// Router scores, one wave per (expert, row): the shared F3 projection form (moe_core/router_logit_projection_kernel.hpp) with
 // the unfused chain of the forms above (lane l: elements l, l + 32, ... ascending, acc = acc + w * x), the same
 // butterfly and router_score. Each lane keeps the next 16 products' operands in flight; hidden % 512 == 0.
 constexpr unsigned router_row_waves = 8U, router_row_ahead = 16U;
@@ -1356,7 +1356,7 @@ struct RouterScore {
 template <class W>
 __device__ __forceinline__ void router_row_body(const float* __restrict__ x, const W* __restrict__ weight, float* __restrict__ scores,
                                                 unsigned rows, unsigned hidden, unsigned experts) {
-    strix::moe_core::route_project_row_body<strix::moe::RouteAccMulAdd, RouterScore, router_row_ahead, router_row_waves>(
+    strix::moe_core::router_logit_projection_row_body<strix::moe::RouteAccMulAdd, RouterScore, router_row_ahead, router_row_waves>(
         x, weight, scores, rows, hidden, experts);
 }
 __global__ __launch_bounds__(32U * router_row_waves) void router_row_kernel(RouterView view) {

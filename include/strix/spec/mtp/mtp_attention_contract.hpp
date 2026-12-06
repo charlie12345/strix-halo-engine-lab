@@ -13,7 +13,7 @@ struct MtpAttentionStructuralContract {
     std::uint64_t head_dim = 0;
     std::uint64_t rotary_dim = 0;
 
-    bool qsa_indexer_required = false;
+    bool sparse_index_projection_required = false;
     std::uint64_t indexer_heads = 0;
     std::uint64_t indexer_kv_heads = 0;
     std::uint64_t indexer_head_dim = 0;

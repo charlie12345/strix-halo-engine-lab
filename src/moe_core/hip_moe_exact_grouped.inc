@@ -31,7 +31,7 @@ __global__ void exact_grouped_fill_kernel(ExactAddr<const std::uint32_t> routes,
 // Input of pair p = (r, s): in.at(r, s) (routed rows: slot stride 0; intermediates: the pair's [gate | up] slot).
 // Output: out.at(r, s) + out_offset + output index.
 template <typename Input, WeightKind Kind>
-__global__ __launch_bounds__(32U * kExactWaves) void exact_grouped_projection_kernel(
+__global__ __launch_bounds__(32U * kExactWaves) void exact_batched_expert_projection_kernel(
     ExactAddr<const Input> input, std::uint32_t top_k,
     const void* weights, std::uint32_t width, std::uint32_t outputs,
     const std::uint32_t* offsets, const std::uint32_t* pairs,

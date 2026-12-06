@@ -50,7 +50,7 @@ struct MiniResidentGqaBackend : Base {
                 return Base::linear(input, width, rows, group);
             },
             [&](std::span<const core::ResidentRowProjection> group) {
-                return core::enqueue_resident_q8_projections<MiniProjectionWeights::role_count>(
+                return core::enqueue_resident_q8_weight_projections<MiniProjectionWeights::role_count>(
                     input, width, rows, group, this->stream
 #if !defined(__HIPCC__)
                     , this->big_context
@@ -65,7 +65,7 @@ struct MiniResidentGqaBackend : Base {
                 return Base::linear_admitted(input, width, rows, group);
             },
             [&](std::span<const core::ResidentRowProjection> group) {
-                return core::resident_q8_projections_admitted<MiniProjectionWeights::role_count>(
+                return core::resident_q8_weight_projections_admitted<MiniProjectionWeights::role_count>(
                     input, width, rows, group, lowbit_arithmetic
 #if defined(__HIPCC__)
                     , sp4_split_k
@@ -152,7 +152,7 @@ struct MiniResidentGqaBackend : Base {
         for (std::size_t i = 0; i < count; ++i) sp4_list[i] = sp4[i].projection;
         for (const auto& member : members)
             if (!core::resident_list_ranges_disjoint(member.input, width, 1U, std::span(all).first(members.size())) ||
-                !core::resident_q8_projections_admitted<capacity>(member.input, width, 1U,
+                !core::resident_q8_weight_projections_admitted<capacity>(member.input, width, 1U,
                     std::span<const core::ResidentRowProjection>(sp4_list).first(count), lowbit_arithmetic, sp4_split_k))
                 return std::nullopt;
         if (const auto status = core::enqueue_resident_sp4_member_inputs<capacity>(

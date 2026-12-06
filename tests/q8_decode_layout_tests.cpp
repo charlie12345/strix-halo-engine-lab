@@ -1,4 +1,4 @@
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/hc_parallel_projection_oracle.hpp"
 
 #include <bit>
@@ -70,8 +70,8 @@ void check_layout(std::uint32_t width, std::uint32_t rows) {
 
 int main() try {
     using namespace strix::q8_decode;
-    using strix::q8_projection_organization::resolve_decode_layout;
-    using strix::q8_projection_organization::validate_decode_layout;
+    using strix::q8_weight_projection_organization::resolve_decode_layout;
+    using strix::q8_weight_projection_organization::validate_decode_layout;
     require(resolve_decode_layout("") == Layout::native && resolve_decode_layout("native") == Layout::native &&
             resolve_decode_layout("planes4") == Layout::planes4, "explicit layout control");
     bool refused = false;

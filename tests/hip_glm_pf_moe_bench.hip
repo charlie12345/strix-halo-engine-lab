@@ -59,7 +59,7 @@ strix_weights make_w(strix_context c, strix_stream* st, unsigned N, unsigned K, 
     p.suh = {suh.data(), suh.size() * 2};
     p.svh = {svh.data(), svh.size() * 2};
     strix_weights w{};
-    sok(strix_weights_prepare_parts(c, &p, st, &w), "prepare");
+    sok(strix_stage_resident_weights_parts(c, &p, st, &w), "prepare");
     return w;
 }
 

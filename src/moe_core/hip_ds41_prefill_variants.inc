@@ -400,7 +400,7 @@ __device__ __forceinline__ void split_tree_v2(unsigned char* lds, unsigned q, un
 // Work of this block: batch x and output block y, in bands of `band` batches (band 0: x = blockIdx.x). The dispatcher
 // walks blocks x fastest; within a band the linear index runs over the band's batches first, then the output blocks, so
 // the blocks in flight share both the activations (a few batches) and the weights (a few output blocks).
-__device__ __forceinline__ bool v2_block(const PrefillRoutesView& routes, unsigned band, Batch& b, unsigned& y, bool halves = false) {
+__device__ __forceinline__ bool v2_block(const PrefillExpertAssignmentsView& routes, unsigned band, Batch& b, unsigned& y, bool halves = false) {
     unsigned x = blockIdx.x;
     y = blockIdx.y;
     if (band > 1U) {

@@ -267,7 +267,7 @@ private:
     static constexpr std::uint32_t lookup_buckets = 5;
     // lookup (copy) windows may verify more drafts than the DSpark block: STRIX_DS41_COPY_ROWS = 6 (today) | 8 rows (one
     // request's maximum segment, BatchForward::max_rows); DSpark windows stay at block_size + 1
-    static constexpr std::uint32_t max_copy_drafts = BatchForward::max_rows - 1U;
+    static constexpr std::uint32_t max_copy_proposed_ids = BatchForward::max_rows - 1U;
     struct Moments {  // decayed tokens and rows per window (priced at the current costs when compared)
         double n = 0.0, sum = 0.0, rows = 0.0;
         void add(double tokens, double window_rows);
@@ -280,11 +280,11 @@ private:
         std::uint64_t next_position = 0;              // stream position of the next committed token
         struct Pending {
             std::uint64_t first = 0;
-            std::array<std::uint32_t, max_copy_drafts> token{};
+            std::array<std::uint32_t, max_copy_proposed_ids> token{};
             std::uint32_t count = 0, done = 0, bucket = 0;
         };
         std::vector<Pending> pending;
-        std::array<std::array<double, max_copy_drafts>, lookup_buckets> eligible{}, accepted{};
+        std::array<std::array<double, max_copy_proposed_ids>, lookup_buckets> eligible{}, accepted{};
         std::array<double, lookup_buckets> evidence{};
         Moments dspark;  // the request's DSpark windows
         // STRIX_DS41_SPEC_ARBITER=1: the request's shared selector (strix/spec/selector/cohort_arms.hpp) owns its copy
@@ -299,19 +299,19 @@ private:
     std::vector<bool> lookup_;  // per owner (index into seqs): its window came from prompt lookup
     std::vector<std::uint32_t> lookup_cap_;  // per owner: the drafts of its lookup window (executed as chosen)
     std::uint32_t lookup_mask_ = 0, lookup_mask_follow_ = 0;  // see lookup_window_slots()
-    std::uint32_t copy_drafts_ = ds41::dspark::block_size;  // lookup drafts per window (STRIX_DS41_COPY_ROWS - 1)
+    std::uint32_t copy_proposed_ids_ = ds41::dspark::block_size;  // lookup drafts per window (STRIX_DS41_COPY_ROWS - 1)
     bool arbiter_on_ = false;                               // STRIX_DS41_SPEC_ARBITER: the shared per-request selector
     // per owner: the selector's choice this plan (arm kNone: not selected; observed in finish())
     std::vector<strix::spec::CohortDraftArms::Choice> choices_;
     double planned_draft_seconds_ = 0.0;  // the model drafts' wall this plan (s)
-    std::vector<std::array<std::uint32_t, max_copy_drafts + 1U>> looked_tokens_;  // per owner: a lookup window's row tokens
+    std::vector<std::array<std::uint32_t, max_copy_proposed_ids + 1U>> looked_tokens_;  // per owner: a lookup window's row tokens
     // STRIX_DS41_LOOKUP_LOG=1 (diagnostic, rank 0): per decoding request and step, the lookup candidate, its predicted
     // rate against the alternative and what ran (stderr "dspark lookup:" lines), for calibration and agreement studies
     struct LookupTrace {
         bool candidate = false;
         std::uint32_t length = 0, bucket = 0, available = 0, cap = 0;
         double rate = 0.0, alternative = 0.0;
-        std::array<std::uint32_t, max_copy_drafts> token{};
+        std::array<std::uint32_t, max_copy_proposed_ids> token{};
     };
     bool lookup_log_ = false;
     std::vector<LookupTrace> lookup_trace_;  // per owner

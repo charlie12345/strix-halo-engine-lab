@@ -95,8 +95,8 @@ double time_ms(int iterations, const std::function<void()>& launch) {
 
 struct DeviceRoutes {
     std::vector<std::uint32_t*> owned;
-    PrefillRoutesView view;
-    explicit DeviceRoutes(const PrefillRoutes& r) {
+    PrefillExpertAssignmentsView view;
+    explicit DeviceRoutes(const PrefillExpertAssignments& r) {
         auto up = [&](const std::vector<std::uint32_t>& v) { auto* p = dev(v); owned.push_back(p); return p; };
         view.begins = up(r.begins);
         view.entry_rows = up(r.entry_rows);

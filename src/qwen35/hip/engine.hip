@@ -1213,7 +1213,7 @@ void HipEngine::commit(std::uint32_t k) {
     auto& p = *p_;
     if (!p.pending) throw std::logic_error("commit without a pending window");
     if (k > p.pending) throw std::invalid_argument("commit(k): k > rows");
-    p.commit_gdn_window(k);
+    p.commit_gdn_row_span(k);
     p.committed += k;
     p.pending = 0;
 }

@@ -90,7 +90,7 @@
 #include "strix/model_manifest.hpp"
 #include "strix/wave_router_contract.hpp"
 #include "strix/model_tensor_index.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_paged.hpp"
 #include "strix/ple_serve_policy.hpp"
 #include "strix/levers.hpp"
@@ -130,8 +130,8 @@
 #if defined(STRIX_MTP_MODEL_QUALIFICATION_RUNNER)
 #include "../tests/hip_mtp_model_qualification.hpp"
 #endif
-#include "strix/q8_projection_organization.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/hc_projection_prefetch.hpp"
 #include "hip_deferred_moe_status.hpp"
 #include "hip_decode_receipt_json.hpp"
@@ -769,7 +769,7 @@ public:
         std::shared_ptr<const strix::HipSetupQuiescenceGuard> guard,
         strix::ModelContract model, strix::CompiledSerialExecution compiled,
         strix::ModelManifest manifest, std::shared_ptr<const strix::WaveRouterManifestAdmission> admitted_manifest,
-        strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleLookupPolicy ple_policy,
+        strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleEmbeddingLookupPolicy ple_policy,
         bool planned, bool paged, unsigned paged_inflight, std::uint64_t epoch, std::uint64_t request_id,
         bool telemetry, bool trace)
         : mapped_(std::move(mapped)), weights_(std::move(weights)), guard_(std::move(guard)),
@@ -778,7 +778,7 @@ public:
           layout_(std::move(layout)), generations_(epoch), mapped_io_(*mapped_),
           mapped_lookup_(paged,paged_inflight), ple_policy_(ple_policy),
           planned_lookup_(mapped_io_, {ple_policy.max_rows_per_io, ple_policy.max_inflight_ios, ple_policy.cpu_helper_threads}),
-          hash_(strix::build_ple_hash_contract(model)),
+          hash_(strix::build_ple_history_hash_contract(model)),
           planned_(planned), epoch_(epoch), request_id_(request_id), telemetry_(telemetry) {
         if (!mapped_ || !weights_ || !guard_ || !epoch_) throw std::invalid_argument("serving requires retained model and fresh epoch");
         counters.enable_trace(trace);
@@ -817,9 +817,9 @@ public:
         resources.model_manifest = admitted_manifest_ ? &admitted_manifest_->manifest() : &manifest_;
         resources.model_weights = &weights_->binding(); resources.tensor_access = &access_;
         resources.session_state_layout = &layout_; resources.session_state_memory = &memory_.state();
-        resources.ple_lookup = planned_ ? (cached_lookup_ ? static_cast<strix::PleLookupBackend*>(&*cached_lookup_) :
-            static_cast<strix::PleLookupBackend*>(&planned_lookup_)) : &mapped_lookup_;
-        resources.ple_hash_contract = &hash_; resources.ple_prefetch = &prefetch_;
+        resources.ple_embedding_lookup = planned_ ? (cached_lookup_ ? static_cast<strix::PleEmbeddingLookupBackend*>(&*cached_lookup_) :
+            static_cast<strix::PleEmbeddingLookupBackend*>(&planned_lookup_)) : &mapped_lookup_;
+        resources.ple_history_hash_contract = &hash_; resources.ple_prefetch = &prefetch_;
         session.runtime_compatibility_identity = strix::build_runtime_execution_identities(
             compiled_.execution_identity, compiled_.arena, resources).compatibility_identity;
     }
@@ -851,13 +851,13 @@ private:
     strix::AllocationGenerationSource generations_;
     strix::RuntimeExecutionMemoryOwner memory_;
     MappedModelIoSource mapped_io_;
-    strix::FileMappedPleLookupBackend mapped_lookup_;
-    strix::PlannedPleLookupPolicy ple_policy_;
+    strix::FileMappedPleEmbeddingLookupBackend mapped_lookup_;
+    strix::PlannedPleEmbeddingLookupPolicy ple_policy_;
     std::shared_ptr<MappedModelIoSource> cache_source_;
-    strix::PlannedPleLookupBackend planned_lookup_;
-    std::optional<strix::PlannedPleLookupBackend> cached_lookup_;
-    strix::PleHashContract hash_;
-    strix::PleLookupPrefetchState prefetch_;
+    strix::PlannedPleEmbeddingLookupBackend planned_lookup_;
+    std::optional<strix::PlannedPleEmbeddingLookupBackend> cached_lookup_;
+    strix::PleHistoryHashContract hash_;
+    strix::PleEmbeddingLookupPrefetchState prefetch_;
     bool planned_ = false;
     std::uint64_t epoch_ = 0, request_id_ = 0;
     bool telemetry_ = false, touched_ = false;
@@ -1479,7 +1479,7 @@ static int run_decode_entry(
     strix::gguf::FusedRowReceipt fused_rows;
     auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
     const auto planes4_tensors = options.q8_planes4_tensors = strix::qwen::q8_planes4::admit(info);
-    strix::q8_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
+    strix::q8_weight_projection_organization::validate_decode_layout(strix::qwen::profile::q8_layout(options.product_profile),
         planes4_tensors, options.residency == strix::HipModelResidencyMode::resident_copy);
     auto model = strix::qwen_description::resolve_described_model(info);
     strix::decode_cli::resolve_mtp_decode_policies(options, model);
@@ -1756,7 +1756,7 @@ static int run_decode_entry(
         config->credit_only = true; // probes and verified credit only; runtime activates prompt work
         try {
             yarn_preflight_reclaimer = std::make_unique<strix::ple_reclaim::Prefetcher>(*config,
-                strix::build_ple_hash_contract(model),candidate.tokens,true);
+                strix::build_ple_history_hash_contract(model),candidate.tokens,true);
             return yarn_preflight_reclaimer->credit_bytes();
         } catch (const strix::ple_reclaim::DiscardSafetyError&) { throw; }
         catch (const std::exception& error) {
@@ -2019,7 +2019,7 @@ static int run_decode_entry(
     if(target_input_export)strix::tests::validate_mtp_target_input_export(options,true);
 #endif
     strix::decode_cli::validate_resolved_prefix_roundtrip(options);
-    strix::decode_cli::validate_resolved_q8_projection_organization(options);
+    strix::decode_cli::validate_resolved_q8_weight_projection_organization(options);
     strix::decode_cli::validate_resolved_hc_projection_next_tile(options);
     strix::decode_cli::validate_resolved_q51_slot_parallel_down(options);
     strix::decode_cli::validate_resolved_gdn_islands(options);
@@ -2067,9 +2067,9 @@ static int run_decode_entry(
             options.offline_compile_provenance_path, provenance_executable_sha,
             strix::decode_cli::offline_tuning_declared_build_context_hex));
     }
-    strix::PlannedPleLookupPolicy requested_ple_policy{options.ple_max_rows_per_io, options.ple_max_inflight_ios,
+    strix::PlannedPleEmbeddingLookupPolicy requested_ple_policy{options.ple_max_rows_per_io, options.ple_max_inflight_ios,
         options.ple_cpu_helper_threads, options.ple_cache_rows, options.ple_cache_budget_bytes, mapped.content_identity()};
-    const auto requested_ple_cache_bytes = strix::PlannedPleLookupBackend::cache_reservation_bytes(requested_ple_policy);
+    const auto requested_ple_cache_bytes = strix::PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(requested_ple_policy);
     const std::string ple_cpu_helper_receipt = options.ple_cpu_helper_threads
         ? "  \"ple_cpu_helper_budget_requested\":" + std::to_string(options.ple_cpu_helper_threads) + ",\n" +
           "  \"ple_cpu_helper_budget_scope\":\"per-planned-backend-including-coordinator-excluding-custom-source-internal-threads\",\n" +
@@ -2190,7 +2190,7 @@ static int run_decode_entry(
                 << "  \"q5k_a8g32_numerical_identity\":\"" << (q5k_a8_gateup ? strix::moe_q4k_a8::q5k_numerical_identity : std::string_view{"none"}) << "\",\n"
                 << "  \"dense_a8_configured\":" << (dense_a8 ? "true" : "false") << ",\n"
                 << "  \"dense_a8_steps\":\"" << (dense_a8 ? "gated_delta_net,indexed_attention,shared_expert" : "") << "\",\n"
-                << "  \"dense_a8_numerical_identity\":\"" << (dense_a8 ? strix::q8_projection_organization::dense_a8_numerical_identity : std::string_view{"none"}) << "\",\n";
+                << "  \"dense_a8_numerical_identity\":\"" << (dense_a8 ? strix::q8_weight_projection_organization::dense_a8_numerical_identity : std::string_view{"none"}) << "\",\n";
             std::cout << "  \"hc_splitk_f32_selected_model_steps\":" << hc_splitk_selected_steps << ",\n"
                 << "  \"a8_down_q51_configured\":" << (a8_down_q51 ? "true" : "false") << ",\n"
                 << "  \"a8_down_q80_configured\":" << (a8_down_q80 ? "true" : "false") << ",\n"
@@ -2268,7 +2268,7 @@ static int run_decode_entry(
     const auto tensor_index =
         strix::build_model_tensor_index(
             manifest);
-    const auto q8_organization_plan = strix::q8_projection_organization::build_manifest_plan(
+    const auto q8_organization_plan = strix::q8_weight_projection_organization::build_manifest_plan(
         model, manifest, options.prefetch_q8_lm_head, options.wave8_q8_gdn_input,
         options.wave8_q8_gdn_output, options.wave8_q8_qsa_output);
     if (options.virtual_q8_lm_head) {
@@ -2318,7 +2318,7 @@ static int run_decode_entry(
         std::make_shared<strix::qsa_input_prefetch::RuntimeDispatchStats>() : nullptr;
     const auto qsa_gqa_stats = options.qsa_gqa_heads_per_block != 1 ?
         std::make_shared<strix::QsaHierarchicalSelectionStats>() : nullptr;
-    const auto qsa_selection_stats = options.qsa_hierarchical_selection ?
+    const auto sparse_key_selection_stats = options.qsa_hierarchical_selection ?
         std::make_shared<strix::QsaHierarchicalSelectionStats>() : nullptr;
     const auto shared_prefetch_plan=options.prefetch_q8_shared_expert?strix::shared_expert_prefetch::build_plan(model,manifest):strix::shared_expert_prefetch::Plan{};
     std::string shared_mode_receipt="  \"prefetch_q8_shared_expert\": "+std::string(options.prefetch_q8_shared_expert?"true":"false")+",\n";
@@ -2342,7 +2342,7 @@ static int run_decode_entry(
             receipt += "  \"wave8_q8_gdn_input\": " + std::string(options.wave8_q8_gdn_input ? "true" : "false") + ",\n";
             receipt += "  \"wave8_q8_gdn_output\": " + std::string(options.wave8_q8_gdn_output ? "true" : "false") + ",\n";
             receipt += "  \"wave8_q8_qsa_output\": " + std::string(options.wave8_q8_qsa_output ? "true" : "false") + ",\n";
-            receipt += "  \"q8_projection_organization_qualification\": \"not_assessed\",\n";
+            receipt += "  \"q8_weight_projection_organization_qualification\": \"not_assessed\",\n";
         }
         return receipt;
     };
@@ -2449,7 +2449,7 @@ static int run_decode_entry(
     // only where one process appends to one session (no MTP windows, serving, prompt lookup, prefix/session restores).
     catalog_config.qsa_decode_pool = strix::decode_cli::qsa_decode_pool_route(options, strix::qpf2k::gsq_model);
     catalog_config.qsa_decode_pool_bf16 = strix::decode_cli::qsa_decode_pool_bf16(options, strix::qpf2k::gsq_model);
-    catalog_config.qsa_selection_stats = qsa_selection_stats;
+    catalog_config.sparse_key_selection_stats = sparse_key_selection_stats;
     catalog_config.qsa_gqa_heads_per_block = binding_request.qsa_gqa_heads_per_block = options.qsa_gqa_heads_per_block;
     catalog_config.qsa_gqa_stats = qsa_gqa_stats;
     binding_request.qsa_hierarchical_selection = options.qsa_hierarchical_selection;
@@ -2859,7 +2859,7 @@ static int run_decode_entry(
     auto& model_residency = *model_owner;
     if (planes4_tensors)
         std::cerr << "weight-preparation: q8_decode_layout="
-                  << strix::q8_projection_organization::decode_layout_name(strix::qwen::profile::q8_layout(options.product_profile))
+                  << strix::q8_weight_projection_organization::decode_layout_name(strix::qwen::profile::q8_layout(options.product_profile))
                   << " labeled_tensors=" << planes4_tensors
                   << " planes4_reserved_bytes=" << model_residency.reservation().q8_planes4_reserved_bytes << "\n";
     if(options.prefill_moe_direct_b)model_residency.prepare_qwen_moe_direct_b(mapped,manifest);
@@ -3173,7 +3173,7 @@ static int run_decode_entry(
                 config.rolling_positions = 0;
                 std::fprintf(stderr, "ple-rolling: prompt-wide mode retained: mapper protects interior PLE pages\n");
             }
-            const auto contract = strix::build_ple_hash_contract(model);
+            const auto contract = strix::build_ple_history_hash_contract(model);
             config.bounded_turns = options.mtp.enabled;
             strix::decode_cli::bind_ple_reclaim_mapping(config,mapped_owner);
             // The leased route charges a fixed replaceable source cache. Target
@@ -3192,7 +3192,7 @@ static int run_decode_entry(
             if (const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIM_AHEAD_ROWS"); v && std::strtoull(v, nullptr, 10))
                 config.ahead_rows = std::strtoull(v, nullptr, 10);
             if (const char* v = ::strix::levers::raw("STRIX_PLE_RECLAIM_STRICT")) config.strict = v[0] != '0';   // default strict
-            if (const char* v = ::strix::levers::raw("STRIX_PLE_STAGE_PREFETCH")) config.stage_prefetch = v[0] != '0';
+            if (const char* v = ::strix::levers::raw("STRIX_PLE_PREPARED_ROWS_PREFETCH")) config.stage_prefetch = v[0] != '0';
             return std::make_shared<strix::ple_reclaim::Prefetcher>(config, contract,
                 std::span<const std::uint32_t>(options.tokens.data(), options.tokens.size()),
                 ple_reclaim_mode == strix::ple_reclaim::Mode::automatic);
@@ -3313,7 +3313,7 @@ static int run_decode_entry(
             "  \"model_setup_peak_reserved_bytes\":" + std::to_string(reservation.setup_peak_reserved_bytes) + ",\n" +
             "  \"model_copy_reservation_scope\":\"declared-virtual-backing-not-physical-residency\",\n";
     }();
-    strix::q8_projection_organization::validate_resident_weights(q8_organization_plan, model_residency.binding());
+    strix::q8_weight_projection_organization::validate_resident_weights(q8_organization_plan, model_residency.binding());
     // Admission of actual device views happens before any token can enqueue work.
     for(const auto& projection:qsa_prefetch_plan.projections) {
         if(!projection.eligible) continue;
@@ -3465,7 +3465,7 @@ static int run_decode_entry(
                     std::optional<strix::ExecutionTelemetryBinding> observed;
                     if (owner->telemetry()) observed.emplace(&owner->counters, owner->correlation(0));
                     owner->initialize([&](const strix::ExecutionMemoryBinding& scratch) {
-                        strix::q8_projection_organization::validate_output_steps(q8_organization_plan,
+                        strix::q8_weight_projection_organization::validate_output_steps(q8_organization_plan,
                             model, compiled, tensor_access, scratch, model_residency.binding());
                         strix::hc_projection_prefetch::validate_runtime(hc_next_tile_plan,
                             model, manifest, compiled, tensor_access, scratch, model_residency.binding());
@@ -3612,7 +3612,7 @@ static int run_decode_entry(
         correlation.phase = strix::ExecutionPhase::prepare;
         strix::set_execution_correlation(correlation);
     }
-    strix::q8_projection_organization::validate_output_steps(
+    strix::q8_weight_projection_organization::validate_output_steps(
         q8_organization_plan, model, compiled, tensor_access, memory.scratch(), model_residency.binding());
     strix::hc_projection_prefetch::validate_runtime(
         hc_next_tile_plan, model, manifest, compiled, tensor_access, memory.scratch(), model_residency.binding());
@@ -3621,11 +3621,11 @@ static int run_decode_entry(
         memory.scratch(),
         memory.state());
 
-    strix::FileMappedPleLookupBackend
-        mapped_ple_lookup(options.ple_paged,options.ple_paged_inflight_ios);
+    strix::FileMappedPleEmbeddingLookupBackend
+        mapped_ple_embedding_lookup(options.ple_paged,options.ple_paged_inflight_ios);
     // Only the explicit MTP request needs an independently retained PLE parent.
     auto mtp_mapped_ple_owner = options.mtp.enabled
-        ? std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios) : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
+        ? std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios) : std::shared_ptr<strix::FileMappedPleEmbeddingLookupBackend>{};
     auto ple_turn = ple_reclaimer && options.mtp.enabled ? ple_reclaimer->begin_turn() : nullptr;
     if (mtp_mapped_ple_owner) mtp_mapped_ple_owner->bind_residency(ple_turn);
     MappedModelIoSource
@@ -3634,28 +3634,28 @@ static int run_decode_entry(
     const auto planned_ple_policy = requested_ple_policy;
     auto retained_ple_source = options.ple_cache_rows || options.known_prefix_prefill_rows || options.mtp.enabled
         ? std::make_shared<MappedModelIoSource>(mapped_owner) : std::shared_ptr<MappedModelIoSource>{};
-    std::optional<strix::PlannedPleLookupBackend> local_planned_ple_lookup;
-    std::shared_ptr<strix::PlannedPleLookupBackend> prefill_ple_owner;
+    std::optional<strix::PlannedPleEmbeddingLookupBackend> local_planned_ple_embedding_lookup;
+    std::shared_ptr<strix::PlannedPleEmbeddingLookupBackend> prefill_ple_owner;
     if (options.known_prefix_prefill_rows || options.mtp.enabled)
-        prefill_ple_owner = std::make_shared<strix::PlannedPleLookupBackend>(*retained_ple_source,
+        prefill_ple_owner = std::make_shared<strix::PlannedPleEmbeddingLookupBackend>(*retained_ple_source,
             planned_ple_policy, retained_ple_source);
-    else local_planned_ple_lookup.emplace(retained_ple_source ? *retained_ple_source : mapped_model_io,
+    else local_planned_ple_embedding_lookup.emplace(retained_ple_source ? *retained_ple_source : mapped_model_io,
         planned_ple_policy, retained_ple_source);
-    auto& planned_ple_lookup = prefill_ple_owner ? *prefill_ple_owner : *local_planned_ple_lookup;
+    auto& planned_ple_embedding_lookup = prefill_ple_owner ? *prefill_ple_owner : *local_planned_ple_embedding_lookup;
     const auto ple_cache_completed_receipt = [&]() -> std::string {
-        return options.ple_cache_rows ? "  \"ple_row_cache\":" + ple_row_cache_json(planned_ple_lookup.cache_stats()) + ",\n" : std::string{};
+        return options.ple_cache_rows ? "  \"ple_row_cache\":" + ple_row_cache_json(planned_ple_embedding_lookup.cache_stats()) + ",\n" : std::string{};
     };
-    strix::PleLookupBackend* ple_lookup =
+    strix::PleEmbeddingLookupBackend* ple_embedding_lookup =
         options.planned_ple_io
-            ? static_cast<strix::PleLookupBackend*>(
-                  &planned_ple_lookup)
-            : static_cast<strix::PleLookupBackend*>(
-                  mtp_mapped_ple_owner ? mtp_mapped_ple_owner.get() : &mapped_ple_lookup);
+            ? static_cast<strix::PleEmbeddingLookupBackend*>(
+                  &planned_ple_embedding_lookup)
+            : static_cast<strix::PleEmbeddingLookupBackend*>(
+                  mtp_mapped_ple_owner ? mtp_mapped_ple_owner.get() : &mapped_ple_embedding_lookup);
 
-    const auto ple_hash_contract =
-        strix::build_ple_hash_contract(
+    const auto ple_history_hash_contract =
+        strix::build_ple_history_hash_contract(
             model);
-    strix::PleLookupPrefetchState
+    strix::PleEmbeddingLookupPrefetchState
         ple_prefetch;
 
     strix::ExecutionRuntimeResources
@@ -3672,10 +3672,10 @@ static int run_decode_entry(
         &state_layout;
     resources.session_state_memory =
         &memory.state();
-    resources.ple_lookup =
-        ple_lookup;
-    resources.ple_hash_contract =
-        &ple_hash_contract;
+    resources.ple_embedding_lookup =
+        ple_embedding_lookup;
+    resources.ple_history_hash_contract =
+        &ple_history_hash_contract;
     resources.ple_prefetch =
         &ple_prefetch;
 
@@ -4552,11 +4552,11 @@ static int run_decode_entry(
     }
 #endif
     if (options.mtp.enabled) {
-        std::shared_ptr<strix::PleLookupBackend> owned_ple = options.planned_ple_io
-            ? std::static_pointer_cast<strix::PleLookupBackend>(prefill_ple_owner)
-            : std::static_pointer_cast<strix::PleLookupBackend>(mtp_mapped_ple_owner);
+        std::shared_ptr<strix::PleEmbeddingLookupBackend> owned_ple = options.planned_ple_io
+            ? std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(prefill_ple_owner)
+            : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(mtp_mapped_ple_owner);
         auto parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
-            experiment_owner, launcher_catalog, std::move(owned_ple), ple_hash_contract);
+            experiment_owner, launcher_catalog, std::move(owned_ple), ple_history_hash_contract);
         parents->assets = ple_mtp_assets;
         if (compiled_prefill && !strix::decode_cli::mtp_tiled_prompt(options)) {
             if (!prefill_dispatcher || !prefill_scratch) throw std::logic_error("MTP split prefill lacks its prompt launchers");
@@ -4797,13 +4797,13 @@ static int run_decode_entry(
             request_experiment->resources.model_manifest = experiment_owner->resources.model_manifest;
             request_experiment->resources.tensor_access = experiment_owner->resources.tensor_access;
             request_experiment->resources.session_state_layout = experiment_owner->resources.session_state_layout;
-            std::shared_ptr<strix::PleLookupBackend> request_ple = options.planned_ple_io
-                ? std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::PlannedPleLookupBackend>(
+            std::shared_ptr<strix::PleEmbeddingLookupBackend> request_ple = options.planned_ple_io
+                ? std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::PlannedPleEmbeddingLookupBackend>(
                     *retained_ple_source, planned_ple_policy, retained_ple_source))
-                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios));
+                : std::static_pointer_cast<strix::PleEmbeddingLookupBackend>(std::make_shared<strix::FileMappedPleEmbeddingLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios));
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
-                request_experiment, request_catalog, std::move(request_ple), ple_hash_contract);
+                request_experiment, request_catalog, std::move(request_ple), ple_history_hash_contract);
             request_catalog->register_for_compiled_execution(compiled, stack->launchers, &stack->parents->resources);
             if (request_catalog->audit(compiled, stack->launchers).missing_steps)
                 throw std::logic_error("HIP launcher catalog is incomplete for a cohort request");
@@ -5464,16 +5464,16 @@ static int run_decode_entry(
         }
         return result + "],\n";
     };
-    const auto qsa_selection_receipt = [&]() -> std::string {
-        if (!qsa_selection_stats) return {};
+    const auto sparse_key_selection_receipt = [&]() -> std::string {
+        if (!sparse_key_selection_stats) return {};
         std::string result = "  \"qsa_hierarchical_selection\": true,\n"
             "  \"qsa_hierarchical_selection_qualification\": \"not_assessed\",\n"
             "  \"qsa_hierarchical_selection_submissions\": " +
-            std::to_string(qsa_selection_stats->submissions.load(std::memory_order_relaxed)) + ",\n";
+            std::to_string(sparse_key_selection_stats->submissions.load(std::memory_order_relaxed)) + ",\n";
         result += "  \"qsa_hierarchical_selection_layer_submissions\": [";
-        for (std::size_t layer = 0; layer < qsa_selection_stats->layer_submissions.size(); ++layer) {
+        for (std::size_t layer = 0; layer < sparse_key_selection_stats->layer_submissions.size(); ++layer) {
             if (layer) result += ',';
-            result += std::to_string(qsa_selection_stats->layer_submissions[layer].load(std::memory_order_relaxed));
+            result += std::to_string(sparse_key_selection_stats->layer_submissions[layer].load(std::memory_order_relaxed));
         }
         return result + "],\n";
     };
@@ -5902,7 +5902,7 @@ static int run_decode_entry(
                 << optimization_profile_receipt << dense_trellis_completed_receipt() << eager_submission_receipt << overlap_receipt() << execution_inventory_receipt << gdn_output_mode_receipt() << wave_router_mode_receipt << deferred_moe_mode_receipt
                 << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get())
                 << shared_dispatch_receipt.completed_counts()
-                << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get())
+                << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get())
                 << "  \"model_content_identity\": \""
                 << strix::model_content_identity_hex(
                        model_residency.binding().
@@ -6708,7 +6708,7 @@ static int run_decode_entry(
                         digest_history.empty() ? prompt : digest_history,pending)).c_str());
             }
             // PLE pre-issue: plain eager CLI decode only (prompt consumed above; never an MTP session).
-            if (!options.mtp.enabled && ple_lookup == &mapped_ple_lookup) mapped_ple_lookup.enable_preissue(true);
+            if (!options.mtp.enabled && ple_embedding_lookup == &mapped_ple_embedding_lookup) mapped_ple_embedding_lookup.enable_preissue(true);
             const auto& generated = chunks.finish_greedy();
             if (session_cache_enabled) std::cerr << "session initial_generation_ms=" << std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - initial_generation_start).count() << '\n';
@@ -7366,7 +7366,7 @@ static int run_decode_entry(
         emit_q4k_a8_counts();
         std::cout << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get());
         std::cout << shared_dispatch_receipt.completed_counts();
-        std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
+        std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
         std::cout
             << "  \"model_content_identity\": \""
             << strix::model_content_identity_hex(
@@ -7379,7 +7379,7 @@ static int run_decode_entry(
             << "  \"runtime_compatibility_identity\": "
             << identities.compatibility_identity
             << ",\n"
-            << "  \"ple_lookup\": \""
+            << "  \"ple_embedding_lookup\": \""
             << (options.planned_ple_io
                     ? "planned-pread"
                     : "mapped")
@@ -7517,7 +7517,7 @@ static int run_decode_entry(
               << "  \"copied_bytes\": "
               << model_residency.copied_bytes()
               << ',' << '\n'
-              << "  \"ple_lookup\": \""
+              << "  \"ple_embedding_lookup\": \""
               << (options.planned_ple_io
                       ? "planned-pread"
                       : "mapped")
@@ -7528,8 +7528,8 @@ static int run_decode_entry(
               << "  \"ple_max_inflight_ios\": "
               << options.ple_max_inflight_ios
               << ',' << '\n'
-              << "  \"ple_lookup_identity\": "
-              << ple_lookup->implementation_identity()
+              << "  \"ple_embedding_lookup_identity\": "
+              << ple_embedding_lookup->implementation_identity()
               << ',' << '\n'
               << "  \"tokens\": [" << '\n';
 
@@ -7700,7 +7700,7 @@ static int run_decode_entry(
     std::cout << overlap_receipt();
     std::cout << strix::decode_detail::qsa_input_dispatch_receipt(qsa_prefetch_stats.get());
     std::cout << shared_dispatch_receipt.completed_counts();
-    std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << qsa_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
+    std::cout << ple_cache_completed_receipt() << qsa_gqa_receipt() << gdn_recurrent_layout_receipt() << sparse_key_selection_receipt() << gdn_islands_receipt() << strix::decode_detail::deferred_moe_completed_tokens_receipt(deferred_moe.get());
     std::cout
         << "  \"decode_elapsed_ms_total\": "
         << decode_elapsed_ms_total

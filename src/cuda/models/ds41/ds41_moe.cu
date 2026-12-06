@@ -122,7 +122,7 @@ __global__ __launch_bounds__(1024) void routes_small_kernel(RouteArgs a) {
     (void)lane;
 }
 
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 
 __global__ __launch_bounds__(256) void routes_count_kernel(RouteArgs a, std::uint32_t* count) {
     const std::uint32_t slots = a.rows * a.top_k;
@@ -500,7 +500,7 @@ __global__ __launch_bounds__(kThreads) void combine_kernel(MoeCombineView c, int
     }
     const float y = mode == 0 ? (c.shared[i] + low) + high : mode == 1 ? low : high;
     c.out[i] = y;
-    if (mode == 0 && c.hc_out) {  // hc_expand_kernel's arithmetic for (r, o) with sub = y
+    if (mode == 0 && c.hc_out) {  // hc_residual_expand_kernel's arithmetic for (r, o) with sub = y
         const float* mix = c.hc_mixes + std::size_t{r} * 24U;
         if (c.hc_pre_carry && o == 0U)
             for (int q = 0; q < 4; ++q) c.hc_pre_carry[std::size_t{r} * 4U + q] = mix[q];

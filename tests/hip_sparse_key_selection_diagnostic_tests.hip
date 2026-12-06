@@ -1,4 +1,4 @@
-#include "strix/hip_qsa_selection_diagnostic.hpp"
+#include "strix/hip_sparse_key_selection_diagnostic.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace {
-using namespace strix::qsa_selection_diagnostic;
+using namespace strix::sparse_key_selection_diagnostic;
 void require(bool ok, const char* text) { if (!ok) throw std::runtime_error(text); }
 void check(hipError_t e, const char* text) {
     if (e != hipSuccess) throw std::runtime_error(std::string(text) + ": " + hipGetErrorString(e));

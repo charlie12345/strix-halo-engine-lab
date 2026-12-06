@@ -1,5 +1,5 @@
 #include "strix/hip_check.hpp"
-#include "strix/hip_qsa_selection_diagnostic.hpp"
+#include "strix/hip_sparse_key_selection_diagnostic.hpp"
 #include <hip/hip_runtime.h>
 #include <array>
 #include <cstddef>
@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace strix::qsa_selection_diagnostic {
+namespace strix::sparse_key_selection_diagnostic {
 namespace {
 constexpr unsigned threads = 256, tile_items = 1024;
 void require(bool ok, const char* text) { if (!ok) throw std::invalid_argument(text); }
@@ -194,4 +194,4 @@ void enqueue(Shape shape, View<const float> scores, View<std::uint32_t> selected
                        source, shape.blocks, shape.tail, selected.data, status.data);
     hip_check(hipGetLastError(), "QSA diagnostic chronological expansion");
 }
-} // namespace strix::qsa_selection_diagnostic
+} // namespace strix::sparse_key_selection_diagnostic

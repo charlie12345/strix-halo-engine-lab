@@ -15,7 +15,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/kernel_registry.hpp"
 #include "strix/model_contract.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/integer_projection_runtime.hpp"
 
 #include <cstdint>
@@ -840,7 +840,7 @@ int main() {
                 expect(launcher != nullptr, "output organization has its exact bound launcher");
                 if (binding.op == strix::SerialOp::gated_delta_net) {
                     ++gdns;
-                    expect((id.find(strix::q8_projection_organization::gdn_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::gdn_output_wave8_marker) !=
                         std::string::npos) == gdn_output, "GDN output marker matches request");
                     expect(id.ends_with(".virtual256.q8-output"), "GDN output marker preserves terminal suffix");
                     if (launcher) {
@@ -852,7 +852,7 @@ int main() {
                     ++qsas;
                     const bool input_prefetch = id.ends_with(strix::qsa_input_prefetch::kernel_suffix);
                     if (input_prefetch) ++prefetched;
-                    expect((id.find(strix::q8_projection_organization::qsa_output_wave8_marker) !=
+                    expect((id.find(strix::q8_weight_projection_organization::qsa_output_wave8_marker) !=
                         std::string::npos) == qsa_output, "QSA output marker survives input fallback");
                     if (launcher) {
                         const auto* actual = static_cast<const strix::HipIndexedAttentionLauncherConfig*>(launcher->user_data);

@@ -242,7 +242,7 @@ raw-getenv src/minimax/serve/serve_runtime.cpp 2
 raw-getenv src/minimax/serve/session_service.cpp 1
 raw-getenv src/minimax/session/runtime.cpp 1
 raw-getenv src/model_content_hash.cpp 2
-raw-getenv src/ple_lookup.cpp 1
+raw-getenv src/ple_embedding_lookup.cpp 1
 raw-getenv src/preflight.cpp 1
 raw-getenv src/spec/cost/cost_table_cache.cpp 3
 spin-wait apps/cuda_ds41_prefill_service_main.cu 1

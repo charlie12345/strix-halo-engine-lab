@@ -1,7 +1,7 @@
-// Host checks of the TURBO prefill attention port (attn_core/turbo_prefill_rel_attn.hpp): the far/near block plan,
+// Host checks of the TURBO prefill attention port (attn_core/bf16_relative_bias_prefill.hpp): the far/near block plan,
 // the tier admission of STRIX_HIP_TURBO_PREFILL_ATTN, and a host model of the kernel arithmetic (BF16 Q and P, 16-key
 // online softmax in exp2 units, sink as sigmoid(lse - sink)) against an FP64 softmax with bias and sink.
-#include "attn_core/turbo_prefill_rel_attn.hpp"
+#include "attn_core/bf16_relative_bias_prefill.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -261,6 +261,6 @@ int main() {
     kv_group_tests();
     numeric_tests();
     if (failures) return 1;
-    std::printf("turbo_prefill_rel_attn host tests PASS\n");
+    std::printf("bf16_relative_bias_prefill host tests PASS\n");
     return 0;
 }

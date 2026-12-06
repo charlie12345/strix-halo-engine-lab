@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <string_view>
 
-namespace strix::qsa_selection_diagnostic {
+namespace strix::sparse_key_selection_diagnostic {
 inline constexpr std::uint32_t block_topk = 512;
 inline constexpr std::uint32_t compression = 4;
 inline constexpr std::uint32_t nonfinite_score = 1;
@@ -31,4 +31,4 @@ static_assert(sizeof(Item) == 8);
 void enqueue(Shape, View<const float> scores, View<std::uint32_t> selected,
              View<Item> ping, View<Item> pong, View<std::uint32_t> status,
              hipStream_t);
-} // namespace strix::qsa_selection_diagnostic
+} // namespace strix::sparse_key_selection_diagnostic

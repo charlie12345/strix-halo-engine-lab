@@ -201,8 +201,8 @@ double seconds_since(std::chrono::steady_clock::time_point t) {
 // Prefill routes of a dense site resident on the device (the shared expert: one expert, slot = row).
 struct DeviceSiteRoutes {
     Dev<std::uint32_t> begins, entry_rows, entry_slots, batch_expert, batch_begin, batch_count, batch_total;
-    ds41::PrefillRoutesView view{};
-    DeviceSiteRoutes(const ds41::PrefillRoutes& r, hipStream_t s)
+    ds41::PrefillExpertAssignmentsView view{};
+    DeviceSiteRoutes(const ds41::PrefillExpertAssignments& r, hipStream_t s)
         : begins(r.begins.size()), entry_rows(r.entry_rows.size()), entry_slots(r.entry_slots.size()), batch_expert(r.batch_expert.size()),
           batch_begin(r.batch_begin.size()), batch_count(r.batch_count.size()), batch_total(1) {
         begins.upload(r.begins, s);
@@ -2635,7 +2635,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     // dense-site routes by (rows, groups): one "expert" per group, slot = row * groups + group (overlap: kept across runs)
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::unique_ptr<DeviceSiteRoutes>> run_routes;
     auto& route_cache = m.overlap ? m.route_cache : run_routes;
-    const auto site_routes = [&](std::uint32_t n, std::uint32_t groups) -> const ds41::PrefillRoutesView& {
+    const auto site_routes = [&](std::uint32_t n, std::uint32_t groups) -> const ds41::PrefillExpertAssignmentsView& {
         auto& slot = route_cache[{n, groups}];
         if (!slot) slot = std::make_unique<DeviceSiteRoutes>(ds41::prefill_site_routes(n, groups, 16U), st);
         return slot->view;

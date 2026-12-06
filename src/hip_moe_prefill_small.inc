@@ -23,7 +23,7 @@ inline unsigned prefill_small() {
 inline bool& prefill_small_flag(){static thread_local bool v=false;return v;} // test hook: last call took SMALL
 constexpr unsigned small_core=17U; // core2 bit 0 + bit 4: prefetch depth 3
 template<bool Q5K,unsigned Tune>
-__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads),(Tune==82U?8U:1U)) void project_prefill_f16x_small(const unsigned char* gate,
+__global__ __launch_bounds__((F16TileX<Tune,0U>::Threads),(Tune==82U?8U:1U)) void project_quantized_prefill_f16x_small(const unsigned char* gate,
     const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,unsigned small) {
     using L=F16LdsOf<F16TileX<Tune,0U>>;
     static_assert(std::is_same_v<typename L::Stage,typename F16LdsOf<F16TileX<Tune,small_core>>::Stage>&&

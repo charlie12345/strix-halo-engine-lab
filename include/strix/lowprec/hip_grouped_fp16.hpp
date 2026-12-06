@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 
 namespace strix::lowprec {
 
@@ -38,7 +38,7 @@ inline HipGroupedFp16 request_hip_grouped_fp16(profile::Resolution& resolution, 
     return HipGroupedFp16::off;
 }
 
-inline GroupedDecodeCapability bind_hip_grouped_fp16(GroupedDecodeCapability incumbent, HipGroupedFp16 requested,
+inline ExpertBatchDecodeCapability bind_hip_grouped_fp16(ExpertBatchDecodeCapability incumbent, HipGroupedFp16 requested,
                                                     std::string_view arch, std::ostream& receipt) {
     incumbent.hip_fp16 = hip_register_decode_capability(arch).register_wmma ? requested : HipGroupedFp16::off;
     if (requested != HipGroupedFp16::off && !incumbent.uses_hip_fp16())

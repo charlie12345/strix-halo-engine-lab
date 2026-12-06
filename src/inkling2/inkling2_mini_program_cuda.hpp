@@ -83,7 +83,7 @@ struct MiniCudaStepRows {
 
 struct MiniCudaStepMode {
     exec::cuda_decode::DecodeRecipeKey key;
-    exec::cuda_decode::GroupedDecodeScratch grouped;
+    exec::cuda_decode::ExpertBatchDecodeScratch grouped;
     moe::RouteTap* tap = nullptr;
     void* stream = nullptr;
     void (*copy_eager)(void*, const void*, std::size_t, void*) = nullptr;
@@ -496,7 +496,7 @@ private:
                 failure, storage_.expert_activation, kHiddenWidth, kExpertWidth);
             select(status);
             prefetch_next();
-            lower_grouped_decode(plan, scratch, format, input.data(), output.data(), kMlpGateSoftcap, kMlpUpSoftcap,
+            lower_expert_batch_decode(plan, scratch, format, input.data(), output.data(), kMlpGateSoftcap, kMlpUpSoftcap,
                                  add(), [this](auto clear) { recipe_.clear(clear); });
             return;
         }
@@ -913,7 +913,7 @@ std::unique_ptr<serve::SerialGenerationDecoder> load_mini_cuda_program(const ser
 
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 struct MiniCudaProgramDecoder::Impl {
-    using GroupedScratch = exec::cuda_decode::GroupedDecodeScratch;
+    using GroupedScratch = exec::cuda_decode::ExpertBatchDecodeScratch;
     Impl(MiniResidentDecoder& resident, bool fuse, exec::cuda_decode::R1Forms selected)
         : decoder(resident), grouped(!decoder.step_program_backend().step_program_buffers().packed_decode),
            epilogue_fusion(fuse), forms(selected),

@@ -2,7 +2,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/prefill_identity.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/session/kv_precision.hpp"
 #include <deque>
 #include <array>
@@ -252,7 +252,7 @@ inline Resolution resolve_requested(const std::optional<Name>& requested, Inputs
 }
 inline q8_decode::Layout q8_layout(const Resolution& profile) {
     const auto* row = profile.find("q8_decode_layout");
-    return q8_projection_organization::resolve_decode_layout(row ? std::string_view(row->value) : std::string_view{});
+    return q8_weight_projection_organization::resolve_decode_layout(row ? std::string_view(row->value) : std::string_view{});
 }
 using ::strix::profile::Export;
 using ::strix::profile::export_environment;

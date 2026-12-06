@@ -1,6 +1,6 @@
 #include "cuda/core/mma_tile.cuh"
 #include "cuda/core/moe_r1_bound.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "moe_core/microscaled_r1_cuda_plan.hpp"
 #include "moe_core/microscaled_r1_pipe_plan.hpp"
 #include "moe_core/microscaled_r1.hpp"
@@ -47,7 +47,7 @@ constexpr std::uint64_t matrix_bytes(unsigned rows, unsigned width, unsigned val
 }
 
 constexpr bool expert_tiles() {
-    namespace decode = strix::moe_core::grouped_decode;
+    namespace decode = strix::moe_core::expert_batch_decode;
     constexpr std::array expected{0U, 1U, 2U, 4U, 4U, 8U, 8U, 8U, 8U};
     for (unsigned rows = 0; rows < expected.size(); ++rows)
         if (decode::nvfp4_register_rows(rows) != expected[rows]) return false;
@@ -57,7 +57,7 @@ constexpr bool expert_tiles() {
 }
 
 constexpr bool packed_tile_budget() {
-    namespace decode = strix::moe_core::grouped_decode;
+    namespace decode = strix::moe_core::expert_batch_decode;
     constexpr std::size_t row_bytes = 528U;
     if (decode::budgeted_tile_rows(64U, row_bytes, 16U * row_bytes - 1U) != 0U ||
         decode::budgeted_tile_rows(64U, row_bytes, 32U * row_bytes - 1U) != 16U ||
@@ -87,7 +87,7 @@ constexpr bool packed_tile_budget() {
 }
 
 constexpr bool hip_whole_expert_verify_policy() {
-    namespace decode = strix::moe_core::grouped_decode;
+    namespace decode = strix::moe_core::expert_batch_decode;
     using enum decode::PackedRowsMode;
     using decode::admit_hip_whole_expert_verify;
     for (const unsigned rows : std::array{0U, 1U, 8U, 9U, 16U, 32U, 64U}) {
@@ -116,28 +116,28 @@ int main() {
     static_assert(expert_tiles());
     static_assert(packed_tile_budget());
     static_assert(hip_whole_expert_verify_policy());
-    using strix::moe_core::grouped_decode::hip_nvfp4_register_rows;
+    using strix::moe_core::expert_batch_decode::hip_nvfp4_register_rows;
     static_assert(hip_nvfp4_register_rows(8U, 8U, 128U) == 2U);
     static_assert(hip_nvfp4_register_rows(32U, 8U, 128U) == 2U);
     static_assert(hip_nvfp4_register_rows(64U, 8U, 128U) == 4U);
     static_assert(hip_nvfp4_register_rows(16U, 8U, 128U) == 2U);
     static_assert(hip_nvfp4_register_rows(48U, 6U, 128U) == 4U);
 
-    namespace grouped_decode = strix::moe_core::grouped_decode;
-    using enum grouped_decode::PackedRowsMode;
+    namespace expert_batch_decode = strix::moe_core::expert_batch_decode;
+    using enum expert_batch_decode::PackedRowsMode;
     // HIP automatic keeps the incumbent row launch for narrow verify windows; CUDA admits from 2 rows.
-    constexpr bool hip_auto = grouped_decode::narrow_verify_enabled(automatic, true);
-    constexpr bool cuda_auto = grouped_decode::narrow_verify_enabled(automatic, false);
+    constexpr bool hip_auto = expert_batch_decode::narrow_verify_enabled(automatic, true);
+    constexpr bool cuda_auto = expert_batch_decode::narrow_verify_enabled(automatic, false);
     static_assert(!hip_auto && cuda_auto);
-    static_assert(!grouped_decode::admit_packed_rows(2U, automatic, hip_auto));
-    static_assert(!grouped_decode::admit_packed_rows(7U, automatic, hip_auto));
-    static_assert(grouped_decode::admit_packed_rows(8U, automatic, hip_auto));
-    static_assert(grouped_decode::admit_packed_rows(2U, automatic, cuda_auto));
-    static_assert(grouped_decode::narrow_verify_enabled(on, true));
-    static_assert(grouped_decode::narrow_verify_enabled(on, false));
-    static_assert(!grouped_decode::narrow_verify_enabled(off, true));
-    static_assert(!grouped_decode::narrow_verify_enabled(off, false));
-    using grouped_decode::admit_cuda_small_union;
+    static_assert(!expert_batch_decode::admit_packed_rows(2U, automatic, hip_auto));
+    static_assert(!expert_batch_decode::admit_packed_rows(7U, automatic, hip_auto));
+    static_assert(expert_batch_decode::admit_packed_rows(8U, automatic, hip_auto));
+    static_assert(expert_batch_decode::admit_packed_rows(2U, automatic, cuda_auto));
+    static_assert(expert_batch_decode::narrow_verify_enabled(on, true));
+    static_assert(expert_batch_decode::narrow_verify_enabled(on, false));
+    static_assert(!expert_batch_decode::narrow_verify_enabled(off, true));
+    static_assert(!expert_batch_decode::narrow_verify_enabled(off, false));
+    using expert_batch_decode::admit_cuda_small_union;
     static_assert(admit_cuda_small_union(true, true, 2U, automatic, automatic));
     static_assert(admit_cuda_small_union(true, true, 8U, automatic, on));
     static_assert(!admit_cuda_small_union(true, true, 1U, automatic, automatic));
@@ -146,7 +146,7 @@ int main() {
     static_assert(!admit_cuda_small_union(false, true, 8U, automatic, automatic));
     static_assert(!admit_cuda_small_union(true, true, 8U, off, automatic));
     static_assert(!admit_cuda_small_union(true, true, 8U, automatic, off));
-    if (grouped_decode::cuda_small_union_selected(strix::profile::all_on::Tier::exact)) return 5;
+    if (expert_batch_decode::cuda_small_union_selected(strix::profile::all_on::Tier::exact)) return 5;
     using Geometry = strix::device::LaunchGeometry;
     static_assert(r1::gate_up_launch(1152U, 8U, 8U) == Geometry{{72, 64, 1}, {256, 1, 1}, 0});
     static_assert(r1::down_combine_launch(2304U, 8U) == Geometry{{576, 8, 1}, {256, 1, 1}, 0});

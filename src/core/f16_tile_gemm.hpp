@@ -316,13 +316,13 @@ struct Bf16Projection {
 };
 static_assert(sizeof(Bf16Projection) == offsetof(Bf16RowProjection, row_bytes));
 template <unsigned Capacity> struct Bf16ProjectionGroup : ProjectionGroup<Bf16Projection, Capacity> {};
-struct Q8Projection {
+struct Q8WeightProjection {
     const std::uint8_t* weights;
     unsigned outputs;
     float* output;
 };
 static_assert(kBK == weight::Q8Storage::elements);
-template <unsigned Capacity> using Q8ProjectionGroup = ProjectionGroup<Q8Projection, Capacity>;
+template <unsigned Capacity> using Q8WeightProjectionGroup = ProjectionGroup<Q8WeightProjection, Capacity>;
 
 // Gated epilogue of a [forget, gain] pair (see core): flat [row][width] FP32 rows.
 struct ControllerRows {
@@ -672,20 +672,20 @@ inline void gemm_bf16_projections_image(const std::uint16_t* a16, unsigned rows,
 
 template <unsigned Capacity>
 __global__ __launch_bounds__(kThreads)
-void q8_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                          Q8ProjectionGroup<Capacity> group) {
+void q8_weight_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
+                          Q8WeightProjectionGroup<Capacity> group) {
     const Args p{a, nullptr, K, 0U, nullptr, w_row_bytes, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ Storage lds;
     q8_core(p, lds, group);
 }
 
 template <unsigned Capacity>
-inline hipError_t gemm_q8_projections(const float* a, unsigned rows, unsigned K,
-                                      const Q8ProjectionGroup<Capacity>& group, hipStream_t stream) {
+inline hipError_t gemm_q8_weight_projections(const float* a, unsigned rows, unsigned K,
+                                      const Q8WeightProjectionGroup<Capacity>& group, hipStream_t stream) {
     static_assert(Capacity <= 32U);  // The total panel count fits unsigned.
     const dim3 grid((group.first_panel[group.count] + 1U) / 2U, (rows + kBM - 1U) / kBM);
     const auto w_row_bytes = static_cast<std::size_t>(weight::Q8Storage::row_bytes(K));
-    STRIX_HIP_LAUNCH(Rdna3Layout, q8_projection_kernel<Capacity><<<grid, kThreads, 0, stream>>>(a, rows, K, w_row_bytes, group));
+    STRIX_HIP_LAUNCH(Rdna3Layout, q8_weight_projection_kernel<Capacity><<<grid, kThreads, 0, stream>>>(a, rows, K, w_row_bytes, group));
     return hipGetLastError();
 }
 
@@ -696,7 +696,7 @@ inline hipError_t gemm_q8_projections(const float* a, unsigned rows, unsigned K,
 template <unsigned Capacity, class LowBit, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
 __global__ __launch_bounds__(kThreads)
 void lowbit_projection_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
-                              Q8ProjectionGroup<Capacity> group) {
+                              Q8WeightProjectionGroup<Capacity> group) {
     const Args p{a, nullptr, K, 0U, nullptr, w_row_bytes, 0U, nullptr, 0U, 0U, rows, K, 0U, 1U};
     __shared__ Storage lds;
     q8_core<Capacity, lowbit_f16::LowBitF16Staging<LowBit, Policy>>(p, lds, group);
@@ -704,7 +704,7 @@ void lowbit_projection_kernel(const float* a, unsigned rows, unsigned K, std::si
 
 template <class LowBit, unsigned Capacity, lowbit_f16::ScalePolicy Policy = lowbit_f16::ScalePolicy::group>
 inline hipError_t gemm_lowbit_projections(const float* a, unsigned rows, unsigned K,
-                                          const Q8ProjectionGroup<Capacity>& group, hipStream_t stream) {
+                                          const Q8WeightProjectionGroup<Capacity>& group, hipStream_t stream) {
     static_assert(Capacity <= 32U);  // The total panel count fits unsigned.
     const dim3 grid((group.first_panel[group.count] + 1U) / 2U, (rows + kBM - 1U) / kBM);
     const auto w_row_bytes = static_cast<std::size_t>(LowBit::row_bytes(K));

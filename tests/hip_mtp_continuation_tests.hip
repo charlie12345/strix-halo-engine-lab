@@ -21,7 +21,7 @@ struct Streams {
 };
 struct MappedRows {
     std::array<strix::HipGreedyRowsReply, 4> replies;
-    strix::GdnWindowControl gdn;
+    strix::GdnRowSpanControl gdn;
 };
 struct Readback {
     std::uint64_t position;

@@ -764,7 +764,7 @@ void Engine::Impl::stage_ffn_impl(unsigned L, std::size_t n, float* out, const m
 // One grouped small-M SP4 launch over `count` projections of the same input (<= 8 rows, FP16 group-scale form).
 void Engine::Impl::sp4_launch(const float* x, unsigned width, unsigned rows, std::span<const strix::core::ResidentRowProjection> pr,
                 hipStream_t stream) {
-    const auto st = strix::core::enqueue_resident_q8_projections<4>(x, width, rows, pr, stream,
+    const auto st = strix::core::enqueue_resident_q8_weight_projections<4>(x, width, rows, pr, stream,
                                                                     strix::core::LowBitArithmetic::f16_group_scale);
     if (st != hipSuccess) throw std::runtime_error("decode sp4: launch refused (geometry or alignment)");
 }

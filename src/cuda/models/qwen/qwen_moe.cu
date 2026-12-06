@@ -5,7 +5,7 @@
 // Exactness notes (HIP sources at engine commit bf60d9d2; ISA = the gfx1151 disassembly):
 // - The routed-MoE HIP TUs are built with -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee
 //   and #pragma clang fp contract(off) (hip_moe_q4k_a8_known_rows.hip:14, hip_moe_q4k_a8_probe.hip:12). ISA check of
-//   project_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
+//   project_quantized_prefill_wmma<{0,1},16> (hip_moe_q4k_a8_known_rows.s:193768 / :188834): its 10 v_fma_f32 + 6 v_fmac_f32 +
 //   1 v_dual_fmac_f32 are exactly the expf sequence (1 fma + 1 fmac) and three correctly rounded divisions
 //   (v_div_scale/v_rcp/3x v_fma/2x v_fmac/v_div_fmas/v_div_fixup): g/(1+e), x/127, hv/delta. The chain epilogue is v_mul/
 //   v_sub/v_add only. down_prefill_wmma<{1,0},16> (:197936 / :200810) has no FMA at all; float(r) is v_add_f32 0xcb400000
@@ -108,7 +108,7 @@ __global__ __launch_bounds__(256) void prologue_kernel(Rows v, std::uint32_t cle
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// csr: build_prefill_csr_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
+// csr: assemble_prefill_row_offsets_waves (known_rows.hip:460-532) with cap 16, transcribed (32 waves of 32 lanes; the AMD
 // ballot/shfl peer loop becomes __match_any_sync, and a __syncwarp separates the position reads from the leader updates,
 // which the AMD wave executes in lockstep). Also emits this port's tiles (runs of <= tcap assignments of one expert, cut at
 // multiples of tcap of the expert's run). tcap is a compile-time trait: tile_rows (64) for every route, kWideRows (128) for
@@ -196,7 +196,7 @@ template <unsigned tcap> __global__ __launch_bounds__(1024) void csr_kernel(Rows
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// project: project_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
+// project: project_quantized_prefill_wmma<Q5K,16> (known_rows.hip:860-909) for a tile of <= 64 assignments of one expert and 64
 // outputs of both gate and up. 16 warps: warp w covers rows 16*(w%4).. and outputs 16*(w/4).. of both matrices
 // (2 n8 tiles each). Per (row, output) element and matrix, four chains acc[p] (p = pair of groups 2p, 2p+1 of a K block),
 // K blocks ascending, per pair (gate_up_chains :831-840):

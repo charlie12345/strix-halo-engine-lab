@@ -31,7 +31,7 @@ struct Shape {
     std::uint32_t experts, top_k, ffn, shared_ffn;
     std::uint32_t index_heads, index_head_dim, index_budget, compress_ratio;
     std::uint32_t ple_heads;         // gathered PLE heads (n-gram orders x heads per n-gram)
-    std::uint64_t ple_hash_base, ple_hash_divisor, ple_hash_seed;
+    std::uint64_t ple_history_hash_base, ple_history_hash_divisor, ple_history_hash_seed;
     std::uint32_t vocab;
 
     [[nodiscard]] constexpr std::uint32_t expanded() const { return hidden * hc_streams; }

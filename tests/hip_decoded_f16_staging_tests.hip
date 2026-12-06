@@ -118,10 +118,10 @@ void identity(const char* name, Matrix (*make)(unsigned, unsigned, std::mt19937&
             check(hipMalloc(&raw, n_out * 4U), "malloc");
             check(hipMalloc(&rnd, n_out * 4U), "malloc");
             check(hipMalloc(&swp, n_out * 4U), "malloc");
-            tg::Q8ProjectionGroup<2> g{};
+            tg::Q8WeightProjectionGroup<2> g{};
             g.append({dw, m.outputs, raw});
             check(tg::gemm_decoded_projections<F, false>(dx, rows, inputs, g, nullptr), "tile raw");
-            tg::Q8ProjectionGroup<2> gr{};
+            tg::Q8WeightProjectionGroup<2> gr{};
             gr.append({dw, m.outputs, rnd});
             check(tg::gemm_decoded_projections<F, true>(dx, rows, inputs, gr, nullptr), "tile bf16");
             const dl::View v{dw, inputs, m.outputs, wd::row_bytes(F, inputs)};
@@ -180,7 +180,7 @@ void timing(const char* name, Matrix (*make)(unsigned, unsigned, std::mt19937&),
     check(hipEventCreate(&e1), "event");
     for (const unsigned rows : {16U, 32U, 64U, 128U, 512U}) {
         auto run_tile = [&] {
-            tg::Q8ProjectionGroup<2> g{};
+            tg::Q8WeightProjectionGroup<2> g{};
             g.append({dw, outputs, dy});
             check(tg::gemm_decoded_projections<F, true>(dx, rows, inputs, g, nullptr), "tile");
         };

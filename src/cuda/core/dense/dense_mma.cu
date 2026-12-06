@@ -1264,9 +1264,9 @@ cudaError_t controller_block_down(const core::controller_block::Args& args, cuda
     if (!controller_block_narrow_admits(args)) return cudaErrorInvalidValue;
     const auto geometry = controller_down_geometry(args.rows);
     if (controller_block_banks_form(args))
-        return launch_pdl(controller_down_kernel<OneController, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+        return launch_pdl(controller_output_projection_kernel<OneController, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
                           stream, OneController{args});
-    return launch_pdl(controller_down_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+    return launch_pdl(controller_output_projection_kernel<OneController>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       OneController{args});
 }
 
@@ -1284,9 +1284,9 @@ cudaError_t controller_block_down(const core::controller_block::Streams& site, c
     if (!controller_block_site_narrow_admits(site)) return cudaErrorInvalidValue;
     const auto geometry = controller_down_geometry(site.args[0].rows, site.count);
     if (controller_block_banks_form(site.args[0]))
-        return launch_pdl(controller_down_kernel<SiteControllers, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
+        return launch_pdl(controller_output_projection_kernel<SiteControllers, true>, geometry.grid<dim3>(), geometry.block<dim3>(),
                           stream, SiteControllers{site});
-    return launch_pdl(controller_down_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
+    return launch_pdl(controller_output_projection_kernel<SiteControllers>, geometry.grid<dim3>(), geometry.block<dim3>(), stream,
                       SiteControllers{site});
 }
 

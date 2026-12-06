@@ -11,6 +11,7 @@ constexpr std::uint32_t pack_bf16_pair(std::uint16_t lo, std::uint16_t hi) {
 }
 
 #if defined(__HIPCC__)
+// = __forceinline__, spelled without the HIP runtime header so host-compiled includers parse it.
 __device__ inline __attribute__((always_inline)) float hip_bf16_dot2(std::uint32_t a, std::uint32_t b, float sum) {
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
     float out;

@@ -325,7 +325,7 @@ struct KnownWindowRun::State {
         // contract. Check rebinding too; contexts retain pointers into this State.
         const auto bindings = [](const ExecutionRuntimeResources& v) {
             return std::tie(v.scratch, v.model_manifest, v.model_weights, v.tensor_access,
-                v.session_state_layout, v.session_state_memory, v.ple_lookup, v.ple_hash_contract,
+                v.session_state_layout, v.session_state_memory, v.ple_embedding_lookup, v.ple_history_hash_contract,
                 v.ple_prefetch, v.distributed_stage, v.qsa_committed_pool, v.qsa_pool_speculative);
         };
         return admitted && &window == &w && &serial == &s && &serial_resources == &r &&
@@ -691,14 +691,14 @@ KnownWindowRun::KnownWindowRun(
     // throws before host/device mutation is an admission/start failure, not a
     // poisoned target. The backend owns cancellation of any failed start.
     host_phase_mark("6 window admission");
-    if (serial_resources.ple_lookup && serial_resources.ple_hash_contract && serial_resources.ple_prefetch) {
+    if (serial_resources.ple_embedding_lookup && serial_resources.ple_history_hash_contract && serial_resources.ple_prefetch) {
             const auto ple = std::find_if(serial.execution.steps.begin(), serial.execution.steps.end(),
                 [](const ExecutionStep& step) { return step.op == SerialOp::ple; });
             if (ple == serial.execution.steps.end()) throw std::logic_error("known window has PLE resources without a PLE step");
-            start_ple_lookup_prefetch(*serial_resources.ple_hash_contract, ple->id, tokens[0], session.next_position,
+            start_ple_embedding_lookup_prefetch(*serial_resources.ple_history_hash_contract, ple->id, tokens[0], session.next_position,
                 *serial_resources.model_manifest, *serial_resources.model_weights, *serial_resources.tensor_access,
                 *serial_resources.session_state_layout, *serial_resources.session_state_memory,
-                *serial_resources.ple_lookup, *serial_resources.ple_prefetch, false);
+                *serial_resources.ple_embedding_lookup, *serial_resources.ple_prefetch, false);
     }
 }
 
@@ -898,8 +898,8 @@ void KnownWindowRun::fail() {
     auto& st = *state_;
     if (st.failed) return;
     st.failed = true;
-    if (st.serial_resources.ple_lookup && st.serial_resources.ple_prefetch)
-        cancel_ple_lookup_prefetch(*st.serial_resources.ple_lookup, *st.serial_resources.ple_prefetch);
+    if (st.serial_resources.ple_embedding_lookup && st.serial_resources.ple_prefetch)
+        cancel_ple_embedding_lookup_prefetch(*st.serial_resources.ple_embedding_lookup, *st.serial_resources.ple_prefetch);
     st.session->health = SerialSessionHealth::poisoned;
     st.session->arithmetic_lineage.tainted = true;
     try { st.hooks.quiesce_or_fail_stop(); } catch (...) { std::terminate(); }

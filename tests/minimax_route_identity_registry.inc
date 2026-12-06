@@ -13,7 +13,7 @@
 // src/minimax/moe/mmx_moe.hip: make_args / launch_experts4_grid
 {"decode-moe-interleave", 'a', "EXL3 matrix+fixed split/k/reduction chain; v4 N8 grid", "hip_mmx_moe_bench.hip --diverse --test four-switch output/workspace/routes and rows==alone gate", ""},
 // src/minimax/moe/mmx_moe.hip: compact dispatch after router selection.
-{"decode-moe-compact-routes", 'a', "STRIX_MOE_GROUPED_DECODE=0 selects the shared reference table producer; rows > 1 defaults to compact packing in the same (expert, row, slot) order", "Pair offsets follow the same expert and row order; native device identity and timing pending", ""},
+{"decode-moe-compact-routes", 'a', "STRIX_MOE_BATCH_DECODE=0 selects the shared reference table producer; rows > 1 defaults to compact packing in the same (expert, row, slot) order", "Pair offsets follow the same expert and row order; native device identity and timing pending", ""},
 // src/minimax/moe/mmx_moe.hip: single_stream_for / singleton3_core
 {"decode-moe-singleton", 'a', "EXL3 matrix+fixed split/k/reduction chain; N/U/S+slot occupancy+K3+narrow W4+Depth4", "hip_mmx_moe_bench.hip --diverse --test reader counters+resources; --diverse-fallback --test wide/K5/W8/Depth8+12", ""},
 // src/minimax/moe/mmx_moe.hip: launch_experts4_grid / down4_combine_kernel

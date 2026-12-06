@@ -23,7 +23,7 @@
 //   Fp4G16   values of kv-nvfp4-g16-row-pow2-v1 (strix/kv_storage.hpp, codec strix/session/kv_row_codec.hpp) of a BF16
 //            master: per (position, kv head) row of head_dim features an outer power of two from the head maximum, per 16
 //            features a power-of-two group exponent, E2M1 codes (nibbles as Int4G16). The shadow keeps the codes and, per
-//            group, the combined exponent as BF16 bits of 2^(e_group + e_outer - 1); decode = e2m1_doubled(code) * that
+//            group, the combined exponent as BF16 bits of 2^(e_group + e_outer - 1); decode = fp4_e2m1_times_two(code) * that
 //            value (exact in FP32, the same value as the codec's E2M1 * E4M3 scale * outer). Only from a BF16 master.
 // Validity of a master row (policy of the writer): Untagged (rows are valid by construction) or Tagged (position tags:
 // row p is valid iff tags[p] == p; checked once per row, a mismatch raises flag_tag).

@@ -202,7 +202,7 @@ void check_markov(mini_gpu::Stream stream) {
     upload<std::uint8_t>(packed, q8, stream);
     upload<std::uint16_t>(packed_weight, q8_weight, stream);
     upload<std::uint16_t>(packed_bias, q8_bias, stream);
-    transform(rank + 1U, Fold{Q8Matrix{q8.data(), Q8::bytes}, q8_weight.data(), q8_bias.data(),
+    transform(rank + 1U, Fold{Q8WeightGrid{q8.data(), Q8::bytes}, q8_weight.data(), q8_bias.data(),
                               fold.data(), offset.data(), Q8::elements, rank}, stream);
     std::array<float, rank> expected_q8{};
     const auto q8_offset = core::fold_markov_head_row_reference(decoded, padded_weight, padded_bias, work, expected_q8);

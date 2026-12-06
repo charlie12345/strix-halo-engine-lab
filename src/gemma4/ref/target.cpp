@@ -329,7 +329,7 @@ struct HostTarget::Impl {
         });
         finite(out);
     }
-    void head_norm_rope(float* x, std::uint32_t count, std::uint32_t dim, const float* scale, std::uint64_t position, bool global) {
+    void normalize_and_rotate_heads(float* x, std::uint32_t count, std::uint32_t dim, const float* scale, std::uint64_t position, bool global) {
         const auto pairs = global ? 256U : 128U;
         const auto table = global ? tables.global : tables.sliding;
         const auto base = std::size_t(position) * pairs * 2;
@@ -431,12 +431,12 @@ ForwardResult HostTarget::forward_rows(std::span<const RowPlan> plans) {
         impl_->normalize(residual, y.input_norm, x, n, c.hidden);
         impl_->linear(y.q, x, n, q);
         const auto qnorm = vector_weight(y.q_norm);
-        for (std::size_t r = 0; r < n; ++r) impl_->head_norm_rope(q.data() + r * qw, c.heads, d, qnorm.data(), rows[r]->position, global);
+        for (std::size_t r = 0; r < n; ++r) impl_->normalize_and_rotate_heads(q.data() + r * qw, c.heads, d, qnorm.data(), rows[r]->position, global);
         if (lc.producer == l) {
             impl_->linear(y.k, x, n, k); impl_->linear(y.v, x, n, v);
             const auto knorm = vector_weight(y.k_norm);
             for (std::size_t r = 0; r < n; ++r) {
-                impl_->head_norm_rope(k.data() + r * kw, c.kv_heads, d, knorm.data(), rows[r]->position, global);
+                impl_->normalize_and_rotate_heads(k.data() + r * kw, c.kv_heads, d, knorm.data(), rows[r]->position, global);
                 if (impl_->ops) impl_->normalize_in_place({v.data() + r * kw, kw}, {}, d);
                 else for (std::uint32_t h = 0; h < c.kv_heads; ++h) {
                     auto* head = v.data() + r * kw + h * d;

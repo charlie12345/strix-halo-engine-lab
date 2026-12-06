@@ -1,4 +1,4 @@
-#include "strix/qsa_selection_plan.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
 
 #include <limits>
 #include <stdexcept>

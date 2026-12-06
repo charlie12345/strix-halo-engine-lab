@@ -346,7 +346,7 @@ int main(int argc, char** argv) {
 #endif
         if (argc < 2)
             throw std::invalid_argument(
-                "expected MODEL.safetensors [--qualify-q8] [--grouped-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays] [--fixed-dense]");
+                "expected MODEL.safetensors [--qualify-q8] [--expert-batch-decode] [--verify-rows] [--lanes-pick] [--round-fold] [--wide] [--served-window] [--graph-replays] [--fixed-dense]");
         auto storage = weight::kBf16WeightStorage;
         bool packed = true, round_fold = false, wide = false, served_window = false;
         bool graph_replays = false, fixed_dense = false;
@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
         for (int i = 2; i < argc; ++i) {
             const std::string_view option{argv[i]};
             if (option == "--qualify-q8") storage = weight::kQ8WeightStorage;
-            else if (option == "--grouped-decode") packed = false;
+            else if (option == "--expert-batch-decode") packed = false;
             else if (option == "--verify-rows") level = 1U;
             else if (option == "--lanes-pick") level = 2U;
             else if (option == "--round-fold") round_fold = true;

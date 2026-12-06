@@ -109,8 +109,22 @@ __device__ __forceinline__ dense_f16_v16h dense_f16_pair(const _Float16* row, un
     return v;
 }
 
-template <class Site, unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned Tune, OperandForm Form>
-__device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const _Float16* __restrict__ a16) {
+// Operand form of the dense kernel, a trait of the site: F16 products unless the site is a DenseQ8Bf16Site.
+template <class Site> constexpr OperandForm dense_operand_form() noexcept {
+    if constexpr (requires { Site::dense_operand_form; }) return Site::dense_operand_form;
+    else return OperandForm::F16Product;
+}
+// The BF16 code form of `Base` (same layout and stores): the dense kernel binds Bf16CodeScaleK32 operands.
+template <class Base> struct DenseQ8Bf16Site : Base {
+    static constexpr OperandForm dense_operand_form = OperandForm::Bf16CodeScaleK32;
+};
+
+// The body stays in the kernel: the site is read from the kernel argument segment. Forwarding the by-value
+// site to a helper passes the address of the kernel's argument copy, which then stays a private copy of the
+// whole site (the pointer arrays [Rows] are indexed per lane): KBs of scratch per lane.
+template <class Site, unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned Tune = 0U>
+__global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site site, const _Float16* __restrict__ a16) {
+    constexpr OperandForm Form = dense_operand_form<Site>();
     constexpr unsigned Rows = Site::rows, WC = BN / WN, TM = WM / 16U, TN = WN / 16U;
     constexpr unsigned Pitch = (Tune & 1U) ? 64U : kDenseF16Pitch;  // halves per LDS row (see dense_f16_lds)
     static_assert((BM / WM) * WC == 8U && Rows % BM == 0U && WM % 16U == 0U && WN % 16U == 0U);
@@ -241,16 +255,6 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
 #pragma unroll
             for (unsigned e = 0; e < 8U; ++e) site.store(out, m0 + wr * WM + 16U * t + 2U * e + lane / 16U, acc[t][u][e]);
         }
-}
-
-template <class Site, unsigned BM, unsigned BN, unsigned WM, unsigned WN, unsigned Tune = 0U>
-__global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site site, const _Float16* __restrict__ a16) {
-    project_rows_dense_wmma<Site, BM, BN, WM, WN, Tune, OperandForm::F16Product>(site, a16);
-}
-
-template <class Site, unsigned BM>
-__global__ __launch_bounds__(256) void project_rows_dense_q8_bf16_kernel(Site site, const _Float16* __restrict__ a16) {
-    project_rows_dense_wmma<Site, BM, 64U, BM / 2U, 16U, 1U, OperandForm::Bf16CodeScaleK32>(site, a16);
 }
 
 // Tune bit 2 (value 4..7): the same tile, operands and K order as project_rows_dense_f16_wmma_kernel, pipelined:
@@ -398,8 +402,8 @@ template <class Site> void launch_dense_f16(const Site& site, hipStream_t stream
             convert_blocks, dim3(kThreads), 0, stream, site, a16, nullptr);
         constexpr unsigned BM = Site::rows % 64U == 0U ? 64U : 32U;
         const unsigned blocks = Site::rows / BM * ((site.outputs + 63U) / 64U);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_q8_bf16_kernel<Site, BM>),
-            dim3(blocks), dim3(256U), 0, stream, site, a16);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_wmma_kernel<DenseQ8Bf16Site<Site>, BM, 64U, BM / 2U, 16U, 1U>),
+            dim3(blocks), dim3(256U), 0, stream, DenseQ8Bf16Site<Site>{site}, a16);
         return;
     }
     if (any_order)

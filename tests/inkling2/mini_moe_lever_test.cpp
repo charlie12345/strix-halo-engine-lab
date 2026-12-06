@@ -1,7 +1,7 @@
 #include "strix/serve/resident_arithmetic.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/resident_expert_route.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "inkling2/inkling2_mini_schedule.hpp"
 #include "inkling2/inkling2_mini_weight_options.hpp"
@@ -95,8 +95,8 @@ void test_exact_decode_launch_switches() {
     check("STRIX_RESIDUAL_BANK_BATCH", mini::mini_residual_bank_batch_switch);
 }
 
-void test_exact_grouped_decode_widths() {
-    namespace grouped = strix::moe_core::grouped_decode;
+void test_exact_expert_batch_decode_widths() {
+    namespace grouped = strix::moe_core::expert_batch_decode;
     using enum grouped::PackedRowsMode;
     for (const unsigned rows : {0U, 1U, 2U, 4U, 7U, 8U, 31U, 32U, 64U, strix::exec::kCohortTableMaxRows,
                                 strix::exec::kCohortTableMaxRows + 1U}) {
@@ -220,7 +220,7 @@ void test_cuda_fixed_grouped_switch() {
             bound.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity, "all binds the fixed image");
     require(fast_off.bind_cuda_grouped_switch(true, true, nullptr, true, sm120, mini::kMiniWideGroupedMoe, out).cuda_fixed,
             "the step plan's all binds whatever the switch");
-    require(fast_on.bind_grouped_decode(bound, mini::kMiniWideGroupedMoe, out).min_rows == 1U,
+    require(fast_on.bind_expert_batch_decode(bound, mini::kMiniWideGroupedMoe, out).min_rows == 1U,
             "fixed FAST admission keeps the fixed image");
     bool refused = false;
     try {
@@ -237,7 +237,7 @@ void test_cuda_fixed_grouped_switch() {
     // An explicit 1 the rewrite did not take (width trials, TURBO, switch off) keeps its 33-row form.
     require(trials_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
             turbo_on.bind_cuda_grouped_switch(true, false, "1", true, sm120, mini::kMiniWideGroupedMoe, out).min_rows == 33U &&
-            fast_off.bind_grouped_decode(fast_off.bind_cuda_grouped_switch(true, false, "1", true, sm120,
+            fast_off.bind_expert_batch_decode(fast_off.bind_cuda_grouped_switch(true, false, "1", true, sm120,
                 mini::kMiniWideGroupedMoe, out), mini::kMiniWideGroupedMoe, out).min_rows == 0U,
             "1 outside the rewrite keeps its incumbent form");
 }
@@ -465,7 +465,7 @@ void test_fixed_grouped_row_widths() {
     using Policy = strix::serve::ResidentArithmeticPolicy;
     using enum strix::weight::microscaled::MatrixFormat;
     const auto fast_on = Policy::served(profile::Name::fast, false, false, true);
-    const auto bound = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120), true);
+    const auto bound = lp::expert_batch_decode_capability(lp::capabilities(lp::Device::sm_120), true);
     constexpr std::array widths{1U, 8U, 16U, 17U, 32U, 33U, 64U};
     for (const unsigned rows : widths) {
         for (const unsigned padded : {rows, (rows + 7U) / 8U * 8U, (rows + 15U) / 16U * 16U, 64U}) {
@@ -496,16 +496,16 @@ void test_fixed_grouped_row_widths() {
 }
 
 // Check the shared width policy and the serving profile that exposes it.
-void test_wide_grouped_decode() {
+void test_wide_expert_batch_decode() {
     namespace lp = strix::lowprec;
     using enum strix::weight::microscaled::MatrixFormat;
-    const auto capability = lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_120));
+    const auto capability = lp::expert_batch_decode_capability(lp::capabilities(lp::Device::sm_120));
     require(!capability.admits(32U, nvfp4) && capability.admits(33U, nvfp4) &&
             capability.admits(strix::exec::kCohortTableMaxRows, mxfp8) &&
             !capability.admits(strix::exec::kCohortTableMaxRows + 1U, mxfp8) && !capability.admits(64U, sp3),
             "grouped BF16 decode only admits the implemented widths and weight storage");
     for (const auto device : {lp::Device::rdna3, lp::Device::gfx1151}) {
-        const auto hip = lp::grouped_decode_capability(lp::capabilities(device));
+        const auto hip = lp::expert_batch_decode_capability(lp::capabilities(device));
         require(!hip.shares_prefill_program() && hip.identity() == lp::kHipGroupedBf16DecodeIdentity,
                 "HIP selects grouped BF16 v2 for the separate target program");
         for (const unsigned rows : {0U, 1U, 2U, 7U, 8U, 9U, 16U, 32U, 64U, strix::exec::kCohortTableMaxRows,
@@ -518,27 +518,27 @@ void test_wide_grouped_decode() {
                     "HIP binds decode, verify and commit to the same target program");
         }
     }
-    const lp::GroupedDecodeCapability off{};
+    const lp::ExpertBatchDecodeCapability off{};
     require(!off.admits_target(1U, true, false) && !off.admits_target(8U, false, false) &&
             off.shares_prefill_program(), "off leaves the packed target available");
     require(capability.uses_target_phase(true, false) && !capability.uses_target_phase(false, false) &&
             capability.shares_prefill_program() && capability.identity() == lp::kGroupedBf16DecodeIdentity,
             "CUDA retains its existing candidate phase and identity");
     const auto cuda = lp::capabilities(lp::Device::sm_120);
-    const auto fixed = lp::grouped_decode_capability(cuda, true);
+    const auto fixed = lp::expert_batch_decode_capability(cuda, true);
     for (const auto rows : {1U, 17U, 32U, 33U, 64U, 65U, strix::exec::kCohortTableMaxRows})
         require(fixed.admits(rows, nvfp4) && fixed.admits(rows, mxfp8), "fixed grouped MoE covers decode and verify widths");
     require(fixed.identity() == lp::kCudaFixedGroupedBf16DecodeIdentity && !fixed.shares_prefill_program() &&
             fixed.admits_target(1U, nvfp4, true, false) && fixed.admits_target(64U, mxfp8, false, false) &&
             !fixed.admits_target(32U, nvfp4, true, true) && !fixed.admits(0U, nvfp4) && !fixed.admits(64U, sp3) &&
-            !lp::grouped_decode_capability(lp::capabilities(lp::Device::gfx1151), true).admits(64U, mxfp8),
+            !lp::expert_batch_decode_capability(lp::capabilities(lp::Device::gfx1151), true).admits(64U, mxfp8),
             "fixed grouped MoE never selects prompt or a foreign backend");
     std::ostringstream diagnostics;
     const auto fast = strix::serve::ResidentArithmeticPolicy::served(profile::Name::fast, false);
-    require(fast.bind_grouped_decode(capability, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 0U &&
-            fast.bind_grouped_decode(fixed, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 1U,
+    require(fast.bind_expert_batch_decode(capability, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 0U &&
+            fast.bind_expert_batch_decode(fixed, mini::kMiniWideGroupedMoe, diagnostics).min_rows == 1U,
             "CUDA FAST admits the all-target policy and still declines the width-dependent trial");
-    require(!lp::grouped_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
+    require(!lp::expert_batch_decode_capability(lp::capabilities(lp::Device::sm_90)).admits(64U, nvfp4),
             "unbound grouped decode devices decline the candidate");
     const auto reg = lp::hip_register_decode_capability("gfx1151:xnack-");
     require(reg.register_wmma && !reg.shares_prefill_program() && reg.identity() == lp::kHipGroupedBf16DecodeIdentity &&
@@ -2281,7 +2281,7 @@ void test_tensor_formats() {
 int main() {
     try {
         test_row();
-        test_wide_grouped_decode();
+        test_wide_expert_batch_decode();
         test_cuda_fixed_grouped_switch();
         test_cuda_fixed_grouped_regime();
         test_cuda_fixed_grouped_resolution();
@@ -2296,7 +2296,7 @@ int main() {
         test_prompt_fp8_resolution();
         test_prefill_measurement_options();
         test_exact_decode_launch_switches();
-        test_exact_grouped_decode_widths();
+        test_exact_expert_batch_decode_widths();
         test_vision_recipe_row();
         test_served_route();
         test_resolution();

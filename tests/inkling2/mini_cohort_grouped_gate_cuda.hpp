@@ -10,7 +10,7 @@ enum class CudaCohortGate { grouped_moe, fixed_grouped_moe, controller, router, 
 
 // The first lane supplies the scored rows. The other lanes teacher-force held-out
 // windows as well, so route replay includes the actual wide expert assignment mix.
-inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem::path& manifest,
+inline int run_expert_batch_decode_gate(const char* checkpoint, const std::filesystem::path& manifest,
     const std::filesystem::path& output, std::string_view arm, unsigned scored_rows,
     unsigned width = 64U, CudaCohortGate lever = CudaCohortGate::grouped_moe) {
     const bool fixed_grouped = lever == CudaCohortGate::fixed_grouped_moe;
@@ -50,13 +50,13 @@ inline int run_grouped_decode_gate(const char* checkpoint, const std::filesystem
         const auto device = mini_gpu::current_device();
         mini_gpu::check(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device), "read CUDA SM major");
         mini_gpu::check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device), "read CUDA SM minor");
-        const auto caps = lowprec::grouped_decode_capability(lowprec::capabilities(
+        const auto caps = lowprec::expert_batch_decode_capability(lowprec::capabilities(
             lowprec::device_for_sm(static_cast<unsigned>(major), static_cast<unsigned>(minor))), fixed_grouped);
         if (caps.min_rows == 0U) throw std::invalid_argument("grouped decode gate requires an SM120 device");
-        decoder.set_wide_grouped_decode(caps);
+        decoder.set_wide_expert_batch_decode(caps);
         std::cerr << "Inkling grouped MoE " << (caps.admits_rows(width) ? caps.identity() : "off") << " rows=" << width << '\n';
     }
-    return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
+    return capture_expert_batch_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }
 
 } // namespace strix::inkling2::test

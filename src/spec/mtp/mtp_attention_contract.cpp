@@ -40,7 +40,7 @@ build_mtp_attention_structural_contract(
     contract.rotary_dim =
         model.rotary_dim();
 
-    contract.qsa_indexer_required = true;
+    contract.sparse_index_projection_required = true;
     contract.indexer_heads =
         model.indexer_n_heads;
     contract.indexer_kv_heads =
@@ -105,7 +105,7 @@ void validate_mtp_attention_structural_contract(
             expected.head_dim ||
         contract.rotary_dim !=
             expected.rotary_dim ||
-        !contract.qsa_indexer_required ||
+        !contract.sparse_index_projection_required ||
         contract.indexer_heads !=
             expected.indexer_heads ||
         contract.indexer_kv_heads !=

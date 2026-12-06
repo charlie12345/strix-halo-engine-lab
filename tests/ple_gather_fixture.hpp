@@ -5,7 +5,7 @@
 // One deterministic table and id set per type, a scalar oracle written from the block formulas, and the bytes the
 // converter (tools/qwen4/convert.py: ggml_ref_quant.quant_q5_1 and the base writer's quant_q8_0) stores for a fixed
 // input. The host test (tests/ple_gather_fixture_tests.cpp) pins the oracle against the engine's host decode and
-// FileMappedPleLookupBackend; the CUDA test (tests/cuda/qwen_plemtp_tests.cu) compares the device gather
+// FileMappedPleEmbeddingLookupBackend; the CUDA test (tests/cuda/qwen_plemtp_tests.cu) compares the device gather
 // (src/cuda/core/lookup_ple.cuh) against the same oracle; tests/qwen4_convert_test.py checks that the converter still
 // writes the converter bytes below. Plain C++20, no device code: it compiles under the host compiler and nvcc.
 //

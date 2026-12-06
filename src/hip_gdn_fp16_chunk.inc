@@ -7,7 +7,7 @@
 // rows.beta / rows.gate one value per (row, value head) after the production gates kernel (beta = sigmoid, gate =
 // log-decay); value head h reads key head h % key_heads; the FP32 state stays in its GdnRecurrentStorage layout.
 // The includer provides GdnRecurrentStorage, GdnPrefillRows, gwin (ops/recur/gated_delta_window.hpp), SmallWeightKind, load_small,
-// float_to_bf16, bf16_to_float, round_bf16, kGdnWindowKernel and <hip/hip_runtime.h>,
+// float_to_bf16, bf16_to_float, round_bf16, kGdnRowSpanKernel and <hip/hip_runtime.h>,
 // <cstdint>, <mutex>, <stdexcept>, <vector>.
 //
 // Contract (per value head h, key head kh = h % key_heads, chunks of 32 rows from the call start, m valid rows;
@@ -36,7 +36,7 @@
 namespace gdn_fp16_chunk {
 namespace projection_tile = strix::ops::recur::gdn_projection_tile;
 constexpr unsigned kC = 32U, kD = 128U, kSQ = 136U, kST = 40U, kMaxGroup = 4U;
-static_assert(projection_tile::rows % kC == 0U && projection_tile::tail == kGdnWindowKernel);
+static_assert(projection_tile::rows % kC == 0U && projection_tile::tail == kGdnRowSpanKernel);
 // High bit of the prep schedule's row count selects the projection epilogue input.
 constexpr unsigned kProjectedConv = 32U;
 constexpr float kGateFloor = -110.0F;
@@ -84,7 +84,7 @@ __device__ __forceinline__ h16x16 acc_frag(const f32x8& acc) {
 }
 __device__ __forceinline__ float floor_gate(float g) { return g < kGateFloor ? kGateFloor : g; }
 __device__ __forceinline__ float silu_bf16(float sum) { return round_bf16(sum / (1.0F + expf(-sum))); }
-__device__ __forceinline__ float conv_channel(float x0, float x1, float x2, float x3, const float (&w)[kGdnWindowKernel]) {
+__device__ __forceinline__ float conv_channel(float x0, float x1, float x2, float x3, const float (&w)[kGdnRowSpanKernel]) {
     float sum = 0.0F;
     sum += x0 * w[0];
     sum += x1 * w[1];
@@ -217,18 +217,18 @@ __global__ __launch_bounds__(256) void prep_kernel(GdnPrefillRows rows, std::uin
         const unsigned h = kh + (block - 2U) * key_heads;
         const std::uint64_t base = (block == 0U ? static_cast<std::uint64_t>(kh)
             : block == 1U ? static_cast<std::uint64_t>(key_heads) + kh : 2U * static_cast<std::uint64_t>(key_heads) + h) * kD;
-        float w4[4][kGdnWindowKernel], x[3][4];
+        float w4[4][kGdnRowSpanKernel], x[3][4];
         if (!Projected || r0 < conv_rows) {
 #pragma unroll
             for (unsigned p = 0; p < 4U; ++p) {
 #pragma unroll
-                for (unsigned j = 0; j < kGdnWindowKernel; ++j)
-                    w4[p][j] = load_small(conv.weights, conv.kind, (base + p * 32U + lane) * kGdnWindowKernel + j);
+                for (unsigned j = 0; j < kGdnRowSpanKernel; ++j)
+                    w4[p][j] = load_small(conv.weights, conv.kind, (base + p * 32U + lane) * kGdnRowSpanKernel + j);
 #pragma unroll
                 for (unsigned i = 0; i < 3U; ++i) {
                     const auto u = static_cast<std::int64_t>(first + r0) - 3 + i;
                     const std::uint64_t ch = base + p * 32U + lane;
-                    x[i][p] = r0 >= m ? 0.0F : u < 0 ? bf16_to_float(conv.history[ch * kGdnWindowKernel + 1U + static_cast<unsigned>(u + 3)])
+                    x[i][p] = r0 >= m ? 0.0F : u < 0 ? bf16_to_float(conv.history[ch * kGdnRowSpanKernel + 1U + static_cast<unsigned>(u + 3)])
                         : in_qkv<B16, Projected>(rows, conv, static_cast<std::uint32_t>(u), ch, count);
                 }
             }
@@ -359,17 +359,17 @@ struct RawCore {
 template <bool B16, bool Projected = false>
 __device__ __forceinline__ void commit_conv_history_channel(GdnPrefillRows rows, std::uint32_t count, Conv conv,
     std::uint16_t* conv_state, std::uint64_t channel) {
-    std::uint16_t* history = conv_state + channel * kGdnWindowKernel;
+    std::uint16_t* history = conv_state + channel * kGdnRowSpanKernel;
     const std::uint16_t old[3] = {history[1], history[2], history[3]};
-    std::uint16_t next[kGdnWindowKernel];
+    std::uint16_t next[kGdnRowSpanKernel];
 #pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) {
-        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnWindowKernel) + i;
+    for (unsigned i = 0; i < kGdnRowSpanKernel; ++i) {
+        const auto row = static_cast<std::int64_t>(count) - static_cast<std::int64_t>(kGdnRowSpanKernel) + i;
         next[i] = row >= 0 ? float_to_bf16(in_qkv<B16, Projected>(rows, conv, static_cast<std::uint32_t>(row), channel, count))
                            : old[static_cast<unsigned>(row + 3)];
     }
 #pragma unroll
-    for (unsigned i = 0; i < kGdnWindowKernel; ++i) history[i] = next[i];
+    for (unsigned i = 0; i < kGdnRowSpanKernel; ++i) history[i] = next[i];
 }
 
 template <class Epilogue>

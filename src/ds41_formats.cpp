@@ -93,8 +93,8 @@ Mxfp4Group mxfp4_group(std::span<const std::uint8_t, mxfp4_block_bytes> block) {
     Mxfp4Group out;
     out.scale = e8m0_half_to_float(block[0]);
     for (unsigned j = 0; j < 16U; ++j) {
-        out.codes[j] = e2m1_doubled[block[1U + j] & 15U];
-        out.codes[j + 16U] = e2m1_doubled[block[1U + j] >> 4U];
+        out.codes[j] = fp4_e2m1_times_two[block[1U + j] & 15U];
+        out.codes[j + 16U] = fp4_e2m1_times_two[block[1U + j] >> 4U];
     }
     return out;
 }

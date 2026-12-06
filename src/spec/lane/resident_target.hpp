@@ -231,7 +231,7 @@ public:
             else if (head.storage == weight::kQ6G64WeightStorage)
                 run(LowBitMatrix<weight::Q6G64Storage>{head.bytes.data(), stride});
             else
-                run(Q8Matrix{head.bytes.data(), stride});
+                run(Q8WeightGrid{head.bytes.data(), stride});
         } else {
             run(Bf16Matrix{Model::unembed(target_.weights_).data(), Model::hidden_width});
         }

@@ -245,22 +245,22 @@ void pack_header_tests() {
         root.set(name, value);
         next += bytes;
     };
-    const auto draft_linear = [&](const std::string& name, std::uint64_t in, std::uint64_t out) {
+    const auto drafter_output_projection = [&](const std::string& name, std::uint64_t in, std::uint64_t out) {
         add(name + ".suh", {in}, "F16");
         add(name + ".svh", {out}, "F16");
         add(name + ".trellis", {in / 16, out / 16, 64}, "I16");
     };
     for (unsigned layer = 0; layer < 5; ++layer) {
         const auto p = "language_model.model.dspark.layers." + std::to_string(layer) + ".decoder_layer.";
-        draft_linear(p + "self_attn.q_proj", 6144, 8192);
-        draft_linear(p + "self_attn.k_proj", 6144, 512);
-        draft_linear(p + "self_attn.v_proj", 6144, 512);
-        draft_linear(p + "self_attn.o_proj", 8192, 6144);
-        draft_linear(p + "mlp.gate_proj", 6144, 12288);
-        draft_linear(p + "mlp.up_proj", 6144, 12288);
-        draft_linear(p + "mlp.down_proj", 12288, 6144);
+        drafter_output_projection(p + "self_attn.q_proj", 6144, 8192);
+        drafter_output_projection(p + "self_attn.k_proj", 6144, 512);
+        drafter_output_projection(p + "self_attn.v_proj", 6144, 512);
+        drafter_output_projection(p + "self_attn.o_proj", 8192, 6144);
+        drafter_output_projection(p + "mlp.gate_proj", 6144, 12288);
+        drafter_output_projection(p + "mlp.up_proj", 6144, 12288);
+        drafter_output_projection(p + "mlp.down_proj", 12288, 6144);
     }
-    draft_linear("language_model.model.dspark.fc", 30720, 6144);
+    drafter_output_projection("language_model.model.dspark.fc", 30720, 6144);
     const auto json = root.dump();
     mm::PackHeaders draft;
     const auto parsed = draft.add(json, mm::header_payload_bytes(json.size(), 8 + json.size() + next));

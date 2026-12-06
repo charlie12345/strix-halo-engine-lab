@@ -38,8 +38,8 @@ namespace sv = strix::serve;
 namespace mini = strix::inkling2;
 
 // Served decode form: HIP packs only with the admitted lever; CUDA runs the command line's packed form at every width.
-static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots - 1U));
-static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniGroupedDecodeMinSlots));
+static_assert(strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots - 1U));
+static_assert(!strix::inkling2::mini_packed_decode_for_slots(true, strix::inkling2::kMiniExpertBatchDecodeMinSlots));
 static_assert(!strix::inkling2::mini_packed_decode_for_slots(false, 1U));
 
 static_assert(strix::inkling2::mini_served_packed_decode(true, true) &&
@@ -1162,7 +1162,7 @@ void profile_parity(const std::filesystem::path& source, bool local_assets_only 
                         "explicit slots set the cap and auto slots follow expected concurrency");
                 const bool packed = mini::mini_served_packed_decode(true, loaded->served_cli_route,
                                                                     loaded->packed_decode_flag,
-                                                                    loaded->grouped_decode_flag);
+                                                                    loaded->expert_batch_decode_flag);
                 require(packed, "the qualified HIP served route uses packed rows in both slot regimes");
                 const auto spec = mini::mini_served_lane_speculation(true, loaded->probe_loss, 1U);
                 require(spec.enabled && spec.max_live == 1U && !spec.select_by_live,
@@ -1826,10 +1826,10 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         // The field names the lever decoder's decode form: the CUDA flags (HIP takes none).
         if (route && !hip_backend) {
             auto grouped = options;
-            grouped.grouped_decode_flag = true;
+            grouped.expert_batch_decode_flag = true;
             require(mini::mini_served_route_startup_field(grouped).starts_with(
                         "on qualification qualified moe_decode grouped "),
-                    "served route receipt: a CUDA --grouped-decode lever decoder is named grouped");
+                    "served route receipt: a CUDA --expert-batch-decode lever decoder is named grouped");
         }
         require(route ? field.starts_with("on qualification qualified moe_decode packed ") : field == "off",
                 "served route receipt: off or on with its qualification");
@@ -2067,7 +2067,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
                 "served speculation: an explicit off wins over the row");
     }
     // Both backends accept an explicit decode form and reject contradictory requests before native load.
-    for (const auto* flag : {"--packed-decode", "--grouped-decode"}) {
+    for (const auto* flag : {"--packed-decode", "--expert-batch-decode"}) {
         std::ostringstream out, error;
         strings.insert(strings.end(), {flag, "--family-inspect"});
         const auto rc = run({}, out, error);
@@ -2076,7 +2076,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     }
     {
         std::ostringstream out, error;
-        strings.insert(strings.end(), {"--packed-decode", "--grouped-decode"});
+        strings.insert(strings.end(), {"--packed-decode", "--expert-batch-decode"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 2U);
         require(rc == 2 && !created &&
@@ -2085,7 +2085,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
     }
     {
         std::ostringstream out, error;
-        strings.insert(strings.end(), {"--decode-by-slots", "--grouped-decode", "--family-inspect"});
+        strings.insert(strings.end(), {"--decode-by-slots", "--expert-batch-decode", "--family-inspect"});
         const auto rc = run({}, out, error);
         strings.resize(strings.size() - 3U);
         require(rc == 0 && !created, "explicit decode form must win over the slot rule");

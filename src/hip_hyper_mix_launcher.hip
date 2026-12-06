@@ -350,6 +350,9 @@ __device__ float load_linear_weight(
     case 8:
         return hip_ggml::q8_0_value(weights, row_width, output_index, input_index);
 
+    case hip_ggml::type_q6_k:
+        return hip_ggml::element<hip_ggml::type_q6_k>(weights, row_width, output_index, input_index);
+
     case 23:
         return hip_ggml::iq4_xs_value(weights, row_width, output_index, input_index);
 
@@ -674,6 +677,7 @@ bool supported_linear_type(
     return ggml_type == 0 ||
            ggml_type == 1 ||
            ggml_type == 8 ||
+           ggml_type == hip_ggml::type_q6_k ||
            ggml_type == 23 ||
            ggml_type == 30;
 }
@@ -3886,6 +3890,12 @@ std::uint64_t linear_bytes(
                 row_width / 32U) *
             output_rows *
             sizeof(Q8Block);
+    case hip_ggml::type_q6_k: {
+        constexpr auto g = hip_ggml::geometry(hip_ggml::type_q6_k);
+        if (row_width % g.elements != 0)
+            throw std::invalid_argument("Q6_K hyper-mix row width must be divisible by 256");
+        return static_cast<std::uint64_t>(row_width / g.elements) * output_rows * g.bytes;
+    }
     case 23:
         if (row_width % 256U != 0) {
             throw std::invalid_argument(

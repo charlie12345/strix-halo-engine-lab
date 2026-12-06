@@ -1529,17 +1529,21 @@ static int run_decode_entry(
                              !options.turbo_profile_model.empty() && options.turbo_profile_model_note.empty()});
         !refusal.empty())
         throw std::invalid_argument(refusal);
-    if (!fused_rows.splits.empty()) {
+    const auto weight_pack = strix::qwen_packs::admit_qwen4_pack(info);
+    const bool mixpack = strix::qwen_packs::declares_qwen4_mixpack(info);
+    if (mixpack && !weight_pack.pack)
+        throw std::invalid_argument("Qwen4 weight pack not admitted: " + weight_pack.reason);
+    if (!mixpack && !fused_rows.splits.empty()) {
         // Startup receipt of a published fused-layout file: the split census and the declared pack it matches.
         const auto pack = strix::qwen_packs::admit_qwen4_ud(info);
         std::cerr << fused_rows.line() << "\n"
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
-    } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-               pack.pack != nullptr && (strix::qwen_packs::turbo_class(*pack.pack) ||
-                                        pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
-        // Report declared split-layout packs selected by their tensor inventory.
-        std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
+    } else if (weight_pack.pack != nullptr && (strix::qwen_packs::turbo_class(*weight_pack.pack) ||
+                                               weight_pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
+        // Report declared split-layout packs selected by their tensor inventory (the mixpack by its label).
+        std::cerr << "weight-pack: " << weight_pack.pack->id << " " << weight_pack.pack->arithmetic << "
+";
     }
     if (ple_projection.labelled) std::cerr << ple_projection.line() << "\n";
     if (!options.turbo_profile_model.empty()) {
@@ -1553,11 +1557,10 @@ static int run_decode_entry(
                   << (applied ? "loaded " + options.model_path
                               : options.turbo_profile_model_note + " (given model kept)") << "\n";
         if (applied) {
-            const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-            if (pack.pack == nullptr || pack.pack->id != options.turbo_profile_model_pack)
+            if (weight_pack.pack == nullptr || weight_pack.pack->id != options.turbo_profile_model_pack)
                 throw std::invalid_argument("turbo profile model " + options.model_path + " is not pack " +
                                             options.turbo_profile_model_pack + " (" +
-                                            (pack.pack ? std::string(pack.pack->id) : pack.reason) + ")");
+                                            (weight_pack.pack ? std::string(weight_pack.pack->id) : weight_pack.reason) + ")");
         }
     }
     strix::qwen_description::refuse_unless_described(model, info);
@@ -1881,7 +1884,12 @@ static int run_decode_entry(
         strix::decode_cli::validate_effective_startup(effective);
     strix::decode_cli::validate_http_serving_memory(options,prompt_memory);
     if (options.print_effective_config) {
-        const auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        auto config = strix::device::with_topology_field(strix::decode_cli::effective_config_json(effective));
+        if (mixpack) {
+            auto json = strix::serve::parse_json(config);
+            json.set("weight_pack", strix::weight_pack::to_json(weight_pack));
+            config = json.dump() + "\n";
+        }
         std::cout << (pair_policy ? strix::qwen_pp::inspect_pair_policy(config, *pair_policy) : config);
         return 0;
     }

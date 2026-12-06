@@ -184,6 +184,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PLE_DIRECT_IO_STATS", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_Q4_ALL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_WORTH", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_DEPTH_POLICY", YarnEnvironmentClass::nonrotary,
+        "adaptive|fixed:1|fixed:2|fixed:3|fixed:4|fixed:5|fixed:6|fixed:7|fixed:8"},
     YarnEnvironmentRule{"STRIX_MTP_CHAIN_SHADOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_POLL", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DRAFT_TOP2", YarnEnvironmentClass::nonrotary, "0|1"},

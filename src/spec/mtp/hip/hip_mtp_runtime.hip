@@ -440,6 +440,7 @@ struct HipMtpRuntime::Impl {
     struct ChainState {
         std::uint32_t requested=0,depth=0,k=0;float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
+        spec::MtpDepthPolicy policy;
         bool device_draft=false,stop=false;
         const std::uint16_t* hidden=nullptr;
     } cs;
@@ -450,11 +451,16 @@ struct HipMtpRuntime::Impl {
         return chain_finish();
     }
     // False: nothing to draft (depth 0).
-    bool chain_begin(std::uint32_t depth,float min_probability,const std::function<bool(std::span<const float>)>& keep_drafting) {
+    bool chain_begin(std::uint32_t depth,float min_probability,
+        const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy={}) {
         require(draft && checkpoint.live() && !active && !validation && candidates.empty() &&
             depth<=owner->budget().maximum_candidate_depth,"MTP draft chain requires a fresh bounded proposal");
         sampled.clear();
         if(!depth) {owner->settle_deferred();return false;}
+        if(policy.fixed()) {
+            require(!sampler && !draft->records_runner_up() && depth<=policy.fixed_depth,
+                "fixed MTP depth requires greedy device-fed drafting without draft readback diagnostics");
+        }
         require(stats.full_forward_rows<=UINT64_MAX-depth && epoch!=UINT64_MAX,"MTP draft chain counters exhausted");
         checkpoint.anchor->admit_rotary_reader(owner->model().rotary_identity());
         // Deferred teacher cache rows of the last reconciliation run first on this stream; the chain's
@@ -467,7 +473,7 @@ struct HipMtpRuntime::Impl {
         ++epoch;active=true;
         try {
             void* stream=owner->stream();
-            cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;
+            cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;cs.policy=policy;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
             draft->begin_chain();
@@ -537,7 +543,7 @@ struct HipMtpRuntime::Impl {
     bool chain_after_step() {
         try {
             const auto k=cs.k++;
-            if((cs.min_probability>0.0F || cs.keep) && k+1U<cs.requested) {
+            if(cs.policy.needs_step_reply(k+1U,cs.requested,cs.min_probability>0.0F || bool(cs.keep))) {
                 if(!sampler || cs.device_draft) draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 host_phase_mark("2w draft step wait");
                 if(ple_window_warm::enabled()) ple_window_warm::draft(k,draft->step_token(k)); // verify row k + 1
@@ -964,11 +970,11 @@ std::vector<std::uint32_t> HipMtpRuntime::propose_chain(const QualifiedMtpDraftP
 }
 bool HipMtpRuntime::propose_chain_begin(const QualifiedMtpDraftPlan& plan,const ActivatedMtpDraftPlan& activated,
     const SerialSessionContext& target,const DraftProposalStateContext& proposal,std::uint32_t depth,float min_probability,
-    const std::function<bool(std::span<const float>)>& keep_drafting) {
+    const std::function<bool(std::span<const float>)>& keep_drafting,spec::MtpDepthPolicy policy) {
     auto& p=*impl_;p.qualification(plan,activated);
     validate_mtp_draft_proposal_phase(p.owner->binding(),proposal,target,DraftProposalStatePhase::proposal_active);
     require(p.checkpoint.live() && same_session(target,p.checkpoint.anchor->committed_session()),"MTP draft chain does not match its native cycle");
-    return p.chain_begin(depth,min_probability,keep_drafting);
+    return p.chain_begin(depth,min_probability,keep_drafting,policy);
 }
 namespace {
 bool draft_batch_env_branches() {

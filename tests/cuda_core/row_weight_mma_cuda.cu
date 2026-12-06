@@ -41,8 +41,12 @@ public:
     ~Device() { (void)cudaFree(data); }
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
+    // A pageable H2D cudaMemcpy may return before its DMA lands, and the test stream is non-blocking (no implicit
+    // order with the legacy stream): wait for the copy so the next launch reads the new bytes and the canary refill
+    // cannot land after the kernel's stores.
     void put(std::span<const T> values) const {
         check(cudaMemcpy(data, values.data(), values.size_bytes(), cudaMemcpyHostToDevice));
+        check(cudaDeviceSynchronize());
     }
     void get(std::span<T> values) const {
         check(cudaMemcpy(values.data(), data, values.size_bytes(), cudaMemcpyDeviceToHost));
@@ -154,6 +158,8 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                                         where + ": wrote outside the live rows or columns");
                                 continue;
                             }
+                            require(std::bit_cast<std::uint32_t>(expected[cell]) != std::bit_cast<std::uint32_t>(canary),
+                                    where + ": the staged tile left a live cell unwritten");
                             require(std::bit_cast<std::uint32_t>(actual[cell]) == std::bit_cast<std::uint32_t>(expected[cell]),
                                     where + ": band and staged tile bits differ");
                             if (epilogue != lp::RowWeightEpilogue::raw || pdl || units != 0U) continue;

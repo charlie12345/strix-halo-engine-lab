@@ -15,6 +15,7 @@
 #include "strix/serve/job_sampling.hpp"
 #include "strix/serve/lane_speculation.hpp"
 #include "strix/serve/proposal_depth.hpp"
+#include "strix/serve/tail_round_depth.hpp"
 #include "strix/serve/resident_lane_pool.hpp"
 #include "strix/serve/row_budget.hpp"
 #include "strix/session/staged_commit_counters.hpp"
@@ -763,6 +764,11 @@ struct CohortDecoder::StepScratch {
     std::vector<std::uint32_t> rooms, bounded_rooms;       // each decoding lane's draft room this round
     std::vector<ProposalDepthLane> proposal_depth_lanes;
     ProposalDepthPlanner proposal_depth;
+    // Tail rounds of the fixed served depth (tail_round_depth.hpp): live walls by (width, pass rows), the
+    // round's startup quotes and lane views.
+    TailRoundPrices tail_prices;
+    std::vector<TailQuote> tail_quotes;
+    std::vector<ProposalDepthLane> tail_lanes;
     // Exact decoding width, context band, verify budgets and depth limit.
     using DepthKey = std::tuple<std::size_t, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t>;
     std::map<DepthKey, spec::RoundDepth> draft_depths;
@@ -1900,6 +1906,9 @@ void CohortDecoder::submit(CohortRequest request) {
     }
     w.request = std::move(request);
     waiting_.push_back(std::move(w));
+    if (cycle_receipt_enabled())
+        run_window_.request(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
 void CohortDecoder::control(std::span<const std::uint32_t> words) { backend_.control(words); }
@@ -2751,6 +2760,23 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const bool receipt_on = cycle_receipt_enabled();
     const bool spec_receipt_on = spec::round_receipt_enabled();
     auto* const startup_trial = step_scratch_->startup_trial;
+    // The busy window closes on the step that leaves the decoder idle: one "serve run" line per burst.
+    const auto close_run = [this, receipt_on]() noexcept {
+        if (!receipt_on || !run_window_.open() || !idle()) return;
+        try {
+            auto run = run_window_.close(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                Clock::now().time_since_epoch()).count());
+            run.steady_basis = "step_wall";
+            const auto identity = "tail_rounds=" + std::to_string(tail_rounds_) +
+                " tail_trimmed=" + std::to_string(tail_trimmed_) + " digest_bound=0";
+            std::fprintf(stderr, "%s\n", format_run_receipt(run, identity).c_str());
+        } catch (...) {
+        }
+    };
+    struct RunCloser {
+        const decltype(close_run)& close;
+        ~RunCloser() { close(); }
+    } const run_closer{close_run};
     const auto stamp = [timed = receipt_on || spec_receipt_on || config_.trace_steps || startup_trial != nullptr] {
         return timed ? Clock::now() : Clock::time_point{};
     };
@@ -4212,6 +4238,15 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         receipt.host_ms = std::max(0.0, receipt.total_ms - receipt.draft_ms - receipt.verify_ms);
         receipt.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(decode_begin.time_since_epoch()).count();
         receipt.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
+        if (run_window_.open()) {
+            // The whole step (its prompt units, drafts, verify, commit and host work) is one interval of the window.
+            const auto step_begin = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                admission_begin.time_since_epoch()).count();
+            const auto emitted = static_cast<std::uint64_t>(receipt.emitted) + prefill_emitted;
+            const auto prompt = static_cast<std::uint32_t>(prompt_rows + rider_rows);
+            run_window_.planned_step(step_begin, receipt.end_ns,
+                                     RunStepWork{receipt.physical_rows, prompt, lanes}, emitted);
+        }
         std::fprintf(stderr,
                      "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "
                      "commit_ms=%.6f row_plan_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
@@ -4892,6 +4927,26 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
                                   forced_round, fixed_min);
     } else if (adaptive || batch_speculate || cap_round_proposals) {
         spec::cap_round_proposal_rooms(rooms, round.bounded_rooms, spare, decode_passes_ % n);
+    }
+    // Tail round of the fixed depth: the survivors draft the one depth with the best expected tokens per measured
+    // round ms (tail_round_depth.hpp); the fixed cap stays the incumbent. Never EXACT (fixed_serve excludes it).
+    if (fixed_serve && !uniform && tail_round_depth_enabled() && tail_round(width, fixed_cap, physical)) {
+        round.tail_quotes.clear();
+        if (const auto band = round.startup_work_prices.find(width); band != round.startup_work_prices.end())
+            for (const auto& quote : band->second.drafts)
+                if (quote.verify_passes == 1U) round.tail_quotes.push_back({quote.verify_rows, quote.ms});
+        round.tail_lanes.clear();
+        for (const Lane* lane : run) round.tail_lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
+        const TailRoundPricer pricer{&round.tail_prices, round.tail_quotes, width};
+        const auto tail = choose_tail_round_depth(rooms, round.tail_lanes, fixed_cap, pricer, config_.accept_prior,
+                                                  config_.accept_weight);
+        ++tail_rounds_;
+        if (tail.depth != 0U && tail.depth < fixed_cap) {
+            for (auto& room : rooms) room = std::min(room, tail.depth);
+            draft_cap = std::min(draft_cap, tail.depth);
+            lane_cost_reason = "fixed-depth-tail";
+            ++tail_trimmed_;
+        }
     }
     const auto grant_proposals = [&] {
         if (!drafts_on_device) return;
@@ -5947,6 +6002,10 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         }
     }
     if (n > 1U) round.floor_prev_drafted = draft_cap != 0U;
+    // Live wall of a clean fixed round by (width, pass rows): the tail rule's measured price (steady rounds anchor it).
+    if (fixed_serve && n > 1U && prompt_rows == 0U && riders.empty() && !captured && !captured_draft && !window_step &&
+        work.passes == 1U && std::ranges::find(keep, 0U) == keep.end())
+        round.tail_prices.observe(width, work.physical_rows, decode_ms);
     // Served commit receipt: how the windows were committed (full / taped prefix / replayed prefix, resident tape
     // publications included) and the floor's decisions, every 64 batched steps of an engine that binds the floor and
     // once more at shutdown.

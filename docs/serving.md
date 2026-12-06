@@ -143,6 +143,16 @@ Wide rounds keep `STRIX_SERVE_FIXED_ROUND`; EXACT keeps its round shape. Startup
 cap=structural cost_gate=bypassed served_block=<0|1> round_proposer=<0|1>`; steady rounds report `reason=fixed-depth`
 in `strix-lane-cost/v1`. Scheduling only: the generated tokens are the target's.
 
+Tail rounds (`STRIX_SERVE_TAIL_DEPTH`, default on with the fixed depth, `0` keeps 7 everywhere): once the live lanes
+no longer fill the physical round (live x 8 < physical rows), the round drafts one depth for all its lanes, the one
+with the most expected tokens per millisecond. Expected tokens come from each lane's own verified acceptance per
+draft position; the price of a shape is its live round wall in this run, else the width's startup round-work quote
+scaled by live over startup on a shape of that width that has run. A shape without a price is not a candidate and
+7 remains the incumbent. Such rounds report `reason=fixed-depth-tail`. With `STRIX_SERVE_RECEIPT=1` each busy window
+ends with one `serve run` line: `steady_tok_s` (the rounds of the peak cohort), `tail_tok_s` and `tail_share`
+(the smaller rounds after it), `whole_tok_s` over `wall_ms`, `steady_basis=step_wall` (whole scheduler steps), and
+`tail_rounds` / `tail_trimmed`. Never EXACT; scheduling only.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

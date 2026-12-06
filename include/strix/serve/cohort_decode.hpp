@@ -1494,6 +1494,10 @@ private:
     double gap_overshoot_ms_ = 0;
     double rolling_prefill_gap_ms_ = 0;  // implicit gap priced once from the admitted geometry
     std::uint32_t peak_live_ = 0;
+    // Busy-window receipt ("serve run", cycle_receipt.hpp) under STRIX_SERVE_RECEIPT=1: steady (the peak cohort's
+    // rounds), tail (smaller rounds after it) and the whole wall of one burst, each with its tokens.
+    RunWindow run_window_{};
+    std::uint64_t tail_rounds_ = 0U, tail_trimmed_ = 0U;
     double decode_ms_ = 0, prompt_ms_ = 0, fake_clock_ms_ = 0, fake_now_ = 0;
     // Gap-bounded pieces: ms per row of the last prefill pass (its fixed cost removed) and of the last decode round.
     double last_row_ms_ = 0, last_decode_ms_ = 0;

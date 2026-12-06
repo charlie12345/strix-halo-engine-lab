@@ -117,6 +117,16 @@ arranque imprime `strix-fixed-depth/v1 fixed_depth=on depth=7 cap=structural cos
 round_proposer=<0|1>`; las rondas estables muestran `reason=fixed-depth` en `strix-lane-cost/v1`. Solo planificacion:
 los tokens generados son los del modelo objetivo.
 
+Rondas de cola (`STRIX_SERVE_TAIL_DEPTH`, activado por defecto con la profundidad fija, `0` conserva 7 siempre):
+cuando los carriles vivos ya no llenan la ronda fisica (vivos x 8 < filas fisicas), la ronda propone una sola
+profundidad para todos sus carriles, la de mas tokens esperados por milisegundo. Los tokens esperados salen de la
+aceptacion verificada de cada carril por posicion; el precio de una forma es su tiempo real de ronda en esta
+ejecucion, o la cotizacion de arranque de esa anchura escalada por real/arranque en una forma de la misma anchura
+ya ejecutada. Una forma sin precio no es candidata y 7 sigue siendo la opcion por defecto. Estas rondas indican
+`reason=fixed-depth-tail`. Con `STRIX_SERVE_RECEIPT=1` cada ventana ocupada termina con una linea `serve run`:
+`steady_tok_s` (rondas del cohorte maximo), `tail_tok_s` y `tail_share` (rondas menores posteriores), `whole_tok_s`
+sobre `wall_ms`, `steady_basis=step_wall` y `tail_rounds` / `tail_trimmed`. Nunca EXACT; solo planificacion.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

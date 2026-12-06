@@ -8,6 +8,7 @@
 // pre-existing kernels with different operand orders) is reported, not required. Every arm owns independently
 // poisoned buffers with guards.
 // usage: strix-hip-qsa-window-attn-v2-tests              (bitwise fixture)
+//        strix-hip-qsa-window-attn-v2-tests split-k    (one-row FP32 split merge versus the three-pass fixture)
 //        strix-hip-qsa-window-attn-v2-tests bench [reps]  (score launches, R = 1/2/4/8, S = 1056 / 2051)
 #include "strix/hip_qpersist_diagnostic.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -353,6 +354,49 @@ void fixture_case(unsigned rows, unsigned count, bool sparse, Pattern pattern, b
     ++compared;
 }
 
+int split_k_fixture() {
+    constexpr unsigned dim = 256U;
+    constexpr std::size_t score_floats = static_cast<std::size_t>(kHeads) * kMaximum;
+    constexpr std::size_t output_floats = static_cast<std::size_t>(kHeads) * dim;
+    float worst = 0.0F;
+    for (const unsigned count : {1U, 31U, 32U, 33U, 225U, 2048U, 2051U}) {
+        Owner owner;
+        const auto w = make_window(1U, dim, count, true, Pattern::random);
+        DraftAttention exact;
+        exact.query = owner.upload(w.query[0]);
+        exact.selected = owner.upload(w.selected[0]);
+        exact.kv = owner.upload(w.kv);
+        exact.scores = owner.allocate<float>(score_floats, 0x5aU);
+        exact.output = owner.allocate<float>(output_floats, 0x5aU);
+        exact.heads = kHeads;
+        exact.kv_heads = kKvHeads;
+        exact.dim = dim;
+        exact.maximum = kMaximum;
+        exact.count = count;
+        auto split = exact;
+        split.scores = owner.allocate<float>(score_floats, 0x5aU);
+        split.output = owner.allocate<float>(output_floats, 0x5aU);
+        enqueue_draft_one_block(exact, false, true, owner.stream);
+        enqueue_decode_split_k(split, owner.stream);
+        const auto reference = owner.read(exact.output, output_floats * sizeof(float));
+        const auto candidate = owner.read(split.output, output_floats * sizeof(float));
+        float max_abs = 0.0F;
+        for (std::size_t offset = 0; offset < candidate.size(); offset += sizeof(float)) {
+            float a = 0.0F, b = 0.0F;
+            std::memcpy(&a, reference.data() + offset, sizeof(a));
+            std::memcpy(&b, candidate.data() + offset, sizeof(b));
+            require(std::isfinite(a) && std::isfinite(b), "nonfinite split output on a finite fixture");
+            max_abs = std::max(max_abs, std::abs(a - b));
+        }
+        owner.guards();
+        worst = std::max(worst, max_abs);
+        std::cout << "decode split-K heads=" << kHeads << " live=" << count << " max_abs=" << max_abs << '\n';
+    }
+    // The EXACT path rounds each probability to BF16; split-K keeps weights in FP32.
+    require(worst <= 0.004F, "split versus EXACT exceeded the fixture absolute tolerance");
+    return 0;
+}
+
 void admission() {
     AttentionRow row{};
     Attention a{std::span<const AttentionRow>(&row, 1U), nullptr, 24U, 2U, 256U, kMaximum};
@@ -495,6 +539,8 @@ int bench(unsigned reps) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "split-k")
+            return split_k_fixture();
         if (argc > 1 && std::string_view(argv[1]) == "bench")
             return bench(argc > 2 ? static_cast<unsigned>(std::strtoul(argv[2], nullptr, 10)) : 100U);
         return fixture();

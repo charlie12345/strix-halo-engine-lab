@@ -12,6 +12,26 @@ __global__ void hcw_pack_down_i8_kernel(const unsigned char* raw, std::int8_t* c
     scales[dst] = hcw_q8_scale(src);
 }
 
+// The same eight lane chains consume either the projection's normalized row
+// or the fused norm producer's LDS row, in ascending K32 order.
+template <class G>
+__device__ __forceinline__ float hcw_injection_chain(const float* values, const float* weights, unsigned sub) {
+    float v = 0.0F;
+    for (unsigned stage = 0; stage < G::stages; ++stage) {
+        const unsigned k = stage * G::k_step + 4U * sub;
+        const auto x = *reinterpret_cast<const float4*>(values + k);
+        const auto w = *reinterpret_cast<const float4*>(weights + k);
+        v = fmaf(x.x, w.x, v);
+        v = fmaf(x.y, w.y, v);
+        v = fmaf(x.z, w.z, v);
+        v = fmaf(x.w, w.w, v);
+    }
+    v = v + wide2_partner<1U>(v);
+    v = v + wide2_partner<2U>(v);
+    v = v + wide2_partner<4U>(v);
+    return 2.0F * sigmoid(v / static_cast<float>(G::streams));
+}
+
 // Four waves own 64 outputs, each wave contracts 16 or 32 rows using the same
 // signed K16 WMMA operation as dense Q8 x A8. A separate set of CTAs in the
 // same grid keeps the injection's incumbent FP32 lane chains.
@@ -29,21 +49,8 @@ __global__ __launch_bounds__(128) void hcw_projection_i8_kernel(HyperWideRows ro
         const auto* weights = inject + std::uint64_t{stream} * G::width;
         for (unsigned r = row0 + threadIdx.x / 8U; r < min(row0 + TileRows, rows.count); r += 16U) {
             const auto* values = wide_row(rows.normalized, rows.normalized_stride, r);
-            float v = 0.0F;
-            for (unsigned stage = 0; stage < G::stages; ++stage) {
-                const unsigned k = stage * G::k_step + 4U * sub;
-                const auto x = *reinterpret_cast<const float4*>(values + k);
-                const auto w = *reinterpret_cast<const float4*>(weights + k);
-                v = fmaf(x.x, w.x, v);
-                v = fmaf(x.y, w.y, v);
-                v = fmaf(x.z, w.z, v);
-                v = fmaf(x.w, w.w, v);
-            }
-            v = v + wide2_partner<1U>(v);
-            v = v + wide2_partner<2U>(v);
-            v = v + wide2_partner<4U>(v);
-            if (sub == 0U) wide_row(rows.injection, rows.injection_stride, r)[stream] =
-                2.0F * sigmoid(v / static_cast<float>(G::streams));
+            const float value = hcw_injection_chain<G>(values, weights, sub);
+            if (sub == 0U) wide_row(rows.injection, rows.injection_stride, r)[stream] = value;
         }
         return;
     }

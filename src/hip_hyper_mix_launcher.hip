@@ -6288,10 +6288,10 @@ PreparedHcDownI8 bind_hcw_down_i8(const PreparedHyperRows& prepared, const Hyper
 // The folded producer supplies its prepared INT8 binding alongside the normalized rows.
 void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRows& tile_rows, const HyperWideRows& wide,
     const HipHyperMixLauncherConfig& config, std::uint32_t tiles, bool norm, bool allow_normfree = true, bool norm_launched = false,
-    PreparedHcDownI8 folded_i8 = {}) {
+    PreparedHcDownI8 folded_i8 = {}, bool folded_next_inject = false) {
     const auto& p = prepared.first;
     // FP32 injection weights (hc_prompt_wmma_rows admits a Q8_0 injection on a prompt-only WMMA geometry only).
-    const auto* inject = p.inject_runtime ? hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
+    const auto* inject = p.inject_runtime && !folded_next_inject ? hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
         p.inject_manifest->ggml_type, config.hc_count, std::uint64_t{config.hidden_size} * config.hc_count,
         hip_execution_stream()) : nullptr;
     // Fast prefill profile, STRIX_HCW_NORM16: 1 = the norm also writes the FP16 rows the WMMA projection reads (FP32 rows
@@ -6695,10 +6695,26 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     const auto folded_i8 = bind_hcw_down_i8(prepared, wide, config, true, fast_output_kernel());
     a.down_codes = folded_i8.codes;
     a.down_deltas = folded_i8.deltas;
+    static const bool fold_next_inject = strix::envcfg::flag("STRIX_PREFILL_HC_NEXT_INJECT", false, strix::EnvFlagMatch::exact);
+    if (fold_next_inject && folded_i8.plan && !a.recompute_inverse && p.inject_runtime && wide.injection &&
+        (p.inject_manifest->ggml_type == 0U || p.inject_manifest->ggml_type == 8U) &&
+        p.inject_runtime->address % 16U == 0U) {
+        const auto next_gates = extent(wide.injection, wide.injection_stride, gate_bytes);
+        if (!overlap(next_gates, streams) && !overlap(next_gates, hyper) && !overlap(next_gates, gates) &&
+            !overlap(next_gates, shared) && !overlap(next_gates, routed) && !overlap(next_gates, combined) &&
+            !overlap(next_gates, extent(wide.normalized, wide.normalized_stride, workspace))) {
+            a.next_inject = hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
+                p.inject_manifest->ggml_type, config.hc_count, width / 2U, stream);
+            a.next_gates = wide.injection;
+            a.next_gates_stride = wide.injection_stride;
+            static std::once_flag witness;
+            std::call_once(witness, [] { std::fprintf(stderr, "HC folded norm publishes next injection gates\n"); });
+        }
+    }
     const auto run = [&] {
         qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k HC folded inject + norm launch");
-        launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true, folded_i8);
+        launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true, folded_i8, a.next_inject != nullptr);
     };
     if (!qpf2k_hc_check()) {
         run();

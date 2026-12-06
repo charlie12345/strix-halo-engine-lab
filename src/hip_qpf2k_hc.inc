@@ -778,6 +778,9 @@ struct Qpf2kInjectNormRows {
     float epsilon;
     std::int8_t* down_codes = nullptr;
     float* down_deltas = nullptr;
+    const float* next_inject = nullptr;
+    float* next_gates = nullptr;
+    std::uint64_t next_gates_stride = 0;
 };
 template <typename T> __device__ __forceinline__ T* qpf2k_row(T* base, std::uint64_t stride, std::uint32_t row) {
     return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(base) + static_cast<std::uint64_t>(row) * stride);
@@ -794,10 +797,12 @@ __device__ __forceinline__ std::uint32_t qpf2k_round_bf16(float value) {
 template <unsigned D> __device__ __forceinline__ float qpf2k_from_lane(float value) {
     return __shfl_down(value, D, 32);
 }
-template <bool Combine, bool Recompute, class Geometry, bool DownI8 = false>
+template <bool Combine, bool Recompute, class Geometry, bool DownI8 = false, bool NextInject = false>
 __global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_kernel(Qpf2kInjectNormRows a) {
     constexpr unsigned H = Geometry::hidden, C = H / 256U;
     static_assert(H % 256U == 0U && Geometry::streams == kInjectNormStreams);
+    static_assert(!NextInject || (DownI8 && !Recompute));
+    __shared__ __align__(16) float normalized_tile[NextInject ? Geometry::streams * H : 1U];
     const unsigned row = blockIdx.x, s = threadIdx.x / 32U, t = threadIdx.x % 32U;
     const auto* hyper = qpf2k_row(a.hyper, a.hyper_stride, row) + s * H + 8U * t;
     const auto* hidden = qpf2k_row(a.hidden, a.hidden_stride, row) + 8U * t;
@@ -887,20 +892,31 @@ __global__ __launch_bounds__(32U * Geometry::streams) void qpf2k_inject_norm_ker
         for (unsigned j = 0; j < 8U; ++j) n[j] = qpf2k_mul(qpf2k_mul(inverse, qpf2k_bf16(w[j / 2U], j % 2U)), nw[j]);
         *reinterpret_cast<float4*>(normalized + 256U * c) = make_float4(n[0], n[1], n[2], n[3]);
         *reinterpret_cast<float4*>(normalized + 256U * c + 4U) = make_float4(n[4], n[5], n[6], n[7]);
+        if constexpr (NextInject) {
+            auto* next = normalized_tile + s * H + 8U * t + 256U * c;
+            reinterpret_cast<float4*>(next)[0] = make_float4(n[0], n[1], n[2], n[3]);
+            reinterpret_cast<float4*>(next)[1] = make_float4(n[4], n[5], n[6], n[7]);
+        }
         if constexpr (DownI8) {
             const auto offset = (std::uint64_t{row} * Geometry::streams + s) * H + 256U * c + 8U * t;
             store_hc_down_i8_packet(n, a.down_codes + offset, a.down_deltas + offset / 32U, t);
         }
+    }
+    if constexpr (NextInject) {
+        __syncthreads();
+        const auto* weights = a.next_inject + s * Geometry::streams * H;
+        const auto value = hcw_injection_chain<Geometry>(normalized_tile, weights, t & 7U);
+        if (t == 0U) qpf2k_row(a.next_gates, a.next_gates_stride, row)[s] = value;
     }
 }
 
 void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
     const HipHyperMixLauncherConfig& config, hipStream_t stream) {
     const auto launch = [&]<class G>() {
-        const auto form = [&]<bool Recompute, bool DownI8 = false>() {
-            if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8>),
+        const auto form = [&]<bool Recompute, bool DownI8 = false, bool NextInject = false>() {
+            if (combine) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<true, Recompute, G, DownI8, NextInject>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G, DownI8>),
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(qpf2k_inject_norm_kernel<false, Recompute, G, DownI8, NextInject>),
                 dim3(a.count), dim3(32U * G::streams), 0, stream, a);
         };
         if constexpr (std::is_same_v<G, HcwGeometry>) {
@@ -909,7 +925,8 @@ void qpf2k_launch_inject_norm(const Qpf2kInjectNormRows& a, bool combine,
                 return;
             }
         }
-        if (a.down_codes) form.template operator()<false, true>();
+        if (a.next_inject) form.template operator()<false, true, true>();
+        else if (a.down_codes) form.template operator()<false, true>();
         else form.template operator()<false>();
     };
     if (!strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, launch))

@@ -5,12 +5,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 constexpr std::size_t width = 2048U, lanes = 256U;
-using strix::moe_core::SharedRouterGateIndex;
+using strix::moe_core::SharedRouterGateBinding;
 using strix::moe_core::SharedRouterGateLayout;
 
 void require(bool ok) {
@@ -66,34 +67,53 @@ struct Owner {
     std::vector<float> rows;
 };
 
-void index_contract() {
+// The launchers of one load read the rows published into their own binding; another load (reload) has its own.
+void binding_contract() {
     constexpr std::uint32_t hidden = 2048U;
-    SharedRouterGateIndex<Owner> index;
-    const int routers[2]{};
-    Owner first{std::vector<float>(hidden, 1.0F)}, second{std::vector<float>(hidden, 2.0F)};
-    require(!index.find(&routers[0], hidden));
-    require(!index.add(nullptr, {&first, first.rows.data(), hidden}));
-    require(!index.add(&routers[0], {&first, nullptr, hidden}));
-    require(index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    require(index.add(&routers[1], {&first, first.rows.data(), hidden}));
-    require(!index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    // A second resident owner on the same router (reload before the first is released).
-    require(index.add(&routers[0], {&second, second.rows.data(), hidden}));
-    require(index.size() == 3U);
-    require(index.find(&routers[0], hidden)->gate == second.rows.data());
-    require(index.find(&routers[1], hidden)->owner == &first);
-    require(!index.find(&routers[0], hidden / 2U));
-    // Releasing the old owner leaves the new one answering.
-    index.remove(&first);
-    require(index.find(&routers[0], hidden)->owner == &second);
-    require(!index.find(&routers[1], hidden));
-    // Releasing the new owner first falls back to the still resident old one.
-    require(index.add(&routers[0], {&first, first.rows.data(), hidden}));
-    require(index.find(&routers[0], hidden)->owner == &first);
-    index.remove(&first);
-    require(index.find(&routers[0], hidden)->owner == &second);
-    index.remove(&second);
-    require(index.size() == 0U && !index.find(&routers[0], hidden));
+    const int routers[3]{};
+    auto first = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 1.0F)});
+    auto second = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 2.0F)});
+    SharedRouterGateBinding load_a, load_b;
+    // Registered launchers see nothing until the owner publishes.
+    require(!load_a.find(&routers[0], hidden) && load_a.size() == 0U);
+    // Invalid rows, a null owner and a repeated router publish nothing (the binding stays open).
+    require(!load_a.publish(first, {{nullptr, first->rows.data(), hidden}}));
+    require(!load_a.publish(first, {{&routers[0], nullptr, hidden}}));
+    require(!load_a.publish(first, {{&routers[0], first->rows.data(), 0U}}));
+    require(!load_a.publish(nullptr, {{&routers[0], first->rows.data(), hidden}}));
+    require(!load_a.publish(first, {{&routers[0], first->rows.data(), hidden}, {&routers[0], first->rows.data(), hidden}}));
+    require(load_a.size() == 0U);
+    // Publication order of rows does not matter; lookups answer only at the row's own width.
+    require(load_a.publish(first, {{&routers[2], first->rows.data() + 2, hidden}, {&routers[0], first->rows.data(), hidden}}));
+    require(load_a.size() == 2U);
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    require(load_a.find(&routers[2], hidden) == first->rows.data() + 2);
+    require(!load_a.find(&routers[1], hidden));
+    require(!load_a.find(&routers[0], hidden / 2U));
+    // Published once: a second owner cannot take over this load's launchers.
+    require(!load_a.publish(second, {{&routers[0], second->rows.data(), hidden}}));
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    // A reload on the same router addresses has its own binding; neither load answers for the other.
+    require(!load_b.find(&routers[0], hidden));
+    require(load_b.publish(second, {{&routers[0], second->rows.data(), hidden}}));
+    require(load_b.find(&routers[0], hidden) == second->rows.data());
+    require(load_a.find(&routers[0], hidden) == first->rows.data());
+    // The binding keeps its owner (and so its rows) alive after the loader drops it.
+    const std::weak_ptr<Owner> watch = first;
+    const float* const kept = first->rows.data();
+    first.reset();
+    require(!watch.expired() && load_a.find(&routers[0], hidden) == kept);
+    // ...and releases it with the last launcher that holds the binding.
+    std::weak_ptr<Owner> released;
+    {
+        SharedRouterGateBinding scoped;
+        auto third = std::make_shared<Owner>(Owner{std::vector<float>(hidden, 3.0F)});
+        released = third;
+        const float* const row = third->rows.data();
+        require(scoped.publish(std::move(third), {{&routers[1], row, hidden}}));
+        require(!released.expired() && scoped.find(&routers[1], hidden) == row);
+    }
+    require(released.expired());
 }
 
 void chain_contract() {
@@ -123,99 +143,10 @@ void chain_contract() {
         require_near_oracle(x, gate);
     }
 }
-
-using strix::moe_core::SharedRouterGateRows;
-
-struct Record {
-    std::uintptr_t hidden = 0;
-    std::uintptr_t gate = 0;
-    const void* stream = nullptr;
-    std::uint32_t route_step = 0;
-};
-
-// The router kernel's gate loop: block b computes rows block_row(g, b), + g, ... below rows.
-std::vector<std::uint32_t> gate_blocks(std::uint32_t grid, std::uint32_t rows) {
-    std::vector<std::uint32_t> owner(rows, UINT32_MAX);
-    for (std::uint32_t block = 0; block < grid; ++block)
-        for (auto row = SharedRouterGateRows::block_row(grid, block); row < rows; row += grid) {
-            require(owner[row] == UINT32_MAX);
-            owner[row] = block;
-        }
-    for (const auto block : owner) require(block != UINT32_MAX);
-    return owner;
-}
-
-void window_rows() {
-    require(SharedRouterGateRows::admits_rows(1U) && SharedRouterGateRows::admits_rows(4U));
-    for (const std::uint32_t rows : {0U, 2U, 3U, 8U}) require(!SharedRouterGateRows::admits_rows(rows));
-    constexpr std::uint32_t top_k = 8U;
-    require(SharedRouterGateRows::slot_offset(top_k) == 32U);
-    require(SharedRouterGateRows::admits_route_bytes(36U, top_k));
-    for (const std::uint64_t bytes : {0ULL, 32ULL, 40ULL, 72ULL}) require(!SharedRouterGateRows::admits_route_bytes(bytes, top_k));
-    require(!SharedRouterGateRows::admits_route_bytes(4U, 0U));
-
-    // One row keeps the one-row decode's block: the last (expert_count - first_expert <= 16).
-    for (const std::uint32_t grid : {1U, 2U, 16U}) require(gate_blocks(grid, 1U).front() == grid - 1U);
-    // Four rows: the last four blocks, row r on block grid - 1 - r; short grids loop.
-    const auto owners = gate_blocks(16U, 4U);
-    for (std::uint32_t r = 0; r < 4U; ++r) require(owners[r] == 15U - r);
-    for (const std::uint32_t grid : {1U, 2U, 3U}) (void)gate_blocks(grid, 4U);
-
-    // Handoff: the next step, the same hidden row and stream; anything else keeps the scalar gate launch.
-    int streams[2] = {};
-    const Record good{0x1000U, 0x2000U, &streams[0], 41U};
-    require(SharedRouterGateRows::consumes(&good, 0x1000U, 42U, &streams[0]));
-    require(!SharedRouterGateRows::consumes<Record>(nullptr, 0x1000U, 42U, &streams[0]));
-    require(!SharedRouterGateRows::consumes(&good, 0x1800U, 42U, &streams[0]));
-    require(!SharedRouterGateRows::consumes(&good, 0x1000U, 41U, &streams[0]));
-    require(!SharedRouterGateRows::consumes(&good, 0x1000U, 43U, &streams[0]));
-    require(!SharedRouterGateRows::consumes(&good, 0x1000U, 42U, &streams[1]));
-    const Record cleared{};
-    require(!SharedRouterGateRows::consumes(&cleared, 0U, 1U, nullptr));
-
-    // Four window rows: the router row form (gate row after the packed coefficients, activations
-    // from the staged copy) equals the rows scalar gate per row bit for bit, and lands in each
-    // row's slot after its top-k weights, leaving the weights untouched.
-    constexpr std::uint32_t rows = 4U;
-    // The gate row is the standalone scalar row (SharedRouterGateLayout::make(width)); the router rows form reads it with
-    // the staged activations and must equal the scalar gate tree per row.
-    const auto layout = SharedRouterGateLayout::make(width);
-    require(layout.bytes == width * sizeof(float));
-    std::array<float, width> gate{};
-    for (std::size_t f = 0; f < width; ++f) gate[f] = std::cos(static_cast<float>(f % 13U)) / 2048.0F + 0x1p-22F;
-    std::vector<std::byte> packed(static_cast<std::size_t>(layout.bytes));
-    std::memcpy(packed.data(), gate.data(), sizeof(gate));
-    std::array<float, width> gate_row{};
-    std::memcpy(gate_row.data(), packed.data(), sizeof(gate_row));
-    constexpr std::size_t route_floats = top_k + 1U;
-    require(SharedRouterGateRows::admits_route_bytes(route_floats * sizeof(float), top_k));
-    for (std::uint32_t window = 0; window < 16U; ++window) {
-        std::array<std::array<std::uint16_t, width>, rows> x{};
-        for (std::uint32_t r = 0; r < rows; ++r)
-            for (std::size_t f = 0; f < width; ++f) {
-                const float v = static_cast<float>(static_cast<int>((f * 7U + r * 31U + window) % 193U) - 96) / 64.0F;
-                x[r][f] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(v) >> 16U);
-            }
-        std::array<std::array<float, route_floats>, rows> route{};
-        for (auto& weights : route) weights.fill(0.125F);
-        for (std::uint32_t r = 0; r < rows; ++r) {
-            const float routed = 1.0F / (1.0F + std::exp(-tree_sum(x[r], gate_row)));
-            std::memcpy(reinterpret_cast<std::byte*>(route[r].data()) + SharedRouterGateRows::slot_offset(top_k),
-                &routed, sizeof(routed));
-        }
-        for (std::uint32_t r = 0; r < rows; ++r) {
-            for (std::uint32_t k = 0; k < top_k; ++k) require(route[r][k] == 0.125F);
-            require(std::bit_cast<std::uint32_t>(route[r][top_k]) == std::bit_cast<std::uint32_t>(1.0F / (1.0F + std::exp(-tree_sum(x[r], gate)))));
-            // Rows stay distinct: a row reading another row's staged copy would not match.
-            if (r) require(std::bit_cast<std::uint32_t>(route[r][top_k]) != std::bit_cast<std::uint32_t>(route[r - 1U][top_k]));
-        }
-    }
-}
 }
 
 int main() {
     layout_contract();
-    index_contract();
+    binding_contract();
     chain_contract();
-    window_rows();
 }

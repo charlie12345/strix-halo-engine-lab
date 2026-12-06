@@ -1,6 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <functional>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -18,54 +21,6 @@ struct SharedRouterGateLayout {
         if (!hidden || hidden > UINT32_MAX) return {};
         return {hidden * sizeof(float)};
     }
-};
-
-// Non-owning index from a router tensor address to the gate rows of the
-// resident owners. Each owner allocates, reports and frees its own rows and
-// removes its entries before freeing them. Several owners may index the same
-// router (reload keeps the old owner alive until its last user); the newest
-// live entry answers, and an entry answers only for its own width.
-template <typename Owner>
-class SharedRouterGateIndex {
-public:
-    struct Entry {
-        const Owner* owner = nullptr;
-        const float* gate = nullptr;
-        std::uint32_t hidden = 0;
-    };
-
-    bool add(const void* router, Entry entry) {
-        if (!router || !entry.owner || !entry.gate || !entry.hidden) return false;
-        auto& entries = rows_[router];
-        if (std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.owner == entry.owner; }))
-            return false;
-        entries.push_back(entry);
-        return true;
-    }
-
-    void remove(const Owner* owner) {
-        for (auto it = rows_.begin(); it != rows_.end();) {
-            auto& entries = it->second;
-            entries.erase(std::remove_if(entries.begin(), entries.end(),
-                [&](const Entry& e) { return e.owner == owner; }), entries.end());
-            it = entries.empty() ? rows_.erase(it) : std::next(it);
-        }
-    }
-
-    [[nodiscard]] std::optional<Entry> find(const void* router, std::uint32_t hidden) const {
-        const auto it = rows_.find(router);
-        if (it == rows_.end() || it->second.empty() || it->second.back().hidden != hidden) return std::nullopt;
-        return it->second.back();
-    }
-
-    [[nodiscard]] std::size_t size() const noexcept {
-        std::size_t n = 0;
-        for (const auto& [router, entries] : rows_) n += entries.size();
-        return n;
-    }
-
-private:
-    std::unordered_map<const void*, std::vector<Entry>> rows_;
 };
 
 // The multi-row (verify window) form of the same extra row. Each row's sigmoid
@@ -99,5 +54,58 @@ struct SharedRouterGateRows {
         return record && record->gate && record->hidden == hidden && record->route_step + 1U == step &&
             record->stream == stream;
     }
+};
+
+// Gate rows of one resident owner, bound to the route launchers of the load that built them. The launcher
+// configuration carries the binding from registration on (before the model is mapped); the owner publishes its rows
+// into it once, after its rows are resident and before the first launch. A reload builds new launchers with a new
+// binding, so two loads never answer for each other and no process-wide index exists. The table is immutable after
+// publication (lookups take no lock), and the binding keeps the owner, and so its device rows, alive while any
+// launcher holds it.
+class SharedRouterGateBinding {
+public:
+    struct Row {
+        const void* router = nullptr;  // original router tensor address the launcher sees
+        const float* gate = nullptr;   // F32 scalar gate row of the owner
+        std::uint32_t hidden = 0;      // row width
+    };
+
+    // False (nothing published) when already published, or for an empty row, a null owner or a router listed twice.
+    bool publish(std::shared_ptr<const void> owner, std::vector<Row> rows) {
+        if (!owner || published_.load(std::memory_order_acquire)) return false;
+        for (const auto& row : rows)
+            if (!row.router || !row.gate || !row.hidden) return false;
+        std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return std::less<>{}(a.router, b.router); });
+        if (std::adjacent_find(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.router == b.router; }) !=
+            rows.end())
+            return false;
+        auto table = std::make_unique<Table>(Table{std::move(owner), std::move(rows)});
+        const Table* expected = nullptr;
+        if (!published_.compare_exchange_strong(expected, table.get(), std::memory_order_acq_rel)) return false;
+        table_ = std::move(table);
+        return true;
+    }
+
+    // The row of `router` at width `hidden`, or nullptr (unpublished, unknown router or another width).
+    [[nodiscard]] const float* find(const void* router, std::uint32_t hidden) const noexcept {
+        const Table* table = published_.load(std::memory_order_acquire);
+        if (!table) return nullptr;
+        const auto it = std::lower_bound(table->rows.begin(), table->rows.end(), router,
+            [](const Row& row, const void* key) { return std::less<>{}(row.router, key); });
+        return it != table->rows.end() && it->router == router && it->hidden == hidden ? it->gate : nullptr;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept {
+        const Table* table = published_.load(std::memory_order_acquire);
+        return table ? table->rows.size() : 0U;
+    }
+
+private:
+    struct Table {
+        std::shared_ptr<const void> owner;
+        std::vector<Row> rows;  // sorted by router address
+    };
+    std::atomic<const Table*> published_{nullptr};
+    std::unique_ptr<const Table> table_;
 };
 }

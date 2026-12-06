@@ -181,7 +181,8 @@ public:
     [[nodiscard]] std::uint32_t max_positions() const noexcept;      // options.context
 
     // ---- slots (shared bookkeeping strix/session/slot_book.hpp; serve binding strix/serve/packed_slot_cohort.hpp) ----
-    // configure_slots(n, prefill_cap): n sequences (verify_rows > 0). A layer stage uses verify rows for prompts too. Slot 0 is the forward's own
+    // configure_slots(n, prefill_cap): n sequences (verify_rows > 0). A layer stage runs its prompt pieces by verify rows (prompt_rows = 0) or by
+    // forward_slot_prompt (prompt_rows > 0). Slot 0 is the forward's own
     // sequence; slots 1 .. n-1 get their own cross-position caches (latent rows, indexer token / group keys, the next-token
     // block's), position and token history. The lone-sequence API (step, prefill, forward_rows, nextn_rows, ...) acts on the
     // BOUND slot: slot 0 until bind_slot / a slot call binds another (binding swaps host pointers only). Refused under TP,
@@ -203,6 +204,18 @@ public:
     void bind_slot(std::uint32_t slot);
     const float* forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                std::uint32_t eager);
+    // Layer split with prompt_rows > 0 (prompt_windows()): a lone prompt piece on its slot runs the batched prompt over
+    // this forward's layer range (prefill()'s plan and per-unit work: lead steps, windows of prompt_rows, tail steps), and
+    // each unit's X rows cross the cut through `hand` (host bytes, rows x seam_row_bytes(): receive before a unit on a
+    // range without the embedding, send after it on a range without the head). The slot book advances as for
+    // forward_slots' prompt piece; the head stage's last-row logits are slot_prompt_logits(). Both stages must see the
+    // same piece at the same slot position and prompt_rows (the plan is a function of them). Synchronises.
+    struct SeamHand {
+        std::function<void(std::span<std::byte>)> receive;
+        std::function<void(std::span<const std::byte>)> send;
+    };
+    [[nodiscard]] bool prompt_windows() const noexcept;  // a stage of a layer split with prompt_rows > 0
+    void forward_slot_prompt(const session::SlotRows& piece, const std::uint32_t* tokens, const SeamHand& hand);
     // Layer split, verify-row forwards only. Residuals use the same FP32
     // representation as the single-rank path at the cut.
     void export_slot_hidden(float* host, std::uint32_t rows) const;

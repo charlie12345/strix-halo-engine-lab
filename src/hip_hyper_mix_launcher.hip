@@ -6443,7 +6443,7 @@ std::vector<unsigned char> snapshot_wide_hyper_rows(const HyperWideRows& wide, c
 }
 }  // namespace
 
-void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection) {
+void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection, bool hc_up_copy) {
     hc_prefill_pool_owner().setup(rows, [=] {
         (void)wide2_low_scratch(rows, true); (void)hcw_scratch(rows, true);
         (void)hcw_inverse_scratch(rows, true); (void)hcw_normalized16_scratch(rows, true);
@@ -6451,6 +6451,12 @@ void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection) {
     // Row-count independent (one geometry-sized image): reserved by the first owner that can take a Q8_0 injection,
     // also after another owner has set the row pools.
     if (q8_injection) (void)hcw_injection_scratch(true);
+    if (hc_up_copy && rows >= kQpf2kUpCopyMinRows) qpf2k_hc_up_copy_reserve();
+}
+
+HyperMixUpCopyScratchCounters hyper_mix_up_copy_scratch_counters() {
+    return {qpf2k_hc_up_copy_counters[0].load(), qpf2k_hc_up_copy_counters[1].load(), qpf2k_hc_up_copy_counters[2].load(),
+        qpf2k_hc_up_copy_counters[3].load()};
 }
 
 std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,

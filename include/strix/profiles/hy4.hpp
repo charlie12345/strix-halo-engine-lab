@@ -103,7 +103,7 @@ inline constexpr sp::Lever table[] = {
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "v1"}}}, .env_flag_match = EnvFlagMatch::first_character},
     {.name = "prompt_q8_f16", .env = "STRIX_HY4_PROMPT_Q8_F16", .option = "", .value = {}, .builtin = "0",
      .kind = sp::Kind::bit_changing, .runnable = {false, true, false, true}, .target = "", .off = "0",
-     .source = "Explicit tiled Q8_0 FP16-operand projections in one-node prompt windows; quality and timing pending",
+     .source = "Explicit tiled Q8_0 FP16-operand projections in prompt windows (one node, layer pair stages); quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "q8-prompt-f16-v1"}}}, .omit_builtin_ladder = true},
 };
 
@@ -401,13 +401,13 @@ struct Resolved {
     if (prompt_f16 != "0" && prompt_f16 != "1")
         throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 expects 0 or 1");
     if (prompt_f16 == "1") {
-        // The value binds the prompt-window owner only (prefill windows); the verify rows stay EXACT. The layer pair
-        // serves its prompt through the verify rows and TP splits the projections across ranks: neither has that owner.
-        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.topology != Topology::one_node ||
-            regime.tensor_split)
-            throw std::invalid_argument(std::string("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO") +
-                                        (regime.topology != Topology::one_node ? " (the layer pair prompt runs the verify rows)"
-                                         : regime.tensor_split ? " (TP has no prompt-window projection owner)" : ""));
+        // The value binds the prompt-window owner only (prefill windows); the verify rows stay EXACT. One node and each
+        // stage of the layer pair own their windows (the pair runs them over its layer ranges: pair_prompt_rows); TP
+        // splits the projections across ranks and has no such owner.
+        if ((tier != sp::Name::fast && tier != sp::Name::turbo) || regime.tensor_split)
+            throw std::invalid_argument(
+                std::string("STRIX_HY4_PROMPT_Q8_F16 requires FAST or TURBO on one node or the layer pair") +
+                (regime.tensor_split ? " (TP has no prompt-window projection owner)" : ""));
         if (sp::last_setting(inputs.cli, "prompt_rows") == nullptr) {
             scoped.cli.emplace_back("prompt_rows", table[0].value[fast]);
             out->resolution = sp::resolve(out->engine, scoped);
@@ -441,6 +441,14 @@ struct Resolved {
                        (where.empty() ? std::string(": no gate receipt yet") : "; qualified only for " + where);
     }
     return out;
+}
+
+// The served layer pair's prompt route: windows of `rows` over each stage's layer range when the run asked for prompt
+// windows in FAST / TURBO (the tiled Q8 prompt projection, or an explicit --prompt-rows), else 0: the verify rows, whose
+// bits the EXACT tier and the FAST default keep. (strix-hy4-rank's layer pair always runs its prompt in windows.)
+[[nodiscard]] inline std::uint32_t pair_prompt_rows(sp::Name tier, std::uint32_t rows, bool prompt_q8_f16, bool explicit_rows) {
+    if (tier != sp::Name::fast && tier != sp::Name::turbo) return 0U;
+    return prompt_q8_f16 || explicit_rows ? rows : 0U;
 }
 
 }  // namespace strix::hy4::profile

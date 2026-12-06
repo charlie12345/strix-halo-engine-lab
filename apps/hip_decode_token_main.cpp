@@ -2483,6 +2483,17 @@ static int run_decode_entry(
             {original_work_device->device_index(), original_work_device->observed_binding_identity(), target_architecture});
     }
 
+    // Shared router gate admission precedes registration: the route launchers take this load's gate binding from
+    // the catalog configuration, and the resident router owner publishes its rows into it once it is loaded.
+    // Geometry comes from the manifest: a router with its F32 scalar gate row of the same width. The staged one-row
+    // router declines other widths at launch.
+    const auto shared_gate_tier = options.product_profile.profile;
+    const bool shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false) &&
+        strix::hip_shared_router_gate_reservation(manifest) != 0U;
+    const auto shared_gate_binding = shared_router_gate ? strix::make_hip_shared_router_gate_binding() : nullptr;
+    catalog_config.shared_router_gate = shared_gate_binding;
     strix::kernels::KernelRegistry
         kernel_registry;
     strix::register_complete_hip_kernel_catalog(
@@ -2501,13 +2512,7 @@ static int run_decode_entry(
     }
     buffer_request.moe_route_validation = !options.baseline &&
         strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
-    const auto shared_gate_tier = options.product_profile.profile;
-    // Geometry comes from the manifest: a router with its F32 scalar gate row of the
-    // same width. The staged one-row router declines other widths at launch.
-    buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
-        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
-        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false) &&
-        strix::hip_shared_router_gate_reservation(manifest) != 0U;
+    buffer_request.shared_router_gate = shared_router_gate;
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2891,6 +2896,7 @@ static int run_decode_entry(
     }
     const auto router_bf16_owner = strix::load_hip_qwen_router_bf16(mapped, manifest,
         model_residency.binding(), options.qwen_router_bf16, buffer_request.shared_router_gate);
+    if (shared_gate_binding) (void)strix::bind_hip_shared_router_gate(shared_gate_binding, router_bf16_owner);
     {
         const auto inventory = router_bf16_owner->owner_inventory(router_bf16_owner);
         auto views = shared_model_inventory.pinned_views;

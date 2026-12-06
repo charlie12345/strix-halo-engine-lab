@@ -28,6 +28,15 @@ public:
 
     void forward_slots(std::span<const session::SlotRows> groups, std::span<const std::uint32_t> ids,
                        std::uint32_t eager, std::span<std::uint32_t> picks) {
+        // A stage with its own prompt windows runs a lone prompt piece unit by unit, its rows crossing the seam per unit
+        // (Stage::prompt_units(piece, ids, picks, seam); picks: the head stage fills the piece's last row).
+        if constexpr (requires { stage_.prompt_units(groups.front(), ids, picks, seam_); }) {
+            if (eager == 1U && groups.size() == 1U && stage_.prompt_units_on()) {
+                std::ranges::fill(picks, 0U);
+                seam_.forward_units(head_, picks, [&] { stage_.prompt_units(groups.front(), ids, picks, seam_); });
+                return;
+            }
+        }
         const auto rows = static_cast<std::uint32_t>(ids.size());
         hidden_.resize(ids.size() * (stage_.hidden_row_bytes() / sizeof(float)));
         // Some prompt passes only score the last row of each lane.

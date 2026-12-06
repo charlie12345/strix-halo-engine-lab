@@ -157,7 +157,11 @@ deployment receipt. The HTTP server supports single-device and explicit layer-pa
 requests on one device. On a layer pair, pass the same `--pair-cut L --profile exact --prompt-rows 0`
 on both ranks, with `--rank 0|1 --transport usb4auto`. Rank 0 serves HTTP. An explicit
 `--prompt-u32 FILE --max-tokens N` on the leader runs one greedy request through that same route
-and prints the full generated IDs. Tensor-parallel placement is available in `strix-hy4-rank`.
+and prints the full generated IDs. Under `--profile fast|turbo`, an explicit `--prompt-rows R` or
+`STRIX_HY4_PROMPT_Q8_F16=1` (both ranks) runs each prompt in windows of `R` rows over each rank's layer range, the
+window's hidden rows crossing the link per window (the one-node window plan, so the one-node bits at the same `R`);
+the EXACT tier and the FAST default keep the verify rows. Startup prints `hy4 serve layer pair prompt=...` on stderr.
+Tensor-parallel placement is available in `strix-hy4-rank`; it refuses `STRIX_HY4_PROMPT_Q8_F16`.
 
 ## Measured
 

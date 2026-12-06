@@ -5,6 +5,7 @@
 #include <string>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 using namespace strix::serve;
@@ -90,8 +91,9 @@ void resolved_option_tests() {
 
 namespace pp = strix::prefill_plan;
 namespace d4 = strix::ds41;
+constexpr std::uint32_t d4_tile_rows = strix::deepseek41::kPromptTileRows;
 // rules of every site: dense entry everywhere, q_b / o_a from 256 rows, FAST dense from 128 rows when `fast`, the
-// explicit prompt tile on q_a / kv / q_b from its 256 tile rows when `prompt` (as DevicePrefill::Impl::dense_plan)
+// explicit prompt tile on every q_a / kv / q_b call when `prompt` (the whole prompt's pin, as DevicePrefill::Impl::dense_plan)
 std::vector<pp::DenseRule> rules(std::uint32_t ranks, bool fast, bool prompt = false) {
     std::vector<pp::DenseRule> r(std::size_t{ranks} * d4::kDenseSites);
     for (std::uint32_t k = 0; k < ranks; ++k)
@@ -101,7 +103,6 @@ std::vector<pp::DenseRule> rules(std::uint32_t ranks, bool fast, bool prompt = f
             if (s == d4::kDenseQb || s == d4::kDenseOa) u.dense_min_rows = 256U;
             if (s == d4::kDenseOb) u.k_parts = 2U;
             u.prompt = prompt && (s == d4::kDenseQa || s == d4::kDenseKv || s == d4::kDenseQb);
-            u.prompt_min_rows = 256U;
         }
     return r;
 }
@@ -109,7 +110,8 @@ pp::DensePlan plan(std::uint32_t rows, bool fast, bool split = false, std::span<
                    bool prompt = false) {
     d4::DenseRunGeometry g;
     g.rows = rows, g.window_rows = 8U, g.chunk_rows = 4096U, g.world = 2U, g.split = split, g.layers = layers, g.cone = cone;
-    const auto r = rules(2U, fast, prompt);
+    // the prompt tile's pin is the whole prompt's (`rows`: a fresh run is its whole prompt), never a call's
+    const auto r = rules(2U, fast, prompt && pp::prompt_route_pin(true, rows, d4_tile_rows) == pp::PromptRoutePin::tile);
     return d4::plan_dense(g, r);
 }
 bool mismatch_of(std::initializer_list<const pp::DensePlan*> members, std::uint32_t rank, std::uint32_t layer, std::uint32_t site,
@@ -197,9 +199,11 @@ void dense_plan_tests() {
           "fingerprint includes every member in order");
     (void)none;
 }
-// The explicit prompt tile (STRIX_DS41_PROMPT_Q8_F16) in the route plan: a member takes the tile at a site only from
-// the tile's rows; a group runs the tile only where every member took it and withholds it where none did, so summed
-// short members (200 + 200 = 400 rows) keep their solo route. Refusals: o_a / o_b, windows below the tile, cone tails.
+// The explicit prompt tile (STRIX_DS41_PROMPT_Q8_F16) in the route plan: its route is pinned by the WHOLE prompt's
+// rows (prompt_route_pin), never by a call's: a prompt of at least the tile's 256 rows runs it on every q_a / kv / q_b
+// call (short windows, cone tails and q_b chunks under dense_min_rows included), a shorter prompt never. A group runs
+// the tile only where every member took it and withholds it where none did, so summed short members (200 + 200 = 400
+// rows) keep their solo route. o_a / o_b never take it.
 pp::DensePlan prompt_plan(std::uint32_t rows, bool fast, bool split = false, std::span<const d4::DenseConeRows> cone = {}) {
     return plan(rows, fast, split, cone, 2U, true);
 }
@@ -207,14 +211,23 @@ void prompt_tile_tests() {
     using pp::DenseRoute;
     check(std::string(pp::route_name(DenseRoute::prompt_tile)) == "prompt_q8_f16_tile", "prompt tile route is named");
     pp::DenseRule rule;
-    rule.prompt = true, rule.prompt_min_rows = 256U, rule.fast = true, rule.fast_min_rows = 128U;
-    check(rule.route(255U) == DenseRoute::dense_fast && rule.route(256U) == DenseRoute::prompt_tile, "tile from 256 rows, FAST below");
+    rule.prompt = true, rule.fast = true, rule.fast_min_rows = 128U;
+    check(rule.route(1U) == DenseRoute::prompt_tile && rule.route(255U) == DenseRoute::prompt_tile &&
+              rule.route(4096U) == DenseRoute::prompt_tile, "a pinned site takes the tile whatever the call's rows");
+    check(rule.route(0U) == DenseRoute::none, "no rows: no call");
     rule.dense = false;
     check(rule.route(4096U) == DenseRoute::batch_exact, "no dense entry: no tile");
     rule.dense = true, rule.dense_min_rows = 512U;
-    check(rule.route(300U) == DenseRoute::batch_exact && rule.route(512U) == DenseRoute::prompt_tile, "the dense entry is tested first");
+    check(rule.route(8U) == DenseRoute::prompt_tile, "pinned: a call under dense_min_rows (a q_b chunk) takes the tile");
+    rule.prompt = false;
+    check(rule.route(300U) == DenseRoute::batch_exact && rule.route(512U) == DenseRoute::dense_fast, "unpinned: the selector");
     rule = {};
     check(rule.route(4096U) == DenseRoute::dense_exact, "the tile is off unless the rule claims it");
+    // the pin: from the whole prompt's rows only
+    check(pp::prompt_route_pin(true, 255U, 256U) == pp::PromptRoutePin::off && pp::prompt_route_pin(true, 256U, 256U) == pp::PromptRoutePin::tile,
+          "pin from the tile's rows of the whole prompt");
+    check(pp::prompt_route_pin(false, 4096U, 256U) == pp::PromptRoutePin::off && pp::prompt_route_pin(true, 0U, 256U) == pp::PromptRoutePin::off,
+          "no lever or no prompt: off");
     for (const bool fast : {false, true}) {
         const auto p200 = prompt_plan(200U, fast), q200 = prompt_plan(200U, fast), p300 = prompt_plan(300U, fast), p400 = prompt_plan(400U, fast);
         const auto below = fast ? DenseRoute::dense_fast : DenseRoute::dense_exact;
@@ -241,20 +254,106 @@ void prompt_tile_tests() {
     check(plan(200U, true).at(0, 0, d4::kDenseQa).route == plan(300U, true).at(0, 0, d4::kDenseQa).route &&
               prompt_plan(200U, true).at(0, 0, d4::kDenseQa).route != prompt_plan(300U, true).at(0, 0, d4::kDenseQa).route,
           "FAST alone: q_a of 200 and 300 rows share the route; the tile splits them");
-    // cone tails: a decoder layer's rows come from its cone, below the tile there
+    // cone tails: a decoder layer's rows come from its cone; the whole prompt (300 rows) pinned the tile, so they take it
     const std::vector<d4::DenseConeRows> cone{{0U, 0U}, {64U, 296U}};
     const auto k300 = prompt_plan(300U, true, false, cone);
     check(k300.at(0, 0, d4::kDenseQa).route == DenseRoute::prompt_tile, "encoder layer: 300 rows tile");
-    check(k300.at(0, 1, d4::kDenseQa).rows == 4U && k300.at(0, 1, d4::kDenseQa).route == DenseRoute::dense_exact,
-          "cone layer: q_a 4 rows below the tile (exact)");
-    check(k300.at(0, 1, d4::kDenseKv).rows == 236U && k300.at(0, 1, d4::kDenseKv).route == DenseRoute::dense_fast,
-          "cone layer: kv 236 rows below the tile (FAST)");
-    // row split: each rank plans its own local rows (600 rows, W 8: 304 / 296 local rows, both in the tile)
-    const auto s600 = prompt_plan(600U, true, true), s400 = prompt_plan(400U, true, true);
+    check(k300.at(0, 1, d4::kDenseQa).rows == 4U && k300.at(0, 1, d4::kDenseQa).route == DenseRoute::prompt_tile,
+          "cone layer: q_a 4 rows of a pinned prompt on the tile");
+    check(k300.at(0, 1, d4::kDenseKv).rows == 236U && k300.at(0, 1, d4::kDenseKv).route == DenseRoute::prompt_tile,
+          "cone layer: kv 236 rows of a pinned prompt on the tile");
+    // row split: each rank plans its own local rows, the pin is the whole prompt's (400: 200 local rows per rank, tile)
+    const auto s600 = prompt_plan(600U, true, true), s400 = prompt_plan(400U, true, true), s200 = prompt_plan(200U, true, true);
     check(s600.at(0, 0, d4::kDenseQa).route == DenseRoute::prompt_tile && s600.at(1, 0, d4::kDenseQa).route == DenseRoute::prompt_tile,
-          "split 600: both ranks local rows in the tile");
-    check(s400.at(0, 0, d4::kDenseQa).route == DenseRoute::dense_fast && s400.at(1, 0, d4::kDenseQa).route == DenseRoute::dense_fast,
-          "split 400: 200 local rows per rank, below the tile");
+          "split 600: both ranks on the tile");
+    check(s400.at(0, 0, d4::kDenseQa).route == DenseRoute::prompt_tile && s400.at(1, 0, d4::kDenseQa).route == DenseRoute::prompt_tile,
+          "split 400: 200 local rows per rank, pinned by the 400-row prompt");
+    check(s200.at(0, 0, d4::kDenseQa).route != DenseRoute::prompt_tile && s200.at(1, 0, d4::kDenseQa).route != DenseRoute::prompt_tile,
+          "split 200: below the tile on both ranks");
+}
+
+// The whole-prompt route pin of one sequence (strix/prefill_dense_plan.hpp PromptRouteSequence, DevicePrefill::
+// set_prompt_rows / import_state / export_state). Identity invariant: the continuation of a cached prefix of a prompt
+// (or any other cut of it into pieces) runs, on every row, the route of the uncached whole prompt with the same
+// setting, so its tokens, logits and state equal that run's bit for bit (the device cells check the bits; here: the
+// route of every piece == the whole prompt's).
+void prompt_route_sequence_tests() {
+    using Pin = pp::PromptRoutePin;
+    constexpr std::uint32_t tile = d4_tile_rows;
+    for (const std::uint64_t total : {8ULL, 200ULL, 255ULL, 256ULL, 300ULL, 600ULL, 4096ULL}) {
+        const Pin whole = pp::prompt_route_pin(true, total, tile);
+        {   // uncached whole prompt: one run
+            pp::PromptRouteSequence q;
+            check(q.begin(true, tile, 0U, total) == whole, "whole prompt: the pin of its rows");
+        }
+        // every cut into two pieces: each piece runs the whole prompt's pin
+        for (std::uint64_t cut = 8U; cut < total; cut += total > 600U ? 136U : 8U) {
+            pp::PromptRouteSequence q;
+            q.declare(total);
+            const Pin first = q.begin(true, tile, 0U, cut);
+            const Pin second = q.begin(true, tile, cut, total - cut);
+            if (first != whole || second != whole) check(false, "split invariance: a piece runs another route than the whole prompt");
+            // cache hit at `cut`: the stored state carries the pin of the prompt that computed it (here the same
+            // prompt's), the continuation declares the whole prompt and keeps the state's pin
+            pp::PromptRouteSequence r;
+            r.import(first);
+            r.declare(total);
+            if (r.begin(true, tile, cut, total - cut) != whole) check(false, "cache hit: the continuation runs the stored pin");
+        }
+        // the per-piece hazard the declaration removes: a first piece below the tile run on its own rows
+        if (whole == Pin::tile) {
+            pp::PromptRouteSequence q;
+            check(q.begin(true, tile, 0U, 8U) == Pin::off, "undeclared: a lone 8-row run is its own (unpinned) prompt");
+        }
+    }
+    // a state computed under another pin is never continued: the cache files it under that pin (a miss), and the
+    // sequence refuses it if handed over anyway
+    {
+        pp::PromptRouteSequence q;
+        q.import(Pin::off);  // e.g. a 200-row prompt's state at 128 rows
+        q.declare(600U);
+        bool threw = false;
+        try { (void)q.begin(true, tile, 128U, 472U); } catch (const std::logic_error&) { threw = true; }
+        check(threw, "pin mismatch: off state + tile prompt refused (never a mixed route)");
+        pp::PromptRouteSequence r;
+        r.import(Pin::tile);
+        r.declare(200U);
+        threw = false;
+        try { (void)r.begin(true, tile, 128U, 72U); } catch (const std::logic_error&) { threw = true; }
+        check(threw, "pin mismatch: tile state + short prompt refused");
+    }
+    {   // a declared prompt shorter than its pieces is a caller error
+        pp::PromptRouteSequence q;
+        q.declare(100U);
+        bool threw = false;
+        try { (void)q.begin(true, tile, 0U, 300U); } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, "declared prompt shorter than the run refused");
+    }
+    {   // a declaration is consumed by one run; the continuation keeps the sequence's pin
+        pp::PromptRouteSequence q;
+        q.declare(600U);
+        check(q.begin(true, tile, 0U, 64U) == Pin::tile && q.begin(true, tile, 64U, 64U) == Pin::tile && q.pin() == Pin::tile,
+              "continuation keeps the first run's pin");
+        check(q.begin(true, tile, 0U, 64U) == Pin::off, "a new fresh sequence without a declaration: its own rows");
+    }
+    {   // =0 restores everything: no lever, no pin, whatever the rows or the declaration; a tile state cannot continue
+        pp::PromptRouteSequence q;
+        q.declare(4096U);
+        check(q.begin(false, tile, 0U, 4096U) == Pin::off && q.begin(false, tile, 4096U, 8U) == Pin::off, "lever off: no pin");
+        pp::PromptRouteSequence r;
+        r.import(Pin::tile);
+        bool threw = false;
+        try { (void)r.begin(false, tile, 256U, 8U); } catch (const std::logic_error&) { threw = true; }
+        check(threw, "lever off: a tile state is not continued on another route");
+    }
+    // the DS41 options: the explicit lever (not under the FP16 backend) and the tile's rows
+    using strix::deepseek41::DevicePrefill;
+    strix::deepseek41::PrefillOptions o;
+    check(DevicePrefill::prompt_route_of(o, 4096U) == 0U, "default (EXACT): no pin");
+    o.prompt_q8_f16 = true;
+    check(DevicePrefill::prompt_route_of(o, 255U) == 0U && DevicePrefill::prompt_route_of(o, 256U) == 1U, "lever: pin from 256 rows");
+    o.fp16_dense = true;
+    check(DevicePrefill::prompt_route_of(o, 4096U) == 0U, "FP16 backend wins: no pin");
 }
 void qualification_tests() {
     PrefillGroupCapacity cap;
@@ -382,6 +481,7 @@ int main() {
     resolved_option_tests();
     dense_plan_tests();
     prompt_tile_tests();
+    prompt_route_sequence_tests();
     qualification_tests();
 
     PrefillGroupPolicy policy;

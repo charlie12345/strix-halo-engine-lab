@@ -71,6 +71,8 @@
 #include <unistd.h>
 
 namespace strix::deepseek41 {
+
+static_assert(kPromptTileRows == core::prompt_projection::kMinRows, "the whole-prompt pin uses the tile's own rows");
 namespace {
 
 void check(hipError_t e, const char* what) {
@@ -480,14 +482,20 @@ struct DevicePrefill::Impl {
     // prompt_weight: the Q8 FP16 prompt projection's tensor of a q_a / kv / q_b view, only where prompt_q8_at admits the
     // layer (else null: the view keeps its dense route)
     bool prompt_q8_at(std::uint32_t layer) const { return prompt_q8_f16_at(options, layer, exact_dense_from); }
-    // true: the view's output A8 (a8_codes) was written
+    // the solo sequence's whole-prompt pin put the tile on every q_a / kv / q_b call of this layer (whatever its rows)
+    bool prompt_tile_pinned(std::uint32_t layer) const {
+        return prompt_seq.pin() == prefill_plan::PromptRoutePin::tile && prompt_q8_at(layer);
+    }
+    // true: the view's output A8 (a8_codes) was written. prompt_weight non-null: the call's route is the prompt tile,
+    // pinned by the whole prompt (solo) or by every member's (group), so the tile takes it whatever its rows (min_rows 1;
+    // each row is its own chain over K, so a short call's rows carry the bits the same rows have in a long one).
     bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16,
                const ManifestTensor* prompt_weight = nullptr) {
         (void)input_x;
         if (options.prompt_q8_f16 && !options.fp16_dense && !dense_exact && prompt_weight != nullptr && prompt_weight->ggml_type == 8U &&
             !v.exact && v.row_width == 0U && v.k_offset == 0U && v.k_parts == 1U && !v.accumulate && v.a8_codes == nullptr &&
             core::prompt_projection::try_q8_f16(
-                {v.weight, input_x, v.out, v.width, v.count, v.rows, v.x_stride, v.out_stride}, st))
+                {v.weight, input_x, v.out, v.width, v.count, v.rows, v.x_stride, v.out_stride}, st, 1U))
             return false;
         if (fp16) {
 #ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
@@ -513,11 +521,11 @@ struct DevicePrefill::Impl {
     // stays true: q8a8::supported does not depend on rows, so where a member's route is dense_fast the group's selector over
     // the summed rows decides as the member's did; claiming support can only split a group, never pin a member away from its
     // solo form. The FP16 backend (fp16_dense) is not planned: a group pass declines it. The explicit prompt tile
-    // (prompt_q8_f16) is planned on q_a / kv / q_b from its tile rows (core::prompt_projection::kMinRows), ahead of the
-    // FAST form as dense() runs it. Its shape refusals (q_b's RoPE image on flash layers, which runs first; a weight
-    // that is not Q8_0) are not planned: they refuse a group call as they refuse the solo call (both at or above the
-    // tile rows), so claiming the tile there can only split a group. Windows below the tile rows (q_b's attention
-    // chunks, cone tails) plan the selector's route, and the group pass withholds the tile there.
+    // (prompt_q8_f16) is planned on q_a / kv / q_b from the WHOLE prompt's pin (prompt_route_of(rows): `rows` is the fresh
+    // run's whole prompt), ahead of the FAST form as dense() runs it: a pinned prompt takes it on every call, windows below
+    // the tile rows (q_b's attention chunks, cone tails, q_b under dense_min_rows) included; an unpinned prompt never.
+    // Its shape refusals (q_b's RoPE image on flash layers, which runs first; a weight that is not Q8_0) are not
+    // planned: they refuse a group call as they refuse the solo call, so claiming the tile there can only split a group.
     prefill_plan::DensePlan dense_plan(std::uint32_t rows) const {
         const auto& c = model.config;
         const bool split = distributed() && options.row_split && rows >= split_min_rows;
@@ -529,9 +537,8 @@ struct DevicePrefill::Impl {
                 auto& u = rules[std::size_t{r} * ds41::kDenseSites + site];
                 u.fast = options.fast_dense;
                 u.fast_min_rows = ds41::fast_profile::dense_min_rows();
-                u.prompt = options.prompt_q8_f16 && !options.fp16_dense &&
+                u.prompt = DevicePrefill::prompt_route_of(options, rows) != 0U &&
                            (site == ds41::kDenseQa || site == ds41::kDenseKv || site == ds41::kDenseQb);
-                u.prompt_min_rows = core::prompt_projection::kMinRows;
                 switch (site) {
                 case ds41::kDenseQa: u.dense = dense_q_a, u.k = c.hidden_size; break;
                 case ds41::kDenseKv: u.dense = dense_kv, u.k = c.hidden_size; break;
@@ -689,6 +696,10 @@ struct DevicePrefill::Impl {
     std::uint32_t group_used = 0;               // members of the last run_group (0: none)
     bool solo_discarded = false;                // run_group dropped the single sequence: export_state() refuses until run / import
     const PrefillGroupPlan* grp = nullptr;      // set by run_group around its run_from
+    // the explicit prompt tile's whole-prompt route pin of the solo sequence (strix/prefill_dense_plan.hpp): resolved by
+    // run_from from the declared prompt (set_prompt_rows) or the fresh run's rows, kept by its continuations, restored
+    // by import_state from AttentionState::prompt_route and recorded by export_state*
+    prefill_plan::PromptRouteSequence prompt_seq;
     std::vector<PrefillResult> group_results;   // filled by the head of a group pass
     // group scratch: the members' last rows (head), their logits blocks, argmax candidates, seed rows of every member
     Dev<float> gh, gh_peer, gl_own, gl_other, gdeltas;
@@ -1875,6 +1886,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     if (P0 % m.options.window_rows != 0U) throw std::invalid_argument("deepseek41 prefill: extend needs the rows so far to be a multiple of window_rows");
     // group pass (run_group): the members' rows concatenated, the plan forced on the pass; nullptr = one sequence
     const PrefillGroupPlan* const grp = m.grp;
+    // the solo sequence's whole-prompt route pin (a group pass routes by its plan: every member a fresh whole prompt)
+    if (grp == nullptr) (void)m.prompt_seq.begin(DevicePrefill::prompt_tile_lever(m.options), kPromptTileRows, P0, T);
     if (grp != nullptr) m.upload_row_positions(grp->pos, m.stream);
     else if (m.pos_base != P0) m.upload_positions(P0, m.stream);
     m.snap_points = std::exchange(m.snap_next, {});
@@ -2328,10 +2341,12 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         return r == prefill_plan::DenseRoute::dense_exact || r == prefill_plan::DenseRoute::dense_fast ||
                r == prefill_plan::DenseRoute::prompt_tile;
     };
-    // the weight dense() needs for the explicit prompt tile (nullptr: the tile is off for this call). Solo: the tile's
-    // own admission decides on the call's rows. Group pass: only a site whose members all took the tile.
+    // the weight dense() needs for the explicit prompt tile (nullptr: the tile is off for this call). Solo: the whole
+    // prompt's pin (every call of a pinned prompt, whatever the rows of the call or of the piece). Group pass: only a
+    // site whose members all took the tile.
     const auto prompt_weight = [&](std::uint32_t layer, std::uint32_t site, const std::string& name) -> const ManifestTensor* {
         if (!m.prompt_q8_at(layer)) return nullptr;
+        if (grp == nullptr && !m.prompt_tile_pinned(layer)) return nullptr;
         if (grp != nullptr && grp_route(layer, site) != prefill_plan::DenseRoute::prompt_tile) return nullptr;
         return m.tensors.at(name);
     };
@@ -2971,6 +2986,10 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 // q = q_b(qr) of this rank's chunk at r0 (n rows) into m.q; q16_chunk: the last chunk's q is the BF16 image
                 const bool q16_layer = m.flash_attn_at(layer) && prefill_flash_q16();
                 bool q16_chunk = false;
+                // a solo prompt pinned on the tile runs every q_b chunk on it, those under dense_min_rows included (a
+                // chunk's rows follow the piece: the batch kernel there would make the route depend on the cut)
+                const bool q_b_pinned = grp == nullptr && m.prompt_tile_pinned(layer) &&
+                                        m.tensors.at(p + "attn_q_b.weight")->ggml_type == 8U;
                 const auto q_b_chunk = [&](std::uint32_t r0, std::uint32_t n) {
                     q16_chunk = false;
                     const bool fp16_q_b = m.fp16_at(4U, layer, n);
@@ -2984,7 +3003,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         v.out = m.q.p;
                         v.out_stride = QL;
                         m.fast(&v, 1U, n, m.qr16.p + std::size_t{r0} * QA, QA, nullptr, st);
-                    } else if (fp16_q_b || (m.dense_q_b && (grp != nullptr ? grp_dense(layer, ds41::kDenseQb) : n >= m.dense_min_rows))) {  // a group pass: the members' route
+                    } else if (fp16_q_b || (m.dense_q_b && (grp != nullptr ? grp_dense(layer, ds41::kDenseQb) : n >= m.dense_min_rows || q_b_pinned))) {  // a group pass: the members' route
                         ds41::Q8A8DensePrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
                         v.width = QA;
@@ -4203,6 +4222,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
     if (s.layers.size() != m.options.layers) fail("layer count differs");
     if (s.tokens.size() != s.position || s.position == 0U) fail("token history length != position, or an empty state");
     if (s.position % m.options.window_rows != 0U || s.position >= m.options.max_positions) fail("position not a multiple of window_rows or no room left");
+    if (s.prompt_route > static_cast<std::uint8_t>(prefill_plan::PromptRoutePin::tile)) fail("unknown prompt route pin");
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];
         const auto& L = m.attn[l];
@@ -4251,6 +4271,7 @@ void DevicePrefill::import_state(const AttentionState& s) {
     m.state_incomplete = false;  // a complete state replaces a deferred run's (only after the import succeeded)
     m.defer_next = 0;
     m.solo_discarded = false;    // the single sequence is the imported one again
+    m.prompt_seq.import(static_cast<prefill_plan::PromptRoutePin>(s.prompt_route));  // its continuation keeps the state's pin
 }
 
 // The attention state of one sequence: `layers` its per-layer state, T its rows, local_rows the rows this rank computed of
@@ -4340,14 +4361,21 @@ AttentionState DevicePrefill::export_state() const {
     if (m.state_incomplete) throw std::logic_error("deepseek41 prefill: the last run deferred its decoder (its continuation completes the state)");
     // after run_group the single sequence was discarded (rows 0): its members export by segment
     if (m.solo_discarded) throw std::logic_error("deepseek41 prefill: the last pass was a group: export_state(segment)");
-    return export_sequence(m, m.attn, m.rows_done, m.local_rows_done, m.last_row_local);
+    auto s = export_sequence(m, m.attn, m.rows_done, m.local_rows_done, m.last_row_local);
+    s.prompt_route = static_cast<std::uint8_t>(m.prompt_seq.pin());
+    return s;
 }
+
+std::uint8_t DevicePrefill::prompt_route(std::uint64_t prompt_rows) const noexcept { return prompt_route_of(impl_->options, prompt_rows); }
+void DevicePrefill::set_prompt_rows(std::uint64_t prompt_rows) { impl_->prompt_seq.declare(prompt_rows); }
 
 AttentionState DevicePrefill::export_state(std::size_t segment) const {
     const auto& m = *impl_;
     if (segment >= m.group_used) throw std::out_of_range("deepseek41 prefill: no such member in the last group pass");
     const auto& sq = m.group[segment];
-    return export_sequence(m, sq.attn, sq.rows_done, sq.local_rows_done, sq.last_row_local);
+    auto s = export_sequence(m, sq.attn, sq.rows_done, sq.local_rows_done, sq.last_row_local);
+    s.prompt_route = prompt_route_of(m.options, sq.rows_done);  // a member is a fresh whole prompt (its plan's pin)
+    return s;
 }
 
 // ---- group pass ----
@@ -4576,6 +4604,7 @@ AttentionState DevicePrefill::export_state_at(std::uint32_t position) const {
     const std::size_t k = static_cast<std::size_t>(it - m.snap_points.begin());
     AttentionState s;
     s.position = position;
+    s.prompt_route = static_cast<std::uint8_t>(m.prompt_seq.pin());  // the run's whole prompt, not the rows up to p
     s.layers.resize(m.options.layers);
     for (std::uint32_t l = 0; l < m.options.layers; ++l) {
         const auto& r = m.roles[l];

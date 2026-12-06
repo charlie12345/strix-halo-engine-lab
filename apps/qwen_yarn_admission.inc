@@ -245,6 +245,8 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_PREFILL_MOE_MERGE_VEC", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_WMMA_PIN", YarnEnvironmentClass::off_switch, "0|1"},
     YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY", YarnEnvironmentClass::off_switch, "0|1"},
+    // Scratch placement only (setup reservation vs first-use allocation); the copied bytes are the same.
+    YarnEnvironmentRule{"STRIX_QPF2K_HC_UPCOPY_SETUP", YarnEnvironmentClass::off_switch, "0|1"},
     // HC_LOW32=1 keeps the FP32 low tail store an out16 projection skips by default (no reader; same bits either way);
     // HC_LOW32_POISON=1 fills that tail with NaN after the projection (census seam: the final hash must not move).
     YarnEnvironmentRule{"STRIX_QPF2K_HC_LOW32", YarnEnvironmentClass::off_switch, "0|1"},

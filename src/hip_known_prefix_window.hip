@@ -380,9 +380,12 @@ struct HipKnownPrefixWindow::Impl {
             if (strix::q4k_a8_runtime_enabled()) moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
 #endif
             // The Q8_0 injection expansion is taken by a prompt-only WMMA HC geometry alone (hc_prompt_wmma_rows).
+            // The up-weight copy is taken by the FP16 WMMA HC output forms (the same condition that hands them to the
+            // launcher below), so EXACT owners reserve nothing for it.
+            const bool hc_prompt_wmma = hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank);
             reserve_hyper_mix_prefill_pools(prefill->logical_rows,
-                hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank) &&
-                !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank));
+                hc_prompt_wmma && !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank),
+                hc_prompt_wmma && ((config.fast_prefill_components & kFastPrefillHc) != 0U || capability_f16(kFastPrefillCapHc)));
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
                 original_state_layout.context_tokens, u32(model.indexer_compress_ratio), prefill->qsa_score_ring_workspace_bytes != 0U);
         }
@@ -1742,6 +1745,7 @@ struct HipKnownPrefixWindow::Impl {
         route_config.parallel_projection=config.parallel_moe_router; route_config.staged_logits=config.staged_moe_router_logits;
         route_config.ranked_topk=config.ranked_moe_router_topk; route_config.wave_topk=config.wave_moe_router_topk;
         route_config.wave_manifest_admission=config.wave_router_manifest_admission;
+        route_config.shared_router_gate=config.shared_router_gate;
         route_config.router_fast_prefill=(config.fast_prefill_components & kFastPrefillRouter) != 0U;
         elementwise_config.hidden_size=u32(model.hidden_size); elementwise_config.hc_count=u32(model.hc_count);
         elementwise_config.activation=config.activation;

@@ -7,6 +7,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/levers.hpp"
 #include "moe_core/route.hpp"
+#include "moe_core/shared_router_gate.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "moe_core/route_validation.hpp"
@@ -1532,8 +1533,8 @@ void launch_typed(
     const auto* selected = half ? static_cast<const void*>(bf16->base) : original;
     // The gate row is its own pointer; the coefficients stay the selected storage.
     const float* gate_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U &&
-        context.request_concurrency == 1U && !staged && context.shared_gate &&
-        weights.bytes == weight_bytes + sizeof(float) ? find_hip_shared_router_gate(original, config.hidden_size) : nullptr;
+        context.request_concurrency == 1U && !staged && context.shared_gate && config.shared_router_gate &&
+        weights.bytes == weight_bytes + sizeof(float) ? config.shared_router_gate->find(original, config.hidden_size) : nullptr;
     auto* gate = gate_row ? reinterpret_cast<float*>(weights.address + weight_bytes) : nullptr;
     // One decode row: preserve its staged form and selected coefficient storage.
     const bool one_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U && !staged &&

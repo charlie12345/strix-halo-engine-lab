@@ -286,6 +286,12 @@ void apply_cache_profile(Args& a) {
         a.session_ram_bytes = 0;
         a.session_dir.clear();
         std::fprintf(stderr, "prefix cache and session cache: off (%s)\n", a.continuation_decline.c_str());
+    } else if (const auto session = strix::deepseek41::session_continuation_decline(); !session.empty()) {
+        // the prefix tier resumes (prefill states, pinned by the whole prompt); states holding decoded rows do not
+        a.session_ram_bytes = 0;
+        a.session_dir.clear();
+        a.prefix_session = false;
+        std::fprintf(stderr, "session cache and session snapshots: off (%s)\n", session.c_str());
     }
 }
 
@@ -813,8 +819,10 @@ public:
     [[nodiscard]] bool has_cache() const noexcept { return cache_ != nullptr; }
     void set_moe_chunk_rows(std::uint32_t r) noexcept { moe_chunk_rows_ = r; }
     [[nodiscard]] std::uint64_t weight_bytes() const noexcept { return prefill_->weight_bytes(); }  // loaded (owned) by the prefill
+    // the prompt tile's whole-prompt route pin of `prompt` (0 without the lever): the cache chain its states live in
+    [[nodiscard]] std::uint8_t prompt_route(std::span<const std::uint32_t> prompt) const { return prefill_->prompt_route(prompt.size()); }
     strix::deepseek41::PrefixLookup lookup(std::span<const std::uint32_t> prompt, bool sample = false) {
-        return cache_ ? cache_->lookup(prompt, kMinRows, sample) : strix::deepseek41::PrefixLookup{};
+        return cache_ ? cache_->lookup(prompt, kMinRows, sample, prompt_route(prompt)) : strix::deepseek41::PrefixLookup{};
     }
     [[nodiscard]] strix::deepseek41::PrefixCacheStats cache_stats() const {
         auto st = cache_ ? cache_->stats() : strix::deepseek41::PrefixCacheStats{};
@@ -860,7 +868,7 @@ public:
         disk_seconds_ = 0.0;
         if (!cache_ || hit.resume == 0U) return true;
         try {
-            loaded_ = cache_->load(prompt, hit.resume, hit.key);
+            loaded_ = cache_->load(prompt, hit.resume, hit.key, prompt_route(prompt));
             disk_bytes_ = cache_->last_load().disk_bytes;
             disk_seconds_ = cache_->last_load().disk_seconds;
             return true;
@@ -871,7 +879,7 @@ public:
     }
     void forget(std::span<const std::uint32_t> prompt, const strix::deepseek41::PrefixLookup& hit) {
         loaded_ = {};
-        cache_->forget(prompt, hit.resume);
+        cache_->forget(prompt, hit.resume, prompt_route(prompt));
     }
     [[nodiscard]] std::uint64_t disk_bytes() const noexcept { return disk_bytes_; }
     [[nodiscard]] double disk_seconds() const noexcept { return disk_seconds_; }
@@ -960,6 +968,8 @@ public:
                 sp_.prefill_->import_state(sp_.loaded_);
                 sp_.loaded_ = {};
             }
+            // every piece of this prompt (and the continuation of a cached prefix) runs the whole prompt's route pin
+            sp_.prefill_->set_prompt_rows(N);
             out_.state_seconds = std::chrono::duration<double>(Clock::now() - t0_).count();
             auto plan = ds::select_prefix_prefill_plan(hit.resume, hit.shared, N, sp_.a_.prefix_block, rows, kMinRows,
                                                        sp_.cache_ && insert_, sp_.a_.prefix_inrun, sp_.a_.prefix_before_tail,

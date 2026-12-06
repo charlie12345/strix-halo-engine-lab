@@ -31,23 +31,27 @@ int main(int argc, char** argv) {
             const auto exact = ds::prefix_namespace_from_env(false);
             require(ds::prefix_continuation_decline().empty(), "exact continuation declined");
             if (std::string(argv[1]) == "prompt-continuation") {
-                // the explicit prompt tile admits a call by the rows of each piece: continuation stays declined (every
-                // cache tier off) and its states carry their own namespace; value 0 restores both
+                // the explicit prompt tile's route is pinned once by the whole prompt (every piece, every cache hit runs
+                // the uncached whole prompt's route; the cache files states under their prompt's pin): the prefix
+                // tiers resume, the session tiers (decoded rows) stay off, its states keep their own namespace; value
+                // 0 restores everything
                 env("STRIX_DS41_PROMPT_Q8_F16", "1");
-                const auto why = ds::prefix_continuation_decline();
-                require(why.find("q8-prompt-f16-v1") != std::string::npos && why.find("tile_rows=256") != std::string::npos,
-                        "prompt tile continuation admitted");
+                require(ds::prefix_continuation_decline().empty(), "prompt tile continuation declined");
+                const auto session = ds::session_continuation_decline();
+                require(session.find("q8-prompt-f16-v1") != std::string::npos, "prompt tile session tier admitted");
                 ds::ServeCachePolicy policy;
-                require(policy.parse("--prefix-cache-mb", "512") && policy.parse("--prefix-session-snapshots"), "parse cache tiers");
-                policy.continuation_decline = why;
+                require(policy.parse("--prefix-cache-mb", "512") && policy.parse("--prefix-inrun-snapshots"), "parse cache tiers");
+                policy.continuation_decline = ds::prefix_continuation_decline();
                 policy.resolve(true, false, false);
-                require(policy.prefix_cache_mb == 0 && !policy.prefix_session, "prompt tile cache tier stayed active");
+                require(policy.prefix_cache_mb == 512 && policy.prefix_inrun, "prompt tile prefix tier stayed off");
                 const auto tile = ds::prefix_namespace_from_env(false);
-                require(tile.tag != exact.tag && tile.text.find("prefill_q8=q8-prompt-f16-v1;") != std::string::npos,
+                require(tile.tag != exact.tag &&
+                            tile.text.find("prefill_q8=q8-prompt-f16-v1;prompt_route=whole-prompt-pin-v1;") != std::string::npos,
                         "prompt tile states alias the exact namespace");
                 env("STRIX_DS41_PROMPT_Q8_F16", "0");
-                require(ds::prefix_continuation_decline().empty() && ds::prefix_namespace_from_env(false).tag == exact.tag,
-                        "prompt tile OFF did not restore continuation and namespace");
+                require(ds::prefix_continuation_decline().empty() && ds::session_continuation_decline().empty() &&
+                            ds::prefix_namespace_from_env(false).tag == exact.tag,
+                        "prompt tile OFF did not restore the tiers and the namespace");
                 env("STRIX_DS41_PROMPT_Q8_F16", "");
                 return 0;
             }

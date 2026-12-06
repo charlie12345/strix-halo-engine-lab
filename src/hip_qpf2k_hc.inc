@@ -358,29 +358,75 @@ __global__ __launch_bounds__(256) void qpf2k_hc_up_copy_kernel(const uint4* __re
     const std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * 256U + threadIdx.x;
     if (i < n) to[i] = from[i];
 }
-// The copy is a kernel on the call's stream (no copy-engine path or host staging); the per-stream scratch is reused by the
-// next call only after this call's output kernel (in-order stream). Declines (returns the original pointer): during stream
-// capture (no allocation there), for unaligned sizes/pointers, and below kQpf2kUpCopyMinRows rows (t2 trace: at 32 rows v3
-// alone already beats the base, 55 vs 79 us, and a 3.5 MB copy would cost about as much as the call).
+// The copy is a kernel on the call's stream (no copy-engine path or host staging). Declines (returns the original
+// pointer, same bytes read): during stream capture, for unaligned sizes/pointers, below kQpf2kUpCopyMinRows rows (t2
+// trace: at 32 rows v3 alone already beats the base, 55 vs 79 us, and a 3.5 MB copy would cost about as much as the
+// call), and when no scratch fits.
 constexpr std::uint32_t kQpf2kUpCopyMinRows = 256U;
+// One scratch image of the largest up weight an HC output site reads (streams x hidden Q8_0 rows of rank codes, over
+// the prompt WMMA geometries and the default HC geometry). It is a prefill pool like the other HC scratch: reserved at
+// owner setup (reserve_hyper_mix_prefill_pools) so the first prompt of at least kQpf2kUpCopyMinRows rows does not
+// allocate inside its timed prefill, and shared under the pool contract (one scheduler orders its launches: a site's
+// copy is consumed by its output kernel before the next site rewrites it).
+template <class... Gs>
+constexpr std::uint64_t qpf2k_hc_up_copy_capacity(::strix::core::hc::GeometryList<Gs...>) {
+    const auto bytes = [](std::uint64_t streams, std::uint64_t hidden, std::uint64_t rank_blocks) {
+        return streams * hidden * rank_blocks * 34U;
+    };
+    std::uint64_t m = bytes(HcwGeometry::streams, HcwGeometry::hidden, HcwGeometry::rank_blocks);
+    ((m = bytes(Gs::streams, Gs::hidden, Gs::rank_blocks) > m ? bytes(Gs::streams, Gs::hidden, Gs::rank_blocks) : m), ...);
+    return m;
+}
+// STRIX_QPF2K_HC_UPCOPY_SETUP=0 restores the first-use allocation (the comparison arm of the cold-start probe).
+bool qpf2k_hc_up_copy_setup() {
+    static const bool on = strix::envcfg::flag("STRIX_QPF2K_HC_UPCOPY_SETUP", true);
+    return on;
+}
+HipPrefillPool& qpf2k_hc_up_copy_pool() {
+    static HipPrefillPool pool;
+    return pool;
+}
+std::atomic<std::uint64_t> qpf2k_hc_up_copy_counters[4]{};  // setup bytes, first-use allocations, their host us, declines
+void qpf2k_hc_up_copy_reserve() {
+    if (!qpf2k_hc_upcopy() || !qpf2k_hc_up_copy_setup()) return;
+    const auto bytes = qpf2k_hc_up_copy_capacity(HcPromptGeometries{});
+    if (!qpf2k_hc_up_copy_pool().get(bytes, "HC up-weight copy scratch", true, false, true)) {
+        std::fprintf(stderr, "qpf2k HC up copy scratch: setup reservation of %llu bytes declined (out of memory)\n",
+            static_cast<unsigned long long>(bytes));
+        return;
+    }
+    if (qpf2k_hc_up_copy_counters[0].exchange(bytes) != bytes)
+        std::fprintf(stderr, "qpf2k HC up copy scratch: %llu bytes reserved at setup\n", static_cast<unsigned long long>(bytes));
+}
 const void* qpf2k_hc_up_copy(const void* up, std::uint64_t bytes, std::uint32_t rows, hipStream_t stream) {
     if (rows < kQpf2kUpCopyMinRows || bytes % 16U || reinterpret_cast<std::uintptr_t>(up) % 16U) return up;
     hipStreamCaptureStatus capture = hipStreamCaptureStatusNone;
     if (hipStreamIsCapturing(stream, &capture) != hipSuccess || capture != hipStreamCaptureStatusNone) return up;
-    static std::mutex mutex;
-    static std::map<hipStream_t, std::pair<void*, std::uint64_t>> pools;
-    void* copy = nullptr;
-    {
+    auto& pool = qpf2k_hc_up_copy_pool();
+    void* copy = pool.reserved(bytes);
+    if (!copy) {
+        // No setup reservation (setup off, or an owner without HC setup): allocate once at first use, at the full
+        // capacity so every site fits, and report the host time it took. A failed allocation is not retried.
+        static std::mutex mutex;
+        static bool attempted = false;
         const std::lock_guard lock(mutex);
-        auto& pool = pools[stream];
-        // The copy is an optional optimization (default ON with v3): no scratch (allocation failed once, or a larger site) =
-        // decline and read the original weights, never fail the call.
-        if (!pool.first && !pool.second) {
-            if (hipMalloc(&pool.first, bytes) != hipSuccess) { (void)hipGetLastError(); pool.first = nullptr; pool.second = 1U; return up; }
-            pool.second = bytes;
+        if (!attempted && pool.empty()) {
+            attempted = true;
+            const auto capacity = std::max(bytes, qpf2k_hc_up_copy_capacity(HcPromptGeometries{}));
+            const auto start = std::chrono::steady_clock::now();
+            const bool ok = pool.get(capacity, "HC up-weight copy scratch", true, false, true) != nullptr;
+            const auto us = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - start).count());
+            qpf2k_hc_up_copy_counters[1].fetch_add(1U);
+            qpf2k_hc_up_copy_counters[2].fetch_add(us);
+            std::fprintf(stderr, "qpf2k HC up copy scratch: first-use allocation of %llu bytes %s in %llu us (rows %u)\n",
+                static_cast<unsigned long long>(capacity), ok ? "done" : "declined", static_cast<unsigned long long>(us), rows);
         }
-        if (!pool.first || pool.second < bytes) return up;
-        copy = pool.first;
+        copy = pool.reserved(bytes);
+        if (!copy) {
+            qpf2k_hc_up_copy_counters[3].fetch_add(1U);
+            return up;
+        }
     }
     const std::uint64_t n = bytes / 16U;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, qpf2k_hc_up_copy_kernel, dim3(static_cast<unsigned>((n + 255U) / 256U)), dim3(256U), 0, stream,

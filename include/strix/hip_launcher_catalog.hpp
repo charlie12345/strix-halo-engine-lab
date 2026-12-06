@@ -18,6 +18,10 @@
 #include <memory>
 #include <vector>
 
+namespace strix::moe_core {
+class SharedRouterGateBinding;
+}
+
 namespace strix {
 namespace integer_projection { struct RuntimeConfig; class HipIntegerProjectionRuntimeBundle; }
 
@@ -58,6 +62,8 @@ struct HipLauncherCatalogConfig {
     bool ranked_moe_router_topk = false;
     bool wave_moe_router_topk = false;
     std::shared_ptr<const WaveRouterManifestAdmission> wave_router_manifest_admission;
+    // Set by the caller that loads the resident router owner; carried into every route launcher it registers.
+    std::shared_ptr<const moe_core::SharedRouterGateBinding> shared_router_gate;
     bool prefetch_q8_gdn_input = false;
     bool q4k_a8g32_gate_up = false;
     bool batched_moe_activation = false;

@@ -198,6 +198,43 @@ void refusals(std::mt19937& rng) {
           "declined views enqueue nothing");
 }
 
+// A pinned caller (min_rows = 1: strix/prefill_dense_plan.hpp prompt_route_pin) runs the tile on calls of any rows.
+// Each output row is its own FP16 chain over K: rows [r0, r0 + n) of one 300-row call and the same rows run as their
+// own short call (1, 8, 37 and 255 rows, at offsets inside a tile and across the tile boundary) carry the same bits.
+// This is what makes a continuation piece (or any other cut of a pinned prompt) bitwise the uncached whole prompt.
+void pinned_rows(std::mt19937& rng) {
+    namespace pp = strix::core::prompt_projection;
+    const Shape s{576U, 136U, 300U, 576U, 136U};
+    const Matrix m = make_matrix(s.outputs, s.width, rng);
+    std::uniform_real_distribution<float> xd(-2.0F, 2.0F);
+    std::vector<float> x(std::size_t{s.rows} * s.input_stride, 0.0F);
+    for (auto& v : x) v = xd(rng);
+    Device<std::uint8_t> dw(m.blocks);
+    Device<float> dx(x);
+    Device<float> whole_out(std::vector<float>(std::size_t{s.rows} * s.output_stride, kSentinel));
+    const pp::Q8Rows whole{dw.p, dx.p, whole_out.p, s.width, s.outputs, s.rows, s.input_stride, s.output_stride};
+    check(pp::try_q8_f16(whole, nullptr), "pinned: the 300-row call");
+    hip_ok(hipDeviceSynchronize(), "synchronize");
+    const auto ref = whole_out.download();
+    const std::uint32_t cuts[][2] = {{0U, 1U}, {7U, 8U}, {219U, 37U}, {256U, 37U}, {45U, 255U}};
+    for (const auto& cut : cuts) {
+        const std::uint32_t r0 = cut[0], n = cut[1];
+        Device<float> out(std::vector<float>(std::size_t{n} * s.output_stride, kSentinel));
+        const pp::Q8Rows piece{dw.p, dx.p + std::size_t{r0} * s.input_stride, out.p, s.width, s.outputs, n, s.input_stride,
+                               s.output_stride};
+        check(!pp::try_q8_f16(piece, nullptr), "unpinned: a short call is declined");
+        check(pp::try_q8_f16(piece, nullptr, 1U), "pinned: a short call is taken");
+        hip_ok(hipDeviceSynchronize(), "synchronize");
+        const auto got = out.download();
+        std::size_t bad = 0;
+        for (std::uint32_t r = 0; r < n; ++r)
+            for (std::uint32_t c = 0; c < s.outputs; ++c)
+                bad += bits_of(got[std::size_t{r} * s.output_stride + c]) !=
+                       bits_of(ref[std::size_t{r0 + r} * s.output_stride + c]);
+        check(bad == 0U, "pinned rows " + std::to_string(r0) + "+" + std::to_string(n) + ": bits differ from the 300-row call");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -215,6 +252,7 @@ int main() {
             }
         }
         refusals(rng);
+        pinned_rows(rng);
         const Shape shapes[] = {
             {256U, 200U, 293U, 260U, 208U},   // row tail 37, output tail 72, padded strides
             {576U, 384U, 512U, 576U, 384U},   // whole blocks, K not a multiple of 128
@@ -232,6 +270,6 @@ int main() {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
     }
-    std::printf("prompt projection wrapper: FP32 and BF16+bias publication, tails, strides, refusals PASS\n");
+    std::printf("prompt projection wrapper: FP32 and BF16+bias publication, tails, strides, refusals, pinned rows PASS\n");
     return 0;
 }

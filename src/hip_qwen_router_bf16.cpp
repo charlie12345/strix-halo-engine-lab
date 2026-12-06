@@ -2,6 +2,7 @@
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/q6p_registry.hpp"
+#include "moe_core/shared_router_gate.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -15,9 +16,6 @@
 namespace strix {
 namespace {
 using strix::hip_check;
-// Non-owning: each resident owner holds and frees its own gate rows.
-std::mutex gate_mutex;
-moe_core::SharedRouterGateIndex<HipQwenRouterBf16> gate_index;
 
 const ManifestTensor* shared_gate_for(const ModelManifest& manifest, const ManifestTensor& router) {
     constexpr std::string_view suffix = "ffn_gate_inp.weight";
@@ -58,17 +56,22 @@ void copy_shared_gate_rows(HipQwenRouterBf16& owner, const MappedModelFile& mapp
         owner.shared_gate_copies.push_back({original, device, layout.bytes, next_uma_owner_view_identity()});
         hip_check(hipMemcpy(device, mapped_tensor(mapped, *gate), gate->byte_size, hipMemcpyHostToDevice),
             "router shared gate row copy");
-        std::lock_guard lock(gate_mutex);
-        if (!gate_index.add(original, {&owner, static_cast<const float*>(device),
-                static_cast<std::uint32_t>(router.dimensions[0])}))
-            throw std::logic_error("router shared gate row indexed twice by one owner");
     }
 }
 }
-const float* find_hip_shared_router_gate(const void* original, std::uint32_t hidden_size) {
-    std::lock_guard lock(gate_mutex);
-    const auto entry = gate_index.find(original, hidden_size);
-    return entry ? entry->gate : nullptr;
+std::shared_ptr<moe_core::SharedRouterGateBinding> make_hip_shared_router_gate_binding() {
+    return std::make_shared<moe_core::SharedRouterGateBinding>();
+}
+bool bind_hip_shared_router_gate(const std::shared_ptr<moe_core::SharedRouterGateBinding>& binding,
+    const std::shared_ptr<const HipQwenRouterBf16>& owner) {
+    if (!binding || !owner || owner->shared_gate_copies.empty()) return false;
+    std::vector<moe_core::SharedRouterGateBinding::Row> rows;
+    rows.reserve(owner->shared_gate_copies.size());
+    for (const auto& c : owner->shared_gate_copies)
+        rows.push_back({c.original, static_cast<const float*>(c.device), static_cast<std::uint32_t>(c.bytes / sizeof(float))});
+    if (!binding->publish(owner, std::move(rows)))
+        throw std::logic_error("router shared gate rows: the launchers' binding is already published or a router repeats");
+    return true;
 }
 
 std::uint64_t hip_shared_router_gate_reservation(const ModelManifest& manifest) {
@@ -83,10 +86,7 @@ std::uint64_t hip_shared_router_gate_reservation(const ModelManifest& manifest) 
 }
 
 HipQwenRouterBf16::~HipQwenRouterBf16() {
-    if (!shared_gate_copies.empty()) {
-        std::lock_guard lock(gate_mutex);
-        gate_index.remove(this);
-    }
+    // No index to leave: a binding holds this owner alive, so its rows outlive every launcher that reads them.
     for (const auto& c : shared_gate_copies) (void)hipFree(c.device);
     for (const auto& c : copies) {
         q6p::unregister_tensor(c.original, static_cast<const unsigned char*>(c.device));

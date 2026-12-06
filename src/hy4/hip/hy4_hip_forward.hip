@@ -2111,16 +2111,33 @@ struct Forward::Impl {
 
     const std::vector<float>& prefill(const std::vector<std::uint32_t>& prompt) {
         if (first != 0U || last != c.layers) throw std::runtime_error("hy4 hip forward: the batched prompt runs on a whole-model rank");
+        return prefill_range(prompt, nullptr);
+    }
+
+    // The batched prompt over this forward's layer range [first, last): one plan (prompt_plan: lead steps, windows, tail
+    // steps) and one per-unit work for the whole model and for a stage of a layer split. The cut is the only policy:
+    // `hand` (null on a whole-model rank) brings a unit's X rows in before it on a range without the embedding and takes
+    // them out after it on a range without the head. Every unit's rows are computed as in the one-node prefill, so a
+    // layer split at the same rmax holds the one-node bits (stage-plan invariant, hy4_hip_plan.hpp).
+    const std::vector<float>& prefill_range(const std::vector<std::uint32_t>& prompt, const Forward::SeamHand* hand) {
+        const bool takes = first != 0U, gives = last != c.layers;
+        if ((takes || gives) && (hand == nullptr || rmax == 0U || seam == nullptr))
+            throw std::logic_error("hy4 hip forward: a layer-range prompt needs prompt rows and a seam hand");
         if (prompt.empty()) throw std::invalid_argument("hy4 hip forward: empty prompt");
         if (pos + prompt.size() > context) throw std::runtime_error("hy4 hip forward: context full");
         const auto plan = prompt_plan(pos, static_cast<std::uint32_t>(prompt.size()), rmax);
-        std::vector<float> state;
+        const std::size_t n = 4U * std::size_t{c.hidden};
+        std::vector<float> state, rows_host;
+        if (takes) state.resize(n);
         const std::vector<float>* out = &empty;
         std::size_t i = 0;
-        for (std::uint32_t k = 0; k < plan.lead; ++k) {
-            out = &step(prompt[i++], state);
-            prompt_hidden_step();
-        }
+        auto unit_step = [&](std::uint32_t id) {  // one position; its X row crosses the cut by the hand
+            if (takes) hand->receive(std::as_writable_bytes(std::span(state)));
+            out = &step(id, state);
+            if (gives) hand->send(std::as_bytes(std::span(state)));
+            else prompt_hidden_step();
+        };
+        for (std::uint32_t k = 0; k < plan.lead; ++k) unit_step(prompt[i++]);
         const auto start = std::chrono::steady_clock::now();
         StepTimes sum{};
         struct EngramReleaseAll {  // a failed window leaves no queued rows behind (the next prompt may reuse a position)
@@ -2153,11 +2170,23 @@ struct Forward::Impl {
                 }
             }
             times = {};
-            const bool head = wi + 1U == plan.windows.size() && plan.tail == 0U;
+            const bool head = !gives && wi + 1U == plan.windows.size() && plan.tail == 0U;
+            const std::size_t bytes = n * win.rows * 4U;
+            if (takes) {  // the window's X rows from the previous range into the seam (prefill_window reads them there)
+                rows_host.resize(n * win.rows);
+                hand->receive(std::as_writable_bytes(std::span(rows_host)));
+                check(hipMemcpyAsync(seam, rows_host.data(), bytes, hipMemcpyHostToDevice, s), "range rows in");
+            }
             const auto tw0 = std::chrono::steady_clock::now();
             prefill_window(win.p0, win.rows, head, false, false, next_engram);
             const auto tw1 = std::chrono::steady_clock::now();
-            prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            if (gives) {  // prefill_window left the window's X rows in the seam (synchronised at its end)
+                rows_host.resize(n * win.rows);
+                check(hipMemcpy(rows_host.data(), seam, bytes, hipMemcpyDeviceToHost), "range rows out");
+                hand->send(std::as_bytes(std::span(rows_host)));
+            } else {
+                prompt_hidden_rows(win.p0, win.rows, true, i < prompt.size() ? &prompt[i] : nullptr);
+            }
             if (pf_trace) {  // STRIX_HY4_PF_TRACE: window and drafter-feed walls (the feed synchronised)
                 check(hipStreamSynchronize(s), "trace sync");
                 const auto tw2 = std::chrono::steady_clock::now();
@@ -2170,10 +2199,7 @@ struct Forward::Impl {
             if (head) out = &logits;
         }
         sum.total = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        for (std::uint32_t k = 0; k < plan.tail; ++k) {
-            out = &step(prompt[i++], state);
-            prompt_hidden_step();
-        }
+        for (std::uint32_t k = 0; k < plan.tail; ++k) unit_step(prompt[i++]);
         times = sum;  // the windows' stage sums (the lead / tail steps are not included)
         return *out;
     }
@@ -2948,6 +2974,12 @@ void Forward::bind_slot(std::uint32_t slot) {
 const float* Forward::forward_slots(const session::SlotRows* groups, std::uint32_t n, const std::uint32_t* tokens,
                                     std::uint32_t eager) {
     return impl_->forward_slots(groups, n, tokens, eager);
+}
+bool Forward::prompt_windows() const noexcept {
+    return impl_->rmax != 0U && (impl_->first != 0U || impl_->last != impl_->c.layers);
+}
+void Forward::forward_slot_prompt(const session::SlotRows& piece, const std::uint32_t* tokens, const SeamHand& hand) {
+    impl_->forward_slot_prompt(piece, tokens, hand);
 }
 void Forward::export_slot_hidden(float* host, std::uint32_t rows) const {
     const auto& m = *impl_;

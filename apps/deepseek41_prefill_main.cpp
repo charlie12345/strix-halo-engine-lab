@@ -997,6 +997,7 @@ void run_rank(const Args& a, const std::vector<std::uint32_t>& prompt, std::uint
             if (a.select_ab) pre.set_dense_select(true);
             barrier(comm, a.repeat);
             strix::deepseek41::PrefillResult e;
+            pre.set_prompt_rows(prompt.size());  // the pieces run the whole prompt's route pin (the explicit prompt tile)
             for (std::size_t p0 = 0; p0 < prompt.size(); p0 += a.extend_check) {
                 const std::span<const std::uint32_t> part(prompt.data() + p0, std::min<std::size_t>(a.extend_check, prompt.size() - p0));
                 e = p0 == 0U ? pre.run(part) : pre.extend(part);

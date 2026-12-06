@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1873. Undocumented: 954. Unreferenced candidates: 207.
+Switches: 1874. Undocumented: 953. Unreferenced candidates: 204.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -139,7 +139,6 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_DIAG_ROWS`
 - `STRIX_MTP_FLASH_CONFIDENCE`
 - `STRIX_MTP_FLASH_VOCAB`
-- `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
@@ -178,7 +177,6 @@ Removal candidates, not proven dead.
 - `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
-- `STRIX_QWEN_PF_PIPE_RANK`
 - `STRIX_QWEN_PREFILL_LOWBIT_PLAN`
 - `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT`
 - `STRIX_RESIDENT_BATCHED_HEAD`
@@ -192,7 +190,6 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_PREFILL_PINNED`
 - `STRIX_RESIDENT_PREFILL_RECEIPT`
 - `STRIX_RESIDENT_VERIFY_HEAD_ROWS`
-- `STRIX_RTX_IMPORT_PARKED`
 - `STRIX_SERVE_BATCH_SAMPLE_ROWS`
 - `STRIX_SERVE_BLOCK_VERIFY_DENSE`
 - `STRIX_SERVE_BLOCK_VERIFY_HEAD`
@@ -1107,7 +1104,7 @@ Removal candidates, not proven dead.
 | `STRIX_HY4_PF_STORE_EPILOGUE` | flag | on | profile | `docs/optimizations.json` |
 | `STRIX_HY4_PF_TRACE` | flag | off | diagnostic | **UNDOCUMENTED** |
 | `STRIX_HY4_PROMPT_KV_WIDE` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_HY4_PROMPT_Q8_F16` | text | site | profile | **UNDOCUMENTED** |
+| `STRIX_HY4_PROMPT_Q8_F16` | text | site | profile | `docs/models/hy4-flash/README.md` |
 | `STRIX_HY4_Q8_ATTN_GROUP` | flag | off | unclassified | **UNDOCUMENTED** |
 | `STRIX_HY4_Q8_STORE_EPILOGUE` | flag | on | profile | **UNDOCUMENTED** |
 | `STRIX_HY4_ROUTER_BF16` | flag | off | unclassified | **UNDOCUMENTED** |
@@ -1649,6 +1646,7 @@ Removal candidates, not proven dead.
 | `STRIX_QPF2K_HC_RECOMPUTE_NORM` | text | site | exact | `docs/engine/optimization-table.md` |
 | `STRIX_QPF2K_HC_UPCOPY` | flag | on | unclassified | `docs/optimizations.json` |
 | `STRIX_QPF2K_HC_UPCOPY_BASE` | flag | off | unclassified | **UNDOCUMENTED** |
+| `STRIX_QPF2K_HC_UPCOPY_SETUP` | flag | on | unclassified | `docs/optimizations.md` |
 | `STRIX_QPF2K_HC_VERBOSE` | text | site | diagnostic | `docs/reference/qwen-yarn-host-table.md` |
 | `STRIX_QPF2K_MOE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QPF2K_MOE_DA16` | mixed | off | unclassified | `docs/engine/optimization-table.md` |

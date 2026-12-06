@@ -147,20 +147,28 @@ public:
     // The longest resumable prefix of `tokens` (counts a lookup, and a hit when resume > 0; no LRU change). With
     // min_rows > 1 a snapshot that would leave a prefill of fewer than min_rows rows is passed over (resume is the whole
     // prompt or leaves at least min_rows): the two-rank row-split prefill needs every run to give each rank a row.
+    //
+    // Route pin (AttentionState::prompt_route, strix/prefill_dense_plan.hpp PromptRoutePin): every block and snapshot
+    // is filed under the chain of the pin of the prompt that computed it (pin 0 is the historical root: its keys and
+    // files are unchanged). `route` is the pin of `tokens`' whole prompt: a state of another pin is not seen (a miss),
+    // so a continuation never mixes two routes; load / state / forget / covered take the same pin, use / insert read it
+    // from the state.
     [[nodiscard]] PrefixLookup lookup(std::span<const std::uint32_t> tokens, std::uint32_t min_rows = 1,
-                                       bool require_logits = false);
+                                       bool require_logits = false, std::uint8_t route = 0);
     // The state at boundary `position` of `tokens` (a lookup's resume), assembled from RAM and disk; the cache does not
     // change. Throws std::runtime_error when the cache does not hold it (two ranks out of step) and PrefixCacheReadError
     // when a disk file fails (missing, short, checksum, other content). topk empty and unknown; next_token from the
     // snapshot.
-    [[nodiscard]] AttentionState load(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key);
+    [[nodiscard]] AttentionState load(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
+                                      std::uint8_t route = 0);
     // After a load(): the snapshot made most recently used; pieces read from disk inserted into RAM (options.promote).
     void use(const AttentionState& loaded, std::uint64_t key);
     // load() + use().
-    [[nodiscard]] AttentionState state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key);
+    [[nodiscard]] AttentionState state(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint64_t key,
+                                       std::uint8_t route = 0);
     // Drops the disk entries of the blocks of tokens[0, position) (and their snapshots, and what hangs below them):
     // after a failed read, on both ranks.
-    void forget(std::span<const std::uint32_t> tokens, std::uint32_t position);
+    void forget(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0);
     // Inserts what `s` (an exported state at a block boundary, s.tokens its prompt, s.next_token its greedy token) adds:
     // the blocks the cache lacks and the snapshot at s.position (an existing one is only made most recently used), in
     // RAM and (write-through) on disk. kv_from (a block boundary): s's KV and index-key vectors hold only the entries
@@ -169,7 +177,7 @@ public:
     // took it (it cannot fit, or the position is not a block boundary).
     bool insert(const AttentionState& s, std::uint64_t logits_fnv, std::uint32_t kv_from = 0);
     // Deepest block boundary <= position whose blocks of tokens are held by every tier (a session snapshot's kv_from).
-    [[nodiscard]] std::uint32_t covered(std::span<const std::uint32_t> tokens, std::uint32_t position) const;
+    [[nodiscard]] std::uint32_t covered(std::span<const std::uint32_t> tokens, std::uint32_t position, std::uint8_t route = 0) const;
     void clear();      // both tiers (the files are deleted)
     void clear_ram();  // the RAM tier only (a following hit reads the disk)
     void flush();      // waits for the pending file writes and deletions
@@ -264,8 +272,12 @@ struct PrefixNamespace {
 // cold run; a state restored at P0 > 0, or the same prompt cut into other pieces, must continue with that arithmetic.
 // Not true today for FAST attention bf16flash-v1 (only a run from position 0 takes it) nor for FAST dense (its route
 // is chosen by the rows of each piece): the serve prefix and session caches stay off for them (ServeCachePolicy) until
-// their continuation is qualified.
+// their continuation is qualified. The Q8 FP16 prompt tile resumes: its route is pinned by the whole prompt.
 [[nodiscard]] std::string prefix_continuation_decline();
+// Why the session tiers (session snapshots into the prefix cache, parked sessions) cannot resume (empty: they can):
+// prefix_continuation_decline plus the levers whose decoded rows differ from the uncached whole prompt's prefill rows
+// (the Q8 FP16 prompt tile pins the prefill rows of a prompt; decoded rows never take it).
+[[nodiscard]] std::string session_continuation_decline();
 // Identity of a model file and configuration for the disk tier: SHA-256 of the file size, its first 16 MiB (header,
 // metadata and tensor table), the layer count and the namespace text (hashing the whole file would take minutes).
 [[nodiscard]] std::array<std::uint8_t, 32> prefix_model_id(const std::filesystem::path& model, std::uint32_t layers, const PrefixNamespace& ns);

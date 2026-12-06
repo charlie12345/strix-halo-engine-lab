@@ -536,6 +536,54 @@ void test_disk() {
 
 }  // namespace
 
+// The whole-prompt route pin (AttentionState::prompt_route, the explicit prompt tile): every block and snapshot is
+// filed under the chain of its prompt's pin. A lookup with the same pin reuses the state (a cache hit; load hands the
+// pin back for the continuation), a lookup with another pin misses it (never a mixed-route state), both pins of the same
+// tokens coexist without sharing a block, and pin 0 keeps the historical keys (EXACT unchanged). RAM and disk.
+void test_route_pin() {
+    std::mt19937 rng(43);
+    const auto dir = fresh_dir("route-pin");
+    const auto a = random_tokens(1100, rng);
+    auto tile512 = synthetic(a, 512U);
+    tile512.prompt_route = 1U;
+    // the same tokens computed under the other pin: other bits (a stand-in for the non-tile arithmetic)
+    auto off512 = synthetic(a, 512U);
+    for (auto& L : off512.layers)
+        for (auto& b : L.ring) b = static_cast<std::uint8_t>(b ^ 0x5AU);
+    std::uint64_t key0 = 0;
+    {
+        ds::PrefixCache cache(disk_options(dir));
+        expect(cache.insert(tile512, 7U), "pin: insert the tile state");
+        expect(cache.lookup(a).resume == 0U, "pin: a pin-0 prompt misses the tile state");
+        const auto hit = cache.lookup(a, 1U, false, 1U);
+        expect(hit.resume == 512U && hit.logits_fnv == 7U, "pin: a tile prompt hits the tile state");
+        const auto s = cache.state(a, hit.resume, hit.key, 1U);
+        expect(s.prompt_route == 1U && s.digest(true) == tile512.digest(true), "pin: the state and its pin come back");
+        expect(cache.insert(off512, 8U), "pin: insert the pin-0 state of the same tokens");
+        const auto h0 = cache.lookup(a);
+        key0 = h0.key;
+        expect(h0.resume == 512U && h0.logits_fnv == 8U && h0.key != hit.key, "pin: pin 0 hits its own state under another key");
+        expect(cache.state(a, h0.resume, h0.key).digest(true) == off512.digest(true), "pin: no block shared across pins");
+        expect(cache.stats().blocks == 4U && cache.stats().snapshots == 2U, "pin: two chains of 2 blocks");
+        cache.flush();
+    }
+    {   // restart: both chains validate from the disk files, the pins still separate them
+        ds::PrefixCache cache(disk_options(dir));
+        expect(cache.stats().ignored_files == 0U && cache.stats().disk_snapshots == 2U && cache.stats().disk_dropped == 0U,
+               "pin restart: both chains kept");
+        const auto h1 = cache.lookup(a, 1U, false, 1U);
+        expect(h1.resume == 512U && h1.disk && h1.logits_fnv == 7U, "pin restart: the tile chain from disk");
+        const auto s1 = cache.state(a, h1.resume, h1.key, 1U);
+        expect(s1.prompt_route == 1U && s1.digest(true) == tile512.digest(true), "pin restart: tile state == direct");
+        const auto h0 = cache.lookup(a);
+        expect(h0.resume == 512U && h0.key == key0 && h0.logits_fnv == 8U, "pin restart: pin 0 keeps its historical key");
+        cache.forget(a, 512U, 1U);
+        cache.clear_ram();
+        expect(cache.lookup(a, 1U, false, 1U).resume == 0U && cache.lookup(a).resume == 512U, "pin: forget drops only its pin's chain");
+    }
+    fs::remove_all(dir);
+}
+
 // The namespace covers the bit-relevant configuration: overlay file content, CB4, trellis pack/sites, decode identity;
 // a disk tier written under one namespace is not reused under another (nor by code without a namespace).
 // DAYAUDIT 1 (P0): a stored state is only reusable when the continuation from it computes what a cold run computes.
@@ -567,6 +615,15 @@ void test_continuation_decline() {
     setenv("STRIX_DS41_FAST_DENSE", "0", 1);
     expect(ds::prefix_continuation_decline().empty(), "decline: profile with f16wmma and dense off resumes");
     for (const char* v : {"STRIX_DS41_FAST_PREFILL", "STRIX_DS41_FAST_ATTN", "STRIX_DS41_FAST_DENSE"}) unsetenv(v);
+    // the explicit prompt tile resumes from the prefix tier (pinned by the whole prompt); session states hold decoded
+    // rows the uncached whole prompt would run on the tile: only the session tiers decline it; =0 restores everything
+    expect(ds::session_continuation_decline().empty(), "decline: the exact default resumes sessions");
+    setenv("STRIX_DS41_PROMPT_Q8_F16", "1", 1);
+    expect(ds::prefix_continuation_decline().empty(), "decline: the prompt tile resumes from the prefix tier");
+    expect(ds::session_continuation_decline().find("q8-prompt-f16-v1") != std::string::npos, "decline: prompt tile sessions declined");
+    setenv("STRIX_DS41_PROMPT_Q8_F16", "0", 1);
+    expect(ds::prefix_continuation_decline().empty() && ds::session_continuation_decline().empty(), "decline: tile =0 restores");
+    unsetenv("STRIX_DS41_PROMPT_Q8_F16");
 }
 
 void test_namespace() {
@@ -682,6 +739,7 @@ int main() {
     test_pieces();
     test_runs();
     test_disk();
+    test_route_pin();
     test_continuation_decline();
     test_namespace();
     if (failures != 0) {

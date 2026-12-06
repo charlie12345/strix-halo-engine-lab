@@ -17,7 +17,16 @@ namespace strix {
 
 // Process scratch: reserve the largest compiled T on the owning device before launches. q8_injection: also the FP32
 // expansion of a Q8_0 HC injection (taken only by a prompt-only WMMA geometry's rows; 160 KiB at the largest geometry).
-void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection = true);
+// hc_up_copy: also the HC up-weight copy scratch (one image of the largest prompt HC geometry's up weights, about
+// 3.5 MB at the largest), taken by owners of at least 256 rows; without it the first such prompt allocates it.
+void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection = true, bool hc_up_copy = false);
+
+// Cold-start probe of the HC up-weight copy scratch (process totals): bytes reserved at setup, first-use allocations
+// and their host time, and calls that declined the copy for lack of scratch.
+struct HyperMixUpCopyScratchCounters {
+    std::uint64_t setup_bytes = 0, first_use_allocations = 0, first_use_us = 0, declines = 0;
+};
+[[nodiscard]] HyperMixUpCopyScratchCounters hyper_mix_up_copy_scratch_counters();
 
 inline constexpr std::string_view hc_projection_next_tile_suffix = ".prefetch-next-tile-v1";
 

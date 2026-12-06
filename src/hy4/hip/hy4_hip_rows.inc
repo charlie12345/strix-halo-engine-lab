@@ -1083,8 +1083,7 @@ const float* slot_prompt(const std::uint32_t* toks, std::uint32_t n) {
 void configure_slots(std::uint32_t n, std::uint32_t prefill_cap) {
     if (!seqs.empty()) throw std::logic_error("hy4 hip forward: slots already configured");
     if (n == 0U) throw std::invalid_argument("hy4 hip forward: slots must be >= 1");
-    if (vr.max == 0U || ((first != 0U || last != c.layers) && rmax != 0U))
-        throw std::logic_error("hy4 hip forward: slots need verify rows and split slots require prompt_rows=0");
+    if (vr.max == 0U) throw std::logic_error("hy4 hip forward: slots need verify rows");
     if (tp.world != 1U) throw std::logic_error("hy4 hip forward: slots under tensor parallelism");
     if (df.on) throw std::logic_error("hy4 hip forward: slots with the DFly2 drafter (its rows alias slot 0's caches)");
     if (pf_mha) throw std::logic_error("hy4 hip forward: slots with STRIX_HY4_PF_MHA (its halo rows are one sequence's)");
@@ -1139,6 +1138,8 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
     if (eager > n || (n > 1U && eager != 0U && rmax != 0U))
         throw std::invalid_argument("hy4 hip forward: grouped prompts require the solo verify row prefill");
+    if (eager != 0U && rmax != 0U && (first != 0U || last != c.layers))
+        throw std::invalid_argument("hy4 hip forward: a split stage's prompt piece runs forward_slot_prompt (prompt windows)");
     const bool prompt = n == 1U && eager == 1U && first == 0U && last == c.layers;
     const auto& plan = book.plan(groups, n, prompt ? slot_prefill_cap : 0U);
     const std::uint32_t R = book.planned_rows();
@@ -1178,6 +1179,31 @@ const float* forward_slots(const strix::session::SlotRows* groups, std::uint32_t
     if (eager == n) vr.rows = 0U;
     book.finish_eager(eager);
     return hidden;
+}
+
+// A lone prompt piece of a layer split stage (Forward::forward_slot_prompt): prefill_range on the slot, the cut by `hand`.
+void forward_slot_prompt(const strix::session::SlotRows& piece, const std::uint32_t* toks, const Forward::SeamHand& hand) {
+    if (seqs.empty()) throw std::logic_error("hy4 hip forward: configure_slots first");
+    if (rmax == 0U || (first == 0U && last == c.layers))
+        throw std::logic_error("hy4 hip forward: slot prompt windows run on a layer split stage with prompt rows");
+    if (!book.pending().empty() || vr.rows != 0U) throw std::logic_error("hy4 hip forward: commit_slots before the next forward_slots");
+    const auto& plan = book.plan(&piece, 1U, slot_prefill_cap);
+    const std::uint32_t R = book.planned_rows();
+    for (std::uint32_t i = 0; i < R; ++i)
+        if (toks[i] >= c.vocab) throw std::invalid_argument("hy4 hip forward: token outside the vocabulary");
+    bind_slot(plan.front().slot);
+    const std::uint32_t p_start = pos;
+    if (p_start != plan.front().pos0) throw std::logic_error("hy4 hip forward: slot position out of step with the slot book");
+    try {
+        const auto& last_logits = prefill_range(std::vector<std::uint32_t>(toks, toks + R), &hand);
+        if (last == c.layers) slot_last = last_logits;
+    } catch (...) {  // the slot keeps its committed rows; the cohort resets it before reuse
+        pos = p_start;
+        tokens.resize(pos);
+        throw;
+    }
+    if (pos != p_start + R) throw std::logic_error("hy4 hip forward: slot prompt position");
+    book.finish(true);
 }
 
 void commit_slots(const std::uint32_t* accept) {

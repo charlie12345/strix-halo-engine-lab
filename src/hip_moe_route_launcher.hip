@@ -2091,9 +2091,10 @@ bool launch_router_rows_typed(const PreparedRouterRows& p, const HipMoeRouteLaun
                     // window row) on the packed coefficients, as the one-row decode form.
                     if constexpr (sizeof(Activation) == 2U) if (p.gate_admitted) {
                         const auto* selected = half ? static_cast<const void*>(bf16->base) : weights;
-                        if (const auto pack = find_hip_shared_router_gate(weights, selected)) {
-                            launch_staged_router_rows_shared_gate<Activation, R, Steps>(p.args, pack->coefficients, half,
-                                config.expert_count, pack->shared_gate, p.gate_slots.data(), stream);
+                        if (const float* const gate_row = config.shared_router_gate
+                                ? config.shared_router_gate->find(weights, config.hidden_size) : nullptr) {
+                            launch_staged_router_rows_shared_gate<Activation, R, Steps>(p.args, selected, half,
+                                config.expert_count, gate_row, p.gate_slots.data(), stream);
                             gate_written = true;
                             return;
                         }
@@ -2646,7 +2647,7 @@ void router_validation_fixture_select(const float* logits, std::uint32_t experts
             dim3(1), dim3(kThreads), 0, stream, logits, experts, top_k, true, ids, selected, local, aggregate);
     else
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel, dim3(1), dim3(kThreads),
-            0, stream, logits, experts, top_k, true, ids, selected);
+            0, stream, logits, experts, top_k, true, ids, selected, nullptr);
     check_hip(hipGetLastError(), "router validation fixture selection");
 }
 
@@ -2658,7 +2659,7 @@ void router_shared_gate_fixture_step(const std::uint16_t* hidden, const void* co
         throw std::invalid_argument("router gate fixture requires the staged router");
     check_hip(hipGetLastError(), "router gate fixture projection");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, wave_parallel_moe_route_select_kernel, dim3(1), dim3(kThreads), 0,
-        nullptr, logits, experts, top_k, true, ids, selected);
+        nullptr, logits, experts, top_k, true, ids, selected, nullptr);
     check_hip(hipGetLastError(), "router gate fixture selection");
 }
 
@@ -2995,7 +2996,7 @@ std::array<double, 4> router_staged_logits_selftest_geometry(std::uint32_t rows_
             // admission serves; the staged chains keep its ascending fused order).
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(parallel_moe_route_logits_kernel<A, RouterWeightKind::f32>),
                 dim3((experts + kRouterExpertsPerBlock - 1U) / kRouterExpertsPerBlock, rows_count), dim3(kRouterProjectionThreads),
-                0, nullptr, reinterpret_cast<const A*>(hidden_rows), static_cast<const void*>(weights), hidden, experts, out[0]);
+                0, nullptr, reinterpret_cast<const A*>(hidden_rows), static_cast<const void*>(weights), hidden, experts, out[0], nullptr);
         } else if (staged && (flavor & 8U) != 0U) {
             if constexpr (R == 1U) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(staged_rows_moe_route_logits_kernel<A, R, Steps, 16U, false, 16U, true>), grid,
                 dim3(32U * (staged_router_chain_waves<R>() + 16U)), 0, nullptr, a1, weights, experts);

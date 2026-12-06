@@ -132,6 +132,7 @@ void queue_levers() {
                      lv::request_raw("STRIX_BASELINE") == nullptr;
             return {};
         }
+        [[nodiscard]] std::uint64_t context_tokens() const override { return 4096; }
         bool scoped = false;
     } engine;
     std::thread worker([&] { queue.run(engine, [&](const sv::GenerationStats&) { queue.shutdown(); }); });

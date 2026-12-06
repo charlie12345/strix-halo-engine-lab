@@ -46,6 +46,8 @@ struct MtpServeResult {
 using MtpServeRunner=std::function<MtpServeResult(const MtpServeRequest&)>;
 static void append_mtp_pool_receipt(serve::GenerationStats& s,const MtpServeResult&) {s.engine_extra.emplace_back("pool","7");}
 static void add_prefill_stats(serve::GenerationStats& s) {s.engine_extra.emplace_back("identity","\"0123456789abcdef\"");}
+// apps/hip_mtp_decode_bridge.hpp: sampled requests take tool drafts only on STRIX_BATCH_TOOL_DRAFT (unset here).
+static bool mtp_sampled_tool_draft_default() {return false;}
 #include "serial_bridge.inc"
 #ifndef SERIAL_ENTRY
 #include "serial_routes.inc"

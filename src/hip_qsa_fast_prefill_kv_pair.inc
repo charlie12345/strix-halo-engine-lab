@@ -102,6 +102,7 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         }
         return;
     }
+    const Views<Rows>& rows = *wave_uniform_pointer(&v); // the epilogue's row-group pointer
     const unsigned side = w / (2U * G), grp = w / 2U % G, fh = w % 2U;
     const unsigned r0 = (tile + side) * TR;
     const auto* header = headers[side];
@@ -147,8 +148,11 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
         strix::attn_core::selected_flash_step(qf, acc, k_lds[side], v_lds[side], xch[side][grp], col, half, fh, lane,
             m_run, l_run, SelectedFlashPolicy<false>{meta, bit, visible, weights, half, score_scale, nullptr});
     }
+    // r and head again from col (live in the loop) and wave-uniform terms: nothing else is held across the loop.
+    const unsigned out_col = rederive_here(col);
+    const unsigned out_r = r0 + out_col % TR, out_head = kvh * per_kv + hg * HG + grp * HPW + out_col / TR;
     if constexpr (Capture) { // fixture-only final online state, before the lossy output rounding
-        float* state = v.scratch[r] + static_cast<std::uint64_t>(head) * kPartial;
+        float* state = rows.scratch[out_r] + static_cast<std::uint64_t>(out_head) * kPartial;
         if (fh == 0U && half == 0U) { state[0] = m_run; state[1] = l_run; }
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
@@ -156,8 +160,8 @@ __device__ __forceinline__ void attend_kv_pair_body(const Views<Rows>& v, const 
             for (unsigned e = 0; e < 8U; ++e) state[2U + fh * (kDim / 2U) + 16U * n + 2U * e + half] = acc[n][e];
     }
     // One slice: combine_kernel's arithmetic for one split, in place.
-    const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
-    auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
+    const auto gate_in = rows.query(out_r) + static_cast<std::uint64_t>(out_head) * 2U * kDim + kDim;
+    auto out = rows.image(out_r) + static_cast<std::uint64_t>(out_head) * kDim;
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)
 #pragma unroll

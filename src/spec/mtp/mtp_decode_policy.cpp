@@ -1,6 +1,6 @@
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/model_description.hpp"
-#include "strix/profiles/flash_mtp_data.hpp"
+#include "strix/profiles/mtp_data.hpp"
 
 #include <algorithm>
 #include <fstream>
@@ -35,7 +35,7 @@ std::optional<std::size_t> width_index(std::uint32_t rows) noexcept {
 
 MtpDecodePolicy mtp_decode_policy(std::string_view declaration, std::string_view device,
     std::uint32_t lanes, bool greedy, bool requested) {
-    if (!requested || !greedy || lanes == 0U) return {};
+    if (!requested || !greedy || lanes == 0U || declaration.empty()) return {};
     const auto model = model_description::parse(declaration);
     const auto* value = model.find(lanes == 1U ? "drafter.decode.solo" : "drafter.decode.shared");
     if (!value) return {};
@@ -57,8 +57,14 @@ MtpDecodePolicy mtp_decode_policy(std::string_view declaration, std::string_view
     return policy;
 }
 
+std::string_view mtp_decode_declaration(std::string_view model) noexcept {
+    for (const auto& entry : detail::mtp_model_declarations)
+        if (entry.model == model) return entry.toml;
+    return {};
+}
+
 MtpDecodePolicy flash_mtp_decode_policy(std::string_view device, std::uint32_t lanes, bool greedy, bool requested) {
-    return mtp_decode_policy(qwen::profile::flash_mtp_model, device, lanes, greedy, requested);
+    return mtp_decode_policy(mtp_decode_declaration("qwen3.8-flash-next"), device, lanes, greedy, requested);
 }
 
 std::vector<std::uint32_t> mtp_proposal_vocabulary(std::span<const std::uint32_t> ranked,

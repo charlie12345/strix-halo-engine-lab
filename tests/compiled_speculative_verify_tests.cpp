@@ -840,7 +840,7 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
             bool rejected=false;try {strix::validate_compiled_known_prefix_prefill(bad,f.source.serial);} catch(const std::exception&) {rejected=true;}
             expect(rejected,"T prefill forged geometry/arena/map/budget rejected with unchanged identities");
         }
-        for(auto rows:{15U,strix::known_prefill_max_rows+1U,32768U}) {
+        for(auto rows:{15U,strix::known_prefill_max_rows+1U}) {
             auto bad=request;bad.logical_rows=rows;bool rejected=false;
             try {(void)strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,bad);} catch(const std::invalid_argument&) {rejected=true;}
             expect(rejected,"T prefill closed range rejects out-of-bounds geometry");
@@ -856,8 +856,8 @@ void known_prefix_prefill_tests(const strix::ModelContract& model) {
         const auto maximum_plan=strix::compile_known_prefix_prefill(model,f.source.serial,f.source.manifest,f.source.access,maximum);
         strix::validate_compiled_known_prefix_prefill(maximum_plan,f.source.serial);
         expect(maximum_plan.arena.row_view.size()==strix::known_prefill_max_rows,"maximum T owns bounded row metadata without T topology clones");
-        expect(maximum.logical_rows==16384U&&maximum_plan.logit_row_indices.size()==16384U,
-            "T16384 compiles the complete output map without narrowing its row count");
+        expect(maximum.logical_rows==32768U&&maximum_plan.logit_row_indices.size()==32768U,
+            "T32768 compiles the complete output map without narrowing its row count");
         for(unsigned fault=0;fault<4;++fault) {
             f.reset();std::vector<std::uint32_t> tokens(16U,7U);
             f.window_pool.resize(static_cast<std::size_t>((good.arena.physical.total_bytes+7U)/8U));

@@ -19,10 +19,10 @@ struct DownPrefillPlan {
 };
 
 // The caller supplies the rows actually submitted, including partial prompt chunks.
-// A folded or recomputed norm cannot publish the K32 activation operand.
+// The norm producer must publish the K32 activation operand.
 constexpr DownPrefillPlan select_down_prefill(unsigned rows, bool requested, bool bank_ready,
-    bool materialized_norm, bool wmma_output) noexcept {
-    if (!requested || !bank_ready || !materialized_norm || !wmma_output || rows < down_i8_min_rows ||
+    bool publishes_codes, bool wmma_output) noexcept {
+    if (!requested || !bank_ready || !publishes_codes || !wmma_output || rows < down_i8_min_rows ||
         rows > known_prefill_max_rows || rows % 8U)
         return {};
     const unsigned tile = rows < down_i8_wide_rows ? 16U : 32U;

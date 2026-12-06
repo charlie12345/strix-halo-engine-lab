@@ -9,6 +9,7 @@
 //    own rows) leaves the state and the outputs of a serial row-by-row run.
 // Build: -ffp-contract=off -fno-fast-math (device contraction is proven by ISA comparison of the binders, not here).
 #include "ops/recur/gated_delta_policy.hpp"
+#include "ops/recur/gated_delta_projection_tile.hpp"
 #include "strix/gdn_prefill_activations.hpp"
 
 #include <array>
@@ -34,6 +35,61 @@ void check(bool ok, const char* what) {
     }
 }
 bool same(float a, float b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+void check_projection_tiles() {
+    namespace tile = recur::gdn_projection_tile;
+    namespace bf16 = strix::gdn_prefill::bf16;
+    constexpr unsigned channels = 4U;
+    constexpr std::array weights{0.25F, -0.5F, 0.125F, 1.0F};
+    bool matches = true, detects_bad_border = false;
+    for (const unsigned count : {1U, 3U, 4U, 7U, 127U, 128U, 129U, 130U, 131U, 132U, 161U, 256U, 259U, 1024U}) {
+        std::vector<std::uint16_t> raw(count * channels);
+        std::vector<std::uint16_t> edges(tile::count(count) * tile::slots * channels);
+        std::array<std::uint16_t, 4U * channels> history{};
+        for (unsigned i = 0; i < raw.size(); ++i)
+            raw[i] = bf16::float_to_bf16(static_cast<float>((i * 13U) % 31U) - 16.25F);
+        for (unsigned i = 0; i < history.size(); ++i)
+            history[i] = bf16::float_to_bf16(static_cast<float>(i) + 1.5F);
+        for (unsigned first = 0; first < count; first += tile::rows) {
+            const auto tile_rows = tile::size(count, first);
+            for (unsigned slot = 0; slot < tile::slots; ++slot) {
+                const unsigned local = tile::edge_row(tile_rows, slot);
+                if (local >= tile_rows) continue;
+                const auto edge = (first / tile::rows) * tile::slots + slot;
+                for (unsigned ch = 0; ch < channels; ++ch)
+                    edges[edge * channels + ch] = raw[(first + local) * channels + ch];
+            }
+        }
+        for (unsigned row = 0; row < count; ++row) {
+            const unsigned local = row % tile::rows;
+            for (unsigned ch = 0; ch < channels; ++ch) {
+                float ref = 0.0F, tiled = 0.0F, wrong = 0.0F;
+                for (unsigned tap = 0; tap < weights.size(); ++tap) {
+                    const int u = static_cast<int>(row + tap) - static_cast<int>(tile::carry);
+                    const auto flat = static_cast<unsigned>(u);
+                    const auto want = u < 0 ? history[static_cast<unsigned>(u + 4) * channels + ch] : raw[flat * channels + ch];
+                    const auto got = u < 0 ? want : local < tile::carry ? edges[tile::edge_index(count, flat) * channels + ch]
+                                                                       : raw[(row - local + (local + tap - tile::carry)) * channels + ch];
+                    ref += bf16::bf16_to_float(want) * weights[tap];
+                    tiled += bf16::bf16_to_float(got) * weights[tap];
+                    const auto bad = row >= tile::rows && local + tap < tile::carry ? std::uint16_t{0} : got;
+                    wrong += bf16::bf16_to_float(bad) * weights[tap];
+                }
+                matches &= same(ref, tiled);
+                detects_bad_border |= !same(ref, wrong);
+            }
+        }
+        for (unsigned tap = 0; tap < tile::tail; ++tap) {
+            const int u = static_cast<int>(count + tap) - static_cast<int>(tile::tail);
+            if (u < 0) continue;
+            const auto row = static_cast<unsigned>(u);
+            for (unsigned ch = 0; ch < channels; ++ch)
+                matches &= edges[tile::edge_index(count, row) * channels + ch] == raw[row * channels + ch];
+        }
+    }
+    check(matches, "tiled causal convolution and final carry match the untiled route at every border");
+    check(detects_bad_border, "dropping the preceding rows changes the convolution at a tile border");
+}
 
 void check_prefill_activations() {
     namespace act = strix::gdn_prefill;
@@ -205,6 +261,7 @@ void window_step(std::vector<float>& state, const Row& r, float* out) {
 }  // namespace
 
 int main() {
+    check_projection_tiles();
     check_prefill_activations();
     std::mt19937 rng(20261122U);
     std::normal_distribution<float> normal(0.0F, 1.0F);

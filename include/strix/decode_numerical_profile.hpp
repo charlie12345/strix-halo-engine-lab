@@ -154,7 +154,12 @@ inline constexpr std::uint32_t kFastPrefillDense8 = 32U, kFastPrefillMoeRouteBF1
 // is outside kFastPrefillKnown (no --prefill-fast-components spelling) and the catalog admits it on any profile.
 inline constexpr std::uint32_t kFastPrefillMoeKQuant = 128U;
 inline constexpr std::uint32_t kFastPrefillMoeBf16Code = 8192U;
-inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code;
+// Compact BF16 raw slot dots for the K-quant prompt envelope (STRIX_QWEN_PROMPT_MOE_WMMA_BF16). Carries a separate
+// numerical identity.
+inline constexpr std::uint32_t kFastPrefillMoeKQuantBF16 = 1U << 17U;
+inline constexpr std::uint32_t kFastPrefillCapabilityMoe = kFastPrefillMoeKQuant | kFastPrefillMoeBf16Code |
+    kFastPrefillMoeKQuantBF16;
+inline constexpr std::uint32_t kFastPrefillPromptMoe = kFastPrefillCapabilityMoe;
 // capf16: the capability prompt route's opt-in FP16 WMMA prompt arithmetic (STRIX_QWEN_CAPABILITY_PROMPT_F16),
 // one bit per launcher family whose kernels admit the contract geometry: GDN in/out, QSA
 // q|k|v/out and shared expert dense Q8_0 projections on the q8_rows FP16 forms (tiled / launch_dense_f16), and the HC
@@ -169,10 +174,19 @@ inline constexpr std::uint32_t kFastPrefillCapQ8Bf16 = 4096U;
 inline constexpr std::uint32_t kFastPrefillCapHcDownI8 = 1U << 15U;
 // The HC fold keeps the WMMA family and adds a separately identified schedule pending device identity.
 inline constexpr std::uint32_t kFastPrefillCapHcInjectNorm = 1U << 16U;
-inline constexpr std::uint32_t kFastPrefillCapWmma =
-    kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 | kFastPrefillCapHcInjectNorm;
+// tail-mask32-v1 (TURBO, explicit opt-in): the dense WMMA families run a prompt tail of 8..24 rows as one masked 32-row
+// WMMA launch instead of exact rows (strix/prompt_tail_plan.hpp). Its own identity; it needs an admitted FP16 family.
+inline constexpr std::uint32_t kFastPrefillCapTailMask32 = 1U << 18U;
+inline constexpr std::uint32_t kFastPrefillCapWmma = kFastPrefillCapF16 | kFastPrefillCapQ8Bf16 | kFastPrefillCapHcDownI8 |
+    kFastPrefillCapHcInjectNorm | kFastPrefillCapTailMask32;
 // Components the capability prompt route may carry on a non-fast profile.
-inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillCapabilityMoe | kFastPrefillCapWmma;
+// FP16 eight-head prefill attention per KV head (STRIX_PREFILL_QSA_EIGHT_HEADS): a separate prompt identity.
+inline constexpr std::uint32_t kFastPrefillQsaEightHeads = 1U << 21U;
+inline constexpr std::uint32_t kFastPrefillCapabilityRoute =
+    kFastPrefillCapabilityMoe | kFastPrefillCapWmma | kFastPrefillQsaEightHeads;
+inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t components) noexcept {
+    return !(components & kFastPrefillMoeKQuantBF16) || (components & kFastPrefillMoeKQuant);
+}
 
 // Prefill/decode arithmetic pair. The prompt prefill may run a different (prefill) profile from
 // the decode/MTP windows; decode always runs `decode`. A pair is admitted when both profiles are
@@ -183,7 +197,7 @@ inline constexpr std::uint32_t kFastPrefillCapabilityRoute = kFastPrefillCapabil
 struct NumericalProfilePair {
     DecodeNumericalProfile prefill = DecodeNumericalProfile::exact_v5;
     DecodeNumericalProfile decode = DecodeNumericalProfile::exact_v5;
-    // Non-zero exactly when prefill is a fast prefill profile, apart from kFastPrefillMoeKQuant (any profile).
+    // Components of a fast prefill profile, or capability prompt components on the decode profile.
     std::uint32_t fast_components = 0;
     [[nodiscard]] constexpr bool split() const noexcept { return prefill != decode; }
     friend constexpr bool operator==(const NumericalProfilePair&, const NumericalProfilePair&) = default;
@@ -201,6 +215,8 @@ inline constexpr bool numerical_profile_pair_admitted(NumericalProfilePair pair)
         (!(pair.fast_components & kFastPrefillMoeBf16Code) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
         (!(pair.fast_components & kFastPrefillCapHcDownI8) || (pair.fast_components & kFastPrefillCapHc)) &&
         (!(pair.fast_components & kFastPrefillCapHcInjectNorm) || (pair.fast_components & kFastPrefillCapHc)) &&
+        (!(pair.fast_components & kFastPrefillMoeKQuantBF16) || (pair.fast_components & kFastPrefillMoeKQuant)) &&
+        (!(pair.fast_components & kFastPrefillCapTailMask32) || (pair.fast_components & kFastPrefillCapF16)) &&
         (!pair.split() || numerical_profile_dense_a8_sibling(pair.decode) == pair.prefill);
 }
 // Identity of a pair. A pure pair keeps the identity of its single profile, so records that
@@ -209,7 +225,8 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     const auto decode = numerical_profile_identity(pair.decode);
     const bool moe_kquant = (pair.fast_components & kFastPrefillMoeKQuant) != 0U;
     const std::uint32_t cap_f16 = pair.fast_components & kFastPrefillCapF16;
-    if (!pair.split() && !moe_kquant && !cap_f16) return decode;
+    const bool qsa_eight_heads = (pair.fast_components & kFastPrefillQsaEightHeads) != 0U;
+    if (!pair.split() && !moe_kquant && !cap_f16 && !qsa_eight_heads) return decode;
     std::uint64_t hash = 0xcbf29ce484222325ULL;
     for (const std::uint64_t word : {std::uint64_t{0x50524546494c4c31ULL} /* PREFILL1 */,
              numerical_profile_identity(pair.prefill), decode})
@@ -235,6 +252,11 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
             hash ^= (std::uint64_t{0x31304443454f4d50ULL} /* PMOECD01 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
+    if (qsa_eight_heads)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3130483841535150ULL} /* PQSA8H01 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
     // Its FP16 WMMA prompt families (capf16) too, per admitted family set; without them the identity is unchanged.
     if (cap_f16)
         for (const std::uint64_t word : {std::uint64_t{0x3136464650414350ULL} /* PCAPFF16 */, std::uint64_t{cap_f16}})
@@ -255,6 +277,23 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
     if (pair.fast_components & kFastPrefillCapHcDownI8)
         for (unsigned i = 0; i < 8; ++i) {
             hash ^= (std::uint64_t{0x3132334b38414348ULL} /* HCA8K321 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+    if (pair.fast_components & kFastPrefillMoeKQuantBF16)
+        for (const char c : std::string_view{"moe-kquant-bf16-v1"}) {
+            hash ^= static_cast<unsigned char>(c);
+            hash *= 0x100000001b3ULL;
+        }
+    // Older builds dropped INT8 when the paired inject/norm producer was active.
+    constexpr auto folded_i8 = kFastPrefillCapHcInjectNorm | kFastPrefillCapHcDownI8;
+    if ((pair.fast_components & folded_i8) == folded_i8)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3230304e38494348ULL} /* HCI8N002 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
+    if (pair.fast_components & kFastPrefillCapTailMask32)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3132334d4c494154ULL} /* TAILM321 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
     return hash;

@@ -69,6 +69,7 @@
 #include <vector>
 #include <span>
 #include <utility>
+#include "strix/qsa_shape.hpp"
 #include "strix/qwen_lever_capability.hpp"
 #include "strix/hc_split_geometry.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -439,19 +440,26 @@ struct Options {
     bool prompt_moe_wmma_request = false;
     bool prompt_moe_bf16_code_request = false;
     std::uint32_t prompt_moe_components = 0U;
+    bool prompt_moe_wmma_bf16_request = false;
     bool prompt_grouped_moe = false;
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
     // STRIX_QWEN_CAPABILITY_PROMPT_F16 (absent or 0 = off, 1 = on) and its
+    bool prompt_qsa_eight_heads_request = false;
+    bool prompt_qsa_eight_heads = false;
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
     // run the FP16 WMMA prompt arithmetic on explicit request in FAST or TURBO.
     std::optional<bool> capability_prompt_f16_request;
     bool capability_prompt_q8_bf16_request = false;
     bool capability_prompt_hc_down_i8_request = false;
     bool capability_prompt_hc_inject_norm_request = false;
+    // STRIX_PREFILL_TAIL_MASK32=1 (read once by parse_options): tail-mask32-v1, TURBO only, with the admitted dense FP16
+    // families; the incumbent exact-rows tail otherwise (the receipt names the decline).
+    bool capability_prompt_tail_mask32_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
+    bool prompt_moe_wmma_bf16 = false;
     bool capability_wave8_lm_head = false;
     bool capability_wave8_qsa_output = false;
     strix::DecodeNumericalProfile numerical_profile = strix::DecodeNumericalProfile::exact_v5;
@@ -483,6 +491,7 @@ struct Options {
     std::optional<std::uint64_t> model_retained_budget, model_setup_peak_budget;
     std::uint64_t coalesce_gap_bytes = 4096;
     bool planned_ple_io = false;
+    bool ple_paged = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
     bool fused_staged_hyper_mix = false;
@@ -1101,6 +1110,17 @@ inline void validate_numerical_profile_cli(const Options& options) {
         throw std::invalid_argument("dense A8 numerical profile excludes GDN islands");
 }
 
+// The resolved capability prompt MoE bits (K-quant envelope, BF16 code operands) plus the compact BF16 slot dots.
+inline std::uint32_t prompt_moe_components(const Options& options) noexcept {
+    return options.prompt_moe_components |
+        (options.prompt_moe_wmma && options.prompt_moe_wmma_bf16 ? strix::kFastPrefillMoeKQuantBF16 : 0U);
+}
+
+// prompt_moe_components plus the FP16 eight-head prefill attention bit.
+inline std::uint32_t capability_prompt_components(const Options& options) noexcept {
+    return prompt_moe_components(options) | (options.prompt_qsa_eight_heads ? strix::kFastPrefillQsaEightHeads : 0U);
+}
+
 // The resolved prefill/decode arithmetic pair. Without --prefill-numerical-profile the prefill
 // runs the decode profile, so every existing route keeps its single-profile behaviour.
 inline strix::NumericalProfilePair numerical_profile_pair(const Options& options) noexcept {
@@ -1108,7 +1128,7 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
     return {prefill, options.numerical_profile,
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
-        options.prompt_moe_components |
+        capability_prompt_components(options) |
         (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
@@ -1721,7 +1741,8 @@ inline void validate_known_prefill_options(const Options& options) {
         (!options.automatic_prefill && (!options.known_prefill_workspace_explicit || !options.known_prefill_metadata_explicit ||
         !options.known_prefill_uma_explicit || !options.known_prefill_headroom_explicit)) ||
         !options.known_prefill_workspace_budget || options.known_prefill_metadata_budget < 2U || !options.known_prefill_uma_budget)
-        throw std::invalid_argument("known prefill requires explicit T16..16384, window, all budgets/headroom and no small-row or lookup selector");
+        throw std::invalid_argument("known prefill requires explicit T" + strix::known_prefill_rows_range() +
+            ", window, all budgets/headroom and no small-row or lookup selector");
     if (options.known_prefix_output_policy == strix::KnownWindowOutputPolicy::state_only && options.generate_tokens)
         throw std::invalid_argument("tiled state-only prefill cannot generate without a terminal output frontier");
     // STRIX_QPF2K_SCHED bits 4/16 (merged / balanced blocks) are bitwise only where a dense row's form does not depend on its
@@ -2807,7 +2828,7 @@ inline Options parse_options(
             "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] "
-            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..16384 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
+            "[--gpu-greedy-token] [--logprob-token ID ...] [--offline-tuning-cache FILE [--offline-compile-provenance FILE]] [--gdn-recurrent-layout baseline|stride32|stride33|transposed] [--gdn-recurrent-storage key-value|value-key] [--kv native|bf16|int8 (= legacy --attention-kv-storage bf16|kv-int8-tok-v1)] [--known-prefix-window --known-prefix-rows 2|4|8 --known-prefix-expert-union] [--known-window-router-rows] [--known-prefix-prefill-rows 16..32768 --known-prefix-workspace-budget-bytes N --known-prefix-host-metadata-budget-bytes N --known-prefix-uma-budget-bytes N --known-prefix-host-headroom-bytes N] [--prompt-lookup [--prompt-lookup-depth 0|1|2 | --prompt-lookup-adaptive] [--prompt-lookup-snapshot occupied-kv-v1 --prompt-lookup-snapshot-bytes N]] [--serve-prefix-u32le FILE ... --serve-concurrency 1|2|4 [--serve-tensor-cohort-rows 2|4 | --serve-prefill-rows 2|4|8|16..2048 --serve-prefill-workspace-budget-bytes N --serve-prefill-host-metadata-budget-bytes N] --serve-memory-budget-bytes N --serve-request-budget-bytes N --serve-headroom-bytes N] [--gdn-islands] [--qsa-hierarchical-selection] [--qsa-gqa-heads-per-block 1|2|4] [--prepared-eager] [--moe-shared-overlap [--moe-token-cost-policy]] [--moe-overlap-arena-budget-bytes N] [--batched-moe-activation] [--validation-final-state DIR] [--validation-final-state-max-bytes N] [--reference FILE] [--max-logit-error X] "
             "[--context N [--unqualified-context]] [--residency register|copy] [--coalesce-gap BYTES] [--model-copy-tier none|normalization|hot_nonexpert|experts --model-copy-payload-bytes N --model-retained-budget N --model-setup-peak-budget N] "
             "[--planned-ple-io] [--ple-cpu-helper-threads 1..8] [--ple-cache-rows N --ple-cache-budget-bytes N] [--ple-max-rows-per-io N] [--ple-max-inflight-ios N] "
             "[--generate N] [--eos-token TOKEN_ID] [--prefix-cache-roundtrip] "
@@ -4512,16 +4533,6 @@ inline Options parse_options(
     options.product_profile_inputs.regimes = strix::qwen::profile::fast_regimes;
     options.profile_device_class = std::string(device_class);
     options.profile_device_product = std::string(device_product);
-    const bool evaluate_mtp_policy = options.mtp.enabled && options.mtp.draft_chain && options.mtp.window_prefix &&
-        !options.mtp.metadata_only && !options.mtp.draft_exact && !options.baseline && !options.session_mtp_fixed &&
-        options.rotary.mode() == RotaryMode::native && strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
-    const bool known_solo = options.mtp.cohort.empty() && (!options.http_serve || options.http_batch == 0U);
-    options.mtp.decode_policy = spec::flash_mtp_decode_policy(device_class, known_solo ? 1U : 2U,
-        !mtp_sampling(options.mtp), evaluate_mtp_policy);
-    options.mtp.shared_decode_policy = spec::flash_mtp_decode_policy(device_class, 2U,
-        !mtp_sampling(options.mtp), evaluate_mtp_policy);
-    if (!strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true)) options.mtp.decode_policy.confidence_cut.reset();
-    if (!strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true)) options.mtp.decode_policy.proposal_vocabulary_rows = 0U;
     const auto promotion_tier = options.product_profile_requested.value_or(strix::qwen::profile::kImplicit);
     options.promotion = strix::profile::promotion_scope(
         !device_product.empty() && qwen_promotion_key_wanted(promotion_tier), std::string(device_product),
@@ -4568,6 +4579,8 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
     options.prompt_moe_bf16_code_request =
         strix::envcfg::flag("STRIX_PREFILL_MOE_BF16_CODE", false, strix::EnvFlagMatch::exact);
+    options.prompt_qsa_eight_heads_request =
+        strix::envcfg::flag("STRIX_PREFILL_QSA_EIGHT_HEADS", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     options.capability_prompt_q8_bf16_request =
@@ -4576,9 +4589,46 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_PREFILL_HC_DOWN_I8", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_hc_inject_norm_request =
         strix::envcfg::flag("STRIX_PREFILL_HC_INJECT_NORM", false, strix::EnvFlagMatch::exact);
+    // STRIX_PREFILL_MOE_KQUANT_BF16 names the same compact BF16 slot dots (one lever, two spellings).
+    options.prompt_moe_wmma_bf16_request =
+        strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA_BF16", false, strix::EnvFlagMatch::exact) ||
+        strix::envcfg::flag("STRIX_PREFILL_MOE_KQUANT_BF16", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_tail_mask32_request =
+        strix::envcfg::flag("STRIX_PREFILL_TAIL_MASK32", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
+}
+
+// Both generation entry points bind the TOML for the admitted target contract.
+inline void resolve_mtp_decode_policies(Options& o, const ModelContract& model) {
+    auto& m = o.mtp;
+    m.decode_policy = {};
+    m.shared_decode_policy = {};
+    if (!m.enabled || !m.draft_chain || !m.window_prefix || m.metadata_only || m.draft_exact ||
+        o.baseline || o.session_mtp_fixed || o.rotary.mode() != RotaryMode::native || mtp_sampling(m))
+        return;
+
+    const auto tier = o.product_profile_requested;
+    const bool candidate = (tier == qwen::profile::Name::fast || tier == qwen::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_MTP_DECODE_POLICY", false);
+    // Keep the old explicit opt-in as an alias, now resolving the loaded model's rows.
+    const bool legacy = strix::envcfg::flag("STRIX_MTP_FLASH_POLICY", false);
+    if (!candidate && !legacy) return;
+
+    const auto declaration = spec::mtp_decode_declaration(model.name);
+    m.shared_decode_policy = spec::mtp_decode_policy(declaration, o.profile_device_class, 2U, true, true);
+    const bool solo = m.cohort.empty() && (!o.http_serve || o.http_batch == 0U);
+    m.decode_policy = solo ? spec::mtp_decode_policy(declaration, o.profile_device_class, 1U, true, true)
+                           : m.shared_decode_policy;
+    const bool confidence = strix::envcfg::flag("STRIX_MTP_DECODE_CONFIDENCE", true) &&
+        (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_CONFIDENCE", true));
+    const bool vocabulary = strix::envcfg::flag("STRIX_MTP_DECODE_VOCAB", true) &&
+        (!legacy || strix::envcfg::flag("STRIX_MTP_FLASH_VOCAB", true));
+    for (auto* policy : {&m.decode_policy, &m.shared_decode_policy}) {
+        if (!confidence) policy->confidence_cut.reset();
+        if (!vocabulary) policy->proposal_vocabulary_rows = 0U;
+    }
 }
 
 inline constexpr std::string_view validated_model_content_identity =
@@ -4681,6 +4731,12 @@ inline OptimizationProfileResolution resolve_capability_profile(
             strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
         options.prompt_moe_components = qwen_lever::prompt_moe_components(options.prompt_moe_wmma,
             options.prompt_moe_bf16_code_request && !prefill_master_off && !h32, tier);   // BF16 codes: K-quant only
+        options.prompt_moe_wmma_bf16 = options.prompt_moe_wmma && options.prompt_moe_wmma_bf16_request &&
+            !prefill_master_off && !h32;
+        options.prompt_qsa_eight_heads = options.prompt_qsa_eight_heads_request && options.prompt_rows_admitted &&
+            (tier == qwen_lever::Tier::fast || tier == qwen_lever::Tier::turbo) && !prefill_master_off &&
+            options.attention_kv_storage == AttentionKvStorage::bf16 &&
+            qsa_shape::prefill_eight_heads(model.attention_heads, model.kv_heads, model.head_dim);
         result.prompt_capability_receipt = qwen_lever::prompt_receipt(true, prompt, options.prompt_grouped_moe);
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ?
@@ -4690,15 +4746,22 @@ inline OptimizationProfileResolution resolve_capability_profile(
             result.prompt_capability_receipt += (options.prompt_moe_components & strix::kFastPrefillMoeBf16Code)
                 ? " moe_operand=moe-kquant-bf16-code-v1" : " moe_operand=declined";
         // FP16 WMMA prompt arithmetic of dense and HC families is explicit on this route.
+        if (options.prompt_qsa_eight_heads_request)
+            result.prompt_capability_receipt += options.prompt_qsa_eight_heads ?
+                " qsa_eight_heads=fp16-v1-candidate" : " qsa_eight_heads=declined";
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         const bool q8_bf16 = !prefill_master_off && options.capability_prompt_q8_bf16_request &&
             qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
-        if (!prefill_master_off && options.prompt_rows_admitted &&
-            (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16)) {
+        const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16;
+        const bool hc_f16 = (options.capability_prompt_hc_down_i8_request || options.capability_prompt_hc_inject_norm_request) &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
+        if (!prefill_master_off && options.prompt_rows_admitted && (all_f16 || hc_f16)) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
-            options.capability_prompt_f16 = f16.families;
-            options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+            options.capability_prompt_f16 = all_f16 ? f16.families : (f16.families & strix::kFastPrefillCapHc);
+            if (all_f16) options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+            else options.capability_prompt_f16_receipt = (options.capability_prompt_f16 != 0U)
+                ? "prompt_f16=hc-only" : "prompt_f16=declined-hc-family";
         } else if (options.capability_prompt_f16_request == false) {
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
         } else if (options.capability_prompt_f16_request == true) {
@@ -4713,9 +4776,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.capability_prompt_f16_receipt += "q8_operand=declined";
         }
         if (options.capability_prompt_hc_down_i8_request) {
-            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) &&
-                !options.prefill_exact_fp16 &&
-                !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) != 0U;
             if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapHcDownI8;
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += admitted ? "hc_down=hc-down-q8-a8-k32-v1:launcher-gated" :
@@ -4727,9 +4788,27 @@ inline OptimizationProfileResolution resolve_capability_profile(
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += enabled ? "hc_inject_norm=launcher-gated:hc-inject-norm-v1" :
                 prefill_master_off ? "hc_inject_norm=declined:master-off" : "hc_inject_norm=declined:requires-capability-hc";
+            if (enabled && (options.capability_prompt_f16 & strix::kFastPrefillCapHcDownI8))
+                options.capability_prompt_f16_receipt += " hc_fold_down=launcher-gated:hc-fold-a8-k32-v2";
+        }
+        // tail-mask32-v1: TURBO explicit opt-in over the admitted dense families (GDN / shared expert bind the tail).
+        if (options.capability_prompt_tail_mask32_request) {
+            constexpr std::uint32_t tail_families = strix::kFastPrefillCapGdn | strix::kFastPrefillCapShared;
+            const bool master = options.prefill_exact_fp16 ||
+                strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool admitted = tier == qwen_lever::Tier::turbo && !master && (options.capability_prompt_f16 & tail_families) != 0U;
+            if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapTailMask32;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += admitted ? "prompt_tail=tail-mask32-v1" :
+                tier != qwen_lever::Tier::turbo ? "prompt_tail=declined-tier" :
+                master ? "prompt_tail=declined-master" : "prompt_tail=declined-no-f16";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;
+        if (options.prompt_moe_wmma_bf16_request)
+            result.prompt_capability_receipt += options.prompt_moe_wmma_bf16 ?
+                " moe_wmma_rawdots=bf16-unqualified" : prefill_master_off ? " moe_wmma_rawdots=declined-exact-prefill" :
+                " moe_wmma_rawdots=declined-no-wmma";
     }
     result.automatic_applied = true;
     const std::string base = fast ? "capability-fast-a8-v1" : "capability-exact-v1";

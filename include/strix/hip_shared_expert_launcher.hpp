@@ -32,6 +32,9 @@ struct HipSharedExpertLauncherConfig {
     // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
     bool capability_prompt_f16 = false;
     bool prefill_q8_bf16 = false;
+    // tail-mask32-v1 (TURBO, explicit STRIX_PREFILL_TAIL_MASK32=1, with dense_f16_prefill): a prompt tail of 8..24 rows
+    // runs one masked 32-row FP16 WMMA launch instead of exact rows (strix/prompt_tail_plan.hpp).
+    bool prefill_tail_mask32 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
 };

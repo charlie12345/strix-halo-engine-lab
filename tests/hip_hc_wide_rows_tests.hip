@@ -369,7 +369,7 @@ void compare_half(std::uint32_t rows, bool bf16, unsigned flavor, hipStream_t st
 // STRIX_QPF2K_HC folded inject (+ combine) + norm against the window kernel (tile by tile), every written byte: streams
 // (in place and separate), normalized rows, combined rows; BF16 inputs with edge values (zeros, denormals, large, ties).
 void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsigned flavor, hipStream_t stream,
-    const strix::HipHyperMixLauncherConfig& geometry = config(true)) {
+    const strix::HipHyperMixLauncherConfig& geometry = config(true), bool down_i8 = false) {
     const auto hidden_size = geometry.hidden_size, streams = geometry.hc_count;
     const auto width = hidden_size * streams;
     std::mt19937 rng(777U + rows + (combine ? 1U : 0U) + (in_place ? 2U : 0U) + flavor * 5U);
@@ -418,6 +418,8 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
     }
     Buffer bh(hyper.size() * 2U), bs(hyper.size() * 2U), bd(hidden.size() * 2U), br(routed.size() * 2U), bg(gates.size() * 4U),
         bc(hidden.size() * 2U), bn(static_cast<std::size_t>(rows) * ns), bw(norm.size() * 4U);
+    const auto code_bytes = static_cast<std::size_t>(rows) * width;
+    Buffer codes(down_i8 ? code_bytes : 1U), deltas(down_i8 ? code_bytes / 32U * sizeof(float) : 1U);
     bg.upload(gates);
     bw.upload(norm);
     const auto run = [&](bool reference) {
@@ -427,6 +429,11 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
         check(hipMemset(bs.p, 0xa5, bs.n), "poison");
         check(hipMemset(bc.p, 0xa5, bc.n), "poison");
         check(hipMemset(bn.p, 0xa5, bn.n), "poison");
+        if (down_i8) {
+            const int poison = reference ? 0xa5 : 0x5a;
+            check(hipMemset(codes.p, poison, codes.n), "poison HC codes");
+            check(hipMemset(deltas.p, poison, deltas.n), "poison HC scales");
+        }
         // The test stream is non-blocking: it does not wait for null-stream memsets, so drain them first.
         check(hipDeviceSynchronize(), "poison drain");
         strix::testing::Qpf2kInjectNormTestViews v;
@@ -439,6 +446,10 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
         v.normalized = static_cast<float*>(bn.p); v.normalized_stride = ns;
         v.norm = static_cast<const float*>(bw.p);
         v.rows = rows;
+        if (down_i8) {
+            v.down_codes = static_cast<std::int8_t*>(codes.p);
+            v.down_deltas = static_cast<float*>(deltas.p);
+        }
         if (reference) {
             // The production prefill kernels in launch order: combine, inject, HC norm.
             const void* hidden_in = bd.p;
@@ -453,6 +464,8 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
         check(hipStreamSynchronize(stream), "inject norm");
         auto out = bh.download();
         for (const auto& b : {bs.download(), bd.download(), bc.download(), bn.download()}) out.insert(out.end(), b.begin(), b.end());
+        if (down_i8)
+            for (const auto& b : {codes.download(), deltas.download()}) out.insert(out.end(), b.begin(), b.end());
         return out;
     };
     const auto expected = run(true), actual = run(false);
@@ -460,7 +473,7 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
     for (std::size_t i = 0; i < expected.size(); ++i)
         if (expected[i] != actual[i]) { if (!differ) first = i; ++differ; }
     std::cout << "inject norm rows " << rows << (combine ? " combine" : "") << (in_place ? " in place" : "") << " flavor " << flavor << ": "
-              << expected.size() << " bytes, differ " << differ << '\n';
+              << expected.size() << " bytes" << (down_i8 ? " including INT8 operands" : "") << ", differ " << differ << '\n';
     if (differ) throw std::runtime_error("qpf2k inject norm differs from the window kernel at byte " + std::to_string(first));
 }
 
@@ -1311,6 +1324,9 @@ int main(int argc, char** argv) try {
                     for (unsigned flavor = 0; flavor < 5U; ++flavor)
                         compare_inject_norm(rows, combine, in_place, flavor, stream, qwen4);
         compare_inject_norm(8192U, true, true, 2U, stream, qwen4);
+        compare_inject_norm(16U, false, false, 1U, stream, qwen4, true);
+        compare_inject_norm(24U, true, true, 3U, stream, qwen4, true);
+        compare_inject_norm(264U, true, false, 2U, stream, qwen4, true);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }

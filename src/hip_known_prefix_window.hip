@@ -1223,6 +1223,7 @@ struct HipKnownPrefixWindow::Impl {
         // prefill owner only (a decode/verify window keeps its decode arithmetic).
         shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
         shared_config.prefill_q8_bf16 = shared_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
+        shared_config.prefill_tail_mask32 = shared_config.capability_prompt_f16 && capability_f16(kFastPrefillCapTailMask32);
         shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1238,6 +1239,7 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
         gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
         gdn_config.prefill_q8_bf16 = gdn_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
+        gdn_config.prefill_tail_mask32 = gdn_config.capability_prompt_f16 && capability_f16(kFastPrefillCapTailMask32);
         gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1443,6 +1445,8 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
             qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
+        qsa_config.qsa_prefill_eight_heads=(config.fast_prefill_components & kFastPrefillQsaEightHeads) != 0U &&
+            model.attention_kv_storage == AttentionKvStorage::bf16;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
@@ -1525,13 +1529,15 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
         routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
+        routed_config.prompt_kquant_wmma_bf16=(config.fast_prefill_components & kFastPrefillMoeKQuantBF16) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         if(strix::q4k_a8_runtime_enabled() && routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
            moe_q4k_a8::kquant_f16_geometry_supported({routed_config.hidden_size,routed_config.intermediate_size,
                routed_config.expert_count,routed_config.top_k}))
             guard.run([&] { moe_q4k_a8::known_rows::reserve_kquant_prompt(prefill->logical_rows,routed_config.hidden_size,
-                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k); });
+                routed_config.intermediate_size,routed_config.expert_count,routed_config.top_k,
+                routed_config.prompt_kquant_wmma_bf16); });
 #endif
         routed_config.prefill_moe_route_prune=prefill_route_prune_active();
         routed_config.q4k_a8_stats=config.q4k_a8_stats;

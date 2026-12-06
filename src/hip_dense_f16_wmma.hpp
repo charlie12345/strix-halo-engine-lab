@@ -120,7 +120,6 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
     __shared__ __align__(16) _Float16 as[BM * Pitch];
     __shared__ __align__(16) _Float16 bs[BN * Pitch];
     constexpr bool scaled = Form == OperandForm::Bf16CodeScaleK32;
-    static_assert(!scaled || (Tune & 1U) == 0U);
     __shared__ float scales[scaled ? BN * 2U : 1U];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, wr = wave / WC, wc = wave % WC;
     const std::uint32_t width = site.width, outputs = site.outputs, stages = width / 64U;
@@ -193,6 +192,7 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
         __syncthreads();
         if (stage + 1U < stages) load(stage + 1U);
         if constexpr (scaled) {
+            const unsigned key = (Tune & 1U) ? (lane % 8U) * 8U : 0U;
 #pragma unroll
             for (unsigned block = 0; block < 2U; ++block) {
 #pragma unroll
@@ -201,13 +201,13 @@ __device__ __forceinline__ void project_rows_dense_wmma(const Site& site, const 
                     const float scale = scales[block * BN + col];
                     const unsigned k = 32U * block;
                     const auto* b = bs + col * Pitch;
-                    const auto b0 = dense_f16_pair(b, k, k + 8U);
-                    const auto b1 = dense_f16_pair(b, k + 16U, k + 24U);
+                    const auto b0 = dense_f16_pair(b, k ^ key, (k + 8U) ^ key);
+                    const auto b1 = dense_f16_pair(b, (k + 16U) ^ key, (k + 24U) ^ key);
 #pragma unroll
                     for (unsigned t = 0; t < TM; ++t) {
                         const auto* a = as + (wr * WM + 16U * t + lane % 16U) * Pitch;
-                        auto partial = q8_wmma::dot<Form>(dense_f16_pair(a, k, k + 8U), b0, {});
-                        partial = q8_wmma::dot<Form>(dense_f16_pair(a, k + 16U, k + 24U), b1, partial);
+                        auto partial = q8_wmma::dot<Form>(dense_f16_pair(a, k ^ key, (k + 8U) ^ key), b0, {});
+                        partial = q8_wmma::dot<Form>(dense_f16_pair(a, (k + 16U) ^ key, (k + 24U) ^ key), b1, partial);
                         acc[t][u] = q8_wmma::scale_k32(scale, partial, acc[t][u]);
                     }
                 }
@@ -250,7 +250,7 @@ __global__ __launch_bounds__(256) void project_rows_dense_f16_wmma_kernel(Site s
 
 template <class Site, unsigned BM>
 __global__ __launch_bounds__(256) void project_rows_dense_q8_bf16_kernel(Site site, const _Float16* __restrict__ a16) {
-    project_rows_dense_wmma<Site, BM, 64U, BM / 2U, 16U, 0U, OperandForm::Bf16CodeScaleK32>(site, a16);
+    project_rows_dense_wmma<Site, BM, 64U, BM / 2U, 16U, 1U, OperandForm::Bf16CodeScaleK32>(site, a16);
 }
 
 // Tune bit 2 (value 4..7): the same tile, operands and K order as project_rows_dense_f16_wmma_kernel, pipelined:
@@ -527,6 +527,17 @@ template <class Site> void launch_dense_f16_gsq(const Site& site, hipStream_t st
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_rows_dense_f16_gsq_kernel<Site, BM>), dim3(blocks), dim3(256U), 0, stream, site, a16);
 }
 
+// Masked prompt tail (prompt_tail::Policy::masked32, tail-mask32-v1): a launch of 8, 16 or 24 rows runs launch_dense_f16
+// on the nominal 32-row layout (GSQ-RCO typed segments: launch_dense_f16_gsq on that layout). PaddedRows is the row
+// mask: rows Site::rows..31 read the last valid row again and are never stored, so each stored row keeps its own dot
+// products. The overflow counter also counts those re-read rows (diagnostic only).
+template <class Site> void launch_dense_f16_masked_tail(const Site& site, hipStream_t stream, bool any_order, OperandForm form) {
+    static_assert(prompt_tail::masked_rows(Site::rows));
+    PaddedRows<Site, prompt_tail::kNominalRows> padded{};
+    static_cast<Site&>(padded) = site;
+    if (gsq_segments(site.segments)) launch_dense_f16_gsq(padded, stream);
+    else launch_dense_f16(padded, stream, any_order, form);
+}
 // Prompt launch of a dense site: with f16 (fast-prefill-f16wmma-v1 prefill launchers) 32..256-row launches
 // run launch_dense_f16; otherwise (and for other row counts) the dense A8 form over 64 rows and
 // launch(site, a8) up to 64 rows, as the prefill sites did before.
@@ -551,4 +562,17 @@ template <class Site> void launch_prefill(const Site& site, bool a8, bool f16, h
         if (f16) { launch_dense_f16(site, stream, any_order, form); return; }
     if constexpr (Site::rows > 64U) launch_dense_a8(site, stream, any_order);
     else launch(site, a8, stream, any_order);
+}
+
+// Prompt launch under a tail policy (the launchers that walk prompt_tail::next): with f16 and Policy::masked32, an 8-,
+// 16- or 24-row launch runs launch_dense_f16_masked_tail; everything else is launch_prefill, unchanged. 24-row launches
+// exist only as masked tails, so their exact-rows forms are never instantiated.
+template <class Site> void launch_prefill_tail(const Site& site, bool a8, bool f16, hipStream_t stream, bool any_order, bool g64,
+    OperandForm form, prompt_tail::Policy tail) {
+    if constexpr (prompt_tail::masked_rows(Site::rows)) {
+        if (f16 && tail == prompt_tail::Policy::masked32) { launch_dense_f16_masked_tail(site, stream, any_order, form); return; }
+        if constexpr (prompt_tail::masked_only_rows(Site::rows))
+            throw std::invalid_argument("q8_rows: a 24-row prompt launch runs only as a masked FP16 WMMA tail");
+        else launch_prefill(site, a8, f16, stream, any_order, g64, form);
+    } else launch_prefill(site, a8, f16, stream, any_order, g64, form);
 }

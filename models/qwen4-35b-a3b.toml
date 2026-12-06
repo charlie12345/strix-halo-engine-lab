@@ -118,6 +118,20 @@ kind = "model"
 arms = ["mtp", "lookup"]
 weights = "q8_0"
 
+# Greedy gfx115x candidates for explicit FAST/TURBO evaluation.
+[drafter.decode.solo]
+device = "gfx115?"
+confidence_cut = 0.8
+proposal_vocabulary_rows = 32768
+group_by_depth = false
+require_width_identity = true
+
+[drafter.decode.shared]
+device = "gfx115?"
+proposal_vocabulary_rows = 32768
+group_by_depth = true
+require_width_identity = true
+
 # No qualified row binds this contract: every preset resolves the native (EXACT-equivalent) column until gate v2.
 [presets]
 default = "exact"
@@ -139,7 +153,7 @@ levers = "fast"
 # model_pack. UD+5 (qwen4-35b-a3b-udplus-q5ple.gguf, qwen4-udplus-q5ple-v1) stays an explicit TURBO-class file.
 # docs/optimizations.json has both entries.
 [presets.turbo]
-levers = "fast"
+levers = "turbo"
 
 [presets.turbo.hip]
 model_file = "qwen4fix4-g5.gguf"

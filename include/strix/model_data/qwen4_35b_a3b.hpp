@@ -29,6 +29,21 @@ inline constexpr std::int64_t vocab = 248320;
 } // namespace dims
 namespace drafter {
 inline constexpr std::string_view arms[] = {"mtp", "lookup"};
+namespace decode {
+namespace shared {
+inline constexpr std::string_view device = "gfx115?";
+inline constexpr bool group_by_depth = true;
+inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
+inline constexpr bool require_width_identity = true;
+} // namespace shared
+namespace solo {
+inline constexpr double confidence_cut = 0x1.999999999999ap-1 /* 0.8 */;
+inline constexpr std::string_view device = "gfx115?";
+inline constexpr bool group_by_depth = false;
+inline constexpr std::int64_t proposal_vocabulary_rows = 32768;
+inline constexpr bool require_width_identity = true;
+} // namespace solo
+} // namespace decode
 inline constexpr std::string_view kind = "model";
 inline constexpr std::string_view weights = "q8_0";
 } // namespace drafter
@@ -163,7 +178,7 @@ namespace hip {
 inline constexpr std::string_view model_file = "qwen4fix4-g5.gguf";
 inline constexpr std::string_view model_pack = "qwen4-udplus-g5-q5ple-v1";
 } // namespace hip
-inline constexpr std::string_view levers = "fast";
+inline constexpr std::string_view levers = "turbo";
 } // namespace turbo
 } // namespace presets
 namespace rope {

@@ -192,6 +192,35 @@ Startup prints `ple-projection-pack: <label> q8_0 pairs N (candidate)` (on HIP
 after the `weight-pack:` census line). The CUDA `--print-effective-config`
 reports `ple_projection_pack` with the label, the pair count and any refusal.
 
+Qwen4-35B-A3B has an explicit HIP candidate, `qwen4-turbo-mixpack-v1`.
+Convert it from the local BF16 release with the existing Qwen4 converter.
+
+```sh
+python3 tools/qwen4/convert.py "$BF16_DIR" qwen4-mixpack.gguf --pack mixpack \
+  --mtp-out qwen4-mixpack-mtp.gguf --receipt qwen4-mixpack.json --plan-only
+python3 tools/qwen4/convert.py "$BF16_DIR" qwen4-mixpack.gguf --pack mixpack \
+  --mtp-out qwen4-mixpack-mtp.gguf --receipt qwen4-mixpack.json --jobs 6
+```
+
+The target stores Q4_K routed gate, up and down experts, Q6_K hyper-connection
+and full-attention projections, and Q8_0 GDN, shared experts, embedding and head.
+PLE uses a Q5_1 table and BF16 projections. The indexer projections stay BF16
+and router weights, norms, convolution and recurrence gains stay F32. The MTP
+sidecar follows the existing Q8_0 contract and shares the target embedding and
+head. The receipt gives the payload size by type and the written file digests.
+With `--reuse`, supply a local pack from the same BF16 release and quantizer
+to copy tensors whose name, type and shape already match the recipe.
+
+Select the candidate by passing its GGUF as the model path to the HIP binary.
+The loader checks the declared pack against the tensor inventory and reports
+the identity in its startup receipt and effective configuration. The Q6_K HC
+and attention projections use generic dispatch where Q8_0-only kernels decline
+them. Native parity, workload measurements and gate v2 TURBO are pending.
+
+UD+5 (`qwen4-udplus-q5ple-v1`, gate/up Q4_K in blocks 0-23) is still admitted when
+it is loaded explicitly, under its own label. It is unqualified (gate v2 TURBO fails
+1 of 52 windows). See `docs/optimizations.json` for both entries.
+
 ## Adding or changing a family
 
 1. **Contract and admission.** Define geometry, tensor manifest and validation

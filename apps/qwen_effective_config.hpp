@@ -3,6 +3,8 @@
 #include <strix/weight/family.hpp>
 
 #include "strix/ple_table.hpp"
+#include "strix/gsq_a8_groups.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -35,7 +37,10 @@
 #endif
 #include "strix/session_state_layout.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/prefill_piece_plan.hpp"
 #include <fstream>
+#include <iterator>
+#include <set>
 
 namespace strix::decode_cli {
 using Environment = std::map<std::string, std::string>;
@@ -187,7 +192,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT",
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -360,7 +365,7 @@ inline PrefillNativePools prefill_native_pools(const Options& o, const ModelCont
     charge("native_dense_operands", mul(t, 2U * (10240U + 64U) * 2U));
     std::uint64_t ple_rows = o.known_prefix_prefill_rows;
     for (const auto rows : o.known_prefix_tail_rows) ple_rows = add(ple_rows, rows);
-    charge("native_ple_staging", mul(ple_rows, 2U * PleHashContract::maximum_heads * 512U), false, true);
+    charge("native_ple_staging", mul(ple_rows, 2U * ple_window_staging_stride(m, o.ple_paged)), false, true);
     charge("native_ple_hashes", mul(ple_rows, sizeof(PleHashResult)), false);
     charge("native_ple_projections_gates", mul(ple_rows, add(mul(m.hidden_size, m.hc_count + 1U), m.hc_count) * 4U));
     const auto conv = mul(mul(mul(m.hidden_size, m.hc_count), m.ple_conv_kernel_size - 1U), m.ngram_size * m.bytes_bf16);
@@ -386,7 +391,7 @@ inline PrefillNativePools prefill_native_pools(const Options& o, const ModelCont
 // admits allocations against the actual credit, including zero on setup failure.
 inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& options, const ModelContract& model,
     const ModelManifest& manifest, const Environment& environment, std::optional<std::uint64_t> page) {
-    if (!page || !*page) return {};
+    if (options.ple_paged || !page || !*page) return {};
     const auto mode = environment.find("STRIX_PLE_RECLAIMABLE");
     if (mode != environment.end() && mode->second != "auto" && mode->second != "1") return {};
     const auto copy = environment.find("STRIX_MODEL_COPY_ALL");
@@ -861,13 +866,47 @@ struct PromptRouteShape {
 };
 struct PromptRoute {
     std::uint32_t primary_rows = 0;
+    std::vector<std::uint32_t> faster_calls;
     std::optional<OptionSource> t16k_policy_source;
     std::string t16k_declined;          // why T16384 is not the primary tile; empty when it is
     std::string arithmetic_fallback;    // why the automatic FP16 prefill arithmetic is not selected
 };
 inline constexpr std::array<std::uint32_t, 7> prompt_route_ladder{8192U,4096U,2048U,1024U,256U,64U,16U};
+inline constexpr std::array<std::uint32_t, 6> prompt_call_sweep{1024U, 2048U, 4096U, 8192U, 16384U, known_prefill_max_rows};
+inline std::vector<prefill::MeasuredCallCost> parse_prompt_call_costs(std::string_view contents) {
+    const auto table = serve::parse_json(contents);
+    std::vector<prefill::MeasuredCallCost> costs;
+    std::set<std::pair<std::int64_t, std::int64_t>> seen;
+    const auto field = [](const serve::Json& row, const char* name) {
+        const auto* value = row.find(name);
+        if (!value) throw std::invalid_argument(std::string("missing prefill call cost field: ") + name);
+        return value->as_int();
+    };
+    for (const auto& row : table.as_array()) {
+        const auto prompt = field(row, "prompt_rows");
+        const auto call = field(row, "call_rows");
+        const auto cost = field(row, "prefill_us");
+        if (std::find(prompt_call_sweep.begin(), prompt_call_sweep.end(), call) == prompt_call_sweep.end() ||
+            prompt < call || cost <= 0 || !seen.emplace(prompt, call).second)
+            throw std::invalid_argument("invalid or duplicate prefill call cost (prompt_rows, call_rows, prefill_us)");
+        costs.push_back({static_cast<std::uint64_t>(prompt), static_cast<std::uint32_t>(call), static_cast<std::uint64_t>(cost)});
+    }
+    return costs;
+}
+inline std::vector<prefill::MeasuredCallCost> load_prompt_call_costs(const Environment& requested, bool allowed) {
+    const auto path = requested.find("STRIX_QPF2K_CALL_COSTS");
+    if (!allowed || path == requested.end() || requested.contains("STRIX_QPF2K_T16K")) return {};
+    std::ifstream input(path->second, std::ios::binary);
+    if (!input) throw std::invalid_argument("cannot open STRIX_QPF2K_CALL_COSTS");
+    const std::string contents{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    try { return parse_prompt_call_costs(contents); }
+    catch (const std::exception& error) {
+        throw std::invalid_argument(std::string("STRIX_QPF2K_CALL_COSTS: ") + error.what());
+    }
+}
 inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& requested,
-    const PrefillCapabilities& capabilities, const PromptRouteShape& shape) {
+    const PrefillCapabilities& capabilities, const PromptRouteShape& shape,
+    std::span<const prefill::MeasuredCallCost> call_costs = {}) {
     PromptRoute route;
     candidate.automatic_prefill = true;
     candidate.known_prefix_window = true;
@@ -891,6 +930,7 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     } else route.t16k_declined = requested.contains("STRIX_QPF2K_T16K") ? "STRIX_QPF2K_T16K-disabled" :
         "largest-request-below-threshold-" + std::to_string(t16k_prompt_threshold);
     route.primary_rows = candidate.known_prefix_prefill_rows;
+    route.faster_calls = prefill::faster_measured_calls(call_costs, shape.prompt_rows, route.primary_rows);
     apply_measured_prompt_organization(candidate);
     if (candidate.lever_capability_applied) {
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
@@ -900,7 +940,9 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
         // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
         // launcher's run-time gate).
-        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U;
+        // The FP16 eight-head prefill attention (prompt_qsa_eight_heads) is prompt arithmetic too.
+        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U ||
+            candidate.prompt_qsa_eight_heads;
         route.arithmetic_fallback = f16 ? std::string() : std::string("capability-exact-prompt");
         return route;
     }
@@ -964,16 +1006,24 @@ inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::ui
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view verified_content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
+    const auto paged = request.environment.find(ple_paged_switch);
+    const bool page_ple = paged != request.environment.end() && ple_paged_from(paged->second.c_str());
+    if (page_ple && (request.options.execution.mode != DecodeExecutionMode::eager ||
+        request.options.planned_ple_io || request.options.rotary.mode() == RotaryMode::yarn ||
+        env_is(request.environment, "STRIX_PLE_RECLAIMABLE", "1")))
+        throw std::invalid_argument("STRIX_PLE_PAGED requires native eager PLE without planned I/O or explicit reclaim");
     if (request.options.rotary.mode() == RotaryMode::yarn && !request.options.baseline &&
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request, model.hidden_size);
+    result.options.ple_paged = page_ple;
+    if (paged != request.environment.end()) result.sources[ple_paged_switch] = OptionSource::explicit_value;
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     const auto exact_environment = [&](const char* name) -> const char* {
         const auto it = request.environment.find(name);
         return it == request.environment.end() ? nullptr : it->second.c_str();
     };
-    result.options.ple_rolling_explicit_opt_in = env_is(request.environment,"STRIX_PLE_ROLLING","1") &&
+    result.options.ple_rolling_explicit_opt_in = !page_ple && env_is(request.environment,"STRIX_PLE_ROLLING","1") &&
         ple_mtp_lease_inactive_reason(exact_environment).empty() &&
         !env_is(request.environment,"STRIX_PLE_RECLAIMABLE","0");
     const bool wide_switch = strix::envcfg::parse_flag(exact_environment("STRIX_MTP_SERVE_WIDE"), true);
@@ -1045,7 +1095,8 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             if (const auto group = result.environment.find("STRIX_PROMPT_BATCH_ROWS"); group != result.environment.end()) {
                 const auto rows = std::strtoull(group->second.c_str(), nullptr, 10);
                 if (rows > known_prefill_max_rows || (rows && rows % 8U))
-                    throw std::invalid_argument("STRIX_PROMPT_BATCH_ROWS must be a multiple of 8 up to 16384");
+                    throw std::invalid_argument("STRIX_PROMPT_BATCH_ROWS must be a multiple of 8 up to " +
+                        std::to_string(known_prefill_max_rows));
                 if (rows > o.known_prefix_prefill_rows) {
                     // The group owner coexists with the original main owner.
                     pool_options.known_prefix_tail_rows.push_back(o.known_prefix_prefill_rows);
@@ -1095,6 +1146,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         return decline("prompt-exceeds-model-context");
     if (!memory.available || !memory.gtt_limit || !memory.gtt_used || !memory.estimate)
         return decline("memory-observation-unavailable");
+    const auto call_costs = load_prompt_call_costs(request.environment, !o.teacher_prompt_route);
     auto candidate = o;
     auto organization = resolve_optimization_profile(candidate, model, info, manifest, verified_content,
         capabilities.a8_runtime, false);
@@ -1108,7 +1160,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
             if (candidate.context_explicit) shape.prompt_rows = std::min(candidate.context_tokens, model.max_position_embeddings);
             shape.t16k_allowed = !env_is(request.environment, "STRIX_SERVE_T16K", "0");
         }
-        const auto route = resolve_prompt_route(candidate, request.environment, capabilities, shape);
+        const auto route = resolve_prompt_route(candidate, request.environment, capabilities, shape, call_costs);
         const bool explicit_t16k = route.t16k_policy_source == OptionSource::explicit_value;
         result.t16k_policy_source = route.t16k_policy_source;
         result.arithmetic_fallback = route.arithmetic_fallback;
@@ -1126,22 +1178,31 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
         const auto primary_rows = candidate.known_prefix_prefill_rows;
         const auto primary = candidate;
         const auto arithmetic_fallback = result.arithmetic_fallback;
-        std::vector<std::uint32_t> trials{primary_rows};
-        if (primary_rows == 16384U) trials.push_back(8192U);
-        for (const auto rows : {4096U,2048U}) if (rows < primary_rows) trials.push_back(rows);
+        auto trials = route.faster_calls;
+        const auto add_trial = [&](std::uint32_t rows) {
+            if (std::find(trials.begin(), trials.end(), rows) == trials.end()) trials.push_back(rows);
+        };
+        add_trial(primary_rows);
+        if (primary_rows == 16384U) add_trial(8192U);
+        if (4096U < primary_rows) add_trial(4096U);
+        // The small fallback uses fewer tail owners than the measured T2048 trial.
+        if (2048U < primary_rows) trials.push_back(2048U);
         std::string failed_reason = "insufficient-memory";
-        for (const auto rows : trials) {
+        for (std::size_t trial = 0; trial < trials.size(); ++trial) {
+            const auto rows = trials[trial];
+            const bool measured = trial < route.faster_calls.size();
+            const bool wide_owner = rows >= 16384U;
             candidate = primary;
             result.arithmetic_fallback = arithmetic_fallback;
             candidate.known_prefix_prefill_rows = rows;
-            if (rows == 2048U && rows != primary_rows && !candidate.teacher_prompt_route) {
+            if (rows == 2048U && rows != primary_rows && !measured && !candidate.teacher_prompt_route) {
                 candidate.known_prefix_tail_rows = {256U,16U};
                 candidate.known_prefix_ladder_tail_rows = candidate.known_prefix_tail_rows;
             }
             try {
                 apply_default_known_prefill_tails(candidate, result.environment.contains("STRIX_QPF2K_SCHED") ?
                     result.environment.at("STRIX_QPF2K_SCHED").c_str() : "14", wide_switch);
-                if (rows == 16384U) {
+                if (wide_owner) {
                     // Compile under the UMA ceiling, then replace these sizing
                     // bounds with the actual main+tail requirements below.
                     candidate.known_prefill_workspace_budget = uma;
@@ -1149,7 +1210,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                     const auto pools = prefill_native_pools(candidate, model);
                     candidate.known_prefill_host_headroom = prefill_checked_add(pools.host, pools.device);
                 }
-                if (rows != 16384U) {
+                if (!wide_owner) {
                     const auto pools = prefill_native_pools(candidate, model);
                     candidate.known_prefill_host_headroom = std::max(candidate.known_prefill_host_headroom,
                         prefill_checked_add(pools.host, pools.device));
@@ -1173,7 +1234,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 settle_known_prefill_prompt_ladder(candidate);
                 const auto add = prefill_checked_add;
                 std::uint64_t native_gtt = 0;
-                if (rows == 16384U) {
+                if (wide_owner) {
                     candidate.known_prefill_workspace_budget = add(required.workspace, required.tails);
                     candidate.known_prefill_metadata_budget = required.metadata;
                     const auto pools = prefill_native_pools(candidate, model);
@@ -1185,7 +1246,7 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                     required.organization["prefill_workspace_with_tails_bytes"] = candidate.known_prefill_workspace_budget;
                     required.organization["prefill_metadata_copies_bytes"] = required.metadata;
                 }
-                if (rows != 16384U) {
+                if (!wide_owner) {
                     const auto pools = prefill_native_pools(candidate, model);
                     native_gtt = add(pools.device, pools.mapped);
                     candidate.known_prefill_host_headroom = std::max(candidate.known_prefill_host_headroom, add(pools.host, pools.device));
@@ -1238,10 +1299,14 @@ inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& 
                 }
                 if (!o.numerical_profile_explicit) result.sources["--numerical-profile"] = OptionSource::automatic;
                 if (candidate.prefill_profile_automatic) result.sources["--prefill-numerical-profile"] = OptionSource::automatic;
-                if (rows == 2048U && rows != primary_rows) result.sources["--known-prefix-tail-rows"] = OptionSource::automatic;
+                if (rows == 2048U && rows != primary_rows && !measured)
+                    result.sources["--known-prefix-tail-rows"] = OptionSource::automatic;
                 result.options = std::move(candidate);
                 result.organization = std::move(organization);
-                result.reason = rows == 16384U ? (explicit_t16k ? "opt-in-t16k" : "automatic-t16k") : "qualified-prompt";
+                if (measured) {
+                    result.reason = "measured-prefill-call-cost";
+                    result.t16k_policy_source.reset();
+                } else result.reason = rows == 16384U ? (explicit_t16k ? "opt-in-t16k" : "automatic-t16k") : "qualified-prompt";
                 result.admitted = true;
                 inject(qpf2k::admitted_organization(qpf2k::PrefillOwner::single_request));
                 return result;
@@ -1466,7 +1531,7 @@ inline void resolve_legacy_prefix_defaults(Options& o, const ModelContract& mode
 inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContract& model,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory,
     const Environment& requested, const gguf::FileInfo& info, const ModelManifest& manifest,
-    std::uint64_t context, std::string& outcome) {
+    std::uint64_t context, std::string& outcome, std::span<const prefill::MeasuredCallCost> call_costs) {
     constexpr std::uint64_t gib = UINT64_C(1) << 30U;
     auto& o = result.options;
     std::string attempts;
@@ -1475,23 +1540,29 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
     std::string adoption_declined;
     // The shared route rule, asked for the largest request this context admits. Serving adds its own
     // constraints: the resolved decode arithmetic stays, every resident slot must still fit beside a
-    // T16384 owner, and STRIX_SERVE_T16K=0 / STRIX_SERVE_ROUTE=0 keep the earlier owner / arithmetic.
+    // wide owner, and STRIX_SERVE_T16K=0 / STRIX_SERVE_ROUTE=0 keep the earlier owner / arithmetic.
     PromptRouteShape shape;
     shape.prompt_rows = std::min(context, model.max_position_embeddings);
     shape.keep_decode_profile = true;
     shape.t16k_allowed = !env_is(requested,"STRIX_SERVE_T16K","0");
     const bool shared_route = !env_is(requested,"STRIX_SERVE_ROUTE","0");
-    std::vector<std::uint32_t> trials;
     std::string arithmetic = "arithmetic preserved";
-    {
+    const auto route = [&] {
         auto probe = o;
         probe.context_tokens = context;
-        const auto route = resolve_prompt_route(probe,requested,capabilities,shape);
-        if (shared_route && route.primary_rows == 16384U) trials.push_back(16384U);
-        else if (shared_route && shape.prompt_rows >= 16384U) attempts += "T16384:" + route.t16k_declined + "; ";
-    }
-    trials.insert(trials.end(),prompt_route_ladder.begin(),prompt_route_ladder.end());
-    for (const auto rows : trials) {
+        return resolve_prompt_route(probe, requested, capabilities, shape, call_costs);
+    }();
+    auto trials = route.faster_calls;
+    const auto add_trial = [&](std::uint32_t rows) {
+        if (std::find(trials.begin(), trials.end(), rows) == trials.end()) trials.push_back(rows);
+    };
+    if (shared_route && route.primary_rows == 16384U) add_trial(16384U);
+    else if (shared_route && shape.prompt_rows >= 16384U) attempts += "T16384:" + route.t16k_declined + "; ";
+    for (const auto rows : prompt_route_ladder) add_trial(rows);
+    for (std::size_t trial = 0; trial < trials.size(); ++trial) {
+        const auto rows = trials[trial];
+        const bool measured = trial < route.faster_calls.size();
+        const bool wide_owner = rows >= 16384U;
         if (rows > context || rows > model.max_position_embeddings) {
             attempts += "T" + std::to_string(rows) + ":context; "; continue;
         }
@@ -1588,9 +1659,9 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
         // allocations and their coexistence determine the final workspace limit.
         if (!candidate.known_prefill_uma_explicit) candidate.known_prefill_uma_budget = *memory.available;
         const auto host_limit = std::min(*memory.available, candidate.known_prefill_uma_budget);
-        if (rows == 16384U && !candidate.known_prefill_metadata_explicit)
+        if (wide_owner && !candidate.known_prefill_metadata_explicit)
             candidate.known_prefill_metadata_budget = host_limit;
-        if (!candidate.known_prefill_metadata_explicit && rows != 16384U) candidate.known_prefill_metadata_budget = gib;
+        if (!candidate.known_prefill_metadata_explicit && !wide_owner) candidate.known_prefill_metadata_budget = gib;
         if (!candidate.known_prefill_workspace_explicit)
             candidate.known_prefill_workspace_budget = host_limit;
         if (!candidate.known_prefill_headroom_explicit) candidate.known_prefill_host_headroom = 4*gib;
@@ -1609,7 +1680,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                         "unset it or use an explicit tiled configuration with group workspace/metadata budgets");
             }
             const auto add = prefill_checked_add;
-            if (rows == 16384U && !candidate.known_prefill_headroom_explicit) {
+            if (wide_owner && !candidate.known_prefill_headroom_explicit) {
                 const auto pools = prefill_native_pools(candidate,model);
                 candidate.known_prefill_host_headroom = std::max(candidate.known_prefill_host_headroom,add(pools.host,pools.device));
             }
@@ -1624,7 +1695,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             }
             const auto scratch = add(required.workspace,required.tails);
             const auto arena = required.largest_arena_bytes ? required.largest_arena_bytes : required.workspace;
-            if (rows == 16384U && !candidate.known_prefill_metadata_explicit) candidate.known_prefill_metadata_budget = required.metadata;
+            if (wide_owner && !candidate.known_prefill_metadata_explicit) candidate.known_prefill_metadata_budget = required.metadata;
             // The same owner calculation admits the future bridge at runtime.
             // Missing asset evidence cannot establish even one runnable slot.
             if (candidate.mtp.enabled && !memory.serving)
@@ -1635,8 +1706,8 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             state_request.recurrent_storage=candidate.gdn_recurrent_storage;
             const auto staging=qwen_http_batch_staging_reserve(candidate,model,
                 build_serial_session_state_layout(model,state_request));
-            // The T16384 owner is admitted only beside every resident slot; smaller owners keep their one-slot bound.
-            const std::uint64_t slots = rows == 16384U ? std::max<std::uint64_t>(1U,candidate.http_batch) : 1U;
+            // Wide owners are admitted beside every resident slot; smaller owners keep their one-slot bound.
+            const std::uint64_t slots = wide_owner ? std::max<std::uint64_t>(1U,candidate.http_batch) : 1U;
             // Same equation as the runtime capacity (strix::serve::resolve_bridge_capacity): every slot pays its
             // bridge cost and every slot after the first also pays its retained decode/state stack, in both pools.
             const auto mul = prefill_checked_multiply;
@@ -1654,13 +1725,13 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             // Opt-in (STRIX_PLE_SERVE_RESERVE=1): on a full node it trades T8192 and slots for a resident table.
             bool table_reserved=false;
             const auto reserve=result.environment.find("STRIX_PLE_SERVE_RESERVE");
-            if(enabled("STRIX_PLE_WARM") && reserve!=result.environment.end() && !reserve->second.empty() && reserve->second[0]=='1')
+            if(!candidate.ple_paged && enabled("STRIX_PLE_WARM") && reserve!=result.environment.end() && !reserve->second.empty() && reserve->second[0]=='1')
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     { total=add(total,table->second); table_reserved=true; }
-            // The automatic T16384 owner must leave the file-backed table resident beside every requested slot:
+            // A wide automatic owner must leave the file-backed table resident beside every requested slot:
             // without this bound one node at context 33,280 built 3 of 4 slots and re-read part of the table.
             // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound.
-            if(rows==16384U && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
+            if(wide_owner && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     total=add(total,table->second);
             const auto fit = [](const char* resource, std::uint64_t need, std::uint64_t limit) {
@@ -1717,7 +1788,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (governed_mtp_exclusion) result.prefill_option_mask = *o.resolved_prefill_option_mask;
             } else if (!fp16_declined.empty()) arithmetic += "; automatic fp16 declined: " + fp16_declined;
             result.arithmetic_fallback = o.prefill_profile_automatic ? std::string() : fp16_declined;
-            if (rows == 16384U) result.t16k_policy_source = env_is(requested,"STRIX_QPF2K_T16K","1") ?
+            if (rows == 16384U && !measured) result.t16k_policy_source = env_is(requested,"STRIX_QPF2K_T16K","1") ?
                 OptionSource::explicit_value : OptionSource::automatic;
             // The admitted owner takes the same prefill organisation value as the single-request route.
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;
@@ -1741,7 +1812,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
                 if (!kept.empty()) arithmetic += "; single-request defaults not taken: " + kept;
             } else arithmetic += "; prefill organization startup items only";
             outcome = "automatic T" + std::to_string(rows) + " context=" + std::to_string(context) +
-                "; " + attempts + arithmetic;
+                (measured ? "; measured-prefill-call-cost; " : "; ") + attempts + arithmetic;
             return true;
         } catch (const std::exception& error) {
             attempts += "T" + std::to_string(rows) + ":" + error.what() + "; ";
@@ -1787,6 +1858,8 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
         return notice("automatic T declined for target residency copy, selective copy or copy-all; explicit tiled configuration required");
     if (!memory.available || !memory.gtt_limit || !memory.gtt_used || !memory.estimate)
         return notice("memory observation unavailable; explicit tiled configuration required");
+    const auto call_costs = load_prompt_call_costs(requested,
+        !env_is(requested, "STRIX_SERVE_ROUTE", "0") && !env_is(requested, "STRIX_SERVE_T16K", "0"));
     // A worker keeps its admitted capacity for every request. Try 32K prompts
     // first, then smaller prompt bands and finally the legacy capacity. Each
     // candidate must pass the complete native owner and one-slot memory check.
@@ -1804,7 +1877,7 @@ inline void resolve_serve_prefill(EffectiveConfig& result, const ModelContract& 
     for (const auto context : contexts) {
         std::string outcome;
         if (try_serve_prefill_context(result, model, content, capabilities, memory, requested, info, manifest,
-                                      context, outcome)) {
+                                      context, outcome, call_costs)) {
             if (!o.context_explicit) {
                 result.sources["--context"] = OptionSource::automatic;
                 if (o.unqualified_context) result.sources["--unqualified-context"] = OptionSource::automatic;
@@ -2168,6 +2241,16 @@ inline bool moe_da16_writer_supported(const ModelContract& model, const ModelMan
     }
     return geometry && formats;
 }
+// GSQ owners: the GSQ FP16 WMMA down writes the BF16 slot image (Q2_0 or IQ4_NL down, top-k <= 10: the merge's chain).
+inline bool moe_gsq_route_writer_supported(const ModelContract& model, const ModelManifest& manifest) {
+    bool formats = true, down = false;
+    for (const auto& t : manifest.tensors)
+        if (t.name.ends_with(".ffn_down_exps.weight")) {
+            down = true;
+            formats = formats && (t.ggml_type == strix::gsq_a8::type_q2_0 || t.ggml_type == strix::gsq_a8::type_iq4_nl);
+        }
+    return down && formats && model.num_experts_per_token > 0U && model.num_experts_per_token <= 10U;
+}
 inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::string& error) {
     o.moe_decode_dot2 = false;
     const auto* dot2 = o.product_profile.find("moe_decode_dot2");
@@ -2242,9 +2325,11 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const bool profile_route = moe_route_bf16_profile_owned(o);
     std::string route_error;
     resolve_moe_route_bf16(o, result.environment, result.gsq_owner, capabilities.fp16_operands, route_error);
-    if (o.prefill_moe_route_bf16 && !moe_da16_writer_supported(model, manifest)) {
+    if (o.prefill_moe_route_bf16 && !(result.gsq_owner ? moe_gsq_route_writer_supported(model, manifest) :
+                                                         moe_da16_writer_supported(model, manifest))) {
         o.prefill_moe_route_bf16 = false;
-        o.prefill_moe_route_bf16_reason = "unsupported DA16 geometry or writer format";
+        o.prefill_moe_route_bf16_reason = result.gsq_owner ? "unsupported GSQ down writer format" :
+                                                             "unsupported DA16 geometry or writer format";
         route_error = "MoE route BF16 candidate declined: " + o.prefill_moe_route_bf16_reason;
     }
     {   // all-on record: BF16 route storage (and with it I8) needs the certified DA16 merge+commit tail

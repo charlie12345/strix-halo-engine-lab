@@ -61,7 +61,10 @@ cudaError_t norm_quantize_enqueue(const float* x, const float* gain, float eps, 
 
 cudaError_t gated_norm_quantize_enqueue(const float* x, const float* z, const float* gain, float eps, std::uint32_t rows,
                                         std::uint32_t in, std::uint8_t* x_tile, float* rs, cudaStream_t stream) {
-    if (!z || !gain || in % kGatedNormHead) return cudaErrorInvalidValue;
+    // Whole heads of the compiled width (GatedNorm). The head width itself is not an argument of this entry, so the
+    // caller must decline a GDN layer whose value_head_dim differs (GatedNorm::fits(value_head_dim, in)); today every
+    // described model binding this route has the compiled width (static_assert in nvfp4_tile.hpp).
+    if (!z || !gain || in % GatedNorm::head) return cudaErrorInvalidValue;
     return norm_quantize_launch(x, sm120::GatedHeadNorm{z, gain, eps}, rows, in, x_tile, rs, stream);
 }
 

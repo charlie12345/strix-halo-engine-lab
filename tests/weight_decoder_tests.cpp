@@ -664,7 +664,13 @@ void q6_bf16_projection_weights() {
     namespace bf16 = numeric::bf16_bits;
     namespace f16 = numeric::f16_bits;
     namespace w6 = lowprec::w6;
-    constexpr unsigned outputs = 131U, inputs = 288U;
+    check(!w6::resolve(profile::Name::standard, true, true, true).tiled_selector &&
+          !w6::resolve(profile::Name::turbo, false, false, true).tiled_selector &&
+          !w6::resolve(profile::Name::fast, false, true).tiled_selector &&
+          w6::resolve(profile::Name::fast, false, true, true).tiled_selector &&
+          w6::resolve(profile::Name::turbo, false, true, true).tiled_selector,
+          "N16 is opt-in under the W6 selector's existing tier admission");
+    constexpr unsigned outputs = 515U, inputs = 288U;
     constexpr auto bytes = w6::storage_bytes(outputs, inputs);
     constexpr auto pitch = w6::storage_bytes(1U, inputs);
     static_assert(bytes == outputs * (inputs / 32U) * 26U);
@@ -716,7 +722,7 @@ void q6_bf16_projection_weights() {
     check(error > 0.0 && error < 0.002 * energy, "W6 BF16 operand reconstruction error");
     // Load in two chunks, ending the second chunk inside both an N16 panel
     // and a short canonical K chunk. The live prefix must keep its bits.
-    constexpr unsigned first_rows = 128U;
+    constexpr unsigned first_rows = 512U;
     constexpr auto tiled_size = w6::storage_bytes(w6::tiled_outputs(outputs), inputs);
     std::vector<std::uint8_t> tiled_buffer(tiled_size + 2U, 0xab);
     const auto tiled = std::span(tiled_buffer).subspan(1U, tiled_size);
@@ -725,6 +731,20 @@ void q6_bf16_projection_weights() {
           "reorder W6 panels in separate staging chunks");
     check(!w6::tile_rows(data, tiled.first(tiled.size() - 1U), outputs, inputs), "W6 tiled size check");
     check(tiled_buffer.front() == 0xab && tiled_buffer.back() == 0xab, "W6 tiled canaries");
+    for (unsigned row = 0U; row < w6::tiled_outputs(outputs); ++row) {
+        for (unsigned block = 0U; block < inputs / 32U; ++block) {
+            const auto from = q6p::block_offsets(inputs, block);
+            const auto to = w6::tiled_block_offsets(inputs, row, block);
+            const auto check_plane = [&](std::uint64_t source_offset, std::uint64_t destination_offset, unsigned size) {
+                for (unsigned i = 0U; i < size; ++i)
+                    check(tiled[destination_offset + i] == (row < outputs ? data[row * pitch + source_offset + i] : 0U),
+                          "W6 panel preserves code and scale bytes and zeroes padding");
+            };
+            check_plane(from.qs, to.qs, 16U);
+            check_plane(from.qh, to.qh, 8U);
+            check_plane(from.d, to.d, 2U);
+        }
+    }
     for (unsigned row = 0U; row < outputs; ++row)
         for (unsigned col = 0U; col < inputs; ++col)
             check(std::bit_cast<std::uint32_t>(w6::scalar_value(data.data() + row * pitch, inputs, col)) ==

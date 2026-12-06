@@ -1,5 +1,6 @@
 #pragma once
 
+#include "head_shape_members.hpp"
 #include "hip_decode_wmma_plan.hpp"
 #include "prepared_bf16_packed_decode.hpp"
 #include "strix/attn/decode_split_fill.hpp"
@@ -35,6 +36,39 @@ inline unsigned resolve_hip_decode_split_fill(profile::Name tier) {
     return bound;
 }
 
+// STRIX_HIP_DECODE_STEP_SPLITS (default 0 = off; TURBO only, attn.hip.decode-step-splits@1): key splits of a captured
+// one-row step flash (PreparedBf16StepPolicy) that no WMMA or lane route takes, clamped to [2, kMaxSplits]. The
+// incumbent rule (one split per 128 keys) gives a 1024-key sliding window 8 splits x 8 KV heads = 64 work-groups, each
+// walking 8 serial key tiles; 16 splits give 128 work-groups of 4 tiles. The split count changes the merge order, so
+// FAST and EXACT keep the incumbent rule. One receipt line when the variable is set.
+inline unsigned resolve_hip_decode_step_splits(profile::Name tier) {
+    const int requested = envcfg::number<int>("STRIX_HIP_DECODE_STEP_SPLITS", 0, 0,
+                                              static_cast<int>(attn::split_fill::kMaxSplits));
+    const bool turbo = tier == profile::Name::turbo;
+    const unsigned bound = requested >= 2 && turbo ? static_cast<unsigned>(requested) : 0U;
+    static bool reported = false;
+    if (requested != 0 && !reported) {
+        reported = true;
+        std::fprintf(stderr, "strix-hip-decode-step-splits/v1 identity=attn.hip.decode-step-splits@1 enabled=%u "
+                     "splits=%u%s\n", bound != 0U ? 1U : 0U, bound, turbo ? "" : " refused=not-turbo");
+    }
+    return bound;
+}
+
+// STRIX_HIP_DECODE_FP8_RING (default off; TURBO only): the contiguous decode KV ring of a visit stores E4M3 group-32
+// rows (kv-e4m3-e8m0-g32-pow2-v1), written by the prepared GQA glue and read by the step flash and the WMMA route.
+inline bool resolve_hip_decode_fp8_ring(profile::Name tier) {
+    const bool requested = envcfg::flag("STRIX_HIP_DECODE_FP8_RING", false, EnvFlagMatch::exact);
+    const bool turbo = tier == profile::Name::turbo;
+    static bool reported = false;
+    if (requested && !reported) {
+        reported = true;
+        std::fprintf(stderr, "strix-hip-decode-fp8-ring/v1 identity=kv-e4m3-e8m0-g32-pow2-v1 enabled=%u%s\n",
+                     turbo ? 1U : 0U, turbo ? "" : " refused=not-turbo");
+    }
+    return requested && turbo;
+}
+
 // `unset`: the value when the switch is not set, i.e. the profile cell the engine resolved with the device named (its
 // startup ladder row: FAST window on gfx1151); an explicit switch, including a preset member, always wins.
 inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
@@ -57,6 +91,8 @@ inline attn::HipDecodeWmma resolve_hip_decode_wmma(profile::Name tier,
     };
     auto result = wmma();
     result.split_fill_cus = resolve_hip_decode_split_fill(tier);
+    result.step_splits = resolve_hip_decode_step_splits(tier);
+    result.fp8_rows = resolve_hip_decode_fp8_ring(tier);
     return result;
 }
 
@@ -69,8 +105,14 @@ inline constexpr kv::Form wmma_kv_form = [] {
 template <class Policy>
 inline constexpr bool wmma_supported = [] {
     if constexpr (!requires { Policy::kHipDecodeWmma; }) return false;
-    else if constexpr (!Policy::kHipDecodeWmma || !supported<Policy> || Policy::Shape::dim != 128U) return false;
+    else if constexpr (!Policy::kHipDecodeWmma || !supported<Policy> ||
+                       !head_members::HipDecodeWmma::contains_dim(Policy::Shape::dim))
+        return false;
     else if constexpr (wmma_kv_form<Policy> == kv::Form::int8_token) return Policy::kPairedPagedKv;
+    // E4M3 group-32 rows (HipDecodeWmma::fp8_rows admits them at run time): each 8-column piece decodes to the BF16
+    // operand the paged flash stages (kv_grouped_rows::Row::read8, the read_piece path), so K and V enter the same
+    // WMMA operands as a BF16 cache holding the decoded values.
+    else if constexpr (wmma_kv_form<Policy> == kv::Form::e4m3_e8m0_g32) return !Policy::kPairedPagedKv;
     else return wmma_kv_form<Policy> == kv::Form::bf16;
 }();
 
@@ -90,6 +132,19 @@ struct WmmaBf16Head {
 
     __device__ __forceinline__ tile::U4 load(unsigned d) const {
         return codes ? *reinterpret_cast<const tile::U4*>(codes + d) : tile::U4{};
+    }
+};
+
+// A compact paged row head (E4M3 group 32): the eight BF16 operands of an 8-column piece from the paged flash's own
+// reader (kv_grouped_rows::read_piece: one 8-byte code load and one E8M0 scale per piece, Row::read8).
+template <kv::Form Form>
+struct WmmaRowHead {
+    attn::kv_grouped_rows::Row<Form> layout;
+    const std::uint8_t* row;
+    unsigned head;
+
+    __device__ __forceinline__ tile::U4 load(unsigned d) const {
+        return row ? attn::kv_grouped_rows::read_piece<tile::U4>(layout, row, head, d) : tile::U4{};
     }
 };
 
@@ -148,7 +203,7 @@ template <kv::Form Form, WmmaPanels Mode>
 inline void note_hip_decode_wmma(bool row_schedule) {
     constexpr auto panels = Mode == WmmaPanels::one ? "bq16" : Mode == WmmaPanels::row_equivalent ? "bq16-window" :
         Mode == WmmaPanels::two ? "bq32" : "window-bq16-or-bq32";
-    const auto* const kv = Form == kv::Form::int8_token ? "int8" : "bf16";
+    const auto* const kv = Form == kv::Form::int8_token ? "int8" : Form == kv::Form::e4m3_e8m0_g32 ? "fp8" : "bf16";
     if (row_schedule) {
         static const int receipt = std::fprintf(stderr,
             "strix-hip-decode-wmma/v5 identity=%s kv=%s panel_policy=bq16-row event=enqueue\n",
@@ -311,6 +366,8 @@ __global__ __launch_bounds__(wmma_waves * wave_width) void flash_wmma(
                 const auto* src = present ? wmma_page_row(page, key, value) : nullptr;
                 if constexpr (int8) {
                     return HipPagedInt8Head::bind(page.layout, src, kv_head);
+                } else if constexpr (wmma_kv_form<Policy> == kv::Form::e4m3_e8m0_g32) {
+                    return WmmaRowHead<kv::Form::e4m3_e8m0_g32>{page.layout, src, kv_head};
                 } else {
                     return WmmaBf16Head{src ? reinterpret_cast<const std::uint16_t*>(page.layout.codes(src, kv_head))
                                             : nullptr};

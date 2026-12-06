@@ -74,6 +74,24 @@ bool check_row_chunks() {
            chunks == decltype(chunks){{0U, max_rows - 1U}, {max_rows - 1U, 1U}};
 }
 
+// The 8-row verify (spec K=7) on 40 CUs. The attention-prepare group (q 3072, relative 384, sink 24, gate 3072,
+// k/v 1024: 538 blocks at bucket 16, as traced) runs bucket 8 in one row block instead of the 16-row body; a
+// 1024-output group runs bucket 4 in two row blocks (weights read twice) instead of bucket 1 in eight. The legacy
+// plan is pinned for the A/B.
+constexpr bool check_hip_verify_8_rows() {
+    using strix::core::dense_linear::plan_bf16_verify_grid;
+    constexpr unsigned prep[] = {3072U, 384U, 24U, 3072U, 1024U, 1024U};
+    constexpr unsigned narrow[] = {1024U};
+    constexpr auto prep_legacy = plan_bf16_verify_grid(prep, 6U, 8U, 40U, false);
+    constexpr auto prep_fine = plan_bf16_verify_grid(prep, 6U, 8U, 40U, true);
+    constexpr auto narrow_legacy = plan_bf16_verify_grid(narrow, 1U, 8U, 40U, false);
+    constexpr auto narrow_fine = plan_bf16_verify_grid(narrow, 1U, 8U, 40U, true);
+    return prep_legacy.rows_per_block == 16U && prep_legacy.row_blocks == 1U &&
+        prep_fine.rows_per_block == 8U && prep_fine.row_blocks == 1U && prep_fine.reaches_wave_target() &&
+        narrow_legacy.rows_per_block == 1U && narrow_legacy.row_blocks == 8U &&
+        narrow_fine.rows_per_block == 4U && narrow_fine.row_blocks == 2U && narrow_fine.reaches_wave_target();
+}
+
 constexpr bool check_hip_verify_row_batches() {
     using strix::core::dense_linear::plan_bf16_verify_grid;
     using strix::core::sp4_m32_rows;
@@ -90,6 +108,7 @@ constexpr bool check_hip_verify_row_batches() {
         plan_bf16_verify_grid(narrow, 1U, 64U, 40U, true).rows_per_block == 16U &&
         plan_bf16_verify_grid(empty, 1U, 8U, 40U, true).blocks == 0U &&
         plan_bf16_verify_grid(wide, 1U, 0U, 40U, true).blocks == 0U &&
+        check_hip_verify_8_rows() &&
         !sp4_m32_rows(16U, 80U, 40U) && !sp4_m32_rows(17U, 20U, 40U) &&
         sp4_m32_rows(17U, 40U, 40U) && sp4_m32_rows(32U, 40U, 40U) &&
         sp4_m32_rows(33U, 20U, 40U) && sp4_m32_rows(64U, 20U, 40U) &&
@@ -97,6 +116,19 @@ constexpr bool check_hip_verify_row_batches() {
         !sp4_m32_rows(33U, 80U, 0U) && !sp4_m32_rows(32U, 0U, 40U);
 }
 static_assert(check_hip_verify_row_batches());
+
+// SP4 head row tiles: one M64 block reads each panel once at 33..64 rows (the 200058-output head has 3126 panels),
+// M32 at 17..32 rows, M16 at <= 16 or > kWideVerifyRows rows; narrow grids fall back to the M32 / M16 geometry.
+constexpr bool check_sp4_head_row_tiles() {
+    using strix::core::sp4_head_row_tiles;
+    return sp4_head_row_tiles(16U, 3126U, 40U) == 1U && sp4_head_row_tiles(17U, 3126U, 40U) == 2U &&
+        sp4_head_row_tiles(32U, 3126U, 40U) == 2U && sp4_head_row_tiles(33U, 3126U, 40U) == 4U &&
+        sp4_head_row_tiles(64U, 3126U, 40U) == 4U && sp4_head_row_tiles(65U, 3126U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 40U, 40U) == 4U && sp4_head_row_tiles(64U, 39U, 40U) == 2U &&
+        sp4_head_row_tiles(64U, 19U, 40U) == 1U && sp4_head_row_tiles(17U, 39U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 0U, 40U) == 1U && sp4_head_row_tiles(64U, 3126U, 0U) == 1U;
+}
+static_assert(check_sp4_head_row_tiles());
 
 // Panel-major row grid (STRIX_HIP_DENSE_PANEL_MAJOR): the same cells as the incumbent column-major grid, each owned by
 // exactly one workgroup, and the row blocks of one weight panel on consecutive workgroup indices (x fastest).

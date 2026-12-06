@@ -47,6 +47,9 @@ struct SmallMArgs {
     // NVFP4 gate-up epilogue (softcapped SwiGLU, BF16 activation rows in the arena): both caps finite and positive.
     float gate_cap{}, up_cap{};
 };
+// small_m_gate: the tile plan, one prologue launch (sorted-row map, token quantization, NVFP4 gate-up and down descriptors
+// or the MXFP8 expert table), then the gate-up projection; small_m_down reads the prologue's descriptors, so it follows
+// small_m_gate of the same arguments on the same stream.
 // Sets *fused when the gate-up stored the BF16 activation rows (no activation launch needed).
 cudaError_t small_m_gate(const SmallMArgs& args, bool* fused, cudaStream_t stream);
 cudaError_t small_m_down(const SmallMArgs& args, cudaStream_t stream);

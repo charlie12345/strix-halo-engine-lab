@@ -39,6 +39,64 @@ constexpr unsigned lanes_per_launch(std::size_t workspace, unsigned heads, unsig
     return fit < kMaxPreparedBf16Lanes ? static_cast<unsigned>(fit) : kMaxPreparedBf16Lanes;
 }
 
+// Device-descriptor step lanes (append_prepared_bf16_step_lanes) carry no inline lane array, so the 16-lane cap
+// above binds only the host-table routes. When the step runs the packed WMMA kernel, one launch serves every lane
+// whose private Split-K region fits: a C8 depth-7 round (64 rows) is one store, one flash and one combine per visit
+// instead of four serial 16-lane sets of about 100 active work-groups each. Every row still takes its own
+// decode_key_partition(position) on the device and its own workspace region, and a launch wider than the 16-lane
+// set keeps that set's query tiles (step_lane_tile_period), so the launch size changes only the launch count.
+inline constexpr unsigned kStepLaneLaunchRows = 64U;
+
+// Row mode (independent rows, one-row tiles) keeps its incumbent plan: every row when it does not split, otherwise
+// the lanes whose regions fit in the incumbent 16-lane workspace (a wider workspace does not widen it).
+constexpr unsigned step_row_lanes_per_launch(unsigned count, unsigned splits, std::size_t workspace, unsigned heads,
+                                             unsigned dim) {
+    if (splits <= 1U) return count;
+    const unsigned fit = lanes_per_launch(workspace, heads, dim);
+    return fit < count ? fit : count;
+}
+
+// Tile period of a step launch of `per_launch` lanes: a launch wider than kMaxPreparedBf16Lanes starts a WMMA query
+// tile at every multiple of kMaxPreparedBf16Lanes, exactly where the incumbent's 16-lane sets started one (a window
+// that straddled a set boundary keeps its two tiles), so every row keeps its bits. 0 = launch boundaries only.
+constexpr unsigned step_lane_tile_period(unsigned per_launch) {
+    return per_launch > kMaxPreparedBf16Lanes ? kMaxPreparedBf16Lanes : 0U;
+}
+
+// Split-K floats of a decoder that runs step lanes: the incumbent min(rows, 16)-row workspace, or one lane region per
+// row up to kStepLaneLaunchRows rows (64 x 16 chunks x heads x (dim + 2) floats: 12.8 MB at 24 heads x 128).
+constexpr std::size_t step_lane_workspace_floats(unsigned max_rows, unsigned heads, unsigned dim) {
+    const std::size_t incumbent = key_split_workspace_floats(max_rows, heads, dim);
+    const std::size_t regions = std::size_t{max_rows < kStepLaneLaunchRows ? max_rows : kStepLaneLaunchRows} *
+                                lane_workspace_floats(heads, dim);
+    return regions > incumbent ? regions : incumbent;
+}
+
+// Lanes per launch of a device-descriptor step; `packed_wmma`: the step runs the packed WMMA kernel. One split needs
+// no workspace, otherwise the lanes whose regions fit. Without WMMA the incumbent 16-lane sets stay.
+constexpr unsigned step_lanes_per_launch(unsigned count, unsigned splits, std::size_t workspace, unsigned heads,
+                                         unsigned dim, bool packed_wmma) {
+    if (!packed_wmma) return splits > 1U ? lanes_per_launch(workspace, heads, dim) : kMaxPreparedBf16Lanes;
+    if (splits <= 1U) return count;
+    const std::size_t per = lane_workspace_floats(heads, dim);
+    const std::size_t fit = per == 0U ? 0U : workspace / per;
+    if (fit >= count) return count;
+    // A launch that leaves lanes for the next one ends on a 16-lane set boundary (step_lane_tile_period).
+    const auto lanes = static_cast<unsigned>(fit);
+    return lanes > kMaxPreparedBf16Lanes ? lanes - lanes % kMaxPreparedBf16Lanes : lanes;
+}
+
+// Lanes of the step launch that starts at `begin`. A trailing lone lane of a 16-lane set (total % 16 == 1) was a
+// one-row set of its own whose route can differ (HipDecodeWmma::for_window(1, ...) leaves WMMA for short spans):
+// with `split_singleton_set` the wide launch leaves that lane to a launch of its own, as before.
+constexpr unsigned step_lane_launch_count(unsigned total, unsigned begin, unsigned per_launch, bool split_singleton_set) {
+    unsigned n = per_launch < total - begin ? per_launch : total - begin;
+    if (split_singleton_set && per_launch > kMaxPreparedBf16Lanes && n > 1U && begin + n == total &&
+        n % kMaxPreparedBf16Lanes == 1U)
+        --n;
+    return n;
+}
+
 // The fixed identity (attention-partition-fixed/v2) owns the generated-row partition: a row's split count must not
 // depend on the cohort width, so the batch split planner (STRIX_HIP_DECODE_SPLIT_FILL) never binds under it.
 inline unsigned lane_split_fill_bound(unsigned fill, unsigned fixed_chunk_keys = fixed_identity_chunk_keys()) noexcept {
@@ -54,6 +112,18 @@ __host__ __device__
 inline unsigned lane_key_splits(unsigned position, unsigned window, unsigned fill = 0U) {
     if (fill == 0U) return small_row_key_splits(position, 1U, window);
     return decode_key_partition(position, window, fill).splits;
+}
+
+// Split count of a captured one-row step flash (PreparedBf16StepPolicy) under the TURBO step splits
+// (attn.hip.decode-step-splits@1): `fill` is the captured split count, the live row takes min(fill, its 16-key tiles,
+// 16) splits of the flash's ceil(tiles / splits) share. fill 0 (or more than one row) keeps small_row_key_splits.
+#if defined(__HIPCC__) || defined(__CUDACC__)
+__host__ __device__
+#endif
+inline unsigned step_key_splits(unsigned position, unsigned rows, unsigned window, unsigned fill) {
+    if (fill == 0U || rows != 1U) return small_row_key_splits(position, rows, window);
+    const unsigned tiles = (position >> 4U) - (mask::window_lo(position, window) >> 4U) + 1U;
+    return ::strix::attn::split_fill::position_splits(tiles, fill);
 }
 
 // Grid depth of a sequence window of `rows` consecutive positions under the batch split planner (0 = incumbent).

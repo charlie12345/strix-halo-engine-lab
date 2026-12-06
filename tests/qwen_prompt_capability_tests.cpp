@@ -8,10 +8,13 @@
 // 4. resolve_prompt_route on the capability route keeps the decode arithmetic (exact_v5), leaves the A8 items and the
 //    routed-expert union off and applies only the admitted EXACT organization; the qualified route is unchanged.
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
+// 6. STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo: per-family FP16 admission at the contract geometry, its tier rule
+//    and its numerical identity, end to end on the CLI, server and scorer routes.
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
 #include "strix/shared_serving_geometry.hpp"
+#include "hip_hc_geometries.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -46,8 +49,9 @@ struct Builder {
 ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_override = 0) {
     const auto g = KnownWindowGeometry::of(c);
     Builder b;
-    for (std::uint64_t l = 0; l < c.hidden_layers; ++l) {
+    for (std::uint32_t l = 0; l < c.hidden_layers; ++l) {
         const auto p = "blk." + std::to_string(l) + ".";
+        const auto first = b.m.tensors.size();
         if ((l + 1U) % c.full_attention_interval != 0U) {
             b.q8m(p + "attn_qkv.weight", g.hidden, g.gdn_qkv_rows());
             b.q8m(p + "attn_gate.weight", g.hidden, g.gdn_value_width());
@@ -63,12 +67,19 @@ ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_ov
             b.add(p + "indexer.q_proj.weight", {g.hidden, g.index_q_rows()}, 30U, g.hidden * g.index_q_rows() * 2U);
             b.add(p + "indexer.k_proj.weight", {g.hidden, g.index_k_rows()}, 30U, g.hidden * g.index_k_rows() * 2U);
         }
+        for (auto i = first; i < b.m.tensors.size(); ++i) {
+            b.m.tensors[i].layer = l;
+            b.m.tensors[i].role = b.m.tensors[i].name.starts_with(p + "ssm_")
+                ? TensorRole::recurrent_state : TensorRole::attention_projection;
+        }
         b.q8m(p + "ffn_gate_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_up_shexp.weight", g.hidden, g.shared_intermediate);
         b.q8m(p + "ffn_down_shexp.weight", g.shared_intermediate, g.hidden);
         b.add(p + "ffn_gate_inp_shexp.weight", {g.hidden}, 0U, 4U * g.hidden);
     }
     b.q8m("output.weight", g.hidden, c.vocab_size);
+    b.m.tensors.back().role = TensorRole::output_head;
+    b.m.layout_identity = model_manifest_layout_identity(b.m);
     return b.m;
 }
 
@@ -144,9 +155,10 @@ int main() try {
         const auto grouped = qwen_lever::prompt_receipt(true, p, true);
         expect(grouped.find("moe=grouped-exact") != std::string::npos && grouped.find("serial-row-loop") == std::string::npos,
             "receipt names the grouped exact MoE when engaged: " + grouped);
-        expect(qwen_lever::parse_grouped_moe_switch(nullptr) && qwen_lever::parse_grouped_moe_switch("") &&
-            qwen_lever::parse_grouped_moe_switch("1") && !qwen_lever::parse_grouped_moe_switch("0"),
-            "STRIX_QWEN_PROMPT_GROUPED_MOE: unset/1 on, 0 off");
+        expect(!qwen_lever::parse_grouped_moe_switch(nullptr).has_value() &&
+            !qwen_lever::parse_grouped_moe_switch("").has_value() &&
+            qwen_lever::parse_grouped_moe_switch("1") == true && qwen_lever::parse_grouped_moe_switch("0") == false,
+            "STRIX_QWEN_PROMPT_GROUPED_MOE: explicit on/off and absent override");
         bool refused = false;
         try { (void)qwen_lever::parse_grouped_moe_switch("yes"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_PROMPT_GROUPED_MOE refuses other values");
@@ -157,6 +169,92 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
+        // STRIX_QWEN_CAPABILITY_PROMPT_F16: TURBO default, FAST explicit opt-in, never EXACT/quality; 0 wins everywhere.
+        expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
+            qwen_lever::parse_prompt_f16_switch("1") == true && qwen_lever::parse_prompt_f16_switch("0") == false,
+            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent tier default");
+        refused = false;
+        try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
+        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+            !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
+            qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
+            !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
+            "prompt FP16 tier rule");
+        expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
+            "the capability FP16 families have no --prefill-fast-components spelling");
+        // Qwen4 geometry: every dense width (2048, 4096, 512) is one the FP16 forms take; HC goes to its launcher.
+        const auto f16 = qwen_lever::prompt_f16_families(q4, p, full_decode());
+        expect(f16.families == strix::kFastPrefillCapF16, "Qwen4: GDN, QSA, shared and HC families handed over");
+        for (const char* site : {" gdn_in=engaged", " gdn_out=engaged", " qsa_qkv=engaged", " qsa_out=engaged",
+                 " shared_gate_up=engaged", " shared_down=engaged",
+                 " hc=launcher-gated:prompt-wmma-geometry+q8-packs+out16-or-output2"})
+            expect(f16.receipt.find(site) != std::string::npos, std::string("receipt names") + site + ": " + f16.receipt);
+        expect(qwen_lever::prompt_f16_width(64U) && qwen_lever::prompt_f16_width(8192U) && !qwen_lever::prompt_f16_width(0U) &&
+            !qwen_lever::prompt_f16_width(96U) && !qwen_lever::prompt_f16_width(8256U), "FP16 form width rule");
+        auto narrow = p; narrow.qsa_rows = false;
+        const auto nf = qwen_lever::prompt_f16_families(q4, narrow, full_decode());
+        expect(!(nf.families & strix::kFastPrefillCapQsa) && (nf.families & strix::kFastPrefillCapGdn) &&
+            nf.receipt.find(" qsa_qkv=declined:qsa-rows-not-admitted") != std::string::npos,
+            "a rows family off the route is declined with its reason: " + nf.receipt);
+        auto odd = q4; odd.shared_expert_intermediate_size = 544U;
+        const auto of = qwen_lever::prompt_f16_families(odd, p, full_decode());
+        expect(!(of.families & strix::kFastPrefillCapShared) && (of.families & strix::kFastPrefillCapGdn) &&
+            of.receipt.find(" shared_down=declined:width-544") != std::string::npos &&
+            of.receipt.find(" shared_gate_up=declined:family-width") != std::string::npos,
+            "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
+        // The QSA output reaches launch_dense_f16 on this route only through the decode wave8 Q8_0 output organization
+        // (no dense A8): without it the QSA family is declined, so neither receipt nor identity claims FP16 rows.
+        auto no_qsa_wave8 = full_decode(); no_qsa_wave8.qsa_output_wave8 = false;
+        const auto qf = qwen_lever::prompt_f16_families(q4, p, no_qsa_wave8);
+        expect(qf.families == (strix::kFastPrefillCapF16 & ~strix::kFastPrefillCapQsa) &&
+            qf.receipt.find(" qsa_out=declined:qsa-out-wave8-not-admitted") != std::string::npos &&
+            qf.receipt.find(" qsa_qkv=declined:family-site") != std::string::npos,
+            "QSA output without the wave8 organization declines the QSA family: " + qf.receipt);
+        // HC: admitted only where the launcher compiles WMMA forms (the two lists agree), with the gate it applies.
+        using qwen_lever::HcPromptForm;
+        const auto form = [](const ModelContract& m) { return qwen_lever::hc_prompt_form(m.hidden_size, m.hc_count, m.hc_lowrank); };
+        expect(form(q4) == HcPromptForm::prompt_wmma && form(fn) == HcPromptForm::fast_path, "HC prompt form per geometry");
+        for (const auto& m : {fn, q4}) {
+            const auto x = form(m);
+            expect((x == HcPromptForm::fast_path) == strix::hc_geometries::fast(m.hidden_size, m.hc_count, m.hc_lowrank) &&
+                (x != HcPromptForm::none) == strix::hc_geometries::prompt_wmma(m.hidden_size, m.hc_count, m.hc_lowrank),
+                "HC prompt form agrees with the launcher's compiled geometry lists");
+        }
+        auto other_hc = q4; other_hc.hc_lowrank = 128U;
+        expect(form(other_hc) == HcPromptForm::none &&
+            !strix::hc_geometries::prompt_wmma(other_hc.hidden_size, other_hc.hc_count, other_hc.hc_lowrank),
+            "an uncompiled HC geometry has no prompt form");
+        const auto hf = qwen_lever::prompt_f16_families(other_hc, p, full_decode());
+        expect(!(hf.families & strix::kFastPrefillCapHc) && hf.receipt.find(" hc=declined:no-wmma-geometry") != std::string::npos,
+            "HC declined without a compiled WMMA geometry: " + hf.receipt);
+        const auto ff = qwen_lever::prompt_f16_families(fn, p, full_decode());
+        expect((ff.families & strix::kFastPrefillCapHc) &&
+            ff.receipt.find(" hc=launcher-gated:fast-path-geometry+split-k+lane-chain") != std::string::npos,
+            "fast-path HC geometry names its split-K lane-chain gate: " + ff.receipt);
+        // HC alone selects the FP16 route arithmetic too (no exact-prompt fallback named while HC is admitted).
+        {
+            Options hc_only;
+            hc_only.lever_capability_applied = true;
+            hc_only.capability_prompt_f16 = strix::kFastPrefillCapHc;
+            const auto route = resolve_prompt_route(hc_only, {}, PrefillCapabilities{true, true, true}, {8192U});
+            expect(route.arithmetic_fallback.empty(), "HC-only FP16 family: no capability-exact-prompt fallback");
+            hc_only.capability_prompt_f16 = 0U;
+            expect(resolve_prompt_route(hc_only, {}, PrefillCapabilities{true, true, true}, {8192U}).arithmetic_fallback == "capability-exact-prompt",
+                "no FP16 family: capability-exact-prompt fallback");
+        }
+        // The families ride the unsplit decode profile with their own identity; without them nothing changes.
+        const strix::NumericalProfilePair plain{}, kq{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillMoeKQuant};
+        const strix::NumericalProfilePair cf{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillCapF16}, cg{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillCapGdn | strix::kFastPrefillMoeKQuant};
+        expect(strix::numerical_profile_pair_admitted(cf) && strix::numerical_profile_pair_admitted(cg) && !cf.split(),
+            "capability FP16 pairs are admitted on the decode profile");
+        const auto id = [](strix::NumericalProfilePair x) { return strix::numerical_profile_pair_identity(x); };
+        expect(id(plain) == strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5) && id(cf) != id(plain) &&
+            id(cf) != id(kq) && id(cg) != id(kq) && id(cg) != id(cf),
+            "capability FP16 identity distinct per family set, plain and moekquant identities unchanged");
         // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
         const auto wrong = prompt_manifest(q4, 48U);
         const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());
@@ -272,6 +370,133 @@ int main() try {
         try { (void)qg.staging_bytes(3U); } catch (const std::invalid_argument&) { refused_rows = true; }
         expect(refused_shape && !SharedServingGeometry{2050U, 640U}.admitted(), "non-Q8 geometry refuses");
         expect(refused_rows, "cohort rows other than 2/4 refuse");
+    }
+
+    {
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        const PrefillCapabilities caps{true, true, true};
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            for (const bool wmma : {false, true}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.prompt_grouped_moe_request = true;
+                prompt.prompt_moe_wmma_request = wmma;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options score = prompt;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                Options server = prompt;
+                server.tokens.clear();
+                server.http_serve = true;
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(scored.admitted && scored.error.empty() && teacher_forced_tiled(scored.options),
+                    "teacher scorer admits the capability prompt: " + scored.reason + " " + scored.error);
+                expect(served.options.automatic_prefill && cli.options.automatic_prefill &&
+                    scored.options.known_prefix_prefill_rows == served.options.known_prefix_prefill_rows &&
+                    scored.options.known_prefix_output_policy == KnownWindowOutputPolicy::all_rows &&
+                    served.options.known_prefix_output_policy == KnownWindowOutputPolicy::terminal_row,
+                    "server and scorer use the same context tile with their respective output policies: " + served.serve_prefill_notice);
+                expect(scored.options.known_window_router_rows && scored.options.known_prefix_expert_union &&
+                    served.options.known_window_router_rows && served.options.known_prefix_expert_union &&
+                    cli.options.known_prefix_expert_union &&
+                    scored.options.prompt_moe_wmma == (wmma && tier != "exact") &&
+                    served.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    cli.options.prompt_moe_wmma == scored.options.prompt_moe_wmma &&
+                    numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    numerical_profile_pair_identity(numerical_profile_pair(scored.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(cli.options)),
+                    "CLI/server/scorer agree on grouped routing and numerical identity for " + std::string(tier));
+                score.prompt_grouped_moe_request.reset();
+                const auto incumbent = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(incumbent.admitted &&
+                    incumbent.options.known_prefix_expert_union &&
+                    incumbent.options.prompt_moe_wmma == (wmma && tier != "exact"),
+                    "with no override the capability route groups experts (default on); WMMA stays an explicit FAST/TURBO request");
+                score.prompt_grouped_moe_request = false;
+                const auto forced_off = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(forced_off.admitted && !forced_off.options.known_prefix_expert_union && !forced_off.options.prompt_moe_wmma,
+                    "an explicit grouped MoE off switch suppresses the WMMA request");
+                score.prompt_capability = false;
+                const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),
+                    "an unavailable prompt route fails the scorer instead of silently scoring serial");
+            }
+        }
+    }
+
+    // 6. The tier switch end to end (CLI, server, scorer): TURBO engages the FP16 families by default, FAST only on the
+    // explicit switch, EXACT never; the route arithmetic receipt follows.
+    {
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        const PrefillCapabilities caps{true, true, true};
+        constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.capability_prompt_f16_request = request;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options server = prompt;
+                server.tokens.clear();
+                server.http_serve = true;
+                Options score = prompt;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const bool on = tier != "exact" && request.value_or(tier == "turbo");
+                const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
+                expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
+                expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
+                    served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
+                    scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
+                    "FP16 families follow the tier rule on every entry point: " + what);
+                expect(cli.arithmetic_fallback == (on ? "" : "capability-exact-prompt") &&
+                    cli.options.numerical_profile == DecodeNumericalProfile::exact_v5 && !cli.options.prefill_numerical_profile,
+                    "route arithmetic receipt and unsplit decode profile: " + what + " fallback '" + cli.arithmetic_fallback + "'");
+                expect(numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    (numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
+                        strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5)) == !on,
+                    "numerical identity: unchanged when off, own identity when on: " + what);
+                expect(on ? cli.options.capability_prompt_f16_receipt.starts_with("prompt_f16=") &&
+                        cli.organization.prompt_capability_receipt.find("gdn_in=engaged") != std::string::npos :
+                    cli.options.capability_prompt_f16_receipt.find("engaged") == std::string::npos,
+                    "receipt names the engaged families: " + what + " '" + cli.organization.prompt_capability_receipt + "'");
+            }
+        }
     }
 
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }

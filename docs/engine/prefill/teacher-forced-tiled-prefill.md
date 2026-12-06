@@ -16,6 +16,45 @@ known-prefix route with a numerical profile, the run states the full v5 organiza
 (a bare `--numerical-profile` is rejected there); the serial route resolves the same organization
 automatically, and both produce the same logits.
 
+## Qualifying the automatic prompt route
+
+Use `--teacher-forced-score=prompt --generate 1` to score the route selected by
+the shared prompt resolver for the model, profile and lever settings. Supply
+the server's admitted `--context` when comparing its tile policy. The scorer
+uses the same block ladder, including merged or balanced blocks, and computes
+every row's R1 head. A refusal of automatic admission fails the command.
+The `strix-teacher-prompt/v1` stderr receipt records the admitted tile and
+the number of tiled and total input rows. A short unpadded suffix can still
+be scored by the serial decode path.
+
+For the Qwen prompt MoE WMMA gate, `tools/qwen4/gate_capture.py engine
+--native-reference` emits the EXACT recording and null arms and the FAST
+replay and free-running arms using the same pack. Set
+`STRIX_QWEN_PROMPT_CAPABILITY=1`, `STRIX_QWEN_PROMPT_GROUPED_MOE=1` and
+`STRIX_QWEN_PROMPT_MOE_WMMA=1` on all arms for a grouped EXACT reference.
+The WMMA switch applies only to admitted FAST or TURBO routes. Pass
+`--require-prompt-moe-wmma` to `tools/strix-gate/gate_v2.py qual` with
+`--format spool-tail`. The gate requires tiled coverage in the scoring
+window, matching tile and row coverage across arms, an execution witness in
+both FAST arms, and the normal route-file replay evidence.
+
+On the same capability prompt route, `--profile turbo` (or
+`STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
+dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
+WMMA forms (`launch_dense_f16`, or its same-bits `STRIX_QPF2K_DENSE` tiled
+form) for each family whose widths those kernels take and whose sites reach
+them without dense A8 (the QSA output needs the decode wave8 Q8_0 output
+organization). An engaged family runs FP16 on every whole 32-row group of the
+prompt at any row count, independent of `STRIX_QPF2K_DENSE` and the dense A8
+row width; the 8..24-row remainder keeps the exact rows, as in the fast
+prefill profile. HC is admitted only for a geometry the HC launcher compiles
+WMMA forms for, and the launcher gates it at run time (fast path: split-K +
+lane-chain wide rows; prompt-only geometry: Q8_0 packs and the out16 or
+output-2 WMMA output). EXACT and quality never take it. The `qwen prompt
+capability` stderr line and the `qwen.capability_prompt_f16` route-receipt
+lever list every family as `engaged`, `launcher-gated:<gate>` (HC) or
+`declined:<reason>`; the arithmetic has its own profile-pair identity.
+
 ## Execution
 
 - Every complete T-row block runs with every row's LM head (no block is headless). The head of a block
@@ -55,6 +94,6 @@ the existing prefill/decode profile identities.
 
 ## Exactness
 
-Within one numerical profile the tiled prefill reproduces the serial rows bit for bit, and the multi-row
+On the bit-equivalent tiled route qualified in D-034, the tiled prefill reproduces the serial rows bit for bit, and the multi-row
 head reproduces the R1 head per row, so the logits file is byte-identical to the serial route's file for
 the same inputs. This is checked on full-model runs, not inferred; see docs/decisions/decision-register.md (D-034).

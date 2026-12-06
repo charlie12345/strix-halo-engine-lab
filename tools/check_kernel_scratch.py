@@ -18,6 +18,8 @@ over the allowance that the file does not list (a new kernel or a new fault) or 
 Known lines: `<kernel-name> private=N vgpr_spill=N sgpr_spill=N [dynamic_stack=1] [vgpr=N] [sgpr=N] [lds=N]`
 (the maximum observed over the toolchains the CI and the nodes use). The list may only shrink: with
 --known-base BASE (the same file at the base commit) a kernel absent from BASE or a value above BASE fails.
+A renamed kernel (same code, new symbol) carries `from=<old kernel-name>`: it passes when the old name is in BASE,
+is no longer listed itself, is claimed by no other line, and every value is at or below the old name's record.
 --write-known FILE writes the kernels at fault, merged (maximum per value) with --known when given.
 --summary FILE appends the verdict and the failure lines as Markdown (the CI passes $GITHUB_STEP_SUMMARY).
 
@@ -230,7 +232,9 @@ KNOWN_KEYS = ("private", "vgpr_spill", "sgpr_spill", "dynamic_stack") + BUDGET_K
 
 
 def parse_known(lines):
-    """{kernel name: {key: recorded maximum}} of the kernels over the allowance when the baseline was recorded."""
+    """{kernel name: {key: recorded maximum}} of the kernels over the allowance when the baseline was recorded.
+
+    A rename line also holds {"from": old kernel name} (see known_growth)."""
     known = {}
     for line in lines:
         line = line.split("#", 1)[0].strip()
@@ -242,8 +246,12 @@ def parse_known(lines):
         values = {}
         for field in fields[1:]:
             key, sep, value = field.partition("=")
+            if key == "from" and sep and value and value != fields[0] and key not in values:
+                values[key] = value
+                continue
             if not sep or key not in KNOWN_KEYS or not value.isdigit() or key in values:
-                raise SystemExit("known field %r: expected one of %s=N, once" % (field, "/".join(KNOWN_KEYS)))
+                raise SystemExit("known field %r: expected one of %s=N or from=<old kernel name>, once"
+                                 % (field, "/".join(KNOWN_KEYS)))
             values[key] = int(value)
         known[fields[0]] = values
     return known
@@ -277,20 +285,48 @@ def uncovered(known, row, found):
 
 
 def known_growth(known, base):
-    """['name: reason'] of the entries a change added to the known list or raised above the base commit's."""
+    """['name: reason'] of the entries a change added to the known list or raised above the base commit's.
+
+    A line with from=OLD is a rename: it is measured against OLD's base record, OLD must be in the base list and gone
+    from this one, and no two lines may claim the same OLD (one record never funds two kernels). A rename line the
+    base already carries (same name, same from=) is an unchanged entry and is held to its own base record."""
     out = []
+    claims = {}
     for name, values in sorted(known.items()):
-        if name not in base:
-            out.append("%s: not in the base list" % name)
-            continue
-        out.extend("%s: %s %d above the base %d" % (name, k, v, base[name].get(k, 0))
-                   for k, v in sorted(values.items()) if v > base[name].get(k, 0))
+        old = values.get("from")
+        if old is not None and name in base and base[name].get("from") == old:
+            old = None  # the base already holds this rename line: an unchanged entry, held to its own base record
+        if old is None:
+            if name not in base:
+                out.append("%s: not in the base list" % name)
+                continue
+            record = base[name]
+        else:
+            if name in base:
+                out.append("%s: from=%s, but the name is already in the base list" % (name, old))
+                continue
+            if old not in base:
+                out.append("%s: from=%s, which is not in the base list" % (name, old))
+                continue
+            if old in known:
+                out.append("%s: from=%s, which is still listed" % (name, old))
+                continue
+            if old in claims:
+                out.append("%s: from=%s, already claimed by %s" % (name, old, claims[old]))
+                continue
+            claims[old] = name
+            record = base[old]
+        out.extend("%s: %s %d above the base %d" % (name, k, v, record.get(k, 0))
+                   for k, v in sorted(values.items()) if k != "from" and v > record.get(k, 0))
     return out
 
 
 def known_line(name, values):
     keys = [k for k in KNOWN_KEYS if k in ("private", "vgpr_spill", "sgpr_spill") or values.get(k)]
-    return "%s %s\n" % (name, " ".join("%s=%d" % (k, values.get(k, 0)) for k in keys))
+    fields = ["%s=%d" % (k, values.get(k, 0)) for k in keys]
+    if "from" in values:
+        fields.append("from=%s" % values["from"])
+    return "%s %s\n" % (name, " ".join(fields))
 
 
 def write_summary(path, title, verdict, lines):
@@ -413,8 +449,26 @@ def self_test():
     expect(known_growth({"k_old": dict(known["k_old"], private=65)}, known) == ["k_old: private 65 above the base 64"],
            "planted control: a raised record fails")
     expect(known_growth({"k_old": dict(known["k_old"], private=32)}, known) == [], "a lowered record passes")
+    renamed = parse_known(["k_new private=64 vgpr_spill=2 sgpr_spill=0 from=k_old"])
+    expect(renamed == {"k_new": {"private": 64, "vgpr_spill": 2, "sgpr_spill": 0, "from": "k_old"}}, "from= parsed")
+    expect(known_growth(renamed, known) == [], "a rename at or below the old record passes")
+    expect(known_growth({"k_new": dict(renamed["k_new"], private=65)}, known) == ["k_new: private 65 above the base 64"],
+           "planted control: a rename above the old record fails")
+    expect(known_growth({"k_new": dict(renamed["k_new"], sgpr_spill=1)}, known) == ["k_new: sgpr_spill 1 above the base 0"],
+           "planted control: a rename with a new spill kind fails")
+    expect(known_growth({"k_new": dict(renamed["k_new"], **{"from": "k_gone"})}, known)
+           == ["k_new: from=k_gone, which is not in the base list"], "planted control: a rename of an unknown kernel fails")
+    expect(known_growth(dict(renamed, k_old=known["k_old"]), known) == ["k_new: from=k_old, which is still listed"],
+           "planted control: a rename that keeps the old line fails")
+    expect(known_growth(dict(renamed, k_two=dict(renamed["k_new"])), known) == ["k_two: from=k_old, already claimed by k_new"],
+           "planted control: two renames of one record fail")
+    expect(known_growth({"k_stack": dict(known["k_stack"], **{"from": "k_old"})}, known)
+           == ["k_stack: from=k_old, but the name is already in the base list"],
+           "planted control: from= on a base name fails")
+    expect(parse_known([known_line("k_new", renamed["k_new"])]) == renamed, "rename line round trip")
     expect(parse_known([known_line("k_stack", known["k_stack"])]) == {"k_stack": known["k_stack"]}, "known line round trip")
-    for bad in (["k"], ["k private=x"], ["k regs=1"], ["k private=1 private=2"], ["k private=1", "k private=2"]):
+    for bad in (["k"], ["k private=x"], ["k regs=1"], ["k private=1 private=2"], ["k private=1", "k private=2"],
+                ["k private=1 from="], ["k private=1 from=k"], ["k private=1 from=a from=b"]):
         try:
             parse_known(bad)
             failures.append("planted control: malformed known list %r accepted" % bad)
@@ -478,6 +532,9 @@ def main():
     ap.add_argument("--isa-base", action="append", help="base-tree binary (repeatable): fail when a matching kernel's machine code changed")
     ap.add_argument("--isa-kernels", default="*", help="fnmatch pattern of the functions --isa-base compares")
     ap.add_argument("--known", help="known over-allowance kernels: pass while at or below their recorded values")
+    ap.add_argument("--known-toolchain", action="append", default=[],
+                    help="records measured on one toolchain only (repeatable): they cover kernels like --known but take no "
+                         "part in the --known-base growth check or in --write-known")
     ap.add_argument("--known-base", help="the known list at the base commit: fail when --known adds or raises an entry")
     ap.add_argument("--write-known", help="write the kernels at fault (merged with --known, maximum per value)")
     ap.add_argument("--summary", help="append the verdict and failure lines as Markdown (e.g. $GITHUB_STEP_SUMMARY)")
@@ -550,6 +607,16 @@ def main():
     if args.allowance:
         rules = load_allowance(args.allowance)
         known = load_known(args.known) if args.known else None
+        cover = known  # known + toolchain-only records (coverage only)
+        if args.known_toolchain:
+            cover = {name: dict(values) for name, values in (known or {}).items()}
+            for path in args.known_toolchain:
+                for name, values in load_known(path).items():
+                    entry = cover.setdefault(name, {})
+                    for k, v in values.items():
+                        if k == "from":  # rename marker of the CI list: not a measured value
+                            continue
+                        entry[k] = max(entry.get(k, 0), v)
         failed = []    # (row, faults the baseline does not cover, its record or None)
         covered = {}   # known kernel name -> rows at fault within their record
         at_fault = {}  # kernel name -> maximum per value over its rows at fault (for --write-known)
@@ -562,15 +629,15 @@ def main():
                 record[k] = max(record.get(k, 0), r[k])
             for k, v, _ in found:
                 record[k] = max(record.get(k, 0), v)
-            rest = found if known is None else uncovered(known, r, found)
+            rest = found if cover is None else uncovered(cover, r, found)
             if rest:
-                failed.append((r, rest, None if known is None else known.get(r["name"])))
+                failed.append((r, rest, None if cover is None else cover.get(r["name"])))
             else:
                 covered.setdefault(r["name"], []).append(r)
         lines = []
         for r, rest, record in failed:
             scratch = [f for f in rest if f[0] not in BUDGET_KEYS]
-            if known is None:
+            if cover is None:
                 tag = ""
             elif record is None:
                 tag = " [new kernel over the allowance]"

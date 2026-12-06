@@ -10,6 +10,10 @@
 
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <span>
+
 // HIP body of the grouped decode glue (see prepared_gqa_glue.hpp). Every stage calls the function of its separate
 // launch: causal_conv::detail::convolve_channel (decode, one row), ops::norm::clip_head_lanes (the lane tree of
 // clip_body), ops::norm::rmsnorm_wave_row (one wave per row of rmsnorm_wave_rows_kernel), and the
@@ -40,7 +44,7 @@ __device__ __forceinline__ void store_prepared_head(const PreparedGqaGlueArgs& a
 
 template <class Shape, kv::Form Form>
 __device__ __forceinline__ void store_paged_head(const PagedGlueArgs<Form>& args, unsigned head, bool key) {
-    static_assert(Shape::kHeadWidth == 128U);
+    static_assert(paged_kv::hip_packed_store(Shape::kHeadWidth));
     if (threadIdx.x >= 32U || paged_kv::failed_append(args.kv.failure)) return;
     const unsigned position = args.device_position ? *args.device_position : args.position;
     if (!prepared_kv_position_valid(args.kv, position)) return;
@@ -115,6 +119,148 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
     }
 }
 
+// Multi-row prologue: the glue above over every row of a verify pass, one launch per visit instead of the eight
+// separate stages (key conv, value conv, query clip, key clip, value RMS, relative clip, relative logits, sinks
+// round). Grid (Plan::kBlocks, rows); blockIdx.y is the row. Rows are either host windows (PrologueBatch, the
+// request groups of the call) or device lanes (PreparedGqaStepLanes, a replayed step). Every element runs the
+// function of its separate launch, so the bits equal the stage-by-stage sequence of a folding backend.
+inline constexpr unsigned kPrologueGroupBlock = 16U;
+
+struct PrologueGroup {
+    unsigned first_position;
+    unsigned rows;
+    unsigned first_row;
+    float* key_history;
+    float* value_history;
+    float* key_tape;
+    float* value_tape;
+};
+
+struct PrologueBatch {
+    PrologueGroup groups[kPrologueGroupBlock];
+    unsigned count;
+};
+
+struct PrologueWindow {
+    unsigned first_row;
+    unsigned rows;
+    float* history;
+    float* tape;
+    bool writes;
+};
+
+__device__ __forceinline__ const PrologueGroup& prologue_group(const PrologueBatch& batch, unsigned row) {
+    unsigned lo = 0U, hi = batch.count;
+    while (lo + 1U < hi) {
+        const unsigned mid = (lo + hi) / 2U;
+        if (row < batch.groups[mid].first_row) hi = mid;
+        else lo = mid;
+    }
+    return batch.groups[lo];
+}
+
+// The window of a lane row as convolve_lane_rows sees it: a non-writing lane convolves against zero history; a lane
+// that continues a window belongs to the head lane's rows (state::lane_continues_window).
+template <unsigned HistoryRows>
+__device__ __forceinline__ PrologueWindow prologue_lane_window(const PreparedGqaStepLanes& step, unsigned row, bool key) {
+    const auto& view = step.lanes;
+    if (!state::lane_writes(view, row)) return {row, 1U, nullptr, nullptr, false};
+    const state::LaneState<float> history{view, key ? step.key_history : step.value_history,
+                                         key ? step.key_tape : step.value_tape};
+    unsigned first = row;
+    while ((history.tape.state != state::kNoLanePlane || row - first < HistoryRows) &&
+           state::lane_continues_window(view, first)) --first;
+    const bool owner = first == row;
+    const unsigned rows = owner ? history.window_rows(first) : row - first + 1U;
+    return {first, rows, owner ? history(first) : nullptr, history.tapes(first) ? history.tape_of(first) : nullptr,
+            true};
+}
+
+template <class Shape, bool Full, bool Check, bool Lanes>
+__global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared_gqa_prologue_kernel(
+    const PreparedGqaGlueArgs args, const PrologueBatch batch, const PreparedGqaStepLanes step,
+    const unsigned first_row, const bool wide) {
+    using Plan = PreparedGqaGluePlan<Shape>;
+    static_assert(kClipLanes<Shape::kHeadWidth> == Plan::kThreads && kClipLanes<Shape::kRelativeWidth> == 32U);
+    static_assert(rms_waves(Shape::kHeadWidth) <= 4U);
+    __shared__ float reductions[Plan::kThreads];
+    const unsigned lane = threadIdx.x;
+    const unsigned row = first_row + blockIdx.y;
+    const auto block = Plan::block(blockIdx.x);
+    const unsigned head = block.head;
+    const PrologueGroup* group = nullptr;
+    if constexpr (!Lanes) group = &prologue_group(batch, row);
+    const auto absolute = [&](unsigned index) -> unsigned {
+        if constexpr (Lanes) return state::lane_position(step.lanes, index);
+        else return (args.device_position ? *args.device_position : group->first_position) + index - group->first_row;
+    };
+
+    const auto line = std::size_t{row} * Shape::kQueryHeads + head;
+    if (block.role == PreparedGqaGlueRole::query_clip) {
+        clip_projected_head<Shape, false>(args, row, absolute(row), head, reductions, lane);
+        if (lane == 0U) round_sink<Shape, Check>(args, line);
+        return;
+    }
+    if (block.role == PreparedGqaGlueRole::relative_chain) {
+        clip_projected_head<Shape, true>(args, row, absolute(row), head, reductions, lane);
+        if (args.relative_image) {
+            __syncthreads();  // the logits of this head read all its clipped features
+            project_relative_head<Shape, Check>(args, line, wide);
+        }
+        return;
+    }
+
+    const bool key = block.role == PreparedGqaGlueRole::key_chain;
+    const PrologueWindow window = [&] {
+        if constexpr (Lanes) return prologue_lane_window<Shape::kConvTaps - 1U>(step, row, key);
+        else return PrologueWindow{group->first_row, group->rows, key ? group->key_history : group->value_history,
+                                   key ? group->key_tape : group->value_tape, true};
+    }();
+    const unsigned local = row - window.first_row;
+    // The first block of a window (per K/V head) owns the rows that read the old history and commits it once after
+    // them; every later row reads only input rows and is convolved by its own block.
+    constexpr unsigned history_rows = Shape::kConvTaps - 1U;
+    if (local != 0U && local < history_rows) return;
+    const unsigned end = local == 0U ? min(window.rows, max(history_rows, 1U)) : local + 1U;
+    constexpr core::ShortConvolution conv_plan{Shape::kKvWidth, Shape::kConvTaps, Full ? Shape::kKvHeads : 0U, 1.0F,
+                                               Full ? Shape::kFullConvDivisor : Shape::kLocalConvDivisor};
+    const auto offset = std::size_t{window.first_row} * Shape::kKvWidth;
+    const auto* dynamic = key ? args.dynamic_keys : args.dynamic_values;
+    const core::causal_conv::Args conv{window.rows, (key ? args.raw_keys : args.raw_values) + offset,
+        key ? args.key_convolution : args.value_convolution,
+        Full ? dynamic + std::size_t{window.first_row} * Shape::kKvHeads * Shape::kConvTaps : nullptr,
+        window.history, (key ? args.key : args.value) + offset};
+    const auto channel = std::size_t{head} * Shape::kHeadWidth + lane;
+    using Ops = core::causal_conv::OrderedOps;
+
+    for (unsigned j = local; j < end; ++j) {
+        if (lane < Shape::kHeadWidth) {
+            if (key) core::causal_conv::detail::convolve_channel<Full, false, false, true, Ops, Lanes>(
+                conv_plan, conv, Shape::kHeadWidth, channel, j, window.rows);
+            else core::causal_conv::detail::convolve_channel<Full, false, true, true, Ops, Lanes>(
+                conv_plan, conv, Shape::kHeadWidth, channel, j, window.rows);
+            if (window.tape) {
+                const auto index = std::size_t{j} * Shape::kKvWidth + channel;
+                window.tape[index] = core::causal_conv::detail::input_value<true>(conv.input[index]);
+            }
+        }
+        float* const out = conv.output + std::size_t{j} * Shape::kKvWidth;
+        if (key) {
+            const ops::norm::Bf16HeadClipArgs clip{out, nullptr, out, 1U, Shape::kKvHeads, Shape::kHeadWidth,
+                                                   Shape::kAttentionEpsilon, Shape::kQkClip, {}};
+            ops::norm::clip_head_lanes<kClipLanes<Shape::kHeadWidth>>(clip, head, 0U, reductions, lane);
+        } else {
+            __syncthreads();  // the wave below reads the whole head, written by the other lanes
+            if (lane < 32U)
+                ops::norm::rmsnorm_wave_row<ops::norm::Bf16OrderedOperandsTraits, rms_waves(Shape::kHeadWidth)>(
+                    out, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16OrderedOperandsTraits::ScaleFormat{},
+                    Shape::kHeadWidth, args.value_rms_epsilon, out, Shape::kHeadWidth, head, lane);
+        }
+    }
+    if (local == 0U && window.writes && lane < Shape::kHeadWidth)
+        core::causal_conv::detail::commit_channel<true>(conv_plan, conv, channel);
+}
+
 }  // namespace glue_detail
 
 template <class Shape>
@@ -129,7 +275,7 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
         return hipErrorInvalidValue;
     const bool wide = args.relative_image && prepared_gqa_glue_wide<Shape>(args);
     if (destination) {
-        if constexpr (Shape::kHeadWidth == 128U) {
+        if constexpr (paged_kv::hip_packed_store(Shape::kHeadWidth)) {
             if (!args.failure || !args.kv.failure || args.kv.slots == 0U ||
                 destination.pages.block_rows != attn::kv_grouped_rows::page_rows_for(destination.form))
                 return hipErrorInvalidValue;
@@ -150,6 +296,7 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
                 case kv::Form::int8_token: return launch_paged.template operator()<kv::Form::int8_token>();
                 case kv::Form::int4_g16: return launch_paged.template operator()<kv::Form::int4_g16>();
                 case kv::Form::nvfp4_g16_paged: return launch_paged.template operator()<kv::Form::nvfp4_g16_paged>();
+                case kv::Form::e4m3_e8m0_g32: return launch_paged.template operator()<kv::Form::e4m3_e8m0_g32>();
                 default: break;
             }
         }
@@ -167,6 +314,69 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
         else launch.template operator()<false, false>();
     }
     return hipGetLastError();
+}
+
+// The multi-row prologue (glue_detail::prepared_gqa_prologue_kernel) over `rows` rows of host windows (`groups`,
+// in row order) or of device lanes (`lanes`). The caller's convolutions fold their rounds (RoundInput, rounded value
+// store, rounded tapes); histories and tapes come from the groups or lanes, args' own history fields are unused.
+// The KV cache append stays with the attention stage.
+template <class Shape>
+hipError_t enqueue_prepared_gqa_prologue(const PreparedGqaGlueArgs& args, unsigned rows,
+                                         std::span<const PreparedGqaGroup> groups, const PreparedGqaStepLanes* lanes,
+                                         hipStream_t stream) {
+    using namespace glue_detail;
+    using Plan = PreparedGqaGluePlan<Shape>;
+    if (rows == 0U || rows > 65535U || (lanes && lanes->lanes.lanes != rows) || (!lanes && groups.empty()) ||
+        !args.query || !args.key || !args.value || !args.raw_keys || !args.raw_values || !args.key_convolution ||
+        !args.value_convolution || !args.relative_features || !args.sinks || !args.query_gain ||
+        !args.relative_gain || !(args.value_rms_epsilon > 0.0F) ||
+        (args.full && (!args.dynamic_keys || !args.dynamic_values)) ||
+        (args.relative_image && (!args.relative_logits || !args.relative_bias)))
+        return hipErrorInvalidValue;
+    if (args.device_position && (lanes || groups.size() != 1U)) return hipErrorInvalidValue;
+    if (!lanes) {
+        std::size_t total = 0U;
+        for (const auto& group : groups) {
+            if (!group.rows || !group.key_history || !group.value_history) return hipErrorInvalidValue;
+            total += group.rows;
+        }
+        if (total != rows) return hipErrorInvalidValue;
+    }
+    const bool wide = args.relative_image && prepared_gqa_glue_wide<Shape>(args);
+    const auto launch = [&]<bool Lanes>(const PrologueBatch& batch, unsigned first, unsigned count) {
+        const dim3 grid(Plan::kBlocks, count);
+        const auto step = lanes ? *lanes : PreparedGqaStepLanes{};
+        const auto submit = [&]<bool Full, bool Check> {
+            prepared_gqa_prologue_kernel<Shape, Full, Check, Lanes>
+                <<<grid, Plan::kThreads, 0, stream>>>(args, batch, step, first, wide);
+        };
+        if (args.full) {
+            if (args.failure) submit.template operator()<true, true>();
+            else submit.template operator()<true, false>();
+        } else {
+            if (args.failure) submit.template operator()<false, true>();
+            else submit.template operator()<false, false>();
+        }
+        return hipGetLastError();
+    };
+    if (lanes) return launch.template operator()<true>(PrologueBatch{}, 0U, rows);
+    unsigned first = 0U;
+    for (std::size_t base = 0U; base < groups.size();) {
+        PrologueBatch batch{};
+        batch.count = static_cast<unsigned>(std::min<std::size_t>(kPrologueGroupBlock, groups.size() - base));
+        unsigned end = first;
+        for (unsigned i = 0U; i < batch.count; ++i) {
+            const auto& group = groups[base + i];
+            batch.groups[i] = {group.first_position, group.rows, end, group.key_history, group.value_history,
+                               group.key_tape, group.value_tape};
+            end += group.rows;
+        }
+        if (const auto status = launch.template operator()<false>(batch, first, end - first); status != hipSuccess)
+            return status;
+        first = end;
+        base += batch.count;
+    }
+    return hipSuccess;
 }
 
 }  // namespace strix::attn_core

@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace strix::serve {
@@ -38,13 +39,13 @@ public:
     RoundProposer(Decoder& decoder, unsigned positions, const std::string& dspark,
                          const std::string& dflash, bool block_wins_ties, profile::Name tier, unsigned lane_slots,
                          bool mixed_dspark, bool mixed_dflash, bool served_block, bool cohort_forward,
-                         const profile::Lookup& draft_env = {})
+                         const profile::Lookup& draft_env = {}, spec::AdaptiveDraftPolicy adaptive_draft = {})
         : decoder_(decoder), positions_(positions), resident_lanes_(lane_slots), admitted_(cohort_forward ? lane_slots : 0U),
           block_offer_by_slot_(mixed_dflash ? lane_slots : 0U, kNoOffer),
           price_round_drafts_(serve::cohort_schedule_calibration_enabled(tier == profile::Name::standard) &&
                               serve::mixed_row_cost_enabled()),
           block_wins_ties_(block_wins_ties), mixed_dspark_(mixed_dspark), mixed_dflash_(mixed_dflash),
-          tier_(tier), served_block_(served_block) {
+          tier_(tier), served_block_(served_block), adaptive_draft_(std::move(adaptive_draft)) {
         const auto cohort_rows = cohort_forward ? exec::kCohortTableMaxRows : 0U;
         if (!dspark.empty())
             dspark_.emplace(decoder, positions, dspark, mixed_dspark ? lane_slots : 1U, cohort_rows);
@@ -68,7 +69,7 @@ public:
         if (dflash_ && dflash_->round_reused_drafts() != 0U)
             std::fprintf(stderr, "%s speculative round reused_drafts=%llu\n", Binding::model.data(),
                          static_cast<unsigned long long>(dflash_->round_reused_drafts()));
-        resident_owner_.report(dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+        resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : dflash_ && !dflash_->failed() ? "dflash" : "dspark");
     }
 
     // Every healthy model drafter is offered alongside the lookup arm.
@@ -115,11 +116,9 @@ public:
         if (!spec::resident_block_pass_requested(sampler, Binding::resident_sampling(tier_), served_block_) ||
             !decoder_.admits_resident_draft_verify() || !restart(lane, position)) return {};
         const auto first = static_cast<std::uint32_t>(position);
-        if (dflash_ && !dflash_->failed())
-            return resident_owner_.step(decoder_, *dflash_, anchor, first, room, stops, sampler, served_block_);
-        if (dspark_ && !dspark_->failed())
-            return resident_owner_.step(decoder_, *dspark_, anchor, first, room, stops, sampler);
-        return {};
+        return resident_owner_.step_with_drafters(decoder_, dflash_ && !dflash_->failed() ? &*dflash_ : nullptr,
+            dspark_ && !dspark_->failed() ? &*dspark_ : nullptr, adaptive_draft_, anchor, first, room, stops, sampler,
+            served_block_);
     }
 
     [[nodiscard]] std::optional<spec::RoundDeviceTimes> resident_round_device_times() const override {
@@ -195,12 +194,23 @@ public:
                 (sidecar_round_available() && has_sidecar_slot(lane)));
     }
 
+    [[nodiscard]] bool wide_draft_eligible(std::uint64_t position) const override {
+        // The wide prepared layout is the block drafter's. This predicate is
+        // evaluated before lazy admission, so it only tests bound capability.
+        return adaptive_draft_.arm(position, true, sidecar_round_available()) != spec::DraftArmKind::sidecar;
+    }
+
     bool reserve_resident_round(std::span<serve::CohortProposal> lanes) override {
         resident_sidecar_ = false;
         if (block_reply_pending_) return false;
         const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
-        if (block_round_available() && reserve_block_inputs(lanes, sampled)) return true;
-        if (sampled || wide_round_) return false;
+        const auto wants_sidecar = [&](const auto& lane) { return prefer_sidecar(lane); };
+        const bool some_sidecar = std::ranges::any_of(lanes, wants_sidecar);
+        if (!some_sidecar && block_round_available() && reserve_block_inputs(lanes, sampled)) return true;
+        // A captured resident round binds one proposal buffer. Heterogeneous
+        // rounds use the same verified eager path as other unreserved rounds.
+        if (sampled || (wide_round_ && !some_sidecar) ||
+            (some_sidecar && !std::ranges::all_of(lanes, wants_sidecar))) return false;
         resident_sidecar_ = sidecar_round_available() &&
             std::ranges::all_of(lanes, [&](const auto& lane) { return prepare_sidecar_slot(lane); }) &&
             dspark_->reserve_round_inputs(lanes);
@@ -232,6 +242,12 @@ private:
     }
     [[nodiscard]] bool sidecar_round_available() const {
         return mixed_dspark_ && dspark_ && !dspark_->failed();
+    }
+    [[nodiscard]] bool prefer_sidecar(const CohortProposal& lane) const {
+        return adaptive_draft_.enabled() && lane.output == CohortOutput::greedy && sidecar_round_available() &&
+            has_sidecar_slot(lane.lane) &&
+            adaptive_draft_.arm(lane.position, block_round_available() && has_block_slot(lane.lane), true) ==
+                spec::DraftArmKind::sidecar;
     }
     [[nodiscard]] bool has_block_slot(std::uint32_t lane) const {
         return lane < decoder_.cohort_draft_slots() && (admitted_.empty() || admitted_.at(lane).block);
@@ -293,7 +309,7 @@ public:
             const DFlashTarget target{decoder_};
             for (const auto& lane : lanes) {
                 if ((lane.output != serve::CohortOutput::greedy && !decoder_.samples_windows_in_round()) ||
-                    lane.room == 0U || !has_block_slot(lane.lane) ||
+                    lane.room == 0U || prefer_sidecar(lane) || !has_block_slot(lane.lane) ||
                     !decoder_.cohort_draft_ready(lane.lane, lane.position) ||
                     !prepare_legacy_block_slot(lane.lane)) continue;
                 const auto position = static_cast<unsigned>(lane.position);
@@ -305,8 +321,10 @@ public:
             try {
                 const bool has_sidecar = sidecar_round_available();
                 const bool complete_batch = block_lanes_.size() == lanes.size();
-                if (!block_lanes_.empty() && (complete_batch || !has_sidecar || admitted_.empty())) {
-                    if ((!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
+                const bool split_sources = has_sidecar && !complete_batch &&
+                    std::ranges::any_of(lanes, [&](const auto& lane) { return prefer_sidecar(lane); });
+                if (!block_lanes_.empty() && (complete_batch || !has_sidecar || admitted_.empty() || split_sources)) {
+                    if (!split_sources && (!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
                         if (dflash_->reuse_round_drafts(block_lanes_, block_proposals_)) {
                             publish_block_offers();
                             return;
@@ -317,7 +335,7 @@ public:
                     }
                     dflash_->draft_lanes(block_lanes_, block_proposals_);
                     publish_block_offers();
-                    if (!admitted_.empty()) return;
+                    if (!admitted_.empty() && !split_sources) return;
                 }
             } catch (const std::runtime_error& error) {
                 decline_block_round(error);
@@ -515,6 +533,7 @@ private:
     bool mixed_dflash_;
     profile::Name tier_;
     bool served_block_;
+    spec::AdaptiveDraftPolicy adaptive_draft_;
     spec::ResidentBlockOwner resident_owner_;
     bool wide_round_ = false;
     bool resident_sidecar_ = false;

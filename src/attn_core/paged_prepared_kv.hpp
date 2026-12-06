@@ -169,6 +169,9 @@ __device__ __forceinline__ void store_hip_head128(Bf16Source source, std::uint8_
         store_int8_head128(source, codes, scales, failure);
     } else if constexpr (Form == kv::Form::int4_g16) {
         store_int4_head128(source, codes, scales, failure);
+    } else if constexpr (Form == kv::Form::e4m3_e8m0_g32) {
+        // The separate store's own pack (the write pass of enqueue_quantized): the same codes and E8M0 scales.
+        kv_pack::pack_head<Form, true>(source, 128U, codes, scales, nullptr, failure);
     } else {
         static_assert(Form == kv::Form::nvfp4_g16_paged);
         namespace codec = kv_pack::codec;
@@ -218,7 +221,7 @@ __device__ __forceinline__ void store_fused_head(Bf16Source source, LaneOf lane,
     auto* row = lane().write(ring, value, layout.bytes());
 #if defined(__HIPCC__)
     if constexpr (HipFast || Form == kv::Form::int8_token) {
-        if (HipFast || dim == 128U) {
+        if (HipFast || hip_packed_store(dim)) {
             store_hip_head128<Form>(source, layout.codes(row, head), layout.scales(row, head), failure);
             return;
         }
@@ -311,7 +314,7 @@ Error enqueue_quantized(Append a, const Lanes& block, Stream stream, bool fused)
             };
 #if defined(__HIPCC__)
             if constexpr (hip_paged_4bit(Form)) {
-                if (a.dim == 128U && hip_paged_4bit_store_enabled())
+                if (hip_packed_store(a.dim) && hip_paged_4bit_store_enabled())
                     return launch.template operator()<StorePass::hip_fused_4bit>();
             }
 #endif

@@ -86,8 +86,8 @@ std::unique_ptr<HipQsaCommittedAccess> HipQsaCommittedPool::before_rewrite(bool 
     std::uint32_t norm_type,const ModelContract& model,std::uint64_t first,std::uint32_t rows,void* raw_stream,bool certified) {
     auto& p=*impl_;const auto epoch=p.epoch.load();int device=-1;check_hip(hipGetDevice(&device),"MTP QSA lease device");
     if (!raw_stream || !raw || !generation || !norm.address || !norm.allocation_generation || norm.bytes<256 ||
-        raw_bytes>UINTPTR_MAX-raw || device!=p.device || p.stopped.load() || model.indexer_head_dim!=128 ||
-        model.indexer_n_heads!=4 || model.indexer_compress_ratio!=4 || raw_bytes/256U<p.plan.capacity)
+        raw_bytes>UINTPTR_MAX-raw || device!=p.device || p.stopped.load() || !qsa_shape::index_compiled(model.indexer_n_heads,model.indexer_head_dim) ||
+        model.indexer_compress_ratio!=qsa_shape::kCompressRatio || raw_bytes/qsa_shape::kPoolEntryBytes<p.plan.capacity)
         throw std::invalid_argument("MTP QSA lease owner/geometry is invalid");
     auto a=std::make_unique<HipQsaCommittedAccess::Impl>();a->owner=shared_from_this();a->service=&p;
     a->stream=static_cast<hipStream_t>(raw_stream);a->exceptions=std::uncaught_exceptions();

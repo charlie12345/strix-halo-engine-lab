@@ -51,7 +51,7 @@
 #else
         const bool row_split = step_attention_split_.row_split() && chunk_kind_ != MiniAppendKind::prefill;
 #endif
-        auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, chunk_kind_,
+        auto kv_write = attn_core::bind_prepared_kv_write(visits.front().state.kv, kHeadWidth, chunk_kind_,
             rows, visits.front().chunk.first_position, failure, row_split || !single || single->kv_pages ||
                 programs_.active_cohort_lanes() || programs_.active_window_lanes());
         const auto image_of = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
@@ -201,6 +201,9 @@
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
                 if (kv.pages) {
+                    if (attn::kv_grouped_rows::is_contiguous_ring(kv.pages, kv.keys))
+                        throw std::invalid_argument("Inkling 2 Mini: the E4M3 visit ring is one-lane only "
+                                                    "(STRIX_HIP_DECODE_FP8_RING=0 for lane replay)");
                     const unsigned window = mini_prepared_gqa_window(visit);
                     unsigned eager_splits = 0U;
                     if (host_attention_positions()) {

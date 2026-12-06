@@ -63,11 +63,19 @@ strix_servespec_host_test(NAME strix-cohort-lane-hooks-tests
 strix_servespec_host_test(NAME strix-cohort-forward-prompts-tests
     SOURCES tests/cohort_forward_prompts_tests.cpp
     LIBS strix_serve)
+if(TARGET strix_backend_cpu)
+    strix_servespec_host_test(NAME strix-mixed-forward-reference-tests
+        SOURCES tests/mixed_forward_reference_tests.cpp
+        LIBS strix_serve strix_backend_cpu)
+endif()
 # Lone-lane speculation (CohortConfig::lane_speculation) over a fake engine, a fake model drafter and a virtual clock:
 # the lane's decisions and ids == the command line's block continuation; hand-over at step boundaries, ids == solo.
 strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
     SOURCES tests/cohort_lane_speculation_tests.cpp
     LIBS strix_serve)
+if(TARGET strix-cohort-lane-speculation-tests)
+    add_test(NAME strix-adaptive-draft-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-draft)
+endif()
 # Composed full-depth speculative round switch (STRIX_SERVE_FIXED_ROUND): resolution, receipt, implied defaults.
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests
     SOURCES tests/serve/fixed_spec_round_tests.cpp
@@ -75,6 +83,11 @@ strix_servespec_host_test(NAME strix-fixed-spec-round-tests
 # Fixed served depth switch (STRIX_SERVE_FIXED_DEPTH): K for every live lane, structural caps only, receipt.
 strix_servespec_host_test(NAME strix-fixed-serve-depth-tests
     SOURCES tests/serve/fixed_serve_depth_tests.cpp
+    LIBS strix_serve)
+# Tail rounds of the fixed depth (STRIX_SERVE_TAIL_DEPTH): one depth per round from lane acceptance and measured walls;
+# busy-window steady / tail / wall receipt fields.
+strix_servespec_host_test(NAME strix-tail-round-depth-tests
+    SOURCES tests/serve/tail_round_depth_tests.cpp
     LIBS strix_serve)
 # Wide mixed verify graphs (STRIX_SERVE_WIDE_MIXED_GRAPHS, default off): verify-kind passes above the verify rows get a
 # padded class up to the pass budget; off keeps the incumbent clamp.

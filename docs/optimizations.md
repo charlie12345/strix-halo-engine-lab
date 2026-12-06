@@ -29,6 +29,15 @@
 
 Each fold keeps the reply bits of the separate launches and has a switch to turn it off: `STRIX_HIP_TAIL_READOUT` (the next residual readout as the O-projection tail's last-block epilogue; the epilogue also stores the next layer-input norm), `STRIX_HIP_CONTROLLER_SITE` (the one-row controller site q/k/v + down -> gate as one launch), `STRIX_INK_HIP_RMS_SET` (the norms of one site as one launch; prefill), `STRIX_SCREENED_HEAD_PICK_FOLD` (the screened head pick in pass 2), `STRIX_HEAD_RESCORE_SELECT_FOLD` (the rescore select in its histogram), `STRIX_HEAD_RESCORE_SCATTER_FOLD` (the rescore scatter as the pass-2 epilogue) and `STRIX_HIP_EMBED_NORM_FOLD` (the decode embedding gather as the embed-norm prologue). `=0` restores the separate launch.
 
+### Inkling 2 Mini HIP split residual schedule (turbo-wide plain, same bits)
+
+`STRIX_HIP_RESIDUAL_SPLIT=1` runs the one-row decode residual readout and the read+norm transition on eight workgroups
+(`core::residual_mix::launch_transition_split`): each workgroup reduces the virtual lanes `l == g (mod 8)` of the
+one-block halving tree, a grid barrier publishes the partial slots and every workgroup finishes the last three levels
+in the same order, so the stored rows equal the one-block launch bitwise (HIP transition fixture).
+The turbo-wide plain set binds it (same token ids as off); `=0` restores the one-block launches. Being bit-equal, it
+may also serve FAST and EXACT once their identity runs are recorded.
+
 ### FP8 attention tail guard
 
 The shared `live_tile_keys` guard bounds valid positions before reading an aligned E4M3 shadow tile. Its host oracle covers stale finite scales and nonfinite tail bytes. Device conformance and binding to the launched attention paths are pending.
@@ -836,15 +845,53 @@ gather itself is unchanged and finds the pages ready or joins them in flight.
 **Engine:** `qwen`. **Control:** `STRIX_QPF2K_COMPACT_IMAGES`. **Default:** ON for eligible full-T score-ring owners.
 
 The already BF16-rounded attention output uses half-size BF16 storage, with exact
-FP32 widening at projection and diagnostic readers. Raw GDN/QSA images and shared
-decode/MTP layouts remain FP32. `STRIX_QPF2K_COMPACT_IMAGES=0` independently restores
-FP32 output containers after restart. Calculated memory saving: 96 MiB per T8192 owner.
+FP32 widening at projection and diagnostic readers. The controls below govern the
+QSA and GDN projection workspaces independently. `STRIX_QPF2K_COMPACT_IMAGES=0`
+restores FP32 output containers after restart. Calculated memory saving: 96 MiB per T8192 owner.
 Native local CI passed host/HIP fixtures and the 32K last-row bitwise logit check.
 Interleaved A/B was neutral within noise (OFF 19.95 s, n=2, versus default 20.09 s);
 no speed gain claimed. Numerical identity is unchanged; physical execution identity
 and workspace pricing change. The seven-state-payload comparison remains open
 and nonblocking. See the
 [reader audit and native gate](engine/prefill/compact-stage-images.md). No measured gain is claimed.
+
+### Compact QSA projection inputs
+
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
+
+The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
+`STRIX_QPF2K_COMPACT_INPUTS=1` when the launch is prepared, and its FP32 kernels keep their previous registers and scratch.
+
+Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
+BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.
+The calculated workspace saving is 208 MiB at T8192 for the Flash Next fixture.
+`0` restores the FP32 containers. CLI and HTTP report the switch through the
+shared profile resolver. Native bit identity and timing are pending.
+
+### Fused QSA norm, RoPE and KV append
+
+**Engine:** `qwen` (HIP). **Control:** `STRIX_QSA_NORM_APPEND`. **Default:** `0` in every tier pending native checks.
+
+Set `1` before startup to combine the wave norm, the raw index key store
+and KV append on admitted direct and batched prefill groups with BF16 KV. The
+fused launch keeps the separate wave launch's row-packed wave mapping and reads
+the group's RoPE coefficient table, so it adds no trigonometry or workgroup
+barrier. The shared wave body reads either FP32 or compact BF16 inputs. `0`
+restores the separate launches. Native identity checks cover both workspace formats, and
+an interleaved timing check covers launch count and prefill time.
+
+### Compact GDN prefill projection workspace
+
+**Engine:** `qwen` (HIP). **Control:** `STRIX_GDN_PREFILL_BF16_WORKSPACE`. **Default:** `0` in every tier pending native checks.
+
+The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
+`STRIX_GDN_PREFILL_BF16_WORKSPACE=1` at the first GDN prefill, and its FP32 kernels keep their previous registers and scratch.
+
+Set `1` before startup to store T-row GDN QKV and Z projections in BF16 while
+retaining FP32 normalized Q/K and recurrent state. On all-Q8 known prefill,
+`STRIX_PREFILL_GDN_Q8_ROWS=1` also selects the wide entry. `0` restores FP32
+projection storage. Qualification requires a run that exercises the compact
+consumer and checks identity, register usage, scratch and timing.
 
 ### Combined QPF2K and wrapper defaults
 

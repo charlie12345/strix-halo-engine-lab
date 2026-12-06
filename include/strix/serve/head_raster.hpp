@@ -33,6 +33,22 @@ inline constexpr std::string_view kHeadRasterIdentity = "dense-bf16-fp32-softcap
     return enabled;
 }
 
+// Few-output BF16 rows of the FP32 grid entry (cuda_core::dense_fp32_rows_grid; the 128-expert router of a multi-row
+// step): one row per CTA row (decode_geometry::dense_fma_rows_split) instead of the short-row bucket (4 CTAs at 8
+// rows). Same one-row chain per (output, row), so bits are identical in every tier. Default ON; the server and the
+// command line reach it only here (one read per process): STRIX_CUDA_ROUTER_ROWS_SPLIT=0 restores the short-row
+// bucket for the leave-one-out A/B.
+inline constexpr auto kRouterRowsSplitControl = "STRIX_CUDA_ROUTER_ROWS_SPLIT";
+
+[[nodiscard]] inline bool router_rows_split_parse(const char* raw) {
+    return envcfg::parse_flag(raw, true, EnvFlagMatch::exact);
+}
+
+[[nodiscard]] inline bool router_rows_split_enabled() {
+    static const bool enabled = envcfg::flag(kRouterRowsSplitControl, true, EnvFlagMatch::exact);
+    return enabled;
+}
+
 [[nodiscard]] inline std::string head_raster_receipt(bool on, unsigned rows_per_tile, unsigned min_rows) {
     std::string out = "strix-head-raster/v1 state=";
     out += on ? "on" : "off";

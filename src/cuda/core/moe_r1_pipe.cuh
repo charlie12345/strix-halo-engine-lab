@@ -111,10 +111,10 @@ void gate_up(Args args) {
     }
 }
 
-template <packed::MatrixFormat Format>
-__global__ __launch_bounds__(kTop * kWarp) void down_combine(Args args) {
+template <packed::MatrixFormat Format, unsigned TopK>
+__global__ __launch_bounds__(TopK * kWarp) void down_combine(Args args) {
     if (args.failure && *args.failure != 0U) return;
-    __shared__ float terms[kDownColumns][kTop];
+    __shared__ float terms[kDownColumns][TopK];
     const unsigned slot = threadIdx.x / kWarp;
     const unsigned lane = threadIdx.x % kWarp;
     const unsigned col = blockIdx.x * kDownColumns;
@@ -127,7 +127,7 @@ __global__ __launch_bounds__(kTop * kWarp) void down_combine(Args args) {
         if (lane == 0U) {
             unsigned rank = 0;
 #pragma unroll
-            for (unsigned i = 0; i < kTop; ++i) {
+            for (unsigned i = 0; i < TopK; ++i) {
                 const unsigned other = args.ids[i];
                 rank += other < expert || (other == expert && i < slot);
             }
@@ -140,29 +140,29 @@ __global__ __launch_bounds__(kTop * kWarp) void down_combine(Args args) {
     __syncthreads();
     if (threadIdx.x < kDownColumns && col + threadIdx.x < args.hidden) {
 #pragma unroll
-        for (unsigned i = 0; i < kTop; ++i) {
+        for (unsigned i = 0; i < TopK; ++i) {
             if (args.ids[i] >= args.experts) return;
         }
         float result = 0.0F;
 #pragma unroll
-        for (unsigned i = 0; i < kTop; ++i) result = __fadd_rn(result, terms[threadIdx.x][i]);
+        for (unsigned i = 0; i < TopK; ++i) result = __fadd_rn(result, terms[threadIdx.x][i]);
         args.output[col + threadIdx.x] = detail::combine::rounded_bf16<false>(result);
     }
 }
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, unsigned TopK>
 inline cudaError_t launch_gate_up(const Args& args, cudaStream_t stream) {
-    if (!fits<Format, kTop>(args)) return cudaErrorInvalidValue;
-    const auto shape = gate_up_launch(args.intermediate);
+    if (!fits<Format, TopK>(args)) return cudaErrorInvalidValue;
+    const auto shape = gate_up_launch<TopK>(args.intermediate);
     gate_up<Format><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args);
     return cudaGetLastError();
 }
 
-template <packed::MatrixFormat Format>
+template <packed::MatrixFormat Format, unsigned TopK>
 inline cudaError_t launch_down_combine(const Args& args, cudaStream_t stream) {
-    if (!fits<Format, kTop>(args)) return cudaErrorInvalidValue;
-    const auto shape = down_combine_launch(args.hidden);
-    down_combine<Format><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args);
+    if (!fits<Format, TopK>(args)) return cudaErrorInvalidValue;
+    const auto shape = down_combine_launch<TopK>(args.hidden);
+    down_combine<Format, TopK><<<shape.template grid<dim3>(), shape.template block<dim3>(), shape.shared_bytes, stream>>>(args);
     return cudaGetLastError();
 }
 

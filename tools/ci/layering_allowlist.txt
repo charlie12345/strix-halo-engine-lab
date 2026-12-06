@@ -166,7 +166,7 @@ model-kernel src/hip_qsa_fast_prefill_shadow.inc 4
 model-kernel src/hip_qsa_index_band.inc 1
 model-kernel src/hip_qsa_index_score_wmma.inc 1
 model-kernel src/hip_qsa_pooled_score.inc 2
-model-kernel src/hip_qsa_prefill_flash.inc 11
+model-kernel src/hip_qsa_prefill_flash.inc 10
 model-kernel src/hip_qsa_prefill_index.inc 6
 model-kernel src/hip_qsa_prefill_stages.inc 2
 model-kernel src/minimax/attn/index_proj_tests.hip 2
@@ -365,7 +365,7 @@ raw-getenv src/hip_ds41_trellis_group.hip 2
 raw-getenv src/hip_gdn_fp16_chunk.inc 1
 raw-getenv src/hip_gdn_launcher.hip 16
 raw-getenv src/hip_hyper_mix_launcher.hip 38
-raw-getenv src/hip_indexed_attention_launcher.hip 26
+raw-getenv src/hip_indexed_attention_launcher.hip 25
 raw-getenv src/hip_integer_projection.hip 1
 raw-getenv src/hip_integer_projection_runtime.hip 1
 raw-getenv src/hip_known_prefix_window.hip 17
@@ -381,7 +381,7 @@ raw-getenv src/hip_ple_launcher.hip 6
 raw-getenv src/hip_ple_rows_site.inc 1
 raw-getenv src/hip_q8_rows_gemv.hpp 2
 raw-getenv src/hip_qpf2k_hc.inc 4
-raw-getenv src/hip_qsa_cohort_part2.inc 5
+raw-getenv src/hip_qsa_cohort_part2.inc 4
 raw-getenv src/hip_qsa_prefill_flash.inc 1
 raw-getenv src/hip_serial_graph.hip 1
 raw-getenv src/hip_shared_expert_launcher.hip 1

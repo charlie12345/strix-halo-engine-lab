@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <limits>
 #include <type_traits>
+#include <iterator>
 #include <utility>
 
 namespace strix::cuda_core {
@@ -49,6 +50,9 @@ bool use_prepared_flash_bias_ahead(const PreparedBf16Flash& p) {
 namespace {
 
 constexpr int QB = 128, KT = 32;
+namespace head_shapes = ::strix::attn::head_shapes;
+// Head width of the prepared BF16 forms (layouts, KV writer, split workspace): the prepared-path users' width.
+constexpr unsigned kPreparedDim = head_shapes::kPreparedHeadDim;
 static_assert(QB == static_cast<int>(kPrefillFlashRowsPerTile) && KT == static_cast<int>(kPrefillFlashKeysPerTile));
 constexpr auto step_position_limit = std::numeric_limits<unsigned>::max() - QB - KT;
 
@@ -79,8 +83,8 @@ struct SwzLayoutShape : device::decode_geometry::SwizzledFlashStorage<Dim, Stage
     __device__ static std::uint32_t k_read(std::uint32_t r, int ks, int q4) { return r * BYTES + ((ks ^ (r & 3)) << 5) + 8 * q4; }
     __device__ static std::uint32_t v_chunk(std::uint32_t key, std::uint32_t ch) { return K_TILE + key * BYTES + ((ch ^ (key & 7)) << 4); }
 };
-struct PadLayout : PadLayoutShape<256> {};
-struct SwzLayout : SwzLayoutShape<256> {};
+struct PadLayout : PadLayoutShape<kPrefillFlashHeadDim> {};
+struct SwzLayout : SwzLayoutShape<kPrefillFlashHeadDim> {};
 
 template <class LY>
 constexpr int smem_bytes() { return LY::STAGES * LY::STAGE; }
@@ -242,7 +246,7 @@ struct FlashPagedRows {
 
     __device__ __forceinline__ void load(unsigned smem_k, unsigned smem_v, unsigned position,
                                          unsigned column, unsigned width) const {
-        constexpr unsigned dim = 128U;
+        constexpr unsigned dim = kPreparedDim;
         const attn::kv_grouped_rows::Row<F> layout{width / dim, dim};
         const auto slot = wrapped ? position % slots : position;
         const std::uint8_t* key;
@@ -311,7 +315,7 @@ static_assert(kPW == 16U && kPreparedProjectedBiasMaxExtent % 8U == 0U, "project
 constexpr std::uint32_t projected_smem_bytes(std::uint32_t extent) { return extent * kPW * 2U + 16U; }
 
 using DecodeLaneTile = attn_core::DecodeLaneTile;
-using DecodeLaneLayout = SwzLayoutShape<128, 2>;
+using DecodeLaneLayout = SwzLayoutShape<kPreparedDim, 2>;
 constexpr unsigned paged_decode_lane_threads = DecodeLaneTile::legacy_rows * 32U;
 constexpr unsigned decode_lane_smem = smem_bytes<DecodeLaneLayout>();
 static_assert(decode_lane_smem == 32U * 1024U);
@@ -332,14 +336,19 @@ bool packed_decode_lanes() {
 }
 
 // Launch geometry of the row split only (attn::RowSplitWork): the arithmetic and
-// the attention identity are those of the row grid. Default off until timed.
-bool row_split_compact_grid() {
-    static const bool enabled = [] {
-        const bool on = envcfg::flag("STRIX_CUDA_ROW_SPLIT_COMPACT", false, EnvFlagMatch::exact);
-        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n", on ? "compact" : "rows");
-        return on;
+// the attention identity are those of the row grid. A packed launch takes the
+// compact grid: its row grid gives every follower row of a tile (up to 7 of 8)
+// and every shard past a row's splits a CTA that only reads the lane words and
+// exits. Unset: compact for packed launches, row grid otherwise; 1: compact
+// always; 0: row grid always (the same-build control).
+bool row_split_compact_grid(bool pack) {
+    static const int mode = [] {
+        const int m = envcfg::integer("STRIX_CUDA_ROW_SPLIT_COMPACT", -1);
+        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n",
+                     m == 1 ? "compact" : m == 0 ? "rows" : "packed-compact");
+        return m;
     }();
-    return enabled;
+    return mode == 1 || (mode != 0 && pack);
 }
 
 bool wide_decode_lane_tiles() {
@@ -985,7 +994,7 @@ flash_kv_view_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q
     if (*failure != 0U) return;
     const FlashKvView<Fp8> view{static_cast<const std::uint8_t*>(keys), static_cast<const std::uint8_t*>(values),
                                d.max_positions, prepared.wrapped, tail};
-    flash_body<PadLayoutShape<128>, true, false, false, FlashKvView<Fp8>>(
+    flash_body<PadLayoutShape<kPreparedDim>, true, false, false, FlashKvView<Fp8>>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
         first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
 }
@@ -1000,7 +1009,7 @@ flash_paged_rows_kernel(AttentionDims d, PreparedBf16Flash prepared, const float
     if (*failure != 0U) return;
     if (device_position) first = *device_position;
     const FlashPagedRows<F> view{pages, d.max_positions, prepared.wrapped};
-    flash_body<PadLayoutShape<128>, true, false, false, FlashPagedRows<F>>(
+    flash_body<PadLayoutShape<kPreparedDim>, true, false, false, FlashPagedRows<F>>(
         d, q, {rows, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
         first, rows, out, tiles, tiles * d.heads, 8U, prepared, view);
 }
@@ -1079,7 +1088,7 @@ flash_paged_lanes_kernel(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
     if (images.relative_bias) shape.relative_bias = images.relative_bias + row * d.heads * shape.relative_extent;
     if (images.sinks) shape.sinks = images.sinks + row * d.heads;
     const FlashPagedRows<F> view{lane.pages, d.max_positions, shape.wrapped};
-    flash_body<PadLayoutShape<128>, true, false, false, FlashPagedRows<F>>(
+    flash_body<PadLayoutShape<kPreparedDim>, true, false, false, FlashPagedRows<F>>(
         d, images.q + offset, {1U, d.heads, d.head_dim}, nullptr, {}, nullptr, nullptr,
         lane.position, 1U, images.out + offset, 1U, d.heads, 8U, shape, view);
 }
@@ -1112,7 +1121,7 @@ flash_prepared_block_split_kernel(AttentionDims d, PreparedBf16Flash prepared, c
     const auto plan = attn_core::dense::block_key_split_plan(pos, rows, prepared.window, RowWindow);
     if (blockIdx.y >= plan.splits ||
         (prepared.wrapped ? plan.keys > d.max_positions : plan.last >= d.max_positions)) return;
-    using LY = PadLayoutShape<128>;
+    using LY = PadLayoutShape<kPreparedDim>;
     const GroupedView layout{rows, d.heads, d.head_dim};
     if (plan.splits == 1U) {
         flash_body<LY, true, false, true, ContiguousFlashKeys, false, false, false, false, false, false, RowWindow>(
@@ -1335,7 +1344,7 @@ flash_planned_kernel(AttentionDims d, PreparedBf16Flash prepared, const float* q
     const auto first = position.device ? *position.device : position.host;
     if (first > position.last_start) return;
     // K4c plans admit at most 32 query rows, within a single Q tile.
-    flash_body<PadLayoutShape<128>, true, Bf16Gate>(d, q, {rows, d.heads, d.head_dim}, gate, {},
+    flash_body<PadLayoutShape<kPreparedDim>, true, Bf16Gate>(d, q, {rows, d.heads, d.head_dim}, gate, {},
         k, v, first, rows, out, 1U, d.heads, 8, prepared);
 }
 
@@ -1344,7 +1353,7 @@ cudaError_t launch_flash_planned(const AttentionDims& dims, const PreparedBf16Fl
                                  const float* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
                                  cuda::core::attn::detail::PlanPosition position, std::uint32_t rows,
                                  const float* gate, float* out, cudaStream_t stream) {
-    constexpr auto smem = smem_bytes<PadLayoutShape<128>>();
+    constexpr auto smem = smem_bytes<PadLayoutShape<kPreparedDim>>();
     if (auto status = flash_smem::reserve<smem>(flash_planned_kernel<Bf16Gate>); status != cudaSuccess) return status;
     return resident_tail::launch_step(flash_planned_kernel<Bf16Gate>, dims.heads, 256, smem, stream,
         dims, prepared, q, k, v,
@@ -1370,7 +1379,7 @@ cudaError_t flash_prepared_kv_view(const AttentionDims& d, const PreparedBf16Fla
                                   const void* keys, const void* values, std::uint32_t first, std::uint32_t rows,
                                   float* out, const unsigned* failure, cudaStream_t stream, PreparedKvTail tail,
                                   KvViewForm form) {
-    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    constexpr auto bytes = smem_bytes<PadLayoutShape<kPreparedDim>>();
     const auto kernel = form == KvViewForm::fp8_g32 ? flash_kv_view_kernel<attn::kv_grouped_rows::Fp8>
                       : form == KvViewForm::fp8_unit ? flash_kv_view_kernel<attn::kv_grouped_rows::Fp8Unit>
                                                      : flash_kv_view_kernel<void>;
@@ -1405,7 +1414,7 @@ cudaError_t flash_prepared_paged_rows(const AttentionDims& d, const PreparedBf16
     if (!row_split.workspace.empty())
         return launch_paged_row_split(d, prepared, {q, nullptr, nullptr, prepared.relative_bias, prepared.sinks, out},
             PagedRowRange{pages, first, device_position, 0U, rows}, form, failure, stream, row_split);
-    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    constexpr auto bytes = smem_bytes<PadLayoutShape<kPreparedDim>>();
     const auto tiles = (rows + QB - 1U) / QB;
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         const auto kernel = flash_paged_rows_kernel<F>;
@@ -1445,7 +1454,7 @@ static cudaError_t launch_paged_lanes(const AttentionDims& d, const PreparedBf16
                                      PreparedPagedRowSplit row_split = {}) {
     if (!row_split.workspace.empty())
         return launch_paged_row_split(d, shape, images, block, form, failure, stream, row_split);
-    constexpr auto bytes = smem_bytes<PadLayoutShape<128>>();
+    constexpr auto bytes = smem_bytes<PadLayoutShape<kPreparedDim>>();
     return attn::kv_grouped_rows::dispatch(form, [&]<kv::Form F>() {
         if (packed_decode_lanes()) {
             if (split_records && split_grid > 1U) {
@@ -1531,8 +1540,8 @@ bool can_launch_prepared_flash_geometry(const AttentionDims& d, const PreparedBf
     constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
     constexpr auto max_bf16 = std::numeric_limits<std::size_t>::max() / sizeof(__nv_bfloat16);
     const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0; };
-    if (d.head_dim != 128 || rows == 0 || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
-        d.heads / d.kv_heads > 8 || !std::isfinite(d.scale) || d.heads > limit / d.head_dim ||
+    if (d.head_dim != kPreparedDim || rows == 0 || d.heads == 0 || d.kv_heads == 0 || d.heads % d.kv_heads != 0 ||
+        d.heads / d.kv_heads > head_shapes::kPreparedGroupCapacity || !std::isfinite(d.scale) || d.heads > limit / d.head_dim ||
         pos0 > limit || rows > limit - pos0 || d.heads > grid_limit / ((rows + QB - 1U) / QB) ||
         !aligned(q) || !aligned(out) || q == out ||
         (pipe != FlashPipe::pad2 && pipe != FlashPipe::swz3) || d.max_positions == 0 ||
@@ -1567,25 +1576,25 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
     }
     static const bool four_stages = envcfg::flag("STRIX_CUDA_PREPARED_FLASH_SWZ4", false, EnvFlagMatch::exact);
     if (prepared_flash_swz4_eligible(four_stages, rows, device_position != nullptr, prepared.bidirectional))
-        return launch_flash_prepared<SwzLayoutShape<128, 4>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+        return launch_flash_prepared<SwzLayoutShape<kPreparedDim, 4>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                            nullptr);
     if (pipe == FlashPipe::swz3) {
         if (prepared.bidirectional)
-            return launch_flash_prepared<SwzLayoutShape<128>, true>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+            return launch_flash_prepared<SwzLayoutShape<kPreparedDim>, true>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                                    device_position);
-        return launch_flash_prepared<SwzLayoutShape<128>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+        return launch_flash_prepared<SwzLayoutShape<kPreparedDim>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                         device_position);
     }
     if (prepared.bidirectional)
-        return launch_flash_prepared<PadLayoutShape<128>, true>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+        return launch_flash_prepared<PadLayoutShape<kPreparedDim>, true>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                                device_position);
-    return launch_flash_prepared<PadLayoutShape<128>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
+    return launch_flash_prepared<PadLayoutShape<kPreparedDim>>(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream,
                                                      device_position);
 }
 
 std::size_t prepared_bf16_block_split_workspace_floats(const AttentionDims& d, unsigned rows, unsigned window) {
     const unsigned capacity = attn_core::dense::block_key_split_capacity(rows, window);
-    if (capacity <= 1U || d.head_dim != 128U ||
+    if (capacity <= 1U || d.head_dim != kPreparedDim ||
         d.heads > std::numeric_limits<std::size_t>::max() / sizeof(float) / capacity / rows / (d.head_dim + 2U)) return 0U;
     return attn_core::dense::workspace_floats(rows, d.heads, d.head_dim, capacity);
 }
@@ -1605,14 +1614,14 @@ cudaError_t attention_prefill_prepared_bf16_split_block(
             {{q, output_bytes}, {out, output_bytes}, {k_cache, cache_bytes}, {v_cache, cache_bytes},
              {device_position, device_position ? sizeof(*device_position) : 0U}},
             {{workspace.data(), needed * sizeof(float)}})) return cudaErrorInvalidValue;
-    static_assert(attn_core::dense::kKeySplitTargetKeys % PadLayoutShape<128>::keys == 0U);
+    static_assert(attn_core::dense::kKeySplitTargetKeys % PadLayoutShape<kPreparedDim>::keys == 0U);
     if (!device_position && attn_core::dense::block_key_split_plan(pos0, rows, prepared.window, prepared.row_window).splits == 1U)
         return attention_prefill_prepared_bf16(d, prepared, q, k_cache, v_cache, pos0, rows, out, stream);
     const auto capacity = attn_core::dense::block_key_split_capacity(rows, prepared.window);
     const dim3 grid(d.heads, capacity);
     const auto kernel = prepared.row_window ? flash_prepared_block_split_kernel<true>
                                             : flash_prepared_block_split_kernel<false>;
-    if (const auto status = resident_tail::launch_step(kernel, grid, 256, smem_bytes<PadLayoutShape<128>>(), stream,
+    if (const auto status = resident_tail::launch_step(kernel, grid, 256, smem_bytes<PadLayoutShape<kPreparedDim>>(), stream,
             d, prepared, q, k_cache, v_cache, pos0, device_position, rows, workspace.data(), out);
         status != cudaSuccess) return status;
     return resident_tail::launch_step(merge_prepared_block_split, dim3(d.heads, rows), d.head_dim, 0, stream,
@@ -1629,8 +1638,8 @@ cudaError_t attention_decode_prepared_f16x2_impl(const AttentionDims& d, const P
     constexpr auto max_floats = std::numeric_limits<std::size_t>::max() / sizeof(float);
     constexpr auto max_halves = std::numeric_limits<std::size_t>::max() / sizeof(__half);
     const auto aligned = [](const void* ptr) { return ptr && reinterpret_cast<std::uintptr_t>(ptr) % 16U == 0; };
-    if ((d.head_dim != 128U && d.head_dim != 256U && d.head_dim != 512U) || !d.kv_heads || !d.heads || d.heads % d.kv_heads ||
-        d.heads / d.kv_heads > 16U || d.heads > limit / d.head_dim || d.heads > max_floats / d.head_dim || !std::isfinite(d.scale) ||
+    if (!head_shapes::f16x2_admits_head_dim(d.head_dim) || !d.kv_heads || !d.heads || d.heads % d.kv_heads ||
+        d.heads / d.kv_heads > head_shapes::kF16x2GroupCapacity || d.heads > limit / d.head_dim || d.heads > max_floats / d.head_dim || !std::isfinite(d.scale) ||
         !d.max_positions || d.kv_heads > max_halves / d.max_positions / d.head_dim || pos > limit ||
         prepared.bidirectional || !aligned(q) || !aligned(k) || !aligned(v) || !aligned(out) || q == out ||
         (prepared.relative_extent && (!prepared.relative_bias || d.heads > max_floats / prepared.relative_extent))) {
@@ -1642,12 +1651,15 @@ cudaError_t attention_decode_prepared_f16x2_impl(const AttentionDims& d, const P
     if (partial && (d.max_positions > limit || !aligned(partial) || partial == q || partial == out || capacity == 0U ||
                     std::size_t{d.heads} > partial_floats / capacity / (d.head_dim + 2U)))
         return cudaErrorInvalidValue;
+    // One compiled member per head_shapes::kF16x2HeadDims entry (the admission above accepts only those).
     const auto submit = [&]<bool SplitKeys>(float* dst) {
-        if (d.head_dim == 128U)
-            return launch_flash_prepared_f16x2_step<128, SplitKeys>(d, prepared, q, k, v, pos, device_position, dst, stream, capacity);
-        if (d.head_dim == 512U)
-            return launch_flash_prepared_f16x2_step<512, SplitKeys>(d, prepared, q, k, v, pos, device_position, dst, stream, capacity);
-        return launch_flash_prepared_f16x2_step<256, SplitKeys>(d, prepared, q, k, v, pos, device_position, dst, stream, capacity);
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+            cudaError_t status = cudaErrorInvalidValue;
+            static_cast<void>(((d.head_dim == head_shapes::kF16x2HeadDims[I] &&
+                                (status = launch_flash_prepared_f16x2_step<head_shapes::kF16x2HeadDims[I], SplitKeys>(
+                                     d, prepared, q, k, v, pos, device_position, dst, stream, capacity), true)) || ...));
+            return status;
+        }(std::make_index_sequence<std::size(head_shapes::kF16x2HeadDims)>{});
     };
     if (!partial) return submit.template operator()<false>(out);
     if (const auto status = submit.template operator()<true>(partial); status != cudaSuccess) return status;
@@ -1675,8 +1687,8 @@ cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigne
                                                FlashPipe pipe, PreparedPagedBf16Prefill& result) {
     result = {};
     constexpr auto limit = UINT32_MAX - QB - KT;
-    if (dims.head_dim != 128U || !dims.kv_heads || !dims.heads || dims.heads % dims.kv_heads != 0U ||
-        dims.heads / dims.kv_heads > 8U || !std::isfinite(dims.scale) || dims.max_positions > limit ||
+    if (dims.head_dim != kPreparedDim || !dims.kv_heads || !dims.heads || dims.heads % dims.kv_heads != 0U ||
+        dims.heads / dims.kv_heads > head_shapes::kPreparedGroupCapacity || !std::isfinite(dims.scale) || dims.max_positions > limit ||
         lanes == 0U || lanes > 65535U || max_chunk == 0U || max_chunk > dims.max_positions ||
         dims.heads > static_cast<unsigned>(std::numeric_limits<int>::max()) / ((max_chunk + QB - 1U) / QB) ||
         (pipe != FlashPipe::pad2 && pipe != FlashPipe::swz3)) return cudaErrorInvalidValue;
@@ -1689,7 +1701,7 @@ cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigne
         if (err != cudaSuccess) return err;
         err = cudaDeviceGetAttribute(&optin_bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
         if (err != cudaSuccess) return err;
-        four_stage = optin_bytes >= smem_bytes<SwzLayoutShape<128, 4>>();
+        four_stage = optin_bytes >= smem_bytes<SwzLayoutShape<kPreparedDim, 4>>();
     }
     const bool longest_first = max_chunk > QB && dims.heads > 1U && attn_core::longest_first_prefill();
     const auto reserve = [longest_first]<class Layout> {
@@ -1697,9 +1709,9 @@ cudaError_t PreparedPagedBf16Prefill::prepare(const AttentionDims& dims, unsigne
             return flash_smem::reserve<smem_bytes<Layout>()>(flash_prepared_paged_kernel<Layout, true>, /*validate=*/true);
         return flash_smem::reserve<smem_bytes<Layout>()>(flash_prepared_paged_kernel<Layout, false>, /*validate=*/true);
     };
-    const auto err = four_stage ? reserve.template operator()<SwzLayoutShape<128, 4>>()
-                     : pipe == FlashPipe::swz3 ? reserve.template operator()<SwzLayoutShape<128>>()
-                                               : reserve.template operator()<PadLayoutShape<128>>();
+    const auto err = four_stage ? reserve.template operator()<SwzLayoutShape<kPreparedDim, 4>>()
+                     : pipe == FlashPipe::swz3 ? reserve.template operator()<SwzLayoutShape<kPreparedDim>>()
+                                               : reserve.template operator()<PadLayoutShape<kPreparedDim>>();
     if (err != cudaSuccess) return err;
     result.dims_ = dims;
     result.lanes_ = lanes;
@@ -1723,9 +1735,9 @@ cudaError_t PreparedPagedBf16Prefill::enqueue(const lowprec::kv_q::Lane* device_
             flash_prepared_paged_kernel<Layout, false><<<grid, 256U, smem_bytes<Layout>(), stream>>>(
                 dims_, max_chunk_, device_lanes, generations, failure);
     };
-    if (four_stage_) launch.template operator()<SwzLayoutShape<128, 4>>();
-    else if (pipe_ == FlashPipe::swz3) launch.template operator()<SwzLayoutShape<128>>();
-    else launch.template operator()<PadLayoutShape<128>>();
+    if (four_stage_) launch.template operator()<SwzLayoutShape<kPreparedDim, 4>>();
+    else if (pipe_ == FlashPipe::swz3) launch.template operator()<SwzLayoutShape<kPreparedDim>>();
+    else launch.template operator()<PadLayoutShape<kPreparedDim>>();
     return cudaGetLastError();
 }
 
@@ -1836,13 +1848,13 @@ cudaError_t prepare_prepared_bf16_projected(const AttentionDims& d, const Prepar
     bool four_stages = four_stage_prompt(rows);
     auto status = cudaSuccess;
     if (four_stages) {
-        status = projected_setup<SwzLayoutShape<128, 4>>(prepared.relative_extent, smem, fits, longest_first);
+        status = projected_setup<SwzLayoutShape<kPreparedDim, 4>>(prepared.relative_extent, smem, fits, longest_first);
         four_stages = fits;
     }
     if (!four_stages && status == cudaSuccess) {
         status = pipe == FlashPipe::swz3
-            ? projected_setup<SwzLayoutShape<128>>(prepared.relative_extent, smem, fits, longest_first)
-            : projected_setup<PadLayoutShape<128>>(prepared.relative_extent, smem, fits, longest_first);
+            ? projected_setup<SwzLayoutShape<kPreparedDim>>(prepared.relative_extent, smem, fits, longest_first)
+            : projected_setup<PadLayoutShape<kPreparedDim>>(prepared.relative_extent, smem, fits, longest_first);
     }
     if (status != cudaSuccess) {
         declined = false;  // a runtime error, not a refusal
@@ -1882,14 +1894,14 @@ cudaError_t launch_prepared_bf16_projected(const PreparedProjectedLaunch& launch
     if (!launch.admitted()) return cudaErrorInvalidValue;  // never prepared, or the preparation was refused
     const FlashProjection bound{launch.projection_.features, launch.projection_.weights, launch.failure_};
     if (launch.four_stages_)
-        return launch_flash_projected<SwzLayoutShape<128, 4>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
+        return launch_flash_projected<SwzLayoutShape<kPreparedDim, 4>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
                                                               launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,
                                                               launch.rows_, launch.out_, stream, launch.longest_first_);
     if (launch.pipe_ == FlashPipe::swz3)
-        return launch_flash_projected<SwzLayoutShape<128>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
+        return launch_flash_projected<SwzLayoutShape<kPreparedDim>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound,
                                                            launch.q_, launch.k_cache_, launch.v_cache_, launch.pos0_,
                                                            launch.rows_, launch.out_, stream, launch.longest_first_);
-    return launch_flash_projected<PadLayoutShape<128>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound, launch.q_,
+    return launch_flash_projected<PadLayoutShape<kPreparedDim>>(launch.smem_bytes_, launch.dims_, launch.prepared_, bound, launch.q_,
                                                        launch.k_cache_, launch.v_cache_, launch.pos0_, launch.rows_,
                                                        launch.out_, stream, launch.longest_first_);
 }
@@ -1908,10 +1920,10 @@ cudaError_t attention_prefill_prepared_bf16(const AttentionDims& d, const Prepar
 
 template <unsigned Rows>
 cudaError_t prepared_step_flash(const attn_core::PreparedStepFlash& a, cudaStream_t stream) {
-    using Layout = PadLayoutShape<128>;
+    using Layout = PadLayoutShape<kPreparedDim>;
     const auto aligned = [](const void* p) { return p && reinterpret_cast<std::uintptr_t>(p) % 16U == 0U; };
     const auto covers = [&](unsigned ring) { return ring == 0U || (a.window != 0U && ring >= a.window); };
-    if (!a.step || a.kv_heads == 0U || a.heads == 0U || a.heads % a.kv_heads != 0U || a.heads / a.kv_heads > 8U ||
+    if (!a.step || a.kv_heads == 0U || a.heads == 0U || a.heads % a.kv_heads != 0U || a.heads / a.kv_heads > head_shapes::kPreparedGroupCapacity ||
         a.heads > static_cast<unsigned>(std::numeric_limits<int>::max()) / Layout::D || !std::isfinite(a.score_scale) ||
         !aligned(a.queries) || !aligned(a.output) || a.queries == a.output ||
         !aligned(a.cache.pending_keys) || !aligned(a.cache.pending_values) ||
@@ -1946,7 +1958,7 @@ __device__ __forceinline__ unsigned contiguous_tile_rows(unsigned first, unsigne
     else return DecodeLaneTile::count<TileRows>(first, limit, continues);
 }
 
-constexpr unsigned packed_decode_query_group = 3U;
+constexpr unsigned packed_decode_query_group = head_shapes::kPackedQueryGroup;
 template <unsigned TileRows, bool Packed>
 constexpr unsigned contiguous_decode_threads = (Packed ? DecodeLaneTile::legacy_rows : TileRows) * 32U;
 
@@ -1980,7 +1992,7 @@ flash_planned_eager_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16
                                           std::size_t{block.first_row} + tile.first_row);
     __shared__ __align__(16) unsigned char storage[decode_lane_smem];
     flash_body<DecodeLaneLayout, true, false, false, ContiguousFlashKeys, false, false, false, false, false, false, false,
-               false, true, false, 128U, packed_decode_query_group, false, Panels>(
+               false, true, false, kPreparedDim, packed_decode_query_group, false, Panels>(
         b.dims, b.q, {tile.live_rows, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
         tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage);
 }
@@ -2041,7 +2053,7 @@ __global__ void merge_prepared_step_lane_tiles(AttentionDims d, PreparedBf16Lane
 }
 
 template <int KeyBlock>
-using PlannedDecodeLayout = SwzLayoutShape<128, KeyBlock == 32 ? 2 : 1, KeyBlock>;
+using PlannedDecodeLayout = SwzLayoutShape<kPreparedDim, KeyBlock == 32 ? 2 : 1, KeyBlock>;
 
 template <int KeyBlock, unsigned Panels>
 constexpr int planned_decode_smem() {
@@ -2073,7 +2085,7 @@ flash_planned_step_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedBf16L
     }
     extern __shared__ __align__(16) unsigned char storage[];
     flash_body<LY, true, false, false, ContiguousFlashKeys, false, false, false, false, false, false, false, false,
-               true, Split, 128U, packed_decode_query_group, Split, Panels, !Split>(
+               true, Split, kPreparedDim, packed_decode_query_group, Split, Panels, !Split>(
         b.dims, b.q, {tile.live_rows, d.heads, d.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
         tile.live_rows, b.out, 1U, d.kv_heads, 8U, b.prepared, {}, {}, storage, partials,
         direct_bf16_output ? direct_bf16_output + std::size_t{tile.first_row} * d.heads * d.head_dim : nullptr);
@@ -2158,7 +2170,7 @@ flash_row_split_decode_tiles(AttentionDims d, PreparedBf16Flash shape, PreparedB
                             const __nv_bfloat16* k, const __nv_bfloat16* v, unsigned position, float* out) {
         using Keys = std::remove_cvref_t<decltype(keys)>;
         flash_body<LY, true, false, false, Keys, false, false, false, false, false, false, false, false,
-                   true, true, 128U, packed_decode_query_group, true, 2U, false, true>(
+                   true, true, kPreparedDim, packed_decode_query_group, true, 2U, false, true>(
             dims, q, {rows, d.heads, d.head_dim}, nullptr, {}, k, v, position,
             rows, out, 1U, d.kv_heads, 8U, prepared, keys, {}, storage, partials);
     };
@@ -2270,7 +2282,7 @@ flash_row_split_decode_work(AttentionDims d, PreparedBf16Flash shape, PreparedBf
                                 float* out) {
             using Keys = std::remove_cvref_t<decltype(keys)>;
             flash_body<LY, true, false, false, Keys, false, false, false, false, false, false, false, false,
-                       true, true, 128U, packed_decode_query_group, true, 2U, false, true, true>(
+                       true, true, kPreparedDim, packed_decode_query_group, true, 2U, false, true, true>(
                 dims, q, {rows, d.heads, d.head_dim}, nullptr, {}, k_cache, v_cache, position,
                 rows, out, 1U, d.kv_heads, 8U, prepared, keys, {}, storage, partials);
         };
@@ -2428,7 +2440,7 @@ flash_prepared_blocks_kernel(AttentionDims dims, PreparedBf16Flash shape, Prepar
     const auto lane = Indirect ? caches.resolve(index) : block.lane[blockIdx.y];
     auto b = lanes_detail::bind_lane(dims, shape, image, lane, index * rows);
     b.pos0 = positions.resolve(index, b.pos0);
-    flash_body<PadLayoutShape<128>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
+    flash_body<PadLayoutShape<kPreparedDim>, true, false, true, ContiguousFlashKeys, false, false, false, false, false,
                false, RowWindow>(
         b.dims, b.q, {rows, dims.heads, dims.head_dim}, nullptr, {}, b.k_cache, b.v_cache, b.pos0,
         rows, b.out, tiles, tiles * dims.heads, 8U, b.prepared);
@@ -2633,7 +2645,7 @@ attn::DecodePlan lanes_detail::plan_prepared_bf16_step_lanes(const AttentionDims
 }
 
 unsigned lanes_detail::row_split_slice_rows(const AttentionDims& d, std::span<float> workspace, unsigned splits) {
-    if (d.head_dim != 128U || d.kv_heads == 0U || d.heads / d.kv_heads != packed_decode_query_group ||
+    if (d.head_dim != kPreparedDim || d.kv_heads == 0U || d.heads / d.kv_heads != packed_decode_query_group ||
         reinterpret_cast<std::uintptr_t>(workspace.data()) % alignof(float2) != 0U)
         return 0U;
     const auto per_row = attn::DecodeRowSplit::workspace_floats(1U, splits, d.heads, d.head_dim);
@@ -2647,7 +2659,7 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
-    if (row_split_compact_grid()) {
+    if (row_split_compact_grid(pack)) {
         if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
         if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
             return status;
@@ -2743,8 +2755,8 @@ cudaError_t lanes_detail::launch_prepared_bf16_step_lanes_flash(const AttentionD
         // A declined packed plan must not inherit the standalone split grid.
         if (layout == PreparedDecodeLanes::packed_queries && !standalone_packed_split) fallback.split.grid = 1U;
         return pipe == FlashPipe::swz3
-            ? launch_flash_prepared_step_lanes<SwzLayoutShape<128>>(d, shape, images, fallback, stream, layout)
-            : launch_flash_prepared_step_lanes<PadLayoutShape<128>>(d, shape, images, fallback, stream, layout);
+            ? launch_flash_prepared_step_lanes<SwzLayoutShape<kPreparedDim>>(d, shape, images, fallback, stream, layout)
+            : launch_flash_prepared_step_lanes<PadLayoutShape<kPreparedDim>>(d, shape, images, fallback, stream, layout);
     };
     const auto status = launch();
     if (status != cudaSuccess || layout != PreparedDecodeLanes::packed_queries || !decode_plan_receipt_enabled())
@@ -2769,8 +2781,8 @@ cudaError_t lanes_detail::launch_prepared_bf16_lanes_flash(const AttentionDims& 
                                                            const attn::lanes::LaneBlock& block, cudaStream_t stream,
                                                            FlashPipe pipe, PreparedDecodeLanes layout, attn::DecodePlan plan) {
     return pipe == FlashPipe::swz3
-        ? launch_flash_prepared_lanes<SwzLayoutShape<128>>(d, shape, images, block, stream, layout, plan)
-        : launch_flash_prepared_lanes<PadLayoutShape<128>>(d, shape, images, block, stream, layout, plan);
+        ? launch_flash_prepared_lanes<SwzLayoutShape<kPreparedDim>>(d, shape, images, block, stream, layout, plan)
+        : launch_flash_prepared_lanes<PadLayoutShape<kPreparedDim>>(d, shape, images, block, stream, layout, plan);
 }
 
 cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, const PreparedBf16Flash& shape,
@@ -2783,7 +2795,7 @@ cudaError_t attention_prefill_prepared_bf16_blocks(const AttentionDims& dims, co
         if (!can_launch_prepared_bf16_flash(b.dims, b.prepared, b.q, b.k_cache, b.v_cache, b.pos0, rows, b.out,
                                            FlashPipe::pad2)) return cudaErrorInvalidValue;
     }
-    using Layout = PadLayoutShape<128>;
+    using Layout = PadLayoutShape<kPreparedDim>;
     const auto kernel = caches.directory
         ? (shape.row_window ? flash_prepared_blocks_kernel<true, true> : flash_prepared_blocks_kernel<false, true>)
         : (shape.row_window ? flash_prepared_blocks_kernel<true, false> : flash_prepared_blocks_kernel<false, false>);

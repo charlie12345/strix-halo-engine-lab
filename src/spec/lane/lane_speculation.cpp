@@ -507,12 +507,23 @@ std::shared_ptr<LaneDepthCosts> cached_lane_prices(const CostTableCache& cache, 
     return costs->drafts.empty() ? nullptr : costs;
 }
 
+// A verify wall does not fall with rows: a wider window is the narrower one plus rows. A measured curve that falls
+// by more than a price quantum was taken during a stall (e.g. rows 1..6 at 22..44 ms, then rows 7 and 8 at 145 and
+// 89 ms): it is not a property of the target. Returns the first width (1-based) priced above its successor, or 0.
+std::size_t verify_curve_contradiction(const std::vector<LanePriceSample>& samples, double tolerance_ms) {
+    for (std::size_t i = 1U; i < samples.size() && samples[i - 1U].complete() && samples[i].complete(); ++i)
+        if (samples[i].median_ms() + tolerance_ms < samples[i - 1U].median_ms()) return i;
+    return 0U;
+}
+
 std::shared_ptr<LaneDepthCosts> measure_lane_prices(
     CohortBackend& backend, const CohortConfig::LaneSpeculation& config, std::uint32_t width,
-    std::uint32_t prompt_slice, const LaneCalibrationBudget& budget, CostTableCache::Entries& entries) {
-    // Reserve room for target probes and two model arms. Keep checking
-    // context room as each additional model sample advances the anchor.
-    const auto max_advances = width * calibration_visits * 3U;
+    std::uint32_t prompt_slice, const LaneCalibrationBudget& budget, CostTableCache::Entries& entries,
+    bool& persist) {
+    persist = true;
+    // Reserve room for target probes (a second verify stage when the first contradicts itself) and two model
+    // arms. Keep checking context room as each additional model sample advances the anchor.
+    const auto max_advances = width * calibration_visits * 4U;
     constexpr std::uint32_t lane = 0U;
     bool trial_started = false;
     bool verify_pending = false;
@@ -559,6 +570,31 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
         const bool verify_stage = !budget.expired();
         for (std::uint32_t count = 1U; verify_stage && count <= width; ++count)
             verify_samples[count - 1U] = warm_lane_price(budget, [&] { return verify(count); });
+        // Choose a power-of-two grid from the speed of the bound target.
+        // The slow scalar target gets a coarser grid than a sub-ms GPU pass.
+        const auto quantum = [&] {
+            return !verify_samples.front().complete() ? 1.0 :
+                std::exp2(std::floor(std::log2(std::max(0.012, verify_samples.front().median_ms()) / 12.0)));
+        };
+        // A contradicting curve is measured once more and each width keeps its cheaper median (a stall only adds
+        // time). If the merged curve still contradicts, this process uses it but the cost-table cache does not keep
+        // it: a cached table is reused by every later start with the same key.
+        if (const auto first = verify_curve_contradiction(verify_samples, quantum()); first != 0U) {
+            bool remeasured = false;
+            if (!budget.expired()) {
+                remeasured = true;
+                for (std::uint32_t count = 1U; count <= width; ++count) {
+                    auto again = warm_lane_price(budget, [&] { return verify(count); });
+                    auto& kept = verify_samples[count - 1U];
+                    if (again.complete() && (!kept.complete() || again.median_ms() < kept.median_ms()))
+                        kept = again;
+                }
+            }
+            const auto still = verify_curve_contradiction(verify_samples, quantum());
+            persist = still == 0U;
+            std::fprintf(stderr, "strix-chain-startup-verify-recheck/v1 rows=%zu remeasured=%d contradiction=%zu "
+                                 "persist=%d\n", first, remeasured ? 1 : 0, still, persist ? 1 : 0);
+        }
         costs = std::make_shared<LaneDepthCosts>();
         costs->startup = true;
         const auto sample_prices = [&](const std::vector<LanePriceSample>& samples,
@@ -573,10 +609,7 @@ std::shared_ptr<LaneDepthCosts> measure_lane_prices(
             return curve.size() == samples.size();
         };
 
-        // Choose a power-of-two grid from the speed of the bound target.
-        // The slow scalar target gets a coarser grid than a sub-ms GPU pass.
-        const auto verify_quantum = !verify_samples.front().complete() ? 1.0 :
-            std::exp2(std::floor(std::log2(std::max(0.012, verify_samples.front().median_ms()) / 12.0)));
+        const auto verify_quantum = quantum();
         if (sample_prices(verify_samples, costs->verify, {}, verify_quantum) && !budget.expired() &&
             backend.lane_speculation_ready(lane)) {
             const auto arms = backend.lane_chain_arms(lane, anchor, position);
@@ -709,8 +742,9 @@ void calibrate_lane_depth(CohortBackend& backend, CohortConfig::LaneSpeculation&
     const char* source = costs ? "cache" : "device";
     if (!costs) {
         CostTableCache::Entries entries;
-        costs = measure_lane_prices(backend, config, width, prompt_slice, budget, entries);
-        if (costs && cache) {
+        bool persist = true;
+        costs = measure_lane_prices(backend, config, width, prompt_slice, budget, entries, persist);
+        if (costs && cache && persist) {
             for (const auto& [name, sample] : entries) cache->record(name, sample);
             if (cache->store()) {
                 // A concurrent startup may have published the table while we measured.
@@ -818,6 +852,7 @@ void LaneSpeculator::build_arms(const std::vector<spec::ChainArm>& offered) {
         if (!offer.base && (offer.retired || offer.expired)) selector_->on_retire(index, offer.retired, offer.expired);
     };
     for (const auto& offer : offered) add(offer);
+    if (!row_rule_.sampled()) selector_->bind_context_drafters(config_.adaptive_draft, offered);
     if (calibrated) add(spec::ChainArm{.name = "plain", .copy = false, .base = true});
     speculator_.emplace(*selector_, target_, row_rule_);
 }

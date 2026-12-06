@@ -22,6 +22,7 @@
 // the same operands in the same K16 order whatever block, launch or row count it lands in.
 
 #include "strix/env_flags.hpp"
+#include "strix/projection_role_policy.hpp"
 #include <atomic>
 #include <cstdio>
 #include <map>
@@ -845,10 +846,11 @@ void launch(const Site& site, std::uint32_t rows, hipStream_t stream, bool any_o
     if (mode == ~0U) mode = mode_of(site);
     if (form_id == ~0U) {
         form_id = form<Site>(mode);
-        // Default form 4 only up to K 2560: above it the 40 resident blocks' B tiles (256 x K x 34/32 B each) outgrow the
-        // 32 MB MALL (mi t1 K sweep: form4/form3 0.995 @2560, 1.075 @3072, 1.61 @4096..5120). No engine site is affected
-        // today (form-4 sites are K 2560); an explicit form_id is kept as given (fixture sweeps). Same bits either way.
-        if (form_id == 4U && site.width > 2560U && !lean_site<Site>()) form_id = 3U;
+        // Default form 4 only up to the measured K (strix/projection_role_policy.hpp kF16Form4MaxWidth, the input
+        // projections' K of the measured model): above it the 40 resident blocks' B tiles (256 x K x 34/32 B each) outgrow
+        // the 32 MB MALL (mi t1 K sweep: form4/form3 0.995 at that K, 1.075 @3072, 1.61 @4096..5120). An explicit form_id
+        // is kept as given (fixture sweeps). Same bits either way.
+        if (form_id == 4U && site.width > strix::projection_role::kF16Form4MaxWidth && !lean_site<Site>()) form_id = 3U;
     }
     // Forms 3/4 tile 256 outputs: every segment boundary must be a multiple of 256 (else form 0, same bits).
     if (form_id >= 3U && !requires { Site::glu_pair; })  // paired sites: per-wave segments (launch_projection)

@@ -15,6 +15,7 @@ namespace strix::profile {
 struct TensorWeights {
     lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
     bool activation8{};
+    bool w8a8_band{};  // CUDA TURBO: rows above the W8A16 band of the 8-bit images run the row-band W8A8 body
     bool cuda_head_activation8{};
     bool wide_bf16_head{};
     bool pad_narrow_head{};
@@ -111,6 +112,21 @@ struct TensorWeightLevers {
 
 inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
 
+// The W8A8 activation lever. Its TURBO column names the row-band tensor-core body (lossy against FAST: the attention
+// rows above the W8A16 band leave the split-K FP8 producer); FAST keeps value 1. Pending until the TURBO gate v2 and a
+// same-device timing receipt; the explicit value runs on CUDA under TURBO.
+[[nodiscard]] constexpr Lever tensor_w8a8_lever(std::string_view name, std::string_view env,
+    std::string_view identity, std::span<const LadderRow> bands) {
+    auto lever = tensor_weight_lever(name, env, identity, bands);
+    lever.value[static_cast<unsigned>(Name::turbo)] = lowprec::kTensorW8A8BandValue;
+    lever.ready[static_cast<unsigned>(Name::turbo)] = false;
+    lever.target = "";
+    lever.source = "Requires gate v2 and a same-device workload timing per backend; TURBO band: the CUDA row-band "
+                   "W8A8 body awaits the TURBO gate v2 and timing receipt";
+    lever.identity[2] = {lowprec::kTensorW8A8BandValue, lowprec::kTensorW8A8BandIdentity};
+    return lever;
+}
+
 [[nodiscard]] constexpr Lever tensor_head_lever(std::string_view name, std::string_view env,
     std::string_view identity, std::string_view fixed_int8_identity, std::span<const LadderRow> bands) {
     auto lever = tensor_weight_lever(name, env, identity, bands);
@@ -150,7 +166,21 @@ inline constexpr std::string_view kFixedInt8HeadValue = "w8a8";
         if (cuda_fast) out.attention_activation = fixed_bf16;
     }
     if (selected(levers.drafter)) out.drafter = formats.drafter;
-    out.activation8 = selected(levers.activation8);
+    // The W8A8 lever's TURBO value binds the row-band tensor-core body for the wide rows of the same 8-bit images.
+    const auto* activation8 = tier.find(levers.activation8);
+    out.w8a8_band = activation8 && activation8->value == lowprec::kTensorW8A8BandValue;
+    if (out.w8a8_band && tier.profile != Name::turbo)
+        throw std::invalid_argument(std::string(levers.activation8) + "=" +
+                                    std::string(lowprec::kTensorW8A8BandValue) + " requires TURBO");
+    if (out.w8a8_band && hip) {
+        // HIP has no row-band body: the column keeps the HIP W8A8 images of value 1.
+        record_decline({std::string(levers.activation8), activation8->value, "1", DeclineOrigin::conflict, "HIP",
+            "the row-band W8A8 body is CUDA-only"}, std::cerr);
+        out.w8a8_band = false;
+        out.activation8 = true;
+    } else {
+        out.activation8 = out.w8a8_band || selected(levers.activation8);
+    }
     if (cuda_fast && out.activation8) {
         const auto* entry = tier.find(levers.activation8);
         record_decline({std::string(levers.activation8), entry->value, "0", DeclineOrigin::conflict,

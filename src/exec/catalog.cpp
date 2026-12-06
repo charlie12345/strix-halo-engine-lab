@@ -151,6 +151,10 @@ constexpr LauncherRef cuda_decode_controller_norms_down{"strix::cuda_core::contr
     "src/cuda/core/dense/dense_mma.cu", "controller.norms_down", 1U};
 constexpr LauncherRef cuda_decode_controller_gate_norm{"strix::cuda_core::controller_block_gate",
     "src/cuda/core/dense/dense_mma.cu", "controller.gate_norm", 1U};
+constexpr LauncherRef cuda_decode_controller_site_norms_down{"strix::cuda_core::controller_block_down",
+    "src/cuda/core/dense/dense_mma.cu", "controller.site.norms_down", 1U};
+constexpr LauncherRef cuda_decode_controller_site_gate_norm{"strix::cuda_core::controller_block_gate",
+    "src/cuda/core/dense/dense_mma.cu", "controller.site.gate_norm", 1U};
 constexpr LauncherRef cuda_decode_embedding{"strix::cuda_core::embedding_rows",
     "src/cuda/core/dense/dense.cu", "bf16", 1U};
 constexpr LauncherRef cuda_decode_rms{"strix::cuda_core::rmsnorm_bf16",
@@ -471,6 +475,10 @@ constexpr KernelEntry cuda_entries[] = {
         graph::Op::linear, "residual.controller.norms_down", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-controller-norms-down-r1-v1", true),
     instance<OperandClass::bf16_mma, RowsClass::r1, cuda_decode_controller_gate_norm, unpriced_single_launch, no_workspace>(
         graph::Op::linear, "residual.controller.gate_norm", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-controller-gate-norm-r1-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_decode_controller_site_norms_down, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "residual.controller.site.norms_down", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-controller-site-norms-down-r1-v1", true),
+    instance<OperandClass::bf16_mma, RowsClass::r1, cuda_decode_controller_site_gate_norm, unpriced_single_launch, no_workspace>(
+        graph::Op::linear, "residual.controller.site.gate_norm", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-controller-site-gate-norm-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_embedding, unpriced_single_launch, workspace>(
         graph::Op::gather, "embedding.bf16_to_f32", {"plain.bf16", 1U}, device::ArchMask::sm120, "cuda-sm120-embedding-bf16-r1-v1", true),
     instance<OperandClass::f32_fma, RowsClass::r1, cuda_decode_rms, unpriced_single_launch, workspace>(

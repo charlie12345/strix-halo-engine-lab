@@ -186,6 +186,9 @@ struct PreparedBf16ProjectedBias : Base {
 
 // Replay keeps the eager tile partition and merge order. The captured grid
 // covers the maximum visible prefix and excess split blocks do no work.
+// Step splits (TURBO attn.hip.decode-step-splits@1, HipDecodeWmma::step_splits): a nonzero split_fill in the step
+// arguments is the captured split count of a one-row step; the live row takes min(split_fill, its 16-key tiles) splits
+// (step_key_splits), and flash and combine read that same count. 0 keeps small_row_key_splits.
 template <class Policy>
 struct PreparedBf16StepPolicy : Policy {
     struct Args : Policy::Args {
@@ -194,9 +197,15 @@ struct PreparedBf16StepPolicy : Policy {
 
     __device__ static unsigned bind_device_step(Args& args) {
         args.first_position = *args.device_position;
-        return small_row_key_splits(args.first_position, args.rows, args.window);
+        return step_key_splits(args.first_position, args.rows, args.window, args.split_fill);
     }
 };
+
+// Captured split count of a one-row step flash: the TURBO step splits when the route binds them, else the incumbent
+// maximum over the visible bound.
+inline unsigned prepared_step_max_splits(unsigned bound, unsigned window, unsigned step_splits) {
+    return step_splits != 0U ? step_splits : small_row_key_splits(bound - 1U, 1U, window);
+}
 
 // Position-indirect binding for bidirectional blocks. Enable Split only
 // for a qualified numerical route. Both kernels derive the same live splits.
@@ -392,6 +401,31 @@ std::optional<hipError_t> try_launch_prepared_fixed_rows(const typename Policy::
     return std::nullopt;
 }
 
+// The captured one-row step flash of a visit no WMMA or lane route took. With TURBO step splits it runs
+// wmma.step_splits splits (stamped as the step's split_fill; the incumbent count when the workspace cannot hold them),
+// else the incumbent max_splits. Fixed identity rows never reach here (try_launch_prepared_fixed_rows owns them).
+template <class Policy>
+hipError_t launch_prepared_step(const typename Policy::Args& attention, const std::uint32_t* device_position,
+                                unsigned bound, unsigned window, unsigned heads, hipStream_t stream,
+                                std::span<float> workspace, unsigned max_splits, attn::HipDecodeWmma wmma) {
+    using Step = PreparedBf16StepPolicy<Policy>;
+    typename Step::Args step{attention, device_position};
+    step.split_fill = 0U;
+    unsigned splits = max_splits;
+    if (wmma.step_splits != 0U && attention.rows == 1U && attention.fixed_chunk_keys == 0U) {
+        const unsigned wanted = prepared_step_max_splits(bound, window, wmma.step_splits);
+        if (can_launch_prepared_bf16<Policy>(attention, workspace.size(), wanted)) {
+            step.split_fill = wanted;
+            splits = wanted;
+            static const int receipt = std::fprintf(stderr,
+                "strix-hip-decode-step-splits/v1 identity=attn.hip.decode-step-splits@1 splits=%u kv_heads=%u "
+                "event=enqueue\n", wanted, attention.kv_heads);
+            static_cast<void>(receipt);
+        }
+    }
+    return launch<Step, true>(step, heads, stream, workspace.data(), splits);
+}
+
 // The K/V append and attention share the same cache view and stream. The caller
 // owns the committed prefix and must discard or restore the append on failure.
 template <class Policy, bool ProducersCheckBiasAndSinks = false>
@@ -418,7 +452,6 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
             {rows.values, width, device_position, rows.first_position, rows.count, layout, cache.values, failure}, stream);
         if (status != hipSuccess) return status;
     }
-    using Step = PreparedBf16StepPolicy<Policy>;
     const auto launched = [&] {
         if (const auto fixed_status = try_launch_prepared_fixed_rows<Policy>(
                 attention, max_splits, device_position, stream, workspace)) return *fixed_status;
@@ -426,9 +459,9 @@ hipError_t append_prepared_bf16(unsigned kv_heads, unsigned window, unsigned rel
                 attention, max_splits, device_position, stream, workspace, wmma)) return *wmma_status;
         if (const auto fill_status = try_launch_prepared_sequence_fill<Policy>(
                 attention, device_position, stream, workspace, wmma)) return *fill_status;
-        return device_position
-            ? launch<Step, true>({attention, device_position}, heads, stream, workspace.data(), max_splits)
-            : launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
+        if (device_position) return launch_prepared_step<Policy>(attention, device_position, bound, window, heads,
+                                                                 stream, workspace, max_splits, wmma);
+        return launch_prepared_bf16<Policy>(attention, stream, workspace, splits);
     }();
     if (launched != hipSuccess) return launched;
     // Cache stores check K/V. Flash checks Q and output. Unchecked external
@@ -584,8 +617,9 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
         if constexpr (DenseProjectedBias<Base>) return typename Base::Args{base, projection};
         else return base;
     }();
-    if (kv_written && ((form != kv::Form::int8_token && !paged_kv::hip_paged_4bit(form)) ||
-                       rows.count != 1U || dim != 128U)) return hipErrorInvalidValue;
+    if (kv_written && ((form != kv::Form::int8_token && form != kv::Form::e4m3_e8m0_g32 &&
+                        !paged_kv::hip_paged_4bit(form)) ||
+                       rows.count != 1U || !paged_kv::hip_packed_store(dim))) return hipErrorInvalidValue;
     const paged_kv::Append store{pages, rows.keys, rows.values, rows.first_position, rows.count,
                                  kv_heads, dim, cache.slots, cache.wrapped, failure};
     if (!paged_kv::valid(store)) return hipErrorInvalidValue;
@@ -611,10 +645,9 @@ hipError_t append_prepared_paged_rows(unsigned kv_heads, unsigned window, unsign
                     args, device_position, stream, workspace, wmma)) return *fill_status;
             const auto dense = [&] {
                 if constexpr (!DenseProjectedBias<Base>) {
-                    if (device_position) {
-                        using Step = PreparedBf16StepPolicy<Policy>;
-                        return launch<Step, true>({args, device_position}, heads, stream, workspace.data(), max_splits);
-                    }
+                    if (device_position)
+                        return launch_prepared_step<Policy>(args, device_position, bound, window, heads, stream,
+                                                            workspace, max_splits, wmma);
                 }
                 return launch_prepared_bf16<Policy>(args, stream, workspace, splits);
             }();
@@ -651,6 +684,13 @@ struct PreparedBf16LaneTable {
     __device__ bool continues_window(unsigned l) const { return shares_window(lane[l - 1U], lane[l]); }
 };
 
+// Window continuation of a device-descriptor step lane. A launch of more than kMaxPreparedBf16Lanes lanes keeps the
+// query tiles of the 16-lane sets it replaces: with tile_period 16 a lane at a multiple of 16 starts a tile (as lane 0
+// of each set did), so tile anchors, tile rows and the short-row tail test, hence every output bit, are unchanged.
+__device__ inline bool step_lane_continues_window(const state::LaneView& view, unsigned lane, unsigned tile_period) {
+    return (tile_period == 0U || lane % tile_period != 0U) && state::lane_continues_window(view, lane);
+}
+
 // Captured K/V planes are offsets in a stable slot directory. The descriptor
 // supplies both the slot and the position on every execution.
 struct PreparedBf16StepLanes {
@@ -659,10 +699,11 @@ struct PreparedBf16StepLanes {
     unsigned cache_slots;
     bool wrapped;
     unsigned first_lane = 0U;
+    unsigned tile_period = 0U;  // step_lane_tile_period: a WMMA query tile never crosses a multiple of it
 
     __device__ bool writes(unsigned l) const { return state::lane_writes(view, l + first_lane); }
     __device__ bool continues_window(unsigned l) const {
-        return state::lane_continues_window(view, first_lane + l);
+        return step_lane_continues_window(view, first_lane + l, tile_period);
     }
     __device__ PreparedBf16Lane operator[](unsigned l) const {
         l += first_lane;
@@ -715,11 +756,12 @@ struct PreparedPagedStepLanes {
     unsigned cache_slots;
     bool wrapped;
     unsigned first_lane = 0U;
+    unsigned tile_period = 0U;  // as PreparedBf16StepLanes::tile_period
 
     __device__ bool writes(unsigned index) const { return state::lane_writes(view, first_lane + index); }
     __device__ bool reads(unsigned index) const { return writes(index); }
     __device__ bool continues_window(unsigned index) const {
-        return state::lane_continues_window(view, first_lane + index);
+        return step_lane_continues_window(view, first_lane + index, tile_period);
     }
     __device__ attn::kv_grouped_rows::Lane operator[](unsigned index) const {
         return attn::PagedStepLanes{view, table, geometry, first_lane, 0U}[index];
@@ -1023,16 +1065,18 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
     const unsigned splits = fill != 0U ? lane_key_splits(visible - 1U, window, fill)
                           : eager_splits ? eager_splits : lane_key_splits(visible - 1U, window);
     const auto lane_ws = lane_workspace_floats(heads, dim);
-    auto per_launch = splits > 1U ? lanes_per_launch(workspace.size(), heads, dim) : kMaxPreparedBf16Lanes;
+    bool packed_wmma = false, row_mode = false;
     if constexpr (packed_decode::wmma_supported<Policy>) {
-        if (wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>) &&
-            packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>)) {
-            // Device descriptors have no inline lane array. One grid can
-            // cover all independent queries whose private split buffers fit.
-            const auto fit = lane_ws == 0U ? 0U : workspace.size() / lane_ws;
-            per_launch = splits <= 1U ? image.count : static_cast<unsigned>(std::min<std::size_t>(image.count, fit));
-        }
+        // Device descriptors have no inline lane array. Row mode keeps its incumbent plan (step_row_lanes_per_launch).
+        // Verify windows take one grid for every row whose private split region fits (step_lanes_per_launch) when the
+        // launch route runs WMMA: the packed non-WMMA flash tiles rows in fixed segments of the launch.
+        const bool packed = packed_hip_decode_attention_enabled(packed_decode::lowbit_paged<Policy>);
+        row_mode = packed && wmma.independent_rows && wmma.admits(packed_decode::wmma_kv_form<Policy>);
+        packed_wmma = packed && !wmma.independent_rows &&
+                      wmma.for_window(image.count, visible).admits(packed_decode::wmma_kv_form<Policy>);
     }
+    const auto per_launch = row_mode ? step_row_lanes_per_launch(image.count, splits, workspace.size(), heads, dim)
+                                     : step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {
@@ -1057,8 +1101,10 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             }
         }
     }
-    for (unsigned begin = 0; begin < image.count; begin += per_launch) {
-        const unsigned count = std::min(per_launch, image.count - begin);
+    lanes.tile_period = packed_wmma ? step_lane_tile_period(per_launch) : 0U;
+    const bool split_singleton_set = packed_wmma && !wmma.for_window(1U, visible).enabled;
+    for (unsigned begin = 0, count = 0; begin < image.count; begin += count) {
+        count = step_lane_launch_count(image.count, begin, per_launch, split_singleton_set);
         lanes.first_lane = begin;
         const auto row = std::size_t{begin};
         const PreparedBf16Args base{.queries = image.queries + row * heads * dim, .output = image.output + row * heads * dim,

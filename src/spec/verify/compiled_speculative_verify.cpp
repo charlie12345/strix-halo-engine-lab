@@ -195,6 +195,8 @@ compile_speculative_verify_execution(
     if(binding_request.prefetch_q8_shared_expert)throw std::invalid_argument("shared prefetch runtime does not support speculative verify");
     if (buffer_request.q4k_a8g32_gate_up || buffer_request.grouped_exact_q51_down)
         throw std::invalid_argument("Q4K A8 runtime does not support speculative verify");
+    if (buffer_request.fp32_router_input || buffer_request.stream_element_bytes > buffer_request.activation_element_bytes)
+        throw std::invalid_argument("speculative verify keeps the canonical BF16 residual streams");
     if (candidate_depth == 0) {
         throw std::invalid_argument(
             "compiled speculative verify requires positive depth");
@@ -560,7 +562,7 @@ const ManifestTensor& window_tensor(const ModelManifest& manifest,
 // Q4_K, Q5_K, Q6_K), next to the moe-wave-rows set.
 constexpr bool routed_exact_grouped_kind(std::uint32_t type) noexcept { return type==12U || type==13U || type==14U; }
 bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest& manifest, const ExecutionTensorAccessPlan& access,
-    const ExecutionStep& step, RoutedUnionProfile profile) {
+    const ExecutionStep& step, RoutedUnionProfile profile, bool exact_grouped_moe) {
     bool eligible=true;
     std::uint32_t gate_type=0;
     for(const auto suffix:{"ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"}) {
@@ -573,12 +575,10 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         // STRIX_GSQ_WINDOW_EXPERTS=0 (diagnostic): GSQ routed experts stay out of windows (per-op serial fallback).
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
-        // Exact profile: the moe-wave-rows set (gate == up in Q4_K, Q5_K, Q8_0; down Q5_K, Q5_1, Q8_0) or a
-        // device-tested grouped kind. The launcher runs a layer on the wave chain when configured and its kinds admit
-        // it, else on the block-GEMV chain (q4pf-P1 grouped), as launch_typed does.
+        // The block-GEMV and wave traits each admit their own device-tested kind set.
         const bool wave_kind=down ? (type==13U || type==7U || type==8U) :
             ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type));
-        const bool admitted=profile.exact ? wave_kind || routed_exact_grouped_kind(type) :
+        const bool admitted=profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) : wave_kind) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));
         if(!down) gate_type=type;
         if(!admitted) {eligible=false;continue;}
@@ -952,6 +952,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
     CompiledKnownPrefixWindow output;
     output.logical_rows=request.logical_rows;
     output.geometry=KnownWindowGeometry::of(model);
+    output.exact_grouped_moe=request.exact_grouped_moe;
     const auto& g=output.geometry;
     validate_known_window_output_policy(request.output_policy);
     output.output_policy=request.output_policy;
@@ -1033,7 +1034,7 @@ CompiledKnownPrefixWindow compile_known_prefix_window(
         }
         if(const auto profile=request.routed_expert_union && step.op==SerialOp::moe_experts && binding.kernel_id ?
                routed_union_profile(g,*binding.kernel_id) : std::nullopt;
-           profile && window_routed_union_types(g,manifest,tensor_access,step,*profile)) {
+           profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,output.exact_grouped_moe)) {
             output.mode[i]=KnownWindowStepMode::routed_expert_union;
             output.r2_variant[i]=routed_union_variant(output.logical_rows,*profile);
         }
@@ -1136,6 +1137,19 @@ void validate_compiled_known_prefix_window(
         window.window_kernel_plan_identity == identities.second, "known window identities no longer match its content");
 }
 
+bool known_window_has_exact_routed_union(const CompiledKnownPrefixWindow& window,
+    const CompiledSerialExecution& serial) {
+    for (std::size_t i = 0; i < window.mode.size(); ++i) {
+        if (window.mode[i] != KnownWindowStepMode::routed_expert_union) continue;
+        const auto& id = serial.bindings.bindings[i].kernel_id;
+        if (id) {
+            const auto profile = routed_union_profile(window.geometry, *id);
+            if (profile && profile->exact) return true;
+        }
+    }
+    return false;
+}
+
 void validate_known_prefix_window_formats(
     const CompiledKnownPrefixWindow& window, const CompiledSerialExecution& serial,
     const ModelManifest& manifest, const ExecutionTensorAccessPlan& tensor_access) {
@@ -1160,7 +1174,7 @@ void validate_known_prefix_window_formats(
         } else if(window.mode[i]==KnownWindowStepMode::routed_expert_union) {
             const auto& id=serial.bindings.bindings[i].kernel_id;
             const auto profile=id?routed_union_profile(g,*id):std::nullopt;
-            window_require(profile && window_routed_union_types(g,manifest,tensor_access,step,*profile) &&
+            window_require(profile && window_routed_union_types(g,manifest,tensor_access,step,*profile,window.exact_grouped_moe) &&
                 window.r2_variant[i]==routed_union_variant(window.logical_rows,*profile),
                 "known window routed union differs from the selected tensor formats");
         } else if(window.mode[i]==KnownWindowStepMode::gdn_deferred_rows) {

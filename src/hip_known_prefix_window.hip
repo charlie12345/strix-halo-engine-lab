@@ -13,6 +13,7 @@
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
+#include "hip_hc_geometries.hpp"
 #include "hip_prefill_pool.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -235,7 +236,6 @@ struct HipKnownPrefixWindow::Impl {
     HipElementwiseLauncherConfig elementwise_config;
     q51_known_rows::Workspace routed_workspace;
     q51_known_rows::Workspace prefill_routed_workspace; // all T rows of a prefill step (STRIX_PREFILL_FULL_MOE)
-    std::shared_ptr<void> exact_serial_owner;          // q4pf-moe block-GEMV chain scratch (exact profile)
     MoeExactSerialScratch exact_serial{};
     // Segmented prefill blocks of fewer than T rows: the CSR of their full union per row count (allocated at admission).
     std::map<std::uint32_t, q51_known_rows::Workspace> prefill_union_workspace;
@@ -370,7 +370,10 @@ struct HipKnownPrefixWindow::Impl {
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
             moe_q4k_a8::known_rows::reserve_prefill_pools(prefill->logical_rows);
 #endif
-            reserve_hyper_mix_prefill_pools(prefill->logical_rows);
+            // The Q8_0 injection expansion is taken by a prompt-only WMMA HC geometry alone (hc_prompt_wmma_rows).
+            reserve_hyper_mix_prefill_pools(prefill->logical_rows,
+                hc_geometries::prompt_wmma(model.hidden_size, model.hc_count, model.hc_lowrank) &&
+                !hc_geometries::fast(model.hidden_size, model.hc_count, model.hc_lowrank));
             reserve_indexed_attention_prefill_pools(prefill->logical_rows,
                 original_state_layout.context_tokens, u32(model.indexer_compress_ratio), prefill->qsa_score_ring_workspace_bytes != 0U);
         }
@@ -1161,6 +1164,10 @@ struct HipKnownPrefixWindow::Impl {
             selected.prefill_f16wmma = false;
         return selected;
     }
+    // A capability prompt route FP16 family (kFastPrefillCap* bit) of this owner: prefill owners only.
+    [[nodiscard]] bool capability_f16(std::uint32_t bit) const noexcept {
+        return prefill.has_value() && (config.capability_prefill_f16 & bit) != 0U;
+    }
     void setup_r2() {
         shared_config.hidden_size = u32(model.hidden_size);
         shared_config.intermediate_size = u32(model.shared_expert_intermediate_size);
@@ -1170,7 +1177,11 @@ struct HipKnownPrefixWindow::Impl {
         shared_config.prefetch_stats = config.shared_expert_prefetch_stats;
         shared_config.dense_a8_projections = config.dense_a8;
         // Fast prefill profile (prefill catalog only): FP16 WMMA dense projections in 32..256-row prompt launches.
-        shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U;
+        // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
+        // prefill owner only (a decode/verify window keeps its decode arithmetic).
+        shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
+        shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         shared_fallback = shared_config;
         shared_fallback.prefetch_q8 = false; shared_fallback.prefetch_eligible_layers.clear();
@@ -1182,7 +1193,9 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.wave8_q8_output_projection = config.wave8_q8_gdn_output;
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
-        gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U;
+        gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
+        gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         r2_entries[0] = {KnownWindowR2Variant::shared_q8_virtual256_r2_v1, this,
             [](std::span<const ExecutionDispatchContext, 2> rows, void* object) {
@@ -1320,7 +1333,7 @@ struct HipKnownPrefixWindow::Impl {
                 }});
         } else if(moe && window.routed_expert_union_steps && exact_serial.base) {
             // q4pf-moe: exact profile on the block-GEMV chain: all T rows of a routed step through the q4pf-P1
-            // grouped chain (one launch set per chunk of moe_exact_serial_chunk_rows rows), bitwise the serial rows;
+            // grouped chain (one launch set per budgeted chunk), bitwise the serial rows;
             // the 8-row union workspace keeps the last tile's completion Summary.
             prefill_entries.push_back({KnownWindowR2Variant::routed_q51_union_rows8_v1,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
@@ -1385,7 +1398,9 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.wave8_q8_output=config.wave8_q8_qsa_output;
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
-        qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U;
+        qsa_config.capability_prompt_f16=capability_f16(kFastPrefillCapQsa);
+        qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
@@ -1429,7 +1444,10 @@ struct HipKnownPrefixWindow::Impl {
         probe.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up; probe.a8_down_q51=config.a8_down_q51; probe.a8_down_q80=config.a8_down_q80;
         probe.grouped_exact_q51_down=config.grouped_exact_q51_down; probe.q51_slot_parallel_down=config.q51_slot_parallel_down;
         probe.wave_rows=config.moe_wave_rows; probe.deferred_moe_status=config.deferred_moe_status;
-        const bool exact=moe_exact_window_rows_profile(probe);
+        const bool grouped=prefill && prefill->exact_grouped_moe.chunk_rows;
+        const bool exact=moe_exact_window_rows_profile(probe) && (config.moe_wave_rows || grouped);
+        if (grouped && (!exact || config.moe_wave_rows))
+            throw std::invalid_argument("known prefill grouped MoE workspace requires the exact block-GEMV profile");
         if((!exact && (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
             !config.q51_slot_parallel_down)) || !config.deferred_moe_status || !routed_workspace.owner ||
             workspace.execution_identity!=execution_identity() ||
@@ -1453,17 +1471,13 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.a8_down_q80=config.a8_down_q80;
         routed_config.q5k_a8g32_gate_up=config.q5k_a8g32_gate_up;
         routed_config.wave_rows=config.moe_wave_rows;
-        // q4pf-moe: block-GEMV chain layers of the exact profile (no moe-wave-rows) run the q4pf-P1 grouped chain in an
-        // owned serial scratch sized for one chunk of the window's (or the full-T step's) rows.
-        if(exact && !routed_config.wave_rows) {
-            const auto bytes=moe_exact_serial_scratch_bytes(prefill?prefill->logical_rows:window.logical_rows,routed_config);
-            void* memory=nullptr;
-            guard.run([&] { hip_check(hipMalloc(&memory,bytes),"allocate known-window exact routed serial scratch"); });
-            exact_serial_owner=std::shared_ptr<void>(memory,[](void* p){ if(p) (void)hipFree(p); });
-            const auto base=reinterpret_cast<std::uintptr_t>(memory);
-            if(base%256U) throw std::runtime_error("known-window exact routed serial scratch is not 256-byte aligned");
-            status_disjoint(base,bytes);
-            exact_serial={base,bytes};
+        if (grouped) {
+            const auto& layout = prefill->exact_grouped_moe;
+            const auto offset = prefill->arena.physical.total_bytes - layout.bytes;
+            const auto base = scratch.arena_base + offset;
+            if (base % moe_core::exact_grouped_workspace_alignment)
+                throw std::invalid_argument("known prefill grouped MoE workspace is not aligned");
+            exact_serial = {base, layout.bytes, layout.chunk_rows};
         }
         // fast-prefill-f16wmma-v1 moe component: T-row prefill blocks run the routed MoE in FP16 WMMA.
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
@@ -1510,12 +1524,15 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.staged_projections=config.staged_hyper_projections; hyper_config.fused_injection=config.fused_staged_hyper_mix;
         hyper_config.typed_projection=config.typed_hyper_projection; hyper_config.prefetch_rows=config.prefetch_typed_hyper_rows;
         hyper_config.prefetch_q8_output=config.prefetch_q8_hyper_output; hyper_config.lane_chain_output=config.lane_chain_hyper_output;
-        hyper_config.splitk_projection=config.splitk_hyper_projection; hyper_config.splitk_projection_fp64=config.splitk_hyper_projection_fp64;
+        hyper_config.splitk_projection=hc_geometries::splitk_launcher(config.splitk_hyper_projection,config.splitk_hyper_rows_eager,model.hidden_size,model.hc_count,model.hc_lowrank); hyper_config.splitk_projection_fp64=config.splitk_hyper_projection_fp64;
         hyper_config.splitk_deferred_norm=config.splitk_deferred_norm;
         hyper_config.q8_injection=config.hc_q8_injection; // Q8_0 injection rows: rows_batched_typed_hyper_projection_kernel<.., 8>
         hyper_config.prefetch_hc_projection_next_tile=config.prefetch_hc_projection_next_tile;
         hyper_config.arithmetic_stats=config.arithmetic_stats;
-        hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U;
+        // The capability route's HC bit only hands the fast WMMA forms to the launcher, which admits them by its own
+        // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
+        hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
+            capability_f16(kFastPrefillCapHc);
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1,this,
@@ -2665,8 +2682,8 @@ struct HipKnownPrefixWindow::Impl {
             // STRIX_QPF2K_SCHED bit 4: a partial tiled block (the first rows of the T arena).
             const bool partial=partial_current;
             partial_current=false;
-            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows() ||
-                    prefill->output_policy==KnownWindowOutputPolicy::all_rows) : tokens.size()!=logical_rows())
+            if(partial ? (!prefill || capture || tokens.size()<16U || tokens.size()%8U || tokens.size()>logical_rows()) :
+                    tokens.size()!=logical_rows())
                 throw std::invalid_argument("known-window native input row count differs from its compiled window");
             block_rows=static_cast<std::uint32_t>(tokens.size());
             if (current_hip_launch_context())
@@ -2855,6 +2872,7 @@ struct HipKnownPrefixWindow::Impl {
             prefill->logical_rows, member.prefill->output_policy, member.prefill->logical_rows, rows, head) &&
             member.serial.execution_identity == serial.execution_identity && same_model(member.resources, resources) &&
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
+            member.config.capability_prefill_f16 == config.capability_prefill_f16 &&
             config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }
     std::vector<KnownWindowResult> execute_segments(std::span<const PrefillSegment> requests, bool stage_ple) {
@@ -2931,13 +2949,21 @@ struct HipKnownPrefixWindow::Impl {
     }
 };
 
+namespace {
+// Window and prompt-row owners build canonical launchers (BF16 streams, router on hidden slot 0).
+HipLauncherCatalogConfig canonical_window_config(HipLauncherCatalogConfig config) {
+    if (!config.residual_precision.canonical(config.activation))
+        throw std::invalid_argument("known-prefix window owners keep the canonical BF16 residual streams");
+    return config;
+}
+}  // namespace
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixWindow window,
     CompiledSerialExecution serial_snapshot, ModelContract model, HipLauncherCatalogConfig config,
     const ExecutionRuntimeResources& serial_resources, ExecutionMemoryBinding window_scratch,
     HipLaunchContext scope, std::shared_ptr<const void> actual_owner,
     q51_known_rows::Workspace routed_union_workspace)
     : impl_(std::make_unique<Impl>(std::move(window), std::move(serial_snapshot), std::move(model),
-          std::move(config), serial_resources, window_scratch, scope, std::move(actual_owner),
+          canonical_window_config(std::move(config)), serial_resources, window_scratch, scope, std::move(actual_owner),
           std::move(routed_union_workspace))) {}
 HipKnownPrefixWindow::~HipKnownPrefixWindow() = default;
 HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
@@ -2945,7 +2971,7 @@ HipKnownPrefixWindow::HipKnownPrefixWindow(CompiledKnownPrefixPrefill prefill,
     const ExecutionRuntimeResources& resources,ExecutionMemoryBinding memory,HipLaunchContext scope,
     std::shared_ptr<const void> owner,q51_known_rows::Workspace workspace) {
     auto tile=prefill.tile8;
-    impl_=std::make_unique<Impl>(std::move(tile),std::move(serial),std::move(model),std::move(config),resources,memory,
+    impl_=std::make_unique<Impl>(std::move(tile),std::move(serial),std::move(model),canonical_window_config(std::move(config)),resources,memory,
         scope,std::move(owner),std::move(workspace),std::move(prefill));
 }
 KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, std::array<std::uint32_t, 2> tokens) {

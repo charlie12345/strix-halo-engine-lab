@@ -27,15 +27,17 @@
 #include "core/lowbit_f16_staging.hpp"
 #include "strix/core/sp4_split_k_plan.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/weight/formats/scalar_float.hpp"
 
+#include <optional>
 #include <type_traits>
 
 #if defined(__HIPCC__)
 namespace strix::core::f16_tile_gemm::small_m {
 
-// Row tiles of a row block: 1 or 2 (three tiles per CTA measured slower than three one-tile row blocks, whose re-reads of
-// the panel hit the cache).
-inline constexpr unsigned kWaveColumns = 16U, kMaxRowTiles = 2U, kGroups = 2U, kPrefetch = 2U;
+// Row tiles of a row block: 1 or 2 for projections whose panel re-reads hit the cache (three tiles per CTA measured
+// slower than three one-tile row blocks); 4 for the SP4 head, whose panels stream from DRAM once per row block.
+inline constexpr unsigned kWaveColumns = 16U, kMaxRowTiles = 4U, kGroups = 2U, kPrefetch = 2U;
 
 template <unsigned RowTiles>
 struct Schedule {
@@ -143,7 +145,34 @@ struct Sp4Operand {
 // before_store() runs on every thread before the stores. The CTA covers rows 16 RowTiles row_block .. + 16 RowTiles.
 template <class Operand> inline constexpr bool folded_operand = requires { requires Operand::kFolded; };
 
-template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, bool SingleRow = false, class Tile>
+// When a lane refills its weight ring slot (speed only: every product, sum and store is the same, in the same order).
+//   incumbent: right after reading the slot, before the stage's WMMAs, and only while a stage is left. The compiler
+//              keeps the read slot alive across the WMMAs in other registers and joins the skipped / loaded slot with
+//              register copies, so it waits for every load in flight (s_waitcnt vmcnt(0)) at the end of each stage:
+//              a weight load overlaps one stage's WMMAs only (gfx1151 ISA of sp4_kernel<1, 10, true>).
+//   after_mma: after the stage's WMMAs, into the slot just consumed, unconditionally (the last stages re-read the final
+//              stage's valid bytes, unused): no copy, so the next stage's barrier waits for the A chunk only and kDepth
+//              stages of weights stay in flight across the barriers. Pays where the grid has few waves per CU (narrow
+//              projections at one row: the latency of each wave's loads is the time of the launch).
+enum class Refill { incumbent, after_mma };
+
+// Optional tile hooks: stage(column) runs on every thread before the K loop (a store tail's operands load under the
+// weight stream) and store(staged, row, column, sum) receives them; a tile without stage() keeps store(row, column, sum).
+struct NoStaged {};
+template <class Tile>
+__device__ __forceinline__ auto stage_tile(const Tile& tile, unsigned column) {
+    if constexpr (requires { tile.stage(column); }) return tile.stage(column);
+    else return NoStaged{};
+}
+template <class Tile, class Staged>
+__device__ __forceinline__ void store_tile(const Tile& tile, const Staged& staged, unsigned row, unsigned column,
+                                           float sum) {
+    if constexpr (requires { tile.store(staged, row, column, sum); }) tile.store(staged, row, column, sum);
+    else tile.store(row, column, sum);
+}
+
+template <class Operand, unsigned RowTiles, bool LiveRowsOnly = false, bool SingleRow = false,
+          Refill RefillPolicy = Refill::incumbent, class Tile>
 __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsigned col0) {
     constexpr unsigned kDepth = kPrefetch, kStageGroups = 64U * kGroups / Operand::kGroup;
     using Sched = Schedule<RowTiles>;
@@ -164,6 +193,7 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
     const bool live = col < tile.columns();
     // Columns past the outputs read the panel's first column (valid bytes) and never store.
     const typename Operand::Row wrow = tile.row(live ? col : col0);
+    [[maybe_unused]] const auto staged = stage_tile(tile, live ? col : col0);
     const unsigned r0 = row_block * Sched::kRows;
     const unsigned live_rows = rows - r0 >= Sched::kRows ? Sched::kRows : rows - r0;
     // A launched row block has >= 1 live row, so one row tile is always live (compile-time: no per-WMMA branch).
@@ -241,7 +271,13 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
             sync_a();
             if (t + 1U < stages) load_a(t + 1U);  // in flight across this stage's WMMAs
             const Words w = ring[p];
-            if (t + kDepth < stages) ring[p] = Operand::load(wrow, t + kDepth);
+            if constexpr (RefillPolicy == Refill::incumbent) {
+                if (t + kDepth < stages) ring[p] = Operand::load(wrow, t + kDepth);
+            }
+            const auto refill = [&]() __attribute__((always_inline)) {
+                if constexpr (RefillPolicy == Refill::after_mma)
+                    ring[p] = Operand::load(wrow, t + kDepth < stages ? t + kDepth : stages - 1U);
+            };
             if constexpr (folded_operand<Operand>) {
 #pragma unroll
                 for (unsigned v = 0; v < kStageGroups * Operand::kUnits; ++v) {
@@ -252,6 +288,7 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
                     for (unsigned m = 0; m < RowTiles; ++m)
                         if (m < live_tiles) acc[m] = detail::LowBitMma{}(fragment_a(stage, m, v), fb, acc[m]);
                 }
+                refill();
                 continue;
             }
 #pragma unroll
@@ -272,11 +309,12 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
                 for (unsigned m = 0; m < RowTiles; ++m)
                     if (m < live_tiles) sum[m].template apply<kSums>(d, acc[m]);
             }
+            refill();
         }
     }
     if constexpr (requires { tile.before_store(); }) tile.before_store();
     if constexpr (SingleRow) {
-        if (live && lane < 16U) tile.store(0U, col, acc[0][0]);
+        if (live && lane < 16U) store_tile(tile, staged, 0U, col, acc[0][0]);
     } else {
         if (!live) return;
         // acc[m][j] -> row r0 + 16 m + 2 j + lane / 16, column col.
@@ -286,7 +324,7 @@ __device__ __forceinline__ void run(const Tile& tile, unsigned row_block, unsign
 #pragma unroll
                 for (unsigned j = 0; j < kSums; ++j) {
                     const unsigned r = 16U * m + 2U * j + (lane >> 4U);
-                    if (r < live_rows) tile.store(r0 + r, col, acc[m][j]);
+                    if (r < live_rows) store_tile(tile, staged, r0 + r, col, acc[m][j]);
                 }
     }
 }
@@ -345,7 +383,8 @@ struct Sp4ProjectionTile : ProjectionTile {
     }
 };
 
-template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false, class Inputs = SharedInput>
+template <unsigned RowTiles, unsigned Capacity, bool LiveRowsOnly = false, class Inputs = SharedInput,
+          Refill RefillPolicy = Refill::incumbent>
 __global__ __launch_bounds__(128)  // Schedule::kThreads
 void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes, Q8ProjectionGroup<Capacity> group,
                 OuterScales<Capacity> outer, Inputs inputs = {}) {
@@ -355,13 +394,13 @@ void sp4_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_byt
     const auto& projection = group.projections[index];
     const unsigned col0 = (panel - group.first_panel[index]) * kProjectionPanel;
     const Sp4ProjectionTile tile{{inputs(a, index), rows, K, w_row_bytes, &projection}, outer.value[index]};
-    run<Sp4Operand, RowTiles, LiveRowsOnly>(tile, blockIdx.y, col0);
+    run<Sp4Operand, RowTiles, LiveRowsOnly, false, RefillPolicy>(tile, blockIdx.y, col0);
 }
 
 inline constexpr unsigned kSp4WavesPerPanel = kProjectionPanel / kWaveColumns;
 static_assert(kProjectionPanel % kWaveColumns == 0U);
 
-template <unsigned Capacity, class Inputs = SharedInput>
+template <unsigned Capacity, class Inputs = SharedInput, Refill RefillPolicy = Refill::incumbent>
 __global__ __launch_bounds__(32)
 void sp4_single_wave_kernel(const float* a, unsigned rows, unsigned K, std::size_t w_row_bytes,
                             Q8ProjectionGroup<Capacity> group, OuterScales<Capacity> outer, Inputs inputs = {}) {
@@ -373,7 +412,37 @@ void sp4_single_wave_kernel(const float* a, unsigned rows, unsigned K, std::size
                           blockIdx.x % kSp4WavesPerPanel * kWaveColumns;
     if (col0 >= projection.outputs) return;
     const Sp4ProjectionTile tile{{inputs(a, index), rows, K, w_row_bytes, &projection}, outer.value[index]};
-    run<Sp4Operand, 1U, false, true>(tile, 0U, col0);
+    run<Sp4Operand, 1U, false, true, RefillPolicy>(tile, 0U, col0);
+}
+
+// One decode row of ONE SP4 projection followed by the separate Bf16Round of its output and a per-channel store tail
+// (the moe_core::r1_tail stage / finish contract, e.g. ConvResidualTail), as one launch: the K chain of sp4_kernel<1,
+// 1, true> (same sum, same 2^base product), then the stored value v = weight::scalar_float::bf16_round(sum x 2^base)
+// (the bits of the row_transforms::Bf16Round pass over the stored sum, NaN payloads included) and tail.finish(staged,
+// 0, column, v). Each lane stages its column's tail operands before the K loop. A tail with a whole-launch consumer
+// (residual_mix::ReadoutTail: block_epilogue, kBlockThreads == 128) runs it after every store of the block.
+template <class Tail>
+struct Sp4RoundTailTile : Sp4ProjectionTile {
+    const Tail* tail;
+    __device__ __forceinline__ auto stage(unsigned column) const { return tail->stage(0U, column); }
+    template <class Staged>
+    __device__ __forceinline__ void store(const Staged& staged, unsigned r, unsigned column, float sum) const {
+        const float stored = weight::scalar_float::bf16_round(sum * outer);
+        ProjectionTile::store(r, column, stored);
+        tail->finish(staged, 0U, column, stored);
+    }
+};
+
+template <class Tail, Refill RefillPolicy>
+__global__ __launch_bounds__(128)  // Schedule::kThreads
+void sp4_round_tail_kernel(const float* a, unsigned K, std::size_t w_row_bytes, Q8Projection projection, float outer,
+                           Tail tail) {
+    const Sp4RoundTailTile<Tail> tile{{{a, 1U, K, w_row_bytes, &projection}, outer}, &tail};
+    run<Sp4Operand, 1U, true, false, RefillPolicy>(tile, 0U, blockIdx.x * kProjectionPanel);
+    if constexpr (requires { tail.block_epilogue(); }) {
+        static_assert(Tail::kBlockThreads == Schedule<1U>::kThreads);
+        tail.block_epilogue();
+    }
 }
 
 // Reuse the SP4 K loop with a stage-aligned subrange of the full activation and packed weight rows.
@@ -484,22 +553,46 @@ inline bool sp4_single_wave(unsigned rows, unsigned panels) {
            std::uint64_t{panels} <= 2U * std::uint64_t{units};
 }
 
+// The weight refill of the partial-tile (rows < 16) and single-wave launches (Refill above; same bits either way).
+// STRIX_HIP_SP4_REFILL_AFTER=1 before startup selects Refill::after_mma (bound by the turbo-wide plain preset);
+// unset or 0 keeps the incumbent schedule and its machine code.
+inline bool sp4_refill_after() {
+    static const bool enabled = envcfg::flag("STRIX_HIP_SP4_REFILL_AFTER", false);
+    return enabled;
+}
+
+// row_tiles (1, 2 or 4) sets the 16-row tiles of a CTA past the live-rows schedule; every tile runs its row's one-row
+// K chain on the shared weight fragment, so the bits do not depend on it.
 template <unsigned Capacity, class Inputs = SharedInput>
-inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
-                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
-                           Inputs inputs = {}) {
+inline hipError_t gemm_sp4_tiles(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+                                 const OuterScales<Capacity>& outer, hipStream_t stream, unsigned row_tiles,
+                                 Inputs inputs = {}) {
     static_assert(Capacity <= 32U);
+    if (row_tiles != 1U && row_tiles != 2U && row_tiles != 4U) return hipErrorInvalidValue;
     const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
     const auto panels = group.first_panel[group.count];
+    const bool refill_after = sp4_refill_after();
     if (sp4_single_wave(rows, panels)) {
         const dim3 grid(panels * kSp4WavesPerPanel);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity, Inputs><<<grid, 32, 0, stream>>>(
-            a, rows, K, w_row_bytes, group, outer, inputs));
+        if (refill_after)
+            STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity, Inputs, Refill::after_mma>
+                             <<<grid, 32, 0, stream>>>(a, rows, K, w_row_bytes, group, outer, inputs));
+        else
+            STRIX_HIP_LAUNCH(Rdna3Layout, sp4_single_wave_kernel<Capacity, Inputs><<<grid, 32, 0, stream>>>(
+                a, rows, K, w_row_bytes, group, outer, inputs));
     } else if (sp4_stage_live_rows(rows)) {
         const dim3 grid(group.first_panel[group.count], 1U);
-        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+        if (refill_after)
+            STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true, Inputs, Refill::after_mma>
+                             <<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer, inputs));
+        else
+            STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<1U, Capacity, true, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
                                                                                       inputs));
-    } else if (wide_block) {
+    } else if (row_tiles == 4U) {
+        const dim3 grid(group.first_panel[group.count], (rows + 63U) / 64U);
+        STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<4U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
+                                                                                       inputs));
+    } else if (row_tiles == 2U) {
         const dim3 grid(group.first_panel[group.count], (rows + 31U) / 32U);
         STRIX_HIP_LAUNCH(Rdna3Layout, sp4_kernel<2U, Capacity, false, Inputs><<<grid, 128, 0, stream>>>(a, rows, K, w_row_bytes, group, outer,
                                                                                        inputs));
@@ -509,6 +602,33 @@ inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8Pr
                                                                                        inputs));
     }
     return hipGetLastError();
+}
+
+// One row of one SP4 projection with the round and a store tail (sp4_round_tail_kernel): the row runs the K chain of
+// the partial-tile launch gemm_sp4 makes for it, so every stored value and every tail input has the bits of
+// gemm_sp4 + Bf16Round + the tail's own launch(es). The caller admits the tail's footprint and its disjointness from
+// `a`, the weights and projection.output. nullopt: not that call (STRIX_SP4_LIVE_ROWS=0, K % 128 != 0, no outputs).
+template <class Tail>
+inline std::optional<hipError_t> gemm_sp4_round_tail(const float* a, unsigned K, const Q8Projection& projection,
+                                                     float outer, const Tail& tail, hipStream_t stream) {
+    if (!sp4_stage_live_rows(1U) || K == 0U || K % Sp4Operand::kSuperK != 0U || projection.outputs == 0U)
+        return std::nullopt;
+    const auto w_row_bytes = static_cast<std::size_t>(weight::sp::SP4Storage::row_bytes(K));
+    const dim3 grid(sp4_projection_panels(projection.outputs));
+    if (sp4_refill_after())
+        sp4_round_tail_kernel<Tail, Refill::after_mma><<<grid, 128, 0, stream>>>(a, K, w_row_bytes, projection, outer,
+                                                                                  tail);
+    else
+        sp4_round_tail_kernel<Tail, Refill::incumbent><<<grid, 128, 0, stream>>>(a, K, w_row_bytes, projection, outer,
+                                                                                  tail);
+    return hipGetLastError();
+}
+
+template <unsigned Capacity, class Inputs = SharedInput>
+inline hipError_t gemm_sp4(const float* a, unsigned rows, unsigned K, const Q8ProjectionGroup<Capacity>& group,
+                           const OuterScales<Capacity>& outer, hipStream_t stream, bool wide_block = false,
+                           Inputs inputs = {}) {
+    return gemm_sp4_tiles(a, rows, K, group, outer, stream, wide_block ? 2U : 1U, inputs);
 }
 
 template <unsigned Slices, unsigned Capacity, class Inputs = SharedInput>

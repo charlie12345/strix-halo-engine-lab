@@ -9,6 +9,7 @@
 #include "core/ordered_reduce.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/moe_q4k_a8_contract.hpp"
+#include "strix/moe/shared_down_narrow.hpp"
 #include "strix/hip_mtp_fast_draft.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_mtp_shared_expert.hpp"
@@ -336,6 +337,9 @@ struct ProjectionToFp32 {
     static __device__ __forceinline__ Output finish(float sum) { return sum; }
 };
 
+// The rows kernels' scalar gate tree adds in the operand order of the serial scalar_projection_kernel
+// (core/gemv_tree.inc), so a row with two NaN partials keeps the serial NaN payload bit for bit.
+constexpr auto kSerialGateOrder = ::strix::core::ordered_reduce::AddOrder::upper_src0;
 __global__ void gated_activation_kernel(
     float* workspace,
     std::uint32_t intermediate_size) {
@@ -403,7 +407,7 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_kernel
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
@@ -430,7 +434,7 @@ __global__ void __launch_bounds__(kThreads) rows_shared_activation_scalar_site_k
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 
@@ -444,7 +448,7 @@ __device__ __forceinline__ void shared_gate_dot(float* workspace, const std::uin
     for (std::uint32_t feature = static_cast<std::uint32_t>(threadIdx.x); feature < input_width; feature += kThreads)
         sum += load_activation(&input[feature]) * load_weight<WeightKind::f32>(scalar_weights, input_width, 0, feature);
     // The scratch halving tree, levels 16..1 in wave 0 registers (same pairing and bits, 3 barriers instead of 9).
-    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads>(scratch, sum, threadIdx.x);
+    const float dot = ::strix::core::ordered_reduce::tree_to_lane0<kThreads, kSerialGateOrder>(scratch, sum, threadIdx.x);
     if (threadIdx.x == 0) workspace[intermediate_size] = 1.0F / (1.0F + expf(-dot));
 }
 // Paired route (core/glu_pair.hpp): the gate|up epilogue already wrote act16, only the shared gate remains (one CTA per row).
@@ -1558,22 +1562,38 @@ struct SharedDownTiledSite {
         store_activation(reinterpret_cast<std::uint16_t*>(output0 + r * output_stride) + out, gated);
     }
 };
-// R8/M640: retain two outputs per wave, but only allocate the twenty real Q8
-// blocks of each chain. Every output keeps its dot4 products, ascending block
-// FMA chain, canonicalization and gated BF16 store. Other widths use the base site.
+// R8 narrow: retain two outputs per wave, but only allocate the width / 32 real Q8 blocks of each chain, for
+// each described shared-expert width (strix::moe::shared_down_narrow_widths). Every output keeps its dot4
+// products, ascending block FMA chain, canonicalization and gated BF16 store. Other widths use the base site.
+template <unsigned Width>
 struct SharedDownR8NarrowSite : SharedDownRowsSite<8U> {
-    static constexpr unsigned dense_a8_width = 640U;
+    static constexpr unsigned dense_a8_width = Width;
 };
+template <std::size_t Index>
+bool launch_shared_down_narrow_one(const SharedDownRowsSite<8U>& site, hipStream_t stream) {
+    constexpr unsigned width = strix::moe::shared_down_narrow_widths[Index];
+    if constexpr (!strix::moe::shared_down_narrow_first(Index)) {
+        return false;
+    } else {
+        if (site.width != width) return false;
+        SharedDownR8NarrowSite<width> narrow{};
+        static_cast<SharedDownRowsSite<8U>&>(narrow) = site;
+        q8_rows::launch(narrow, true, stream);
+        return true;
+    }
+}
+template <std::size_t... I>
+bool launch_shared_down_narrow(const SharedDownRowsSite<8U>& site, hipStream_t stream, std::index_sequence<I...>) {
+    return (launch_shared_down_narrow_one<I>(site, stream) || ...);
+}
 template <unsigned Rows>
 void launch_shared_down_rows(const SharedDownRowsSite<Rows>& site, bool a8, hipStream_t stream, int forced = -1) {
     if constexpr (Rows == 8U) {
         static const bool enabled = strix::envcfg::flag("STRIX_QWEN_SHARED_DOWN_NARROW", false);
-        if (a8 && site.width == 640U && (forced < 0 ? enabled : forced != 0)) {
-            SharedDownR8NarrowSite narrow{};
-            static_cast<SharedDownRowsSite<8U>&>(narrow) = site;
-            q8_rows::launch(narrow, true, stream);
+        if (a8 && (forced < 0 ? enabled : forced != 0) &&
+            launch_shared_down_narrow(site, stream,
+                                      std::make_index_sequence<strix::moe::shared_down_narrow_width_count>{}))
             return;
-        }
     } else static_cast<void>(forced);
     q8_rows::launch(site, a8, stream);
 }
@@ -2125,7 +2145,8 @@ bool known_shared_prefill_enqueue(std::span<const ExecutionDispatchContext> rows
         const int n = v ? std::atoi(v) : 256;
         return n == 64 || n == 128 ? static_cast<std::uint32_t>(n) : 256U;
     }();
-    const std::uint32_t dense_wide = config.dense_a8_projections ? dense_env : 0U;
+    // The capability FP16 family (no dense A8) takes the same 256 (128)-row launches, run by launch_dense_f16.
+    const std::uint32_t dense_wide = config.dense_a8_projections || config.capability_prompt_f16 ? dense_env : 0U;
     // STRIX_QPF2K_DENSE=1: the rows of the >= 32-row stripes (launch_dense_f16 when dense_f16_prefill and not g64) in one
     // q8_rows::tiled launch per projection, same bits; the 16/8-row remainder keeps its launches.
     const std::uint64_t tiled_rows = config.dense_f16_prefill && !config.dense_g64_prefill && rows.size() / 32U * 32U >= q8_rows::tiled::min_rows()
@@ -2912,8 +2933,8 @@ void launch_hip_shared_rows_projection_probe(HipSharedQ8ProjectionRole role, Hip
         !width || width % 32U || !outputs)
         throw std::invalid_argument("shared rows projection diagnostic requires 1/2/4/8/16/32/64 rows, a role, a mode and an owned stream");
     if (mode == HipSharedRowsProbeMode::rows_a8_reference || mode == HipSharedRowsProbeMode::rows_a8_narrow) {
-        if (!down || rows != 8U || width != 640U)
-            throw std::invalid_argument("explicit shared down organization requires A8 R8/M640");
+        if (!down || rows != 8U || !strix::moe::shared_down_narrow_admits(width))
+            throw std::invalid_argument("explicit shared down organization requires A8 R8 at a described narrow width");
     }
     const auto overlap = [](HipSharedQ8ProjectionView x, HipSharedQ8ProjectionView y) {
         return x.address < y.address + y.bytes && y.address < x.address + x.bytes;
@@ -3004,7 +3025,7 @@ void launch_hip_shared_gsq_rows_probe(HipSharedQ8ProjectionRole role, bool narro
     const bool down = role == HipSharedQ8ProjectionRole::down;
     if ((rows != 1U && rows != 2U && rows != 4U && rows != 8U) || types.empty() || types.size() > (down ? 1U : 2U) ||
         weights.size() != types.size() || counts.size() != types.size() || output.size() != rows || gate.size() != (down ? rows : 0U) ||
-        (!down && role != HipSharedQ8ProjectionRole::gate_up) || (narrow && (!down || rows != 8U || width != 640U)) ||
+        (!down && role != HipSharedQ8ProjectionRole::gate_up) || (narrow && (!down || rows != 8U || !strix::moe::shared_down_narrow_admits(width))) ||
         !q8_rows::dense_a8_width(width) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread)
         throw std::invalid_argument("shared GSQ typed rows diagnostic requires 1/2/4/8 rows, 1..2 gate/up (1 down) segments and an owned stream");

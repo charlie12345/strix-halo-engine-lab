@@ -156,7 +156,7 @@ public:
                                                                          Moe::rows_per_tile)),
           controller_(std::max(mini_controller_elements(max_rows_), kMiniStepControllerElements)), attention_(attention_elements(max_rows_)),
 #if defined(__HIPCC__)
-          attention_partials_(attn_core::dense::key_split_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
+          attention_partials_(attn_core::dense::step_lane_workspace_floats(max_rows_, kQueryHeads, kHeadWidth)),
           sp4_split_k_partials_(core::sp4_split_k_workspace_floats(max_rows_,
               2U * core::sp4_projection_panels(kQueryWidth) + 2U * core::sp4_projection_panels(kKvWidth),
               weights.sp4_split_k_units())),
@@ -199,6 +199,8 @@ public:
 #if defined(__HIPCC__)
         // ReadoutTail's block counter starts at zero; every launch returns it to zero.
         check(hipMemset(tail_readout_counter_.data(), 0, sizeof(unsigned)));
+        // The split residual schedule's counter starts at zero; every launch returns it to zero.
+        check(hipMemset(residual_split_counter_.data(), 0, sizeof(unsigned)));
 #endif
         try {
             for (unsigned layer = 0; layer < kPhysicalLayers; ++layer) {
@@ -686,6 +688,15 @@ public:
                 return {};
             return weights_.experts(layer, alternate);
         };
+        // SP3 format trait of the short program (STRIX_HIP_MOE_SP3_SHORT): SP3 banks get the SP3 N128 image instead.
+        const bool sp3_image = weights_.sp3_experts() && moe_core::grouped_microscaled::register_wmma::sp3_short_enabled();
+        const auto image_format = sp3_image ? weight::microscaled::MatrixFormat::sp3 : weight::microscaled::MatrixFormat::nvfp4;
+        const auto image_bank = [this, image_format](unsigned image) -> std::span<const MiniMoeExpert> {
+            const unsigned layer = image % kPhysicalLayers;
+            const bool alternate = image >= kPhysicalLayers;
+            if (weights_.expert_format(layer, alternate) != image_format) return {};
+            return weights_.experts(layer, alternate);
+        };
         const unsigned banks = kPhysicalLayers * (weights_.has_alternate_experts() ? 2U : 1U);
         if (!register_scales_ && mini_grouped::needs_register_scales(caps))
             register_scales_.emplace(banks, bank, stream_);
@@ -697,8 +708,9 @@ public:
             serve::HipGroupedMoeInputs in;
             in.explicit_pretile = serve::explicit_switch(envcfg::text(serve::kHipPretileSwitch.data()));
             in.pretile_bytes = moe_core::grouped_dispatch::SparsePretileBank::resident_bytes(
-                banks, bank, kExperts,
-                caps.hip_fp16 || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned());
+                banks, image_bank, kExperts,
+                sp3_image || caps.uses_hip_fp16() || moe_core::grouped_microscaled::register_wmma::wide_pretile_planned(),
+                image_format);
             in.reserve_bytes = kv_reserve_bytes;
             const auto memory = mini_gpu::memory_info();
             in.lazy_budget = lazy_budget;
@@ -723,8 +735,9 @@ public:
         }
         // Lazy: a refused image is never allocated. OFF: the eager incumbent's process-identity rule alone.
         if ((pretile_budgeted || !lazy_budget) && !sparse_pretile_ &&
-            mini_grouped::needs_sparse_pretile(caps, stable_weights()))
-            sparse_pretile_.emplace(banks, bank, matrices_.span(), kExperts, stream_, mini_grouped::uses_wide_pretile(caps));
+            (mini_grouped::needs_sparse_pretile(caps, stable_weights()) || (sp3_image && stable_weights())))
+            sparse_pretile_.emplace(banks, image_bank, matrices_.span(), kExperts, stream_,
+                                    sp3_image || mini_grouped::uses_wide_pretile(caps), image_format);
         caps = mini_grouped::bind_resident_fp16_pretile(caps, sparse_pretile_ ? &*sparse_pretile_ : nullptr,
                                                       banks, std::cerr);
         const auto capacity = mini_grouped::pretile_tile_capacity(max_rows_, kExpertsPerToken, kExperts,
@@ -1082,6 +1095,14 @@ public:
 
     void residual_read(std::span<const MiniConstRows> blocks, MiniConstRows current, std::string_view site,
                        std::span<const MiniMutableRows> output) {
+#if defined(__HIPCC__)
+        if (residual_split_switch_ && chunk_kind_ != serve::ResidentAppendKind::prefill) {
+            check(core::residual_mix::launch_residual_read_split(blocks, current, weights_.f32(site), output,
+                                                                 kHiddenWidth, kMaxContext, 1e-6F, residual_split(),
+                                                                 stream_));
+            return;
+        }
+#endif
         check(launch_mini_residual_read(weights_, blocks, current, site, output, stream_));
     }
 
@@ -1176,7 +1197,13 @@ public:
     unsigned bind_paged_attention(LayerVisit visit, const MiniResidentSessionState& state, std::size_t sequence,
                                   MiniVisitKvCache& cache) {
         const auto& step = programs_.paged_attention().step();
-        if (!cache.pages || step.rows() == 0U) return 0U;
+        if (!cache.pages) {
+#if defined(__HIPCC__)
+            bind_fp8_ring(cache);
+#endif
+            return 0U;
+        }
+        if (step.rows() == 0U) return 0U;
         paged_attention_group_ = state.plan().visit(visit).page_group;
         cache.pages = step.bind(paged_attention_group_, sequence, cache.pages);
         return step.query_offset(sequence);
@@ -1213,6 +1240,27 @@ public:
 
 private:
 #if defined(__HIPCC__)
+    // TURBO STRIX_HIP_DECODE_FP8_RING (HipDecodeWmma::fp8_rows): a linear BF16 visit ring holds E4M3 group-32 rows
+    // (kv-e4m3-e8m0-g32-pow2-v1, 1,056 of the 2,048 bytes of a slot) addressed as one affine page run over its own
+    // planes (kv_grouped_rows::contiguous_ring_pages, no directory reads). Every visit of the session binds it from
+    // the first prompt row, so the prepared glue writes and the shared paged flash / WMMA kernels read that form.
+    void bind_fp8_ring(MiniVisitKvCache& cache) const {
+        constexpr auto form = kv::Form::e4m3_e8m0_g32;
+        constexpr attn::kv_grouped_rows::Row<form> layout{kKvHeads, kHeadWidth};
+        static_assert(layout.bytes() <= std::size_t{kKvWidth} * sizeof(std::uint16_t));
+        // One-lane decode only: the lane replay planes (cohort capture, window lanes) address pages through a per-lane
+        // directory and cannot carry the ring's affine run.
+        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U ||
+            programs_.cohort_capturing() || programs_.active_window_lanes())
+            return;
+        const auto pages = attn::kv_grouped_rows::contiguous_ring_pages(cache.keys, cache.values, cache.slots,
+                                                                        layout.bytes());
+        if (!pages) return;
+        cache.pages = pages;
+        cache.form = form;
+        cache.writer = kv::effective_writer(form, kv::Writer::standard);
+    }
+
     bool residual_read_norm_enabled(MiniConstRows current) const {
         const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         return exec::hip_decode::residual_fusion_admitted(prefill, current.size() == kHiddenWidth) ||
@@ -1225,10 +1273,11 @@ private:
                                 std::span<const MiniMutableRows> raw, std::span<const MiniMutableRows> normalized,
                                 std::span<const std::uint16_t* const> gains) {
         // A prefill chunk binds all its rows (one transition block per row); decode keeps its one row.
+        const bool prefill = chunk_kind_ == serve::ResidentAppendKind::prefill;
         const auto rows = static_cast<unsigned>(current.size() / kHiddenWidth);
         const auto result = core::residual_mix::try_launch_residual_read_norm(
             blocks, current, weights_.f32(site), raw, normalized, gains, kHiddenWidth, 1e-6F, kMiniHipRmsEpsilon,
-            stream_, rows);
+            stream_, rows, prefill ? core::residual_mix::SplitScratch{} : residual_split());
         if (!result) return false;
         check(*result);
         return true;
@@ -1395,7 +1444,7 @@ public:
     // MoE post-convolution and residual add inside the R1 down-combine launch (moe_core/r1_tail.hpp): one routed row on
     // the packed decode route. Read once at construction; STRIX_MOE_TAIL=0 keeps the separate convolution and add.
     [[nodiscard]] bool packed_moe_tail() const noexcept {
-        return route_.packed_moe && !wide_grouped_decode_.hip_fp16 &&
+        return route_.packed_moe && !wide_grouped_decode_.uses_hip_fp16() &&
                !wide_grouped_decode_.admits_target(chunk_rows_, integer_kind_ == MiniAppendKind::decode,
                                                   chunk_kind_ == MiniAppendKind::prefill);
     }
@@ -1999,6 +2048,15 @@ private:
     core::controller_block::Streams controller_batch_{};
     mini_gpu::Buffer<float> controller_site_scratch_{core::controller_block::kMaxStreams * kControllerSiteStride};
     mini_gpu::Buffer<unsigned> controller_site_counters_{core::controller_block::kMaxStreams};
+    // TURBO plain preset (residual-split): one-row decode readouts and read+norm transitions on the split schedule
+    // (core::residual_mix::launch_transition_split, the same bits on kSplitGroups workgroups). Off: the one-block launch.
+    bool residual_split_switch_ = envcfg::flag("STRIX_HIP_RESIDUAL_SPLIT", false);
+    mini_gpu::Buffer<unsigned> residual_split_counter_{1U};
+    mini_gpu::Buffer<float> residual_split_partials_{core::residual_mix::kSplitPartials};
+    core::residual_mix::SplitScratch residual_split() {
+        if (!residual_split_switch_) return {};
+        return {residual_split_counter_.data(), residual_split_partials_.data()};
+    }
 #endif
     MiniResidentRoute route_{};
     serve::ResidentExpertRoute expert_route_{weights_.has_alternate_experts()};

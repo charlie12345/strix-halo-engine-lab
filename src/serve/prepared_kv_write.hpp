@@ -57,10 +57,11 @@ struct PreparedGqaCacheLanes {
 
 // The fused GQA prologue (clip, relative, K/V convolution, RMS and the KV append as one launch instead of 11-13 per
 // visit) keeps the separate leaves' bits. Default ON where it was measured (CUDA: ids equal EXACT and FAST at every
-// width, both orders); HIP keeps it opt-in until it has its own receipt. STRIX_SERVE_PREPARED_GQA_PROLOGUE=0 disables,
-// =1 enables (exact match); any other value keeps the backend default.
+// width, both orders; HIP: the multi-row and lane prologue of a folding backend, ids and speculation counters equal at
+// C1 and C8 on gfx1151, the cache append staying with the attention stage). STRIX_SERVE_PREPARED_GQA_PROLOGUE=0
+// disables, =1 enables (exact match); any other value keeps the backend default.
 #if defined(__HIPCC__)
-inline constexpr bool kPreparedGqaPrologueDefault = false;
+inline constexpr bool kPreparedGqaPrologueDefault = true;
 inline constexpr const char* kPreparedGqaPrologueBackend = "hip";
 #else
 inline constexpr bool kPreparedGqaPrologueDefault = true;
@@ -154,18 +155,22 @@ struct PreparedKvWrite {
     bool prologue_prepared{};
 };
 
+// head_width = the cache's per-KV-head width (the model's head dimension); it selects the paged packed store.
 template <class VisitCache>
 [[nodiscard]] PreparedKvWrite bind_prepared_kv_write(
-    const VisitCache& cache, serve::ResidentAppendKind kind, unsigned rows, unsigned position,
+    const VisitCache& cache, unsigned head_width, serve::ResidentAppendKind kind, unsigned rows, unsigned position,
     unsigned* failure, bool indirect = false) {
     static const bool enabled = envcfg::flag("STRIX_SERVE_SHORT_CONV_KV_WRITE", true, EnvFlagMatch::exact);
     if (!enabled || kind == serve::ResidentAppendKind::prefill || rows != 1U || indirect || cache.host_keys) return {};
 #if defined(__HIPCC__)
     if (cache.pages && failure && cache.slots != 0U && (cache.wrapped || position < cache.slots) &&
         cache.pages.block_rows == attn::kv_grouped_rows::page_rows_for(cache.form) &&
-        paged_kv::hip_visit_store_enabled(cache.form, 128U)) {
+        paged_kv::hip_glue_store_enabled(cache.form, head_width,
+                                         attn::kv_grouped_rows::is_contiguous_ring(cache.pages, cache.keys))) {
         return {{nullptr, nullptr, cache.slots, cache.wrapped, failure}, false, {cache.pages, cache.form}};
     }
+#else
+    static_cast<void>(head_width);
 #endif
     if (cache.pages || cache.form != kv::Form::bf16) return {};
     const PreparedKvDestination destination{cache.keys, cache.values, cache.slots, cache.wrapped, failure};

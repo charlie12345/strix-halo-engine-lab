@@ -4,6 +4,7 @@
 #include "core/nvfp4_bf16_table.hpp"
 #include "inkling2/inkling2_mini_config.hpp"
 #include "moe_core/grouped_dispatch.hpp"
+#include "strix/numeric/f16_bits.hpp"
 #include "strix/weight/host_lowbit.hpp"
 
 #include <algorithm>
@@ -154,6 +155,69 @@ bool nvfp4_pretile() {
     return true;
 }
 
+// SP3 format trait of the N128 image: every K64 run of the SP3 wide image yields exactly the K16 tiles and BF16 operand
+// words of the contiguous SP3 rows the packed SP3 kernels read (PackedOperand<sp3>::load_tile16 / decode_bf16), for
+// plain and gate/up-interleaved columns and both row orders. A one-byte corruption of the image must be caught.
+template<bool Paired>
+bool sp3_pretile() {
+    namespace pretile = strix::core::microscaled_pretile;
+    using Sp3 = pretile::Sp3;
+    using Storage = strix::weight::sp::SP3Storage;
+    constexpr unsigned outputs = 256U, inputs = 384U;
+    constexpr std::size_t bytes = pretile::sp3_wide_matrix_bytes(inputs, outputs);
+    static_assert(bytes == inputs * outputs * 13U / 32U && bytes == outputs * Storage::row_bytes(inputs));
+    static_assert(pretile::sp3_wide_matrix_bytes(inputs, 96U) == 0U && pretile::sp3_wide_matrix_bytes(65U, outputs) == 0U);
+    static_assert(pretile::wide_matrix_bytes<packed::MatrixFormat::sp3>(inputs, outputs) == bytes);
+    static_assert(pretile::wide_matrix_bytes<packed::MatrixFormat::nvfp4>(inputs, outputs) ==
+                  pretile::matrix_bytes(inputs, outputs, pretile::kWideColumns));
+    std::vector<std::uint8_t> rows(outputs * Storage::row_bytes(inputs));
+    const std::array<std::uint8_t, 4> table{3, 10, 18, 30};
+    std::mt19937 rng(Paired ? 977U : 653U);
+    for (auto& byte : rows) byte = static_cast<std::uint8_t>(rng());
+    for (const auto order : {packed::RowOrder::contiguous, packed::RowOrder::interleaved_halves}) {
+        const Sp3 original{{rows.data(), table.data(), outputs, inputs, -9.0F, order}};
+        std::vector<std::uint8_t> image(bytes + 16U, 0xA5U);
+        const auto check = [&](bool expect_equal) {
+            const pretile::Sp3WideOperand candidate{original, image.data()};
+            bool equal = true;
+            for (unsigned column = 0U; column < outputs; ++column) {
+                const unsigned logical = pretile::wide_logical_column(column, outputs, Paired);
+                for (unsigned k = 0U; k < inputs; k += pretile::kInputs) {
+                    auto stage = candidate.load_tile64(column, k);
+                    auto rows64 = original.load_tile64(logical, k);
+                    for (unsigned j = 0U; j < 4U; ++j) {
+                        const auto a = original.load_tile16(logical, k + j * 16U);
+                        const auto b = stage.take_fragment(j);
+                        const auto c = rows64.take_fragment(j);
+                        std::uint32_t wa[8], wb[8];
+                        original.decode_bf16(a, wa);
+                        candidate.decode_bf16(b, wb);
+                        equal = equal && a.magnitudes == b.magnitudes && a.signs == b.signs &&
+                                a.scale_code == b.scale_code && a.magnitudes == c.magnitudes && a.signs == c.signs &&
+                                a.scale_code == c.scale_code && std::ranges::equal(wa, wb);
+                    }
+                }
+            }
+            return equal == expect_equal;
+        };
+        for (unsigned column = 0U; column < outputs; ++column)
+            for (unsigned k = 0U; k < inputs; k += pretile::kInputs)
+                pretile::repack_sp3_wide_lane<Paired>(original.matrix, image.data(), column, k);
+        // The image covers exactly its planes: the guard bytes past it are untouched.
+        if (!std::all_of(image.begin() + static_cast<std::ptrdiff_t>(bytes), image.end(),
+                         [](std::uint8_t b) { return b == 0xA5U; }))
+            return false;
+        if (!check(true)) return false;
+        // Negative control: one corrupted byte in each plane (magnitudes, signs, scales) must be seen.
+        for (const std::size_t at : {std::size_t{77}, bytes * 16U / 26U + 5U, bytes - 3U}) {
+            image[at] ^= 0x10U;
+            if (!check(false)) return false;
+            image[at] ^= 0x10U;
+        }
+    }
+    return true;
+}
+
 bool cached_nvfp4_tables() {
     using Cache = strix::core::Nvfp4Bf16ScaleCache;
     using Operand = strix::core::Nvfp4Bf16Table::Operand;
@@ -258,6 +322,166 @@ bool expert_activation_epilogues() {
         differs_from_late_gamma |= weighted != sf::bf16_encode(sf::bf16_round(mid) * gamma);
     }
     return differs_from_prerounded && differs_from_late_gamma;
+}
+
+bool fp16_router_weight_reference() {
+    namespace act = moe::expert_activation;
+    namespace gm = moe::grouped_microscaled;
+    namespace sf = strix::weight::scalar_float;
+    using namespace strix::numeric::f16_bits;
+    using enum gm::Arithmetic;
+    constexpr auto broken_bits = [](unsigned byte) { return static_cast<std::uint16_t>((byte << 7U) + 0x1C00U); };
+
+    // Check the production rebias against the independent scalar decoder.
+    for (unsigned byte = 8U; byte < 127U; ++byte) {
+        const auto scale = sf::e4m3(static_cast<std::uint8_t>(byte));
+        if (f16_bits_to_f32(gm::fp16_bits_of_normal_e4m3(byte)) != scale ||
+            f16_bits_to_f32(broken_bits(byte)) != scale * 0.5F) {
+            std::cerr << "FP16 pretile scale mismatch for E4M3 byte " << byte << '\n';
+            return false;
+        }
+    }
+
+    constexpr unsigned rows = 48U, experts = 7U, top_k = 3U, k = 64U, width = 32U;
+    struct Math {
+        static float tanh(float x) { return std::tanh(x); }
+        static float exp(float x) { return std::exp(x); }
+    };
+
+    std::mt19937 rng(0x463136U);
+    std::uniform_real_distribution<float> input(-0.75F, 0.75F), weight(0.1F, 1.0F);
+    std::uniform_int_distribution<unsigned> scale_code(0x28U, 0x3fU), nibble(0U, 15U);
+    const auto decode = [](float x) { return f16_bits_to_f32(f32_to_f16_bits(x)); };
+    // HIP converts BF16 activations to FP16 toward zero. The normal values
+    // are exact, while subnormals can need a one-step correction after RNE.
+    const auto activation_operand = [](std::uint16_t bits) {
+        const float x = sf::u2f(std::uint32_t{bits} << 16U);
+        auto h = f32_to_f16_bits(x);
+        if (std::fabs(f16_bits_to_f32(h)) > std::fabs(x)) --h;
+        return f16_bits_to_f32(h);
+    };
+
+    using Vector = std::array<float, k>;
+    struct Matrix {
+        std::vector<float> correct, halved;
+    };
+    const auto random_matrix = [&](unsigned outputs) {
+        Matrix m{std::vector<float>(outputs * k), std::vector<float>(outputs * k)};
+        for (unsigned start = 0U; start < outputs * k; start += 16U) {
+            const unsigned byte = scale_code(rng);
+            const float correct = f16_bits_to_f32(gm::fp16_bits_of_normal_e4m3(byte));
+            const float halved = f16_bits_to_f32(broken_bits(byte));
+            for (unsigned i = start; i < start + 16U; ++i) {
+                const float code = sf::e2m1(static_cast<std::uint8_t>(nibble(rng)));
+                m.correct[i] = decode(code * correct);
+                m.halved[i] = decode(code * halved);
+            }
+        }
+        return m;
+    };
+    struct Expert {
+        Matrix gate, up, down;
+        float gate_scale, down_scale;
+    };
+    std::vector<Expert> bank;
+    for (unsigned i = 0U; i < experts; ++i)
+        bank.push_back({random_matrix(k), random_matrix(k), random_matrix(width), weight(rng), weight(rng)});
+
+    std::array<Vector, rows> input_rows{};
+    std::array<unsigned, rows * top_k> ids{};
+    std::array<float, rows * top_k> router{};
+    for (unsigned row = 0U; row < rows; ++row) {
+        for (auto& x : input_rows[row]) x = decode(input(rng));
+        std::array<unsigned, experts> order{};
+        std::iota(order.begin(), order.end(), 0U);
+        std::shuffle(order.begin(), order.end(), rng);
+        const auto first = row * top_k;
+        float sum = 0.0F;
+        for (unsigned slot = 0U; slot < top_k; ++slot) {
+            ids[first + slot] = order[slot];
+            router[first + slot] = weight(rng);
+            sum += router[first + slot];
+        }
+        for (unsigned slot = 0U; slot < top_k; ++slot) router[first + slot] /= sum;
+    }
+
+    const auto plan = moe::build_expert_major_plan({rows, top_k, experts, 0U, ids}, router, 5U);
+    const auto projection = [](const Vector& x, const std::vector<float>& w, unsigned col) {
+        return std::inner_product(x.begin(), x.end(), w.begin() + col * k, 0.0F);
+    };
+    constexpr float gate_cap = 1.7F, up_cap = 2.1F;
+    std::array<std::array<float, width>, rows> reference{};
+    for (unsigned row = 0U; row < rows; ++row) {
+        for (unsigned slot = 0U; slot < top_k; ++slot) {
+            const unsigned route = row * top_k + slot;
+            const auto& e = bank[ids[route]];
+            Vector mid{};
+            for (unsigned j = 0U; j < k; ++j) {
+                const float g = projection(input_rows[row], e.gate.correct, j) * e.gate_scale;
+                const float u = projection(input_rows[row], e.up.correct, j) * e.gate_scale;
+                mid[j] = gate_cap * std::tanh(g / gate_cap) / (1.0F + std::exp(-g)) * up_cap * std::tanh(u / up_cap);
+            }
+            for (unsigned col = 0U; col < width; ++col)
+                reference[row][col] += router[route] * projection(mid, e.down.correct, col) * e.down_scale;
+        }
+    }
+
+    const auto simulate = [&]<bool Preweighted>(bool bad_scale) {
+        const auto weights = [bad_scale](const Matrix& m) -> const std::vector<float>& {
+            return bad_scale ? m.halved : m.correct;
+        };
+        std::array<std::array<float, width>, rows * top_k> down{};
+        for (const auto& tile : plan.tiles) {
+            const auto& e = bank[tile.expert];
+            for (unsigned local = 0U; local < tile.rows; ++local) {
+                const unsigned assignment = tile.first_assignment + local;
+                const auto& x = input_rows[plan.grouping.assignment_rows[assignment]];
+                const float gamma = plan.assignment_weights[assignment];
+                Vector mid{};
+                for (unsigned j = 0U; j < k; ++j) {
+                    const float g = projection(x, weights(e.gate), j) * e.gate_scale;
+                    const float u = projection(x, weights(e.up), j) * e.gate_scale;
+                    const auto bits = act::encode<act::Form::softcapped_swiglu, Math, Preweighted>(
+                        g, u, gate_cap, up_cap, gamma);
+                    mid[j] = activation_operand(bits);
+                }
+                for (unsigned col = 0U; col < width; ++col)
+                    down[assignment][col] = sf::bf16_round(projection(mid, weights(e.down), col) * e.down_scale);
+            }
+        }
+        std::array<std::array<float, width>, rows> output{};
+        for (unsigned row = 0U; row < rows; ++row) {
+            for (unsigned rank = 0U; rank < top_k; ++rank) {
+                const unsigned a = plan.combine_rows[row * top_k + rank];
+                const float gamma = Preweighted ? 1.0F : plan.assignment_weights[a];
+                for (unsigned col = 0U; col < width; ++col) output[row][col] += gamma * down[a][col];
+            }
+            for (auto& value : output[row]) value = sf::bf16_round(value);
+        }
+        return output;
+    };
+    const auto relative_l2 = [](const auto& expected, const auto& actual) {
+        double squared_error = 0.0, squared_reference = 0.0;
+        for (unsigned row = 0U; row < rows; ++row) {
+            for (unsigned col = 0U; col < width; ++col) {
+                const double r = expected[row][col], error = actual[row][col] - r;
+                squared_error += error * error;
+                squared_reference += r * r;
+            }
+        }
+        return std::sqrt(squared_error / squared_reference);
+    };
+    const auto pre = simulate.operator()<gm::folds_router_weight(pretile_fp16)>(false);
+    const auto post = simulate.operator()<gm::folds_router_weight(pretile_fp16_post_down)>(false);
+    const double pre_error = relative_l2(reference, pre);
+    const double post_error = relative_l2(reference, post);
+    const double broken_pre = relative_l2(reference, simulate.operator()<gm::folds_router_weight(pretile_fp16)>(true));
+    const double broken_post = relative_l2(reference, simulate.operator()<gm::folds_router_weight(pretile_fp16_post_down)>(true));
+    const double placement = relative_l2(post, pre);
+    std::cout << "FP16 routed MoE relative L2 against FP32 combine: correct scale pre=" << pre_error
+              << " post=" << post_error << ", halved scale pre=" << broken_pre << " post=" << broken_post
+              << ", placement only=" << placement << '\n';
+    return pre_error < 0.02 && post_error < 0.02 && placement > 0.0 && placement < 0.02 && broken_pre > 0.4 && broken_post > 0.4;
 }
 
 bool small_activation_range() {
@@ -682,20 +906,14 @@ bool wave_panel_coverage() {
     return true;
 }
 
-// The TURBO FP16 pretile scale: the FP16 bits of every normal E4M3 block scale are its exact value (a rebias of 7
-// instead of 8 halved every NVFP4 expert block scale and broke the turbo-wide output from the first token).
 bool fp16_block_scale_bits() {
     namespace gm = moe::grouped_microscaled;
-    const auto half = [](std::uint16_t h) {
-        const unsigned e = (h >> 10U) & 0x1FU, m = h & 0x3FFU;
-        const float v = e == 0U ? std::ldexp(static_cast<float>(m), -24)
-                                : std::ldexp(1.0F + static_cast<float>(m) / 1024.0F, static_cast<int>(e) - 15);
-        return (h & 0x8000U) != 0U ? -v : v;
-    };
-    for (unsigned byte = 8U; byte < 127U; ++byte) {
-        const float want = strix::weight::scalar_float::e4m3(static_cast<std::uint8_t>(byte));
-        const float got = half(gm::fp16_bits_of_normal_e4m3(byte));
-        if (got != want) {
+    using Nvfp4 = packed::PackedOperand<packed::MatrixFormat::nvfp4>;
+    for (unsigned byte = 0U; byte < 256U; ++byte) {
+        const auto code = static_cast<std::uint8_t>(byte);
+        const float want = Nvfp4::decode_scale(code);
+        const float got = strix::weight::ieee_half::decode(gm::fp16_nvfp4_scale_bits(code));
+        if (std::isnan(want) ? !std::isnan(got) : got != want) {
             std::cerr << "FP16 block scale of E4M3 code " << byte << " is " << got << ", want " << want << '\n';
             return false;
         }
@@ -831,6 +1049,7 @@ bool m128_layout() {
 }
 
 int main() {
+    if (!fp16_router_weight_reference()) return 1;
     using moe::grouped_microscaled::DecodeHistogram;
     static_assert(!DecodeHistogram{16U, 16U, 16U, 0U}.use_register(3U));
     static_assert(!DecodeHistogram{32U, 16U, 0U, 16U}.use_register(3U));
@@ -845,13 +1064,18 @@ int main() {
         return 1;
     }
     std::cout << "K64/N32 and K64/N128 packed layouts and cached scale operands: bitwise equal\n";
+    if (!sp3_pretile<false>() || !sp3_pretile<true>()) {
+        std::cerr << "SP3 K64/N128 image differs from the contiguous SP3 rows (or missed a corrupted byte)\n";
+        return 1;
+    }
+    std::cout << "SP3 K64/N128 image: K16 tiles and BF16 operand words bitwise equal to the SP3 rows, corruption caught\n";
     if (!wave_panel_coverage() || !pretile_panel_coverage()) {
         std::cerr << "WMMA expert row panel coverage failed\n";
         return 1;
     }
     std::cout << "WMMA expert row panel coverage: PASS\n";
     if (!fp16_block_scale_bits()) return 1;
-    std::cout << "FP16 pretile E4M3 block scales: exact for every normal code\n";
+    std::cout << "FP16 pretile E4M3 block scales: all 256 codes match the packed format\n";
     if (!m128_layout<128U>() || !m128_layout<256U>()) {
         std::cerr << "pretile_m128 N128/N256 layout coverage failed\n";
         return 1;

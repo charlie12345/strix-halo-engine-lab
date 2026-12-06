@@ -95,7 +95,7 @@ __global__ __launch_bounds__(W * 32U) void rows_kernel(QsaRowsInputViews<Rows> v
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.image(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
@@ -207,7 +207,7 @@ __device__ __forceinline__ void rows_body(const QsaRowsInputViews<Rows>& views, 
             if (lane == 0U && g[o] < outputs) {
                 std::uint32_t row = 0;
                 const auto m = qsa_rows_matrix(views, g[o], row);
-                views.output[m][r0 + r][row] = round_bf16(x);
+                views.image(m, r0 + r)[row] = round_bf16(x);
             }
         }
 }
@@ -331,7 +331,7 @@ __device__ __forceinline__ void rows_wmma_body(
         for (unsigned j = 0U; j < 2U; ++j)
 #pragma unroll
             for (unsigned e = 0U; e < 8U; ++e)
-                v.output[matrix][wm + i * 16U + 2U * e + lane / 16U]
+                v.image(matrix, wm + i * 16U + 2U * e + lane / 16U)
                     [column + wn + j * 16U + lane % 16U] = round_bf16(acc[i][j][e]);
 #else
     (void)groups;
@@ -358,9 +358,18 @@ template <unsigned Rows> struct NormGroupViews {
     float* values[3][Rows];
     const void* weights[3];
     std::uint32_t heads[3], dim[3], stride[3];
+    bool compact_qk = false;
     std::uint64_t position[Rows];
     float2* table; // [Rows][rotary_dim / 2] (cosine, sine)
 };
+__device__ __forceinline__ float2 native_rope_coefficients(std::uint64_t position, unsigned pair, unsigned rotary_dim, float theta) {
+    const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
+    const float angle = static_cast<float>(position) * powf(theta, -exponent);
+    const float cosine = cosf(angle);
+    const float sine = sinf(angle);
+    return make_float2(cosine, sine);
+}
+
 template <unsigned Rows, bool Batch = false, class... Source>
 __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> single, std::uint32_t rotary_dim, float theta, const NormGroupViews<Rows>* groups = nullptr, Source... rotary_source) {
     const auto& views = [&]() -> const NormGroupViews<Rows>& {
@@ -372,11 +381,8 @@ __global__ __launch_bounds__(64) void rope_table_kernel(NormGroupViews<Rows> sin
     const auto half = rotary_dim / 2U;
     if (pair >= half) return;
     if constexpr (sizeof...(Source) == 0) {
-        const float exponent = 2.0F * static_cast<float>(pair) / static_cast<float>(rotary_dim);
-        const float angle = static_cast<float>(views.position[row]) * powf(theta, -exponent);
-        const float cosine = cosf(angle);
-        const float sine = sinf(angle);
-        views.table[static_cast<std::uint64_t>(row) * half + pair] = make_float2(cosine, sine);
+        views.table[static_cast<std::uint64_t>(row) * half + pair] =
+            native_rope_coefficients(views.position[row], pair, rotary_dim, theta);
     } else {
         const float2 cs = (rotary_source.cs[views.position[row] * 32ULL + pair], ...);
         const float cosine = cs.x;
@@ -399,7 +405,7 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
     const bool active = feature < head_dim;
-    float* values = views.values[s][row];
+    const RoundedStageImage values{views.values[s][row], strix::kCompactPrefillStorage && views.compact_qk && s != 0U};
     const auto index = static_cast<std::uint64_t>(head) * views.stride[s] + feature;
     const float input = active ? values[index] : 0.0F;
     if (active) { source[feature] = input; reduction[feature] = input * input; }
@@ -437,7 +443,7 @@ template <unsigned Rows, unsigned RowsPerWave>
 __global__ __launch_bounds__(256) void block_score_parked_kernel(QsaRowsScoreViews<Rows> views, const float* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim) {
 #pragma clang fp contract(off)
-    constexpr unsigned Heads = 4U, Dim = 128U;
+    constexpr unsigned Heads = qsa_shape::kIndexHeads, Dim = qsa_shape::kIndexHeadDim;
     __shared__ float park[8][RowsPerWave][32][Heads];
     const auto lane = threadIdx.x % 32U, w = threadIdx.x / 32U;
     const auto wave = blockIdx.x * 8U + w;

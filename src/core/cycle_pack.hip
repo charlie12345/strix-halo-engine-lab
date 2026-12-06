@@ -1,4 +1,5 @@
 #include "strix/session/cycle_pack.hpp"
+#include "strix/device/hip_completion_wait.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -97,7 +98,7 @@ void CyclePack::gather(void* stream) {
 
 void CyclePack::wait(void* stream) {
     if (!impl_->gathered) throw std::logic_error("cycle pack waited before its gather");
-    check(hipStreamSynchronize(static_cast<hipStream_t>(stream)), "complete packed serve cycle");
+    check(device::hip_wait_stream(static_cast<hipStream_t>(stream)), "complete packed serve cycle");
 }
 
 std::uint32_t CyclePack::records() const noexcept { return impl_->layout.records; }

@@ -1,4 +1,5 @@
 #include "strix/hip_check.hpp"
+#include "strix/device/hip_completion_wait.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_argmax_core.hpp"
 #include "strix/mtp_payload_geometry.hpp"
@@ -240,7 +241,7 @@ struct HipGreedyOutput::Impl {
         const auto position = pending_position;
         try {
             guard->require_original();
-            hip_check(hipStreamSynchronize(stream), "complete greedy result");
+            hip_check(device::hip_wait_stream(stream), "complete greedy result");
             ++counters.stream_completions;
 #if defined(STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC)
             diagnostic_boundary(HipGreedyOutputDiagnosticFault::after_completion);

@@ -6518,13 +6518,14 @@ static int run_decode_entry(
             const auto setup_start=std::chrono::steady_clock::now();
             // Use the existing sibling handoff on a copy; the live decode session and
             // persistent state stay at their original frontier until the real block.
-            strix::qpf2k::prepare_first_block_admission(true, strix::qpf2k::PrefillConstruction::startup,
+            const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
+                strix::qpf2k::PrefillConstruction::startup,
                 *known_prefix_owner,session,[&](auto& setup_session) {
                 if(compiled_prefill)
                     strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
             });
             const char* timing=std::getenv("STRIX_PREFILL_TIMING");
-            if(timing && timing[0]=='1')
+            if(prepared && timing && timing[0]=='1')
                 std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
         }

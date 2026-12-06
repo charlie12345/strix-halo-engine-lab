@@ -2,6 +2,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/hip_dense_trellis.hpp"
+#include "strix/compact_prefill_storage.hpp"
 
 // T-row Q8_0 projections for known-prefix windows (T = 1..8) and prompt
 // windows (T = 16, 32, 64; see project_wide_rows_kernel).
@@ -1893,7 +1894,7 @@ template <class Site> void launch(const Site& site, bool a8, hipStream_t stream,
             for (unsigned m = 0; m < site.segments.count; ++m) {
                 HipDenseTrellisRows views{};
                 if constexpr (requires { site.compact_segments; })
-                    views.compact_output = (site.compact_segments & (1U << m)) != 0U;
+                    views.compact_output = compact_prefill_segment(site.compact_segments, m);
                 for (unsigned r = 0; r < Site::rows; ++r) {
                     views.input[r] = static_cast<const std::uint16_t*>(site.input[r]);
                     views.output[r] = site.output[m][r];

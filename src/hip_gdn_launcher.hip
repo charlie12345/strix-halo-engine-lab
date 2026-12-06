@@ -4,6 +4,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
+#include "strix/compact_prefill_storage.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include <iostream>
@@ -4142,6 +4143,10 @@ bool qpf2k_kr_fits(std::uint32_t blocks) {
 // Both launch modes retain whole-grid capacity admission, decided before any q/k row is rewritten.
 // Rows: chunk rows (0 = the column count's default: 4 for 4 columns, else 8); OptBits: added to Opt.
 // Compact: the BF16 workspace form of the kernel (decay-NaN dispatch cores only, see qpf2k_dispatch_core).
+// kGdnCompact names that form at every instantiation site: without the build capability it is the FP32 form, so the
+// BF16 kernels are not built and the compact branches (unreachable: the lever is refused) reuse the FP32 kernels.
+constexpr bool kGdnCompact = kCompactPrefillStorage;
+using GdnCompactOutput = std::conditional_t<kCompactPrefillStorage, std::uint16_t, float>;
 template <GdnRecurrentStorage S, unsigned Lean = 0U, unsigned Cc = 2U, unsigned Nan = 3U, bool F16 = false, unsigned Rows = 0U,
     unsigned OptBits = 0U, bool Compact = false>
 bool qpf2k_core_fits(std::uint32_t blocks) {
@@ -4171,7 +4176,7 @@ bool qpf2k_core_fits(std::uint32_t blocks) {
 template <GdnRecurrentStorage S, unsigned Chunk, unsigned Opt, unsigned Nan, bool F16>
 const void* qpf2k_dispatch_core(bool compact) {
     static_assert(Nan == 1U || Nan == 2U);
-    if (compact) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, Chunk, Opt, false, 1U, Nan, F16, true>);
+    if (compact) return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, Chunk, Opt, false, 1U, Nan, F16, kGdnCompact>);
     return reinterpret_cast<const void*>(&qpf2k_gdn::gdn_core_kernel<S, 4U, 2U, kQpf2kCoreWaves, Chunk, Opt, false, 1U, Nan, F16>);
 }
 // The projection must not borrow tiled::scratch: another projection can grow and release it.
@@ -4307,8 +4312,8 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         const auto fits_of = [&]<unsigned Cc, unsigned Nan>() {
             if constexpr (Cc == 2U && (Nan == 1U || Nan == 2U)) {
                 if (compact)
-                    return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, false, 0U, 0U, true>(blocks)
-                              : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, false, 0U, 0U, true>(blocks);
+                    return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, false, 0U, 0U, kGdnCompact>(blocks)
+                              : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, false, 0U, 0U, kGdnCompact>(blocks);
             }
             return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan>(blocks) : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan>(blocks);
         };
@@ -4346,8 +4351,8 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             const auto fits16 = [&]<unsigned Cc, unsigned Nan>() {
                 if constexpr (Cc == 2U && (Nan == 1U || Nan == 2U)) {
                     if (compact)
-                        return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true, 0U, 0U, true>(blocks)
-                                  : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, true, 0U, 0U, true>(blocks);
+                        return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true, 0U, 0U, kGdnCompact>(blocks)
+                                  : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, true, 0U, 0U, kGdnCompact>(blocks);
                 }
                 return vk ? qpf2k_core_fits<GdnRecurrentStorage::value_key, 1U, Cc, Nan, true>(blocks)
                           : qpf2k_core_fits<GdnRecurrentStorage::key_value, 1U, Cc, Nan, true>(blocks);
@@ -4386,10 +4391,10 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             const auto chunk16_fits_of = [&]<unsigned Bits>() {
                 if constexpr (Bits == 0U) {   // BF16 workspace: padded rows only
                     if (compact)
-                        return vk ? (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::value_key, true, Bits, true>()
-                                         : chunk16_fits.template operator()<GdnRecurrentStorage::value_key, false, Bits, true>())
-                                  : (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::key_value, true, Bits, true>()
-                                         : chunk16_fits.template operator()<GdnRecurrentStorage::key_value, false, Bits, true>());
+                        return vk ? (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::value_key, true, Bits, kGdnCompact>()
+                                         : chunk16_fits.template operator()<GdnRecurrentStorage::value_key, false, Bits, kGdnCompact>())
+                                  : (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::key_value, true, Bits, kGdnCompact>()
+                                         : chunk16_fits.template operator()<GdnRecurrentStorage::key_value, false, Bits, kGdnCompact>());
                 }
                 return vk ? (f16 ? chunk16_fits.template operator()<GdnRecurrentStorage::value_key, true, Bits>()
                                  : chunk16_fits.template operator()<GdnRecurrentStorage::value_key, false, Bits>())
@@ -4587,7 +4592,7 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
         constexpr unsigned columns = W * 32U / G;
         with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
             if (strided.compact.qkv)
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value, true>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value, kGdnCompact>),
                     dim3(first.value_heads * (128U / columns)), dim3(W * 32U), 0, stream, strided, count, matrix, first.key_heads);
             else
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_lanes_kernel<S, G, W, C, decltype(state_type)::value>),
@@ -4637,15 +4642,18 @@ void enqueue_gdn_prefill_core_rows(const std::vector<std::array<GdnKnownWindowRo
             const auto view = gdn_recurrence::uniform(strided.qkv, strided.beta, strided.gate, strided.core, strided.stride);
             const auto grid = dim3(first.value_heads * (128U / QCols::columns)), block = dim3(QColsW * 32U);
             const auto* decay_flag = static_cast<const unsigned*>(nullptr);  // Nan 3 (pinned) never reads the flag
-            if (strided.compact.qkv) {
-                const GdnCompactRecurrenceRows compact{view, strided.compact};
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-                    HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_cols_kernel<S, QColsG, QColsC, QColsW, QColsChunk, QColsOpt, 3U, GdnCompactRecurrenceRows>),
-                    grid, block, 0, stream, compact, count, matrix, first.key_heads, decay_flag);
-            } else
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-                    HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_cols_kernel<S, QColsG, QColsC, QColsW, QColsChunk, QColsOpt>),
-                    grid, block, 0, stream, view, count, matrix, first.key_heads, decay_flag);
+            if constexpr (kGdnCompact) {
+                if (strided.compact.qkv) {
+                    const GdnCompactRecurrenceRows compact{view, strided.compact};
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                        HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_cols_kernel<S, QColsG, QColsC, QColsW, QColsChunk, QColsOpt, 3U, GdnCompactRecurrenceRows>),
+                        grid, block, 0, stream, compact, count, matrix, first.key_heads, decay_flag);
+                    return;
+                }
+            }
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
+                HIP_KERNEL_NAME(qpf2k_gdn::gdn_qpf2k_cols_kernel<S, QColsG, QColsC, QColsW, QColsChunk, QColsOpt>),
+                grid, block, 0, stream, view, count, matrix, first.key_heads, decay_flag);
         };
         if (config.recurrent_storage == GdnRecurrentStorage::value_key) cols.template operator()<GdnRecurrentStorage::value_key>();
         else cols.template operator()<GdnRecurrentStorage::key_value>();
@@ -4849,6 +4857,8 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     const bool fp16_chunk = rows && gdn_fp16_chunk_enabled(first, strided);
     const bool fast16 = fp16_chunk && !check && !qpf2k_check;
     static const bool compact_requested = strix::envcfg::flag("STRIX_GDN_PREFILL_BF16_WORKSPACE", false);
+    if (!kCompactPrefillStorage && compact_requested)
+        throw std::invalid_argument("STRIX_GDN_PREFILL_BF16_WORKSPACE=1 needs a build with -DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON");
     if (compact_requested && !fp16_chunk && !config.dense_trellis_projections)
         strided.compact = gdn_prefill::compact_activations(strided.qkv, strided.stride,
             std::uint64_t{first.key_heads} * 2U * first.head_dim, first.conv_width, first.value_width);
@@ -4974,7 +4984,7 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
         const auto project_strided = [&]<std::uint32_t W>(std::size_t t) { return strided_in.template operator()<Output, W>(t); };
         if (!tiled_in.template operator()<Output>()) each_width(project, project_strided);
     };
-    if (strided.compact.qkv) project_activations.template operator()<std::uint16_t>();
+    if (strided.compact.qkv) project_activations.template operator()<GdnCompactOutput>();
     else project_activations.template operator()<float>();
     // Decide before the producer: check modes and every fallback must retain FP32 core rows.
     const bool core16_candidate = rows && !check && !qpf2k_check && prepare_core16();

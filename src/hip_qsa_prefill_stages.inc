@@ -47,8 +47,8 @@ __global__ void store_rows_kernel(QsaRowsStoreViews<Rows> single, std::uint16_t*
     }
     if (feature < kv_width) {
         const auto row = attn::norm_rope_append::kv_row_offset(position, kv_width);
-        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], views.compact_kv}[feature]);
-        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], views.compact_kv}[feature]);
+        kv_state[row + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.k[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
+        kv_state[row + kv_width + feature] = float_to_bf16(strix::ConstRoundedStageImage{views.v[r], strix::kCompactPrefillStorage && views.compact_kv}[feature]);
     }
 }
 

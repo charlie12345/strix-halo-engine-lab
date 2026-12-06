@@ -34,7 +34,7 @@ template <unsigned Rows> struct Views {
     bool compact_query = false;
     const float* block_scores[Rows]{}; // cap only: valid until the score-ring lease ends
     std::uint32_t score_blocks[Rows]{}; // dense rows were not scored; their score ties at -inf
-    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], compact_query}; }
+    __device__ __forceinline__ ConstRoundedStageImage query(unsigned r) const { return {q_gate[r], kCompactPrefillStorage && compact_query}; }
     __device__ __forceinline__ RoundedStageImage image(unsigned r) const { return {output[r], compact_output}; }
 };
 // The tuned query readers consume four adjacent values at a time.

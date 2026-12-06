@@ -405,7 +405,7 @@ __global__ __launch_bounds__(256) void norm_rope_group_kernel(NormGroupViews<Row
     while (s < 2U && head >= views.heads[s]) head -= views.heads[s++];
     const auto head_dim = views.dim[s];
     const bool active = feature < head_dim;
-    const RoundedStageImage values{views.values[s][row], views.compact_qk && s != 0U};
+    const RoundedStageImage values{views.values[s][row], strix::kCompactPrefillStorage && views.compact_qk && s != 0U};
     const auto index = static_cast<std::uint64_t>(head) * views.stride[s] + feature;
     const float input = active ? values[index] : 0.0F;
     if (active) { source[feature] = input; reduction[feature] = input * input; }

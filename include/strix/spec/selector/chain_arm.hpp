@@ -7,6 +7,7 @@
 // from device receipts). Arm 0 is the fallback (always available). Two or more arms run under one ArmSelector; fewer
 // run as one drafter. Never changes ids.
 
+#include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/spec/selector/block_setup.hpp"
 
 #include <cstdint>
@@ -40,6 +41,7 @@ struct ChainArm {
     // Conditional acceptance in the served, fixed-price selector. The engine
     // owns the data and the request copies it before collecting observations.
     std::span<const double> position_prior{};
+    DraftArmKind kind = DraftArmKind::other;
 };
 
 // The block setup of one arm: its chain, its own tuning / seed when supplied, and copy off when the arm declines it.

@@ -337,6 +337,24 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     };
     check_graph(batch_rows);
 #if defined(__HIPCC__)
+    if (register_b) {
+        // A lone member (the group launch declines below two images) keeps its bound register-B kernel: the same
+        // bits as the independent Image::project replay, not the tile body.
+        gpu::clear(y.data(), std::size_t{batch_rows} * n * sizeof(float), stream);
+        gpu::check(rp::dispatch<1U>(x.data(), k, batch_rows, std::span(projections).first(1U),
+            [&](const weight::ResidentMatrixView&) { return image.get(); }, work, stream,
+            [](std::span<const core::Bf16RowProjection>) { return core::row_transforms::invalid; }),
+            "run lone register-B projection");
+        gpu::copy(output.data(), y.data(), std::size_t{batch_rows} * n * sizeof(float), gpu::device_to_host, stream);
+        gpu::synchronize(stream);
+        for (unsigned row = 0U; row < batch_rows; ++row) {
+            const auto reference =
+                references[reference_index(batch_rows)].begin() + static_cast<std::ptrdiff_t>(row) * pitch;
+            if (!std::equal(reference, reference + n, output.begin() + static_cast<std::ptrdiff_t>(row) * n,
+                    [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); }))
+                throw std::runtime_error("lone register-B projection left the bound kernel");
+        }
+    }
     if (tiled) {
         for (const unsigned rows : {17U, 32U, 33U, 64U}) {
             const auto status = rp::Image::project_group(x.data(), 0U, rows, images, projections,

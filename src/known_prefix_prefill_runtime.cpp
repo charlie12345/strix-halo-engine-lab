@@ -91,8 +91,8 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const auto rows=hooks.partial_rows?static_cast<std::uint32_t>(tokens.size()):plan.logical_rows;const auto steps=serial.execution.steps.size();
     require(hooks.static_preflight_only || tokens.size()==rows,"known prefill token count differs from compiled T");
     if(hooks.partial_rows)
-        require(rows>=16U&&rows%8U==0U&&rows<=plan.logical_rows&&plan.output_policy!=KnownWindowOutputPolicy::all_rows,
-            "known prefill partial block needs 16..T rows in multiples of 8 and a terminal-row or state-only plan");
+        require(rows>=16U&&rows%8U==0U&&rows<=plan.logical_rows,
+            "known prefill partial block needs 16..T rows in multiples of 8");
     require(hooks.preflight_scope&&hooks.complete&&hooks.quiesce_or_fail_stop,"known prefill requires scope/completion/fail-stop hooks");
     require(!hooks.yield_point || (hooks.bundle_closed && !hooks.preflight_only),"prefill service requires native bundle closure outside admission");
     if(session.health!=SerialSessionHealth::ready) throw std::logic_error("known prefill requires a ready serial session");
@@ -239,7 +239,9 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         cache_only_step=headless_from-1U;
     if(!headless) {
         if(hooks.partial_rows) {
-            if(plan.output_policy==KnownWindowOutputPolicy::terminal_row) result.logit_row_indices={rows-1U};
+            if (plan.output_policy == KnownWindowOutputPolicy::terminal_row) result.logit_row_indices = {rows - 1U};
+            if (plan.output_policy == KnownWindowOutputPolicy::all_rows)
+                result.logit_row_indices.assign(plan.logit_row_indices.begin(), plan.logit_row_indices.begin() + rows);
         } else result.logit_row_indices=plan.logit_row_indices;
         result.logits.resize(result.logit_row_indices.size());
     }

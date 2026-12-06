@@ -159,6 +159,59 @@ void w6_schedule_identity(hipStream_t stream) {
     std::cout << "W6_LAYOUT_BITWISE PASS\n";
 }
 
+void w6_selector_identity(hipStream_t stream) {
+    namespace w6 = lp::w6;
+    namespace body = backend::w6;
+    namespace q6p = strix::q6p;
+    using Image = body::ResidentImage;
+    constexpr unsigned columns = 515U, live = 513U, inner = 96U, max_rows = 64U;
+    std::vector<std::uint16_t> weights;
+    for (const float v : values(columns, inner, 17U))
+        weights.push_back(strix::weight::scalar_float::bf16_encode(v));
+    const DeviceBuffer<std::uint16_t> device_weights{weights};
+    const std::span<const std::uint16_t> bf16(device_weights.data(), device_weights.size());
+    const auto canonical = Image::from_device_bf16(bf16, columns, inner, stream);
+    const auto panels = Image::from_device_bf16(bf16, columns, inner, stream, q6p::Kind::q6p32_tiled);
+    if (!canonical || !panels) throw std::runtime_error("stage W6 selector from BF16");
+    const auto repacked = Image::tile_device_q6p32(canonical->view(), stream);
+    if (!repacked) throw std::runtime_error("stage W6 selector from canonical W6");
+
+    std::vector<std::uint8_t> host_canonical(w6::storage_bytes(columns, inner));
+    if (!q6p::quantize_bf16_q6p32(weights, columns, inner, host_canonical))
+        throw std::runtime_error("pack W6 selector reference");
+    std::vector<std::uint8_t> q8(std::size_t{columns} * (inner / 32U) * 34U);
+    q6p::to_q8_0(host_canonical.data(), columns, inner, q8.data());
+    const DeviceBuffer<std::uint8_t> device_q8{q8};
+    const std::span<const std::uint8_t> q8_view(device_q8.data(), device_q8.size());
+    const auto q8_canonical = Image::from_device_q8(q8_view, columns, inner, stream);
+    const auto q8_panels = Image::from_device_q8(q8_view, columns, inner, stream, q6p::Kind::q6p32_tiled);
+    if (!q8_canonical || !q8_panels) throw std::runtime_error("stage W6 selector from Q8");
+
+    const DeviceBuffer<float> x{values(max_rows, inner, 71U)};
+    DeviceBuffer<std::uint16_t> scratch(std::size_t{max_rows} * inner);
+    const std::vector<float> initial(std::size_t{max_rows + 1U} * live, -999.0F);
+    for (const unsigned rows : {1U, 8U, 16U, 17U, 32U, 33U, 64U}) {
+        const auto project = [&](const Image& image) {
+            DeviceBuffer<float> y{initial};
+            const auto view = w6::output_prefix(image.view(), live, inner);
+            const body::Projection projection{view, y.data(), true};
+            hip_check(body::project(x.data(), rows, inner, {&projection, 1U}, {scratch.data(), scratch.size()}, stream),
+                "launch W6 BF16 selector");
+            hip_check(hipStreamSynchronize(stream), "synchronize W6 selector identity");
+            auto result = y.download();
+            const auto tail = std::span(result).subspan(std::size_t{rows} * live);
+            if (!std::ranges::equal(tail, std::span(initial).subspan(std::size_t{rows} * live)))
+                throw std::runtime_error("W6 selector wrote outside its destination");
+            return result;
+        };
+        const auto base = project(*canonical);
+        verify(base, project(*panels), rows, live, live, false);
+        verify(base, project(*repacked), rows, live, live, false);
+        verify(project(*q8_canonical), project(*q8_panels), rows, live, live, false);
+    }
+    std::cout << "W6_SELECTOR_LAYOUT_BITWISE PASS\n";
+}
+
 // Test arm of the TURBO register-B W6 kernel (the engine binds it through the profile lever only).
 bool register_b_arm() {
     const char* value = std::getenv("STRIX_W6_REGISTER_B");
@@ -394,6 +447,7 @@ int main(int argc, char** argv) try {
         }
         if (mode == "--w6-layout-identity") {
             w6_schedule_identity(stream.handle);
+            w6_selector_identity(stream.handle);
             return 0;
         }
         if (mode == "--w6-projection-bench") {

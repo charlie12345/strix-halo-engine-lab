@@ -11,36 +11,7 @@
 
 namespace strix::cuda::core::trellis_ops {
 namespace {
-std::size_t align(std::size_t x) { return (x+255)&~std::size_t(255); }
-bool shape(unsigned r,unsigned e,unsigned h,unsigned i) {
-    return r>0 && r<=32768 && e>0 && e<=288 && h>0 && h<=16384 && i>0 && i<=16384 && h%128==0 && i%128==0;
-}
-struct Layout {
-    U32 *counts,*offsets,*cursor,*map,*tiles,*counter;
-    U16 *qg,*qu,*qd,*ag,*au,*ad,*qg2,*qu2,*qd2;
-    float *activation,*contribution;
-    float *scratch_g,*scratch_u;
-    void* problems;
-    std::size_t size;
-    Layout(void* base,unsigned r,unsigned e,unsigned h,unsigned i,unsigned routes,bool c1=false) {
-        std::size_t o=0;
-        auto take=[&](std::size_t n) { auto p=reinterpret_cast<unsigned char*>(base); auto a=o; o+=align(n); return p ? p+a : nullptr; };
-        counts=(U32*)take(e*4); offsets=(U32*)take((e+1)*4); cursor=(U32*)take(e*4);
-        map=(U32*)take(std::size_t(r)*routes*4); tiles=(U32*)take(17*4); counter=(U32*)take(4);
-        std::size_t q=std::size_t(std::min(group_size,e))*h*i*2, n=std::size_t(r)*routes;
-        qg=(U16*)take(q); qu=(U16*)take(q); qd=(U16*)take(q);
-        ag=(U16*)take(n*h*2); au=(U16*)take(n*h*2); ad=(U16*)take(n*i*2);
-        // The C1 (CUTLASS) path never reads `activation`: its transform runs with down=false only and
-        // its down input is c1_down_transform over `ad`; only the legacy path keeps the buffer.
-        activation=c1?nullptr:(float*)take(n*i*4); contribution=(float*)take(n*h*4);
-        if(c1) {
-            qg2=(U16*)take(q); qu2=(U16*)take(q); qd2=(U16*)take(q);
-            scratch_g=(float*)take(n*std::max(h,i)*4); scratch_u=(float*)take(n*i*4);
-            problems=take(32768);
-        }
-        size=o;
-    }
-};
+using plan::align; using plan::shape; using plan::admits; using plan::Layout;
 __global__ void histogram(const U32* ids,U32* counts,unsigned n,unsigned e) {
     unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
     if(j<n && ids[j]<e) atomicAdd(counts+ids[j],1);
@@ -212,14 +183,15 @@ __global__ void merge(const float* contribution,const float* weights,float* y,un
 }
 #include "moe_trellis_grouped.inl"
 
-cudaError_t launch(const Call& v,void* ws,std::size_t bytes,cudaStream_t stream,unsigned routes,Profile* prof,bool reference=false) {
+cudaError_t launch(const Call& v,void* ws,std::size_t bytes,cudaStream_t stream,Profile* prof,bool reference=false) {
+    const bool dense=v.experts==1; const unsigned routes=v.top_k;
     // This path decodes every expert of each group: expert batches are CUTLASS-only.
-    if(!v.combine || !shape(v.rows,v.experts,v.hidden,v.inter) ||!ws || !v.x || !v.y || !v.matrices || (routes==8 && (v.experts<8||!v.ids||!v.weights))) return cudaErrorInvalidValue;
+    if(!v.combine || !admits(v.rows,v.experts,v.hidden,v.inter,routes) ||!ws || !v.x || !v.y || !v.matrices || (!dense && (!v.ids||!v.weights))) return cudaErrorInvalidValue;
     Layout l(ws,v.rows,v.experts,v.hidden,v.inter,routes);
     if(bytes<l.size || reinterpret_cast<std::uintptr_t>(ws)%256) return cudaErrorInvalidValue;
     auto err=cudaMemsetAsync(l.counts,0,v.experts*4,stream); if(err!=cudaSuccess) return err;
     unsigned entries=v.rows*routes;
-    if(routes==1) dense_dispatch<<<(entries+255)/256,256,0,stream>>>(l.counts,l.offsets,l.map,entries);
+    if(dense) dense_dispatch<<<(entries+255)/256,256,0,stream>>>(l.counts,l.offsets,l.map,entries);
     else {
         histogram<<<(entries+255)/256,256,0,stream>>>(v.ids,l.counts,entries,v.experts);
         prefix<<<1,1,0,stream>>>(l.counts,l.offsets,l.cursor,v.experts);
@@ -247,9 +219,9 @@ cudaError_t launch(const Call& v,void* ws,std::size_t bytes,cudaStream_t stream,
 }
 }
 
-std::size_t workspace_bytes_cutlass(unsigned r,unsigned e,unsigned h,unsigned i) {
-    if(!shape(r,e,h,i)) return 0;
-    return Layout(nullptr,r,e,h,i,e==1?1:topk,true).size;
+std::size_t workspace_bytes_cutlass(unsigned r,unsigned e,unsigned h,unsigned i,unsigned k) {
+    if(!admits(r,e,h,i,k)) return 0;
+    return Layout(nullptr,r,e,h,i,k,true).size;
 }
 cudaError_t prepare_cutlass(CutlassExecution& e) {
     e.hot_blocks=HotGemm::sufficient(); e.cold_blocks=ColdGemm::sufficient();
@@ -267,22 +239,22 @@ cudaError_t enqueue_cutlass(const Call& v,void* p,std::size_t n,cudaStream_t s,
 cudaError_t decode_expert_fp16(const Expert* x,unsigned h,unsigned i,U16* qg,U16* qu,U16* qd,const U32* one,
     const CutlassExecution& e,cudaStream_t s) { return decode_one_expert(x,h,i,qg,qu,qd,one,e,s); }
 
-std::size_t workspace_bytes(unsigned r,unsigned e,unsigned h,unsigned i) {
-    if(!shape(r,e,h,i)) return 0;
-    return Layout(nullptr,r,e,h,i,topk).size;
+std::size_t workspace_bytes(unsigned r,unsigned e,unsigned h,unsigned i,unsigned k) {
+    if(!admits(r,e,h,i,k)) return 0;
+    return Layout(nullptr,r,e,h,i,k).size;
 }
 std::size_t workspace_bytes_dense(unsigned r,unsigned h,unsigned i) {
     if(!shape(r,1,h,i)) return 0;
     return Layout(nullptr,r,1,h,i,1).size;
 }
-cudaError_t enqueue(const Call& v,void* p,std::size_t n,cudaStream_t s,Profile* prof) { return launch(v,p,n,s,8,prof); }
+cudaError_t enqueue(const Call& v,void* p,std::size_t n,cudaStream_t s,Profile* prof) { return launch(v,p,n,s,prof); }
 cudaError_t enqueue_reference(const Call& v,void* p,std::size_t n,cudaStream_t s) {
     Call ref=v;
     if(v.experts==1) { ref.ids=nullptr;ref.weights=nullptr; }
-    return launch(ref,p,n,s,v.experts==1?1:8,nullptr,true);
+    return launch(ref,p,n,s,nullptr,true);
 }
 cudaError_t enqueue_dense(unsigned r,unsigned h,unsigned i,const float* x,const Expert* m,float* y,void* p,std::size_t n,cudaStream_t s,Profile* prof) {
-    return launch({r,1,h,i,x,nullptr,nullptr,m,y},p,n,s,1,prof);
+    return launch({r,1,h,i,1,x,nullptr,nullptr,m,y},p,n,s,prof);
 }
 cudaError_t decode(Matrix w,U16* q,cudaStream_t s) {
     if(!w.packed || !q || !w.input || !w.output || w.input>16384 || w.output>16384 || w.input%16 || w.output%16 || w.bits<3 || w.bits>6) return cudaErrorInvalidValue;

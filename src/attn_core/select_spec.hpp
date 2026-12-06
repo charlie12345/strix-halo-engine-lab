@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "attn_core/select_index_shape.hpp"
+
 namespace strix::cuda::core::select {
 
 enum class KeyOrder : std::uint8_t { ordered, canonical_float, raw_float, eligible_float };
@@ -34,17 +36,19 @@ struct PickRow {
     std::uint32_t* pool_keys = nullptr;
 };
 
+namespace index_shape = ::strix::attn_core::select_index;
+
 // Query codes contain four signed, doubled E2M1 values per word. Cache entries
 // contain 64 packed E2M1 bytes then four E8M0 exponent bytes.
 struct PackedQuery {
-    int codes[32][32];
-    float scales[32][4];
-    float weights[32];
+    int codes[index_shape::weighted.heads][index_shape::weighted.dim / 4U];
+    float scales[index_shape::weighted.heads][index_shape::weighted.dim / 32U];
+    float weights[index_shape::weighted.heads];
 };
 
 struct PackedFp8Query {
-    alignas(4) std::uint8_t codes[32][128];
-    float weights[32];
+    alignas(4) std::uint8_t codes[index_shape::weighted.heads][index_shape::weighted.dim];
+    float weights[index_shape::weighted.heads];
 };
 
 struct ScoreRow {
@@ -74,6 +78,10 @@ struct ScoreSpec {
     unsigned dim;
     unsigned block_width = 1;
 };
+
+// Index shape membership of the score forms. Admission and dispatch share these.
+constexpr bool relu_index_spec(ScoreSpec spec) { return index_shape::relu_member(spec.heads, spec.dim); }
+constexpr bool weighted_index_spec(ScoreSpec spec) { return index_shape::weighted_member(spec.heads, spec.dim); }
 
 // All strides count BF16 elements. The caller owns the cache extents and
 // keeps the sequence, layer and position indices within those extents.

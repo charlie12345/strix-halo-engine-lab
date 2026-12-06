@@ -78,6 +78,7 @@
 #include <vector>
 
 #include "strix/preflight.hpp"
+#include "strix/cuda/qwen_image_cohort.hpp"
 #include "strix/cuda/qwen_image_prompt.hpp"
 #if defined(STRIX_QWEN_VISION_SERVE)
 #include "qwen/vision/qwen_serve_vision.hpp"
@@ -91,6 +92,7 @@ std::string strix::render_preflight(const PreflightObservation&, const Preflight
 
 namespace qp = strix::cuda::qwen_prefill;
 namespace qc = strix::cuda::qwen_cohort;
+namespace qic = strix::cuda::qwen_image_cohort;
 namespace px = strix::cuda::qwen_prefix;
 namespace qo = strix::cuda::qwen_options;
 namespace serve = strix::serve;
@@ -406,14 +408,53 @@ std::string read_key(const std::string& path) {
     return key;
 }
 
-class CudaQwenEngine final : public serve::GenerationEngine {
-    static std::array<std::uint8_t, 32> image_axis() {
+std::array<std::uint8_t, 32> image_axis() {
 #if defined(STRIX_QWEN_VISION_SERVE)
-        return strix::qwen_vision::qwen4_rotary_axis();
+    return strix::qwen_vision::qwen4_rotary_axis();
 #else
-        return {};
+    return {};
 #endif
+}
+std::uint64_t image_pool_group() {
+#if defined(STRIX_QWEN_VISION_SERVE)
+    return strix::qwen_vision::qwen4_pool_group();
+#else
+    return 1;
+#endif
+}
+// The image prompt plan of a request with image parts (empty for text). Rejections come back as GenerationRequestError
+// (400): an invalid image prompt, or a build without the vision serving libraries. On success job.prompt holds the
+// vocabulary ids (the same count as the virtual ids).
+strix::vision::ImagePromptPlan plan_request_image(serve::GenerationJob& job, serve::GenerationStats& st, std::uint64_t context) {
+    strix::vision::ImagePromptPlan plan;
+    if (!job.embeds) return plan;
+#if defined(STRIX_QWEN_VISION_SERVE)
+    try {
+        plan = strix::vision::plan_image_prompt(job.prompt, job.embeds, strix::qwen_vision::qwen4_image_prompt_binding(), context);
+    } catch (const std::invalid_argument& ex) {
+        st.error_status = 400; st.error_code = "invalid_request_error";
+        throw serve::GenerationRequestError(st, ex.what());
     }
+    job.prompt = plan.tokens;
+#else
+    (void)context;
+    st.error_status = 400; st.error_code = "invalid_request_error";
+    throw serve::GenerationRequestError(st, "image input is not built into this server");
+#endif
+    return plan;
+}
+
+// Device bytes an image prompt's hooks allocate on its session (Prefill::image_bytes; 0 for a text prompt). Admission
+// adds them to the margin of a new or re-sized session and checks them against the free memory on a reused one, so an
+// image request that does not fit waits or is declined; text admission is unchanged (0 bytes).
+std::uint64_t image_prompt_bytes(const qp::Prefill& e, const strix::vision::ImagePromptPlan& plan) {
+    return plan.empty() ? 0U : e.image_bytes(plan.image_rows(), !plan.positions.empty());
+}
+bool image_fits(std::uint64_t free, std::uint64_t margin, std::uint64_t image) {
+    return image == 0 || (free >= margin && free - margin >= image);
+}
+
+class CudaQwenEngine final : public serve::GenerationEngine {
 public:
     CudaQwenEngine(qp::Prefill& engine, const Options& o, px::Cache& cache, serve::ArgmaxConstraintRequests& constraints)
         : e_(engine), o_(o), cache_(cache), constraints_(constraints) {}
@@ -422,24 +463,13 @@ public:
         serve::GenerationStats st;
         st.prompt_tokens = job.prompt.size();
         // Image prompts (--vision): the virtual ids resolve to vocabulary ids and the shared CUDA image hooks (rows
-        // splice, per-row rotary) live for this request only; the prefix cache is off with --vision.
-        strix::vision::ImagePromptPlan image_plan;
-        if (job.embeds) {
-#if defined(STRIX_QWEN_VISION_SERVE)
-            try {
-                image_plan = strix::vision::plan_image_prompt(job.prompt, job.embeds, strix::qwen_vision::qwen4_image_prompt_binding(),
-                                                              o_.engine.max_positions);
-            } catch (const std::invalid_argument& ex) {
-                st.error_status = 400; st.error_code = "invalid_request_error";
-                throw serve::GenerationRequestError(st, ex.what());
-            }
-            job.prompt = image_plan.tokens;
-#else
-            st.error_status = 400; st.error_code = "invalid_request_error";
-            throw serve::GenerationRequestError(st, "image input is not built into this server");
-#endif
-        }
-        const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis());
+        // splice, per-row rotary) live for this request only. The prefix cache keys an image prompt by
+        // vision::image_cache_key (image digest and positions mixed into every row before the native rows), so it
+        // shares a prefix only with the same images at the same positions and never with a text prompt.
+        const strix::vision::ImagePromptPlan image_plan = plan_request_image(job, st, o_.engine.max_positions);
+        std::vector<std::uint32_t> image_key;
+        if (!image_plan.empty()) image_key = strix::vision::image_cache_key(image_plan);
+        const std::vector<std::uint32_t>& cache_key = image_plan.empty() ? job.prompt : image_key;
         std::optional<strix::TokenSampler> sampler;
         if (job.sampling.temperature != 0.0) {
             if (!supports_sampling()) {
@@ -476,8 +506,14 @@ public:
             std::size_t free = 0, total = 0;
             if (cudaMemGetInfo(&free, &total) != cudaSuccess) { (void)cudaGetLastError(); free = 0; }
             const std::vector<serve::SlotSession> one{{false, true, true, e_.capacity(0), e_.session_bytes(0)}};
-            const auto plan = serve::plan_admission(one, need, [&](std::uint64_t p) { return e_.session_bytes_at(p); }, free,
-                                                    std::uint64_t{o_.slot_margin_mib} << 20U);
+            const std::uint64_t margin = std::uint64_t{o_.slot_margin_mib} << 20U;
+            const std::uint64_t image = image_prompt_bytes(e_, image_plan);
+            auto plan = serve::plan_admission(one, need, [&](std::uint64_t p) { return e_.session_bytes_at(p); }, free,
+                                              margin + image);
+            if (plan.action == serve::AdmitAction::reuse && !image_fits(free, margin, image)) {
+                plan.action = serve::AdmitAction::reject;
+                plan.why = "image prompt hooks need " + std::to_string(image >> 20U) + " MiB above the margin";
+            }
             if (plan.action == serve::AdmitAction::resize) e_.reserve_session(0, need);
             else if (plan.action != serve::AdmitAction::reuse) {
                 st.error_status = 503;
@@ -485,18 +521,20 @@ public:
                 throw serve::GenerationRequestError(st, "request does not fit device memory: " + plan.why);
             }
         }
+        // bound after admission counted its bytes; cleared when the request ends
+        const qp::ScopedImagePrompt image_scope(e_, image_plan, image_axis(), image_pool_group());
         if (job.on_progress) job.on_progress({serve::GenerationPhase::prefill, 0, 0, n});
         double prefix_restore_ms = 0, prefix_capture_ms = 0;
         if (!cache_.enabled()) e_.run(job.prompt, n - 1, [](const qp::Piece&) {});
         else {
-            auto prefilled = cache_.restore(e_, 0, job.prompt, prefix_restore_ms);
+            auto prefilled = cache_.restore(e_, 0, cache_key, prefix_restore_ms);
             st.cached_tokens = prefilled;
             const auto points = cache_.plan(job, prefilled);
             while (prefilled < n - 1) {
                 const auto rows = px::clip_chunk(prefilled, UINT32_MAX, points.stops);
                 prefilled = e_.prefill_chunk(0, job.prompt, n - 1, prefilled, rows);
                 if (job.cache_retention != serve::CacheRetention::no_store && points.publishes(prefilled))
-                    prefix_capture_ms += cache_.capture(e_, 0, job.prompt, prefilled, points.intermediate(prefilled));
+                    prefix_capture_ms += cache_.capture(e_, 0, cache_key, prefilled, points.intermediate(prefilled));
             }
         }
         const auto t1 = Clock::now();
@@ -634,7 +672,7 @@ public:
             if (!deliver(verified.first(keep))) break;
         }
         st.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t1).count();
-        if (st.finish != "cancelled") cache_.capture_reply(e_, 0, job.prompt, emitted);
+        if (st.finish != "cancelled") cache_.capture_reply(e_, 0, cache_key, emitted);
         char head[200];
         std::snprintf(head, sizeof(head), "{\"engine\":\"cuda-qwen-a8\",\"mtp_depth\":%u,\"tokens_per_cycle\":%.3f,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,\"ids\":[",
                       mtp ? depth : 0U, st.cycles ? static_cast<double>(st.generated_tokens) / static_cast<double>(st.cycles) : 0.0,
@@ -810,7 +848,25 @@ private:
         serve::PrefixJoinWait join;
         std::uint64_t launched = 0;   // overlap: prefilled + the rows of this slot's chunk on the prefill stream
         std::uint32_t overtakes = 0;  // chunks of other requests chosen before this one (short first)
+        // Image prompt (--vision): the hooks bound to this slot's session until its rows pass the boundary, and the
+        // prefix cache key (vision::image_cache_key, as CudaQwenEngine::generate); empty key: a text prompt.
+        std::unique_ptr<qp::ScopedImagePrompt> image{};
+        std::vector<std::uint32_t> image_key{};
+        std::uint64_t image_bytes = 0;  // device bytes of the image hooks (admission)
     };
+    // The prefix cache key of a slot's prompt.
+    static const std::vector<std::uint32_t>& cache_key(const Slot& s) {
+        return s.image_key.empty() ? s.job->job.prompt : s.image_key;
+    }
+    // Rows of the session from here on are under its image prompt's overrides (0: none, or released).
+    static std::uint64_t image_boundary(const Slot& s) { return s.image ? s.image->boundary() : 0U; }
+    // Rows past the boundary are native: the session's hooks are dropped (frees the gathered table and the rows).
+    static void image_settle(Slot& s) noexcept {
+        if (!s.image || s.phase != Phase::decode || qic::below(s.image->boundary(), s.stream.position)) return;
+        try { s.image->release(); } catch (...) {}
+        s.image.reset();
+        s.image_bytes = 0;
+    }
 
     // Free/total VRAM. Tiered residency: the engine was sized to a budget, so the server never fills the card beyond it:
     // free = min(card free, budget - what this process holds (engine + extra sessions)), total = the budget.
@@ -818,7 +874,8 @@ private:
         std::size_t free = 0, total = 0;
         if (cudaMemGetInfo(&free, &total) != cudaSuccess) { (void)cudaGetLastError(); return {0, 0}; }
         const unsigned live = live_slots();
-        const std::uint64_t used = e_.engine_device_bytes() + (live > 1U ? live - 1U : 0U) * e_.session_bytes();
+        std::uint64_t used = e_.engine_device_bytes() + (live > 1U ? live - 1U : 0U) * e_.session_bytes();
+        for (const auto& x : slots_) used += x.image_bytes;  // image prompt hooks (0 for text)
         const auto view = strix::residency::live_budget_view({total, free}, g_budget_bytes, e_.card_budget_bytes(), used);
         return {view.free, view.total};
     }
@@ -882,8 +939,18 @@ private:
             view[i] = {x.job.has_value(), x.has_session, i == 0, x.has_session ? e_.capacity(x.session) : 0U,
                        x.has_session ? e_.session_bytes(x.session) : 0U};
         }
-        const auto plan = serve::plan_admission(view, need, [&](std::uint64_t p) { return e_.session_bytes_at(p); },
-                                                vram().first, std::uint64_t{o_.slot_margin_mib} << 20U);
+        const std::uint64_t margin = std::uint64_t{o_.slot_margin_mib} << 20U;
+        const std::uint64_t image = image_prompt_bytes(e_, held_image_);
+        const std::uint64_t free = vram().first;
+        auto plan = serve::plan_admission(view, need, [&](std::uint64_t p) { return e_.session_bytes_at(p); }, free,
+                                          margin + image);
+        if (plan.action == serve::AdmitAction::reuse && !image_fits(free, margin, image)) {
+            // the idle session holds the positions but not the image hooks: wait for a running request, else decline
+            const bool busy = std::ranges::any_of(slots_, [](const Slot& x) { return x.job.has_value(); });
+            plan.action = busy ? serve::AdmitAction::wait : serve::AdmitAction::reject;
+            plan.why = "image prompt hooks need " + std::to_string(image >> 20U) + " MiB above the margin, free " +
+                       std::to_string(free >> 20U) + " MiB";
+        }
         if (plan.action == serve::AdmitAction::wait) {
             if (!held_logged_)
                 std::cerr << "strix-cuda-qwen-serve: request waits (" << plan.why << "); " << live_slots() << " sessions" << std::endl;
@@ -955,7 +1022,7 @@ private:
                 }
                 if (!taken) return;
                 woke = woke || !busy;
-                if (reject_early(*taken)) continue;
+                if (reject_early(*taken) || !plan_held_image(*taken)) continue;
                 held_ = std::move(taken);
             } else if (held_->ticket && held_->ticket->cancelled()) {
                 serve::GenerationStats st;
@@ -963,6 +1030,7 @@ private:
                 st.finish = "cancelled";
                 queue_.finish(*held_, st);
                 held_.reset();
+                held_image_ = {};
                 held_logged_ = false;
                 continue;
             }
@@ -971,9 +1039,27 @@ private:
         }
     }
     std::optional<serve::TakenJob> held_;
+    strix::vision::ImagePromptPlan held_image_;  // the image plan of held_ (empty: text), made before its placement
     bool held_logged_ = false;
 
+    // Image parts: the plan is made before placement, so admission counts its hooks' bytes; an invalid image prompt
+    // ends the request (400). false: finished here.
+    bool plan_held_image(serve::TakenJob& t) {
+        held_image_ = {};
+        serve::GenerationStats st;
+        st.prompt_tokens = t.job.prompt.size();
+        try {
+            held_image_ = plan_request_image(t.job, st, o_.engine.max_positions);
+        } catch (const serve::GenerationRequestError& ex) {
+            queue_.finish(t, st, ex.what());
+            return false;
+        }
+        return true;
+    }
+
     void start(Slot& s, serve::TakenJob taken) {
+        const strix::vision::ImagePromptPlan image_plan = std::move(held_image_);
+        held_image_ = {};
         s = Slot{s.session, s.has_session, s.refused};
         s.admit_free_mib = static_cast<double>(vram().first) / 1048576.0;
         s.job = std::move(taken);
@@ -994,6 +1080,20 @@ private:
             s.job.reset();
             return;
         }
+        // Image prompt: the same plan, hooks and prefix key as CudaQwenEngine::generate, bound to this slot's session only
+        // (the other sessions of the cohort stay native).
+        try {
+            if (!image_plan.empty()) {
+                s.image = std::make_unique<qp::ScopedImagePrompt>(e_, s.session, image_plan, image_axis(), image_pool_group());
+                s.image_key = strix::vision::image_cache_key(image_plan);
+                s.image_bytes = image_prompt_bytes(e_, image_plan);
+            }
+        } catch (const std::exception& ex) {
+            s.image.reset();
+            queue_.finish(*s.job, s.st, std::string("image prompt: ") + ex.what());
+            s.job.reset();
+            return;
+        }
         if (job.sampling.temperature != 0.0) {
             try {
                 s.sampler = kSampling.make(job, o_.sampler_options);
@@ -1002,6 +1102,8 @@ private:
                 s.st.error_code = "invalid_request_error";
                 queue_.finish(*s.job, s.st, ex.what());
                 s.job.reset();
+                s.image.reset();
+                s.image_bytes = 0;
                 return;
             }
             s.st.sampling = "sampling-v1";
@@ -1019,7 +1121,7 @@ private:
                     return c;
                 });
         }
-        s.prefilled = cache_.restore(e_, s.session, job.prompt, s.prefix_restore_ms);
+        s.prefilled = cache_.restore(e_, s.session, cache_key(s), s.prefix_restore_ms);
         s.st.cached_tokens = s.prefilled;
         s.marks = cache_.plan(job, s.prefilled);
         join_or_announce(s);
@@ -1035,7 +1137,8 @@ private:
     // prefix with a prompt still prefilling asks that producer for a checkpoint at the deepest shared block boundary it
     // has not run yet and waits for it; otherwise it serves joins itself. Restore = bit-identical checkpoint.
     void join_or_announce(Slot& s) {
-        if (!o_.prefix_inflight || !cache_.enabled()) return;
+        // image prompts restore their content-keyed prefixes only (no in-flight join either way)
+        if (!o_.prefix_inflight || !cache_.enabled() || !s.image_key.empty()) return;
         const auto& prompt = s.job->job.prompt;
         const auto choice = serve::choose_prefix_join(inflight_dir_, {}, prompt, s.prefilled,
             [&](const serve::PrefixMatch& m, std::uint32_t lane) -> std::uint64_t {
@@ -1102,7 +1205,9 @@ private:
             [](Slot* s) -> std::uint32_t& { return s->overtakes; });
         if (pick == lanes.size()) return {};
         Slot* const first = lanes[pick];
-        if (!prompt_groups_.groups() || first->job->ticket->cancelled()) return {first};
+        // a chunk under an image prompt's overrides runs alone (one gathered table and splice per block)
+        if (!prompt_groups_.groups() || first->job->ticket->cancelled() || !qic::groupable(image_boundary(*first), first->prefilled))
+            return {first};
         const auto max_rows = prefill_limit(busy);
         std::vector<serve::GroupCandidate> candidates;
         const auto offer = [&](const Slot& s) {
@@ -1113,7 +1218,7 @@ private:
         offer(*first);
         const auto capacity = e_.prefill_group_capacity(candidates.front().rows);
         for (Slot* s : lanes)
-            if (s != first && !s->job->ticket->cancelled()) offer(*s);
+            if (s != first && !s->job->ticket->cancelled() && qic::groupable(image_boundary(*s), s->prefilled)) offer(*s);
         std::vector<std::uint64_t> group;
         if (const char* why = serve::plan_prefill_group(candidates, prompt_groups_, {},
                 std::numeric_limits<double>::infinity(), capacity, group);
@@ -1166,7 +1271,7 @@ private:
         });
         if (!s.job->ticket->cancelled() && job.cache_retention != serve::CacheRetention::no_store &&
             (s.marks.publishes(length) || live_joiner))
-            s.prefix_capture_ms += cache_.capture(e_, s.session, job.prompt, length,
+            s.prefix_capture_ms += cache_.capture(e_, s.session, cache_key(s), length,
                                                 !live_joiner && s.marks.intermediate(length));
         (overlapped ? s.prefill_gpu_ms : s.prefill_sync_ms) += ms;
         ++s.prefill_chunks;
@@ -1191,6 +1296,7 @@ private:
             s.stream.selection = s.transaction.get();
         }
         s.st.finish = "length";
+        image_settle(s);
         if (job.max_tokens == 0) finish(s, {}, "length");
     }
 
@@ -1315,7 +1421,30 @@ private:
                 r.push_back(step_lone(*live.front(), streams.front(), std::min(o_.mtp_depth, qc::kWindowRows - 1U)));
             } else {
                 for (auto* slot : live) if (slot->lane_spec) slot->lane_spec->suspend();
-                r = qc::step(e_, streams, opt);
+                // A session below its image prompt's boundary verifies alone (eager, its own gathered table); the
+                // others share one window as before. Text cohorts are one window, unchanged.
+                std::vector<std::uint64_t> bounds, positions;
+                for (std::size_t i = 0; i < live.size(); ++i) {
+                    bounds.push_back(image_boundary(*live[i]));
+                    positions.push_back(streams[i].position);
+                }
+                const auto parts = qic::windows(bounds, positions);
+                if (parts.size() == 1U) {
+                    r = qc::step(e_, streams, opt);
+                } else {
+                    r.resize(live.size());
+                    for (const auto& part : parts) {
+                        std::vector<qc::Stream> sub;
+                        for (const auto i : part) sub.push_back(streams[i]);
+                        qc::StepOptions po = opt;
+                        po.round_cost = round_costs_.empty() ? nullptr : &round_costs_[part.size()];
+                        auto pr = qc::step(e_, sub, po);
+                        for (std::size_t k = 0; k < part.size(); ++k) {
+                            streams[part[k]] = sub[k];
+                            r[part[k]] = std::move(pr[k]);
+                        }
+                    }
+                }
             }
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - ts).count();
             step_ms_ = step_ms_ > 0 ? 0.5 * step_ms_ + 0.5 * ms : ms;
@@ -1363,6 +1492,7 @@ private:
             if (stopped) { finish(s, {}, "stop"); continue; }
             if (s.st.generated_tokens >= job.max_tokens) { finish(s, {}, "length"); continue; }
             if (s.stream.position + 1 >= cap) { finish(s, {}, "context"); continue; }
+            image_settle(s);
         }
     }
 
@@ -1406,11 +1536,14 @@ private:
             + ",\"prefill_overtakes\":" + std::to_string(s.overtakes) + ",\"draft_chain\":" + e_.draft_stats() + "}";
         st.engine_extra.emplace_back("rtx", extra);
         if (error.empty() && s.phase == Phase::decode && st.finish != "cancelled")
-            cache_.capture_reply(e_, s.session, s.job->job.prompt, s.emitted);
+            cache_.capture_reply(e_, s.session, cache_key(s), s.emitted);
         end_prefix_entries(s);
         queue_.finish(*s.job, std::move(st), error);
         s.stream.sampler = nullptr;
         s.sampler.reset();
+        s.image.reset();  // clears the session's image hooks (if still bound) before the slot is reused
+        s.image_key.clear();
+        s.image_bytes = 0;
         s.job.reset();
         s.phase = Phase::prefill;
     }
@@ -1573,8 +1706,6 @@ int main(int argc, char** argv) {
 #if defined(STRIX_QWEN_VISION_SERVE)
         std::unique_ptr<strix::qwen_vision::ServeVisionStack> vision_stack;
         if (!o.vision.empty()) {
-            if (o.http_slots != 1 || o.prefix.enabled)
-                throw std::invalid_argument("--vision serves on one slot without the prefix cache (--http-slots 1 --prefix-cache off)");
             vision_stack = strix::qwen_vision::make_serve_vision_stack(o.vision,
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, static_cast<std::uint32_t>(engine.hidden_size()),
                 config.vision.media.limits,
@@ -1586,7 +1717,7 @@ int main(int argc, char** argv) {
                     return e;
                 });
             config.vision.adapters = {vision_stack->bridge};
-            config.vision.on_epoch = [](std::uint64_t) {};  // image requests store nothing in a cache
+            config.vision.on_epoch = [](std::uint64_t) {};  // image prefixes are keyed by content (image_cache_key)
             std::cerr << "strix-cuda-qwen-serve: vision on (" << vision_stack->encoder->arithmetic() << " tower)" << std::endl;
         }
 #else

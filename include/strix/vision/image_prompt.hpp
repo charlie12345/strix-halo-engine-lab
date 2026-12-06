@@ -16,6 +16,7 @@
 #include "strix/vision/adapter.hpp"
 #include "strix/vision/mrope.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -46,7 +47,57 @@ struct ImagePromptPlan {
     std::int64_t delta = 0;                               // multi-axis only: next - prompt tokens
     [[nodiscard]] bool empty() const noexcept { return spans.empty(); }
     [[nodiscard]] std::uint32_t image_rows() const noexcept { return width ? static_cast<std::uint32_t>(rows.size() / width) : 0U; }
+    // First KV index from which the plan changes nothing: no spliced row at or past it and every per-row position
+    // equals the native one (KV-aligned positions: the text after the last image). 0 for an empty plan.
+    [[nodiscard]] std::uint64_t native_from() const noexcept {
+        std::uint64_t k = 0;
+        for (const auto& s : spans) k = std::max<std::uint64_t>(k, s.first + s.count);
+        for (std::uint64_t p = positions.size(); p > k; --p) {
+            const auto& q = positions[p - 1];
+            const auto v = static_cast<std::int64_t>(p - 1);
+            if (q[0] != v || q[1] != v || q[2] != v) return p;
+        }
+        return k;
+    }
+    // KV rows a backend runs under the image overrides (eager): native_from() rounded up to `group`, the rows of a
+    // pooled key group (a group rotates at its first row, so a group that starts before native_from() is pooled under
+    // the per-row table). From this row on the native path (graphs, cohort windows) is bitwise the overridden one.
+    [[nodiscard]] std::uint64_t override_until(std::uint64_t group) const noexcept {
+        const auto k = native_from();
+        if (k == 0 || group <= 1) return k;
+        return (k + group - 1) / group * group;
+    }
 };
+
+// Prefix cache key of a prompt with image rows: the vocabulary ids, except every KV row before native_from() (its
+// state depends on the image rows and, through the KV-aligned shift, on every image of the prompt) maps to an id
+// outside the vocabulary (bit 31 set) mixed from the plan's digest (rows, spans, positions), the row index and the
+// token. Text-only keys never meet an image key; two prompts share a cached prefix only with the same images at the
+// same positions. An empty plan returns the tokens unchanged.
+[[nodiscard]] inline std::uint64_t image_plan_digest(const ImagePromptPlan& plan) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    const auto mix = [&h](std::uint64_t v) {
+        for (unsigned i = 0; i < 8U; ++i) { h ^= (v >> (8U * i)) & 0xffU; h *= 1099511628211ULL; }
+    };
+    mix(plan.width); mix(plan.token); mix(static_cast<std::uint64_t>(plan.delta)); mix(plan.spans.size());
+    for (const auto& s : plan.spans) { mix(s.first); mix(s.count); mix(s.row); }
+    for (const auto v : plan.rows) mix(v);
+    const auto k = std::min<std::uint64_t>(plan.native_from(), plan.positions.size());
+    for (std::uint64_t p = 0; p < k; ++p) for (const auto v : plan.positions[p]) mix(static_cast<std::uint64_t>(v));
+    return h;
+}
+[[nodiscard]] inline std::vector<std::uint32_t> image_cache_key(const ImagePromptPlan& plan) {
+    std::vector<std::uint32_t> key = plan.tokens;
+    if (plan.empty()) return key;
+    const std::uint64_t digest = image_plan_digest(plan);
+    const auto k = std::min<std::uint64_t>(plan.native_from(), key.size());
+    for (std::uint64_t p = 0; p < k; ++p) {
+        std::uint64_t h = digest ^ (p * 0x9e3779b97f4a7c15ULL) ^ (std::uint64_t{key[p]} << 32U);
+        h ^= h >> 33U; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33U; h *= 0xc4ceb9fe1a85ec53ULL; h ^= h >> 33U;
+        key[p] = 0x80000000U | static_cast<std::uint32_t>(h & 0x7fffffffU);
+    }
+    return key;
+}
 
 namespace image_prompt_detail {
 inline void finish_positions(ImagePromptPlan& plan, std::span<const SpanLayout> layouts, const ImagePromptBinding& b,

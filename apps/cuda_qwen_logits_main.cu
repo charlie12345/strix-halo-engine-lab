@@ -115,7 +115,8 @@ int main(int argc, char** argv) {
             std::cerr << "image prompt: " << image_plan.spans.size() << " images, " << image_plan.image_rows() << " rows, rotary delta "
                       << image_plan.delta << '\n';
         }
-        const strix::cuda::qwen_prefill::ScopedImagePrompt image_scope(engine, image_plan, strix::qwen_vision::qwen4_rotary_axis());
+        const strix::cuda::qwen_prefill::ScopedImagePrompt image_scope(engine, image_plan, strix::qwen_vision::qwen4_rotary_axis(),
+                                                                       strix::qwen_vision::qwen4_pool_group());
         if (positions.front()) engine.run(input, positions.front(), [](const qp::Piece&) {});
         std::size_t selected = 0;
         for (std::uint64_t p = positions.front(); p <= positions.back();) {

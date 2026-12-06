@@ -1726,7 +1726,7 @@ Removal candidates, not proven dead.
 | `STRIX_QRTX_GDN_DECODE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_GDN_OVERLAP` | flag | on | unclassified | `docs/engine/kernels/gdn-prefill-overlap.md` |
 | `STRIX_QRTX_GDN_REPLAY` | flag | off | unclassified | **UNDOCUMENTED** |
-| `STRIX_QRTX_GRAPHS` | text | site | unclassified | `docs/models/qwen3.8/rtx-route-bf16.md` |
+| `STRIX_QRTX_GRAPHS` | text | site | unclassified | `docs/engine/vision-adapters.md` |
 | `STRIX_QRTX_GRAPH_CACHE` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_QRTX_GRAPH_TABLE` | text | site | unclassified | `docs/models/qwen3.8/rtx-serve.md` |
 | `STRIX_QRTX_HC_COMPACT_NORM` | text | site | profile | **UNDOCUMENTED** |

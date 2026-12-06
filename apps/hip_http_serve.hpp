@@ -346,23 +346,61 @@ private:
     std::function<bool()> engine_failed_;
 };
 
-// Image prompts of the serial route (--vision): wraps the bridge engine. A job with GenerationJob::embeds resolves its
-// virtual ids to vocabulary ids, opens the backend's image hooks (rows splice, per-row rotary) for that request only
-// and runs as a fresh, uncached request; every other job passes through unchanged.
+// An image job (GenerationJob::embeds) run as one request on this thread: its virtual ids resolve to vocabulary ids and
+// the backend's image prompt opens on this thread for that request only (rows splice, per-row rotary). The bridge's
+// runner keys the prefix state cache and sessions by the open prompt's vision::image_cache_key
+// (active_image_cache_key: same images at the same positions share a prefix; a text prompt never matches). Single
+// route and the batch route's named session turns.
+inline serve::GenerationStats generate_image_job(MtpBridgeEngine& inner, const ImageRequestScope& scope, serve::GenerationJob& job) {
+    if (!scope) throw std::invalid_argument("unsupported or invalid request field: embeds");
+    ImageRequestPrompt request = scope(job.prompt, job.embeds, true);
+    const std::shared_ptr<void> hooks = std::move(request.prompt);
+    serve::GenerationJob image = job;
+    image.prompt = std::move(request.tokens);
+    image.embeds = nullptr;
+    image.ngram_draft = false;
+    return inner.generate(image);
+}
+// The batch route's helpers of its native-control binding (the binding names them only).
+// A named (session) job: an image job opens its prompt on this, the bridge, thread between batch jobs.
+inline serve::GenerationStats generate_named_job(MtpBridgeEngine& engine, const Options& options, serve::GenerationJob& job) {
+    return job.embeds ? generate_image_job(engine, options.image_request_scope, job) : engine.generate(job);
+}
+// The runner takes image jobs (--vision with its image prompt scope).
+inline bool batch_embed_rows(const Options& options) noexcept {
+    return !options.vision_projector.empty() && static_cast<bool>(options.image_request_scope);
+}
+// An image job of the batch route: the request's vocabulary ids and its image prompt (deferred: uploaded at admission
+// on the bridge thread, entered by its own slot steps only; its key, vision::image_cache_key, keys the prefix cache and
+// in-flight joins). Invalid content finishes the job with a 400 and returns false.
+inline bool bind_batch_image_request(const Options& options, const serve::GenerationJob& job, MtpBatchRequest& request,
+                                     serve::NativeBatchOwner::Callbacks& callbacks) {
+    try {
+        if (!options.image_request_scope) throw std::invalid_argument("unsupported or invalid request field: embeds");
+        ImageRequestPrompt image = options.image_request_scope(job.prompt, job.embeds, false);
+        request.prompt = std::move(image.tokens);
+        request.image = std::static_pointer_cast<HipImagePrompt>(std::move(image.prompt));
+        if (!request.image) throw std::logic_error("image request without an image prompt");
+        request.cache_key = request.image->cache_key();
+        return true;
+    } catch (const std::exception& e) {
+        serve::GenerationStats stats;
+        stats.prompt_tokens = job.prompt.size();
+        stats.finish = "admission_refused";
+        stats.error_status = 400;
+        stats.error_code = "invalid_request_error";
+        callbacks.finish(std::move(stats), e.what());
+        return false;
+    }
+}
+// Image prompts of the serial route (--vision): wraps the bridge engine. A job with GenerationJob::embeds runs through
+// generate_image_job; every other job passes through unchanged.
 class ImagePromptEngine final : public serve::GenerationEngine {
 public:
     ImagePromptEngine(MtpBridgeEngine& inner, ImageRequestScope scope) : inner_(inner), scope_(std::move(scope)) {}
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         if (!job.embeds) return inner_.generate(job);
-        if (!scope_) throw std::invalid_argument("unsupported or invalid request field: embeds");
-        serve::GenerationJob image = job;
-        std::vector<std::uint32_t> tokens;
-        const std::shared_ptr<void> hooks = scope_(job.prompt, job.embeds, tokens);
-        image.prompt = std::move(tokens);
-        image.embeds = nullptr;
-        image.cache_retention = serve::CacheRetention::no_store;
-        image.ngram_draft = false;
-        return inner_.generate(image);
+        return generate_image_job(inner_, scope_, job);
     }
     [[nodiscard]] std::uint64_t context_tokens() const override { return inner_.context_tokens(); }
     [[nodiscard]] bool supports_sampling() const override { return inner_.supports_sampling(); }
@@ -508,7 +546,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
             options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
         ImagePromptEngine engine(bridge, {});
-        // --vision: image_url content parts (shared media bridge on the Qwen adapter), one image request at a time.
+        // --vision: image_url content parts (shared media bridge on the Qwen adapter), one request at a time.
 #if defined(STRIX_QWEN_VISION_SERVE)
         std::unique_ptr<qwen_vision::ServeVisionStack> vision_stack;
         if (!options.vision_projector.empty()) {
@@ -517,7 +555,9 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
                 [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
                 config.vision.media.limits, options.image_tower_backend);
             config.vision.adapters = {vision_stack->bridge};
-            config.vision.on_epoch = [](std::uint64_t) {};  // image requests store nothing in the prefix caches
+            // Cached image prefixes are keyed by content (vision::image_cache_key), never by virtual ids: an interner
+            // epoch change withdraws nothing.
+            config.vision.on_epoch = [](std::uint64_t) {};
             engine.set_scope(options.image_request_scope);
             std::fprintf(stderr, "vision: Qwen image input on (%s tower)\n", vision_stack->encoder->arithmetic());
         }
@@ -597,6 +637,22 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         }
     };
     auto table = std::make_shared<ConstraintTable>();
+    // An image request's prompt by request id (--vision): resolved and uploaded in prepare (deferred: entered only by
+    // that lane's own prompt and below-boundary steps), bound at admission (bind_lane), dropped with its annotation.
+    struct ImageTable {
+        std::mutex mutex;
+        std::unordered_map<std::uint64_t, std::shared_ptr<HipImagePrompt>> prompts;
+        std::shared_ptr<HipImagePrompt> find(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto it = prompts.find(id);
+            return it == prompts.end() ? nullptr : it->second;
+        }
+        void drop(std::uint64_t id) {
+            std::lock_guard<std::mutex> lock(mutex);
+            prompts.erase(id);
+        }
+    };
+    auto images = std::make_shared<ImageTable>();
     const bool wide_verify = !options.baseline && strix::envcfg::flag("STRIX_SERVE_WIDE_VERIFY", false);
     // Keep the sidecar loaded in the plain A/B arm: the HIP HTTP route
     // requires it at startup even when no speculative row is requested.
@@ -614,7 +670,8 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     const auto regimes = serve::CohortRegimes::resolve(regime_mode,
         regime_mode == "auto" ? env_text("STRIX_SERVE_COHORT_REGIME_COSTS") : std::string_view{});
     HipMtpCohortBackend backend(runner, static_cast<std::uint32_t>(options.context_tokens), wide_verify,
-                                [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes);
+                                [table](std::uint64_t id) { return table->find(id); }, lane_spec, regimes,
+                                [images](std::uint64_t id) { return images->find(id); });
     serve::CohortConfig cohort;
     cohort.context_draft = false;                  // the lanes draft on the device (MTP), never the host n-gram drafter
     cohort.max_draft = drafts ? HipMtpCohortBackend::kOwnerRows - 1U : 0U;
@@ -645,12 +702,25 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.validate = [vocab = runner.vocabulary()](const serve::GenerationJob& job) {
         if (job.copy_rows || job.window_rows)
             throw std::invalid_argument("--serve-route cohort: copy_rows and window_rows are unavailable");
+        if (job.embeds && !job.prompt.empty()) return;  // virtual ids: the shared admission validated them on the table
         if (job.prompt.empty() || std::any_of(job.prompt.begin(), job.prompt.end(), [vocab](std::uint32_t id) { return id >= vocab; }))
             throw std::invalid_argument("invalid prompt token IDs");
     };
     // A sampled request's sampler has the options the private route's job sampler has (make_http_mtp_sampler: the
     // startup acceptance, coupled by default, and request identity), so a seed draws the same ids on both routes.
-    hooks.prepare = [samples, &options, &constraints, table](const serve::GenerationJob& job, serve::CohortRequest& request) {
+    hooks.prepare = [samples, &options, &constraints, table, images](const serve::GenerationJob& job, serve::CohortRequest& request) {
+        if (job.embeds) {
+            // An image request: vocabulary ids for the decoder, its image prompt for the lane (bind_lane).
+            if (!batch_embed_rows(options)) throw std::invalid_argument("unsupported or invalid request field: embeds");
+            ImageRequestPrompt image = options.image_request_scope(job.prompt, job.embeds, false);
+            auto prompt = std::static_pointer_cast<HipImagePrompt>(std::move(image.prompt));
+            if (!prompt || image.tokens.size() != job.prompt.size())
+                throw std::invalid_argument("image request without its image prompt");
+            request.prompt = std::move(image.tokens);
+            request.traits = {HipMtpCohortBackend::kImageTrait};
+            std::lock_guard<std::mutex> lock(images->mutex);
+            images->prompts[request.id] = std::move(prompt);
+        }
         if (job.constraint) {
             // greedy selections (response_format, thinking budget, logprobs, logit transforms) on the MTP window route
             if (job.sampling.temperature != 0.0)
@@ -668,8 +738,14 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
         if (!make_http_mtp_sampler(job.sampling, error, options)) throw std::invalid_argument(error);
         request.sampler_options = options.mtp.sampler_options;
     };
-    hooks.annotate = [table, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
+    hooks.withdraw = [table, images](std::uint64_t id) {
+        images->drop(id);
+        std::lock_guard<std::mutex> lock(table->mutex);
+        table->rows.erase(id);
+    };
+    hooks.annotate = [table, images, &runner, state_import = bool(rtx_import)](const serve::GenerationJob&, const serve::CohortResult& result, serve::GenerationStats& stats) {
         // CohortSession collects the finished step before it can admit another request into this lane.
+        images->drop(result.id);  // the lane holds it until its release
         if (state_import && result.lane != UINT32_MAX && result.first_from_prefill && result.error.empty()) {
             const auto& receipt = runner.lane(result.lane).result;
             stats.cached_tokens = receipt.restored_tokens;
@@ -689,6 +765,7 @@ inline void serve_http_cohort(const Options& options, MtpBatchRunner& runner,
     hooks.thinking_budget = config.engine_thinking_budget;
     hooks.logprobs = config.engine_logprobs;
     hooks.logit_transforms = config.engine_logit_transforms;
+    hooks.embed_rows = batch_embed_rows(options);
     serve::CohortSession session(queue, backend, std::move(cohort), std::move(hooks));
     // The session's generic API fields (configure_api) are the engine's here: the startup sampling policy, and the
     // selections as the private route advertises them (computed by the caller). No session routes on this route.
@@ -811,6 +888,23 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             return serve::ServeCapacity{runner.slots(), q.running, std::nullopt, q.queued};
         };
         std::atomic<bool> failed{false};
+        // --vision: image_url content parts on the batch route (per-slot image scopes, MtpBatchRunner) and on the
+        // cohort route (per-lane image scopes, HipMtpCohortBackend).
+#if defined(STRIX_QWEN_VISION_SERVE)
+        std::unique_ptr<qwen_vision::ServeVisionStack> vision_stack;
+        if (!options.vision_projector.empty()) {
+            if (!options.image_request_scope) throw std::invalid_argument("--vision: this serving route takes no image rows");
+            vision_stack = qwen_vision::make_serve_vision_stack(options.vision_projector,
+                [&tokenizer](const std::string& text) { return tokenizer->encode(text); }, options.image_hidden,
+                config.vision.media.limits, options.image_tower_backend);
+            config.vision.adapters = {vision_stack->bridge};
+            config.vision.on_epoch = [](std::uint64_t) {};  // content keys (vision::image_cache_key): nothing to withdraw
+            std::fprintf(stderr, "vision: Qwen image input on the %s route (%s tower)\n",
+                         serve_route_cohort(options) ? "cohort" : "batch", vision_stack->encoder->arithmetic());
+        }
+#else
+        if (!options.vision_projector.empty()) throw std::invalid_argument("--vision: built without the Qwen vision serving libraries");
+#endif
         if (serve_route_cohort(options)) {
             serve_http_cohort(options, runner, tokenizer, queue, std::move(config), samples, failed, before_listen, scoped,
                               constraints, rtx_import);
@@ -820,6 +914,7 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         // Qwen native-control binding begin.
         serve::NativeBatchOwner::Native native;
         native.family = "Qwen";
+        native.embed_rows = batch_embed_rows(options);
         const auto translate = [&](const serve::GenerationJob& job, serve::NativeBatchOwner::Callbacks callbacks,
                                    const MtpBatchRunner::AdmissionSink& submit) {
             MtpBatchRequest request;
@@ -839,7 +934,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             }
             request.cache_retention = job.cache_retention;
             request.prepared_prefix = std::static_pointer_cast<const PrefixLookupTicket>(std::move(callbacks.prepared_prefix));
-            request.prompt = job.prompt;
+            if (!job.embeds) request.prompt = job.prompt;
+            else if (!bind_batch_image_request(options, job, request, callbacks)) return;
             request.stable_prefix = job.stable_prefix;
             request.prefix_intermediate_limit = job.prefix_intermediate_limit;
             request.message_starts = job.message_starts;
@@ -957,7 +1053,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
             }
             MtpBridgeEngine engine(runner.session_run, options.context_tokens, constraints, false, false, false,
                 probing ? &probe : nullptr, options.product_profile);
-            try { return engine.generate(job); }
+            // A named image turn runs here, on the bridge thread, between batch jobs: its hooks open on this thread.
+            try { return generate_named_job(engine, options, job); }
             catch (...) { named_engine_failed = engine.failed(); throw; }
         };
         native.named_failed = [&] { return named_engine_failed; };

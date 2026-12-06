@@ -80,10 +80,17 @@
 namespace strix::session { class EmbedTable; }
 namespace strix::vision { struct EncoderConfig; struct EncoderWeights; class EncoderBackend; }
 namespace strix::decode_cli {
-// One image request of a serving route (Options::image_request_scope): (prompt with virtual ids, its table, resolved
-// vocabulary ids out) -> the scope of the backend's image hooks for that request.
-using ImageRequestScope = std::function<std::shared_ptr<void>(std::span<const std::uint32_t>,
-    const std::shared_ptr<const strix::session::EmbedTable>&, std::vector<std::uint32_t>&)>;
+// One image request of a serving route (Options::image_request_scope): (prompt with virtual ids, its table, open
+// here) -> the resolved vocabulary ids and the backend's image prompt of that request (it carries the request's prefix
+// cache / session key, vision::image_cache_key: same images at the same positions share, text never matches).
+// open_here: its hooks open on the calling thread for the prompt's lifetime (single-request route, named turns);
+// false: deferred, the batch runner uploads it at admission and enters it per slot step.
+struct ImageRequestPrompt {
+    std::vector<std::uint32_t> tokens;
+    std::shared_ptr<void> prompt;
+};
+using ImageRequestScope = std::function<ImageRequestPrompt(std::span<const std::uint32_t>,
+    const std::shared_ptr<const strix::session::EmbedTable>&, bool open_here)>;
 }  // namespace strix::decode_cli
 
 namespace strix::decode_cli {
@@ -735,7 +742,8 @@ struct Options {
     // --vision MMPROJ.gguf (--http-serve): image_url content parts through the shared media bridge (Qwen4 projector).
     std::string vision_projector;
     // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
-    // `tokens` and returns the scope of the backend's image hooks for that request (vision::plan_image_prompt).
+    // vocabulary ids and returns the backend's image prompt of that request (vision::plan_image_prompt; open on the
+    // calling thread, or deferred for the batch runner).
     ImageRequestScope image_request_scope;
     std::uint32_t image_hidden = 0;  // LM hidden width the projector must feed
     // The device tower of --vision (empty: the shared host reference).
@@ -1622,8 +1630,10 @@ inline void resolve_http_route(Options& o) {
 [[nodiscard]] inline bool serve_route_cohort(const Options& o) noexcept {
     if (o.serve_route == "cohort") return true;
     if (o.serve_route != "auto") return false;
+    // --vision: auto keeps image requests on the private batch route (per-slot image scopes, MtpBatchRunner);
+    // --serve-route cohort serves them too (per-lane scopes, HipMtpCohortBackend).
     return o.http_serve && o.http_batch && !o.session_live_control && !o.session_management_requested &&
-           !o.http_build_slots_at_admission;
+           !o.http_build_slots_at_admission && o.vision_projector.empty();
 }
 
 // HTTP serving runs the tiled MTP route after one calibration replay.

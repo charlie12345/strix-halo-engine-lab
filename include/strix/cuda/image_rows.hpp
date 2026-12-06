@@ -33,6 +33,8 @@ public:
              std::uint32_t token, std::uint64_t max_positions, CUstream_st* stream);
     void clear(CUstream_st* stream);
     [[nodiscard]] bool active() const noexcept { return !spans_.empty(); }
+    // One past the last spliced position (0: inactive).
+    [[nodiscard]] std::uint64_t until() const noexcept { return spans_.empty() ? 0 : spans_.back().first + spans_.back().count; }
     // A run segment: positions [p0, p0 + rows), host token ids of those rows, the device BF16 embedding rows
     // (row-major, `width` per row). Copies the provided rows over the looked-up ones; throws when a replaced position
     // does not carry the image token.

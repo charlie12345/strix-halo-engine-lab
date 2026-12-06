@@ -1,11 +1,11 @@
 #pragma once
 #include "trellis_layout.cuh"
 #include "few_row_schedule.hpp"
+#include "moe_trellis_plan.hpp"
 #include <cuda_runtime.h>
 #include <cstddef>
 
 namespace strix::cuda::core::trellis_ops {
-inline constexpr unsigned group_size=16, topk=8;
 struct Expert { Matrix gate, up, down; };
 // Device pointers. Matrices have full (not TP-sharded) dimensions. No biases.
 // Trusted caller contract: each expert has gate/up H->I and down I->H;
@@ -13,9 +13,10 @@ struct Expert { Matrix gate, up, down; };
 // Input, descriptors, packed data, output and workspace must not alias.
 struct Call {
     unsigned rows, experts, hidden, inter;
+    unsigned top_k;             // routes per row: the caller descriptor's moe top_k; 1 when experts == 1
     const float* x;
-    const U32* ids;             // [rows,8], unique IDs per row, in router slot order
-    const float* weights;       // [rows,8], finite, already normalized/scaled by router
+    const U32* ids;             // [rows,top_k], unique IDs per row, in router slot order
+    const float* weights;       // [rows,top_k], finite, already normalized/scaled by router
     const Expert* matrices;
     float* y;
     // Expert batches (CUTLASS path only): false skips the final fixed-order merge.
@@ -36,31 +37,33 @@ struct Call {
     unsigned row_r2=0; // RowR2 bits (opt-in): r2_pre A loads before the decode, r2_par parallel prefix / compaction
 };
 struct Profile {
-    cudaEvent_t begin[18], decoded[18], gate_up[18], down[18];
+    cudaEvent_t begin[event_groups], decoded[event_groups], gate_up[event_groups], down[event_groups];
     // C1: timestamps on compute stream, except decode_start/decoded.
-    cudaEvent_t decode_start[18], ready[18], input[18], gu_start[18], gu_gemm[18],
-        swiglu[18], down_input[18], down_start[18], down_gemm[18], merge_begin, merge_end;
+    cudaEvent_t decode_start[event_groups], ready[event_groups], input[event_groups], gu_start[event_groups], gu_gemm[event_groups],
+        swiglu[event_groups], down_input[event_groups], down_start[event_groups], down_gemm[event_groups], merge_begin, merge_end;
 };
 // Caller creates a nonblocking decode stream and timing-enabled events. No
 // concurrent calls may share these events or the workspace. Retired[g] prevents
 // reuse of the parity buffer until all three GEMMs consuming it have finished.
 struct CutlassExecution {
     cudaStream_t decode_stream;
-    cudaEvent_t dispatch, ready[18], retired[18];
+    cudaEvent_t dispatch, ready[event_groups], retired[event_groups];
     int decode_blocks; // total CTA budget derived from decoder residency
     int hot_blocks, cold_blocks; // residency-derived, populated by prepare_cutlass
 };
 cudaError_t prepare_cutlass(CutlassExecution&); // host setup, before timing
-std::size_t workspace_bytes_cutlass(unsigned rows,unsigned experts,unsigned hidden,unsigned inter);
+std::size_t workspace_bytes_cutlass(unsigned rows,unsigned experts,unsigned hidden,unsigned inter,unsigned top_k);
 cudaError_t enqueue_cutlass(const Call&,void*,std::size_t,cudaStream_t,
     const CutlassExecution&,Profile* = nullptr);
 // One expert's gate/up (hidden x inter) and down (inter x hidden) FP16 B operands, exactly as the
 // C1 decode window writes them; `one` is a device word holding 1. Caller owns the buffers.
 cudaError_t decode_expert_fp16(const Expert* e,unsigned hidden,unsigned inter,U16* qg,U16* qu,U16* qd,const U32* one,
     const CutlassExecution&,cudaStream_t);
+// Workspace sizes are 0 for a call plan::admits refuses (experts > expert_capacity, top_k outside
+// 1..experts, top_k != 1 with one expert); enqueue refuses the same calls with cudaErrorInvalidValue.
 // Caller owns workspace and keeps matrices/inputs alive through stream completion.
 // No allocation, synchronization, device discovery or environment reading inside enqueue.
-std::size_t workspace_bytes(unsigned rows,unsigned experts,unsigned hidden,unsigned inter);
+std::size_t workspace_bytes(unsigned rows,unsigned experts,unsigned hidden,unsigned inter,unsigned top_k);
 std::size_t workspace_bytes_dense(unsigned rows,unsigned hidden,unsigned inter);
 cudaError_t enqueue(const Call&,void* workspace,std::size_t bytes,cudaStream_t,Profile* = nullptr);
 // Diagnostic SIMT reference: same exact decoded operands, chronological scalar

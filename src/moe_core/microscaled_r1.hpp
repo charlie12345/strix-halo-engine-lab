@@ -89,11 +89,11 @@ struct StepArgs {
     Args batch;
 };
 
-inline constexpr unsigned kStepTopK = 8U;
-
 // CUDA host launch thunk. The SDK-neutral stream handle keeps shared recipe
 // argument packing in ordinary C++ even when the body is compiled by nvcc.
-void enqueue_cuda_step(const StepArgs&, packed::MatrixFormat, unsigned rows, bool gate_up, void* stream);
+// top_k is the bound model's moe top_k: the same value selects the kernel instantiation, the grid, the
+// activation envelope and the combine; a top_k without an instantiation throws (cuda/core/moe_r1_bound.hpp).
+void enqueue_cuda_step(const StepArgs&, packed::MatrixFormat, unsigned rows, unsigned top_k, bool gate_up, void* stream);
 
 template <packed::MatrixFormat Format, unsigned TopK>
 inline bool fits(const Args& a) {

@@ -34,6 +34,9 @@
 #include "strix/hip_moe_a8_down.hpp"
 #endif
 #include "strix/moe_slot_merge.hpp"
+#include "strix/model/bind.hpp"
+#include "strix/model_data/qwen3_8_flash_next.hpp"
+#include "strix/q51_grouped_down_contract.hpp"
 // Self-contained format headers (STRIX_GGML_KINDS_GSQ, hip_ggml, gsq_a8) are needed with the A8 runtime OFF too.
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/gsq_a8_groups.hpp"
@@ -150,6 +153,11 @@ void check_hip(
     }
 }
 
+// Layer count of the content A8 down admits (validate_a8_down_content: the Flash Next file and its derived
+// packs), bound from that model's descriptor; the content identity, not this count, is the admission.
+constexpr std::uint32_t kA8DownContentLayers =
+    ::strix::model::narrow<std::uint32_t>(::strix::model_data::qwen3_8_flash_next::dims::layers);
+
 void validate_config(
     const HipMoeExpertsLauncherConfig& config) {
     if (config.q5k_a8g32_gate_up &&
@@ -161,9 +169,13 @@ void validate_config(
         if (!config.q4k_a8g32_gate_up || !config.grouped_exact_q51_down ||
             !config.q51_slot_parallel_down || !config.batched_slot_activation || !config.deferred_moe_status)
             throw std::invalid_argument("A8 down requires explicit A8 batched slot-parallel eager D1 configuration");
-        if (config.hidden_size != 2560U || config.intermediate_size != 640U ||
-            config.expert_count != 512U || config.top_k != 10U || config.activation != HipActivationStorage::bf16)
-            throw std::invalid_argument("A8 down requires canonical H/I/E/K geometry");
+        // Geometry comes from the bound model (registration compares it with the ModelContract); the shared
+        // contracts own the limits: the C1 A8 gate/up envelope and the Q5_1 grouped-down shape (which throws).
+        if (!moe_q4k_a8::fits_c1({config.hidden_size, config.intermediate_size, config.expert_count, config.top_k}) ||
+            config.activation != HipActivationStorage::bf16)
+            throw std::invalid_argument("A8 down requires BF16 activations and a geometry inside the C1 A8 envelope");
+        (void)q51_grouped_down::required_bytes(
+            {config.hidden_size, config.intermediate_size, config.expert_count, config.top_k});
     }
     if (config.batched_slot_activation && !config.q4k_a8g32_gate_up)
         throw std::invalid_argument("batched routed activation requires Q4K A8 independent slot workspace");
@@ -1755,7 +1767,7 @@ PreparedMoeExperts prepare_moe_experts(
         check_hip(hipStreamIsCapturing(scope->stream,&capture),"query A8 down capture status");
         if (capture != hipStreamCaptureStatusNone)
             throw std::invalid_argument("A8 down rejects stream capture");
-        if (!context.layer || *context.layer >= 48U || !context.resources ||
+        if (!context.layer || *context.layer >= kA8DownContentLayers || !context.resources ||
             !context.resources->model_weights || context.resources->distributed_stage)
             throw std::invalid_argument("A8 down requires canonical unpartitioned model resources");
         // This applies to every layer, including the literal Q5_K fallback.
@@ -2075,8 +2087,8 @@ void register_hip_moe_experts_kernel_variant(
     if (request.q5k_a8g32_gate_up != config.q5k_a8g32_gate_up)
         throw std::invalid_argument("Q5_K A8 gate/up config differs from binding request");
     if ((config.a8_down_q51 || config.a8_down_q80) &&
-        (model.hidden_layers != 48U || model.bytes_fp32 != 4U))
-        throw std::invalid_argument("A8 down registers canonical 48-layer FP32 control geometry only");
+        (model.hidden_layers == 0U || model.bytes_fp32 != 4U))
+        throw std::invalid_argument("A8 down registers FP32 control geometry with routed layers only");
     if ((config.a8_down_q51 || config.a8_down_q80) && (request.device_graph_inputs || request.require_graph_safe))
         throw std::invalid_argument("A8 down registers eager C1 variants only");
     if (config.hidden_size !=

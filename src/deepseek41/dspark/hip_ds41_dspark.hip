@@ -74,27 +74,7 @@ __global__ __launch_bounds__(1024) void rms_norm_kernel(const float* x, unsigned
                                                              out + base, base, ::strix::ops::norm::NoStore{});
 }
 
-__global__ __launch_bounds__(256) void rope_kernel(float* x, unsigned row_width, unsigned head_width, const float* table, bool inverse) {
-    const unsigned r = blockIdx.x, pairs = row_width / head_width * (rope_dim / 2U);
-    const float* t = table + static_cast<std::size_t>(r) * rope_dim;
-    for (unsigned item = threadIdx.x; item < pairs; item += 256U) {
-        const unsigned h = item / (rope_dim / 2U), i = item % (rope_dim / 2U);
-        float* tail = x + static_cast<std::size_t>(r) * row_width + static_cast<std::size_t>(h) * head_width + (head_width - rope_dim);
-        rope_pair(tail[2U * i], tail[2U * i + 1U], t[i], t[rope_dim / 2U + i], inverse);
-    }
-}
 
-__global__ __launch_bounds__(32) void fp8_entries_kernel(const float* x, std::uint8_t* entries, unsigned capacity, unsigned long long first) {
-    const unsigned lane = threadIdx.x, g = blockIdx.x, r = blockIdx.y;
-    const float v = x[static_cast<std::size_t>(r) * head_dim + 32U * g + lane];
-    float amax = fabsf(v);
-    for (int d = 16; d != 0; d /= 2) amax = fmaxf(amax, __shfl_xor(amax, d, 32));
-    const std::uint8_t code = fp8_scale_code(amax);
-    const unsigned long long slot = capacity != 0U ? (first + r) % capacity : r;
-    std::uint8_t* entry = entries + slot * entry_bytes;
-    entry[32U * g + lane] = fp8_element(v, scale_value(code));
-    if (lane == 0U) entry[head_dim + g] = code;
-}
 
 constexpr unsigned max_keys = window + 8U;
 // Decodes the keys of a block attention once (ring positions ascending, then the block rows) into
@@ -105,46 +85,7 @@ __global__ __launch_bounds__(256) void decode_keys_kernel(const std::uint8_t* ri
     const std::uint8_t* k = j < ring_keys ? ring + ((oldest + j) % window) * entry_bytes : block + static_cast<std::size_t>(j - ring_keys) * entry_bytes;
     for (unsigned d = threadIdx.x; d < head_dim; d += 256U) keys[static_cast<std::size_t>(j) * head_dim + d] = entry_value_device(k, d);
 }
-// Block (head, row): 8 waves score the keys (wave w takes keys w, w + 8, ...), then every thread
-// forms two output dimensions in key order.
-__global__ __launch_bounds__(256) void block_attention_kernel(const float* q, const float* key_values, unsigned keys, const float* sinks,
-                                                              float* out) {
-    __shared__ float scores[max_keys];
-    __shared__ float weights[max_keys];
-    __shared__ float total;
-    const unsigned h = blockIdx.x, r = blockIdx.y, lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
-    const float* qh = q + (static_cast<std::size_t>(r) * heads + h) * head_dim;
-    for (unsigned j = wave; j < keys; j += 8U) {
-        const float* k = key_values + static_cast<std::size_t>(j) * head_dim;
-        float acc = 0.0F;
-        for (unsigned d = lane; d < head_dim; d += 32U) acc = acc + qh[d] * k[d];
-        acc = butterfly(acc);
-        if (lane == 0U) scores[j] = acc * attention_scale;
-    }
-    __syncthreads();
-    float m = scores[0];
-    for (unsigned j = 1; j < keys; ++j) m = scores[j] > m ? scores[j] : m;
-    for (unsigned j = threadIdx.x; j < keys; j += 256U) weights[j] = declared_exp(scores[j] - m);
-    __syncthreads();
-    if (threadIdx.x == 0U) {
-        float sum = 0.0F;
-        for (unsigned j = 0; j < keys; ++j) sum = sum + weights[j];
-        total = sum + declared_exp(sinks[h] - m);
-    }
-    __syncthreads();
-    for (unsigned d = threadIdx.x; d < head_dim; d += 256U) {
-        float acc = 0.0F;
-        for (unsigned j = 0; j < keys; ++j) acc = acc + weights[j] * key_values[static_cast<std::size_t>(j) * head_dim + d];
-        out[(static_cast<std::size_t>(r) * heads + h) * head_dim + d] = acc / total;
-    }
-}
 
-__global__ __launch_bounds__(256) void embed_block_kernel(const std::uint16_t* table, const std::uint32_t* tokens, float* streams) {
-    const unsigned i = blockIdx.x * 256U + threadIdx.x, r = blockIdx.y;
-    if (i >= hidden) return;
-    const float v = f16_device(table[static_cast<std::size_t>(tokens[r]) * hidden + i]);
-    for (unsigned k = 0; k < hc; ++k) streams[static_cast<std::size_t>(r) * stream_width + k * hidden + i] = v;
-}
 
 // One wave per vocabulary entry (markov_dot order).
 __global__ __launch_bounds__(256) void markov_bias_kernel(const std::uint16_t* embed, const std::uint16_t* head, const std::uint32_t* tokens,
@@ -176,15 +117,6 @@ __global__ __launch_bounds__(1024) void argmax_kernel(const float* logits, unsig
         return better(b.value, b.index, a.value, a.index) ? b : a;
     });
     if (threadIdx.x == 0U) tokens[step + 1U] = best.index;
-}
-__global__ __launch_bounds__(32) void confidence_kernel(const float* weight, const float* x, const float* markov, float* out) {
-    const unsigned lane = threadIdx.x, r = blockIdx.x;
-    const float* xr = x + static_cast<std::size_t>(r) * hidden;
-    const float* er = markov + static_cast<std::size_t>(r) * markov_rank;
-    float acc = 0.0F;
-    for (unsigned j = lane; j < confidence_width; j += 32U) acc = acc + weight[j] * (j < hidden ? xr[j] : er[j - hidden]);
-    acc = butterfly(acc);
-    if (lane == 0U) out[r] = acc;
 }
 
 // ---- router of the draft rows (reference_router of ds41_moe.hpp): one wave per (expert, row) for
@@ -430,13 +362,12 @@ __global__ __launch_bounds__(256) void markov_rows_kernel(const std::uint16_t* e
     for (unsigned j = threadIdx.x; j < markov_rank; j += 256U) markov[static_cast<unsigned long long>(r) * markov_rank + j] = f16_device(e[j]);
 }
 // Gathers Q8_0 head rows of extra vocabulary ids into a packed table (rows first .. first + count).
-__global__ __launch_bounds__(256) void gather_rows_kernel(const std::uint8_t* table, unsigned long long row_bytes, const std::uint32_t* ids,
-                                                          unsigned first, std::uint8_t* out) {
-    const unsigned r = first + blockIdx.y;
-    const std::uint8_t* src = table + static_cast<unsigned long long>(ids[r]) * row_bytes;
-    std::uint8_t* dst = out + static_cast<unsigned long long>(r) * row_bytes;
-    for (unsigned long long i = blockIdx.x * 256ULL + threadIdx.x; i < row_bytes; i += 256ULL * gridDim.x) dst[i] = src[i];
-}
+// The shared block-drafter kernels (rotary, FP8 entries, block attention, embedding, confidence, this gather) with the
+// HIP hooks: the key count is a launch argument.
+__device__ __forceinline__ float block_draft_xor(float v, int d) { return __shfl_xor(v, d, 32); }
+using BlockDraftKeys = unsigned;
+__device__ __forceinline__ unsigned block_draft_keys(BlockDraftKeys keys) { return keys; }
+#include "../../spec/dspark/device/block_drafter_kernels.inc"
 
 // ---- device memory ----
 

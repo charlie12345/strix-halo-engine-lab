@@ -48,6 +48,27 @@ inline constexpr unsigned kDownBlocks = kRank / (kThreads / 32U);
 // count: one compute unit streams the 1.18 MB of weights). The decode route takes it at every row count of the band.
 constexpr bool preferred(unsigned rows) noexcept { return rows >= 1U && rows <= kMaxRows; }
 
+// Row-tile form (wide verify visits, rows up to the cohort table): the same two launches with the same x geometry
+// (kDownBlocks down blocks, width / kGateOutputs gate blocks) over row tiles instead of rows, grid y = row_tiles(rows,
+// tile). A down block loads its eight latents' down weights once and runs the rows of its tile in ascending order
+// through the per-row prologue and lane chains; a gate block loads its forget / gain chunks once and runs the rows of
+// its tile. The last tile holds rows % tile rows (the tail). Every row's values are those of the per-row form (same
+// chains, same order, same final-norm row); only the number of weight loads changes. Tile 1 is the per-row form, which
+// keeps its own kernels (an explicit request, never chosen by row count alone).
+inline constexpr unsigned kMaxRowTile = 8U;
+constexpr unsigned resolved_row_tile(unsigned rows, unsigned requested) noexcept {
+    if (rows < 2U || requested < 2U) return 1U;
+    const unsigned tile = requested < kMaxRowTile ? requested : kMaxRowTile;
+    return tile < rows ? tile : rows;
+}
+constexpr unsigned row_tiles(unsigned rows, unsigned tile) noexcept { return tile == 0U ? 0U : (rows + tile - 1U) / tile; }
+// First row and row count of tile `index` (the tail tile is short; an index past the rows holds none).
+constexpr unsigned tile_first_row(unsigned tile, unsigned index) noexcept { return tile * index; }
+constexpr unsigned tile_row_count(unsigned rows, unsigned tile, unsigned index) noexcept {
+    const unsigned first = tile * index;
+    return first >= rows ? 0U : (rows - first < tile ? rows - first : tile);
+}
+
 // Values per thread of a row (width / kThreads) for the widths the device body instantiates; 0 = not instantiated.
 constexpr unsigned row_regs(unsigned width) noexcept {
     return width == InstantiatedShape::width ? InstantiatedShape::regs : 0U;

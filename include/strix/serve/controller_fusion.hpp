@@ -32,4 +32,17 @@ inline constexpr auto kCudaControllerIdentity = "resident-cuda-controller-split-
     return enabled;
 }
 
+// Lever "hip.controller-row-tile" (bitwise schedule; explicit opt-in pending its device identity and timing receipt):
+// the HIP fused controller runs rows in tiles of 2 / 4 / 8 (core/controller_block_plan.hpp resolved_row_tile), loading
+// each block's weights once per tile. Unset, "1" or any other value keeps the per-row launches (the incumbent default).
+inline constexpr auto kHipControllerRowTileControl = "STRIX_HIP_CONTROLLER_ROW_TILE";
+[[nodiscard]] constexpr unsigned hip_controller_row_tile_of(int choice) noexcept {
+    return choice <= 0 || choice > 3 ? 1U : 1U << static_cast<unsigned>(choice);
+}
+[[nodiscard]] inline unsigned hip_controller_row_tile() {
+    static const unsigned tile =
+        hip_controller_row_tile_of(envcfg::choice(kHipControllerRowTileControl, {"1", "2", "4", "8"}, 0));
+    return tile;
+}
+
 }  // namespace strix::serve

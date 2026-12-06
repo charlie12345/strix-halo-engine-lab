@@ -35,6 +35,7 @@ struct LayerInventory {
     std::uint64_t tp_gather_bytes = 0;          // tp2 join buffers per rank
     std::uint32_t cut = 0;                      // runtime layer cut; 0 = the shared uniform cut
     std::uint32_t decoder = 0;                  // disaggregated: the rank that receives the state and decodes
+    std::uint32_t max_slots = 1;                // sessions one rank may hold; each keeps its own layer state
     [[nodiscard]] std::uint32_t layers() const { return static_cast<std::uint32_t>(layer_weights.size()); }
     [[nodiscard]] std::uint32_t pipeline_cut() const { return cut ? cut : strix::plan::uniform_rank_cut(layers()); }
 };
@@ -49,6 +50,7 @@ public:
     std::string model() const override { return inv_.model; }
     std::vector<std::string> topologies() const override { return inv_.topologies; }
     std::vector<Format> formats(const std::string&) const override { return {{"native", "native"}}; }
+    std::uint32_t max_slots() const override { return inv_.max_slots ? inv_.max_slots : 1U; }
     Footprint footprint(const Spec& spec, const Candidate& c, std::uint32_t rank) const override {
         if (spec.profile != "auto" && spec.profile != inv_.profile)
             throw std::invalid_argument("profile pin differs from active profile");
@@ -61,7 +63,7 @@ public:
             out.kv_total = 0;
             for (auto l = begin; l < end; ++l) {
                 out.weights = checked_add(out.weights, inv_.layer_weights[l]);
-                out.kv_total = checked_add(out.kv_total, inv_.layer_state(l, c.context));
+                out.kv_total = checked_add(out.kv_total, checked_mul(inv_.layer_state(l, c.context), c.slots ? c.slots : 1U));
             }
             if (begin == 0) out.weights = checked_add(out.weights, inv_.embed_weights);
             if (end == layers) out.weights = checked_add(out.weights, inv_.head_weights);

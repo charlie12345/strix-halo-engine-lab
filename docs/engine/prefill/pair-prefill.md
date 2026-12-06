@@ -227,3 +227,17 @@ For Qwen, `--baseline` or `STRIX_BASELINE=1` disables both automatic pair defaul
 `balance_map` (whole-layer cuts minimising the slowest stage) and `StagePipes` (one two-slot pipe per direction, each on
 its own ordered transport; execution order = groups of at most 4 chunks, depth-first inside a group, so both
 directions stay live with two slots). Wire v4 (`[43]` boundary, `[44]` map FNV) only when v > 1; v = 1 stays wire v3.
+
+### Resident pair forms after the prefill
+
+`strix/deploy/resident_pair.hpp` declares how a session keeps its state once the pair prefill ends. The incumbents stay
+the default: `auto` resolves to `single` on one node and `replica` (two whole-model replicas, the C4 HTTP route) on two.
+Two forms are explicit only (`--pair-form` on the command line, `pair_form` in the server request, one parser):
+`layer-pair-serve` keeps the prefill's layer ownership through decode (one seam row forward and one token id back per
+step; every layer runs whole on its owner, so EXACT may use it) and `tp2-resident` keeps both ranks on the session and
+joins row partials per layer (FAST/TURBO only: the joins re-associate expert and head sums). Admission is shared:
+memory through the layer-pair provider (`pipeline` / `tp2` footprints), cost through the link rate against the
+one-node step, and refusal reasons are printed by both entry points. The session protocol (open with route digest,
+step, cancel from either rank, return of rank 1's state to rank 0, reopen with a new epoch) runs over the pair
+Exchange. Qwen described models bind it in `strix/qwen_resident_pair.hpp` (Qwen4: seam row 20,496 B, cut 20).
+Host tests (`strix-resident-pair-tests`) do not establish device token, logit or state equality.

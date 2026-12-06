@@ -205,8 +205,8 @@ int main() try {
             "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
         // The QSA output reaches launch_dense_f16 on this route only through the decode wave8 Q8_0 output organization
         // (no dense A8): without it the QSA family is declined, so neither receipt nor identity claims FP16 rows.
-        auto no_wave8 = full_decode(); no_wave8.qsa_output_wave8 = false;
-        const auto qf = qwen_lever::prompt_f16_families(q4, p, no_wave8);
+        auto no_qsa_wave8 = full_decode(); no_qsa_wave8.qsa_output_wave8 = false;
+        const auto qf = qwen_lever::prompt_f16_families(q4, p, no_qsa_wave8);
         expect(qf.families == (strix::kFastPrefillCapF16 & ~strix::kFastPrefillCapQsa) &&
             qf.receipt.find(" qsa_out=declined:qsa-out-wave8-not-admitted") != std::string::npos &&
             qf.receipt.find(" qsa_qkv=declined:family-site") != std::string::npos,

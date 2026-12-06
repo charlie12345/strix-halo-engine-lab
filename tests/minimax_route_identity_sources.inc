@@ -32,7 +32,7 @@
 {"include/strix/minimax_layercut.hpp", 0x62abe794529d4e5eULL},
 {"include/strix/minimax_moe.hpp", 0x4ccb4925c653b2e2ULL},
 {"include/strix/minimax_msa.hpp", 0xf20e5adbe0fff9a7ULL},
-{"include/strix/model_data/minimax_m3_1_flash.hpp", 0xfc28f188f5d166b4ULL},
+{"include/strix/model_data/minimax_m3_1_flash.hpp", 0x1ad18f520d342b56ULL},
 {"include/strix/pair/control_channel.hpp", 0x9215f3c3be81ffa5ULL},
 {"include/strix/pair/replicated_state.hpp", 0xc0b9362dde096105ULL},
 {"include/strix/pinned_host.hpp", 0xf08b4e94e80fede7ULL},

@@ -83,6 +83,21 @@ inline constexpr std::string_view STRIX_SPLIT_BLOCK = "forms.layers.window_rows"
 inline constexpr std::string_view STRIX_SPLIT_CUT = "forms.layers.cut";
 inline constexpr std::string_view STRIX_TP2_EXCHANGE_FMT = "forms.tensor.wire";
 } // namespace legacy_env
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "reduce";
+inline constexpr std::int64_t experts = 128;
+inline constexpr std::string_view join = "reduce";
+inline constexpr std::int64_t join_bytes_per_row = 24576;
+inline constexpr std::int64_t layers = 60;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 2;
+inline constexpr std::int64_t seam_bytes_per_row = 12288;
+inline constexpr std::int64_t top_k = 4;
+inline constexpr std::int64_t vocab_units = 200064;
+inline constexpr std::int64_t width = 6144;
+} // namespace partition
 } // namespace multi_device
 inline constexpr std::string_view name = "minimax-m3.1-flash";
 namespace pair {

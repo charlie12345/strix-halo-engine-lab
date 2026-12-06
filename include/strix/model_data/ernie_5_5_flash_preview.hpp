@@ -135,6 +135,23 @@ inline constexpr std::string_view scoring_func = "sigmoid";
 inline constexpr std::int64_t topk_group = 1;
 inline constexpr std::string_view topk_method = "noaux_tc";
 } // namespace moe
+namespace multi_device {
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 512;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 16384;
+inline constexpr std::int64_t layers = 43;
+inline constexpr std::int64_t mixer_units = 64;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 8192;
+inline constexpr std::int64_t top_k = 10;
+inline constexpr std::int64_t vocab_units = 201216;
+inline constexpr std::int64_t width = 4096;
+} // namespace partition
+} // namespace multi_device
 inline constexpr std::string_view name = "ernie-5.5-flash-preview";
 namespace presets {
 inline constexpr std::string_view default_ = "fast";

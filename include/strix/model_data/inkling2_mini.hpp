@@ -135,6 +135,21 @@ inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
 } // namespace replica
 } // namespace forms
+namespace partition {
+inline constexpr std::int64_t dense_units = 1;
+inline constexpr bool drafter = true;
+inline constexpr std::string_view expert_join = "slots";
+inline constexpr std::int64_t experts = 128;
+inline constexpr std::string_view join = "gather";
+inline constexpr std::int64_t join_bytes_per_row = 9216;
+inline constexpr std::int64_t layers = 24;
+inline constexpr std::int64_t mixer_units = 24;
+inline constexpr std::int64_t reduce_reference_world = 0;
+inline constexpr std::int64_t seam_bytes_per_row = 9216;
+inline constexpr std::int64_t top_k = 8;
+inline constexpr std::int64_t vocab_units = 200058;
+inline constexpr std::int64_t width = 2304;
+} // namespace partition
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;

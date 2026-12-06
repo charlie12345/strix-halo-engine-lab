@@ -111,3 +111,19 @@ state = [
 # Catalogue engines whose levers --all-on may turn on for this model (docs/optimizations.json "all_on" rows).
 [catalogue]
 engines = ["minimax", "minimax-m3.1-flash"]
+
+[multi_device.partition]
+# Weight byte counts are derived from the selected tensor table.
+layers = 60
+width = 6144
+mixer_units = 64
+dense_units = 1
+experts = 128
+top_k = 4
+vocab_units = 200064
+join_bytes_per_row = 24576
+seam_bytes_per_row = 12288
+join = "reduce"
+expert_join = "reduce"
+reduce_reference_world = 2
+drafter = true

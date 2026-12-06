@@ -72,6 +72,21 @@ __device__ __forceinline__ int q_exponent(float peak) {
     int e; (void)frexpf(peak, &e);
     return min(120, max(-120, 14 - e));
 }
+// The same value through an empty assembly statement (no instruction). Called after the key loop: values derived from
+// it are formed there, instead of being kept from the query load across the loop in vector registers the loop needs.
+// Not for use inside the loop (the statement would order the loop's schedule).
+__device__ __forceinline__ unsigned rederive_here(unsigned x) {
+    asm volatile("" : "+v"(x));
+    return x;
+}
+// A pointer every lane of the wave holds (the block's row group), read into scalar registers so it crosses the key loop
+// there rather than in vector registers. The same address.
+template <class T> __device__ __forceinline__ const T* wave_uniform_pointer(const T* p) {
+    const auto bits = reinterpret_cast<std::uintptr_t>(p);
+    const auto lo = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits))));
+    const auto hi = static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<unsigned>(bits >> 32U))));
+    return reinterpret_cast<const T*>((static_cast<std::uintptr_t>(hi) << 32U) | lo);
+}
 [[maybe_unused]] __device__ unsigned block_exclusive(unsigned v, unsigned* waves, unsigned& total) {
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U;
     unsigned x = v;
@@ -870,6 +885,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         return;
     }
 
+    const Views<Rows>& rows = *wave_uniform_pointer(&v); // the epilogue's row-group pointer
     const unsigned grp = w / 2U, fh = w % 2U; // column group, feature half
     const unsigned row = col % TR, head = kvh * per_kv + hg * HG + grp * HPW + col / TR, r = r0 + row;
     // Q of this lane's column: a power-of-two scale from the largest |q| of the 256 features (the lane pair
@@ -918,10 +934,13 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
         strix::attn_core::selected_flash_step<SelectedFlashPolicy<Int8>, Share>(qf, acc, k_lds[buf], v_lds[buf], xch[grp], col, half,
             fh, lane, m_run, l_run, SelectedFlashPolicy<Int8>{meta, bit, visible, weights, half, score_scale, scale_lds[Int8 ? buf : 0U]});
     }
+    // r and head again from col (live in the loop) and wave-uniform terms: nothing else is held across the loop.
+    const unsigned out_col = rederive_here(col);
+    const unsigned out_r = r0 + out_col % TR, out_head = kvh * per_kv + hg * HG + grp * HPW + out_col / TR;
     if (splits == 1U) {
         // One slice: combine_kernel's arithmetic for one split, in place.
-        const auto gate_in = v.query(r) + static_cast<std::uint64_t>(head) * 2U * kDim + kDim;
-        auto out = v.image(r) + static_cast<std::uint64_t>(head) * kDim;
+        const auto gate_in = rows.query(out_r) + static_cast<std::uint64_t>(out_head) * 2U * kDim + kDim;
+        auto out = rows.image(out_r) + static_cast<std::uint64_t>(out_head) * kDim;
 #pragma unroll
         for (unsigned n = 0; n < 8U; ++n)
 #pragma unroll
@@ -933,7 +952,7 @@ __device__ __forceinline__ void attend_occ_body(const Views<Rows>& v, const std:
             }
         return;
     }
-    float* partial = v.scratch[r] + (static_cast<std::uint64_t>(split) * heads + head) * kPartial;
+    float* partial = rows.scratch[out_r] + (static_cast<std::uint64_t>(split) * heads + out_head) * kPartial;
     if (fh == 0U && half == 0U) { partial[0] = m_run; partial[1] = l_run; }
 #pragma unroll
     for (unsigned n = 0; n < 8U; ++n)

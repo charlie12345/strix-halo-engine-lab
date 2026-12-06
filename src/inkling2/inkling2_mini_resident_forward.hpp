@@ -261,7 +261,7 @@ private:
             return offset >= taps.size() ? std::span<std::uint16_t>{} :
                                            taps.subspan(offset, std::min(length, taps.size() - offset));
         if (offset > taps.size() || length > taps.size() - offset)
-            throw std::invalid_argument("incomplete Mini resident tap workspace");
+            throw std::invalid_argument("Mini resident tap workspace lacks a buffer");
         return taps.subspan(offset, length);
     }
 

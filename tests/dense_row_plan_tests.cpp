@@ -117,6 +117,19 @@ constexpr bool check_hip_verify_row_batches() {
 }
 static_assert(check_hip_verify_row_batches());
 
+// SP4 head row tiles: one M64 block reads each panel once at 33..64 rows (the 200058-output head has 3126 panels),
+// M32 at 17..32 rows, M16 at <= 16 or > kWideVerifyRows rows; narrow grids fall back to the M32 / M16 geometry.
+constexpr bool check_sp4_head_row_tiles() {
+    using strix::core::sp4_head_row_tiles;
+    return sp4_head_row_tiles(16U, 3126U, 40U) == 1U && sp4_head_row_tiles(17U, 3126U, 40U) == 2U &&
+        sp4_head_row_tiles(32U, 3126U, 40U) == 2U && sp4_head_row_tiles(33U, 3126U, 40U) == 4U &&
+        sp4_head_row_tiles(64U, 3126U, 40U) == 4U && sp4_head_row_tiles(65U, 3126U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 40U, 40U) == 4U && sp4_head_row_tiles(64U, 39U, 40U) == 2U &&
+        sp4_head_row_tiles(64U, 19U, 40U) == 1U && sp4_head_row_tiles(17U, 39U, 40U) == 1U &&
+        sp4_head_row_tiles(64U, 0U, 40U) == 1U && sp4_head_row_tiles(64U, 3126U, 0U) == 1U;
+}
+static_assert(check_sp4_head_row_tiles());
+
 // Panel-major row grid (STRIX_HIP_DENSE_PANEL_MAJOR): the same cells as the incumbent column-major grid, each owned by
 // exactly one workgroup, and the row blocks of one weight panel on consecutive workgroup indices (x fastest).
 constexpr bool check_panel_major_row_grid() {

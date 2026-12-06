@@ -3,6 +3,7 @@
 #include "strix/execution_binding.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
+#include "strix/core/mtp_launchers.hpp"
 
 #include <array>
 #include <cstdint>
@@ -93,13 +94,5 @@ std::array<double, 4> router_staged_logits_selftest(std::uint32_t rows_count, bo
 std::array<double, 4> router_prefill_select_selftest(std::uint32_t flavor, std::uint32_t tiles, std::uint32_t experts,
     std::uint32_t top_k, bool normalize, std::uint32_t seed, std::uint32_t bench_reps);
 
-// Source-only native MTP entry points; qualification is separate.
-struct MtpNativeContext;
-void preflight_hip_mtp_route(const MtpNativeContext&);
-void launch_hip_mtp_route(const MtpNativeContext&,void* stream);
-// Multi-session draft batch of launch_hip_mtp_route (staged production branch): each context's routes and
-// weights equal its own launch, bit for bit; at most 8 contexts, on `stream` (ordered by the caller).
-[[nodiscard]] bool hip_mtp_route_rows_supported();
-void launch_hip_mtp_route_rows(std::span<const MtpNativeContext> contexts,void* stream);
-
+// Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

@@ -1,5 +1,5 @@
 #include "strix/hip_check.hpp"
-#include "strix/hip_qwen_dpp_reduce.hpp"
+#include "strix/hip_wave32_dpp.hpp"
 #include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include <cstdlib>
 #include <hip/hip_fp16.h>
@@ -31,7 +31,7 @@ static_assert(FlashNextMoe::slots*FlashNextMoe::inter+1U==hip_mtp_fast_moe_works
 using strix::hip_check;
 __device__ __forceinline__ float wave_sum(float v) {
 #pragma unroll
-    for(unsigned d=16;d;d>>=1U) v+=strix::qwen_dpp::xor32(v, d);
+    for(unsigned d=16;d;d>>=1U) v+=strix::hip_wave32_dpp::xor32(v, d);
     return v;
 }
 __device__ __forceinline__ std::uint16_t to_bf16(float x) {

@@ -1861,6 +1861,33 @@ template <class Rows> __device__ __forceinline__ std::uint32_t looped_tiles(cons
     if constexpr (std::is_same_v<Rows, HyperTileRows>) return rows.tiles; else return 1U;
 }
 
+// Each subgroup owns one K32 packet, either one value per lane or eight
+// adjacent values per lane in the folded inject/norm kernel.
+template <unsigned ValuesPerLane>
+__device__ __forceinline__ void store_hc_down_i8_packet(const float (&values)[ValuesPerLane],
+    std::int8_t* codes, float* scale, unsigned lane) {
+    static_assert(ValuesPerLane == 1U || ValuesPerLane == 8U);
+    constexpr unsigned lanes = 32U / ValuesPerLane;
+    float amax = 0.0F;
+    unsigned bad = 0U;
+#pragma unroll
+    for (unsigned i = 0; i < ValuesPerLane; ++i) {
+        const bool finite = __builtin_isfinite(values[i]);
+        amax = fmaxf(amax, finite ? fabsf(values[i]) : 0.0F);
+        bad |= !finite;
+    }
+#pragma unroll
+    for (unsigned distance = lanes / 2U; distance; distance /= 2U) {
+        amax = fmaxf(amax, __shfl_xor(amax, static_cast<int>(distance), 32));
+        bad |= __shfl_xor(bad, static_cast<int>(distance), 32);
+    }
+    const float delta = ::strix::core::hc::down_i8_scale(amax);
+#pragma unroll
+    for (unsigned i = 0; i < ValuesPerLane; ++i)
+        codes[i] = bad ? std::int8_t{0} : ::strix::core::hc::down_i8_code(rintf(__fdiv_rn(values[i], delta)));
+    if (lane % lanes == 0U) *scale = bad ? __uint_as_float(0x7fc00000U) : delta;
+}
+
 template <typename Storage, class Rows = HyperRows, bool Recompute = false>
 __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std::uint32_t norm_type,
     std::uint32_t hidden, float epsilon, float* recompute_inverse) {
@@ -1902,15 +1929,8 @@ __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std:
             const float value = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, offset)),
                 load_norm_weight(norm, norm_type, offset));
             normalized[offset] = value;
-            float amax = __builtin_isfinite(value) ? fabsf(value) : 0.0F;
-            unsigned bad = !__builtin_isfinite(value);
-            for (unsigned distance = 16U; distance; distance /= 2U) {
-                amax = fmaxf(amax, __shfl_xor(amax, static_cast<int>(distance), 32));
-                bad |= __shfl_xor(bad, static_cast<int>(distance), 32);
-            }
-            const float delta = ::strix::core::hc::down_i8_scale(amax);
-            row_codes[offset] = bad ? std::int8_t{0} : ::strix::core::hc::down_i8_code(rintf(__fdiv_rn(value, delta)));
-            if ((lane & 31U) == 0U) row_deltas[offset / 32U] = bad ? __uint_as_float(0x7fc00000U) : delta;
+            const float values[]{value};
+            store_hc_down_i8_packet(values, row_codes + offset, row_deltas + offset / 32U, lane);
         }
     } else {
         for (std::uint32_t feature = lane; feature < hidden; feature += kThreads)
@@ -6235,10 +6255,40 @@ bool hcw_normfree_rows(const PreparedHyperRows& prepared, const HyperTileRows& t
 
 HipPrefillPool& hcw_down_i8_pool() { static HipPrefillPool pool; return pool; }
 
-// norm_launched (STRIX_QPF2K_HC folds): the normalized rows were already written by the folded inject + norm kernel;
-// everything else (projection, output, statistics) runs as with norm.
+struct PreparedHcDownI8 {
+    ::strix::core::hc::DownPrefillPlan plan;
+    const HipHcDownBank::Entry* bank = nullptr;
+    std::int8_t* codes = nullptr;
+    float* deltas = nullptr;
+};
+
+PreparedHcDownI8 bind_hcw_down_i8(const PreparedHyperRows& prepared, const HyperWideRows& rows,
+    const HipHyperMixLauncherConfig& config, bool publishes_codes, unsigned output) {
+    PreparedHcDownI8 binding{};
+    if (!publishes_codes || !config.prefill_down_i8 || rows.recompute_inverse || qpf2k_hc_check() ||
+        strix::envcfg::flag("STRIX_HCW_NORMFREE_CHECK", false) || strix::envcfg::flag("STRIX_HC_WIDE_CHECK", false))
+        return binding;
+    const auto& p = prepared.first;
+    const auto& tensors = config.prefill_down_i8->tensors;
+    const auto entry = std::find_if(tensors.begin(), tensors.end(), [&](const auto& candidate) {
+        return candidate.source == p.down_runtime->address && candidate.generation == p.down_runtime->allocation_generation;
+    });
+    if (entry == tensors.end()) return binding;
+    const bool output_wmma = output == 2U || (output == 1U && qpf2k_hc_out16());
+    binding.plan = ::strix::core::hc::select_down_prefill(rows.count, config.fast_prefill_wmma, true, true, output_wmma);
+    if (!binding.plan) return binding;
+    binding.bank = &*entry;
+    const auto code_bytes = std::uint64_t{rows.count} * config.hidden_size * config.hc_count;
+    binding.codes = static_cast<std::int8_t*>(hcw_down_i8_pool().get(code_bytes + code_bytes / 32U * sizeof(float),
+        "HC down A8 input"));
+    binding.deltas = reinterpret_cast<float*>(binding.codes + code_bytes);
+    return binding;
+}
+
+// The folded producer supplies its prepared INT8 binding alongside the normalized rows.
 void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRows& tile_rows, const HyperWideRows& wide,
-    const HipHyperMixLauncherConfig& config, std::uint32_t tiles, bool norm, bool allow_normfree = true, bool norm_launched = false) {
+    const HipHyperMixLauncherConfig& config, std::uint32_t tiles, bool norm, bool allow_normfree = true, bool norm_launched = false,
+    PreparedHcDownI8 folded_i8 = {}) {
     const auto& p = prepared.first;
     // FP32 injection weights (hc_prompt_wmma_rows admits a Q8_0 injection on a prompt-only WMMA geometry only).
     const auto* inject = p.inject_runtime ? hcw_injection_f32(reinterpret_cast<const void*>(p.inject_runtime->address),
@@ -6256,29 +6306,8 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     static const bool normfree_env = strix::envcfg::flag("STRIX_HCW_NORMFREE", false);
     const bool normfree = norm && !norm_launched && !norm16 && normfree_env && allow_normfree && hcw_normfree_rows(prepared, tile_rows, wide, config, rows);
     if (norm_launched && norm16) throw std::logic_error("qpf2k HC fold with STRIX_HCW_NORM16");
-    const HipHcDownBank::Entry* bank = nullptr;
-    if (config.prefill_down_i8) {
-        const auto& tensors = config.prefill_down_i8->tensors;
-        const auto entry = std::find_if(tensors.begin(), tensors.end(), [&](const auto& candidate) {
-            return candidate.source == p.down_runtime->address && candidate.generation == p.down_runtime->allocation_generation;
-        });
-        if (entry != tensors.end()) bank = &*entry;
-    }
     const unsigned output = config.fast_prefill_wmma ? fast_output_kernel() : wide_output_kernel();
-    const bool output_wmma = bank && (output == 2U || (output == 1U && qpf2k_hc_out16()));
-    const auto down_i8 = ::strix::core::hc::select_down_prefill(wide.count, config.fast_prefill_wmma,
-        bank != nullptr, bank && norm && !norm_launched && !norm16 && !normfree && !rows.recompute_inverse &&
-            !qpf2k_hc_check() && !strix::envcfg::flag("STRIX_HCW_NORMFREE_CHECK", false) &&
-            !strix::envcfg::flag("STRIX_HC_WIDE_CHECK", false), output_wmma);
-    std::int8_t* codes = nullptr;
-    float* deltas = nullptr;
-    if (down_i8) {
-        const auto width = std::uint64_t{config.hidden_size} * config.hc_count;
-        const auto code_bytes = wide.count * width;
-        codes = static_cast<std::int8_t*>(hcw_down_i8_pool().get(code_bytes + code_bytes / 32U * sizeof(float),
-            "HC down A8 input"));
-        deltas = reinterpret_cast<float*>(codes + code_bytes);
-    }
+    const auto down = norm_launched ? folded_i8 : bind_hcw_down_i8(prepared, rows, config, norm && !norm16 && !normfree, output);
     const auto invoke = [&]<typename Storage>() {
         if (norm_launched) {
         } else if (normfree) {
@@ -6291,8 +6320,8 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
                 dim3(kThreads), 0, hip_execution_stream(), tile_rows, reinterpret_cast<const void*>(p.norm_runtime->address),
                 p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, hcw_normalized16_scratch(wide.count));
             check_hip(hipGetLastError(), "prefill HC wide rows FP16 normalization launch");
-        } else if (down_i8) {
-            const HyperTileI8Rows operands{tile_rows, codes, deltas};
+        } else if (down.plan) {
+            const HyperTileI8Rows operands{tile_rows, down.codes, down.deltas};
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperTileI8Rows>),
                 dim3(config.hc_count, kWindowRows, tiles), dim3(kThreads), 0, hip_execution_stream(), operands,
                 reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
@@ -6315,7 +6344,7 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     // Fast prefill profile: the FP16 WMMA kernels (2, 2).
     launch_wide_hyper_kernels(rows, reinterpret_cast<const void*>(p.down_runtime->address), inject,
         reinterpret_cast<const void*>(p.up_runtime->address), config, config.fast_prefill_wmma ? 2U : wide_projection_kernel(),
-        output, hip_execution_stream(), UINT32_MAX, false, UINT32_MAX, nullptr, down_i8, bank, codes, deltas);
+        output, hip_execution_stream(), UINT32_MAX, false, UINT32_MAX, nullptr, down.plan, down.bank, down.codes, down.deltas);
     if (norm && config.arithmetic_stats) {
         config.arithmetic_stats->materialized_norm_submissions.fetch_add(tiles, std::memory_order_relaxed);
         config.arithmetic_stats->splitk_f32_submissions.fetch_add(tiles, std::memory_order_relaxed);
@@ -6663,10 +6692,13 @@ bool hyper_mix_known_prefill_rows_launch_folded(std::span<const ExecutionDispatc
     static_cast<HyperRows&>(tile_rows) = prepared.rows;
     tile_rows.tiles = 1U;
     const auto stream = hip_execution_stream();
+    const auto folded_i8 = bind_hcw_down_i8(prepared, wide, config, true, fast_output_kernel());
+    a.down_codes = folded_i8.codes;
+    a.down_deltas = folded_i8.deltas;
     const auto run = [&] {
         qpf2k_launch_inject_norm(a, combine, config, stream);
         check_hip(hipGetLastError(), "qpf2k HC folded inject + norm launch");
-        launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true);
+        launch_wide_hyper_rows(prepared, tile_rows, wide, config, tiles, true, true, true, folded_i8);
     };
     if (!qpf2k_hc_check()) {
         run();

@@ -4533,11 +4533,15 @@ inline OptimizationProfileResolution resolve_capability_profile(
         options.capability_prompt_f16_receipt.clear();
         const bool q8_bf16 = !prefill_master_off && options.capability_prompt_q8_bf16_request &&
             qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
-        if (!prefill_master_off && options.prompt_rows_admitted &&
-            (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16)) {
+        const bool all_f16 = qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16;
+        const bool hc_f16 = (options.capability_prompt_hc_down_i8_request || options.capability_prompt_hc_inject_norm_request) &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier);
+        if (!prefill_master_off && options.prompt_rows_admitted && (all_f16 || hc_f16)) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
-            options.capability_prompt_f16 = f16.families;
-            options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+            options.capability_prompt_f16 = all_f16 ? f16.families : (f16.families & strix::kFastPrefillCapHc);
+            if (all_f16) options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
+            else options.capability_prompt_f16_receipt = (options.capability_prompt_f16 != 0U)
+                ? "prompt_f16=hc-only" : "prompt_f16=declined-hc-family";
         } else if (options.capability_prompt_f16_request == false) {
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
         } else if (options.capability_prompt_f16_request == true) {
@@ -4552,9 +4556,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
             options.capability_prompt_f16_receipt += "q8_operand=declined";
         }
         if (options.capability_prompt_hc_down_i8_request) {
-            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) &&
-                !options.prefill_exact_fp16 &&
-                !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            const bool admitted = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) != 0U;
             if (admitted) options.capability_prompt_f16 |= strix::kFastPrefillCapHcDownI8;
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += admitted ? "hc_down=hc-down-q8-a8-k32-v1:launcher-gated" :
@@ -4566,6 +4568,8 @@ inline OptimizationProfileResolution resolve_capability_profile(
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += enabled ? "hc_inject_norm=launcher-gated:hc-inject-norm-v1" :
                 prefill_master_off ? "hc_inject_norm=declined:master-off" : "hc_inject_norm=declined:requires-capability-hc";
+            if (enabled && (options.capability_prompt_f16 & strix::kFastPrefillCapHcDownI8))
+                options.capability_prompt_f16_receipt += " hc_fold_down=launcher-gated:hc-fold-a8-k32-v2";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

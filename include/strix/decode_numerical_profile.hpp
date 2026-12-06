@@ -257,6 +257,13 @@ inline constexpr std::uint64_t numerical_profile_pair_identity(NumericalProfileP
             hash ^= (std::uint64_t{0x3132334b38414348ULL} /* HCA8K321 */ >> (8U * i)) & 0xffU;
             hash *= 0x100000001b3ULL;
         }
+    // Older builds dropped INT8 when the paired inject/norm producer was active.
+    constexpr auto folded_i8 = kFastPrefillCapHcInjectNorm | kFastPrefillCapHcDownI8;
+    if ((pair.fast_components & folded_i8) == folded_i8)
+        for (unsigned i = 0; i < 8; ++i) {
+            hash ^= (std::uint64_t{0x3230304e38494348ULL} /* HCI8N002 */ >> (8U * i)) & 0xffU;
+            hash *= 0x100000001b3ULL;
+        }
     return hash;
 }
 } // namespace strix

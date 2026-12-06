@@ -337,6 +337,39 @@ void glm() {
         gate("glm", values(sp::from_lines(rd::print(cli))), values(sp::from_lines(rd::print(server))), allowed);
         gate("glm+profile-receipt", {{"profile", cli.product->json()}}, {{"profile", server.product->json()}}, {});
     }
+    const rd::EnvGet hc_wmma = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_GLM_PF_HC_WMMA" ? "1" : nullptr;
+    };
+    const rd::EnvGet hc_wmma_off = [](const char* key) -> const char* {
+        return std::string_view(key) == "STRIX_GLM_PF_HC_WMMA" ? "0" : nullptr;
+    };
+    for (const char* profile : {"fast", "turbo"}) {
+        const std::vector<std::string> args{"--profile", profile, "--prefill", "gemv"};
+        auto cli_args = args;
+        cli_args.insert(cli_args.end(), {"--decode", "64"});
+        const auto cli = rd::resolve(rd::scan(cli_args), hc_wmma);
+        const auto server = rd::resolve_serve(args, true, hc_wmma);
+        check(cli.prefill_hc_wmma && server.prefill_hc_wmma &&
+                  rd::print(cli).find(rd::kHcWmmaIdentity) != std::string::npos,
+              "GLM resolves and reports the explicit mHC projection on both entry points");
+        gate("glm+hc-wmma", values(sp::from_lines(rd::print(cli))), values(sp::from_lines(rd::print(server))), allowed);
+        const auto off = rd::resolve(rd::scan(cli_args), hc_wmma_off);
+        const auto unset = rd::resolve(rd::scan(cli_args), none);
+        check(!off.prefill_hc_wmma && !unset.prefill_hc_wmma && rd::print(off) == rd::print(unset),
+              "GLM explicit mHC off restores incumbent identity");
+        check(!rd::measured_prefill_switches(cli, hc_wmma),
+              "GLM mHC opt-in does not inherit the qualified prefill composition");
+    }
+    for (const auto& args : {std::vector<std::string>{"--profile", "exact", "--prefill", "gemv"},
+                             std::vector<std::string>{"--profile", "quality", "--prefill", "gemv"},
+                             std::vector<std::string>{"--prefill", "gemv"},
+                             std::vector<std::string>{"--profile", "fast", "--prefill", "ref"},
+                             std::vector<std::string>{"--profile", "turbo", "--prefill", "gemv", "--baseline"}}) {
+        bool refused = false;
+        try { (void)rd::resolve(rd::scan(args), hc_wmma); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "GLM mHC WMMA declines incompatible identities");
+    }
     // The measured pair executions and each unmatched axis use the same product resolver: the TURBO literal rows
     // (8,108 / 31,258 tokens, capacity 36,864, 64 generated) and the FAST band rows (1,024..2,048 and 2,049..8,192 tokens, any capacity,
     // bound to the run's own execution). TURBO nests FAST inside the band. EXACT never selects the bundle.

@@ -1510,8 +1510,26 @@ static int run_decode_entry(
                                                    : "undeclared (" + pack.reason + ")") << "\n";
     } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
                pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (UD+5): the same receipt line, so a run on lossy bits is always labelled.
+        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
+    }
+    if (!options.turbo_profile_model.empty()) {
+        // The turbo preset's model file (models/<model>.toml [presets.turbo.hip] model_file / model_pack): the file
+        // that is loaded must hold the declared pack, by the shared admission (types), never by a file hash.
+        if (options.turbo_profile_model_pack.empty())
+            throw std::invalid_argument("--turbo-profile-model requires --turbo-profile-model-pack");
+        const bool applied = options.turbo_profile_model_note.empty();
+        std::cerr << "turbo profile model: " << options.turbo_profile_model << " pack "
+                  << options.turbo_profile_model_pack << " "
+                  << (applied ? "loaded " + options.model_path
+                              : options.turbo_profile_model_note + " (given model kept)") << "\n";
+        if (applied) {
+            const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
+            if (pack.pack == nullptr || pack.pack->id != options.turbo_profile_model_pack)
+                throw std::invalid_argument("turbo profile model " + options.model_path + " is not pack " +
+                                            options.turbo_profile_model_pack + " (" +
+                                            (pack.pack ? std::string(pack.pack->id) : pack.reason) + ")");
+        }
     }
     strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;

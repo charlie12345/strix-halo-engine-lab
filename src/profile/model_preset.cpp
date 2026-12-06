@@ -105,6 +105,7 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     std::string kv = "resolver";
     std::string weights_pack;  // a calibrated pack resident beside the model (TURBO only)
     std::string weights_groups, weights_keep_layers;  // the qualified selection inside that pack
+    std::string model_file, model_pack;  // a whole TURBO model file beside the model and its declared pack id
     std::string loop;          // presets.quality.loop: the depth cell of the quality profile
     if (requested == Name::quality && (!presets || !description.find(path)))
         throw std::invalid_argument("the model declares no quality profile (" + path + ")");
@@ -121,6 +122,8 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
                 else if (key == "weights_groups") weights_groups = setting(item, std::string(field) + ".weights_groups");
                 else if (key == "weights_keep_layers")
                     weights_keep_layers = setting(item, std::string(field) + ".weights_keep_layers");
+                else if (key == "model_file") model_file = setting(item, std::string(field) + ".model_file");
+                else if (key == "model_pack") model_pack = setting(item, std::string(field) + ".model_pack");
                 else if (key == "loop" && requested == Name::quality) loop = setting(item, std::string(field) + ".loop");
                 else if (base && (key == "hip" || key == "cuda")) (void)table(item, key);
                 else throw std::invalid_argument("unknown preset field: " + std::string(field) + "." + key);
@@ -142,6 +145,12 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
         throw std::invalid_argument(path + ".kv must be resolver, native or fp8");
     if (!weights_pack.empty() && (requested != Name::turbo || weights_pack.find_first_of("/\\") != std::string::npos))
         throw std::invalid_argument(path + ".weights_pack is a file name beside the model, in the turbo preset only");
+    if (!model_file.empty() && (requested != Name::turbo || model_file.find_first_of("/\\") != std::string::npos))
+        throw std::invalid_argument(path + ".model_file is a file name beside the model, in the turbo preset only");
+    if (model_file.empty() != model_pack.empty())
+        throw std::invalid_argument(path + ".model_file and .model_pack go together");
+    if (!model_file.empty() && !weights_pack.empty())
+        throw std::invalid_argument(path + ".model_file and .weights_pack are exclusive");
     for (const auto& [name, value] : {std::pair<std::string_view, const std::string&>{"weights_groups", weights_groups},
                                       {"weights_keep_layers", weights_keep_layers}}) {
         if (value.empty()) continue;
@@ -172,10 +181,12 @@ ModelPreset resolve_model_preset(const model_description::ModelDescription& desc
     config.set("multi_device", decision.json(policy, query));
     if (!weights_pack.empty()) config.set("weights_pack", weights_pack);
     if (!weights_groups.empty()) config.set("weights_groups", weights_groups);
+    if (!model_file.empty()) config.set("model_file", Json::Object{{"file", model_file}, {"pack", model_pack}});
     if (!weights_keep_layers.empty()) config.set("weights_keep_layers", weights_keep_layers);
     if (requested == Name::quality) config.set("loop", loop.empty() ? "auto" : loop);
     return {requested, column, std::move(kv), std::move(config), std::move(decision), std::move(weights_pack),
-            std::move(loop), std::move(weights_groups), std::move(weights_keep_layers)};
+            std::move(loop), std::move(weights_groups), std::move(weights_keep_layers), std::move(model_file),
+            std::move(model_pack)};
 }
 
 ModelPreset resolve_replica_router(const model_description::ModelDescription& description, std::optional<Name> tier,
@@ -258,6 +269,14 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
             args.emplace_back(option);
             args.push_back(value);
         }
+    }
+    // The preset's TURBO model file is a default in the same way: an explicit weight request keeps the given model.
+    if (requested == Name::turbo && !model_file.empty() && !has(turbo::kWeightsOption) && !has(turbo::kBitsOption) &&
+        !has(turbo::kPackOption) && !has(turbo::kProfileModelOption) && !has(turbo::kProfileModelPackOption)) {
+        args.emplace_back(turbo::kProfileModelOption);
+        args.push_back(model_file);
+        args.emplace_back(turbo::kProfileModelPackOption);
+        args.push_back(model_pack);
     }
 }
 

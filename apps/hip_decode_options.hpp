@@ -502,6 +502,9 @@ struct Options {
     std::vector<std::uint32_t> logprob_token_ids;
     bool teacher_forced_score = false;
     std::string teacher_logits_path;
+    // The turbo preset's model file (--turbo-profile-model, strix/turbo.hpp): applied to model_path at parse time; the
+    // pack id the file's admission must return (--turbo-profile-model-pack), and the note when the file was absent.
+    std::string turbo_profile_model, turbo_profile_model_pack, turbo_profile_model_note;
     // --teacher-logits-rows PATH: ascending row positions (whitespace-separated decimals) the teacher
     // logits file keeps (TMLLOG02); every row is still scored. Quality kits: spread prompt positions.
     std::vector<std::uint64_t> teacher_logits_rows;
@@ -2822,6 +2825,22 @@ inline Options parse_options(
             if (value.empty() || value.starts_with("--")) throw std::invalid_argument("dense trellis pack requires a nonempty path");
             options.dense_trellis_pack_path = value;
             options.product_profile_inputs.cli.emplace_back("dense_trellis_pack", "selected");
+            continue;
+        }
+        if (const auto key = argument.substr(0, equals);
+            key == strix::profile::turbo::kProfileModelOption || key == strix::profile::turbo::kProfileModelPackOption) {
+            const bool file = key == strix::profile::turbo::kProfileModelOption;
+            auto& slot = file ? options.turbo_profile_model : options.turbo_profile_model_pack;
+            if (!slot.empty()) throw std::invalid_argument("duplicate " + std::string(key) + " option");
+            const auto value = equals == std::string_view::npos ?
+                (index + 1 < argc ? std::string_view(argv[++index]) : std::string_view{}) : argument.substr(equals + 1U);
+            if (value.empty() || value.starts_with("--")) throw std::invalid_argument(std::string(key) + " requires a value");
+            slot = value;
+            if (file) {  // every later use of model_path (sidecars, drafter discovery, hashes) sees the preset's file
+                const auto resolved = strix::profile::turbo::resolve_profile_model(options.model_path, value);
+                options.model_path = resolved.path;
+                options.turbo_profile_model_note = resolved.note;
+            }
             continue;
         }
         if (argument == "--teacher-logits-file" || argument.starts_with("--teacher-logits-file=")) {

@@ -114,6 +114,36 @@ template <class Time0, class Time1>
     return e / mass;  // mass == 1 up to rounding
 }
 
+// Upper bound of E[max over ranks of time(r, X_r)] for more than two ranks: X_r ~ hypergeometric(experts, owned[r], draws)
+// are the marginals of the route's multivariate count. With m = max_r E[time(r, X_r)], max_r t_r <= m + sum_r (t_r - m)^+
+// holds for every outcome, so the bound needs only the marginals. It never prices the barrier below its expectation
+// (unknown is not free); two ranks keep the exact expected_max2.
+template <class Time>
+[[nodiscard]] double expected_max_bound(std::uint32_t experts, std::span<const std::uint32_t> owned, std::uint32_t draws,
+                                        Time time) {
+    if (owned.empty()) throw std::invalid_argument("expert residency: no rank");
+    std::vector<std::vector<std::pair<double, double>>> dist(owned.size());  // (probability, time) per rank
+    double m = 0.0;
+    for (std::size_t r = 0; r < owned.size(); ++r) {
+        double mean = 0.0, mass = 0.0;
+        for (std::uint32_t x = 0; x <= draws; ++x) {
+            const double p = hypergeometric_pmf(experts, owned[r], draws, x);
+            if (p == 0.0) continue;
+            const double t = static_cast<double>(time(static_cast<std::uint32_t>(r), x));
+            dist[r].emplace_back(p, t);
+            mass += p;
+            mean += p * t;
+        }
+        if (!(mass > 0.0)) throw std::invalid_argument("expert residency: empty slot count distribution");
+        for (auto& e : dist[r]) e.first /= mass;
+        m = std::max(m, mean / mass);
+    }
+    double excess = 0.0;
+    for (const auto& d : dist)
+        for (const auto& [p, t] : d) excess += p * std::max(0.0, t - m);
+    return m + excess;
+}
+
 // Hot replicas: ids of one bank that every rank keeps in addition to their owner (the most routed experts, per layer).
 // A slot of a replicated expert may run on any rank. assign_slots_dual gives it to the lighter rank of the step, so the
 // barrier after the slot phase tends to ceil(distinct / ranks) instead of the route's random owner count. Bits are

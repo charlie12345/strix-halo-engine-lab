@@ -9599,6 +9599,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-pair-planner-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-pair-planner-tests)
     add_test(NAME strix-pair-planner-tests COMMAND strix-pair-planner-tests)
+    # Partition of one declared model over 2 .. N ranks per phase and regime (strix/pair/partition.hpp).
+    add_executable(strix-pair-partition-tests tests/pair_partition_tests.cpp)
+    target_include_directories(strix-pair-partition-tests PRIVATE include)
+    target_compile_features(strix-pair-partition-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-pair-partition-tests)
+    add_test(NAME strix-pair-partition-tests COMMAND strix-pair-partition-tests)
     # Interleaved virtual stages of the layer pipeline (StageMap on two ranks): prefill + decode bitwise == one rank.
     add_executable(strix-pair-layer-stages-tests tests/pair_layer_stages_tests.cpp)
     target_include_directories(strix-pair-layer-stages-tests PRIVATE include)

@@ -1,10 +1,12 @@
 // Standalone production pooled-scorer storage gate and bandwidth timing fixture.
 // Powers of two, boundary counts and seeded random counts span 1..262144 blocks.
+#include "strix/attn/rounded_stage_image.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "../src/attn_core/index_score_decode_hip.hpp"
 #include "../src/core/hip_tile_resources.hpp"  // strix::core::hip_tile_resources (hip_qsa_pooled_score.inc)
 #include "strix/env_flags.hpp"                 // strix::envcfg::flag (hip_qsa_pooled_score.inc)
+#include "strix/qsa_shape.hpp"                 // strix::qsa_shape (hip_qsa_pooled_score.inc)
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <array>
@@ -35,6 +37,7 @@ template <SmallWeightKind Kind> __device__ float load_small_weight(const void* w
 }
 #include "../src/hip_qsa_prefill_stages.inc"
 #include "../src/hip_qsa_scatter.inc"
+namespace qsa_shape = strix::qsa_shape;
 #include "../src/hip_qsa_pooled_score.inc"
 // qsa_flash::row_maxima_kernel (src/hip_qsa_prefill_flash.inc), the separate launch the fused decode scorer replaces.
 __global__ __launch_bounds__(256) void row_maxima_reference(const float* scores, std::uint32_t blocks, float* maxima) {

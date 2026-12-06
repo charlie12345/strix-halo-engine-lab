@@ -248,9 +248,33 @@ int main() {
             if (t.name == "per_layer_token_embd.weight") t.ggml_type = q5_1;
         }
         const auto turbo = strix::qwen_packs::admit_qwen4_pack(udp.info);
-        check(turbo.pack && turbo.pack->id == strix::qwen_packs::qwen4_turbo_pack_id &&
+        check(turbo.pack && turbo.pack->id == strix::qwen_packs::qwen4_udplus_pack_id &&
                   turbo.pack->arithmetic == "turbo:qwen4-udplus-native-v1" && strix::qwen_packs::turbo_class(*turbo.pack),
-              "UD+5 inventory admitted as the Qwen4 TURBO-class pack");
+              "UD+5 inventory (Q4_K gate/up in block 0) keeps the UD+5 TURBO-class pack");
+        // G5: UD+5 with every routed gate/up at Q5_K -> its own pack id, the Qwen4 TURBO pack.
+        auto g5 = udp;
+        for (auto& t : g5.info.tensors)
+            if (t.name.find("_gate_exps") != std::string::npos || t.name.find("_up_exps") != std::string::npos)
+                t.ggml_type = q5_k;
+        const auto g5_pack = strix::qwen_packs::admit_qwen4_pack(g5.info);
+        check(g5_pack.pack && g5_pack.pack->id == strix::qwen_packs::qwen4_g5_pack_id &&
+                  strix::qwen_packs::qwen4_turbo_pack_id == strix::qwen_packs::qwen4_g5_pack_id &&
+                  g5_pack.pack->arithmetic == "turbo:qwen4-udplus-native-v1" && strix::qwen_packs::turbo_class(*g5_pack.pack),
+              "G5 inventory (Q5_K gate/up everywhere) admitted as the Qwen4 TURBO pack");
+        auto g5_one_q4 = g5;  // a single Q4_K gate/up block is UD+5, never G5
+        for (auto& t : g5_one_q4.info.tensors)
+            if (t.name == "blk.0.ffn_gate_exps.weight" || t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q4_k;
+        const auto back = strix::qwen_packs::admit_qwen4_pack(g5_one_q4.info);
+        check(back.pack && back.pack->id == strix::qwen_packs::qwen4_udplus_pack_id, "one Q4_K gate/up block: UD+5");
+        auto g5_split = g5;  // gate Q5_K with up Q4_K in one block: the pair rule refuses both 4-bit TURBO packs
+        for (auto& t : g5_split.info.tensors)
+            if (t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q4_k;
+        check(!strix::qwen_packs::admit_qwen4_pack(g5_split.info).pack, "gate/up of one block must share a type");
+        auto g5_ud_head = g5;  // G5 experts with the UD IQ4_NL embedding: neither G5 nor UD (UD gate rule allows Q5_K)
+        for (auto& t : g5_ud_head.info.tensors)
+            if (t.name == "token_embd.weight") t.ggml_type = iq4_nl;
+        const auto mixed = strix::qwen_packs::admit_qwen4_pack(g5_ud_head.info);
+        check(!mixed.pack || mixed.pack->id != strix::qwen_packs::qwen4_g5_pack_id, "G5 requires the Q8_0 embedding");
         check(!strix::qwen_packs::admit_qwen4_ud(udp.info).pack, "UD+5 is not the UD pack (Q8_0 embedding/head)");
         auto exact = udp;  // our Q8_0 EXACT pack: Q8_0 routed experts -> neither explicit pack
         for (auto& t : exact.info.tensors)

@@ -1,5 +1,6 @@
 #pragma once
 #include "qwen_yarn_memory.hpp"
+#include "strix/env_flags.hpp"
 #include "strix/mtp_bundle_defaults.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/hip_mtp_draft_head.hpp"
@@ -271,7 +272,16 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
         // copy); a target without a profiled context head keeps the full Q8 head.
         if (!profile.target.context_draft_vocab && in.vocabulary_dir.empty() &&
             ((key=="--mtp-draft-context-vocab" && prefix_vocabulary.empty()) || key=="--mtp-draft-q4")) continue;
-        if (const auto depth = profile.target.default_draft_depth) {
+        // STRIX_MTP_PROFILE_DRAFT_DEPTH=1..7 replaces the target's default draft depth, =adaptive keeps the production
+        // depth and 2/4/8-row window set (measurement of the window cost per depth; unset keeps the profile value).
+        const char* depth_env = strix::envcfg::lookup_unrecorded("STRIX_MTP_PROFILE_DRAFT_DEPTH");
+        const bool adaptive = depth_env && std::string_view(depth_env) == "adaptive";
+        const auto depth_override = [&] {
+            const int n = depth_env && !adaptive ? std::atoi(depth_env) : 0;
+            return n >= 1 && n <= 7 ? static_cast<std::uint32_t>(n) : 0U;
+        }();
+        if (const auto depth = profile.target.default_draft_depth && !adaptive ? (depth_override ? depth_override :
+                profile.target.default_draft_depth) : 0U) {
             // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
             const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
             if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}

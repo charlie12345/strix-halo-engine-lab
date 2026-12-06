@@ -394,6 +394,17 @@ TokenDraft TokenSampler::draft(std::span<const float> logits,std::span<const std
     return out;
 }
 
+TokenDraft TokenSampler::draft_point(std::uint32_t token,std::uint64_t position) {
+    constexpr double mass=1.0;
+    TokenDraft out;
+    out.position=position;
+    out.token=token;
+    out.distribution=make_token_distribution_from_probabilities(
+        std::span<const std::uint32_t>(&token,1),std::span<const double>(&mass,1));
+    ++stats_.drafts;
+    return out;
+}
+
 TokenDecision TokenSampler::decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) {
     const auto out=decide_uncounted(logits,position,draft);
     count(out);

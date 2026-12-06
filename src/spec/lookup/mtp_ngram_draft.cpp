@@ -130,13 +130,13 @@ std::vector<std::uint32_t> MtpNgramDraft::lookup(std::span<const std::uint32_t> 
 }
 
 std::vector<std::uint32_t> MtpNgramDraft::begin_cycle(std::uint32_t pending, std::span<const std::uint32_t> drafts,
-    std::size_t confident, std::size_t room, std::vector<double>& acceptance_out) {
+    std::size_t confident, std::size_t room, std::vector<double>& acceptance_out, bool lookup_first) {
     acceptance_out.clear();
     if (!started_) { push(pending); started_ = true; }
     shadow_ = {};
     confident = std::min(confident, drafts.size());
     // Only a chain that stopped before the window could be filled gets an extension.
-    if (!confident || confident >= room) return {};
+    if ((!lookup_first && !confident) || confident >= room) return {};
     std::uint32_t suffix = 0, support = 0;
     const auto prefix = drafts.first(confident);
     const auto length = std::min<std::size_t>(config_.max_rows, room - confident);

@@ -129,6 +129,13 @@ std::vector<std::uint32_t> MtpContextDraft::begin_cycle(std::uint32_t pending, s
     return {proposal.begin(), proposal.end()};
 }
 
+std::vector<std::uint32_t> MtpContextDraft::begin_lookup_first(std::uint32_t pending, std::size_t room,
+    std::vector<double>& acceptance) {
+    auto copy = begin_cycle(pending, {}, 0, room, acceptance);
+    if (room && copy.size() == room) ++stats_.copy_first_cycles;
+    return copy;
+}
+
 std::span<const std::uint32_t> MtpContextDraft::begin_cycle_view(std::uint32_t pending,
     std::span<const std::uint32_t> drafts, std::size_t confident, std::size_t room,
     std::vector<double>& acceptance_out, double min_probability, double kept_expected) {

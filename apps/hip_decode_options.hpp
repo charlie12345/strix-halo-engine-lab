@@ -48,6 +48,7 @@
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
@@ -176,6 +177,8 @@ struct MtpCliOptions {
     // draft early-stop probability (negative = unset: 0.5 with a row set, else 0).
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
+    std::optional<double> confidence_cut;
+    spec::MtpConfidenceDepth confidence_depth;
     spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
@@ -198,6 +201,7 @@ struct MtpCliOptions {
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
+    bool ngram_lookup_first=false;
     // =wide: the extension as =on for every ordinary cycle, plus the copy context drafter only observing and proposing
     // --mtp-copy-wide-rows cycles (no ordinary cycle changes). The served default (copy_wide_default) sets the same
     // observing drafter without forcing the extension.
@@ -280,12 +284,15 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     draft.context_capacity = context;
     draft.full = false;
 }
-// The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
-// greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
-// it off in auto under the survival controller (the extension works with the D-022 controller only).
+inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
+    return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
+        m.sampler_options.acceptance == SampledAcceptance::rejection);
+}
+// Automatic lookup remains greedy. Sampled lookup is an explicit choice on a prefix-window route.
 inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
-    return m.draft_chain && m.window_rows && m.window_prefix && !m.sample_options && !m.metadata_only &&
-        m.cohort.empty() && m.golden_dump.empty();
+    return m.draft_chain && m.window_rows && m.window_prefix &&
+        (!m.sample_options || (m.ngram_draft && mtp_history_sampling_admissible(m))) &&
+        !m.metadata_only && m.cohort.empty() && m.golden_dump.empty();
 }
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
@@ -469,6 +476,7 @@ struct Options {
     std::optional<std::uint64_t> model_retained_budget, model_setup_peak_budget;
     std::uint64_t coalesce_gap_bytes = 4096;
     bool planned_ple_io = false;
+    bool ple_paged = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
     bool fused_staged_hyper_mix = false;
@@ -498,6 +506,7 @@ struct Options {
     bool virtual_q8_gdn_output = false;
     std::uint64_t ple_max_rows_per_io = 4;
     std::uint64_t ple_max_inflight_ios = 4;
+    unsigned ple_paged_inflight_ios = 0; // zero keeps the paged reader pool's automatic limit
     std::string reference_path;
     double max_logit_abs_error = 1e-3;
     std::uint64_t generate_tokens = 0;
@@ -930,7 +939,14 @@ inline void validate_serving_prefix_cache_limits(const Options& options) {
 // (route_owned_beyond_mtp stays false). Every other --mtp* option of the parser (golden dump, metadata only,
 // sampling, n-gram modes, copy-wide rows, calibration rows, cohorts, draft profile/exact, bundle, prefill gate,
 // adaptive/k/spec) owns a route of its own.
+inline bool mtp_native_history_option(std::string_view argument,const char* acceptance) noexcept {
+    if (argument=="--mtp-ngram-draft=first") return true;
+    if (!acceptance || std::string_view(acceptance)!="rejection") return false;
+    return argument=="--mtp-ngram-draft" || argument=="--mtp-ngram-draft=on" ||
+        argument=="--mtp-ngram-draft=ctx" || argument=="--mtp-ngram-draft=copy";
+}
 inline bool mtp_window_organization_option(std::string_view argument) {
+    if (mtp_native_history_option(argument,envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT"))) return true;
     const auto key = argument.substr(0, argument.find('='));
     for (const std::string_view option : {
         // 3. MTP sidecar, provenance and budgets.
@@ -948,7 +964,7 @@ inline bool mtp_window_organization_option(std::string_view argument) {
         "--mtp-window-arena-bytes", "--mtp-window-capture-bytes", "--mtp-window-checkpoint-bytes", "--mtp-window-total-bytes",
         "--mtp-window-history-intervals", "--mtp-window-expert-union", "--mtp-window-expert-union-bytes",
         "--mtp-window-prefix", "--mtp-window-hyper-mix", "--mtp-window-qsa-rows",
-        "--mtp-draft-chain", "--mtp-spec-min-p", "--mtp-draft-q4", "--mtp-draft-vocab", "--mtp-draft-context-vocab"})
+        "--mtp-draft-chain", "--mtp-spec-min-p", "--mtp-confidence-cut", "--mtp-draft-q4", "--mtp-draft-vocab", "--mtp-draft-context-vocab"})
         if (key == option) return true;
     for (const std::string_view option : {
         "--q51-slot-parallel-down", "--batched-moe-activation", "--q4k-a8g32-gate-up", "--grouped-exact-q51-down",
@@ -2028,8 +2044,16 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
     if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
-    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || m.sample_options || m.metadata_only || !m.cohort.empty()))
-        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy selection and one request");
+    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
+       m.metadata_only || !m.cohort.empty()))
+        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
+    if((m.ngram_lookup_first || m.confidence_cut) &&
+       (!m.draft_chain || !m.window_prefix || m.metadata_only || !mtp_history_sampling_admissible(m) ||
+        (m.confidence_cut && m.sample_options) || !m.golden_dump.empty() ||
+        o.session_mtp_fixed || o.baseline || o.rotary.mode()!=RotaryMode::native))
+        throw std::invalid_argument("MTP lookup-first requires native MTP prefix windows; confidence depth also requires greedy selection");
+    if(m.confidence_cut && m.spec_min_p>=0.0)
+        throw std::invalid_argument("--mtp-confidence-cut and --mtp-spec-min-p are mutually exclusive");
     if(!m.copy_wide_rows.empty()) {
         if(!m.ngram_copy_edit || !tiled || m.metadata_only || !m.golden_dump.empty())
             throw std::invalid_argument("--mtp-copy-wide-rows requires --mtp-ngram-draft=copy or =wide on the tiled MTP prompt, "
@@ -2555,11 +2579,13 @@ inline Options parse_options(
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
+        const auto* acceptance=envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT");
         for (int i=0;i<argc;++i) {
             const std::string arg=argv[i];
             const auto eq=arg.find('=');
             const auto flag=std::string_view(arg).substr(0,eq);
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
+            const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
             if (i>=2) {
                 if (value_next) {
@@ -2577,7 +2603,7 @@ inline Options parse_options(
                 else if (arg.starts_with("--")) {
                     leading=false;
                     http_serve |= arg=="--http-serve";
-                    plain &= sample_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
+                    plain &= sample_flag || draft_policy_flag || arg.starts_with("--context=") || arg=="--unqualified-context" ||
                         strix::session::speculation_neutral_inline_option(arg) || strix::onfly_i4::weight_format_inline_option(arg) ||
                         arg=="--print-effective-config" || arg=="--mtp-bundle" || arg.starts_with("--mtp-bundle=");
                 } else {
@@ -2594,7 +2620,7 @@ inline Options parse_options(
                 if (bundle.empty()) throw std::invalid_argument("--mtp-bundle requires FILE");
                 continue;
             }
-            explicit_mtp |= !sample_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
+            explicit_mtp |= !sample_flag && !draft_policy_flag && (arg=="--mtp" || arg.starts_with("--mtp-"));
             if (arg=="--baseline") baseline=true;
             if (arg=="--rope-yarn" && i+1<argc) yarn=std::string_view(argv[i+1])!="off";
             if (arg.starts_with("--rope-yarn=")) yarn=arg.substr(12)!="off";
@@ -2734,7 +2760,7 @@ inline Options parse_options(
         throw std::invalid_argument(
             "usage: strix-hip-decode-token MODEL.gguf [TOKEN_ID ...] "
             "[--mtp-bundle FILE] "
-            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide]]] [--mtp-draft-profile base|distill-d|distill-g] (explicit source/conversion/cast/budget options required)] "
+            "[--mtp --mtp-sidecar FILE --mtp-sidecar-sha256 HEX (--mtp-golden FILE --mtp-golden-sha256 HEX | --mtp-golden-dump FILE) [--mtp-window-expert-union --mtp-window-expert-union-bytes N] [--mtp-window-hyper-mix] [--mtp-window-qsa-rows] [--mtp-window-prefix] [--mtp-draft-chain [--mtp-draft-vocab FILE[,FILE...]|auto:DIR] [--mtp-draft-context-vocab N] [--mtp-draft-exact] [--mtp-draft-q4] [--mtp-ngram-draft[=on|off|auto|ctx|copy|wide|first]] [--mtp-confidence-cut=P]] [--mtp-draft-profile base|distill-d|distill-g] (explicit source/conversion/cast/budget options required)] "
             "[--profile exact|fast|turbo] [--allow-pending] [--optimization-profile auto|manual] [--prefill-moe-route-bf16 on|off] [--baseline] [--print-effective-config] [--prefill-exact-fp16] [--prefill-disable NAME[,NAME...]] [--config FILE] [--execution-inventory] [--host-dispatch-telemetry] [--execution-telemetry-trace] [--device-queue-trace] "
             "[--numerical-profile exact-v5|hc-splitk-f32-v1|q51-a8-down-v1|hc-splitk-f32+q51-a8-down-v1|q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-deferred-norm-f32+q51-q80-a8-down-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup-v1|hc-splitk-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1|hc-deferred-norm-f32+q51-q80-a8-down+q5k-a8-gateup+dense-a8-v1] [--prefill-numerical-profile NAME] "
             "[--teacher-forced-score[=prompt] --generate 1 [--teacher-logits-file PATH [--teacher-logits-rows PATH]]] [--dense-q6p-pack PATH] [--dense-trellis-pack PATH] "
@@ -3092,12 +3118,19 @@ inline Options parse_options(
         if(argument=="--mtp-ngram-draft" || argument.starts_with("--mtp-ngram-draft=")) {
             if(!mtp_option_names.insert("--mtp-ngram-draft").second)throw std::invalid_argument("duplicate MTP option");
             const auto mode=argument=="--mtp-ngram-draft"?std::string_view("on"):argument.substr(18);
-            if(mode!="on" && mode!="off" && mode!="auto" && mode!="ctx" && mode!="copy" && mode!="wide")
-                throw std::invalid_argument("--mtp-ngram-draft is on, off, auto, ctx, copy or wide");
+            if(mode!="on" && mode!="off" && mode!="auto" && mode!="ctx" && mode!="copy" && mode!="wide" && mode!="first")
+                throw std::invalid_argument("--mtp-ngram-draft is on, off, auto, ctx, copy, wide or first");
             options.mtp.supplied=true;options.mtp.ngram_mode_explicit=true;options.mtp.ngram_off=mode=="off";
-            options.mtp.ngram_context=mode=="ctx" || mode=="copy" || mode=="wide";
+            options.mtp.ngram_lookup_first=mode=="first";
+            options.mtp.ngram_context=mode=="ctx" || mode=="copy" || mode=="wide" || mode=="first";
             options.mtp.ngram_copy_edit=mode=="copy" || mode=="wide";options.mtp.ngram_wide_only=mode=="wide";
             options.mtp.ngram_draft=mode=="on" || options.mtp.ngram_context;continue;
+        }
+        if(argument.starts_with("--mtp-confidence-cut=")) {
+            if(!mtp_option_names.insert("--mtp-confidence-cut").second)throw std::invalid_argument("duplicate MTP option");
+            options.mtp.supplied=true;
+            options.mtp.confidence_cut=parse_double(argument.substr(std::string_view("--mtp-confidence-cut=").size()),"MTP confidence threshold");
+            continue;
         }
         if(argument=="--mtp-draft-q4") {
             if(!mtp_option_names.insert(std::string(argument)).second)throw std::invalid_argument("duplicate MTP option");
@@ -4454,6 +4487,8 @@ inline Options parse_options(
     } else {
         options.product_profile = resolve_request_product_profile(options, options.tokens.size());
     }
+    options.mtp.confidence_depth=spec::MtpConfidenceDepth::resolve(
+        options.product_profile_requested.value_or(profile::Name::standard),options.mtp.confidence_cut);
     // KV precision: native BF16 in every tier (no FP8 here, so turbo keeps BF16 with a note); only --kv changes it.
     options.kv = strix::session::kv_precision::resolve(options.product_profile.profile, options.kv_request,
         strix::qwen::profile::kKvCaps);

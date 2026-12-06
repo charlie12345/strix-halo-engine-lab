@@ -1729,7 +1729,8 @@ __device__ __forceinline__ float4 gdn_prefill_value4(const GdnPrefillRows& rows,
     return *reinterpret_cast<const float4*>(rows.qkv + row * rows.stride + channel);
 }
 constexpr auto gdn_prefill_prepare_kernel = &gwin::prefill_prepare_kernel<GdnWindowBinder>;
-template <GdnRecurrentStorage Storage> constexpr auto gdn_prefill_recurrent_kernel = &gwin::prefill_recurrent_kernel<Storage>;
+template <GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
+constexpr auto gdn_prefill_recurrent_kernel = &gwin::prefill_recurrent_kernel<Storage, S>;
 constexpr auto gdn_prefill_norm_kernel = &gwin::prefill_norm_kernel<GdnWindowBinder>;
 
 // Row-parallel prefill kernels (head_dim 128, conv kernel 4). Same per-row expressions and trees as the
@@ -3930,7 +3931,6 @@ void enqueue_gdn_prefill_q8_gates(const std::vector<std::array<GdnKnownWindowRow
 }
 void enqueue_gdn_prefill_core_tiles(const std::vector<std::array<GdnKnownWindowRow, 8U>>& tiles,
     const GdnPrefillRows& strided, const HipGdnLauncherConfig& config) {
-    refuse_non_f32_state(config, "gdn_prefill_recurrent_kernel (tile prefill)");
     const auto stream = hip_execution_stream();
     const auto& first = tiles[0][0];
     const auto count = static_cast<std::uint32_t>(tiles.size() * 8U);
@@ -3959,9 +3959,11 @@ void enqueue_gdn_prefill_core_tiles(const std::vector<std::array<GdnKnownWindowR
     if (config.recurrent_storage == GdnRecurrentStorage::value_key)
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_recurrent_kernel<GdnRecurrentStorage::value_key>), tiles_per_layer,
             dim3(32), 0, stream, strided, count, matrix, first.key_heads, first.head_dim);
-    else
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_recurrent_kernel<GdnRecurrentStorage::key_value>), tiles_per_layer,
-            dim3(32), 0, stream, strided, count, matrix, first.key_heads, first.head_dim);
+    else with_state_type(config.model.recurrent_state, [&]([[maybe_unused]] auto state_type) {
+        constexpr RecurrentStateType S = decltype(state_type)::value;
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(gdn_prefill_recurrent_kernel<GdnRecurrentStorage::key_value, S>),
+            tiles_per_layer, dim3(32), 0, stream, strided, count, matrix, first.key_heads, first.head_dim);
+    });
     check_hip(hipGetLastError(), "GDN prefill recurrence launch");
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gdn_prefill_norm_kernel, dim3(first.value_heads, count), dim3(kRecurrentThreads), 0, stream, strided,
         reinterpret_cast<const void*>(first.tensors.norm.runtime->address), small_weight_kind(first.tensors.norm.manifest->ggml_type),
@@ -4855,7 +4857,9 @@ void enqueue_gdn_prefill_rows(const std::vector<std::array<GdnKnownWindowRow, 8U
     static const bool rows_env = strix::envcfg::flag("STRIX_GDN_PREFILL_ROWS", true);
     static const bool check = strix::envcfg::flag("STRIX_GDN_PREFILL_CHECK", false);
     const auto input_stride = gdn_prefill_input_stride(tiles);
-    const bool rows = rows_env && input_stride && gdn_prefill_rows_shape(first, strided, count);
+    // Packed matrices use the typed tile core with one rounding boundary per token.
+    const bool rows = config.model.recurrent_state == RecurrentStateType::f32 &&
+        rows_env && input_stride && gdn_prefill_rows_shape(first, strided, count);
     static const bool qpf2k_check = strix::envcfg::flag("STRIX_QPF2K_GDN_CHECK", false);
     // FAST route qwen-gdn-fp16-chunk on the row path: the tiled input projection writes BF16 rows for it.
     const bool fp16_chunk = rows && gdn_fp16_chunk_enabled(first, strided);

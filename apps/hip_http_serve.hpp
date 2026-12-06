@@ -46,8 +46,12 @@
 namespace strix::decode_cli {
 
 inline void append_mtp_pool_receipt(serve::GenerationStats& stats, const MtpServeResult& result) {
+    if (result.history_copy) {
+        stats.engine_extra.emplace_back("mtp_history_copy",mtp_history_copy_receipt(&*result.history_copy));
+    }
+    if (result.qsa_mtp_pool_active || result.history_copy || serve::cycle_receipt_enabled())
+        stats.engine_extra.emplace_back("mtp_paid_drafts",std::to_string(result.paid_drafts));
     if (!result.qsa_mtp_pool_active) return;
-    stats.engine_extra.emplace_back("mtp_paid_drafts",std::to_string(result.paid_drafts));
     std::string rows="{";
     for(std::size_t r=1;r<result.chosen_window_rows.size();++r)
         rows+=(r>1?",":"")+std::string("\"")+std::to_string(r)+"\":"+std::to_string(result.chosen_window_rows[r]);
@@ -343,6 +347,8 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         config.capabilities = options.http_capabilities;
         config.capabilities_extra = [modes=session_modes_json(options), policy=cache_activation_json(options), &options](serve::Json& out) {
             out.set("profile", serve::parse_json(options.product_profile.json()));
+            if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
+                out.set("mtp_history_copy",mtp_history_copy_policy(options));
             out.set("kv", serve::parse_json(options.kv.json()));
             qwen_rotary_capabilities(out);
             out.set("cache_policy",policy);
@@ -613,6 +619,8 @@ inline MtpDecodeBatchServe make_http_batch_serve(const Options& options, std::st
         prefix_batch_cert_capabilities(cert,options);
         cert.set("cache_policy",cache_activation_json(options));
         prefix_cache_capabilities(cert,options);
+        if (options.mtp.history_copy!=lookup::HistoryCopyMode::off)
+            cert.set("mtp_history_copy",mtp_history_copy_policy(options));
         config.capabilities_extra = [modes=session_modes_json(options), cert=std::move(cert), profile=options.product_profile](serve::Json& out) {
             out.set("profile", serve::parse_json(profile.json()));
             qwen_rotary_capabilities(out);

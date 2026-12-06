@@ -2665,6 +2665,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-spec-lagged-commit-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-spec-lagged-commit-tests)
     add_test(NAME strix-spec-lagged-commit-tests COMMAND strix-spec-lagged-commit-tests)
+    add_executable(strix-mtp-history-copy-tests tests/mtp_history_copy_tests.cpp)
+    target_include_directories(strix-mtp-history-copy-tests PRIVATE include)
+    target_compile_features(strix-mtp-history-copy-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-mtp-history-copy-tests)
+    add_test(NAME strix-mtp-history-copy-tests COMMAND strix-mtp-history-copy-tests)
+    set_tests_properties(strix-mtp-history-copy-tests PROPERTIES LABELS "cpu")
     add_executable(strix-spec-device-window-accept-tests tests/spec_device_window_accept_tests.cpp)
     target_include_directories(strix-spec-device-window-accept-tests PRIVATE include)
     target_compile_features(strix-spec-device-window-accept-tests PRIVATE cxx_std_20)
@@ -5665,6 +5671,7 @@ int main() { return 0; }"
         src/spec/mtp/hip/hip_mtp_target_checkpoint.hip
         src/spec/mtp/hip/hip_mtp_window_verifier.hip
         src/spec/mtp/hip/hip_mtp_device_accept.hip
+        src/spec/mtp/hip/hip_mtp_history_copy.hip
         src/spec/mtp/hip/hip_mtp_target_hidden.hip
         src/spec/mtp/hip/hip_mtp_greedy_runtime.hip
         src/qwen35/mtp/hip_mtp_asset_loader.hip
@@ -5774,6 +5781,14 @@ int main() { return 0; }"
     set_source_files_properties(src/core/mtp/hip_mtp_input_fusion.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee")
     strix_target_warnings(strix_hip_runtime)
+    if(BUILD_TESTING)
+        add_executable(strix-hip-mtp-history-copy-tests tests/mtp_history_copy_tests.cpp)
+        target_compile_definitions(strix-hip-mtp-history-copy-tests PRIVATE STRIX_HISTORY_COPY_NATIVE_TEST=1)
+        target_link_libraries(strix-hip-mtp-history-copy-tests PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-mtp-history-copy-tests)
+        add_test(NAME strix-hip-mtp-history-copy-tests COMMAND strix-hip-mtp-history-copy-tests)
+        set_tests_properties(strix-hip-mtp-history-copy-tests PROPERTIES LABELS "hip;gpu")
+    endif()
     if(BUILD_TESTING)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_GDN_LM_WAVE8_DIAGNOSTIC=1)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_GREEDY_OUTPUT_DIAGNOSTIC=1)

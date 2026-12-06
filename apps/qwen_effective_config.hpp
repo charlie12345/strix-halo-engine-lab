@@ -2555,6 +2555,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         }
         out << "},";
     }
+    if (o.mtp.history_copy!=lookup::HistoryCopyMode::off)
+        out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"

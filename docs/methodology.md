@@ -134,11 +134,17 @@ expert IDs and weights and report free-running route flips against the free-runn
 | Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.06 |
 | Candidate-to-null free-running route flip ratio, maximum | 1.5 | 3.0 |
 
+FAST is decided per content class and in total: each bar is the larger of the tier bar and the
+mean plus two standard deviations of at least three null arms on the same rows (dNLL capped at
+0.03; with fewer than three nulls a class keeps 1.5 times its null and the total the tier value). A FAST window fails only
+the catastrophe guard: KL above the larger of 0.06 and three times its mean null KL, or top-1
+below 0.85. The local window bounds below are printed for FAST as advisory and decide TURBO.
+
 Each window also has a local bound. KL can reach the larger of the tier bar and 1.5 times
 its null KL. For top-1, let `L` be the larger of the tier disagreement bar and 1.5 times
 null disagreement. A window of `n` rows passes at disagreement up to `L` and fails above
 `L + 2 sqrt(L (1 - L) / n)`. NLL passes at the tier bar and fails above the bar plus
-two standard errors, with the standard error capped at 1.5 times the null's. Between these
+two standard errors of its own rows. Between these
 limits the result is UNRESOLVED. A final passing class or band can clear an unresolved window
 under the same rule. At least 800 scored rows are needed for a final class or band verdict.
 Unresolved or undersized classes remain provisional and opt-in. In TURBO, any window

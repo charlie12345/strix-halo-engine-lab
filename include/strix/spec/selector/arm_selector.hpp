@@ -193,7 +193,9 @@ public:
                     bool wins_ties = false,
                     double probe_max_tokens = std::numeric_limits<double>::infinity());
     void set_row_rule(const RowRule& rule);
-    // Offers are in registration order. A bound pair selects at every committed frontier.
+    // Offers are in registration order. A bound pair picks the model drafter (block or sidecar) at every committed
+    // frontier; the other arms (lookup, plain) keep the measured policy with its probes and exits
+    // (STRIX_SPEC_ADAPTIVE_DRAFT_MEASURED=0: the bound pair takes every pass, the incumbent policy).
     void bind_context_drafters(const AdaptiveDraftPolicy&, std::span<const ChainArm> offers);
     // Retirement hooks of an arm (index != 0): `retired` fires once when it is retired; `expired(context)` true = it can
     // never draft again in this request (retired at the next pass).
@@ -289,9 +291,20 @@ private:
     void account_pass(std::size_t arm, std::size_t emitted, double wall_ms, bool proposed, double modeled_ms);
     void expire_arms(std::uint64_t context);
     [[nodiscard]] bool available(std::size_t arm, std::uint64_t context, std::uint32_t rows) const;
+    // Context drafters: the model drafter the bound pair picks at this frontier (kNone: no pair or no room), whether an
+    // arm is the pair's other drafter, and the arm a losing pass hands back to (the base, or the picked drafter in place
+    // of an excluded base).
+    [[nodiscard]] bool context_forced() const noexcept { return context_draft_.enabled() && !context_measured_; }
+    [[nodiscard]] std::size_t context_arm(std::uint64_t context, std::uint32_t rows) const;
+    [[nodiscard]] bool context_excluded(std::size_t arm, std::uint64_t context, std::uint32_t rows) const;
+    [[nodiscard]] std::size_t handback_arm(std::uint64_t context, std::uint32_t rows) const;
+    void take_context_arm(std::uint64_t context, std::uint32_t rows);
     ArmSelectorConfig cfg_;
     AdaptiveDraftPolicy context_draft_;
     std::size_t context_block_ = kNone, context_sidecar_ = kNone;
+    bool context_measured_ = true;
+    std::uint64_t pass_context_ = 0;
+    std::uint32_t pass_rows_ = ~0U;
     std::vector<Arm> arms_;
     std::size_t active_ = 0, probing_ = kNone, base_ = 0;
     std::uint64_t pass_ = 0, switches_ = 0, fallbacks_ = 0, exits_ = 0, retirements_ = 0;

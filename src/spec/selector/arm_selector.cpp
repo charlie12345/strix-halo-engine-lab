@@ -115,6 +115,35 @@ void ArmSelector::bind_context_drafters(const AdaptiveDraftPolicy& policy, std::
         if (offers[i].kind == DraftArmKind::sidecar) context_sidecar_ = i;
     }
     if (context_block_ != kNone && context_sidecar_ != kNone) context_draft_ = policy;
+    context_measured_ = envcfg::flag("STRIX_SPEC_ADAPTIVE_DRAFT_MEASURED", true, EnvFlagMatch::exact);
+}
+
+std::size_t ArmSelector::context_arm(std::uint64_t context, std::uint32_t rows) const {
+    if (!context_draft_.enabled()) return kNone;
+    const auto kind = context_draft_.arm(context, available(context_block_, context, rows),
+                                         available(context_sidecar_, context, rows));
+    return kind == DraftArmKind::block ? context_block_ : kind == DraftArmKind::sidecar ? context_sidecar_ : kNone;
+}
+
+bool ArmSelector::context_excluded(std::size_t arm, std::uint64_t context, std::uint32_t rows) const {
+    return context_draft_.enabled() && context_measured_ && (arm == context_block_ || arm == context_sidecar_) &&
+        arm != context_arm(context, rows);
+}
+
+std::size_t ArmSelector::handback_arm(std::uint64_t context, std::uint32_t rows) const {
+    if (!context_excluded(base_, context, rows)) return base_;
+    const auto picked = context_arm(context, rows);
+    return picked != kNone ? picked : base_;
+}
+
+// The picked model drafter takes the place of the pair's other drafter as the incumbent (lookup and plain untouched).
+void ArmSelector::take_context_arm(std::uint64_t context, std::uint32_t rows) {
+    if (!context_excluded(active_, context, rows)) return;
+    const auto picked = context_arm(context, rows);
+    if (picked == kNone) return;
+    active_ = picked;
+    ++switches_;
+    ++arms_[picked].stats.wins;
 }
 
 void ArmSelector::set_row_rule(const RowRule& rule) {
@@ -201,7 +230,7 @@ bool ArmSelector::available(std::size_t arm, std::uint64_t context, std::uint32_
 }
 
 std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const StepParams& params) {
-    if (context_draft_.enabled() || cfg_.steady_probe_tokens == 0U || arms_.empty() || (arms_.size() == 1U && !cfg_.steady_plain_floor) ||
+    if (context_forced() || cfg_.steady_probe_tokens == 0U || arms_.empty() || (arms_.size() == 1U && !cfg_.steady_plain_floor) ||
         params.live_lanes != 1U || params.tree_rows != 0U ||
         std::ranges::any_of(arms_, [](const Arm& arm) {
             return !arm.drafter || arm.drafter->arbiter().config().fixed_verify_ms.empty();
@@ -220,6 +249,9 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         return params.context >= last ? params.context - last : 0U;
     };
     const auto room = std::min(params.max_rows, params.remaining);
+    pass_context_ = params.context;
+    pass_rows_ = room;
+    take_context_arm(params.context, room);
     const auto plain_ms = drafter(base_).arbiter().seeded_verify_ms(1U, params.context);
     BlockDrafter::Plan plain;
     plain.block.decision.expected_ms = plain_ms;
@@ -246,7 +278,7 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
         auto& plan = steady_plans_[index];
         plan = {};
         const auto& arm = arms_[index];
-        if (room < 2U || !available(index, params.context, room) ||
+        if (room < 2U || !available(index, params.context, room) || context_excluded(index, params.context, room) ||
             (arm.empty_retry_tokens != 0U && age(arm) < arm.empty_retry_tokens)) continue;
         plan = arm.drafter->plan(params, true);
         const auto& decision = plan.block.decision;
@@ -320,9 +352,13 @@ std::optional<ArmSelector::SteadyPass> ArmSelector::begin_steady_pass(const Step
 
 std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
     expire_arms(context);
-    const auto room = [&](std::size_t j) { return available(j, context, rows); };
-    if (context_draft_.enabled()) {
-        const auto kind = context_draft_.arm(context, room(context_block_), room(context_sidecar_));
+    pass_context_ = context;
+    pass_rows_ = rows;
+    // Under a measured context pair the pair's other model drafter is out of this frontier's candidates.
+    const auto room = [&](std::size_t j) { return available(j, context, rows) && !context_excluded(j, context, rows); };
+    if (context_forced()) {
+        const auto kind = context_draft_.arm(context, available(context_block_, context, rows),
+                                             available(context_sidecar_, context, rows));
         if (kind != DraftArmKind::other) {
             const auto next = kind == DraftArmKind::block ? context_block_ : context_sidecar_;
             if (next != active_) {
@@ -333,6 +369,7 @@ std::size_t ArmSelector::begin_pass(std::uint64_t context, std::uint32_t rows) {
             return active_;
         }
     }
+    take_context_arm(context, rows);
     if (probing_ != kNone) {
         if (room(probing_)) return probing_;
         set_probing(kNone);  // the episode ends without a decision (its arm ran out of room)
@@ -439,10 +476,11 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
                 const double allowance_ms = plain_ms * cfg_.steady_plain_floor_allowance_tokens;
                 if (steady_plain_savings_ms_ < -allowance_ms - plain_ms * 1e-9) {
                     close_plain_floor(steady_context_ + emitted);
-                    if (active_ != base_) {
-                        active_ = base_;
+                    const auto handback = handback_arm(steady_context_, pass_rows_);
+                    if (active_ != handback) {
+                        active_ = handback;
                         ++switches_;
-                        ++arms_[base_].stats.wins;
+                        ++arms_[handback].stats.wins;
                     }
                 }
             }
@@ -485,7 +523,7 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     const bool losing = base.ms > 0.0 && base.n > 0.0
         ? (warm_sample ? x.tok / x.ms : (pass_ms > 0.0 ? n / pass_ms : 0.0)) < base.tok / base.ms
         : (warm_sample ? x.tok / x.n : n) < cfg_.exit_tokens;
-    const bool exit = !context_draft_.enabled() && enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
+    const bool exit = !context_forced() && enough && cfg_.exit_after != 0U && x.dry >= cfg_.exit_after &&
                       (arm == probing_ || (arm != base_ && losing));
     const auto leave = [&](bool incomplete) {
         x.dry = 0;
@@ -495,7 +533,7 @@ void ArmSelector::account_pass(std::size_t arm, std::size_t emitted, double wall
     };
     if (exit && arm != probing_) {
         leave(warm_passes <= cfg_.cold_reprobe_every);
-        active_ = base_;
+        active_ = handback_arm(pass_context_, pass_rows_);
         return;
     }
     if (arm != probing_) return;

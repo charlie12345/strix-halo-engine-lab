@@ -327,6 +327,53 @@ void test_speculator_two_arms(std::uint32_t cold_reprobe_every = 0U, bool adapti
                 (unsigned long long)sel.switches());
 }
 
+// Autodraft binds the model drafters only: below the boundary the block arm stands in for the sidecar arm and from it
+// the sidecar arm for the block arm, while a third arm (prompt copy) keeps the measured probes and wins where it pays.
+void test_adaptive_measured_arms() {
+    constexpr std::uint64_t kBoundary = 900U, kCopyFrom = 300U;
+    sp::BlockConfig bc;
+    bc.clock_ms = [] { return g_clock; };
+    bc.adaptive_draft = sp::resolve_adaptive_draft("auto", true, 8, static_cast<std::int64_t>(kBoundary), {7U});
+    sp::BlockDrafter sidecar(bc), block(bc), copy(bc);
+    sp::ArmSelectorConfig cfg;
+    cfg.clock_ms = [] { return g_clock; };
+    sp::ArmSelector sel(cfg);
+    sel.add(sidecar, "sidecar");
+    sel.add(block, "block");
+    sel.add(copy, "lookup");
+    const std::array offers{sp::ChainArm{.name = "sidecar", .kind = sp::DraftArmKind::sidecar},
+                            sp::ChainArm{.name = "block", .kind = sp::DraftArmKind::block},
+                            sp::ChainArm{.name = "lookup"}};
+    sel.bind_context_drafters(bc.adaptive_draft, offers);
+    std::uint64_t context = 0U, early_sidecar = 0U, late_block = 0U, copy_passes = 0U, copy_late = 0U;
+    std::vector<std::uint32_t> emitted;
+    while (context < 1500U) {
+        const auto arm = sel.begin_pass(context, 8U);
+        if (arm == 0U && context < kBoundary) ++early_sidecar;
+        if (arm == 1U && context >= kBoundary) ++late_block;
+        // model drafters 4 tokens at 50 ms (the sidecar would even be better: 5); the copy arm 1 token before
+        // kCopyFrom and 7 tokens at 30 ms from it (a document the answer copies from)
+        std::uint32_t n = arm == 0U ? 5U : arm == 1U ? 4U : (context < kCopyFrom ? 1U : 7U);
+        const double ms = arm == 2U ? 30.0 : 50.0;
+        if (arm == 2U) {
+            ++copy_passes;
+            if (context >= kCopyFrom) ++copy_late;
+        }
+        emitted.assign(n, 5U);
+        sel.end_pass(arm, emitted, ms);
+        context += n;
+    }
+    AS_CHECK(early_sidecar == 0U, "the sidecar arm ran %llu passes below the boundary", (unsigned long long)early_sidecar);
+    AS_CHECK(late_block == 0U, "the block arm ran %llu passes from the boundary", (unsigned long long)late_block);
+    AS_CHECK(sel.stats(2).probes >= 1U && copy_late > copy_passes / 2U && sel.active() == 2U,
+             "the copy arm did not take over where it pays (probes %llu, passes %llu / late %llu, active %zu)",
+             (unsigned long long)sel.stats(2).probes, (unsigned long long)copy_passes, (unsigned long long)copy_late,
+             sel.active());
+    std::printf("adaptive measured arms: sidecar %llu / block %llu / copy %llu passes, switches %llu\n",
+                (unsigned long long)sel.stats(0).passes, (unsigned long long)sel.stats(1).passes,
+                (unsigned long long)copy_passes, (unsigned long long)sel.switches());
+}
+
 void test_retired_follow() {
     const World world;
     const std::uint32_t token = 11;
@@ -1319,6 +1366,7 @@ int main() {
     test_speculator_two_arms();
     test_speculator_two_arms(16U);
     test_speculator_two_arms(0U, true);
+    test_adaptive_measured_arms();
     test_shared_frontier_arms();
     test_verify_preserves_greedy_prefix_and_stop();
     test_qwen_declared_arms();

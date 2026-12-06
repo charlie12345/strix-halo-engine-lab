@@ -4262,11 +4262,23 @@ __global__ __launch_bounds__(256) void attention_score_rows_group256_kernel(QsaR
     if (first >= views.count[r]) return;
     const auto kv_head = head0 / (attention_heads / kv_heads);
     float qv[G][8];
+    // One uniform format branch around all G x 8 query loads (same values as ConstRoundedStageImage::operator[]):
+    // a branch per element made every compact load wait for the previous one (vmcnt(0) per load).
+    const auto query = views.query(r);
+    if (query.compact) {
+        const auto* q16 = static_cast<const std::uint16_t*>(query.data);
 #pragma unroll
-    for (unsigned h = 0; h < G; ++h) {
-        const auto q = views.query(r) + static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL;
+        for (unsigned h = 0; h < G; ++h)
 #pragma unroll
-        for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q[lane + 32U * j];
+            for (unsigned j = 0; j < 8U; ++j)
+                qv[h][j] = __builtin_bit_cast(float, static_cast<std::uint32_t>(
+                    q16[static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL + lane + 32U * j]) << 16U);
+    } else {
+        const auto* q32 = static_cast<const float*>(query.data);
+#pragma unroll
+        for (unsigned h = 0; h < G; ++h)
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) qv[h][j] = q32[static_cast<std::uint64_t>(head0 + h) * Dim * 2ULL + lane + 32U * j];
     }
     const float scale = sqrtf(static_cast<float>(head_dim));
     const auto last = min(first + Slots, views.count[r]);

@@ -21,6 +21,9 @@
 //              segment.
 #include "core/short_convolution.hpp"
 #include "cuda/core/dense/bf16_rows_tail.hpp"
+#include "cuda/core/dense/bf16_rows_join.hpp"
+#include "cuda/core/dense/controller_block_cuda_plan.hpp"
+#include "moe_core/grouped_microscaled_rows.hpp"
 #include "exec/cuda_program_recipe.hpp"
 #include "cuda/core/visit_barrier.cuh"
 #include "moe_core/device_grouped_plan.hpp"
@@ -481,7 +484,7 @@ void tails() {
     namespace mix = strix::core::residual_mix;
     alignas(16) static float block[rows * out], queries[out], raw[rows * out], normalized[rows * out];
     alignas(16) static std::uint16_t gain[out];
-    static unsigned barrier[2];
+    static unsigned long long barrier[2];
     strix::cuda_core::Bf16TailReadNorm phase{};
     const std::array<mix::ConstRows, 1> previous{mix::ConstRows(block)};
     const std::array<mix::MutableRows, 1> raws{mix::MutableRows(raw)}, norms{mix::MutableRows(normalized)};
@@ -496,7 +499,21 @@ void tails() {
     check(strix::cuda_core::kBf16TailReadNormMaxRows == 8U, "persistent phase: the one-tile CTA");
     {
         namespace barrier_words = strix::cuda::core::visit_barrier;
-        static unsigned other[2];
+        static unsigned long long other[2];
+        // Epoch-tagged counts: a launch never counts what another launch left on a word.
+        using barrier_words::counted;
+        using barrier_words::tagged;
+        check(counted(0ULL, 7U) == tagged(7U, 1U) && counted(tagged(7U, 3U), 7U) == tagged(7U, 4U),
+              "barrier epoch: a cleared word starts at one, the launch's own count continues");
+        check(counted(tagged(6U, 143U), 7U) == tagged(7U, 1U) && counted(tagged(6U, 144U), 7U) == tagged(7U, 1U) &&
+                  counted(~0ULL, 7U) == tagged(7U, 1U),
+              "barrier epoch: a partial or complete count of another launch is never counted");
+        check(tagged(7U, 144U) != tagged(6U, 144U) && tagged(1U, 0U) != 0ULL, "barrier epoch: the tag is in the word");
+        {
+            const unsigned first = barrier_words::next_epoch(), second = barrier_words::next_epoch();
+            check(first != 0U && second != 0U && first != second, "barrier epoch: fresh and never zero");
+        }
+        check(barrier_words::clearing_bytes(3U) == 48U, "barrier words: two 64-bit words per barrier");
         check(!barrier_words::claim(nullptr) && barrier_words::claim(barrier) && barrier_words::claim(barrier) &&
                   !barrier_words::claim(other), "barrier owner: first words claim, another stream is refused");
         barrier_words::release(other);
@@ -551,7 +568,8 @@ void launches() {
         static tiles::TileRows descriptors[2];
         static float gate_up[8], apart[8];
         tiles::Args down{descriptors, 2U, 1152U, 2304U, nullptr, nullptr, 8U};
-        const tiles::ActivatedDown source{gate_up, apart, 4.0F, 6.0F};
+        static std::uint16_t activation_rows[8];
+        const tiles::ActivatedDown source{gate_up, apart, 4.0F, 6.0F, activation_rows, 2304U};
         const auto admits = [&](const tiles::Args& a, const tiles::ActivatedDown& p) {
             return tiles::activated_down_admits(a, p, 16U, 32U);
         };
@@ -566,9 +584,15 @@ void launches() {
         static std::uint16_t image[8];
         rebased.rebase_to = image;
         check(!admits(narrow, source) && !admits(tall, source) && !admits(unknown, source) && !admits(rebased, source) &&
-                  !admits(down, {gate_up, gate_up, 4.0F, 6.0F}) && !admits(down, {gate_up, nullptr, 4.0F, 6.0F}) &&
-                  !admits(down, {gate_up, apart, 0.0F, 6.0F}),
+                  !admits(down, {gate_up, gate_up, 4.0F, 6.0F, activation_rows, 2304U}) &&
+                  !admits(down, {gate_up, nullptr, 4.0F, 6.0F, activation_rows, 2304U}) &&
+                  !admits(down, {gate_up, apart, 0.0F, 6.0F, activation_rows, 2304U}),
               "activation prologue: row shape, tile rows, a separate store, caps");
+        // Review P2-3: the [gate | up] row comes from the descriptor's input, so its base and stride are required.
+        check(!admits(down, {gate_up, apart, 4.0F, 6.0F, nullptr, 2304U}) &&
+                  !admits(down, {gate_up, apart, 4.0F, 6.0F, activation_rows, 2303U}) &&
+                  admits(down, {gate_up, apart, 4.0F, 6.0F, activation_rows, 4096U}),
+              "activation prologue: the input image base and a [gate | up] stride that holds both halves");
     }
 
     // Admission of the one-launch plan: 128 experts, top-8, 4 rows (the C1 verify window).
@@ -598,6 +622,235 @@ void launches() {
               !plan::sparse_plan_admits(imaged), "sparse plan: plain publication, no verdict, no token image");
 }
 
+// The sites added on top of the tails: admission of each form and the launches of a window visit.
+void joined_sites() {
+    namespace cut = visit_cut;
+    namespace rows_core = strix::cuda_core;
+    namespace block = strix::core::controller_block;
+    namespace mix = strix::core::residual_mix;
+
+    // q/k/v join routes (review P2-2): only the routes whose separate launches run the rows tile's text.
+    check(cut::join_route_admitted(cut::JoinRoute::short_rows) && cut::join_route_admitted(cut::JoinRoute::planner_window) &&
+              !cut::join_route_admitted(cut::JoinRoute::other), "join routes: short rows and the planner window only");
+
+    // Expert stage forms: chosen by request or by both measured costs, never by default.
+    check(!cut::form_chosen(cut::resolve_form(nullptr, nullptr, nullptr)) &&
+              !cut::form_chosen(cut::resolve_form("", "3.0", nullptr)) &&
+              !cut::form_chosen(cut::resolve_form(nullptr, nullptr, "2.0")), "expert form: unmeasured keeps the split chain");
+    check(cut::form_chosen(cut::resolve_form(nullptr, "9.5", "7.25")) &&
+              !cut::form_chosen(cut::resolve_form(nullptr, "7.25", "9.5")) &&
+              !cut::form_chosen(cut::resolve_form(nullptr, "7.25", "7.25")), "expert form: the measured cheaper stage");
+    check(cut::form_chosen(cut::resolve_form("1", "1.0", "9.0")) && !cut::form_chosen(cut::resolve_form("0", "9.0", "1.0")) &&
+              !cut::form_chosen(cut::resolve_form("on", nullptr, nullptr)), "expert form: 1 / 0 are explicit");
+    check(cut::expert_stage_launches(false) == 4U && cut::expert_stage_launches(true) == 3U &&
+              cut::expert_stage_launches(false, true) == 3U && cut::expert_stage_launches(true, true) == 2U,
+          "expert stage: 4, 3 with either prologue, 2 with both");
+    // FAST lever: never the EXACT tier.
+    check(!cut::route_fold_admitted(true, true) && cut::route_fold_admitted(true, false) &&
+              !cut::route_fold_admitted(false, false), "route fold: by request, never EXACT");
+
+    // Controllers: readout inside the down launch.
+    check(cut::controller_site_launches(false, 3U) == 9U && cut::controller_site_launches(true, 3U) == 5U &&
+              cut::controller_site_launches(true, 3U, true) == 2U && cut::controller_site_launches(true, 1U, true) == 2U &&
+              cut::controller_site_launches(false, 1U, true) == 3U, "controllers: 9 -> 5 -> 2 per site, 3 -> 2 alone");
+    {
+        constexpr unsigned kRows = 4U, kWidth = rows_core::kControllerWidth;
+        alignas(16) static float raw[kRows * kWidth], bank0[kRows * kWidth], bank1[kRows * kWidth], message[kRows * kWidth],
+            output[kRows * kWidth], query[kWidth];
+        alignas(16) static float scratch[2][kRows * (2U * kWidth + block::kRank + 1U) + 4U];
+        alignas(16) static std::uint16_t down[block::kRank * 2U * kWidth], forget[kWidth * block::kRank],
+            gain[kWidth * block::kRank], scale[kWidth];
+        block::Args args{};
+        args.raw = raw;
+        args.bank0 = bank0;
+        args.bank1 = bank1;
+        args.query = query;
+        args.down = down;
+        args.forget = forget;
+        args.gain = gain;
+        args.scale = scale;
+        args.output = output;
+        args.rows = kRows;
+        args.width = kWidth;
+        args.rank = block::kRank;
+        args.operand_epsilon = args.norm_epsilon = 1e-6F;
+        args.round_operands = args.round_latent = true;
+        args.scratch = scratch[0];
+        args.scratch_elements = block::scratch_elements_for(kRows, kWidth);
+        check(rows_core::controller_block_banks_form(args) && rows_core::controller_block_banks_admits(args) &&
+                  rows_core::controller_block_narrow_admits(args) && !rows_core::controller_block_admits(args),
+              "controller banks form: admitted, and not the message form");
+        auto given = args;
+        given.bank0 = given.bank1 = nullptr;
+        given.message = message;
+        check(!rows_core::controller_block_banks_form(given) && rows_core::controller_block_admits(given) &&
+                  rows_core::controller_block_narrow_admits(given) && !rows_core::controller_block_banks_admits(given),
+              "controller message form: unchanged");
+        auto no_query = args;
+        no_query.query = nullptr;
+        auto one_bank = args;
+        one_bank.bank1 = nullptr;
+        auto both = args;
+        both.message = message;
+        auto short_scratch = args;
+        short_scratch.scratch_elements -= 1U;
+        auto bank_in_scratch = args;
+        bank_in_scratch.bank1 = scratch[0];
+        auto tall = args;
+        tall.rows = block::kMaxRows + 1U;
+        check(!rows_core::controller_block_banks_admits(no_query) && !rows_core::controller_block_banks_admits(one_bank) &&
+                  !rows_core::controller_block_narrow_admits(both) && !rows_core::controller_block_banks_admits(short_scratch) &&
+                  !rows_core::controller_block_banks_admits(bank_in_scratch) && !rows_core::controller_block_banks_admits(tall),
+              "controller banks form: query, both banks, one form, the readout plane, aliasing, rows");
+        // One form per site launch.
+        alignas(16) static float output2[kRows * kWidth];
+        block::Streams site{};
+        site.count = 2U;
+        site.args[0] = args;
+        site.args[1] = args;
+        site.args[1].output = output2;
+        site.args[1].scratch = scratch[1];
+        check(rows_core::controller_block_site_banks_admits(site) && rows_core::controller_block_site_narrow_admits(site) &&
+                  !rows_core::controller_block_site_admits(site), "controller banks site: two streams");
+        site.args[1] = given;
+        site.args[1].output = output2;
+        site.args[1].scratch = scratch[1];
+        check(!rows_core::controller_block_site_narrow_admits(site), "controller site: one form per launch");
+    }
+
+    // norm_join and read_norm_join.
+    {
+        constexpr unsigned kRows = 4U, kIn = 2304U, kOut = 64U;
+        alignas(16) static float raw[2][kRows * kIn], normalized[2][kRows * kIn], y[3][kRows * kOut], other[kRows * kIn];
+        alignas(16) static std::uint16_t w[3][kOut * kIn], gain[2][kIn];
+        rows_core::MmaGroupTable table{};
+        for (unsigned j = 0; j < 3U; ++j) {
+            table.jobs[j] = {w[j], normalized[j == 2U ? 1U : 0U], y[j], nullptr, kOut, kIn, j == 1U};
+            table.tiles.add(kOut / strix::core::rows::kTileOut);
+        }
+        rows_core::Bf16JoinSite site{};
+        site.count = 2U;
+        site.epsilon = 1e-6F;
+        site.norms[0] = {raw[0], normalized[0], gain[0]};
+        site.norms[1] = {raw[1], normalized[1], nullptr};
+        check(rows_core::bf16_norm_join_admits(table, kRows, site), "norm join: admitted (a unit-gain norm included)");
+        check(!rows_core::bf16_norm_join_admits(table, 9U, site) && !rows_core::bf16_norm_join_admits(table, 0U, site),
+              "norm join: 1..8 rows");
+        const auto with = [&](auto&& change) {
+            auto t = table;
+            auto s = site;
+            change(t, s);
+            return rows_core::bf16_norm_join_admits(t, kRows, s);
+        };
+        using Table = rows_core::MmaGroupTable;
+        using Site = rows_core::Bf16JoinSite;
+        check(!with([](Table& t, Site&) { t.jobs[1].x = other; }), "norm join: every job reads a bound norm");
+        check(!with([](Table&, Site& s) { s.count = 1U; }), "norm join: a job of an unbound norm declines");
+        check(!with([](Table& t, Site&) { t.jobs[2].x = normalized[0]; }), "norm join: every norm feeds a tile");
+        check(!with([](Table&, Site& s) { s.epsilon = 0.0F; }) && !with([](Table&, Site& s) { s.norms[0].raw = nullptr; }) &&
+                  !with([](Table&, Site& s) { s.norms[0].raw = raw[0] + 1; }) &&
+                  !with([](Table&, Site& s) { s.norms[0].gain = gain[0] + 1; }),
+              "norm join: epsilon, raw rows, 16-byte loads");
+        check(!with([](Table&, Site& s) { s.norms[0].raw = normalized[0]; }) &&
+                  !with([](Table&, Site& s) { s.norms[1].raw = normalized[0]; }) &&
+                  !with([](Table& t, Site&) { t.jobs[0].y = raw[0]; }) &&
+                  !with([](Table& t, Site&) { t.jobs[0].y = normalized[1]; }) &&
+                  !with([](Table& t, Site&) { t.jobs[1].y = y[0]; }),
+              "norm join: nothing stored shares a byte with a row another CTA reads, stores apart");
+        check(!with([](Table& t, Site&) { t.jobs[0].in = 2305U; }) && !with([](Table& t, Site&) { t.jobs[0].out = 60U; }),
+              "norm join: whole K32 blocks and sixteen-output tiles");
+        // The persistent form binds the row-grid read + norm of the same rows.
+        alignas(16) static float bank[kRows * kIn], current[kRows * kIn], queries[kIn], readout[kRows * kIn];
+        static unsigned long long barrier[2];
+        mix::TransitionArgs transition{};
+        const std::array<mix::ConstRows, 1> previous{mix::ConstRows(bank)};
+        const std::array<mix::MutableRows, 1> raws{mix::MutableRows(readout)}, norms{mix::MutableRows(normalized[0])};
+        const std::array<const std::uint16_t*, 1> gains{gain[0]};
+        const bool bound = mix::bind_residual_read_norm(transition, previous, mix::ConstRows(current),
+                                                        mix::ConstRows(queries), raws, norms, gains, kIn, 1e-6F, 1e-6F, kRows);
+        check(bound, "read norm join: binds");
+        rows_core::MmaGroupTable one{};
+        one.jobs[0] = {w[0], normalized[0], y[0], nullptr, kOut, kIn, false};
+        one.tiles.add(kOut / strix::core::rows::kTileOut);
+        rows_core::Bf16JoinSite phase{};
+        phase.read_norm = &transition;
+        check(!rows_core::bf16_read_norm_join_admits(one, kRows, phase), "read norm join: needs barrier words");
+        phase.barrier = barrier;
+        check(rows_core::bf16_read_norm_join_admits(one, kRows, phase), "read norm join: admitted");
+        check(!rows_core::bf16_read_norm_join_admits(one, kRows - 1U, phase), "read norm join: the transition's rows");
+        check(!rows_core::bf16_norm_join_admits(one, kRows, phase), "join forms: one per launch");
+        rows_core::MmaGroupTable narrow{};
+        narrow.jobs[0] = {w[0], normalized[0], y[0], nullptr, 32U, kIn, false};
+        narrow.tiles.add(2U);
+        check(!rows_core::bf16_read_norm_join_admits(narrow, kRows, phase), "read norm join: a CTA per row");
+        check(rows_core::join_site_launches(false) == 2U && rows_core::join_site_launches(true) == 1U &&
+                  cut::join_input_launches(false) == 2U && cut::join_input_launches(true) == 1U, "join input 2 -> 1");
+    }
+
+    // Gather as the gate-up tile's prologue.
+    {
+        namespace tiles = strix::moe_core::grouped_microscaled;
+        static tiles::TileRows descriptors[2];
+        static float tokens[8];
+        static std::uint32_t map[8];
+        static std::uint16_t image[8];
+        tiles::Args gate_up{descriptors, 2U, 2304U, 2304U, nullptr, nullptr, 8U};
+        const tiles::GatheredGateUp source{tokens, 2304U, map, image};
+        const auto admits = [&](const tiles::Args& a, const tiles::GatheredGateUp& s) {
+            return tiles::gathered_gate_up_admits(a, s, 16U, 32U);
+        };
+        check(admits(gate_up, source), "gathered gate-up: admitted");
+        auto tall = gate_up;
+        tall.max_tile_rows = 17U;
+        auto unknown = gate_up;
+        unknown.max_tile_rows = 0U;
+        auto rebased = gate_up;
+        rebased.rebase_to = image;
+        auto fp16 = gate_up;
+        fp16.arithmetic = tiles::Arithmetic::pretile_fp16;
+        check(!admits(tall, source) && !admits(unknown, source) && !admits(rebased, source) && !admits(fp16, source) &&
+                  !admits(gate_up, {nullptr, 2304U, map, image}) && !admits(gate_up, {tokens, 2303U, map, image}) &&
+                  !admits(gate_up, {tokens, 2304U, nullptr, image}) && !admits(gate_up, {tokens, 2304U, map, nullptr}),
+              "gathered gate-up: tile rows, plain BF16 arithmetic, token rows, the map, the image base");
+    }
+
+    // Launches of the site-governed segments of one window visit (code paths; the rest of a visit does not change).
+    using cut::TailLevel;
+    const cut::WindowVisit local{};  // pass 0, local attention, add visit, taped
+    cut::WindowSites sites{};
+    check(cut::window_visit_launches(local, sites) == 2U + 2U + 7U + 2U + 5U + 4U + 5U, "window visit: the split chain, 27");
+    sites.level = TailLevel::tail;
+    sites.read_norm = true;
+    check(cut::window_visit_launches(local, sites) == 1U + 2U + 1U + 1U + 5U + 4U + 1U, "window visit: tails + read_norm, 15");
+    sites.qkv_join = sites.moe_plan = sites.controller_site = true;
+    sites.expert_prologue = true;
+    check(cut::window_visit_launches(local, sites) == 9U, "window visit: plan, join and expert prologue, 9");
+    sites.gather_gate_up = sites.controller_read = sites.norm_join = true;
+    check(cut::window_visit_launches(local, sites) == 8U, "window visit: the gathered gate-up, 8");
+    sites.persistent = true;
+    check(cut::window_visit_launches(local, sites) == 6U, "window visit: both persistent kernels, 6");
+    sites.expert_prologue = sites.gather_gate_up = false;  // forms not chosen by their measurement
+    check(cut::window_visit_launches(local, sites) == 8U, "window visit: persistent, split expert stage, 8");
+    // Physical layer 0 (no readout): the norm joins the projections' launch.
+    cut::WindowVisit first = local;
+    first.first_layer = true;
+    cut::WindowSites before{TailLevel::tail, true, true, true, true, false, true, false, false, false};
+    cut::WindowSites after = before;
+    after.norm_join = true;
+    check(cut::window_visit_launches(first, before) - cut::window_visit_launches(first, after) == 1U,
+          "first layer: the input norm leaves, one launch per step");
+    // A pass 1-2 visit: three attention controllers and the MoE controller.
+    cut::WindowVisit later = local;
+    later.pass0 = false;
+    later.full = true;
+    cut::WindowSites y{TailLevel::tail, true, true, true, true, false, true, false, false, false};
+    cut::WindowSites z = y;
+    z.controller_read = true;
+    check(cut::window_visit_launches(later, y) == 5U + 1U + 1U + 3U + 1U + 3U + 1U &&
+              cut::window_visit_launches(later, z) == 2U + 1U + 1U + 2U + 1U + 3U + 1U,
+          "pass 1-2 visit: controllers 5 + 3 -> 2 + 2");
+}
+
 }  // namespace
 
 int main() {
@@ -606,6 +859,7 @@ int main() {
     window();
     tails();
     launches();
+    joined_sites();
     std::printf("visit cut backend: %s\n", failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;
 }

@@ -7759,17 +7759,44 @@ Sites bound today on a resident decode or verify window:
   permutations and the tile descriptors of the grouped route come from one launch
   (`moe_core::device_grouped::enqueue_sparse`) instead of the scratch clear, count, scan, scatter and
   materialize launches. The tables are integers and copied weights, the same words.
-- `expert_prologue` (CUDA, BF16 operands, same windows): the expert down projection computes its BF16
+- `expert_prologue` (CUDA, BF16 operands, decode windows): the expert down projection computes its BF16
   activation pairs from the gate-up FP32 rows with the function of the activation launch
   (`cuda::core::mma::microscaled::launch_activated_down`, the decode-form tile), so the activation
-  launch is gone. The route weights stay in the combine: scaling the activation instead would change
-  the down sums.
+  launch is gone. The row it activates is the one its descriptor's input addresses. The route weights
+  stay in the combine: scaling the activation instead would change the down sums (that is the FAST
+  lever below).
+- `gather_gate_up` (CUDA, BF16 operands, decode windows): the expert gate-up projection reads the FP32
+  token rows through the plan's assignment map and encodes them with the gather's function
+  (`launch_gathered_gate_up`, the decode-form tile), so the gather launch is gone.
 - `qkv_join` (CUDA, windows of 2 to 8 rows): every projection group of the attention prologue (six
   projections on a local visit, eight on a full one) is one grouped rows launch
-  (`cuda_core::enqueue_bf16_dense_row_groups`) instead of one launch per group of four.
-- `controller_site` (CUDA, windows of 2 to 16 rows, pass 1 and 2): the q / k / v controllers keep their
-  readouts and share one down and one gate launch (`cuda_core::controller_block_down` / `_gate` over
-  the site's streams), each on its own scratch slice.
+  (`cuda_core::enqueue_bf16_dense_row_groups`) instead of one launch per group of four. Only on the
+  dense routes whose own launches run that rows tile: the ordinary short projection and the rows
+  planner of a packed verify window. The tensor route and a low-precision prompt plan keep their
+  launches.
+- `norm_join` (CUDA, windows of 2 to 8 rows, pass 0 without a readout): the layer-input RMSNorm is the
+  row prologue of the joined projections' tile (`src/cuda/core/dense/bf16_rows_join.hpp`). Every CTA
+  reduces each row with the norm kernel's own tree and the tile computes the values it would have
+  loaded; one CTA per norm also stores the normalized rows.
+- `controller_site` (CUDA, windows of 2 to 16 rows, pass 1 and 2): the q / k / v controllers share one
+  down and one gate launch (`cuda_core::controller_block_down` / `_gate` over the site's streams), each
+  on its own scratch slice.
+- `controller_read` (CUDA, windows of 2 to 16 rows, pass 1 and 2): the down launch of a narrow controller
+  computes the controller's bank readout itself and stores it for the gate launch
+  (`cuda_core::controller_block_banks_admits`), so the readout launch is gone: two launches per
+  controller, or two for the whole site.
+
+The two expert stage forms use the decode-form tile, whose CTAs each recompute the prologue of their
+rows, where the split chain may run another schedule. The visit cut does not force them. Each is taken
+with `STRIX_EXPERT_PROLOGUE=1` / `STRIX_EXPERT_GATHER=1`, refused with `0`, and when unset only if both
+of its costs are given and the fused stage is the cheaper one (`STRIX_EXPERT_PROLOGUE_SPLIT_US` and
+`_FUSED_US`, `STRIX_EXPERT_GATHER_SPLIT_US` and `_FUSED_US`, microseconds from
+`strix-visit-cut-cuda-fixture stagecost`). `strix-expert-stage-form/v1` reports each choice.
+
+`STRIX_MOE_ROUTE_FOLD=1` (default off, FAST and TURBO only, never EXACT) is a separate lever on top of
+`expert_prologue`: the route weight multiplies the expert activation before its BF16 store and the
+combine adds the down rows without weights. It changes bits, so it needs the composite FAST gate v2
+before any tier takes it by default; `strix-moe-route-fold/v1` reports the request.
 - `read_norm` and `conv_add` (CUDA): the bank readout with the layer-input norm of a pass-0 site, and
   the lane post convolution with its residual add, each as one launch for any row count (the bodies
   of `STRIX_CUDA_DECODE_RESIDUAL_FUSION`).
@@ -7794,9 +7821,18 @@ every CTA crossed the barrier. The barrier words clear themselves, so a captured
 kernel without a clearing node. The launch is refused, and the two launches stay, when the device
 cannot hold the whole grid at once. Two barrier kernels of different streams must not run on one
 device at the same time: the first backend to launch one owns them for the process until it is
-destroyed (`visit_barrier::claim`), and any other stream keeps its two launches. After a failed stage
-the backend zeroes the barrier words before the next persistent launch. The other stages of a visit
-keep their own launches.
+destroyed (`visit_barrier::claim`), and any other stream keeps its two launches.
+
+A second body uses the same barrier: on a pass-0 site with a readout, the bank readout with its
+layer-input norm and the joined q / k / v projections are two phases of one kernel
+(`read_norm_join`, `cuda_core::dense_mma3_rows_grouped_site`).
+
+The barrier words carry the launch's epoch. A block counts itself with a compare-and-swap that restarts
+the count whenever the word holds another launch's tag, so a launch never passes on what another launch
+left there. Every eager launch has its own epoch. A captured launch keeps the epoch of its capture, and
+the last block to pass clears the words for the next replay. After a failed stage, or an error the
+runtime still reports at the start of a chunk, the backend also zeroes the words before the next
+persistent launch. The other stages of a visit keep their own launches.
 
 ## Experimental shared attention and expert candidates
 

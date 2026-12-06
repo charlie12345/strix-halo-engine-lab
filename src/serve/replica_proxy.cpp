@@ -247,10 +247,10 @@ void ReplicaProxy::handle(const HttpRequest& request, HttpResponseWriter& respon
 void ReplicaProxy::forward(const HttpRequest& request, HttpResponseWriter& response) {
     RouteKeyStorage storage;
     auto route = route_request_from_http(request.path, request.header("x-session-id"), request.body, storage);
-    const bool generation = request.method == "POST" && (request.path == "/v1/chat/completions" ||
+    const bool generates_tokens = request.method == "POST" && (request.path == "/v1/chat/completions" ||
         request.path == "/v1/completions" || request.path == "/v1/responses" ||
         (request.path.starts_with("/v1/sessions/") && request.path.ends_with("/generate")));
-    if (generation && config_.kv_bytes_per_token != 0U) {
+    if (generates_tokens && config_.kv_bytes_per_token != 0U) {
         const auto rows = std::max<std::uint64_t>(1U, route.estimated_tokens);
         route.kv_bytes_required = rows > UINT64_MAX / config_.kv_bytes_per_token ?
             UINT64_MAX : rows * config_.kv_bytes_per_token;

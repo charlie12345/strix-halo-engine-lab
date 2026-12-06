@@ -7,7 +7,7 @@ Read levers through `strix::levers::raw()` (or the governed `strix::envcfg` help
 set of the one profile resolver is published in process (`strix::levers::publish`); the environment is an
 input layer and, until every site is converted, a compatibility export.
 
-Switches: 1855. Undocumented: 941. Unreferenced candidates: 201.
+Switches: 1855. Undocumented: 941. Unreferenced candidates: 204.
 
 Columns: type (flag/integer/number/bytes/choice/text/mixed), default (on/off for governed flags, `site` =
 decided at the read site) and doc (first reference, **UNDOCUMENTED** if none).
@@ -140,6 +140,7 @@ Removal candidates, not proven dead.
 - `STRIX_MTP_FLASH_CONFIDENCE`
 - `STRIX_MTP_FLASH_POLICY`
 - `STRIX_MTP_FLASH_VOCAB`
+- `STRIX_MTP_VERIFY_WIDTH_PROOF`
 - `STRIX_MTP_WIDE_ANCHOR`
 - `STRIX_PAGED_KV_FUSED_STORE`
 - `STRIX_PAIR_FAILURE_NOTICE`
@@ -174,6 +175,7 @@ Removal candidates, not proven dead.
 - `STRIX_QWEN_PACKED_GDN_GROUPED`
 - `STRIX_QWEN_PAIR_LOGITS_DIGEST`
 - `STRIX_QWEN_PF_PIPE_PEER`
+- `STRIX_QWEN_PF_PIPE_RANK`
 - `STRIX_QWEN_PREFILL_LOWBIT_PLAN`
 - `STRIX_RESIDENT_ATTENTION_WEIGHT_RECEIPT`
 - `STRIX_RESIDENT_BATCHED_HEAD`
@@ -187,6 +189,7 @@ Removal candidates, not proven dead.
 - `STRIX_RESIDENT_PREFILL_PINNED`
 - `STRIX_RESIDENT_PREFILL_RECEIPT`
 - `STRIX_RESIDENT_VERIFY_HEAD_ROWS`
+- `STRIX_RTX_IMPORT_PARKED`
 - `STRIX_SERVE_BATCH_SAMPLE_ROWS`
 - `STRIX_SERVE_BLOCK_VERIFY_DENSE`
 - `STRIX_SERVE_BLOCK_VERIFY_HEAD`

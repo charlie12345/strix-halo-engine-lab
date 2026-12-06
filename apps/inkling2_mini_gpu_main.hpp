@@ -618,8 +618,7 @@ inline void run_gate(const char* checkpoint, Options& options, std::span<const s
 #if !defined(__HIPCC__)
     const auto form = mini_kv_form(options.kv);
     const bool host_tail = options.kv_host_tail_rows != 0U;
-    const bool row_split = serve::resident_cuda_row_split_kv(form, options.kv_paged, host_tail,
-                                                            options.decode_step.attention);
+    const bool row_split = serve::resident_cuda_row_split_kv(form, options.kv_paged, host_tail);
     const auto attention = serve::resolve_resident_cuda_decode_attention(options.tier.profile, row_split,
         options.weights.tier.env, options.decode_step.attention, &std::cerr);
     if (options.decode_step.enabled || (mode == session::HeadGateMode::decode && attention.row_split)) {

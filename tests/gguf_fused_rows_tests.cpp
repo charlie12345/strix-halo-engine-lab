@@ -4,6 +4,7 @@
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
 
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -315,6 +316,89 @@ int main() {
             return false;
         };
         check(refuses_h32(h32.info, false), "H32 pack requires TURBO");
+        namespace basis = strix::moe_core::h32;
+        namespace packs = strix::qwen_packs;
+        check(!packs::admit_cuda_h32(h32.info).pack, "CUDA requires the H32 version marker");
+        Builder cuda_h32;
+        cuda_h32.info.metadata = {h32.info.metadata.front(), u("qwen4exp.block_count", 1),
+            u("qwen4exp.embedding_length", 96), u("qwen4exp.expert_feed_forward_length", 64),
+            u("qwen4exp.expert_count", 2)};
+        MetadataEntry marker;
+        marker.key = basis::metadata_key;
+        marker.type = strix::gguf::ValueType::string;
+        marker.string_value = basis::version;
+        cuda_h32.info.metadata.push_back(marker);
+        const auto add_expert = [&](const char* name, unsigned k, unsigned n) {
+            cuda_h32.add(name, rotated, k, n * 2U);
+            cuda_h32.info.tensors.back().dimensions = {k, n, 2};
+        };
+        add_expert("blk.0.ffn_gate_exps.weight", 96, 64);
+        add_expert("blk.0.ffn_up_exps.weight", 96, 64);
+        add_expert("blk.0.ffn_down_exps.weight", 64, 96);
+        cuda_h32.add("per_layer_token_embd.weight", packs::t::bf16, 32, 2);
+        cuda_h32.add("token_embd.weight", q8_0, 96, 2);
+        cuda_h32.add("output.weight", q8_0, 96, 2);
+        check(row_bytes(rotated, 96) == 54, "CUDA H32 K96 uses three 18-byte blocks");
+        const auto accept_cuda = [&](const FileInfo& info) { return packs::admit_file(info, basis::version).pack; };
+        check(accept_cuda(cuda_h32.info) && accept_cuda(cuda_h32.info)->id == packs::qwen4_h32_pack_id,
+              "CUDA admits the versioned H32 pack");
+        check(!packs::admit_file(cuda_h32.info).pack, "the incumbent CUDA/EXACT reader rejects type 201");
+        for (const auto ple_type : {packs::t::bf16, packs::t::iq4_nl, packs::t::q5_1}) {
+            auto ple_info = cuda_h32.info;
+            ple_info.tensors[3].ggml_type = ple_type;
+            check(accept_cuda(ple_info) != nullptr, "H32 keeps an admitted PLE type");
+        }
+        auto bad = cuda_h32.info;
+        bad.metadata.back().string_value = "h32-iq4-nl-v2";
+        check(!accept_cuda(bad), "CUDA refuses an unknown H32 version");
+        bad = cuda_h32.info;
+        bad.tensors[2].dimensions[0] = 33;
+        check(!accept_cuda(bad), "CUDA refuses a partial K32 group");
+        bad = cuda_h32.info;
+        bad.tensors[2].dimensions.pop_back();
+        check(!accept_cuda(bad), "CUDA refuses the wrong expert tensor rank");
+        bad = cuda_h32.info;
+        bad.tensors.erase(bad.tensors.begin() + 2);
+        check(!accept_cuda(bad), "CUDA refuses a missing down projection");
+        bad = cuda_h32.info;
+        bad.tensors[1].ggml_type = iq4_nl;
+        check(!accept_cuda(bad), "CUDA refuses a mixed expert basis");
+
+        for (unsigned block = 0; block < 3; ++block) {
+            float values[basis::width]{}, original[basis::width]{};
+            for (unsigned j = 0; j < basis::width; ++j)
+                values[j] = original[j] = static_cast<float>(static_cast<int>(j * 3U + block) % 17 - 8);
+            basis::butterfly_fragment(values, 0, [](float value, unsigned) { return value; });
+            for (unsigned out = 0; out < basis::width; ++out) {
+                float sum = 0.0F;
+                for (unsigned j = 0; j < basis::width; ++j) {
+                    const bool minus = ((0x6a09e667U >> j) ^ static_cast<unsigned>(std::popcount(j & out))) & 1U;
+                    sum += minus ? -original[j] : original[j];
+                }
+                check(values[out] == sum * basis::norm, "H32 signed butterfly matches the Sylvester matrix");
+            }
+            // Emulate the CUDA eight-lane exchange with an independent
+            // direct evaluation of each requested peer at the previous stage.
+            for (unsigned lane = 0; lane < 8; ++lane) {
+                float fragment[4]{};
+                for (unsigned j = 0; j < 4; ++j) fragment[j] = original[4U * lane + j];
+                unsigned calls = 0;
+                basis::butterfly_fragment(fragment, 4U * lane, [&](float, unsigned stride) {
+                    const unsigned span = stride * 4U;
+                    const unsigned peer = 4U * (lane ^ stride) + calls++ % 4U;
+                    const unsigned base = peer - peer % span;
+                    float sum = 0.0F;
+                    for (unsigned j = 0; j < span; ++j) {
+                        const bool minus = ((0x6a09e667U >> (base + j)) ^
+                            static_cast<unsigned>(std::popcount(j & (peer % span)))) & 1U;
+                        sum += minus ? -original[base + j] : original[base + j];
+                    }
+                    return sum;
+                });
+                for (unsigned j = 0; j < 4; ++j)
+                    check(fragment[j] == values[4U * lane + j], "H32 CUDA fragment traversal covers all signs and groups");
+            }
+        }
         for (auto& t : h32.info.tensors)
             if (t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q8_0;
         check(refuses_h32(h32.info, true), "H32 mixed basis is refused");

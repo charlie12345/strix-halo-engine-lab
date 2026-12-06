@@ -248,7 +248,7 @@ KnownFixture make_known_fixture(const strix::ModelContract& model, std::uint32_t
         } else if (step.op == strix::SerialOp::ple) {
             // Only metadata is retained. A start-fault backend below never
             // accesses this table or claims a real PLE numerical baseline.
-            const auto hash = strix::build_ple_history_hash_contract(model);
+            const auto hash = strix::build_ple_hash_contract(model);
             strix::ManifestTensor table;
             table.name = "fixture.ngram_table.weight";
             table.role = strix::TensorRole::ngram_table;
@@ -320,20 +320,20 @@ void throwing_window_preflight(const strix::ExecutionDispatchContext&, void* opa
     ++static_cast<WindowTrace*>(opaque)->admissions;
     throw std::runtime_error("late row1 terminal metadata admission failure");
 }
-class StartFaultLookup final : public strix::PleEmbeddingLookupBackend {
+class StartFaultLookup final : public strix::PleLookupBackend {
 public:
     explicit StartFaultLookup(bool zero) : zero_(zero) {}
     std::uint32_t starts = 0, cancels = 0;
     std::uint64_t implementation_identity() const noexcept override { return 0x54455354504c4531ULL; }
-    strix::PleEmbeddingLookupHandle start(const strix::PleEmbeddingLookupRequest&) override {
+    strix::PleLookupHandle start(const strix::PleLookupRequest&) override {
         ++starts;
         if (zero_) return 0;
         throw std::runtime_error("lookup start failure before mutation");
     }
-    void finish(strix::PleEmbeddingLookupHandle, std::span<std::byte>) override {
+    void finish(strix::PleLookupHandle, std::span<std::byte>) override {
         throw std::logic_error("a failed start has no finishable handle");
     }
-    void cancel(strix::PleEmbeddingLookupHandle) noexcept override { ++cancels; }
+    void cancel(strix::PleLookupHandle) noexcept override { ++cancels; }
 private:
     bool zero_;
 };
@@ -625,17 +625,6 @@ void prefill_hc_fold_host_test(const strix::ModelContract& model) {
         prefill_fold_rows(16U) && prefill_fold_rows(24U), "HC fold admits only complete rows tiles from 16 rows");
 
     KnownRuntimeFixture f(model, false, false, 8U, false, KnownWindowOutputPolicy::all_rows, true);
-    // The fold reads the elementwise rows entries: bind combine and inject to their HIP kernels (as the YaRN and
-    // elementwise-rows tests do), so combine_inject_rows promotes them.
-    for (std::size_t i = 0; i < f.source.serial.execution.steps.size(); ++i) {
-        const auto op = f.source.serial.execution.steps[i].op;
-        auto& id = f.source.serial.bindings.bindings[i].kernel_id;
-        if (op == SerialOp::attn_inject || op == SerialOp::mlp_inject) id = "hip.inject.bf16.h2560.hc4.r1.c1";
-        else if (op == SerialOp::moe_combine) id = "hip.moe_combine.bf16.h2560.hc4.r1.c1";
-    }
-    for (const char* id : {"hip.inject.bf16.h2560.hc4.r1.c1", "hip.moe_combine.bf16.h2560.hc4.r1.c1"})
-        f.registry.add_kernel_launcher({id, 0x544553544b45524eULL, &recording_window_kernel, &f.trace,
-            &recording_window_preflight});
     KnownPrefillRequest request;
     request.compact_prefill_storage_built = true;  // model the storage build, as the other request fixtures here do
     request.logical_rows = 32U;
@@ -1491,10 +1480,10 @@ void known_window_runtime_tests(const strix::ModelContract& model) {
     for (const bool zero : {false, true}) {
         KnownRuntimeFixture candidate(model);
         StartFaultLookup lookup(zero);
-        const auto hash = strix::build_ple_history_hash_contract(model);
-        strix::PleEmbeddingLookupPrefetchState prefetch;
-        candidate.resources.ple_embedding_lookup = &lookup;
-        candidate.resources.ple_history_hash_contract = &hash;
+        const auto hash = strix::build_ple_hash_contract(model);
+        strix::PleLookupPrefetchState prefetch;
+        candidate.resources.ple_lookup = &lookup;
+        candidate.resources.ple_hash_contract = &hash;
         candidate.resources.ple_prefetch = &prefetch;
         candidate.session.runtime_compatibility_identity = strix::build_runtime_execution_identities(
             candidate.source.serial.execution_identity, candidate.source.serial.arena,

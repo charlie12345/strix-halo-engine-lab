@@ -3,6 +3,8 @@
 // chain steps, accept() after a partial verify) without any GPU, and that the device-fed chain (engine feed hooks) issues the
 // same calls and proposes the same ids as the host-fed chain with at most one synchronizing read per draft.
 #include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/draft_reference.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 
@@ -12,6 +14,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <limits>
 #include <string>
@@ -23,6 +26,63 @@ namespace sp = strix::spec;
 #define MC_CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); std::exit(1); } } while (0)
 
 namespace {
+void resident_mtp_depth_policy() {
+    MC_CHECK(!sp::parse_mtp_depth_policy("").fixed() && !sp::parse_mtp_depth_policy("adaptive").fixed(),
+             "adaptive is the default depth policy");
+    for (std::uint32_t n = 1; n <= 8; ++n) {
+        const auto policy = sp::parse_mtp_depth_policy("fixed:" + std::to_string(n));
+        MC_CHECK(policy.fixed() && policy.fixed_depth == n, "fixed depth %u parses", n);
+        MC_CHECK(policy.cap(0U) == 0U && policy.cap(n - 1U) == n - 1U && policy.cap(n + 1U) == n,
+                 "fixed depth %u respects the admission limit", n);
+    }
+    for (const auto* invalid : {"fixed", "fixed:", "fixed:0", "fixed:9", "fixed:03", "fixed:+3", "fixed:3 ",
+                                "adaptive:3", " fixed:3"}) {
+        try {
+            (void)sp::parse_mtp_depth_policy(invalid);
+            MC_CHECK(false, "accepted invalid depth policy %s", invalid);
+        } catch (const std::invalid_argument& error) {
+            MC_CHECK(std::string_view(error.what()).starts_with(sp::mtp_depth_policy_env),
+                     "invalid policy diagnoses the switch");
+        }
+    }
+
+    // The CPU enqueues dependent slot operations. Only a synchronization
+    // runs the queued device operations or makes their replies visible here.
+    const auto run = [](sp::MtpDepthPolicy policy, std::uint32_t limit) {
+        const auto depth = policy.cap(limit);
+        std::vector<std::function<void()>> queue;
+        std::vector<std::uint32_t> slots(depth + 1U, 0);
+        slots.front() = 50;
+        std::string order;
+        std::uint32_t submitted = 0;
+        const auto synchronize = [&] {
+            order += 'S';
+            for (const auto& operation : queue) operation();
+            queue.clear();
+        };
+        sp::run_resident_draft_chain_steps([&] {
+            if (submitted == depth) return false;
+            order += 'D';
+            queue.push_back([&, k = submitted] { slots[k + 1U] = slots[k] + 1U; });
+            return true;
+        }, [&] {
+            ++submitted;
+            if (policy.needs_step_reply(submitted, depth, true)) synchronize();
+            return submitted < depth;
+        });
+        if (policy.fixed() && depth)
+            MC_CHECK(slots.back() == 0U, "fixed drafting has no visible reply before verification");
+        order += 'V';
+        synchronize();
+        MC_CHECK(slots.back() == 50U + depth, "consecutive device slots feed the verifier");
+        return order;
+    };
+    const auto fixed = sp::parse_mtp_depth_policy("fixed:3");
+    MC_CHECK(run(fixed, 7) == "DDDVS", "fixed chain submits all drafts before the verify boundary");
+    MC_CHECK(run(fixed, 2) == "DDVS" && run(fixed, 0) == "VS", "budget caps the fixed chain");
+    MC_CHECK(run({}, 3) == "DSDSDVS", "adaptive chain still observes intermediate replies");
+}
+
 constexpr unsigned kH = 4;
 struct FakeRows {
     const std::uint32_t* top = nullptr;
@@ -483,6 +543,7 @@ void round_drafts_equal_lane_drafts() {
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
 int main() {
+    resident_mtp_depth_policy();
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
         const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);

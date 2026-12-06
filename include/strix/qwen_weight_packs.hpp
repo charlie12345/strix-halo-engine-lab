@@ -14,6 +14,7 @@
 #include "strix/moe/h32.hpp"
 #include "strix/weight_pack.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -31,11 +32,12 @@ inline constexpr std::string_view gsq_bf16_contract="gsq-iq-bf16mma-cuda-v1";
 // TURBO integer tensor-core GSQ experts (shared A8 int8 activations x integer codes, exact int32 group dots, one FP32 FMA per
 // group; src/cuda/core/turbo_i8.hpp). TURBO class: selected by the TURBO profile or explicitly, never by EXACT/FAST.
 inline constexpr std::string_view gsq_i8_turbo_contract="gsq-iq-i8mma-turbo-cuda-v1";
-enum class ExpertArithmetic : std::uint8_t { incumbent, gsq_a8_dot4, gsq_bf16_mma, gsq_i8_turbo };
+enum class ExpertArithmetic : std::uint8_t { incumbent, gsq_a8_dot4, gsq_bf16_mma, gsq_i8_turbo, h32_iq4_nl };
 inline constexpr std::string_view expert_arithmetic_name(ExpertArithmetic arithmetic) {
     return arithmetic==ExpertArithmetic::incumbent?"incumbent":
            arithmetic==ExpertArithmetic::gsq_a8_dot4?gsq_a8_contract:
-           arithmetic==ExpertArithmetic::gsq_bf16_mma?gsq_bf16_contract:gsq_i8_turbo_contract;
+           arithmetic==ExpertArithmetic::gsq_bf16_mma?gsq_bf16_contract:
+           arithmetic==ExpertArithmetic::h32_iq4_nl?moe_core::h32::version:gsq_i8_turbo_contract;
 }
 
 namespace t {
@@ -168,7 +170,7 @@ inline constexpr std::array<weight_pack::Rule, 7> qwen4_h32_rules{{
 inline constexpr std::string_view qwen4_h32_pack_id = "qwen4-h32-iq4-nl-v1";
 inline constexpr weight_pack::Decl qwen4_h32_pack{
     qwen4_h32_pack_id, "turbo:h32-iq4-nl-v1",
-    "K32 signed Hadamard basis with IQ4_NL routed experts (unqualified HIP TURBO)", qwen4_h32_rules};
+    "K32 signed Hadamard basis with IQ4_NL routed experts (unqualified TURBO)", qwen4_h32_rules};
 inline constexpr std::array<weight_pack::Decl, 5> qwen4_explicit{
     {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_q8hc_pack, qwen4_h32_pack}};
 inline bool has_h32_experts(const gguf::FileInfo& info) {
@@ -198,15 +200,67 @@ inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     }
     return admission;
 }
-// All entry points using the HIP Qwen app share this asset/tier decision.
+// Early HIP packs predate the basis metadata. Type 201 identified v1 in those
+// files. A declared basis must always be understood.
 inline void require_qwen4_h32_pack(const gguf::FileInfo& info, bool turbo) {
     if (!has_h32_experts(info)) return;
     if (!turbo) throw std::invalid_argument("H32 IQ4_NL experts require --profile turbo");
+    const auto* basis = info.find_metadata(moe_core::h32::metadata_key);
+    if (basis && (basis->type != gguf::ValueType::string || basis->string_value != moe_core::h32::version))
+        throw std::invalid_argument("H32 IQ4_NL has an unsupported strix.expert_basis version");
     const auto* architecture = info.find_metadata("general.architecture");
     const auto admitted = admit_qwen4_pack(info);
     if (!architecture || architecture->string_value != "qwen4exp" ||
         !admitted.pack || admitted.pack->id != qwen4_h32_pack_id)
         throw std::invalid_argument("H32 IQ4_NL requires a Qwen4 pack with all routed expert roles in its H32 basis");
+}
+
+// CUDA's staged expert source requires the versioned converter contract and
+// complete rank-three triplets for the described model.
+inline weight_pack::Admission admit_cuda_h32(const gguf::FileInfo& info) {
+    using namespace moe_core;
+    auto admission = admit_qwen4_pack(info);
+    const auto decline = [&](std::string reason) {
+        admission.pack = nullptr;
+        admission.reason = std::move(reason);
+        return admission;
+    };
+    const auto* basis = info.find_metadata(h32::metadata_key);
+    if (!basis || basis->type != gguf::ValueType::string || basis->string_value != h32::version)
+        return decline("CUDA H32 IQ4_NL requires strix.expert_basis=h32-iq4-nl-v1");
+    const auto* architecture = info.find_metadata("general.architecture");
+    if (!architecture || architecture->string_value != "qwen4exp" ||
+        !admission.pack || admission.pack->id != qwen4_h32_pack_id)
+        return decline("CUDA H32 IQ4_NL requires a Qwen4 pack with all routed expert roles in its H32 basis");
+    const auto number = [&](const char* key) {
+        const auto* entry = info.find_metadata(key);
+        return entry ? entry->unsigned_value.value_or(0) : 0U;
+    };
+    const auto layers = number("qwen4exp.block_count");
+    const auto hidden = number("qwen4exp.embedding_length");
+    const auto ffn = number("qwen4exp.expert_feed_forward_length");
+    const auto experts = number("qwen4exp.expert_count");
+    if (!layers || layers > info.tensors.size() / 3U || !hidden || !ffn || !experts ||
+        hidden % h32::width || ffn % h32::width)
+        return decline("CUDA H32 IQ4_NL requires complete K32 expert geometry");
+    const auto census = admission.tensors_by_type.find(h32::gguf_type);
+    if (census == admission.tensors_by_type.end() || census->second != layers * 3U)
+        return decline("CUDA H32 IQ4_NL requires one gate/up/down triplet per block");
+    for (std::uint64_t layer = 0; layer < layers; ++layer) {
+        const auto block = "blk." + std::to_string(layer) + ".ffn_";
+        for (const std::string_view role : {"gate", "up", "down"}) {
+            const auto name = block + std::string(role) + "_exps.weight";
+            const bool down = role == "down";
+            const std::array expected{down ? ffn : hidden, down ? hidden : ffn, experts};
+            const auto tensor = std::find_if(info.tensors.begin(), info.tensors.end(),
+                [&](const auto& t) { return t.name == name; });
+            if (tensor == info.tensors.end() || tensor->ggml_type != h32::gguf_type ||
+                !std::ranges::equal(tensor->dimensions, expected))
+                return decline("CUDA H32 IQ4_NL invalid expert geometry: " + name);
+        }
+    }
+    admission.reason.clear();
+    return admission;
 }
 
 // A TURBO-class pack (arithmetic "turbo:...") carries lossy bits: a run on it is labelled TURBO whatever the profile.
@@ -322,6 +376,9 @@ inline weight_pack::Admission admit(std::span<const weight_pack::Tensor> tensors
 }
 // The one entry point of the engine (driver load) and of --print-effective-config: the merged tensor list of every part.
 inline weight_pack::Admission admit_file(const gguf::FileInfo& info,std::string_view requested_arithmetic={}) {
+    if (requested_arithmetic == moe_core::h32::version) return admit_cuda_h32(info);
+    if (has_h32_experts(info) || info.find_metadata(moe_core::h32::metadata_key))
+        return {nullptr, "CUDA H32 IQ4_NL experts require --profile turbo with the H32 pack route", 0, {}};
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());
     for (const auto& t : info.tensors) v.push_back({t.name, t.ggml_type, t.dimensions});
@@ -334,24 +391,31 @@ inline weight_pack::Admission admit_file(const gguf::FileInfo& info,std::string_
     }
     return admission;
 }
-// Header-only read of every split part of `path` (no tensor data): the tensors of every part and the metadata of the
-// first (the split writer keeps the key/value section there).
-inline gguf::FileInfo read_model_parts(const std::string& path) {
+// Header-only inventory of every part. The primary header declares the basis
+// for the pack, including parts that omit duplicate metadata.
+inline gguf::FileInfo read_model_inventory(const std::string& path) {
     gguf::FileInfo all;
+    bool first = true;
     for (const auto& p : weight_pack::gguf_parts(path)) {
         auto part = gguf::read_file(p);
-        if (all.metadata.empty()) all.metadata = std::move(part.metadata);
+        if (first) {
+            all.metadata = std::move(part.metadata);
+            first = false;
+        } else if (const auto* basis = part.find_metadata(moe_core::h32::metadata_key)) {
+            const auto* primary = all.find_metadata(moe_core::h32::metadata_key);
+            if (!primary || primary->type != basis->type || primary->string_value != basis->string_value)
+                throw std::invalid_argument("split GGUF parts disagree on strix.expert_basis");
+        }
         for (auto& t : part.tensors) all.tensors.push_back(std::move(t));
     }
     return all;
 }
-// The admission of a model path.
 inline weight_pack::Admission admit_model(const std::string& path,std::string_view requested_arithmetic={}) {
-    return admit_file(read_model_parts(path),requested_arithmetic);
+    return admit_file(read_model_inventory(path),requested_arithmetic);
 }
 // The PLE projection label of a model path.
 inline PleProjectionLabel read_model_ple_projection_label(const std::string& path) {
-    return read_ple_projection_label(read_model_parts(path));
+    return read_ple_projection_label(read_model_inventory(path));
 }
 using weight_pack::hex64;
 

@@ -92,6 +92,85 @@ inline bool prepared_gqa_prologue_enabled() {
     return enabled;
 }
 
+// Opt-in levers next to the prologue switch (class exact: same bits, other launches or edges). Both stay OFF by
+// default until their device receipt; =1 enables (exact match), any other value keeps OFF.
+//  STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND: a replayed verify window (window lanes) runs the prologue in lane mode and
+//    its epilogue appends K/V through the slot-directory planes, as a replayed cohort does; OFF keeps the window
+//    prologue without a store and the attention's own append.
+//  STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL: the compiled-program prologue leaf declares the grid dependency wait its
+//    body already has (pdl_wait at entry) so the recipe takes a programmatic edge; OFF keeps the completion edge.
+enum class PreparedGqaPrologueLever : std::uint8_t { window_append, program_pdl };
+
+[[nodiscard]] constexpr const char* prepared_gqa_prologue_lever_name(PreparedGqaPrologueLever lever) noexcept {
+    return lever == PreparedGqaPrologueLever::window_append ? "STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND"
+                                                            : "STRIX_SERVE_PREPARED_GQA_PROLOGUE_PDL";
+}
+
+[[nodiscard]] inline bool prepared_gqa_prologue_lever_resolve(const char* raw) {
+    return envcfg::parse_flag(raw, false, EnvFlagMatch::exact);
+}
+
+inline bool prepared_gqa_prologue_lever(PreparedGqaPrologueLever lever) {
+    const auto resolve = [](PreparedGqaPrologueLever which) {
+        const char* name = prepared_gqa_prologue_lever_name(which);
+        const char* raw = envcfg::lookup_unrecorded(name);
+        const bool on = prepared_gqa_prologue_lever_resolve(raw);
+        envcfg::record(name, raw, on ? "1" : "0");
+        std::fprintf(stderr, "strix-gqa-prologue-lever/v1 lever=%s state=%s class=exact\n", name, on ? "on" : "off");
+        return on;
+    };
+    static const bool window_append = resolve(PreparedGqaPrologueLever::window_append);
+    static const bool program_pdl = resolve(PreparedGqaPrologueLever::program_pdl);
+    return lever == PreparedGqaPrologueLever::window_append ? window_append : program_pdl;
+}
+
+// Who stores a replayed verify window's K/V rows. One owner per row: the prologue (window lanes bound, the
+// attention then sees PreparedKvWrite::written) or the attention's append (every other answer).
+enum class PreparedGqaWindowAppend : std::uint8_t {
+    prologue,      // admitted: prologue lane mode with cache lanes
+    lever_off,     // STRIX_SERVE_PREPARED_GQA_WINDOW_APPEND not 1
+    prologue_off,  // the fused prologue is off (STRIX_SERVE_PREPARED_GQA_PROLOGUE=0 or a backend default)
+    not_window,    // no window replay, or the replay is the cohort (already bound by the cohort route)
+    backend,       // a backend without the lane-mode prologue store (HIP keeps the attention append)
+    cache_unbound, // the cache lanes declined (host keys, no slots, packed form not fusable, aliasing planes)
+    tape_unbound,  // a taped window whose tape planes are not in the slot directory
+};
+
+struct PreparedGqaWindowAppendFacts {
+    bool lever = false;
+    bool prologue = false;
+    bool window_replay = false;     // ResidentForwardPrograms::active_window_lanes() is set
+    bool cohort_replay = false;     // the replay is the active cohort lanes
+    bool lane_store_backend = false;
+    bool cache_lanes_bound = false; // bind_prepared_gqa_cache_lanes answered slots != 0
+    bool taped = false;             // some visit binds a convolution tape
+    bool tape_planes_bound = false; // both tape planes resolve through the slot directory
+};
+
+[[nodiscard]] constexpr PreparedGqaWindowAppend prepared_gqa_window_append(
+    const PreparedGqaWindowAppendFacts& facts) noexcept {
+    if (!facts.lever) return PreparedGqaWindowAppend::lever_off;
+    if (!facts.prologue) return PreparedGqaWindowAppend::prologue_off;
+    if (!facts.window_replay || facts.cohort_replay) return PreparedGqaWindowAppend::not_window;
+    if (!facts.lane_store_backend) return PreparedGqaWindowAppend::backend;
+    if (!facts.cache_lanes_bound) return PreparedGqaWindowAppend::cache_unbound;
+    if (facts.taped && !facts.tape_planes_bound) return PreparedGqaWindowAppend::tape_unbound;
+    return PreparedGqaWindowAppend::prologue;
+}
+
+[[nodiscard]] constexpr const char* prepared_gqa_window_append_name(PreparedGqaWindowAppend value) noexcept {
+    switch (value) {
+        case PreparedGqaWindowAppend::prologue: return "prologue";
+        case PreparedGqaWindowAppend::lever_off: return "lever_off";
+        case PreparedGqaWindowAppend::prologue_off: return "prologue_off";
+        case PreparedGqaWindowAppend::not_window: return "not_window";
+        case PreparedGqaWindowAppend::backend: return "backend";
+        case PreparedGqaWindowAppend::cache_unbound: return "cache_unbound";
+        case PreparedGqaWindowAppend::tape_unbound: return "tape_unbound";
+    }
+    return "unknown";
+}
+
 inline bool prepared_gqa_paged_store_admits(attn::kv_grouped_rows::Pages pages, kv::Form form,
                                              const unsigned* failure) {
     return failure && pages.block_rows == attn::kv_grouped_rows::page_rows_for(form) &&

@@ -756,7 +756,34 @@ void drafter_opt_out() {
     }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2) {
+        qo::Request r;
+        r.engine.model_gguf = argv[1];
+        r.engine.tables_dir = "tables";
+        r.engine.rope_table = "rope.bin";
+        r.inputs.env = [](const char*) -> const char* { return nullptr; };
+        r.blocks_typed = true;
+        r.no_mtp = true;
+        const auto h32 = strix::qwen_packs::ExpertArithmetic::h32_iq4_nl;
+        for (const auto entry : {qo::Entry::cli, qo::Entry::serve}) {
+            for (const auto profile : {pr::Name::standard, pr::Name::exact, pr::Name::fast}) {
+                r.profile = profile;
+                bool refused = false;
+                try { (void)qo::resolve(r, entry); }
+                catch (const std::invalid_argument& e) {
+                    refused = std::string_view(e.what()).find("require --profile turbo") != std::string_view::npos;
+                }
+                check(refused, "H32 rejects standard, EXACT and FAST on both entry points");
+            }
+        }
+        r.profile = pr::Name::turbo;
+        const auto cli = qo::resolve(r, qo::Entry::cli);
+        const auto serve = qo::resolve(r, qo::Entry::serve);
+        check(cli.config.expert_arithmetic == h32 && serve.config.expert_arithmetic == h32 &&
+              cli.contract == serve.contract && !cli.config.expert_narrow && !serve.config.expert_narrow,
+              "CLI and serve bind the same H32 arithmetic in every regime");
+    }
     drafter_opt_out();
     try {
         const Args expert={"--expert-arithmetic","gsq-iq3s-a8-dot4-cuda-v1"};

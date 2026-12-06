@@ -106,6 +106,15 @@ primera ronda rellenada de cada cubo imprime `strix-wide-verify-round/v1 ... mis
 imprime `strix-fixed-round/v2 state=... reason=...`. Las filas de verificación usan la misma aritmética fija por fila que
 el decode normal, así que los ids no dependen del ancho vivo.
 
+`STRIX_SERVE_FIXED_ROUND=shape` es la misma composición con una forma fija capturada (`FixedSpecRound::capture`,
+`include/strix/serve/fixed_spec_round.hpp`): una ronda toma el programa ancho rellenado solo si dos o más carriles
+vivos, cada uno con K + 1 filas, caben en el presupuesto de verificación, en la pasada física y en el plan admitido,
+los borradores residentes fueron admitidos y al menos una fila lleva borrador. Cualquier otra ronda sigue con la ronda
+estrecha en ese turno. Al arrancar el recibo añade `arm=shape control=round-off+implied-explicit` y cada cambio de
+decisión imprime `strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. El control de ids es el
+mismo binario con la ronda apagada y los ajustes compuestos fijados de forma explícita. `1` conserva el comportamiento
+actual.
+
 ## Profundidad servida fija
 
 `STRIX_SERVE_FIXED_DEPTH=1` (desactivado por defecto) aplica la regla de especulacion de referencia a la ronda
@@ -131,6 +140,27 @@ ya ejecutada. Una forma sin precio no es candidata y 7 sigue siendo la opcion po
 `reason=fixed-depth-tail`. Con `STRIX_SERVE_RECEIPT=1` cada ventana ocupada termina con una linea `serve run`:
 `steady_tok_s` (rondas del cohorte maximo), `tail_tok_s` y `tail_share` (rondas menores posteriores), `whole_tok_s`
 sobre `wall_ms`, `steady_basis=step_wall` y `tail_rounds` / `tail_trimmed`. Nunca EXACT; solo planificacion.
+
+## Ronda servida encadenada
+
+`STRIX_SERVE_ROUND_CHAIN=1` (apagado por defecto, FAST/TURBO) hace que una ronda de profundidad fija ya estable de la
+cohorte servida corra como un solo programa capturado: filas del objetivo, cabeza, prefijo voraz en el dispositivo,
+respuesta, avance en el dispositivo de la frontera del drafter de cada carril y el draft sucesor. Las propuestas de la
+ronda siguiente se calculan mientras el host lee la respuesta, confirma y planifica. Requiere una banda explicita de
+`STRIX_SERVE_FIXED_DEPTH` y entra cuando los mismos carriles verificaron las mismas filas tres rondas completas
+seguidas; una cohorte que admite o vacia carriles conserva la ronda de dos envios. El arranque imprime
+`strix-round-chain/v1 state=<on|off> reason=...`; al cerrar, la misma etiqueta informa `rounds`, `chained`,
+`prepared`, `launched`, `reused`, `missed` y `stretches`. Solo CUDA. Solo planificacion: las filas de verify corren el mismo programa.
+
+## Grupos de prompts junto a carriles que decodifican
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<filas>` (0 por defecto = desactivado; el programa CUDA TURBO wide fija 8192; EXACT
+nunca lo usa) permite que un grupo de prompts separado, formado mientras hay carriles decodificando, use las pasadas
+de grupo del ejecutor (pasadas x filas por miembro, como maximo `<filas>`) y hasta 64 miembros, como la rafaga en
+frio. Sin el, ese grupo contiene un solo trozo de prompt (128 filas por defecto en CUDA), y una rafaga de prompts
+cortos se prellena de uno o dos por ronda. El arranque imprime
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Solo planificacion: cada miembro ejecuta su
+clase de ruta en solitario, como en cualquier grupo de prompts.
 
 ## Lecturas adicionales
 

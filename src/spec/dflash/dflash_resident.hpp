@@ -993,7 +993,7 @@ public:
         return lane_context_bytes() * static_cast<std::uint64_t>(count);
     }
 
-    void release_round_lane(unsigned slot) {
+    void release_round_lane(unsigned slot, bool chained_successor = false) {
         if (!has_round_lane(slot) || round_ring_storage_) return;
         // The target has settled its speculative reply before retiring the
         // lane. Clear drafter graphs that captured the old physical rings.
@@ -1004,11 +1004,15 @@ public:
         if (round_drafts_) {
             round_drafts_->binding = 0U;
             round_drafts_->resident_shapes.clear();
-            round_drafts_->pending = false;
-            round_drafts_->foreground = false;
-            round_drafts_->lanes.clear();
-            std::ranges::fill(round_drafts_->offer_index, RoundDrafts::kMissing);
-            for (auto& context : lane_contexts_) context.frontier.reset();
+            if (chained_successor && round_drafts_->pending) {
+                round_drafts_->offer_index[slot] = RoundDrafts::kMissing;
+            } else {
+                round_drafts_->pending = false;
+                round_drafts_->foreground = false;
+                round_drafts_->lanes.clear();
+                std::ranges::fill(round_drafts_->offer_index, RoundDrafts::kMissing);
+                for (auto& context : lane_contexts_) context.frontier.reset();
+            }
         }
         lane_contexts_[slot] = {};
     }
@@ -1452,6 +1456,44 @@ public:
         }
         for (const auto& lane : round.lanes) lane_contexts_[lane.slot].frontier.reset();
         return false;
+    }
+
+    // The opt-in host chain can keep ready lanes across a changed grant.
+    // nullopt leaves the whole grant to the caller's usual foreground path.
+    // A partial hit drafts only the remaining lanes and counts as a miss.
+    std::optional<bool> reuse_chained_round_drafts(std::span<const LaneRequest> lanes, std::span<LaneOffer> offers) {
+        if (!round_drafts_ || !round_drafts_->pending) return std::nullopt;
+        auto& round = *round_drafts_;
+        round.ready.wait();  // the host-fed tail already enqueued the readback
+        round.replies.publish_pinned_read();
+        std::vector<std::size_t> foreground_indices;
+        const auto reuse = [&](std::size_t i, std::uint32_t prior) {
+            const auto& lane = lanes[i];
+            try {
+                round.replies.offer(prior, lane.count, vocab_out_, true, offers[i]);
+            } catch (const std::runtime_error&) {
+                return false;  // retry a bad reply from this lane's committed taps
+            }
+            lane_contexts_[lane.slot].frontier.publish(lane.position);
+            return true;
+        };
+        reconcile_host_round_drafts(lanes, std::span<const LaneRequest>(round.lanes), round.host.span(),
+            round.offer_index, foreground_indices, reuse, [&](auto slot) { lane_contexts_[slot].frontier.reset(); });
+        round.pending = false;
+        const auto reused = lanes.size() - foreground_indices.size();
+        if (reused == 0U) return std::nullopt;
+
+        if (!foreground_indices.empty()) {
+            std::vector<LaneRequest> foreground;
+            foreground.reserve(foreground_indices.size());
+            for (const auto index : foreground_indices) foreground.push_back(lanes[index]);
+            std::vector<LaneOffer> fresh(foreground.size());
+            draft_lanes(foreground, fresh);
+            for (std::size_t i = 0; i < fresh.size(); ++i) offers[foreground_indices[i]] = std::move(fresh[i]);
+        }
+        last_round_lanes_.assign(lanes.begin(), lanes.end());
+        ++round_reused_drafts_;
+        return reused == lanes.size() && reused == round.lanes.size();
     }
 
     [[nodiscard]] std::uint64_t round_reused_drafts() const noexcept { return round_reused_drafts_; }

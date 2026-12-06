@@ -227,6 +227,8 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
     out.config = r.engine;
     auto& c = out.config;
     const auto profile = r.profile.value_or(pr::Name::standard);
+    if (entry != Entry::serve && c.model_gguf.empty() && !default_model.empty())
+        c.model_gguf = std::string(default_model);
     out.kv = ::strix::session::kv_precision::resolve(profile, r.kv, cp::kKvCaps);  // refuses a precision without a path
     if (profile == pr::Name::turbo) {
         // TURBO on CUDA (qwen-turbo-v1): the weight toggle of strix/cuda/qwen_turbo.hpp plus this engine's lever table read
@@ -240,16 +242,46 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         out.resolution = cp::resolve(profile, r.inputs);
         out.choice = cp::choose(out.resolution);
     }
+    if (std::filesystem::is_regular_file(c.model_gguf)) {
+        const auto info = qwen_packs::read_model_inventory(c.model_gguf);
+        if (qwen_packs::has_h32_experts(info) || info.find_metadata(moe_core::h32::metadata_key)) {
+            if (profile != pr::Name::turbo)
+                throw std::invalid_argument("CUDA H32 IQ4_NL experts require --profile turbo");
+            const auto admitted = qwen_packs::admit_cuda_h32(info);
+            if (!admitted.pack) throw std::invalid_argument(admitted.reason);
+            if (c.expert_arithmetic != qwen_packs::ExpertArithmetic::incumbent || c.expert_narrow)
+                throw std::invalid_argument("CUDA H32 IQ4_NL requires the pack's own expert arithmetic");
+            if (c.turbo_onfly_nvfp4)
+                throw std::invalid_argument("CUDA H32 IQ4_NL requires --turbo-weights native");
+            for (auto& row : out.resolution.entries) {
+                if (row.lever->name != "expert_fast" && row.lever->name != "expert_turbo" &&
+                    row.lever->name != "expert_turbo_rows") continue;
+                if (row.value.empty() || row.value == "0") continue;
+                if (row.status == pr::Status::explicit_cli || row.status == pr::Status::explicit_env)
+                    throw std::invalid_argument("CUDA H32 IQ4_NL cannot use " + std::string(row.lever->name));
+                row.value = "0";
+                row.status = pr::Status::off;
+                row.ladder.clear();
+                row.reason = "the H32 IQ4_NL pack supplies the expert arithmetic";
+            }
+            out.choice = cp::choose(out.resolution);
+            c.expert_arithmetic = qwen_packs::ExpertArithmetic::h32_iq4_nl;
+        }
+    }
     apply(out.choice, c);
+    const bool h32 = c.expert_arithmetic == qwen_packs::ExpertArithmetic::h32_iq4_nl;
     c.qsa_kv_fp16 = out.kv.precision == cp::kvp::Precision::fp16;
     if (c.qsa_kv_fp16) {
+        if (h32) throw std::invalid_argument("CUDA H32 IQ4_NL requires the native KV image");
         if (entry != Entry::serve)
             throw std::invalid_argument("--kv fp16 requires the CUDA resident serve entry");
         if (c.forms.qsa_mma)
             throw std::invalid_argument("--kv fp16 requires --qsa-mma off");
     }
     auto allocation = ::strix::qwen::prefill_lowbit::from_environment(
-        entry == Entry::cli && !r.print_effective_config && weight::PrefillAllocation::eligible(profile));
+        (h32 || (entry == Entry::cli && !r.print_effective_config)) && weight::PrefillAllocation::eligible(profile));
+    if (h32 && (allocation || c.prefill_allocation))
+        throw std::invalid_argument("CUDA H32 IQ4_NL requires the native prefill images");
     if (allocation) c.prefill_allocation = std::make_shared<const weight::PrefillAllocation>(std::move(*allocation));
     if (r.no_mtp) {
         c.mtp_sidecar_gguf.clear();
@@ -322,8 +354,7 @@ inline Resolved resolve(const Request& r, Entry entry, std::string_view default_
         c.moe_real_rows = pick.on;
         out.moe_real_rows_origin = ::strix::lever::origin_name(pick.origin);
     }
-    if (entry != Entry::serve && c.model_gguf.empty() && !default_model.empty()) {
-        c.model_gguf = std::string(default_model);
+    if (entry != Entry::serve && r.engine.model_gguf.empty() && !default_model.empty()) {
         name("model_gguf", c.model_gguf, "prefill service default file name when --model is absent");
     }
     // Served MTP by default: a registry draft trained for this target (its declared architecture and shape) beside the
@@ -374,6 +405,8 @@ inline std::string effective_config_json(const Resolved& r) {
     out.set("kv", ::strix::serve::parse_json(r.kv.json()));
     out.set("arithmetic_contract", J(r.contract));
     out.set("expert_arithmetic",J(std::string(qwen_packs::expert_arithmetic_name(c.expert_arithmetic))));
+    if (c.expert_arithmetic == qwen_packs::ExpertArithmetic::h32_iq4_nl)
+        out.set("weight_pack_id", J(qwen_packs::qwen4_h32_pack_id));
     if (c.expert_narrow) {  // per-regime experts (TURBO): absent otherwise, so exact/fast receipts keep their bytes
         auto regime = J::object();
         regime.set("prefill_blocks_min_rows", J(static_cast<std::uint64_t>(c.expert_regime_min_rows)));

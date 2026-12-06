@@ -133,6 +133,14 @@ EXACT is never affected; HIP declines it. Startup prints `strix-fixed-round/v2 s
 rows use the same fixed per-row arithmetic as plain decode, so generated ids do not depend on the live width.
 Today only Inkling binds the switch; the bound state is process-wide (one tier per process).
 
+`STRIX_SERVE_FIXED_ROUND=shape` is the same composition with a captured fixed shape
+(`FixedSpecRound::capture`, `include/strix/serve/fixed_spec_round.hpp`): a round takes the padded wide program only
+when two or more live lanes, each with K + 1 rows, fit the verify budget, the physical pass and the admitted plan,
+the resident drafts were admitted and at least one row is drafted. Any other round keeps the narrow round for that
+turn. Startup adds `arm=shape control=round-off+implied-explicit` to the receipt, and each change of decision prints
+`strix-fixed-round-shape/v1 width=... status=captured|narrow reason=...`. The ids control is the same binary with the
+round off and the composed settings bound explicitly. `1` keeps the incumbent behaviour.
+
 ## Fixed served depth
 
 `STRIX_SERVE_FIXED_DEPTH=1` (default off) applies the reference speculation rule to the ordinary served cohort
@@ -156,6 +164,28 @@ scaled by live over startup on a shape of that width that has run. A shape witho
 ends with one `serve run` line: `steady_tok_s` (the rounds of the peak cohort), `tail_tok_s` and `tail_share`
 (the smaller rounds after it), `whole_tok_s` over `wall_ms`, `steady_basis=step_wall` (whole scheduler steps), and
 `tail_rounds` / `tail_trimmed`. Never EXACT; scheduling only.
+
+## Chained served round
+
+`STRIX_SERVE_ROUND_CHAIN=1` (default off, FAST/TURBO) lets a settled fixed-depth round of the served cohort run as one
+captured program: target rows, head, device greedy prefix, reply, the device advance of every lane's drafter frontier
+and the successor draft. The next round's proposals are then computed while the host reads the reply, commits and
+plans, instead of after the scheduler grants them. It needs an explicit `STRIX_SERVE_FIXED_DEPTH` band (a fixed-depth
+round has no price to wait for) and engages once the same lanes verified the same rows for three whole rounds in a
+row; a cohort that is admitting or draining lanes keeps the two-submission round, and a successor the next grant
+cannot use falls back to the foreground draft. Startup prints `strix-round-chain/v1 state=<on|off> reason=...
+settle_rounds=3 band_rows=<rows>`; at close the same tag reports `rounds`, `chained`, `prepared`, `launched`, `reused`, `missed`
+and `stretches`. A miss rebuilds the drafter context of that round's lanes, so the chain pays on cohorts whose lanes
+stay together. CUDA only (HIP declines with `reason=backend`). Scheduling only: the verify rows run the same target program.
+
+## Prompt groups beside decoding lanes
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<rows>` (default 0 = off; the CUDA TURBO wide program binds 8192; EXACT never runs
+it) lets a separate prompt group formed while lanes decode take the executor's group passes (passes x member rows,
+at most `<rows>`) and up to 64 members, as the cold burst does. Without it, such a group holds one prompt slice
+(128 rows by default on CUDA), so a burst of short prompts prefills one or two per decode round. Startup prints
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: every member runs its solo
+route class, as in any prompt group.
 
 ## Further reading
 

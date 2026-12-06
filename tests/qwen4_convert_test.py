@@ -492,8 +492,10 @@ def test_h32_iq4_nl(tmp):
     cv.convert(hf, bf16, "bf16")
     rec = cv.convert(hf, packed, "h32_iq4_nl", mtp_out=mtp)
     _, original = read_gguf(bf16)
-    _, candidate = read_gguf(packed)
-    _, draft = read_gguf(mtp)
+    candidate_meta, candidate = read_gguf(packed)
+    draft_meta, draft = read_gguf(mtp)
+    check(candidate_meta["strix.expert_basis"] == "h32-iq4-nl-v1", "versioned GGUF expert basis")
+    check("strix.expert_basis" not in draft_meta, "MTP has its own unrotated contract")
     check(rec["main"]["expert_basis"] == "h32-iq4-nl-v1", "versioned basis receipt")
     check(candidate["per_layer_token_embd.weight"] == original["per_layer_token_embd.weight"], "BF16 PLE passthrough")
     experts = {n for n in candidate if n.endswith("_exps.weight")}

@@ -546,12 +546,14 @@ cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
 }
 
 cudaError_t small_m_fused(const SmallMArgs& a, float* output, cudaStream_t stream) {
-    const float row_scale = (a.gate_cap * a.up_cap) / contract::kRowScaleDiv;
+    // Every refusal precedes the first enqueue. The dispatch admits the form with the same shared rule
+    // (expert_small_m::fused_decline) and runs the split body for a declined one, so a refusal here is invalid input.
+    // After prepare_small_m a failing launch is a step error: the caller discards the step (no fallback over a
+    // partially written arena).
     if (!admitted(a) || !output || a.hidden == 0U || a.intermediate == 0U ||
-        !::strix::moe_core::expert_activation::fits_form(::strix::moe_core::expert_activation::Form::softcapped_swiglu,
-                                                        a.gate_cap, a.up_cap) ||
-        (!a.mxfp8 && (a.rule != contract::ScaleRule::nearest || !std::isfinite(row_scale) || row_scale <= 0.0F)))
+        small::fused_decline({true, true, a.mxfp8, a.gate_cap, a.up_cap, a.rule, true}) != small::FusedDecline::none)
         return cudaErrorInvalidValue;
+    const float row_scale = small::fused_row_scale(a.gate_cap, a.up_cap);
     if (const auto e = arch::native_nvfp4_status(); e != cudaSuccess) return e;
     const auto v = view(a, true);
     const auto& p = v.l.plan;
@@ -559,6 +561,9 @@ cudaError_t small_m_fused(const SmallMArgs& a, float* output, cudaStream_t strea
     // Gate and up must share a 64-output tile even when K normally picks the narrow 32-output policy.
     const auto gate_policy = sm120::select_small_m_tile(tile, sm120::kSmallMNarrowK + 1U);
     const auto down_policy = sm120::select_small_m_tile(tile, a.intermediate);
+    if (gate_policy.outputs != 64U || down_policy.outputs < small::kMinDownOutputs || a.hidden % down_policy.outputs != 0U ||
+        gate_width % gate_policy.outputs != 0U)
+        return cudaErrorInvalidValue;
     const unsigned arrivals = a.rows * (a.hidden / down_policy.outputs);
     if (const auto e = prepare_small_m(a, v, arrivals, stream); e != cudaSuccess) return e;
     const expert_fused::DownTail combine{{v.fp32, a.hidden, v.combine, v.weights, a.rows, a.top_k, a.hidden,

@@ -1,6 +1,7 @@
 #if defined(STRIX_INKLING2_APP_CLI_TEST)
 #include "inkling2_mini_cli.hpp"
 #endif
+#include "inkling2/inkling2_mini_drafters.hpp"
 #include "inkling2/inkling2_mini_resident_route.hpp"
 #include "strix/session/cli_output.hpp"
 #include "strix/session/head_gate_cli.hpp"
@@ -702,6 +703,51 @@ void test_options() {
         try { (void)ink::mini_depth_by_live(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
         require(threw, "an unknown depth table is an error");
         require(set_table(nullptr) == 0, "cannot clear the depth table");
+    }
+    {
+        // Adaptive table source (STRIX_SPEC_ADAPTIVE_TABLE): the command line and the server resolve one policy
+        // (mini_adaptive_draft). The server binds its round table ({7,7} on the CUDA full-round depth); the command
+        // line runs one live lane, where both tables give 7, so the shared route keeps one depth at C1 for every
+        // source. At C8 the declared default keeps the model's 2 and verify plans with the admitted 7.
+        namespace ink = strix::inkling2;
+        namespace sp = strix::spec;
+        using strix::profile::Name;
+        const auto set_source = [](const char* value) {
+#if defined(_WIN32)
+            return _putenv_s(sp::kAdaptiveTableControl, value ? value : "");
+#else
+            return value ? setenv(sp::kAdaptiveTableControl, value, 1) : unsetenv(sp::kAdaptiveTableControl);
+#endif
+        };
+        const sp::DraftAcceptance fresh;
+        for (const char* source : {static_cast<const char*>(nullptr), "declared", "verify"}) {
+            require(set_source(source) == 0, "cannot set the adaptive table source");
+            const bool verify = source != nullptr && std::string_view(source) == "verify";
+            for (const auto tier : {Name::fast, Name::turbo}) {
+                const auto cli = ink::mini_adaptive_draft(tier);
+                auto server = ink::mini_adaptive_draft(tier);
+                const auto depth = ink::mini_depth_by_live(tier);
+                server.bind_verify_table(ink::mini_served_draft_by_live(true, &depth), 7U);
+                require(cli.enabled() && cli.table_source == server.table_source &&
+                            cli.depth(7U, 1U, fresh) == 7U && server.depth(7U, 1U, fresh) == 7U,
+                        "adaptive table: command line and server share the C1 depth");
+                require(server.depth(7U, 8U, fresh) == (verify ? 7U : 2U) &&
+                            server.depth(7U, 64U, fresh) == (verify ? 7U : 2U),
+                        "adaptive table: C8/C64 cap follows the source");
+                require(server.table_receipt() ==
+                            std::string("strix-adaptive-table/v1 source=") + (verify ? "verify" : "declared") +
+                                " declared=7,2 verify=7,7 effective=" + (verify ? "7,7" : "7,2") +
+                                " differs_from_live=2",
+                        "adaptive table: the receipt states declared, verify and effective tables");
+            }
+            const auto exact = ink::mini_adaptive_draft(Name::standard);
+            require(!exact.enabled(), "adaptive table: EXACT runs no adaptive policy");
+        }
+        require(set_source("served") == 0, "cannot set the adaptive table source");
+        bool threw = false;
+        try { (void)ink::mini_adaptive_draft(Name::fast); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "adaptive table: an unknown source is an error");
+        require(set_source(nullptr) == 0, "cannot clear the adaptive table source");
     }
     // Sampled speculation is lossless on scored windows (the resident block sampler): T > 0 keeps the drafter.
     (void)parse({"1", "--speculation", "auto", "--dspark", "mtp.safetensors", "--temperature", "1"});

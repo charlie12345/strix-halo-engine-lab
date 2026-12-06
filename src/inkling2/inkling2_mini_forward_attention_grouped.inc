@@ -304,11 +304,40 @@
         };
         if (single) kv_write.prologue_cache = cache_for_prologue(*single);
         const auto* replay = programs_.active_window_lanes() ? programs_.active_window_lanes() : cohort;
+        // A replayed verify window may run the prologue in lane mode over its window lanes and store its K/V there
+        // (opt-in, attn_core::PreparedGqaWindowAppend): the same producer and planes as the cohort below.
+        const ResidentCohortLanes* window_prologue = nullptr;
         if (replay && replay == cohort) {
             const auto& kv = visits.front().state.kv;
             kv_write.prologue_lanes = attn_core::bind_prepared_gqa_cache_lanes(kv, *replay, failure);
         } else if (replay) {
             kv_write.prologue_cache = {};
+            attn_core::PreparedGqaWindowAppendFacts facts{};
+            facts.lever = attn_core::prepared_gqa_prologue_lever(attn_core::PreparedGqaPrologueLever::window_append);
+            facts.prologue = attn_core::prepared_gqa_prologue_enabled();
+            facts.window_replay = true;
+            facts.cohort_replay = false;
+#if !defined(__HIPCC__)
+            facts.lane_store_backend = true;
+#endif
+            attn_core::PreparedGqaCacheLanes lanes{};
+            // A one-row window may take the one-row projection batch backend, which has no lane mode: keep it out.
+            if (facts.lever && facts.prologue && facts.lane_store_backend && rows > 1U) {
+                lanes = attn_core::bind_prepared_gqa_cache_lanes(visits.front().state.kv, *replay, failure);
+                facts.cache_lanes_bound = lanes.slots != 0U;
+                facts.taped = std::ranges::any_of(visits, [](const auto& group) {
+                    return !group.state.tape[0].empty() || !group.state.tape[1].empty();
+                });
+                facts.tape_planes_bound =
+                    replay->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)).state !=
+                        state::kNoLanePlane &&
+                    replay->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value)).state !=
+                        state::kNoLanePlane;
+            }
+            if (attn_core::prepared_gqa_window_append(facts) == attn_core::PreparedGqaWindowAppend::prologue) {
+                kv_write.prologue_lanes = lanes;
+                window_prologue = replay;
+            }
         }
         const auto launch_group = [&](const MiniResidentAttentionGroup& group, std::size_t base) {
             const auto launch = [&](const auto& window) {
@@ -402,15 +431,17 @@
                                         });
         }
         std::optional<attn_core::PreparedGqaStepLanes> prep_step;
-        if (cohort) {
+        if (const auto* lanes = cohort ? cohort : window_prologue) {
             const auto& front = visits.front().state;
-            prep_step = attn_core::PreparedGqaStepLanes{cohort->lanes,
-                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
-                cohort->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
-                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
-                cohort->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
+            prep_step = attn_core::PreparedGqaStepLanes{lanes->lanes,
+                lanes->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::key)].data()),
+                lanes->plane(kResidentLaneHistory, front.history[static_cast<unsigned>(MiniConvolutionStream::value)].data()),
+                lanes->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::key)),
+                lanes->tape_plane(visits, static_cast<unsigned>(MiniConvolutionStream::value))};
         }
         const attn_core::PreparedGqaStepLanes* prep_lanes = prep_step ? &*prep_step : nullptr;
+        // Lane mode reads every row's position from the lanes; the window's device position stays with its attention.
+        const auto* prep_position = window_prologue ? nullptr : device_position;
         const auto enqueue = [&](const auto& weights) {
             {
                 std::size_t base = 0;
@@ -422,7 +453,7 @@
             const auto prepare = [&](const auto& backend) {
                 return attn_core::enqueue_prepared_gqa<MiniPreparedGqaShape>(
                     backend, is_full_attention(visit.physical_layer), single ? single->chunk.first_position : 0U,
-                    rows, inputs, weights, work, prep, operand_failure, device_position, prep_groups_, prep_lanes,
+                    rows, inputs, weights, work, prep, operand_failure, prep_position, prep_groups_, prep_lanes,
                     &kv_write);
             };
 #if defined(__HIPCC__)
@@ -480,7 +511,7 @@
             // preparation of q / k / v, with no second admission.
             const auto* bias_weights =
                 attn_core::detail::bf16_projection(weights.projection(MiniAttentionProjection::relative_bias));
-            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !adapter.null_applications &&
+            bool projected_route = !row_split && attention_projected_bias_ && single && !single->state.kv.pages && !cohort && !window_prologue && !adapter.null_applications &&
                                    route_.attention_rows >= rows &&
                                    mini_cuda_bias_in_attention(rows, device_position, work.relative_features, bias_weights);
             if (projected_route) {

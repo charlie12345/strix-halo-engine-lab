@@ -3693,6 +3693,7 @@ private:
     // and the last one printed (one receipt line per change).
     const char* wide_round_missing_ = nullptr;
     const char* wide_round_reported_ = nullptr;
+    std::vector<serve::FixedRoundLane> shape_lanes_;  // STRIX_SERVE_FIXED_ROUND=shape capture scratch
     std::uint64_t wide_round_engaged_ = 0U;
     bool resident_sampled_launch_failed_ = false;
     std::optional<ResidentSampleInputReply> sampled_input_reply_;

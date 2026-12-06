@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -22,6 +23,8 @@
 
 #include "strix/cuda/qwen_moe.hpp"
 #include "../../src/cuda/weight/ggml_sources.cuh"
+#include "strix/iq4_nl.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"
@@ -760,6 +763,124 @@ static std::vector<u8> snap(const Device& d, const State& s, int v) {
     CK(cudaMemcpy(h.data(), d.view[v], h.size(), cudaMemcpyDeviceToHost));
     return h;
 }
+// A sparse packed fixture makes both ends of each K range observable. The
+// direct Sylvester matrix below is independent of the staged shuffle.
+static void h32_tests(const am::Tables& tables) {
+    namespace h32 = strix::moe_core::h32;
+    namespace iq = strix::iq4_nl;
+    constexpr u32 experts = 4;
+    HostWeights w{h32::gguf_type, h32::gguf_type, experts, {}, {}, {}};
+    const auto fill = [](std::vector<u8>& image, u32 outputs, u32 k, unsigned seed) {
+        const size_t groups = k / h32::width;
+        image.resize(size_t(experts) * outputs * groups * iq::block_bytes);
+        for (size_t row = 0; row < size_t(experts) * outputs; ++row) {
+            for (const size_t group : {size_t{0}, groups - 1U}) {
+                auto* block = image.data() + (row * groups + group) * iq::block_bytes;
+                block[1] = 0x14U; // FP16 2^-10 in little endian
+                for (unsigned j = 0; j < 16U; ++j) {
+                    const auto code = (row + group + j * 3U + seed) % 16U;
+                    block[2U + j] = static_cast<u8>(code | (((code + seed + j) % 16U) << 4U));
+                }
+            }
+        }
+    };
+    fill(w.gate, mo::ffn, mo::hidden, 1U);
+    fill(w.up, mo::ffn, mo::hidden, 3U);
+    fill(w.down, mo::hidden, mo::ffn, 7U);
+    const auto rotate = [](const float* input, u32 k, float* output) {
+        for (const u32 start : {0U, k - h32::width}) {
+            for (unsigned i = 0; i < h32::width; ++i) {
+                double sum = 0.0;
+                for (unsigned j = 0; j < h32::width; ++j) {
+                    const bool minus = ((0x6a09e667U >> j) ^ static_cast<unsigned>(std::popcount(i & j))) & 1U;
+                    sum += minus ? -input[start + j] : input[start + j];
+                }
+                output[start + i] = static_cast<float>(sum * h32::norm);
+            }
+        }
+    };
+    const auto dot = [](const std::vector<u8>& image, size_t row, u32 k, const float* input) {
+        const size_t groups = k / h32::width;
+        double result = 0.0;
+        for (const size_t group : {size_t{0}, groups - 1U}) {
+            const auto* block = image.data() + (row * groups + group) * iq::block_bytes;
+            for (unsigned j = 0; j < h32::width; ++j) {
+                const auto code = (block[2U + j % 16U] >> (j >= 16U ? 4U : 0U)) & 15U;
+                result += double(input[group * h32::width + j]) * iq::codebook[code] * 0x1p-10;
+            }
+        }
+        return result;
+    };
+    Device d;
+    upload_weights(d, w);
+    d.weights.arithmetic = mo::ExpertArithmetic::h32_iq4_nl;
+    std::mt19937 rng(3201);
+    for (const u32 rows : {1U, 17U, 65U}) {
+        State s;
+        init_state(s, rows);
+        synthetic_inputs(s, experts, 1U | 2U | 4U, rng);
+        upload_state(d, s, true);
+        expect(!mo::enqueue(d.rows_view, rows, mo::hidden, d.weights, tables, d.record, nullptr),
+               "H32 uses the native grouped projection");
+        CK(cudaDeviceSynchronize());
+        const auto inter = snap(d, s, V_inter), raw = snap(d, s, V_raw);
+        u32 status = 0;
+        CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+        expect(status == 0U, "H32 grouped status");
+        ErrAcc project, down;
+        for (u32 row = 0; row < rows; ++row) {
+            const auto* got_h = reinterpret_cast<const float*>(inter.data() + size_t(row) * stride_of(V_inter));
+            const auto* got_d = reinterpret_cast<const float*>(raw.data() + size_t(row) * stride_of(V_raw));
+            std::vector<float> x(mo::hidden), rx(mo::hidden), h(mo::ffn), rh(mo::ffn);
+            for (u32 j = 0; j < mo::hidden; ++j) x[j] = f_of(u32(s.at<u16>(V_input, row)[j]) << 16U);
+            rotate(x.data(), mo::hidden, rx.data());
+            for (u32 slot = 0; slot < mo::top_k; ++slot) {
+                const auto expert = s.at<u32>(V_routes, row)[slot];
+                for (u32 j = 0; j < mo::ffn; ++j) {
+                    const auto column = size_t(expert) * mo::ffn + j;
+                    const double g = dot(w.gate, column, mo::hidden, rx.data());
+                    const double u = dot(w.up, column, mo::hidden, rx.data());
+                    h[j] = static_cast<float>(g / (1.0 + std::exp(-g)) * u);
+                    project.add(h[j], got_h[slot * 2U * mo::ffn + j]);
+                }
+                rotate(h.data(), mo::ffn, rh.data());
+                for (u32 j = 0; j < mo::hidden; ++j)
+                    down.add(dot(w.down, size_t(expert) * mo::hidden + j, mo::ffn, rh.data()), got_d[slot * mo::hidden + j]);
+            }
+        }
+        std::printf("H32 rows %u gate/up relL2 %.3e down relL2 %.3e\n", rows, project.rel(), down.rel());
+        expect(project.rel() < 5e-6 && down.rel() < 1e-5, "H32 vs direct signed matrix oracle");
+        g_checked += project.n + down.n;
+        free_state_buffers(d);
+    }
+    State invalid;
+    init_state(invalid, 1U);
+    synthetic_inputs(invalid, experts, 0U, rng);
+    invalid.at<u32>(V_routes, 0U)[0] = mo::experts;
+    upload_state(d, invalid, true);
+    (void)mo::enqueue(d.rows_view, 1U, mo::hidden, d.weights, tables, d.record, nullptr);
+    CK(cudaDeviceSynchronize());
+    u32 status = 0;
+    CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+    expect(status != 0U && snap(d, invalid, V_out) == invalid.view[V_out], "H32 invalid route publishes no output");
+    auto mixed = d.weights;
+    mixed.down_type = 20U;
+    bool refused = false;
+    try { (void)mo::enqueue(d.rows_view, 1U, mo::hidden, mixed, tables, d.record, nullptr); }
+    catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "H32 mixed storage rejected before dispatch");
+    free_state_buffers(d);
+
+    synthetic_inputs(invalid, experts, 0U, rng);
+    invalid.at<u16>(V_input, 0U)[0] = 0x7f80U;
+    upload_state(d, invalid, true);
+    (void)mo::enqueue(d.rows_view, 1U, mo::hidden, d.weights, tables, d.record, nullptr);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(&status, d.summary, sizeof(status), cudaMemcpyDeviceToHost));
+    expect(status != 0U && snap(d, invalid, V_out) == invalid.view[V_out], "H32 nonfinite input publishes no output");
+    free_device(d);
+}
+
 static void fast_case(const std::string& name, u32 T, unsigned kind, const HostWeights& w, u32 NE, std::mt19937& rng, const am::Tables& tables) {
     State s; init_state(s, T); synthetic_inputs(s, NE, kind, rng);
     Device d; upload_weights(d, w); upload_state(d, s, true);
@@ -1019,6 +1140,12 @@ int main(int argc, char** argv) {
     if (mode == "turbo-probe") { const int rc = turbo_probe(tables); am::free_tables(tables); return rc; }
 #endif
     if (mode == "fixture") { fixture_replay(tables); std::printf("%s: %d failures, %llu bytes compared\n", g_fail ? "FAIL" : "PASS", g_fail, g_checked); return g_fail ? 1 : 0; }
+    if (mode == "h32") {
+        h32_tests(tables);
+        am::free_tables(tables);
+        std::printf("H32 %s: %d failures, %llu values compared\n", g_fail ? "FAIL" : "PASS", g_fail, g_checked);
+        return g_fail ? 1 : 0;
+    }
     if (mode == "fastmma" || mode == "fastmma-check") {
         fast_tests(tables);
         if (mode == "fastmma") fast_bench(tables);

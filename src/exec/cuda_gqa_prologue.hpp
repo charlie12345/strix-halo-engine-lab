@@ -11,6 +11,11 @@
 
 namespace strix::exec::cuda_decode {
 
+[[nodiscard]] constexpr PdlLeaf prepared_gqa_prologue_pdl_leaf(bool programmatic) noexcept {
+    return programmatic ? PdlLeaf{PdlWait::before_step_io, PdlOptOut::none}
+                        : PdlLeaf{PdlWait::absent, PdlOptOut::kernel_without_wait};
+}
+
 // One native leaf over the same producer used by resident grouped attention.
 // A scalar recipe captures the position pointer, never the position value.
 template <class Shape>
@@ -27,7 +32,10 @@ template <class Shape>
     out.identity = "cuda-prepared-gqa-prologue-r1-v1";
     out.grid = device::decode_geometry::row_groups(attn_core::PreparedGqaGluePlan<Shape>::kBlocks, 1U);
     out.predicted.launches = 1U;
-    out.pdl = {PdlWait::absent, PdlOptOut::kernel_without_wait};
+    // The body (prepared_gqa_cuda_glue) waits on the grid dependency before any global access and has no early
+    // trigger, so a programmatic edge is safe as consumer and as producer. Opt-in until the program receipt.
+    out.pdl = prepared_gqa_prologue_pdl_leaf(
+        attn_core::prepared_gqa_prologue_lever(attn_core::PreparedGqaPrologueLever::program_pdl));
     const auto bytes = std::as_bytes(std::span(&args, 1U));
     out.args.assign(bytes.begin(), bytes.end());
     out.fn = [](std::span<const std::byte> payload, const Grid&, void* stream) {

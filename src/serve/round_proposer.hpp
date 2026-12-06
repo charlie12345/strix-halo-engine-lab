@@ -4,6 +4,7 @@
 #include "spec/verify/resident_block_pass.hpp"
 #include "strix/engine_profile.hpp"
 #include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/serve/round_chain.hpp"
 #include "strix/spec/lane/block_batch.hpp"
 
 #include <algorithm>
@@ -62,14 +63,28 @@ public:
         if ((block_round && (!mixed_dspark_ || cohort_forward)) ||
             (serve::resident_round_inputs_enabled() && (block_round || (mixed_dspark_ && dspark_))))
             decoder_.bind_speculative_round(this);
+        // STRIX_SERVE_ROUND_CHAIN: only a managed cohort has the scheduler boundary the chain removes.
+#if defined(__HIPCC__)
+        constexpr bool chain_backend = false;  // the HIP full-step program keeps one host-fed binding per width
+#else
+        constexpr bool chain_backend = true;
+#endif
+        round_chain_ = RoundChainGate(RoundChain::requested() && !admitted_.empty() && block_round, tier_, wide_round_,
+                                      FixedServeDepth::setting_band(FixedServeDepth::setting()),
+                                      RoundChain::settle_rounds, chain_backend);
+        if (RoundChain::requested())
+            std::fprintf(stderr, "%s managed=%d block_round=%d\n", round_chain_.startup_receipt().c_str(),
+                         admitted_.empty() ? 0 : 1, block_round ? 1 : 0);
     }
 
     ~RoundProposer() override {
         decoder_.bind_speculative_round(nullptr);
+        round_chain_.settle_successor(false);
         if (dflash_ && dflash_->round_reused_drafts() != 0U)
             std::fprintf(stderr, "%s speculative round reused_drafts=%llu\n", Binding::model.data(),
                          static_cast<unsigned long long>(dflash_->round_reused_drafts()));
         resident_owner_.report(adaptive_draft_.enabled() ? "adaptive" : dflash_ && !dflash_->failed() ? "dflash" : "dspark");
+        if (RoundChain::requested()) std::fprintf(stderr, "%s\n", round_chain_.final_receipt().c_str());
     }
 
     // Every healthy model drafter is offered alongside the lookup arm.
@@ -180,7 +195,7 @@ public:
         if (lane >= decoder_.cohort_draft_slots()) return;
         resident_owner_.discard_lookahead();
         finish_block_round();
-        if (dflash_) dflash_->release_round_lane(lane);
+        if (dflash_) dflash_->release_round_lane(lane, round_chain_.successor_pending());
         if (dspark_) dspark_->release_round_lane(lane);
         if (lane < admitted_.size()) admitted_[lane] = {};
         if (lane < block_offer_by_slot_.size()) block_offer_by_slot_[lane] = kNoOffer;
@@ -201,6 +216,7 @@ public:
     }
 
     bool reserve_resident_round(std::span<serve::CohortProposal> lanes) override {
+        discard_chained_successor();
         resident_sidecar_ = false;
         if (block_reply_pending_) return false;
         const bool sampled = std::ranges::any_of(lanes, [](const auto& lane) { return lane.sampler != nullptr; });
@@ -295,6 +311,7 @@ private:
 public:
     void propose_round(std::span<const serve::CohortProposal> lanes) override {
         resident_sidecar_ = false;
+        block_grant_lanes_ = 0U;
         resident_owner_.discard_lookahead();
         finish_block_round();
         for (auto& offer : sidecar_proposals_) {
@@ -302,7 +319,10 @@ public:
             offer.probability.clear();
         }
         std::ranges::fill(block_offer_by_slot_, kNoOffer);
-        if (!round_drafts()) return;
+        if (!round_drafts()) {
+            discard_chained_successor();
+            return;
+        }
 
         if (block_round_available()) {
             block_lanes_.clear();
@@ -324,16 +344,26 @@ public:
                 const bool split_sources = has_sidecar && !complete_batch &&
                     std::ranges::any_of(lanes, [&](const auto& lane) { return prefer_sidecar(lane); });
                 if (!block_lanes_.empty() && (complete_batch || !has_sidecar || admitted_.empty() || split_sources)) {
-                    if (!split_sources && (!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
-                        if (dflash_->reuse_round_drafts(block_lanes_, block_proposals_)) {
+                    std::optional<bool> chained_reuse;
+                    if (round_chain_.successor_pending()) {
+                        chained_reuse = dflash_->reuse_chained_round_drafts(block_lanes_, block_proposals_);
+                        round_chain_.settle_successor(complete_batch && chained_reuse.value_or(false));
+                    }
+                    if (chained_reuse.has_value()) {
+                        if (complete_batch) block_grant_lanes_ = block_lanes_.size();
+                    } else if (!split_sources && (!has_sidecar || !admitted_.empty()) && dflash_->batches_lane_drafts()) {
+                        const bool reused = dflash_->reuse_round_drafts(block_lanes_, block_proposals_);
+                        if (complete_batch) block_grant_lanes_ = block_lanes_.size();
+                        if (reused) {
                             publish_block_offers();
                             return;
                         }
                         (void)dflash_->enqueue_lane_drafts(block_lanes_);
                         block_reply_pending_ = true;
                         return;
+                    } else {
+                        dflash_->draft_lanes(block_lanes_, block_proposals_);
                     }
-                    dflash_->draft_lanes(block_lanes_, block_proposals_);
                     publish_block_offers();
                     if (!admitted_.empty() && !split_sources) return;
                 }
@@ -342,6 +372,7 @@ public:
             }
         }
 
+        discard_chained_successor();
         if (!sidecar_round_available()) return;
         sidecar_lanes_.clear();
         for (const auto& lane : lanes)
@@ -407,7 +438,27 @@ private:
                           std::span<const std::uint32_t> ids, bool resident, unsigned wide_lanes) override {
         // A managed cohort grants draft work at its next scheduler boundary.
         // A verify tail would draft before pricing that round's live shape.
-        if (!admitted_.empty() && (!wide_round_ || !resident)) return 0U;
+        // STRIX_SERVE_ROUND_CHAIN: a settled fixed-depth round has no price to wait for, so its host-fed program
+        // carries the successor draft (strix/serve/round_chain.hpp).
+        discard_chained_successor();
+        chain_admitted_ = false;
+        if (!admitted_.empty() && (!wide_round_ || !resident)) {
+            if (resident || wide_lanes != 0U || round_chain_.observe(windows) != RoundChain::Decision::chain)
+                return 0U;
+            chain_admitted_ = true;
+        }
+        const auto chained = [&](std::uint64_t key) {
+            if (chain_admitted_) round_chain_.prepared(key != 0U);
+            chain_admitted_ = chain_admitted_ && key != 0U;
+            return key;
+        };
+        if (chain_admitted_) {
+            // Only a round whose every lane was drafted by the block drafter at this grant seeds a successor.
+            if (!block_round_available() || block_reply_pending_ || block_grant_lanes_ != windows.size() ||
+                !std::ranges::all_of(windows, [&](const auto& window) { return has_block_slot(window.slot); }))
+                return chained(0U);
+            return chained(dflash_->prepare_round_lookahead(windows, ids, decoder_.cohort_draft_tap_rows(), false, 0U));
+        }
         if (resident && resident_sidecar_) {
             dspark_->enqueue_resident_round();
             return std::uint64_t{1} << 63U;  // DSpark binds no next-draft graph tail.
@@ -442,6 +493,8 @@ private:
     }
     void submitted(bool resident) noexcept override {
         if (!resident || !resident_sidecar_) dflash_->round_drafts_submitted(resident);
+        if (chain_admitted_ && !resident) round_chain_.launched();
+        chain_admitted_ = false;
     }
     void observe_wide_reply(std::span<const unsigned> top, std::span<const unsigned> keep,
                             std::span<const unsigned> usable, std::span<const std::span<const unsigned>> stops) override {
@@ -457,6 +510,18 @@ private:
         if (resident_sidecar_) dspark_->finish_resident_round_inputs(windows, usable, consumed);
         else dflash_->finish_resident_round_inputs(windows, usable);
         resident_sidecar_ = false;
+    }
+
+    // A round can reach verify without a block grant (or take a resident/sidecar route).
+    void discard_chained_successor() {
+        if (!round_chain_.successor_pending()) return;
+        round_chain_.settle_successor(false);
+        block_grant_lanes_ = 0U;
+        try {
+            (void)dflash_->reuse_chained_round_drafts({}, {});
+        } catch (const std::runtime_error& error) {
+            decline_block_round(error);
+        }
     }
 
     void finish_block_round() {
@@ -536,6 +601,9 @@ private:
     spec::AdaptiveDraftPolicy adaptive_draft_;
     spec::ResidentBlockOwner resident_owner_;
     bool wide_round_ = false;
+    RoundChainGate round_chain_;
+    bool chain_admitted_ = false;     // prepare() bound a chained successor for the round being submitted
+    std::size_t block_grant_lanes_ = 0U;  // lanes of the current grant when the block drafter served all of them
     bool resident_sidecar_ = false;
     bool block_reply_pending_ = false;
     bool block_declined_ = false;

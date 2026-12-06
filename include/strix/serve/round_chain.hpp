@@ -91,7 +91,7 @@ struct RoundChain {
 
 // One gate per served proposer. observe() is called once for every whole host-fed drafted round, before its program
 // is submitted, with the round's verify windows; the returned decision says whether that round's program carries the
-// successor draft. missed()/reused() record what the next grant did with a chained successor.
+// successor draft. settle_successor() accounts for each launch once, including a successor with no grant.
 class RoundChainGate {
 public:
     struct Counters {
@@ -100,7 +100,7 @@ public:
         std::uint64_t prepared = 0U;    // of those, rounds whose drafter bound a successor
         std::uint64_t launched = 0U;    // of those, rounds whose program ran with the successor
         std::uint64_t reused = 0U;      // successors the next grant consumed
-        std::uint64_t missed = 0U;      // successors the next grant could not use (foreground draft ran)
+        std::uint64_t missed = 0U;      // successors only partly used or discarded
         std::uint64_t shapes = 0U;      // distinct settled stretches (one program capture each, at most)
         std::array<std::uint64_t, static_cast<std::size_t>(RoundChain::Decision::count)> declined{};
     };
@@ -162,10 +162,20 @@ public:
         if (successor_bound) ++counters_.prepared;
     }
     // The chained program was launched with its successor.
-    constexpr void launched() noexcept { ++counters_.launched; }
-    // The next grant consumed the chained successor, or could not.
-    constexpr void reused() noexcept { ++counters_.reused; }
-    constexpr void missed() noexcept {
+    constexpr void launched() noexcept {
+        settle_successor(false);
+        successor_pending_ = true;
+        ++counters_.launched;
+    }
+    [[nodiscard]] constexpr bool successor_pending() const noexcept { return successor_pending_; }
+
+    constexpr void settle_successor(bool fully_reused) noexcept {
+        if (!successor_pending_) return;
+        successor_pending_ = false;
+        if (fully_reused) {
+            ++counters_.reused;
+            return;
+        }
         ++counters_.missed;
         // The lanes moved under a settled shape (a lane ended, stopped or was re-leased): settle again.
         shape_ = 0U;
@@ -212,6 +222,7 @@ private:
     std::uint64_t shape_ = 0U;
     unsigned streak_ = 0U;
     bool in_stretch_ = false;
+    bool successor_pending_ = false;
     Counters counters_{};
 };
 

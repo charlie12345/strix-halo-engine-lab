@@ -2726,9 +2726,11 @@ class MtpPoolSelectionCheck {
     HipQsaPoolRowDescriptor row_{};
     hipStream_t stream_=nullptr;
     std::vector<float> before_;
+    const std::uint32_t* halt_=nullptr; // the checked draft step's stage gate: a halted step's reference skips too
 public:
-    MtpPoolSelectionCheck(std::shared_ptr<HipQsaCommittedPool> owner,HipQsaPoolRowDescriptor row,hipStream_t stream)
-        :owner_(std::move(owner)),row_(row),stream_(stream) {
+    MtpPoolSelectionCheck(std::shared_ptr<HipQsaCommittedPool> owner,HipQsaPoolRowDescriptor row,hipStream_t stream,
+        const std::uint32_t* halt=nullptr)
+        :owner_(std::move(owner)),row_(row),stream_(stream),halt_(halt) {
         if (!owner_ || !qsa_mtp_pool_check() || row.complete_blocks<=row.topk) {owner_.reset();return;}
         before_.resize(row.complete_blocks);
         check_hip(hipMemcpyAsync(before_.data(),row.scores,before_.size()*sizeof(float),hipMemcpyDeviceToHost,stream_),"MTP selection check before");
@@ -2747,7 +2749,7 @@ public:
         pull(after,selected);
         check_hip(hipMemcpyAsync(row_.scores,before_.data(),before_.size()*sizeof(float),hipMemcpyHostToDevice,stream_),"MTP selection check input restore");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream_,row_.scores,row_.complete_blocks,row_.topk,4U,
-            row_.visible,row_.selected,GraphSelectionArguments{}, nullptr);
+            row_.visible,row_.selected,GraphSelectionArguments{}, halt_);
         check_hip(hipGetLastError(),"MTP selection check reference launch");pull(reference,ref_selected);
         const bool equal=selected==ref_selected && std::memcmp(after.data(),reference.data(),after.size()*sizeof(float))==0;
         check_hip(hipMemcpyAsync(row_.scores,after.data(),after.size()*sizeof(float),hipMemcpyHostToDevice,stream_),"MTP selection check output restore");
@@ -9615,8 +9617,9 @@ void mtp_pool_scores(const MtpNativeContext& c,const MtpAttentionPrepared& p,Hip
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(block_score_kernel<SmallWeightKind::f32,decltype(rotary_source)...>),dim3(p.blocks),dim3(p.index_dim),
                 2ULL*p.index_dim*sizeof(float),stream,p.workspace.index_query,reinterpret_cast<const std::uint16_t*>(p.index.address),
                 checked_u32(m.indexer_n_heads,"MTP pool heads"),p.index_dim,p.ratio,reinterpret_cast<const void*>(p.tensors.index_k_norm.runtime->address),
-                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP pool rotary"),m.rope_theta,p.workspace.block_scores,GraphSelectionArguments{},nullptr, rotary_source...);
+                m.rms_norm_epsilon,checked_u32(m.rotary_dim(),"MTP pool rotary"),m.rope_theta,p.workspace.block_scores,GraphSelectionArguments{},c.halt, rotary_source...);
         });
+        // A halted step's reference exits with the gated score kernels: both sides keep the stored scores.
         check_hip(hipMemcpyAsync(reference.data(),p.workspace.block_scores,p.blocks*sizeof(float),hipMemcpyDeviceToHost,stream),"MTP pool reference copy");
         check_hip(hipStreamSynchronize(stream),"MTP pool reference completion");
         std::uint64_t diff=0;
@@ -9713,7 +9716,7 @@ void launch_hip_mtp_indexer(const MtpNativeContext& c,void* raw_stream) {
         check_hip(hipGetLastError(),"MTP compressed index score enqueue");
         mtp_attention_finite(p,w.block_scores,p.blocks,stream,false,halt);
         MtpPoolSelectionCheck selection_check(c.resources->qsa_pool(),{w.index_query,w.block_scores,w.selected_indices,
-            p.visible,p.blocks,p.topk,0U,nullptr},stream);
+            p.visible,p.blocks,p.topk,0U,nullptr},stream,halt);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_kernel,dim3(1),dim3(kSelectThreads),0,stream,w.block_scores,p.blocks,p.topk,p.ratio,p.visible,w.selected_indices,selection, halt);
         check_hip(hipGetLastError(),"MTP compressed selection enqueue");
         selection_check.finish();
@@ -10337,7 +10340,8 @@ void launch_hip_mtp_indexer_rows(std::span<const MtpNativeContext> contexts, voi
         if(any_pool && qsa_mtp_pool_check()) for(const auto r:select) {
             const auto& p=rows[r];const auto& w=p.workspace;
             selection_checks.push_back(std::make_unique<MtpPoolSelectionCheck>(contexts[r].resources->qsa_pool(),
-                HipQsaPoolRowDescriptor{w.index_query,w.block_scores,w.selected_indices,p.visible,p.blocks,p.topk,0U,nullptr},stream));
+                HipQsaPoolRowDescriptor{w.index_query,w.block_scores,w.selected_indices,p.visible,p.blocks,p.topk,0U,nullptr},stream,
+                contexts[r].halt));
         }
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, select_blocks_rows_kernel, dim3(static_cast<unsigned>(select.size())), dim3(kSelectThreads), 0, stream, b,
             a.topk, a.ratio, selection);

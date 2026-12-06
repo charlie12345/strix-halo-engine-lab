@@ -278,12 +278,14 @@ static __global__ __launch_bounds__(kThreads) void combine_window_kernel(
 // combine() of a decode window followed, in the same launch, by its window tail (CombineWindowTail). The stored bytes
 // are those of combine(), the tape copy, the window convolution with its history commit and the residual add as
 // separate launches. Not admitted (combine_window_admits): detail::invalid, nothing enqueued.
+// Weighted = false (FAST class, lever moe-route-fold): the down rows arrive weighted, the combine adds them.
+template <bool Weighted = true>
 inline detail::Error combine_window(const CombineArgs& args, const CombineWindowTail& tail, detail::Stream stream) {
     if (!combine_window_admits(args, tail)) return detail::invalid;
     const auto shape = row_launch(args.width, 1U);
     const core::causal_conv::Args window{args.rows, args.output, tail.taps, nullptr, tail.history, tail.output};
     const auto launch = [&]<bool RoundOutput, class Store>(Store store) {
-        detail::combine_window_kernel<detail::Fp32Operand, true, RoundOutput, Store>
+        detail::combine_window_kernel<detail::Fp32Operand, Weighted, RoundOutput, Store>
             <<<shape.grid<dim3>(), shape.block<dim3>(), shape.shared_bytes, stream>>>(
                 args, tail.plan, window, core::causal_conv::TapedStore<Store>{store, args.output, tail.tape});
         return detail::launch_error();

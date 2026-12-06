@@ -143,6 +143,8 @@ struct CudaBackend {
     static constexpr auto launch_projection = cuda::core::mma::microscaled::launch<Format>;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto launch_activated_down = cuda::core::mma::microscaled::launch_activated_down<Format>;
+    template<weight::microscaled::MatrixFormat Format>
+    static constexpr auto launch_gathered_gate_up = cuda::core::mma::microscaled::launch_gathered_gate_up<Format>;
     template<unsigned Experts, unsigned TopK>
     using Planner = device_grouped::Planner<Experts, TopK>;
     template<unsigned Experts, unsigned TopK>
@@ -443,6 +445,13 @@ struct Workspace {
     // from the gate-up FP32 rows with the activation launch's function (no activation launch) and stores its sums in
     // the BF16 rows' bytes, dead once gate-up has read the gathered tokens; the combine reads them there.
     bool activation_prologue{};
+    // Visit cut, site gather_gate_up (CUDA, BF16 operands): the gate-up tile reads the FP32 token rows through the
+    // plan's assignment map and encodes them itself (the gather's function), so no gather launch runs and the BF16
+    // rows keep no gathered copy.
+    bool gather_prologue{};
+    // FAST class (lever moe-route-fold, never EXACT), with activation_prologue: the route weight multiplies the
+    // activation before its BF16 store and the combine adds the down rows unweighted.
+    bool route_fold{};
 };
 
 // Bytes of the BF16 rows hold the FP32 down rows of the prologue form (the buffers are sized for the largest chunk).
@@ -451,19 +460,29 @@ constexpr bool activation_prologue_fits(const Workspace& workspace, std::size_t 
     return workspace.bf16.size() * sizeof(std::uint16_t) >= assignments * Config::hidden * sizeof(float);
 }
 // Launches of the expert stage of a grouped BF16 visit: gather, gate-up, activation, down.
-constexpr unsigned expert_stage_launches(bool prologue) { return prologue ? 3U : 4U; }
+constexpr unsigned expert_stage_launches(bool prologue, bool gathered = false) {
+    return 4U - (prologue ? 1U : 0U) - (gathered ? 1U : 0U);
+}
 
 struct Bf16Combine;
 
 // The visit's combine launch, with the workspace's window tail where it is bound and admitted.
+// weighted = false: down rows that already carry their route weight (FAST class, Workspace::route_fold).
 template <class Config, class Stream>
-inline auto launch_combine(const grouped_rows::CombineArgs& combine, const Workspace& workspace, Stream stream) {
+inline auto launch_combine(const grouped_rows::CombineArgs& combine, const Workspace& workspace, Stream stream,
+                           [[maybe_unused]] bool weighted = true) {
 #if defined(__HIPCC__) || defined(__CUDACC__)
     if constexpr (std::is_same_v<typename Config::Combine, Bf16Combine>) {
         if (workspace.combine_tail && grouped_rows::combine_window_admits(combine, *workspace.combine_tail)) {
             if (workspace.combine_tail_done) *workspace.combine_tail_done = true;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+            if (!weighted) return grouped_rows::combine_window<false>(combine, *workspace.combine_tail, stream);
+#endif
             return grouped_rows::combine_window(combine, *workspace.combine_tail, stream);
         }
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+        if (!weighted) return grouped_rows::combine_down<false>(combine, stream);
+#endif
     }
 #endif
     return Config::Combine::launch(combine, stream);
@@ -1363,10 +1382,33 @@ inline typename Backend::Status enqueue_visit(
         }
         return project<Config, Backend>(plan.physical_layer, args, stream);
     };
+    // Site gather_gate_up: the gate-up tile gathers (decided here, before the gather launch it replaces). Only the
+    // plain BF16 chain below takes it: no activation epilogue (its gate-up stores through a rebase), no calibration
+    // (it records the gathered image), no native MXFP8 form.
+    bool gathered = false;
+    [[maybe_unused]] const grouped_microscaled::GatheredGateUp token_source{
+        input.data(), Config::hidden, plan.assignment_rows.data(), workspace.bf16.data()};
+    if constexpr (!in_place && requires {
+                      Backend::template launch_gathered_gate_up<weight::microscaled::MatrixFormat::nvfp4>;
+                      Backend::activated_down_rows; }) {
+        using weight::microscaled::MatrixFormat;
+        const auto format = Config::format(plan.physical_layer);
+        bool rebased_epilogue = false;
+        if constexpr (activation_epilogue<Config, Backend>)
+            rebased_epilogue = plan.form == grouped_microscaled::Form::bf16_tile &&
+                               workspace.activation.size() >= need.activation &&
+                               reinterpret_cast<std::uintptr_t>(workspace.activation.data()) % 16U == 0U;
+        gathered = workspace.gather_prologue && !workspace.calibration && !native_mxfp8 && !rebased_epilogue &&
+                   (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8) &&
+                   grouped_microscaled::gathered_gate_up_admits(gate_up, token_source, Backend::activated_down_rows,
+                                                                Backend::activated_down_outputs);
+    }
     if constexpr (in_place) {
         status = token_image_ready ? Backend::success :
             Backend::token_rows({input.data(), Config::hidden, nullptr, plan.rows, Config::hidden,
                                  workspace.bf16.data(), Config::hidden, plan.failure}, stream);
+    } else if (gathered) {
+        status = Backend::success;
     } else {
         status = Backend::gather({input.data(), Config::hidden, plan.assignment_rows.data(), assignments,
                                   Config::hidden, workspace.bf16.data(), Config::hidden, plan.failure,
@@ -1465,8 +1507,22 @@ inline typename Backend::Status enqueue_visit(
         status = project<Config, Backend>(plan.physical_layer, rebased, stream);
         if (status != Backend::success) return status;
     } else {
-        if constexpr (in_place) status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
-        else status = project_rows(gate_up);
+        if constexpr (in_place) {
+            status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
+        } else if (gathered) {
+            if constexpr (requires {
+                              Backend::template launch_gathered_gate_up<weight::microscaled::MatrixFormat::nvfp4>; }) {
+                using weight::microscaled::MatrixFormat;
+                // No PDL attribute, as the gather it replaces when no tall successor asked for an early release.
+                status = Config::format(plan.physical_layer) == MatrixFormat::nvfp4
+                    ? Backend::template launch_gathered_gate_up<MatrixFormat::nvfp4>(gate_up, token_source, stream)
+                    : Backend::template launch_gathered_gate_up<MatrixFormat::mxfp8>(gate_up, token_source, stream);
+            } else {
+                status = Backend::invalid_value;
+            }
+        } else {
+            status = project_rows(gate_up);
+        }
         if (status != Backend::success) return status;
         if constexpr (!in_place && requires {
                           Backend::template launch_activated_down<weight::microscaled::MatrixFormat::nvfp4>;
@@ -1474,8 +1530,13 @@ inline typename Backend::Status enqueue_visit(
             using weight::microscaled::MatrixFormat;
             const auto format = Config::format(plan.physical_layer);
             auto* const down_rows = reinterpret_cast<float*>(workspace.bf16.data());
+            // The activation launch's own operands: [gate | up] rows of gate_width in workspace.fp32, whose BF16
+            // image the down descriptors address in workspace.bf16 (never stored here).
+            // route_fold (FAST class): the plan's expert-major route weights enter the activation's store.
+            const bool folded = workspace.route_fold && plan.assignment_weights.data() != nullptr;
             const grouped_microscaled::ActivatedDown source{workspace.fp32.data(), down_rows, Config::Activation::gate_cap,
-                                                            Config::Activation::up_cap};
+                                                            Config::Activation::up_cap, workspace.bf16.data(), gate_width,
+                                                            folded ? plan.assignment_weights.data() : nullptr};
             if (workspace.activation_prologue && !workspace.calibration && !native_mxfp8 &&
                 (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8) &&
                 Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
@@ -1485,13 +1546,22 @@ inline typename Backend::Status enqueue_visit(
                 activation_prologue_fits<Config>(workspace, assignments) &&
                 grouped_microscaled::activated_down_admits(down, source, Backend::activated_down_rows,
                                                            Backend::activated_down_outputs)) {
+                // Invariants of this branch (review P3-1, P3-2):
+                // - the down launch carries no PDL attribute and nothing here releases one (the separate chain's
+                //   activation would): the prologue reads [gate | up] rows the gate-up launch must have completed;
+                // - the down sums go into workspace.bf16, the gathered token image. Nothing later in this visit reads
+                //   that image: gate-up (above, complete by stream order) was its only reader, the combine below is
+                //   the only launch left and it reads the sums; a shared expert, a down-image combine or a down tail
+                //   are other branches of this function and never follow this one;
+                // - calibration is excluded (capture_down would read the BF16 activation image, which is not stored).
                 status = format == MatrixFormat::nvfp4
                     ? Backend::template launch_activated_down<MatrixFormat::nvfp4>(down, source, stream)
                     : Backend::template launch_activated_down<MatrixFormat::mxfp8>(down, source, stream);
                 if (status != Backend::success) return status;
                 return launch_combine<Config>(
                     {down_rows, Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows,
-                     Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream);
+                     Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream,
+                    !folded);
             }
         }
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,

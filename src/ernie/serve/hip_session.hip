@@ -225,16 +225,19 @@ public:
             decode_work_ = {.physical_rows = rows, .passes = 1U, .max_pass_rows = rows};
             return;
         }
-        // Shared two-stage lane overlap: rank 0 runs lane row+1 while rank 1 runs lane row (same rows and lane state
-        // as one lane alone, so the ids are unchanged). STRIX_PAIR_LANE_OVERLAP=0 keeps the serial loop.
         const auto slot = [&](std::size_t row) -> Slot& {
             rank_.select_slot(lanes[row]);
             return lanes_.at(lanes[row]).slot.value();
         };
-        (void)::strix::pair::overlap_two_stage_lanes(
-            lanes.size(), [&](std::size_t row) { slot(row).issue_decode(ids.subspan(row, 1U)); },
-            [&](std::size_t row) { slot(row).finish_decode(ids.subspan(row, 1U), top.subspan(row, 1U)); },
-            [&](std::size_t row) { return lanes_.at(lanes[row]).slot.value().decode_overlappable(); }, lane_overlap_);
+        const auto issue = [&](std::size_t row) { slot(row).issue_decode(ids.subspan(row, 1U)); };
+        const auto finish = [&](std::size_t row) { slot(row).finish_decode(ids.subspan(row, 1U), top.subspan(row, 1U)); };
+        const auto safe = [&](std::size_t row) { return lanes_.at(lanes[row]).slot.value().decode_overlappable(); };
+        try {
+            (void)::strix::pair::rotate_decode_lane_step(lanes.size(), issue, finish, safe, lane_overlap_);
+        } catch (...) {
+            abort();
+            throw;
+        }
         decode_work_ = {.physical_rows = rows, .passes = rows, .max_pass_rows = 1U};
     }
     void release_slot(std::uint32_t lane) {

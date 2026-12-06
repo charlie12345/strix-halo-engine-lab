@@ -1,14 +1,17 @@
 // Lane overlap of a two-stage layer split (include/strix/pair/lane_overlap.hpp): order of issues and finishes, and a
 // threaded two-stage pair over one-message channels that must return the serial loop's ids without deadlock.
 #include "strix/pair/lane_overlap.hpp"
+#include "strix/pair/layer_decode_cohorts.hpp"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -26,9 +29,14 @@ struct Event {
 
 std::vector<Event> trace(std::size_t lanes, const std::vector<bool>& overlappable, bool overlap, std::size_t* count) {
     std::vector<Event> events;
-    const auto n = strix::pair::overlap_two_stage_lanes(
-        lanes, [&](std::size_t i) { events.push_back({'i', i}); }, [&](std::size_t i) { events.push_back({'f', i}); },
-        [&](std::size_t i) { return static_cast<bool>(overlappable.at(i)); }, overlap);
+    const auto issue = [&](std::size_t i) { events.push_back({'i', i}); };
+    const auto finish = [&](std::size_t i) { events.push_back({'f', i}); };
+    const auto safe = [&](std::size_t i) { return static_cast<bool>(overlappable.at(i)); };
+    const auto n = strix::pair::overlap_two_stage_lanes(lanes, issue, finish, safe, overlap);
+    std::vector<Event> legacy;
+    legacy.swap(events);
+    const auto rotated = strix::pair::rotate_decode_lane_step(lanes, issue, finish, safe, overlap);
+    require(rotated == n && events == legacy, "ERNIE cohort binding preserves the pair wire order");
     if (count) *count = n;
     return events;
 }
@@ -95,7 +103,7 @@ std::vector<std::vector<std::uint64_t>> run_pair(std::size_t lanes, std::size_t 
     std::string error;
     try {
         for (std::size_t s = 0; s < steps; ++s) {
-            strix::pair::overlap_two_stage_lanes(
+            strix::pair::rotate_decode_lane_step(
                 lanes,
                 [&](std::size_t i) {
                     lead_history[i] = mix(lead_history[i], token[i]);
@@ -126,13 +134,15 @@ public:
     explicit Queue(std::size_t capacity) : capacity_(capacity) {}
     void send(T m) {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [&] { return queue_.size() < capacity_; });
+        if (!cv_.wait_for(lock, std::chrono::seconds(3), [&] { return queue_.size() < capacity_; }))
+            throw std::runtime_error("loopback send stalled");
         queue_.push_back(std::move(m));
         cv_.notify_all();
     }
     T receive() {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [&] { return !queue_.empty(); });
+        if (!cv_.wait_for(lock, std::chrono::seconds(3), [&] { return !queue_.empty(); }))
+            throw std::runtime_error("loopback receive stalled");
         T m = std::move(queue_.front());
         queue_.pop_front();
         cv_.notify_all();
@@ -151,6 +161,89 @@ struct CohortMessage {
     std::vector<std::uint32_t> lanes;
     std::vector<std::uint64_t> values;
 };
+
+void test_three_stage_cohorts() {
+    namespace pair = strix::pair;
+    namespace layers = strix::pair::layers;
+    constexpr std::size_t lanes = 8U, stages = 3U;
+    constexpr std::uint32_t count = 32U;
+    using Bytes = std::vector<std::byte>;
+    std::array<std::uint32_t, lanes> initial{};
+    std::vector<pair::DecodeRow> rows;
+    std::vector<std::vector<std::uint32_t>> reference(lanes);
+    for (std::uint32_t lane = 0; lane < lanes; ++lane) {
+        rows.push_back({lane, 10.0 + lane});
+        initial[lane] = lane + 1U;
+        auto value = std::uint64_t(initial[lane]);
+        reference[lane].push_back(initial[lane]);
+        std::array<std::uint64_t, stages> state{};
+        for (std::uint32_t i = 1U; i < count; ++i) {
+            for (auto& s : state) {
+                s = mix(s, value);
+                value = s;
+            }
+            value %= 10007U;
+            reference[lane].push_back(static_cast<std::uint32_t>(value));
+        }
+    }
+    const auto cohorts = pair::split_decode_cohorts(rows, stages);
+    require(std::ranges::all_of(cohorts, [](const auto& c) { return !c.empty(); }), "eight lanes fill three cohorts");
+    for (const bool rotate : {false, true}) {
+        Queue<Bytes> down0(1), down1(1), up0(stages - 1U), up1(stages - 1U);
+        const auto link = [](Queue<Bytes>& send, Queue<Bytes>& recv) {
+            return layers::Link{[&send](std::span<const std::byte> bytes) { send.send(Bytes(bytes.begin(), bytes.end())); },
+                [&recv](std::span<std::byte> bytes) {
+                    const auto message = recv.receive();
+                    require(message.size() == bytes.size(), "cohort packet size");
+                    std::ranges::copy(message, bytes.begin());
+                }};
+        };
+        const auto d0 = link(down0, up0), d1 = link(down1, up1), u1 = link(up0, down0), u2 = link(up1, down1);
+        std::array<layers::CohortDecodeStats, stages> results;
+        std::array<std::exception_ptr, stages> errors;
+        const auto rank = [&](unsigned stage, const layers::Link* up, const layers::Link* down) {
+            try {
+                std::array<std::uint64_t, lanes> state{};
+                layers::CohortDecodeOps ops;
+                ops.row_bytes = sizeof(std::uint64_t);
+                ops.forward = [&](auto group, auto ids, auto seam, auto top) {
+                    for (std::size_t r = 0; r < group.size(); ++r) {
+                        auto value = std::uint64_t(ids[r]);
+                        const auto bytes = seam.subspan(r * sizeof(value), sizeof(value));
+                        if (up) std::memcpy(&value, bytes.data(), sizeof(value));
+                        auto& history = state[group[r]];
+                        history = mix(history, value);
+                        if (down) std::memcpy(bytes.data(), &history, sizeof(history));
+                        else top[r] = static_cast<std::uint32_t>(history % 10007U);
+                    }
+                };
+                results[stage] = layers::decode_cohorts({{0, 1, 2, 3}, stage}, cohorts, initial, count, up, down, ops, rotate);
+            } catch (...) {
+                errors[stage] = std::current_exception();
+            }
+        };
+        std::thread a(rank, 0U, nullptr, &d0), b(rank, 1U, &u1, &d1), c(rank, 2U, &u2, nullptr);
+        a.join(); b.join(); c.join();
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        for (const auto& result : results) {
+            require(result.ids == reference, "three-stage cohort IDs equal the per-lane serial loop");
+            require(result.rotation.finished == stages * (count - 1U), "every three-stage round finished");
+            require((result.rotation.overlapped != 0U) == rotate, "serial and rotated depth differ");
+        }
+    }
+    const std::array costs{pair::StageDecodeCost{0.1, 0.0, 1.0}, pair::StageDecodeCost{0.1, 0.0, 2.0},
+                           pair::StageDecodeCost{0.1, 0.0, 3.0}};
+    pair::DecodeShapeInputs in;
+    in.rows = rows;
+    in.stage_costs = costs;
+    in.link = {1.0, 0.0, 0.0};
+    in.lanes_allowed = false;
+    require(pair::choose_decode_shape(in).shape == pair::DecodeShape::grouped, "three-stage rotation needs row invariance");
+    in.rows_invariant = true;
+    const auto picked = pair::choose_decode_shape(in);
+    require(picked.shape == pair::DecodeShape::rotated && picked.cohorts == cohorts, "three-stage costs choose rotation");
+    require(std::abs(picked.grouped_ms - 648.304) < 1e-9, "grouped price includes all three stages and four hops");
+}
 
 // Per-lane serial reference: the same lane functions as rotate_pair, one lane at a time.
 std::vector<std::uint64_t> serial_lane(std::size_t steps) {
@@ -292,6 +385,7 @@ double simulated_lanes_step(const std::vector<strix::pair::detail::PassTimes>& l
 }  // namespace
 
 int main() try {
+    test_three_stage_cohorts();
     {  // all lanes overlappable: issue i+1 before finish i, at most two in flight, finishes in issue order
         std::size_t n = 0;
         const auto events = trace(4, {true, true, true, true}, true, &n);

@@ -20,13 +20,8 @@
 // the last stage to finish lane i and post its small reply.
 // Home: shared (strix/pair); first binder: the ERNIE pair serve lanes (src/ernie/serve/hip_session.hip).
 //
-// Cross-step cohort rotation (below overlap_two_stage_lanes). The lane overlap above drains at the end of every
-// step and runs one row per lane, so it reads every stage's weights once per row. A grouped pass reads them once per
-// round but leaves one device idle. Rotation keeps two cohorts of rows (each one batched pass) in flight ACROSS steps:
-// cohort c is issued for its next round as soon as its own previous reply is in, while the other cohort is still on
-// the last stage. Per round, stage s then works on both cohorts back to back:
-//   grouped : a(N) + hop(N) + b(N) + back(N)
-//   rotated : max(a(A)+hop(A) + a(B)+hop(B), b(A)+back(A) + b(B)+back(B), cycle(A), cycle(B))
+// Cross-step cohort rotation keeps one cohort per stage in flight. A cohort may be issued again after
+// its previous reply, while the remaining cohorts still occupy later stages.
 // With weight work W (shared by the rows of one pass) and per-row state work K (rows x context), grouped costs about
 // 2(W + K) and rotated about 2W + K: rotation pays when K is not small next to W (long contexts, several requests),
 // and gains nothing when K << W. choose_decode_shape decides from the binder's MEASURED per-stage costs.
@@ -34,11 +29,9 @@
 // row count, which may select a different kernel, tiling or split). Any shape other than the binder's current one is
 // therefore EXACT only when its batched pass is row-invariant in both senses, which the binder states in
 // DecodeShapeInputs::rows_invariant; without it choose_decode_shape keeps grouped.
-// Deadlock rule (blocking, one-directional sends; not a symmetric exchange): with FIFO finishes at most one reply is
-// unread, so the transport must buffer one whole cohort reply (reply_row_bytes x rows) plus any commit message the
-// binder's finish sends, while stage 0 is still sending the other cohort's seam.
-// Failure: if issue or finish throws, up to two rounds may be on the wire with replies unread; the binder must tear
-// down the pair session (as every pair wire error does) or track its in-flight rounds itself.
+// With FIFO finishes and blocking sends, each reply path must accommodate up to depth - 1 whole replies while the
+// leader sends another seam. A binder whose finish sends a commit must also accommodate that message. After an
+// issue/finish failure, the binder tears down the session or accounts for the unfinished rounds.
 #include "strix/dist/link_cost.hpp"
 
 #include <algorithm>
@@ -46,11 +39,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <deque>
 #include <limits>
+#include <optional>
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace strix::pair {
@@ -83,13 +78,14 @@ struct DecodeRow {
     double state_cost = 0.0;
 };
 
-// Two cohorts, each in the input (wire) order.
-using DecodeCohorts = std::array<std::vector<std::uint32_t>, 2>;
+// Each cohort keeps its rows in input (wire) order.
+using DecodeCohorts = std::vector<std::vector<std::uint32_t>>;
 
-// Splits the rows into two cohorts with balanced state cost, then balanced row count; deterministic (rows are placed
+// Splits the rows into cohorts with balanced state cost, then balanced row count; deterministic (rows are placed
 // largest cost first, ties by input position; a row goes to the cohort with the smaller cost sum, then fewer rows,
-// then cohort 0). Throws on a duplicate lane or a negative / non-finite cost.
-inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows) {
+// then lowest cohort index). Throws on a duplicate lane or a negative / non-finite cost.
+inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows, std::size_t stages = 2U) {
+    if (stages == 0U) throw std::invalid_argument("decode cohorts: need at least one stage");
     std::vector<std::size_t> order(rows.size());
     std::iota(order.begin(), order.end(), std::size_t{0});
     for (std::size_t i = 0; i < rows.size(); ++i) {
@@ -100,16 +96,17 @@ inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows) {
     }
     std::stable_sort(order.begin(), order.end(),
                      [&](std::size_t x, std::size_t y) { return rows[x].state_cost > rows[y].state_cost; });
-    std::array<double, 2> cost{0.0, 0.0};
-    std::array<std::vector<std::size_t>, 2> picked;
+    std::vector<double> cost(stages);
+    std::vector<std::vector<std::size_t>> picked(stages);
     for (const auto i : order) {
         std::size_t c = 0;
-        if (cost[1] < cost[0] || (cost[1] == cost[0] && picked[1].size() < picked[0].size())) c = 1;
+        for (std::size_t j = 1; j < stages; ++j)
+            if (cost[j] < cost[c] || (cost[j] == cost[c] && picked[j].size() < picked[c].size())) c = j;
         cost[c] += rows[i].state_cost;
         picked[c].push_back(i);
     }
-    DecodeCohorts out;
-    for (std::size_t c = 0; c < 2; ++c) {
+    DecodeCohorts out(stages);
+    for (std::size_t c = 0; c < stages; ++c) {
         std::sort(picked[c].begin(), picked[c].end());
         for (const auto i : picked[c]) out[c].push_back(rows[i].lane);
     }
@@ -118,48 +115,68 @@ inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows) {
 
 struct RotationStats {
     std::uint64_t issued = 0, finished = 0;
-    std::uint64_t overlapped = 0;          // finishes that ran while the other cohort was in flight
-    std::array<std::uint64_t, 2> rounds{};  // finished rounds per cohort
+    std::uint64_t overlapped = 0;          // finishes that ran while another cohort was in flight
+    std::vector<std::uint64_t> rounds;     // finished rounds per cohort
 };
 
-// Rotates two cohorts across steps. issue(c) issues cohort c's next round (its stage-0 work and sends) and returns
+// Rotates stage-count cohorts across steps. issue(c) issues cohort c's next round (its stage-0 work and sends) and returns
 // false when the cohort has nothing left to issue, which removes it from the rotation for good. finish(c) takes the
 // cohort's reply and commits it. A cohort is never issued while its previous round is unfinished (one step in flight
-// per request), at most two rounds are in flight, and finishes keep the issue order. With one cohort left this is
+// per request), at most depth rounds are in flight, and finishes keep the issue order. With one cohort left this is
 // the serial loop.
 // Membership: the binder may change which rows a cohort carries only inside issue(c) (rows that just finished leave,
 // new rows join); a row must never be in both cohorts. A retired cohort does not come back: new rows then join the
-// remaining one and the run is the serial grouped loop until both drain. To re-split, return false from both issues
-// and call again; that drain (one round without overlap) is not priced by rotated_round_ms, a steady-state period,
+// remaining cohorts. To re-split, retire every cohort and call again. The drain is not priced by the steady-state model,
 // while grouped_ms / lanes_ms are whole-step makespans (fill and drain included), as their drivers run.
 template <class Issue, class Finish>
-RotationStats rotate_decode_cohorts(Issue&& issue, Finish&& finish) {
-    std::array<bool, 2> alive{true, true}, in_flight{false, false};
-    std::array<std::size_t, 2> fifo{};
-    std::size_t queued = 0;
+RotationStats rotate_decode_cohorts(std::size_t stages, Issue&& issue, Finish&& finish,
+                                    std::size_t depth = 0U) {
+    if (depth == 0U) depth = stages;
+    if (stages == 0U || depth > stages) throw std::invalid_argument("decode rotation: invalid stages or depth");
+    std::deque<std::size_t> ready(stages), in_flight;
+    std::iota(ready.begin(), ready.end(), std::size_t{0});
     RotationStats out;
+    out.rounds.resize(stages);
     for (;;) {
-        for (std::size_t c = 0; c < 2; ++c) {
-            if (!alive[c] || in_flight[c]) continue;
-            if (!issue(c)) {
-                alive[c] = false;
-                continue;
-            }
-            in_flight[c] = true;
-            fifo[queued++] = c;
+        while (!ready.empty() && in_flight.size() < depth) {
+            const auto c = ready.front();
+            ready.pop_front();
+            if (!issue(c)) continue;
+            in_flight.push_back(c);
             ++out.issued;
         }
-        if (queued == 0U) break;
-        const auto c = fifo[0];
-        fifo[0] = fifo[1];
-        --queued;
+        if (in_flight.empty()) break;
+        const auto c = in_flight.front();
+        in_flight.pop_front();
         finish(c);
-        in_flight[c] = false;
+        ready.push_back(c);
         ++out.finished;
         ++out.rounds[c];
-        if (queued != 0U) ++out.overlapped;
+        if (!in_flight.empty()) ++out.overlapped;
     }
     return out;
+}
+template <class Issue, class Finish>
+RotationStats rotate_decode_cohorts(Issue&& issue, Finish&& finish) {
+    return rotate_decode_cohorts(2U, std::forward<Issue>(issue), std::forward<Finish>(finish));
+}
+
+// A caller that receives one HTTP step at a time can fill the two cohorts with distinct one-row
+// requests from that step. Keep the existing per-lane drain if a reply or commit needs a barrier.
+template <class Issue, class Finish, class Safe>
+std::size_t rotate_decode_lane_step(std::size_t lanes, Issue&& issue, Finish&& finish, Safe&& safe, bool overlap) {
+    bool rotate = overlap && lanes > 1U;
+    for (std::size_t row = 0; rotate && row + 1U < lanes; ++row) rotate = safe(row);
+    if (!rotate) return overlap_two_stage_lanes(lanes, issue, finish, safe, overlap);
+    std::size_t next = 0;
+    std::array<std::size_t, 2> active{};
+    const auto stats = rotate_decode_cohorts(active.size(), [&](std::size_t cohort) {
+        if (next == lanes) return false;
+        active[cohort] = next++;
+        issue(active[cohort]);
+        return true;
+    }, [&](std::size_t cohort) { finish(active[cohort]); });
+    return static_cast<std::size_t>(stats.overlapped);
 }
 
 // Measured per-stage cost of one batched decode pass: fixed (weights, launches) + per row + per unit of state cost.
@@ -183,6 +200,7 @@ struct DecodeShapeInputs {
     std::span<const DecodeRow> rows;
     bool rows_invariant = false;     // a row's output depends neither on the other rows nor on the row count (EXACT)
     bool lanes_allowed = true;       // the binder's lanes are overlappable (overlap_two_stage_lanes)
+    std::span<const StageDecodeCost> stage_costs{};  // all stages, in order (empty: first and last)
 };
 
 struct DecodeShapeChoice {
@@ -192,15 +210,18 @@ struct DecodeShapeChoice {
 };
 
 namespace detail {
+inline double stage_pass_ms(const DecodeShapeInputs& in, const StageDecodeCost& stage, std::size_t rows,
+                            double state, std::size_t index, std::size_t stages) {
+    if (rows == 0U) return 0.0;
+    const auto n = static_cast<std::uint64_t>(rows);
+    double ms = stage.ms(rows, state);
+    if (index + 1U < stages) ms += in.link.exchange_us(n * in.seam_row_bytes) / 1000.0;
+    if (index > 0U) ms += in.link.exchange_us(n * in.reply_row_bytes) / 1000.0;
+    return ms;
+}
 struct PassTimes {
     double first = 0.0, last = 0.0;  // stage-0 occupancy (work + seam send), last-stage occupancy (work + reply)
 };
-inline PassTimes pass_times(const DecodeShapeInputs& in, std::size_t rows, double state) {
-    if (rows == 0U) return {};
-    const auto n = static_cast<std::uint64_t>(rows);
-    return {in.first.ms(rows, state) + in.link.exchange_us(n * in.seam_row_bytes) / 1000.0,
-            in.last.ms(rows, state) + in.link.exchange_us(n * in.reply_row_bytes) / 1000.0};
-}
 }  // namespace detail
 
 // Steady-state ms per round of two cohorts rotating on two stages: the slower stage's work on both cohorts, or one
@@ -226,31 +247,54 @@ inline double lanes_step_ms(std::span<const detail::PassTimes> lanes) {
 // almost nothing rotation and grouped differ by less (rotation adds one hop and hides the reply). Then rotated wins
 // ties against lanes.
 inline DecodeShapeChoice choose_decode_shape(const DecodeShapeInputs& in) {
-    if (!in.first.valid() || !in.last.valid() || !in.link.valid())
+    const std::array pair_costs{in.first, in.last};
+    const auto stages = in.stage_costs.empty() ? std::span<const StageDecodeCost>(pair_costs) : in.stage_costs;
+    if (stages.size() < 2U || !std::ranges::all_of(stages, &StageDecodeCost::valid) || !in.link.valid())
         throw std::invalid_argument("decode shape: stage costs and link cost must be measured");
+    for (const auto bytes : {in.seam_row_bytes, in.reply_row_bytes})
+        if (bytes != 0U && in.rows.size() > std::numeric_limits<std::uint64_t>::max() / bytes)
+            throw std::invalid_argument("decode shape: payload overflows");
     DecodeShapeChoice out;
-    out.cohorts = split_decode_cohorts(in.rows);
+    out.cohorts = split_decode_cohorts(in.rows, stages.size());
+    const auto stage_time = [&](std::size_t i, std::size_t rows, double state) {
+        return detail::stage_pass_ms(in, stages[i], rows, state, i, stages.size());
+    };
     double total_state = 0.0;
     for (const auto& row : in.rows) total_state += row.state_cost;
-    const auto all = detail::pass_times(in, in.rows.size(), total_state);
-    out.grouped_ms = all.first + all.last;
+    for (std::size_t i = 0; i < stages.size(); ++i)
+        out.grouped_ms += stage_time(i, in.rows.size(), total_state);
     constexpr double never = std::numeric_limits<double>::infinity();
     out.rotated_ms = never;
     out.lanes_ms = never;
-    if (in.rows_invariant && !out.cohorts[0].empty() && !out.cohorts[1].empty()) {
-        std::array<double, 2> state{};
-        for (std::size_t c = 0; c < 2; ++c)
-            for (const auto lane : out.cohorts[c])
+    if (in.rows_invariant && in.rows.size() >= 2U) {
+        out.rotated_ms = 0.0;
+        std::vector<double> work(stages.size());
+        for (const auto& cohort : out.cohorts) {
+            double state = 0.0, cycle = 0.0;
+            for (const auto lane : cohort)
                 for (const auto& row : in.rows)
-                    if (row.lane == lane) state[c] += row.state_cost;
-        out.rotated_ms = rotated_round_ms(detail::pass_times(in, out.cohorts[0].size(), state[0]),
-                                          detail::pass_times(in, out.cohorts[1].size(), state[1]));
+                    if (row.lane == lane) state += row.state_cost;
+            for (std::size_t i = 0; i < stages.size(); ++i) {
+                const double ms = stage_time(i, cohort.size(), state);
+                work[i] += ms;
+                cycle += ms;
+            }
+            out.rotated_ms = std::max(out.rotated_ms, cycle);
+        }
+        out.rotated_ms = std::max(out.rotated_ms, *std::ranges::max_element(work));
     }
     if (in.rows_invariant && in.lanes_allowed && in.rows.size() > 1U) {
-        std::vector<detail::PassTimes> lanes;
-        lanes.reserve(in.rows.size());
-        for (const auto& row : in.rows) lanes.push_back(detail::pass_times(in, 1U, row.state_cost));
-        out.lanes_ms = lanes_step_ms(lanes);
+        std::vector<double> stage_free(stages.size()), replies(stages.size());
+        for (std::size_t r = 0; r < in.rows.size(); ++r) {
+            const auto slot = r % stages.size();
+            double done = replies[slot];
+            for (std::size_t i = 0; i < stages.size(); ++i) {
+                done = std::max(done, stage_free[i]) + stage_time(i, 1U, in.rows[r].state_cost);
+                stage_free[i] = done;
+            }
+            replies[slot] = done;
+        }
+        out.lanes_ms = stage_free.back();
     }
     const double beat = out.grouped_ms - (in.link.latency_us + in.link.tail_us) / 1000.0;
     if (out.rotated_ms < beat && out.rotated_ms <= out.lanes_ms) out.shape = DecodeShape::rotated;

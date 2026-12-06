@@ -221,6 +221,19 @@ def test_layout(tmp):
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
         check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
               open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    # --dense-bf16: only the per-token dense matrices change type (Q8_0 -> BF16, release values); embedding / head
+    # stay Q8_0 and every other tensor is byte-equal to the default q4_k pack
+    outd = os.path.join(tmp, "m4-dense-bf16.gguf")
+    recd = cv.convert(hf, outd, "q4_k", dense_bf16=True)
+    _, TD = read_gguf(outd)
+    dense = [n for n in TD if cv.DENSE_BF16_RE.match(n)]
+    check(recd["dense_bf16"] and len(dense) >= 10 and all(TD[n][0] == cv.GGML_BF16 and T4[n][0] == cv.GGML_Q8_0
+          for n in dense), "dense matrices stored BF16 (%d)" % len(dense))
+    check(any(n.endswith("hc_attn_down.weight") for n in dense) and any(n.endswith("ffn_down_shexp.weight") for n in dense)
+          and any(n.endswith("ssm_out.weight") for n in dense), "dense set covers hyper-connection, shexp and GDN out")
+    check(TD["token_embd.weight"] == T4["token_embd.weight"] and TD["output.weight"] == T4["output.weight"],
+          "embedding and head keep Q8_0")
+    check(all(TD[n] == T4[n] for n in T4 if n not in dense), "only the dense matrices change")
     try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")

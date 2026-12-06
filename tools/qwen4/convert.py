@@ -50,6 +50,10 @@ PACKS = ("bf16", "q8_0", "q4_k")
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
 # to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
+# --dense-bf16: the per-token dense matrices (hyper-connection mixers, GDN / attention projections, shared expert)
+# stored BF16 instead of Q8_0; embedding, head and MTP keep Q8_0 (FAST gate v2 attribution, q4fast REPORT).
+DENSE_BF16_RE = re.compile(r"^blk\.\d+\.(hc_(attn|ffn)_(down|up|inject)|attn_(qkv|gate|q|k|v|output)|ssm_(out|alpha|beta)"
+                           r"|ffn_(gate|up|down)_shexp)\.weight$")
 PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "q8_0": GGML_Q8_0, "iq4_nl": GGML_IQ4_NL}
 PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
@@ -131,6 +135,8 @@ class Plan:
         return GGML_Q5_1 if role == "down" else GGML_Q4_K
 
     def add(self, name, shape, gtype, producer):
+        if getattr(self, "dense_bf16", False) and gtype == GGML_Q8_0 and DENSE_BF16_RE.match(name):
+            gtype = GGML_BF16
         self.items.append((name, tuple(int(x) for x in shape), gtype, producer))
 
     # whole-tensor helpers ---------------------------------------------------
@@ -676,8 +682,9 @@ def nbytes(shape, gtype):
 
 
 # ----------------------------------------------------------------------------- build
-def plan_main(st, tc, pack, ple_type=None):
+def plan_main(st, tc, pack, ple_type=None, dense_bf16=False):
     p = Plan(st, pack, ple_type)
+    p.dense_bf16 = bool(dense_bf16)
     kinds = layer_kinds(tc)
     ple_i = ple_layer(tc)
     p.matrix("token_embd.weight", LM + "embed_tokens.weight")
@@ -733,11 +740,11 @@ def write(p, path, tc, tok, blocks, nextn, ple):
 
 
 def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_type=None, mtp_only=False, reuse=None,
-            take=None, q8_expert_layers=(), raises=()):
+            take=None, q8_expert_layers=(), raises=(), dense_bf16=False):
     tc = text_config(hf_dir)
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
-    p, ple = plan_main(st, tc, pack, ple_type)
+    p, ple = plan_main(st, tc, pack, ple_type, dense_bf16)
     pm = plan_mtp(st, tc, pack) if mtp_out else None
     used = p.used | (pm.used if pm else set())
     skipped = sorted(k for k in st.index if k not in used)
@@ -758,7 +765,8 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
         if any(os.path.abspath(x) == os.path.abspath(out) for x in paths):
             raise Refused("--take-from must name other files than OUT")
         taken = take_from(p, paths, pattern)
-    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": p.ple_type, "source": os.path.abspath(hf_dir),
+    rec = {"tool": "tools/qwen4/convert.py", "pack": pack, "ple_type": p.ple_type, "dense_bf16": p.dense_bf16,
+           "source": os.path.abspath(hf_dir),
            "release_tensors": len(st.index), "skipped_vision": len(vision),
            "skipped_mtp": 0 if mtp_out else sum(1 for k in skipped if k.startswith("mtp.")),
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
@@ -968,6 +976,8 @@ def main(argv=None):
     ap.add_argument("--expert-raise", metavar="ROLE:TYPE[@LO-HI][,..]", default="", help="store routed expert roles "
                     "(gate_up | down) at q5_k | q6_k | q8_0 quantized from the release, every block or LO-HI (with "
                     "--take-from: every other expert tensor is still taken)")
+    ap.add_argument("--dense-bf16", action="store_true", help="store the per-token dense matrices (hyper-connection, "
+                    "GDN / attention projections, shared expert) BF16; embedding, head and MTP stay Q8_0")
     ap.add_argument("--mtp-only", action="store_true", help="write only the --mtp-out sidecar (OUT is not written)")
     ap.add_argument("--jobs", type=int, default=1, help="worker processes for the block quantizers (same bytes)")
     ap.add_argument("--synthetic-hf", metavar="OUTDIR")
@@ -1001,7 +1011,7 @@ def main(argv=None):
         take = (a.take_from.split(","), a.take) if a.take_from else None
         rec = convert(a.hf_dir, a.out, a.pack, a.mtp_out, a.receipt, a.plan_only, a.ple_type, a.mtp_only, a.reuse, take,
                       tuple(int(x) for x in a.q8_expert_layers.split(",") if x),
-                      parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]))
+                      parse_expert_raise(a.expert_raise, text_config(a.hf_dir)["num_hidden_layers"]), a.dense_bf16)
         for part in ("main", "mtp"):
             if part in rec:
                 r = rec[part]

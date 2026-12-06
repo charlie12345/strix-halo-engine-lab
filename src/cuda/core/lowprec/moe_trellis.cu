@@ -1,7 +1,7 @@
-#include "moe_trellis.cuh"
-#include "trellis_layout.cuh"
-#include "moe_group_schedule.hpp"
-#include "dense/trellis_row_mma.cuh"
+#include "../moe_trellis.cuh"
+#include "../trellis_layout.cuh"
+#include "../moe_group_schedule.hpp"
+#include "../dense/trellis_row_mma.cuh"
 #include <mma.h>
 #include <algorithm>
 #include <limits>
@@ -210,7 +210,7 @@ __global__ void merge(const float* contribution,const float* weights,float* y,un
     }
     y[j]=acc;
 }
-#include "moe_trellis_grouped.inl"
+#include "../moe_trellis_grouped.inl"
 
 cudaError_t launch(const Call& v,void* ws,std::size_t bytes,cudaStream_t stream,unsigned routes,Profile* prof,bool reference=false) {
     // This path decodes every expert of each group: expert batches are CUTLASS-only.

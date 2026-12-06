@@ -15,6 +15,7 @@ model-include include/strix/mtp_bundle_defaults.hpp 1
 model-include include/strix/mtp_draft_profiles.hpp 1
 model-include include/strix/pair/state_decls.hpp 1
 model-include include/strix/session/mtp_draft_discovery.hpp 1
+model-include src/core/lowprec_hip/exl3_device.hip 1
 model-include src/core/mtp/hip_mtp_draft_head.hip 1
 model-include src/core/mtp/hip_mtp_fast_draft.hip 1
 model-include src/core/mtp/hip_mtp_input_fusion.hip 1
@@ -45,6 +46,8 @@ model-include src/spec/mtp/assistant/host.cpp 2
 model-include src/spec/mtp/assistant/host_checks.hpp 1
 model-include src/weight/formats/gsq.cpp 4
 model-include src/weight/formats/packed.cpp 1
+model-kernel src/core/lowprec_hip/ds41_trellis.hip 1
+model-kernel src/core/lowprec_hip/ds41_trellis_group.hip 2
 model-kernel src/cuda/models/ds41/ds41_attention.cu 12
 model-kernel src/cuda/models/ds41/ds41_core_io.cu 2
 model-kernel src/cuda/models/ds41/ds41_core_moe.cu 3
@@ -72,7 +75,6 @@ model-kernel src/cuda/models/qwen/qwen_plemtp.cu 21
 model-kernel src/cuda/models/qwen/qwen_prefill_driver.cu 2
 model-kernel src/cuda/models/qwen/qwen_transcode.cu 2
 model-kernel src/deepseek41/dspark/hip_ds41_dspark.hip 19
-model-kernel src/gemma4/exl3/device.hip 16
 model-kernel src/gemma4/kernels/a8.hip 3
 model-kernel src/gemma4/kernels/attention.hip 14
 model-kernel src/gemma4/kernels/attention_fast_decode.hip 1
@@ -136,8 +138,6 @@ model-kernel src/hip_ds41_rn_wide.hip 5
 model-kernel src/hip_ds41_routes_fast.hip 3
 model-kernel src/hip_ds41_shexp_tp.hip 2
 model-kernel src/hip_ds41_staged_ready.hpp 5
-model-kernel src/hip_ds41_trellis.hip 1
-model-kernel src/hip_ds41_trellis_group.hip 2
 model-kernel src/hip_gdn_decode_fuse.inc 2
 model-kernel src/hip_gdn_fp16_chunk.inc 3
 model-kernel src/hip_gdn_launcher.hip 25
@@ -174,8 +174,6 @@ model-kernel src/minimax/moe/mmx_prefill.hip 15
 model-kernel src/minimax/moe/mmx_prefill_core.hpp 7
 model-kernel src/minimax/rtxpf/fp32_identity.hip 5
 model-kernel src/moe_core/hip_ds41_prefill_grouped.inc 4
-model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
-model-kernel src/moe_core/qwen_grouped_tiles.inc 2
 raw-getenv apps/bitcalc_measurement.hpp 2
 raw-getenv apps/cuda_ds41_replica.cu 17
 raw-getenv apps/cuda_ds41_session_cache.hpp 5
@@ -219,7 +217,7 @@ raw-getenv include/strix/cohort_step_plan.hpp 1
 raw-getenv include/strix/compact_stage_images.hpp 4
 raw-getenv include/strix/ctx_exact_memory.hpp 4
 raw-getenv include/strix/cuda/qwen_cohort.hpp 2
-raw-getenv include/strix/cuda/qwen_route_bf16.hpp 4
+tu-include src/xport/tp_gather.hip 1
 raw-getenv include/strix/cuda/vram_guard.hpp 2
 raw-getenv include/strix/deepseek41_batch_forward.hpp 1
 raw-getenv include/strix/deepseek41_prefill.hpp 8
@@ -293,7 +291,7 @@ raw-getenv src/ds41_prefill_adapter.inc 1
 raw-getenv src/ds41_prepared_load.cpp 1
 raw-getenv src/ds41_trellis.cpp 5
 raw-getenv src/gemma4/dflash/device.hip 1
-raw-getenv src/gemma4/exl3/device.hip 4
+raw-getenv src/core/lowprec_hip/exl3_device.hip 4
 raw-getenv src/gemma4/exl3/format.hpp 1
 raw-getenv src/gemma4/kernels/a8.hip 8
 raw-getenv src/gemma4/kernels/attention.hip 17
@@ -354,8 +352,8 @@ raw-getenv src/hip_ds41_rn_table.hip 2
 raw-getenv src/hip_ds41_rn_wide.hip 1
 raw-getenv src/hip_ds41_staged_ready.hpp 2
 raw-getenv src/hip_ds41_step_trace.hpp 2
-raw-getenv src/hip_ds41_trellis.hip 4
-raw-getenv src/hip_ds41_trellis_group.hip 2
+raw-getenv src/core/lowprec_hip/ds41_trellis.hip 4
+raw-getenv src/core/lowprec_hip/ds41_trellis_group.hip 2
 raw-getenv src/hip_gdn_fp16_chunk.inc 1
 raw-getenv src/hip_gdn_launcher.hip 16
 raw-getenv src/hip_hyper_mix_launcher.hip 38
@@ -436,4 +434,6 @@ tu-include src/cuda/models/minimax/mm_fp32_identity_tests.cu 1
 tu-include src/glm/xfer/glm_xfer.hip 1
 tu-include src/hip_deepseek41_prefill_xport.hip 1
 tu-include src/minimax/xfer/minimax_xfer.hip 1
-tu-include src/xport/tp_gather.hip 1
+raw-getenv include/strix/cuda/qwen_route_bf16.hpp 4
+model-kernel src/moe_core/hip_ds41_prefill_variants.inc 5
+model-kernel src/moe_core/qwen_grouped_tiles.inc 2

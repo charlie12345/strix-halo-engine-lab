@@ -104,7 +104,7 @@ extern "C" strix_status strix_grouped_gemv(strix_context c, const strix_grouped_
 #ifndef STRIX_DS41_TRELLIS_LIB
 #define STRIX_DS41_TRELLIS_LIB 1
 #endif
-#include "../src/hip_ds41_trellis_group.hip"
+#include "../src/core/lowprec_hip/ds41_trellis_group.hip"
 
 #include <cstdio>
 #include <string>

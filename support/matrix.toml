@@ -589,7 +589,7 @@ test = "tests/hip_trellis_codec_tests.hip"
 [[consumer]]
 component = "EXL3 trellis codec"
 operation = "Decode codebook values"
-file = "src/gemma4/exl3/device.hip"
+file = "src/core/lowprec_hip/exl3_device.hip"
 symbol = "trellis::Mul1::value"
 test = "tests/hip_trellis_codec_tests.hip"
 

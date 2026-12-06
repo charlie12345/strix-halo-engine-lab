@@ -11,7 +11,7 @@
 //
 // Host side (this header, ds41_trellis.cpp): the pack index, the GGUF-name -> pack-name map and the host blob of a tensor
 // or of a 128-aligned slice of it (output rows: H_O is block diagonal, so rows [a, a + n) are the tiles' columns
-// [a/16, (a + n)/16) and svh[a, a + n); input columns: tiles' rows and suh). Device side (hip_ds41_trellis.hip): a
+// [a/16, (a + n)/16) and svh[a, a + n); input columns: tiles' rows and suh). Device side (src/core/lowprec_hip/ds41_trellis.hip): a
 // context, prepared sites and enqueue_trellis_linear. Without the library (CMake STRIX_DS41_TRELLIS=OFF) the device
 // side throws at context creation; the host side always builds.
 
@@ -143,7 +143,7 @@ struct TrellisPlanStats {
 [[nodiscard]] TrellisPlanStats trellis_plan_stats() noexcept;
 void note_trellis_plan_created(double seconds) noexcept;
 
-// ---- device side (hip_ds41_trellis.hip) -------------------------------------------------------------------------
+// ---- device side (src/core/lowprec_hip/ds41_trellis.hip) -------------------------------------------------------------------------
 
 class TrellisContext;
 

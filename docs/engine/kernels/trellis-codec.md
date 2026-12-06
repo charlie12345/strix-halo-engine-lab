@@ -2,8 +2,8 @@
 
 `src/core/trellis_format.hpp` and `src/core/trellis_codec.hpp` are the one implementation of the EXL3 trellis
 weight format in the engine. GLM, MiniMax, Gemma and the shared tiled core read packed trellis weights through
-it. One private reader remains: the Gemma exact many-row route keeps its `Column` reader (own ring addressing) in
-`src/gemma4/exl3/device.hip`.
+it. The Gemma exact many-row route keeps its `Column` ring addressing in
+`src/core/lowprec_hip/exl3_device.hip`.
 
 ## Format
 
@@ -48,7 +48,7 @@ Layout policy stays with the engine: where the tile row of an input tile starts 
 - `src/moe_core/exl3_trellis.hpp`: `Exl3Trellis<Bits>` derives from `Codec<Bits>` and adds the input transform. The
   grouped cores keep using `WeightDecode<Bits>::Window`, `::Norm`, `::codebook_value` and the `decode8` policies.
 - `src/core/tiled_core.hpp`: `RawLane`, `Stream` and `decode_pair` are the lane reader behind their former names.
-- `src/gemma4/exl3`: the host reference (`format.hpp`) and the device readers and codebooks (`device.hip`) forward to
+- The Gemma host reference (`src/gemma4/exl3/format.hpp`) and the shared HIP device readers and codebooks forward to
   the codec. The 64x64 matrix kernel reads its B fragments with `Fragment` when no resident panels exist.
 
 ## Tests

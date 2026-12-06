@@ -84,7 +84,7 @@ shape. Order:
    `router_v2`, `core_moe`; Qwen `moe` (already includes the HIP route storage `.inc`); GLM `native.cu` +
    `cutlass_path.inl` + `c1_layout.cuh` (expert order and epilogue kept); MiniMax calls its FP32 variant.
 5. **Trellis decode** (`core/trellis/`, mirrors `src/core/trellis_codec.hpp`, `trellis_format.hpp`,
-   `src/moe_core/exl3_trellis.hpp`): `core/trellis.cu` split into decode / linear; the GLM decoder and staging
+   `src/moe_core/exl3_trellis.hpp`): `core/lowprec/trellis.cu` split into decode / linear; the GLM decoder and staging
    (`trellis.cuh`, `native.cu`) join with their own descriptor once bit equality is shown.
 6. **Attention pieces** (`core/attention/`, mirrors `src/attn_core/flash_core.hpp`, `online_softmax.hpp`,
    `masks.hpp`, `select.hpp`, `index_score_*.hpp`, `sparse_flash_*.hpp`): ds41 `fast_attention` (sparse flash),

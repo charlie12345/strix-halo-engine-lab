@@ -50,8 +50,8 @@ inline constexpr std::string_view kPrefillLeverSources[] = {
     "src/hip_ds41_rn_table.hip",
     "src/hip_ds41_rn_wide.hip",
     "src/hip_ds41_routes_fast.hip",
-    "src/hip_ds41_trellis.hip",
-    "src/hip_ds41_trellis_group.hip",
+    "src/core/lowprec_hip/ds41_trellis.hip",
+    "src/core/lowprec_hip/ds41_trellis_group.hip",
 };
 
 inline constexpr PrefillLever kPrefillLevers[] = {

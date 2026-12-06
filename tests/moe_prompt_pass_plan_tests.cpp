@@ -68,6 +68,10 @@ int main() {
     expect(pp::pass_count(8192U, 4096U) == 2U && pp::pass_count(8200U, 4096U) == 2U && pp::pass_count(8216U, 4096U) == 3U,
         "joined tails under 16 rows");
     expect(pp::tile_bound(16U, 8U, 256U) == 128U, "tiny pass: bound by assignments");
+    expect(pp::code_tile_rows(4096U, 8U, 256U) == 128U && pp::code_tile_rows(4096U, 10U, 512U) == 128U,
+        "full BF16 code passes share a 128-route tile");
+    expect(pp::code_tile_rows(4088U, 8U, 256U) == 32U && pp::code_tile_rows(4096U, 4U, 512U) == 32U &&
+        pp::code_tile_rows(4096U, 8U, 0U) == 32U, "short or sparse BF16 code passes keep the 32-route tile");
 
     if (failures != 0) return EXIT_FAILURE;
     std::puts("moe prompt pass plan: PASS");

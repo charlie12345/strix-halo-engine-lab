@@ -346,7 +346,7 @@
 {"src/moe_core/packed_expert_rows.hpp", 0x33a865e3ec028e28ULL},
 {"src/moe_core/packed_matrix_overrides.hpp", 0xbd4758d2fd4b76aaULL},
 {"src/moe_core/pair_gather.hpp", 0x13062296b78c132cULL},
-{"src/moe_core/qwen_grouped_tiles.inc", 0xceccfcfcceeb85e9ULL},
+{"src/moe_core/qwen_grouped_tiles.inc", 0xfddf2d8ef687f7faULL},
 {"src/moe_core/qwen_k_scalar_decode.inc", 0xdbccbbb61a21d2f6ULL},
 {"src/moe_core/qwen_k_weight_decode.inc", 0xf49ccca6c9854029ULL},
 {"src/moe_core/r1_route.hpp", 0xdeeb6fc69b6df138ULL},

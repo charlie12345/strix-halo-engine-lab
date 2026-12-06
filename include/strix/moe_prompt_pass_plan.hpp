@@ -56,6 +56,12 @@ inline constexpr unsigned kJoinSlack = 15U;     // a remainder under 16 rows joi
     return wide_tile(rows, top_k, experts) ? 128U : 64U;
 }
 
+// Keep a short BF16 code tile for tails. A full pass can amortize the large
+// tile's weight loads once it averages at least half a tile per expert.
+[[nodiscard]] constexpr unsigned code_tile_rows(unsigned rows, unsigned top_k, unsigned experts) noexcept {
+    return rows >= 4096U && experts != 0U && std::uint64_t{rows} * top_k >= 64ULL * experts ? 128U : 32U;
+}
+
 // Tile batches the gate/up and down launches cover for one pass (the grid bound, before empty tiles exit).
 [[nodiscard]] constexpr std::uint64_t tile_bound(unsigned rows, unsigned top_k, unsigned experts) noexcept {
     const unsigned tile = tile_rows(rows, top_k, experts);

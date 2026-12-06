@@ -1,5 +1,7 @@
 #pragma once
 
+#include "strix/moe_route_bf16.hpp"
+
 #include "strix/device/launch_geometry.hpp"
 // MoE router (one wave per row) and expert-output combine.
 // Contracts and host oracles: include/strix/moe/route_policy.hpp (RoutePolicy, presets, route_select_ref) and
@@ -610,10 +612,13 @@ __device__ __forceinline__ float combine_bf16(float x) {
 // (fma_f32: required; bf16_steps: may be null); y: [rows][Width]. Grid: (ceil(Width / 256), rows) x 256 threads.
 // RoundEo: each eo operand is read as its bfloat16 rounding (combine_bf16 == ds41::round_to_bf16 bits), i.e. the
 // value a separate glu::epilogue<bf16> launch over eo would have stored: that launch folds into the combine.
-template <moe::CombineForm Form, unsigned TopK, unsigned Width, bool RoundEo>
-__device__ __forceinline__ void combine_body(const float* w, const float* eo, const float* shared, float* y) {
+template <moe::CombineForm Form, unsigned TopK, unsigned Width, bool RoundEo, bool Compact = false>
+__device__ __forceinline__ void combine_body(
+    const float* w, const std::conditional_t<Compact, std::uint16_t, float>* eo, const float* shared, float* y,
+    unsigned top_k = TopK, unsigned width = Width) {
+    static_assert(!Compact || (Form == moe::CombineForm::bf16_steps && !RoundEo));
     const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
-    if (d >= Width) return;
+    if (d >= width) return;
     if constexpr (Form == moe::CombineForm::fma_f32) {
         static_assert(!RoundEo, "moe combine: RoundEo is bound for bf16_steps only");
         float acc = 0.0F;
@@ -631,13 +636,17 @@ __device__ __forceinline__ void combine_body(const float* w, const float* eo, co
         y[at] = combine_bf16(shared == nullptr ? acc : __fadd_rn(acc, shared[at]));
     } else {
         float acc = 0.0F;
-        for (unsigned k = 0; k < TopK; ++k) {
-            const float raw = eo[(static_cast<std::size_t>(r) * TopK + k) * Width + d];
-            const float e = RoundEo ? combine_bf16(raw) : raw;
-            const float term = w == nullptr ? e : combine_bf16(e * w[static_cast<std::size_t>(r) * TopK + k]);
+        for (unsigned k = 0; k < top_k; ++k) {
+            const std::size_t slot = static_cast<std::size_t>(r) * top_k + k;
+            const std::size_t at = slot * width + d;
+            const float e = [&] {
+                if constexpr (Compact) return moe_route_bf16_load(eo, at);
+                else return RoundEo ? combine_bf16(eo[at]) : eo[at];
+            }();
+            const float term = w == nullptr ? e : combine_bf16(e * w[slot]);
             acc = combine_bf16(acc + term);
         }
-        const std::size_t at = static_cast<std::size_t>(r) * Width + d;
+        const std::size_t at = static_cast<std::size_t>(r) * width + d;
         y[at] = shared == nullptr ? acc : combine_bf16(acc + shared[at]);
     }
 }
@@ -648,6 +657,18 @@ __global__ void combine_kernel(const float* w, const float* eo, const float* sha
 template <moe::CombineForm Form, unsigned TopK, unsigned Width>
 __global__ void combine_rounded_eo_kernel(const float* w, const float* eo, const float* shared, float* y) {
     combine_body<Form, TopK, Width, true>(w, eo, shared, y);
+}
+
+static __global__ void combine_compact_bf16_kernel(const float* w, const std::uint16_t* eo, float* y,
+                                                   unsigned top_k, unsigned width) {
+    combine_body<moe::CombineForm::bf16_steps, 0U, 0U, false, true>(w, eo, nullptr, y, top_k, width);
+}
+
+inline void enqueue_combine_compact_bf16(const float* w, const std::uint16_t* eo, float* y,
+                                         unsigned rows, unsigned top_k, unsigned width, hipStream_t stream) {
+    if (rows == 0U) return;
+    hipLaunchKernelGGL(combine_compact_bf16_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, stream,
+                       w, eo, y, top_k, width);
 }
 
 // Host entries (instantiate in the binding TU; the policy / form / shape are template arguments).

@@ -8,6 +8,8 @@
 //   stages      width / 32: staged steps of 32 K values;
 //   stage_pitch halves per staged LDS row of 32 K values (the 80-byte row that keeps the 16-byte loads conflict-free);
 //   rank_blocks Rank / 32: Q8_0 blocks of one up-weight row;
+//   width_blocks width / 32: Q8_0 blocks of one width-long (down / projection) weight row;
+//   stream_stages Hidden / 32: staged steps of one stream (stage / stream_stages is the stream of a stage);
 //   down / up   FP16 pack sizes (halves) of the projection (Rank x width) and output (Streams x Hidden x Rank) weights.
 
 #include <cstdint>
@@ -24,12 +26,82 @@ struct WideGeometry {
     static constexpr unsigned stages = width / k_step;
     static constexpr unsigned stage_pitch = k_step + 8U;
     static constexpr unsigned rank_blocks = Rank / k_step;
+    static constexpr unsigned width_blocks = width / k_step;
+    static constexpr unsigned stream_stages = Hidden / k_step;
     static constexpr std::uint64_t down_pack_halves = std::uint64_t{Rank} * width;
     static constexpr std::uint64_t up_pack_halves = std::uint64_t{Streams} * Hidden * Rank;
     static_assert(Hidden != 0U && Streams != 0U && Rank != 0U);
     static_assert(width % k_step == 0U && Rank % k_step == 0U, "the staged K step divides the width and the rank");
+    static_assert(Hidden % k_step == 0U, "a staged K step never straddles two streams");
     static_assert(std::uint64_t{Streams} * Hidden <= 0xffffffffU, "the flattened width fits 32 bits");
 };
+
+// Split-K tile policy over a wide geometry: the projection reduces one width-long row with Tiles waves, wave w
+// owning the disjoint feature tile [w * tile, (w + 1) * tile) and loading it as `parts` steps of `part` features
+// (Lanes lanes x Vector consecutive features). Tile count, lanes and vector width are backend policy; the tile
+// extent and the part count follow from the model geometry.
+//   tile             width / Tiles features per wave;
+//   parts            tile / part steps per wave;
+//   tile_blocks      Q8_0 blocks of one tile (a tile starts on a block boundary);
+//   part_blocks      Q8_0 blocks of one part;
+//   tiles_per_stream Tiles / Streams: tile t belongs to stream t / tiles_per_stream (per-stream RMS inverses).
+template <class Geometry, unsigned Tiles = 16U, unsigned Lanes = 32U, unsigned Vector = 4U>
+struct SplitTiles {
+    using geometry = Geometry;
+    static constexpr unsigned tiles = Tiles;
+    static constexpr unsigned lanes = Lanes;
+    static constexpr unsigned vector = Vector;
+    static constexpr unsigned part = Lanes * Vector;
+    static constexpr unsigned tile = Geometry::width / Tiles;
+    static constexpr unsigned parts = tile / part;
+    static constexpr unsigned tile_blocks = tile / Geometry::k_step;
+    static constexpr unsigned part_blocks = part / Geometry::k_step;
+    static constexpr unsigned tiles_per_stream = Tiles / Geometry::streams;
+    static_assert(Tiles != 0U && Lanes != 0U && Vector != 0U);
+    static_assert(Geometry::width % (Tiles * part) == 0U, "every tile is a whole number of parts");
+    static_assert(part % Geometry::k_step == 0U, "a part is a whole number of Q8_0 blocks");
+    static_assert(Tiles % Geometry::streams == 0U && tiles_per_stream * tile == Geometry::hidden,
+                  "a tile never straddles two streams");
+};
+
+// Compile-time list of the wide geometries a backend instantiates. A runtime (hidden, streams, rank) triple selects
+// the matching compiled trait (index), or none (index == size): callers then decline to their generic route.
+template <class... Geometries>
+struct GeometryList {
+    static constexpr unsigned size = sizeof...(Geometries);
+};
+
+template <class Geometry>
+constexpr bool matches(std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank) noexcept {
+    return hidden == Geometry::hidden && streams == Geometry::streams && rank == Geometry::rank;
+}
+
+template <class... Geometries>
+constexpr unsigned find_geometry(GeometryList<Geometries...>, std::uint64_t hidden, std::uint64_t streams,
+                                 std::uint64_t rank) noexcept {
+    unsigned index = 0U, found = sizeof...(Geometries);
+    ((found == sizeof...(Geometries) && matches<Geometries>(hidden, streams, rank) ? (found = index, ++index)
+                                                                                   : ++index), ...);
+    return found;
+}
+
+// Calls fn.template operator()<G>() with the compiled geometry G matching the runtime triple; false when none does.
+template <class... Geometries, class Fn>
+bool with_geometry(GeometryList<Geometries...>, std::uint64_t hidden, std::uint64_t streams, std::uint64_t rank,
+                   Fn&& fn) {
+    return ((matches<Geometries>(hidden, streams, rank) ? (fn.template operator()<Geometries>(), true) : false) || ...);
+}
+
+// Same selection by the flattened width alone (bodies whose arithmetic depends on the width only).
+template <class... Geometries>
+constexpr bool has_width(GeometryList<Geometries...>, std::uint64_t width) noexcept {
+    return ((width == Geometries::width) || ...);
+}
+
+template <class... Geometries, class Fn>
+bool with_width(GeometryList<Geometries...>, std::uint64_t width, Fn&& fn) {
+    return ((width == Geometries::width ? (fn.template operator()<Geometries>(), true) : false) || ...);
+}
 
 // Byte geometry of a lane-chain weight tile (core/hc_lane_chain.hpp): one lane per weight row of Rank codes stored
 // as Rank / 32 blocks; a wave stages 32 consecutive rows. Q8_0 blocks are 34 bytes (FP16 scale, 32 codes); the

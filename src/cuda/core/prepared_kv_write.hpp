@@ -2,6 +2,7 @@
 
 #include "attn_core/prepared_gqa_glue.hpp"
 #include "core/short_convolution.hpp"
+#include "strix/attn/head_shapes.hpp"
 #include "strix/device/decode_geometry.hpp"
 
 #include <cmath>
@@ -33,7 +34,8 @@ struct PreparedKvConvolution {
     bool ordered_operands = true;
 };
 
-inline constexpr unsigned kPreparedKvHeadWidth = 128U;
+// The prepared-path users' width (strix/attn/head_shapes.hpp), shared with the prepared flash reader and split.
+inline constexpr unsigned kPreparedKvHeadWidth = ::strix::attn::head_shapes::kPreparedHeadDim;
 
 [[nodiscard]] inline device::LaunchGeometry prepared_kv_convolution_geometry(unsigned heads) {
     return device::decode_geometry::row_groups(heads, 2U);

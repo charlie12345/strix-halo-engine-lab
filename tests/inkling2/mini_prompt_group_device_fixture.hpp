@@ -8,7 +8,7 @@
 // carries it. Needs the model checkpoint; HIP and CUDA (one shared decoder rule).
 //
 //   strix-{hip,cuda}-inkling2-mini-prompt-group-test MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]
-//       [--screened] [--sliced | --co-forward [--sp4-head]] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
+//       [--screened] [--sliced | --co-forward [--sp4-head] | --packed-chunks] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention] [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]
 //
 // --sp4-head (HIP, with --co-forward): the phase-program parity on the served FAST decode-only SP4 head arm
 // (STRIX_INK_LOWBIT_HEAD=sp4t through the shared loader; BF16 prompt image, fixed SP4 decode image).
@@ -183,12 +183,15 @@ inline std::vector<unsigned> parse_prompt_list(std::string_view list) {
 }
 
 inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder& decoder,
-                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps, bool sp4_head) {
-    decoder.set_co_forward(true);
-    const auto limits = cohort.forward_prompt_rows();
-    if (!limits.phase_programs) throw std::logic_error("phase programs refused");
-    if (sp4_head && (!limits.decode_compact || limits.prefill_compact))
-        throw std::logic_error("the SP4 head arm must prefill on the incumbent image and decode on the compact image");
+                                const std::vector<std::vector<unsigned>>& prompts, bool lane_taps, bool sp4_head,
+                                bool packed_only) {
+    if (!packed_only) {
+        decoder.set_co_forward(true);
+        const auto limits = cohort.forward_prompt_rows();
+        if (!limits.phase_programs) throw std::logic_error("phase programs refused");
+        if (sp4_head && (!limits.decode_compact || limits.prefill_compact))
+            throw std::logic_error("the SP4 head arm must prefill on the incumbent image and decode on the compact image");
+    }
     const auto members = static_cast<unsigned>(prompts.size());
     std::vector<std::uint64_t> cuts(members);
     for (unsigned i = 1U; i < members; ++i)
@@ -219,14 +222,26 @@ inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder&
             const serve::CohortGroup groups[] = {{base, 1U, true}};
             const unsigned tokens[] = {pending}, keep[] = {1U};
             unsigned top[1] = {};
-            if (mixed && !chunks.empty()) {
+            if (mixed && !packed_only && !chunks.empty()) {
                 std::ranges::reverse(chunks);
                 cohort.verify_with_prompts(chunks, groups, tokens, top);
                 grouped = grouped || cohort.verify_work().passes < chunks.size() + 1U;
                 for (const auto& member : chunks)
                     if (member.final) read_prompt(member.lane);
             } else {
-                for (const auto& member : chunks) {
+                std::span<const serve::CohortPrompt> remaining(chunks);
+                while (mixed && packed_only && remaining.size() > 1U) {
+                    const auto count = cohort.packable_prompt_prefix(remaining);
+                    if (count < 2U) break;
+                    const auto packed = remaining.first(count);
+                    cohort.prefill_packed_prompts(packed);
+                    if (cohort.verify_work().passes != 1U) throw std::logic_error("packed chunks split into multiple passes");
+                    grouped = true;
+                    for (const auto& member : packed)
+                        if (member.final) read_prompt(member.lane);
+                    remaining = remaining.subspan(count);
+                }
+                for (const auto& member : remaining) {
                     cohort.prefill_request(member.lane, member.tokens, member.first,
                                            {member.prompt_rows, member.positions, member.final});
                     if (member.final) read_prompt(member.lane);
@@ -250,7 +265,8 @@ inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder&
             return 1;
         }
     }
-    std::cout << "phase programs: identical picks, logits, KV, histories and bound prompt taps"
+    std::cout << (packed_only ? "packed chunks" : "phase programs")
+              << ": identical picks, logits, KV, histories and bound prompt taps"
               << (sp4_head ? " (images prefill=incumbent decode=compact)" : "") << '\n';
     return 0;
 }
@@ -258,7 +274,7 @@ inline int phase_program_parity(GroupFixtureCohort& cohort, MiniResidentDecoder&
 inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk, const std::vector<unsigned>& lengths,
                          bool screened_head, bool sliced, bool paged, bool lane_taps, bool slot0_taps,
                          const std::string& dflash, ExpertImage expert_image, bool iu4_fallback, bool tensor_attention,
-                         bool phase_programs, bool prefill_replay, bool sp4_head) {
+                         bool phase_programs, bool prefill_replay, bool sp4_head, bool packed_chunks) {
     const unsigned n = static_cast<unsigned>(lengths.size());
     if (n < 2U || 2U * n > 16U) throw std::invalid_argument("expected 2..8 prompts");
     if (prefill_replay && !serve::resident_prefill_graph())
@@ -386,12 +402,12 @@ inline int prompt_group(const char* checkpoint, unsigned context, unsigned chunk
     auto& decoder = *owned;
     GroupFixtureCohort cohort(std::move(owned), context, lanes, lanes);
     if (!cohort.prefill_emits_first()) throw std::logic_error("the served route is not admitted");
-    if (phase_programs) {
+    if (phase_programs || packed_chunks) {
         if (sliced || slot0_taps || !dflash.empty() || n < 3U)
             throw std::invalid_argument("phase programs need at least three prompts and optional lane taps");
         std::vector<std::vector<unsigned>> phase_prompts;
         for (unsigned i = 0U; i < n; ++i) phase_prompts.push_back(group_prompt(i, lengths[i]));
-        return phase_program_parity(cohort, decoder, phase_prompts, lane_taps, sp4_head);
+        return phase_program_parity(cohort, decoder, phase_prompts, lane_taps, sp4_head, packed_chunks);
     }
     const auto policy = mini_serve_prompt_group(chunk, sliced ? n : 0U);
     const auto capacity = cohort.prompt_group_capacity().for_schedule(false, true, policy.requested_grouping(),
@@ -632,11 +648,12 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2)
             throw std::invalid_argument("expected MODEL.safetensors [--chunk N] [--context N] [--prompts LIST]"
-                                        " [--screened] [--sliced | --co-forward [--sp4-head]] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
+                                        " [--screened] [--sliced | --co-forward [--sp4-head] | --packed-chunks] [--paged] [--nvfp4 | --coda] [--iu4-fallback] [--tensor-attention]"
                                         " [--prefill-replay] [--taps | --slot0-taps | --dflash PATH]");
         unsigned chunk = 8192U, context = 4096U;
         std::vector<unsigned> lengths{666U, 1885U, 40U, 10U};
         bool screened = false, sliced = false, tensor_attention = false, phase_programs = false, sp4_head = false;
+        bool packed_chunks = false;
         bool paged = false, lane_taps = false, slot0_taps = false, iu4_fallback = false, prefill_replay = false;
         using strix::inkling2::test::ExpertImage;
         auto image = ExpertImage::checkpoint;
@@ -650,6 +667,7 @@ int main(int argc, char** argv) {
             else if (option == "--tensor-attention") tensor_attention = true;
             else if (option == "--co-forward") phase_programs = true;
             else if (option == "--sp4-head") sp4_head = true;
+            else if (option == "--packed-chunks") packed_chunks = true;
             else if (option == "--paged") paged = true;
             else if (option == "--nvfp4" || option == "--coda") {
                 if (image != ExpertImage::checkpoint) throw std::invalid_argument("choose one expert image");
@@ -665,9 +683,10 @@ int main(int argc, char** argv) {
             else throw std::invalid_argument("unknown option: " + std::string(option));
         }
         if (lane_taps && slot0_taps) throw std::invalid_argument("use one tap allocation mode");
+        if (phase_programs && packed_chunks) throw std::invalid_argument("choose --co-forward or --packed-chunks");
         return strix::inkling2::test::prompt_group(argv[1], context, chunk, lengths, screened, sliced,
                                                   paged, lane_taps, slot0_taps, dflash, image, iu4_fallback, tensor_attention,
-                                                  phase_programs, prefill_replay, sp4_head);
+                                                  phase_programs, prefill_replay, sp4_head, packed_chunks);
     } catch (const std::exception& error) {
         std::cerr << "FAIL Inkling Mini prompt group: " << error.what() << '\n';
         return 1;

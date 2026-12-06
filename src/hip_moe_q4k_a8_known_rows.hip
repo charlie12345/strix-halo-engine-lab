@@ -1361,7 +1361,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 // RoundDots (PrefillRows::rawdots_bf16): each raw slot dot is stored as ops::glu::epilogue<Round::bf16> of the same value.
 // A16 (DA16 image trait): A is staged as a copy of the batch's FP16 image (project_prefill_f16x_*da16 wrote it from the same
 // FP32 h with the same scale and f16_from_f32), not converted per column tile: the same halves in LDS, the same bits.
-template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>>
+template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,bool CompactDots=false>
 __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) void down_prefill_f16x_kq(const unsigned char* weights,
     PrefillRows view,unsigned hidden,unsigned width,const uint4* image=nullptr) {
     constexpr unsigned Core=0U;
@@ -1372,11 +1372,13 @@ __global__ __launch_bounds__(Tile::Threads,prefill_core2_min_waves(Tune,0U)) voi
 #define STRIX_F16X_DOWN_GUARD if(csr.summary[0]||batch>=csr.summary[2])return;
 #define STRIX_F16X_DOWN_KQ 1
 #define STRIX_F16X_DOWN_ROUND RoundDots
+#define STRIX_F16X_DOWN_COMPACT CompactDots
 #define STRIX_F16X_DOWN_A16 A16
 #define STRIX_F16X_TILE Tile
 #include "moe_core/hip_moe_f16x_down_body.inc"
 #undef STRIX_F16X_TILE
 #undef STRIX_F16X_DOWN_A16
+#undef STRIX_F16X_DOWN_COMPACT
 #undef STRIX_F16X_DOWN_ROUND
 #undef STRIX_F16X_DOWN_KQ
 #undef STRIX_F16X_BATCH_TILE
@@ -1800,8 +1802,11 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     if(gate_a8&&!kquant_gate_a8_supported(shape.hidden,shape.rows,shape.experts,shape.top_k,count,
         request.gate_type,request.up_type,down_type))
         throw std::invalid_argument("A8 prefill K-quant envelope: unsupported A8 gate/up geometry");
-    if(rows.route_bf16||rows.route_i8||prefill_route_prune_state().active())
-        throw std::invalid_argument("A8 prefill K-quant envelope: route BF16 / I8 and route prune are not qualified here");
+    if(rows.route_i8||prefill_route_prune_state().active())
+        throw std::invalid_argument("A8 prefill K-quant envelope: route I8 and route prune are unsupported");
+    if(rows.route_bf16&&(!rows.rawdots.base||rows.rawdots.stride%alignof(float)!=0U||
+        rows.rawdots.stride<strix::moe_route_row_bytes(shape.hidden,shape.top_k,true)))
+        throw std::invalid_argument("A8 prefill K-quant envelope: invalid BF16 slot image");
     if(prefill_route()!=0U||prefill_core2()!=0U||prefill_small()!=0U||direct_b_requested()||prefill_tiers()!=0) {
         static const bool witness=[]{std::fprintf(stderr,"qpf2k MoE K-quant envelope: plain f16x schedule (ROUTE / core2 / "
             "SMALL / DIRECT_B / tiers not applied: sized by max_rows / max_top_k)\n");return true;}();
@@ -1832,15 +1837,19 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     using Gate64=F16GroupedPanel<gate_class,small>;
     using Gate128=F16GroupedPanel<gate_class,wide>;
     Width gate_panel=Width::legacy,down_panel=Width::legacy;
-    const auto select_down=[&]<unsigned Type,bool Round,bool Image>() {
+    const auto select_down=[&]<unsigned Type,bool Round,bool Image,bool Compact=false>() {
         constexpr auto weight=Type==14U?WeightClass::down_q6k:WeightClass::down_q4k;  // Q5_K: the Q4_K panel class
         using Small=F16GroupedPanel<weight,small>;
         using Wide=F16GroupedPanel<weight,wide>;
-        return panels::hip::select<weight,down_prefill_f16x_kq<Type,PanelTune,Round,Image,Small>,
-            down_prefill_f16x_kq<Type,PanelTune,Round,Image,Wide>>(Type==14U?"down_q6k":Type==13U?"down_q5k":"down_q4k",
+        return panels::hip::select<weight,down_prefill_f16x_kq<Type,PanelTune,Round,Image,Small,Compact>,
+            down_prefill_f16x_kq<Type,PanelTune,Round,Image,Wide,Compact>>(Type==14U?"down_q6k":Type==13U?"down_q5k":"down_q4k",
             shape.hidden,shape.rows,count);
     };
     const auto select_down_store=[&]<unsigned Type>() {
+        if(rows.route_bf16) {
+            if(da16) return select_down.template operator()<Type,false,true,true>();
+            return select_down.template operator()<Type,false,false,true>();
+        }
         if(da16)
             return rows.rawdots_bf16?select_down.template operator()<Type,true,true>():select_down.template operator()<Type,false,true>();
         return rows.rawdots_bf16?select_down.template operator()<Type,true,false>():select_down.template operator()<Type,false,false>();
@@ -1958,50 +1967,54 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         if(down_a8) {
             constexpr unsigned Waves=8U,Columns=16U*Waves;
             const dim3 grid(batches,shape.hidden/Columns,cap/wmma_batch);
-            const auto down=[&]<bool Round>() {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<false,Waves,true,Round>),grid,dim3(32U*Waves),0,stream,
+            const auto down=[&]<bool Round,bool Compact=false>() {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma<false,Waves,true,Round,Compact>),grid,dim3(32U*Waves),0,stream,
                     down_weights,rows,shape.hidden,shape.rows);
             };
-            if(rows.rawdots_bf16)down.template operator()<true>();
+            if(rows.route_bf16)down.template operator()<false,true>();
+            else if(rows.rawdots_bf16)down.template operator()<true>();
             else down.template operator()<false>();
             hip_check(hipGetLastError(),"A8 prefill WMMA Q4_K down");
             return;
         }
         // rows.rawdots_bf16: the same kernel stores each raw slot dot once-rounded to BF16 (the caller's epilogue pass goes).
-        const auto down=[&]<unsigned Type,bool Round>(const char* name) {
+        const auto down=[&]<unsigned Type,bool Round,bool Compact=false>(const char* name) {
             // Q5_K (13) shares the Q4_K panel class: 16-B aligned superblocks, the same tile geometry.
             constexpr auto weight=Type==14U?WeightClass::down_q6k:WeightClass::down_q4k;
             const auto launch_panel=[&]<Width W>() {
                 using Panel=F16GroupedPanel<weight,W>;
                 const dim3 grid(shape.hidden/Panel::outputs,batches);
                 if(da16) {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,PanelTune,Round,true,Panel>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,PanelTune,Round,true,Panel,Compact>),
                         grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(image));
                 } else {
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,PanelTune,Round,false,Panel>),
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,PanelTune,Round,false,Panel,Compact>),
                         grid,dim3(Panel::Threads),0,stream,down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
                 }
             };
             if(down_panel==wide) return launch_panel.template operator()<wide>();
             if(down_panel==small) return launch_panel.template operator()<small>();
             if(da16) {
-                prefill_resources<down_prefill_f16x_kq<Type,Tune,Round,true>,Threads>(name,Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,Tune,Round,true>),down_grid,dim3(Threads),0,stream,
+                prefill_resources<down_prefill_f16x_kq<Type,Tune,Round,true,Tile,Compact>,Threads>(name,Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,Tune,Round,true,Tile,Compact>),down_grid,dim3(Threads),0,stream,
                     down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(image));
                 return;
             }
-            prefill_resources<down_prefill_f16x_kq<Type,Tune,Round>,Threads>(name,Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,Tune,Round>),down_grid,dim3(Threads),0,stream,
+            prefill_resources<down_prefill_f16x_kq<Type,Tune,Round,false,Tile,Compact>,Threads>(name,Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16x_kq<Type,Tune,Round,false,Tile,Compact>),down_grid,dim3(Threads),0,stream,
                 down_weights,rows,shape.hidden,shape.rows,static_cast<const uint4*>(nullptr));
         };
         if(down_type==14U) {
-            if(rows.rawdots_bf16)down.template operator()<14U,true>("down_q6k_bf16");
+            if(rows.route_bf16)down.template operator()<14U,false,true>("down_q6k_route_bf16");
+            else if(rows.rawdots_bf16)down.template operator()<14U,true>("down_q6k_bf16");
             else down.template operator()<14U,false>("down_q6k");
         } else if(down_type==13U) {
-            if(rows.rawdots_bf16)down.template operator()<13U,true>("down_q5k_bf16");
+            if(rows.route_bf16)down.template operator()<13U,false,true>("down_q5k_route_bf16");
+            else if(rows.rawdots_bf16)down.template operator()<13U,true>("down_q5k_bf16");
             else down.template operator()<13U,false>("down_q5k");
         } else {
-            if(rows.rawdots_bf16)down.template operator()<12U,true>("down_q4k_bf16");
+            if(rows.route_bf16)down.template operator()<12U,false,true>("down_q4k_route_bf16");
+            else if(rows.rawdots_bf16)down.template operator()<12U,true>("down_q4k_bf16");
             else down.template operator()<12U,false>("down_q4k");
         }
         hip_check(hipGetLastError(),"FP16 prefill WMMA down (K-quant envelope)");

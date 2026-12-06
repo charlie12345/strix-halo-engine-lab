@@ -76,7 +76,7 @@
         const auto program = mini_grouped::bind_pretile_program<MiniMoeConfig>(
             moe_core::grouped_microscaled::hip_target_schedule(incumbent_grouped, wide_grouped_decode_.register_wmma),
             rows, format, workspace, wide_grouped_decode_, prefill_phase,
-            iu4 || (wide_grouped_decode_.hip_fp16 && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
+            iu4 || (wide_grouped_decode_.uses_hip_fp16() && route_prune_) || (integer_ && integer_->moe_active(integer_kind_)));
         const auto schedule = program.schedule;
         const bool grouped_decode = incumbent_grouped || program.fp16();
         workspace.arithmetic = program.arithmetic;

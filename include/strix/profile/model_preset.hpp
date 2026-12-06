@@ -23,6 +23,10 @@ struct ModelPreset {
     // groups converted, blocks kept at the source width). Projected only beside the preset pack (empty: the pack as is).
     std::string weights_groups{};
     std::string weights_keep_layers{};
+    // presets.turbo[.backend].model_file / model_pack: a whole model file beside the model that holds the TURBO pack,
+    // and the pack id the engine's admission must return for it (both or neither).
+    std::string model_file{};
+    std::string model_pack{};
 
     void append_options(std::vector<std::string>& args) const;
 };

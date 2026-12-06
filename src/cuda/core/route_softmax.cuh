@@ -7,8 +7,9 @@
 namespace strix::cuda::core {
 namespace detail {
 
-// Experts = 512 (default, two per lane: the original instance) or 256 (one per lane).
-template <unsigned Experts = moe::kGfx1151RouteExperts>
+// Experts: the model descriptor's routed expert count, an instance of moe::Gfx1151RouteShape (512: two per lane, the
+// original instance; 256: one per lane). No default: every launch names its descriptor's instance.
+template <unsigned Experts>
 struct Gfx1151RoutePick {
     static constexpr unsigned wave = 32U;
     static constexpr unsigned candidates = Experts / wave;
@@ -34,7 +35,7 @@ struct Gfx1151RoutePick {
 
 // One 256-thread CTA per row. The warp exchange changes the schedule while
 // preserving every pair and operand order of the 128-to-1 halving sum.
-template <moe::RouteMath Math, unsigned Experts = moe::kGfx1151RouteExperts>
+template <moe::RouteMath Math, unsigned Experts>
 __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
     const float* logits, unsigned top_k, bool normalize, std::uint32_t* ids, float* weights,
     moe::RouteStatus* status, numeric::gfx1151::Tables tables) {
@@ -127,10 +128,11 @@ __global__ __launch_bounds__(moe::kGfx1151RouteLanes) void route_softmax_kernel(
 
 }  // namespace detail
 
-// Buffers are token-major: logits [rows][512], ids and weights [rows][top_k],
+// Buffers are token-major: logits [rows][Experts], ids and weights [rows][top_k],
 // and optional status [rows]. The caller keeps the gfx1151 tables live.
-// Experts = policy.experts, 512 (default) or 256: the instance is a template argument (logits [rows][Experts]).
-template <unsigned Experts = moe::kGfx1151RouteExperts>
+// Experts = policy.experts (the model descriptor's moe.experts, 512 or 256): the instance is a template argument; a
+// policy of another expert count is rejected (validate(policy, Experts)).
+template <unsigned Experts>
 inline cudaError_t launch_gfx1151_softmax_route(const moe::RoutePolicy& policy, const float* logits,
                                               std::uint32_t* ids, float* weights, moe::RouteStatus* status,
                                               unsigned rows, numeric::gfx1151::Tables tables, cudaStream_t stream) {

@@ -504,6 +504,7 @@ struct Forward::Impl {
         std::uint32_t *ids = nullptr, *status = nullptr;
         std::int8_t *mcodes = nullptr, *dcodes = nullptr;
         float *mdeltas = nullptr, *ddeltas = nullptr, *hout = nullptr, *clear = nullptr, *rawdots = nullptr;
+        std::uint16_t* compact_dots = nullptr;
         std::int32_t *msums = nullptr, *dsums = nullptr;
         std::uint8_t* csr = nullptr;
         std::int8_t *xcodes = nullptr, *qcodes = nullptr;  // pf_a8_producer: A8 rows of xn / qa (the norms' stores)
@@ -777,7 +778,7 @@ struct Forward::Impl {
     }
 
     // Batched prompt workspaces ([rmax][...]) and the 256-wide attn_k_b images (hy4_hip_plan kKbPadInput).
-    void allocate_prompt() {
+    void allocate_prompt(bool compact_dots) {
         const std::size_t R = rmax, h = c.hidden, H = 64U, row = c.kv_lora + c.qk_rope, K = c.top_k, I = c.expert_ff, L = c.latent;
         const std::size_t eh = std::size_t{c.engram_heads()} * c.engram_dim;
         const std::size_t wide = std::max({H * c.qk_head(), H * c.kv_lora, std::size_t{c.dense_ff}, eh, 4U * h});
@@ -812,7 +813,8 @@ struct Forward::Impl {
         pr.status = alloc<std::uint32_t>(R * 64U);  // 256-byte row stride (the grouped core's per-row status word)
         pr.hout = alloc<float>(R * K * 2U * I); pr.clear = alloc<float>(R * L);
         pr.dcodes = alloc<std::int8_t>(R * K * I); pr.ddeltas = alloc<float>(R * K * I / 32U); pr.dsums = alloc<std::int32_t>(R * K * I / 32U);
-        pr.rawdots = alloc<float>(R * K * L);
+        if (compact_dots) pr.compact_dots = alloc<std::uint16_t>(R * K * L);
+        else pr.rawdots = alloc<float>(R * K * L);
         pr.csr = alloc<std::uint8_t>(strix::q51_known_rows::scratch_layout(rmax, c.experts, c.top_k, true).bytes);
         pr.acc = alloc<float>(R * L); pr.routed = alloc<float>(R * h); pr.shared = alloc<float>(R * h);
         if (pf_a8_producer) {
@@ -2092,8 +2094,10 @@ struct Forward::Impl {
         v.down_codes = {pr.dcodes, K * I};
         v.down_deltas = {pr.ddeltas, K * I / 32U * 4U};
         v.down_sums = {pr.dsums, K * I / 32U * 4U};
-        v.rawdots = {pr.rawdots, K * L * 4U};
-        v.rawdots_bf16 = pf_store_epilogue;  // each expert's Linear output rounded in the down kernel's store (ffn_rows skips its pass)
+        v.route_bf16 = pr.compact_dots != nullptr;
+        v.rawdots = {v.route_bf16 ? reinterpret_cast<float*>(pr.compact_dots) : pr.rawdots,
+                     strix::moe_route_row_bytes(c.latent, c.top_k, v.route_bf16)};
+        v.rawdots_bf16 = !v.route_bf16 && pf_store_epilogue;  // each expert's Linear output rounded in the down kernel's store (ffn_rows skips its pass)
         const auto lay = strix::q51_known_rows::scratch_layout(R, c.experts, c.top_k, true);
         const auto ptr = [&](std::uint64_t at) { return reinterpret_cast<unsigned*>(pr.csr + at); };
         v.csr = {ptr(lay.header), ptr(lay.offsets), ptr(lay.touched), ptr(lay.rows), ptr(lay.slots), ptr(lay.batch_experts), ptr(lay.batch_begins)};
@@ -2135,9 +2139,14 @@ struct Forward::Impl {
             linear_rows(blk(l, "ffn_routed_down.weight"), pr.xn, h, c.latent, R, pr.z);
             check(dcr::store_rows({pr.z, L, nullptr, 0U, R, {c.latent, 0U}, pr.zb, flag}, s), "expert input rows (bf16)");
             experts_rows(l, R);
-            if (!pf_store_epilogue)  // else the down kernel stored the rounded dots (rawdots_bf16)
-                glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);  // each expert's Linear output
-            strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+            if (pr.compact_dots) {
+                strix::moe_core::enqueue_combine_compact_bf16(pr.rw, pr.compact_dots, pr.acc, R, c.top_k, c.latent, s);
+            } else {
+                if (!pf_store_epilogue)
+                    glu::launch_epilogue<glu::Round::bf16>(pr.rawdots, nullptr, L, R * K * L, pr.rawdots, s);
+                strix::moe_core::enqueue_combine<strix::moe::CombineForm::bf16_steps, 16U, 1536U>(
+                    pr.rw, pr.rawdots, nullptr, pr.acc, R, s);
+            }
             linear_rows(blk(l, "ffn_routed_up.weight"), pr.acc, c.latent, h, R, pr.routed);
             linear_rows(blk(l, "ffn_gate_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.g);
             linear_rows(blk(l, "ffn_up_shexp.weight"), pr.xn, h, c.shared_ff, R, pr.up);
@@ -3032,7 +3041,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->build_head_q8();
     impl_->build_iu4();
     impl_->build_q6();
-    if (impl_->rmax) impl_->allocate_prompt();
+    if (impl_->rmax) impl_->allocate_prompt(o.moe_route_bf16);
     if (impl_->vr.max) impl_->allocate_verify();
     if (impl_->nx.on) impl_->allocate_nextn(o.wide_cohort);
     if (!o.dfly.empty()) impl_->allocate_dfly(o.dfly, o.dfly_format);

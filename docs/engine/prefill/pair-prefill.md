@@ -227,3 +227,17 @@ For Qwen, `--baseline` or `STRIX_BASELINE=1` disables both automatic pair defaul
 `balance_map` (whole-layer cuts minimising the slowest stage) and `StagePipes` (one two-slot pipe per direction, each on
 its own ordered transport; execution order = groups of at most 4 chunks, depth-first inside a group, so both
 directions stay live with two slots). Wire v4 (`[43]` boundary, `[44]` map FNV) only when v > 1; v = 1 stays wire v3.
+
+### Resident pair forms after the prefill
+
+`strix/deploy/resident_pair.hpp` declares how a session keeps its state once the pair prefill ends. The incumbents stay
+the default: `auto` resolves to `single` on one node and `replica` (two whole-model replicas, the C4 HTTP route) on two.
+`--pair-form` and `pair_form` use the same parser. The explicit `layer-pair-serve` alias selects the `layers`
+partition and retains layer ownership through decode. Each cut carries a seam row forward and a token ID back per
+step. Every layer runs whole on its owner, so EXACT may use it. The explicit `tp2-resident` alias selects the
+two-rank `tensor` partition (FAST/TURBO for Qwen because the joins re-associate expert and head sums).
+The partition resolver prices the layer line. The deployment provider uses its groups to check the actual
+per-stage layer weights and state. Admission compares link time per step with the measured one-node step.
+For two ranks, the Qwen4 binding in `strix/qwen_resident_pair.hpp` keeps its 20,496-byte seam row and default
+cut at layer 20. The session protocol (open, step, cancel, return and reopen) runs over the two-rank Exchange.
+`strix-resident-pair-tests` covers two-rank host session behavior and the three-stage host deployment plan.

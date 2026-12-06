@@ -129,6 +129,19 @@ void test_even_cuts() {
     check(pt::even_cuts(7U, 1U).empty(), "one stage: no cut");
 }
 
+void test_resident_expert_stage() {
+    const auto model = routed_large();
+    const pt::Query q;
+    const auto stages = pt::stages(model, q, true);
+    check(stages.size() == 2U * model.layers + 1U && stages[1].axis == sp::Axis::slots && stages[1].resident &&
+          stages[1].join == sp::Join::reduce, "split weights use one resident expert stage with a reduce join");
+    const auto c = cluster(2U, pt::Graph::mesh);
+    const auto decision = pt::resolve(model, c, q, 2U);
+    const auto& p = form(decision, pt::Form::tensor);
+    check(p.admissible && p.exact && p.trips == 2U * model.layers + 1U,
+          "the pair-reference fold is EXACT and has one expert exchange per layer plus mixer and head joins");
+}
+
 void test_decode_rules() {
     pt::Query one;   // one request, one row per token
     one.context_rows = 8192U;
@@ -271,6 +284,7 @@ void print_table() {
 int main() {
     try {
         test_even_cuts();
+        test_resident_expert_stage();
         test_decode_rules();
         test_grouped_bounds();
         test_prefill_rules();

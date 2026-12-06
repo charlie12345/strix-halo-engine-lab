@@ -118,6 +118,9 @@ struct Query {
     bool allow_fast = false;                  // FAST / TURBO profile: bit-changing forms are admissible
     double margin = 0.05;                     // a form over several ranks must beat an admissible single rank by this fraction
     bool decode_keeps_layers = false;         // prefill: the decode keeps the layer split (no hand-off of the state)
+    bool require_gain = true;                 // explicit placements can use their own measured admission budget
+    std::uint32_t layer_stages = 0;            // 0: search stage counts; otherwise pin the number of layer stages
+    std::uint32_t pair_cut = 0;                // 0: search the cut of a two-stage line; otherwise pin it
 };
 
 struct Group {
@@ -199,21 +202,11 @@ namespace detail {
             ffn.pool = m.experts;
             ffn.bytes = m.expert_bytes;
             ffn.extra_slot_bytes = m.shared_expert_bytes;
-            ffn.resident = expert_resident && m.expert_join == split::Join::slots;
-            if (m.expert_join == split::Join::slots) {
-                ffn.join = split::Join::slots;
-                ffn.join_bytes_per_row = m.join_bytes_per_row;
+            ffn.resident = expert_resident && (m.expert_join == split::Join::slots || m.expert_join == split::Join::reduce);
+            ffn.join = m.expert_join;
+            ffn.join_bytes_per_row = m.join_bytes_per_row;
+            if (m.expert_join == split::Join::slots)
                 ffn.extra_join_bytes = m.shared_expert_bytes > 0.0 ? m.join_bytes_per_row : 0.0;
-            } else {  // the ranks fold their experts' output into one partial row each: the join carries one row per rank
-                s.push_back(ffn);
-                ffn = split::Stage{};
-                ffn.name = "expert fold";
-                ffn.layer = l;
-                ffn.axis = split::Axis::columns;
-                ffn.units = 1U;
-                ffn.join = m.expert_join;
-                ffn.join_bytes_per_row = m.join_bytes_per_row;
-            }
         } else {
             ffn.name = "dense";
             ffn.axis = m.dense_units > 1U ? split::Axis::columns : split::Axis::replicated;
@@ -341,9 +334,11 @@ namespace detail {
         Partition& lay = d.all[static_cast<std::size_t>(Form::layers)];
         split::Estimate best;
         best.admissible = false;
-        for (std::uint32_t k = 2; k <= ranks; ++k) {
+        const auto first_stage_count = q.layer_stages ? std::max(q.layer_stages, 2U) : 2U;
+        const auto last_stage_count = q.layer_stages ? std::min(q.layer_stages, ranks) : ranks;
+        for (std::uint32_t k = first_stage_count; k <= last_stage_count; ++k) {
             const auto cst = detail::costs(c, m, q, k, true);
-            auto e = k == 2U ? split::layers(model, pass, cst) : split::layers_chain(model, pass, cst, k);   // two stages: the pair estimate itself
+            auto e = k == 2U ? split::layers(model, pass, cst, q.pair_cut) : split::layers_chain(model, pass, cst, k);
             if (k == 2U && e.admissible) e.cuts = {e.cut};
             if (e.admissible && (!best.admissible || e.ms < best.ms)) best = e;
         }
@@ -459,7 +454,7 @@ namespace detail {
     // Gain bar against one rank (replicas are one rank each: no bar).
     const Partition& alone = d.all[static_cast<std::size_t>(Form::single)];
     for (auto& p : d.all)
-        if (alone.admissible && p.admissible && p.form != Form::single && p.form != Form::replica && !(p.ms < alone.ms * (1.0 - q.margin))) {
+        if (q.require_gain && alone.admissible && p.admissible && p.form != Form::single && p.form != Form::replica && !(p.ms < alone.ms * (1.0 - q.margin))) {
             p.admissible = false;
             p.reason = "does not clear the gain bar against one rank";
         }

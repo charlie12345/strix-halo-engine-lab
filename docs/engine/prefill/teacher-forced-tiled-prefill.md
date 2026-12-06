@@ -16,6 +16,28 @@ known-prefix route with a numerical profile, the run states the full v5 organiza
 (a bare `--numerical-profile` is rejected there); the serial route resolves the same organization
 automatically, and both produce the same logits.
 
+## Qualifying the automatic prompt route
+
+Use `--teacher-forced-score=prompt --generate 1` to score the route selected by
+the shared prompt resolver for the model, profile and lever settings. Supply
+the server's admitted `--context` when comparing its tile policy. The scorer
+uses the same block ladder, including merged or balanced blocks, and computes
+every row's R1 head. A refusal of automatic admission fails the command.
+The `strix-teacher-prompt/v1` stderr receipt records the admitted tile and
+the number of tiled and total input rows. A short unpadded suffix can still
+be scored by the serial decode path.
+
+For the Qwen prompt MoE WMMA gate, `tools/qwen4/gate_capture.py engine
+--native-reference` emits the EXACT recording and null arms and the FAST
+replay and free-running arms using the same pack. Set
+`STRIX_QWEN_PROMPT_CAPABILITY=1`, `STRIX_QWEN_PROMPT_GROUPED_MOE=1` and
+`STRIX_QWEN_PROMPT_MOE_WMMA=1` on all arms for a grouped EXACT reference.
+The WMMA switch applies only to admitted FAST or TURBO routes. Pass
+`--require-prompt-moe-wmma` to `tools/strix-gate/gate_v2.py qual` with
+`--format spool-tail`. The gate requires tiled coverage in the scoring
+window, matching tile and row coverage across arms, an execution witness in
+both FAST arms, and the normal route-file replay evidence.
+
 ## Execution
 
 - Every complete T-row block runs with every row's LM head (no block is headless). The head of a block
@@ -55,6 +77,6 @@ the existing prefill/decode profile identities.
 
 ## Exactness
 
-Within one numerical profile the tiled prefill reproduces the serial rows bit for bit, and the multi-row
+On the bit-equivalent tiled route qualified in D-034, the tiled prefill reproduces the serial rows bit for bit, and the multi-row
 head reproduces the R1 head per row, so the logits file is byte-identical to the serial route's file for
 the same inputs. This is checked on full-model runs, not inferred; see docs/decisions/decision-register.md (D-034).

@@ -14,6 +14,8 @@
 #include "strix/cuda_core/attention.hpp"
 
 #include <algorithm>
+#include <iterator>
+#include <utility>
 
 #include "common.cuh"
 #include "attn_split_records.cuh"
@@ -972,7 +974,7 @@ struct Partials {
 [[nodiscard]] std::uint32_t max_tiles_of(const AttentionDims& d) { return (d.max_positions + TILE - 1U) / TILE; }
 [[nodiscard]] bool geometry_ok(const AttentionDims& d) {
     const std::uint32_t g = d.kv_heads == 0U ? 0U : d.heads / d.kv_heads;
-    return d.max_positions != 0U && d.kv_heads != 0U && d.heads == g * d.kv_heads && (d.head_dim == 128U || d.head_dim == 256U) &&
+    return d.max_positions != 0U && d.kv_heads != 0U && d.heads == g * d.kv_heads && ::strix::attn::head_shapes::packed_reader_admits_head_dim(d.head_dim) &&
            (g == 2U || g == 4U || g == 6U || g == 8U);
 }
 
@@ -1052,14 +1054,21 @@ cudaError_t attention_decode_nvfp4(const AttentionDims& d, const float* q, const
     const auto* kc = reinterpret_cast<const std::uint16_t*>(k_cache);
     const auto* vc = reinterpret_cast<const std::uint16_t*>(v_cache);
     const std::uint32_t g = d.heads / d.kv_heads;
-    cudaError_t e = d.head_dim == 256U ? packed_kv::launch_for_group<256>(g, d, q, qv, kc, vc, *lay, sh, rp, rows, scratch, stream)
-                                       : packed_kv::launch_for_group<128>(g, d, q, qv, kc, vc, *lay, sh, rp, rows, scratch, stream);
-    if (e != cudaSuccess) return e;
-    if (d.head_dim == 256U) split_kv::merge<256><<<rows * d.heads, 256, 0, stream>>>(
-        d, rp, packed_kv::Partials<256>{scratch, packed_kv::max_tiles_of(d)}, gate, gv, out);
-    else split_kv::merge<128><<<rows * d.heads, 128, 0, stream>>>(
-        d, rp, packed_kv::Partials<128>{scratch, packed_kv::max_tiles_of(d)}, gate, gv, out);
-    return cudaGetLastError();
+    // One compiled member per head_shapes::kPackedReaderHeadDims entry (packed_kv::geometry_ok admits only those).
+    const auto launch_width = [&]<unsigned W>() -> cudaError_t {
+        if (const cudaError_t e = packed_kv::launch_for_group<W>(g, d, q, qv, kc, vc, *lay, sh, rp, rows, scratch, stream);
+            e != cudaSuccess) return e;
+        split_kv::merge<W><<<rows * d.heads, W, 0, stream>>>(
+            d, rp, packed_kv::Partials<W>{scratch, packed_kv::max_tiles_of(d)}, gate, gv, out);
+        return cudaGetLastError();
+    };
+    namespace hs = ::strix::attn::head_shapes;
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        cudaError_t e = cudaErrorInvalidValue;
+        static_cast<void>(((d.head_dim == hs::kPackedReaderHeadDims[I] &&
+                            (e = launch_width.template operator()<hs::kPackedReaderHeadDims[I]>(), true)) || ...));
+        return e;
+    }(std::make_index_sequence<std::size(hs::kPackedReaderHeadDims)>{});
 }
 
 }  // namespace strix::cuda_core

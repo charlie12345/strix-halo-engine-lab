@@ -466,6 +466,7 @@ SessionAssets load_hip_service(const Options& options, const PackFacts& pack) {
     native.head_q8 = options.head_q8.value_or(load_profile.head_q8.value_or(native.head_q8));
     native.decode_iu4 = load_profile.decode_iu4;
     native.decode_q6 = load_profile.decode_q6;
+    native.moe_route_bf16 = load_profile.moe_route_bf16;
     native.prefill_expert_a8 = resolved->prefill_expert_a8;
     const bool exact = resolved->resolution.profile == ::strix::profile::Name::standard;
     if (options.pair_cut != 0U) {

@@ -8,6 +8,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/cohort_decode.hpp"
+#include "strix/serve/mixed_forward.hpp"
 #include "strix/session/prefill_arena.hpp"
 #include "strix/serve/lane_state_file.hpp"
 #include "strix/serve/row_budget.hpp"
@@ -22,6 +23,7 @@
 #include <concepts>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -139,6 +141,7 @@ public:
     virtual void report_round_draft_memory(std::string_view) const {}
     virtual void admit_round_draft_lane(std::uint32_t) {}
     [[nodiscard]] virtual bool round_draft_ready(std::uint32_t, std::uint64_t) const { return true; }
+    [[nodiscard]] virtual bool wide_draft_eligible(std::uint64_t) const { return true; }
     virtual bool reserve_resident_round(std::span<CohortProposal>) { return false; }
     virtual void propose_round(std::span<const CohortProposal>) {}
     virtual void propose(std::uint32_t, std::uint32_t, std::vector<std::uint32_t>&, std::vector<double>&) {}
@@ -704,7 +707,7 @@ public:
 
     [[nodiscard]] std::uint32_t prefill_top(std::uint32_t lane) override {
         if (!emits_first_) return CohortBackend::prefill_top(lane);
-        if constexpr (kPhasePrograms || kGenericPhases)
+        if constexpr (kPackedPromptPieces || kGenericPhases)
             if (const auto* reply = phase_prompt_reply(lane)) return reply->top;
         if (const auto row = group_row(lane); row != kNoLane) return group_tops_[row];
         if (lane == kNoLane || lane != prefill_lane_)
@@ -747,6 +750,25 @@ public:
         return phase_.enabled;
     }
 
+    [[nodiscard]] std::size_t packable_prompt_prefix(std::span<const CohortPrompt> members) const override {
+        if constexpr (kPackedPromptPieces)
+            return phase_prompt_prefix(members, prompt_group_capacity().single_pass());
+        return 0U;
+    }
+
+    void prefill_packed_prompts(std::span<const CohortPrompt> members) override {
+        if constexpr (kPackedPromptPieces) {
+            if (members.size() < 2U || packable_prompt_prefix(members) != members.size())
+                throw std::invalid_argument("fixed KV cohort: invalid packed prompt pass");
+            const auto capacity = prompt_group_capacity().single_pass();
+            const auto rows = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(capacity.rows, std::numeric_limits<std::uint32_t>::max()));
+            verify_phase_programs(members, {}, {}, {}, {.rows = rows, .co_forward_rows = rows});
+        } else {
+            CohortBackend::prefill_packed_prompts(members);
+        }
+    }
+
     void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                              std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top) override {
         if constexpr (kPhasePrograms || kGenericPhases) {
@@ -756,7 +778,7 @@ public:
                 return;
             }
         }
-        if constexpr (kLegacyCoForward) {
+        if constexpr (kStageMixedForward || kLegacyCoForward) {
             const auto limits = forward_prompt_rows();
             if (limits.enabled() && !prompts.empty()) {
                 before_work();
@@ -788,7 +810,9 @@ public:
                         if (group.rows > max_window(group.lane) ||
                             (limits.unified_window_rows != 0U && group.rows > limits.unified_window_rows))
                             throw std::invalid_argument("fixed KV cohort: co-forward window exceeds its lane capacity");
-                        co_forward_members_.push_back({group.lane, tokens.subspan(offset, group.rows), group.rows, false});
+                        co_forward_members_.push_back({group.lane, tokens.subspan(offset, group.rows), group.rows, false,
+                            group.rows == 1U ? ForwardRowRole::decode : ForwardRowRole::verify,
+                            group.reads_scores, group.prompt_window, group.live_lanes});
                         if (staged) {
                             groups_.push_back(static_cast<std::uint32_t>(windows_.size()));
                             windows_.push_back({group.lane, group.lane, offset, group.rows, group.reads_scores});
@@ -800,16 +824,25 @@ public:
                         offset += group.rows;
                     }
                 };
-                const bool decode_first = limits.decode_first || staged;
+                const bool decode_first = kStageMixedForward || limits.decode_first || staged;
                 if (decode_first) append_decode();
                 for (const auto& member : prompts)
-                    co_forward_members_.push_back({member.lane, member.tokens, member.final ? 1U : 0U, member.first});
+                    co_forward_members_.push_back({member.lane, member.tokens, member.final ? 1U : 0U, member.first,
+                        ForwardRowRole::prompt, member.reads_scores, false, 0U, member.prompt_rows, member.positions});
                 if (!decode_first) append_decode();
 
                 co_forward_top_.resize(scores);
                 auto lease = lease_co_forward(prompt_rows + tokens.size());
                 try {
-                    decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged ? groups.size() : 0U);
+                    const auto staged_members = staged ? groups.size() : 0U;
+                    if constexpr (kStageMixedForward) {
+                        // The backend owns the KV transaction until this call returns. On failure it must unwind
+                        // any new window or prompt state before the cohort withdraws the unpublished replies.
+                        const MixedForwardBatch batch(co_forward_members_, limits.co_forward_rows, scores, staged_members);
+                        decoder_->forward_slots_mixed(batch, co_forward_top_);
+                    } else {
+                        decoder_->forward_slots_with_prompts(co_forward_members_, co_forward_top_, staged_members);
+                    }
                     if (staged) {
                         mixed_staged_ = true;
                         staged_ = true;
@@ -1122,7 +1155,7 @@ public:
 
     std::span<const float> read_final_logits(std::uint32_t lane) override {
         if constexpr (kReadsLogits) {
-            if constexpr (kPhasePrograms || kGenericPhases)
+            if constexpr (kPackedPromptPieces || kGenericPhases)
                 if (const auto* reply = phase_prompt_reply(lane); reply && !reply->logits.empty()) return reply->logits;
             return read_row(final_row(lane));
         } else {
@@ -1350,7 +1383,7 @@ public:
         generations_.at(lane).live = false;
         if (lane == prefill_lane_) prefill_lane_ = kNoLane;
         std::ranges::replace(group_lanes_, lane, kNoLane);
-        if constexpr (kPhasePrograms || kGenericPhases)
+        if constexpr (kPackedPromptPieces || kGenericPhases)
             std::erase_if(phase_prompt_replies_, [lane](const auto& reply) { return reply.lane == lane; });
         std::ranges::replace(window_, lane, kNoLane);
         for (auto& w : windows_)
@@ -1399,6 +1432,9 @@ public:
         if (!lanes_binding_ || !lanes_binding_->proposes_in_round()) return;
         before_work();
         lanes_binding_->admit_round_draft_lane(lane);
+    }
+    [[nodiscard]] bool wide_draft_eligible(std::uint64_t position) const override {
+        return !lanes_binding_ || lanes_binding_->wide_draft_eligible(position);
     }
     [[nodiscard]] bool round_draft_ready(std::uint32_t lane, std::uint64_t position) const override {
         return !lanes_binding_ || !lanes_binding_->proposes_in_round() || lanes_binding_->round_draft_ready(lane, position);
@@ -1866,11 +1902,16 @@ private:
         std::span<const CohortForwardMember> members, std::span<std::uint32_t> top) {
         decoder.forward_slots_with_prompts(members, top, std::size_t{});
     };
-    static constexpr bool kPhasePrograms = kCoForward && requires(Decoder& decoder, const Decoder& view,
+    static constexpr bool kStageMixedForward = kCoForward && requires(Decoder& decoder,
+            const MixedForwardBatch& batch, std::span<std::uint32_t> top) {
+        decoder.forward_slots_mixed(batch, top);
+    };
+    static constexpr bool kPackedPromptPieces = requires(Decoder& decoder, const Decoder& view,
         std::span<const CohortPrompt> chunks, std::span<std::uint32_t> top) {
         { view.can_group_co_forward_piece(std::size_t{}) } -> std::same_as<bool>;
         decoder.prefill_group_chunks(chunks, top);
     };
+    static constexpr bool kPhasePrograms = kCoForward && kPackedPromptPieces;
     // A decoder without the trait runs the generic phase programs (set_phase_program) on lone pieces.
     static constexpr bool kGenericPhases = !kCoForward;
     static constexpr bool kPrefillArena = requires(Decoder& decoder, std::size_t tokens) {
@@ -1998,12 +2039,37 @@ private:
         return at == phase_prompt_replies_.end() ? nullptr : &*at;
     }
 
+    [[nodiscard]] static CohortPrefillScope phase_prompt_scope(const CohortPrompt& member) noexcept {
+        return {member.prompt_rows != 0U ? member.prompt_rows : member.tokens.size(), member.positions, member.final};
+    }
+
+    [[nodiscard]] std::size_t phase_prompt_prefix(std::span<const CohortPrompt> prompts,
+                                                  const PrefillGroupCapacity& capacity) const requires(kPackedPromptPieces) {
+        if (prompts.empty()) return 0U;
+        const auto route = [&](const CohortPrompt& member) {
+            const auto scope = phase_prompt_scope(member);
+            return prompt_route_class_scoped(scope.prompt_rows, scope.positions);
+        };
+        const auto first_route = route(prompts.front());
+        if (!capacity.accepts(first_route)) return 0U;
+        std::size_t count = 0U;
+        std::uint64_t room = capacity.rows;
+        for (const auto& member : prompts) {
+            const auto rows = member.tokens.size();
+            if (count >= capacity.members || rows > room || route(member) != first_route ||
+                !decoder_->can_group_co_forward_piece(rows)) break;
+            room -= rows;
+            ++count;
+        }
+        return count;
+    }
+
     // Both programs use the ordinary entry points and share the same device
     // stream. Preserve any requested prompt score before the decode reuses its
     // scratch. Publish prompt replies only after both programs have succeeded.
     void verify_phase_programs(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top,
-                               ForwardPromptRows limits) requires(kPhasePrograms || kGenericPhases) {
+                               ForwardPromptRows limits) requires(kPackedPromptPieces || kGenericPhases) {
         before_work();
         validate_decode_groups(groups, tokens, top);
         if (tokens.size() > limits.co_forward_rows ||
@@ -2031,43 +2097,25 @@ private:
                 }
             }
         };
-        const auto scope = [](const CohortPrompt& member) {
-            return CohortPrefillScope{member.prompt_rows != 0U ? member.prompt_rows : member.tokens.size(),
-                                      member.positions, member.final};
-        };
         const auto capacity = prompt_group_capacity().single_pass();
-        const auto route = [&](const CohortPrompt& member) {
-            return prompt_route_class_scoped(scope(member).prompt_rows, member.positions);
-        };
         CohortVerifyWork prefill_work{};
         while (!prompts.empty()) {
             const auto& first = prompts.front();
-            std::size_t count = 1U, rows = first.tokens.size();
-            const auto first_route = route(first);
-            if constexpr (kPhasePrograms) {
-                if (capacity.accepts(first_route) && decoder_->can_group_co_forward_piece(rows)) {
-                    while (count < std::min(capacity.members, std::uint64_t{prompts.size()})) {
-                        const auto& member = prompts[count];
-                        if (rows + member.tokens.size() > capacity.rows || route(member) != first_route ||
-                            !decoder_->can_group_co_forward_piece(member.tokens.size())) break;
-                        rows += member.tokens.size();
-                        ++count;
-                    }
-                }
-            }
-            if constexpr (!kPhasePrograms) {
-                prefill_request(first.lane, first.tokens, first.first, scope(first));
+            std::size_t count = 1U, rows = 0U;
+            if constexpr (kPackedPromptPieces)
+                count = std::max(std::size_t{1U}, phase_prompt_prefix(prompts, capacity));
+            if (count == 1U) {
+                rows = first.tokens.size();
+                prefill_request(first.lane, first.tokens, first.first, phase_prompt_scope(first));
                 if (first.final) retain(first, prefill_top(first.lane), 0U);
-            } else if (count == 1U) {
-                prefill_request(first.lane, first.tokens, first.first, scope(first));
-                if (first.final) retain(first, prefill_top(first.lane), 0U);
-            } else {
+            } else if constexpr (kPackedPromptPieces) {
                 const auto chunks = prompts.first(count);
                 auto lease = lease_prefill_group(chunks);
                 withdraw();
                 for (const auto& member : chunks) {
-                    if (prefill_policy_) prefill_policy_(*decoder_, scope(member), member.first);
+                    if (prefill_policy_) prefill_policy_(*decoder_, phase_prompt_scope(member), member.first);
                     if (member.first) generations_[member.lane] = {};
+                    rows += member.tokens.size();
                 }
                 co_forward_top_.resize(static_cast<std::size_t>(std::ranges::count_if(chunks, &CohortPrompt::final)));
                 decoder_->prefill_group_chunks(chunks, co_forward_top_);
@@ -2104,7 +2152,7 @@ private:
     void withdraw_prefill_reply() noexcept {
         prefill_lane_ = kNoLane;
         group_lanes_.clear();
-        if constexpr (kPhasePrograms || kGenericPhases) phase_prompt_replies_.clear();
+        if constexpr (kPackedPromptPieces || kGenericPhases) phase_prompt_replies_.clear();
     }
 
     void validate_decode_groups(std::span<const CohortGroup> groups, std::span<const std::uint32_t> tokens,

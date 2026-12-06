@@ -124,6 +124,8 @@ struct Result {
     std::vector<std::uint32_t> ids;
     std::string error;
     std::uint64_t guesses = 0, hits = 0;
+    std::vector<float> rec, hist;
+    std::vector<unsigned> committed;
 };
 
 Result reference(const Weights& m, const std::vector<std::uint32_t>& prompt, unsigned width, unsigned gen) {
@@ -139,6 +141,9 @@ Result reference(const Weights& m, const std::vector<std::uint32_t>& prompt, uns
         r.ids.push_back(t.top());
     }
     r.decode_logits = t.logits;
+    r.rec = t.rec;
+    r.hist = t.hist;
+    r.committed = t.committed;
     return r;
 }
 
@@ -219,6 +224,9 @@ std::vector<Result> run_pair(const Weights& m, const std::vector<std::uint32_t>&
             out[rank].guesses = decoded.guesses;
             out[rank].hits = decoded.hits;
             if (head_rank) out[rank].decode_logits = t.logits;
+            out[rank].rec = std::move(t.rec);
+            out[rank].hist = std::move(t.hist);
+            out[rank].committed = std::move(t.committed);
         } catch (const std::exception& e) {
             out[rank].error = e.what();
             forward.abort();
@@ -254,6 +262,14 @@ int main() {
         };
         expect(equal(head.logits, ref.logits) && equal(head.decode_logits, ref.decode_logits),
                "three ranks match serial prefill and decode logits bitwise");
+        for (unsigned l = 0; l < L; ++l) {
+            const auto& owner = got[map.owner(map.stage_of(l))];
+            const auto bits = [offset = std::size_t(l) * H](const auto& a, const auto& b) {
+                return a.size() == b.size() && std::memcmp(a.data() + offset, b.data() + offset, H * sizeof(float)) == 0;
+            };
+            expect(bits(owner.rec, ref.rec) && bits(owner.hist, ref.hist) && owner.committed[l] == ref.committed[l],
+                   "three ranks preserve every owned layer's state bitwise");
+        }
     }
     const char* maps[] = {"0,6,12", "0,2,7,9,12", "0,1,3,6,8,11,12", "0,5,6,7,8,11,12"};
     struct Case { std::size_t prompt; unsigned width; };

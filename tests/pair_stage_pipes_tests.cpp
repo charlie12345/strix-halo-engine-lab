@@ -170,9 +170,11 @@ int main() try {
         const auto map = StageMap::single(StageCut(24U), 48U);
         Channel staged;
         staged.ab.record();
+        staged.ba.record();
         (void)run(map, 3U, 7U, &staged);
         Channel plain;
         plain.ab.record();
+        plain.ba.record();
         const auto rank_body = [&](unsigned rank) {
             strix::pair::Pipe pipe(rank, 3U, plain.end(rank).send, plain.end(rank).receive, [&] { plain.abort(); }, options());
             for (std::uint64_t c = 0; c < 3U; ++c) {
@@ -190,6 +192,7 @@ int main() try {
         std::thread r0(rank_body, 0U), r1(rank_body, 1U);
         r0.join(); r1.join();
         require(staged.ab.log() == plain.ab.log(), "v=1 forward bytes identical to a plain pipe (wire v3)");
+        require(staged.ba.log() == plain.ba.log(), "v=1 ACK bytes identical to a plain pipe (wire v3)");
     }
     {  // At least 1,000 random schedules, including partial groups after a full group.
         const std::array<const char*, 4> maps{"0,24,48", "0,12,24,36,48", "0,8,16,24,32,40,48", "0,5,10,15,20,25,30,35,40,45,48"};

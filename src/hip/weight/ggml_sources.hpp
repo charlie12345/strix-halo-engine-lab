@@ -1,5 +1,6 @@
 #pragma once
 #include <hip/hip_fp16.h>
+#include "strix/q8_decode_layout.hpp"
 #include "arch/gfx1151_sources.hpp"
 #include "../../hip_q6p_weights.hpp"
 #include <cstring>
@@ -155,6 +156,24 @@ template <unsigned Outs> struct Q8Fetch {
 };
 
 
+struct Q8Planes4Row {
+    const unsigned char* codes;
+    const unsigned char* scales;
+    std::uint32_t stride;
+};
+
+template <unsigned Outs> struct Q8Planes4Fetch : Q8Fetch<Outs> {
+    __device__ __forceinline__ void load(const Q8Planes4Row (&rows)[Outs], std::uint32_t base) {
+#pragma unroll
+        for (unsigned o = 0; o < Outs; ++o) {
+            const auto row = rows[o];
+            const unsigned block = (base / 32U) * row.stride;
+            this->scale[o] = *reinterpret_cast<const std::uint16_t*>(row.scales + 2U * block);
+            this->codes[o] = *reinterpret_cast<const std::uint64_t*>(row.codes + 32U * block + base % 32U);
+        }
+    }
+};
+
 template <unsigned Outs> struct Q6Fetch {
     ::strix::q6p::Group group[Outs];
     __device__ __forceinline__ void load(const ::strix::q6p::Row (&w)[Outs], std::uint32_t base) {
@@ -193,10 +212,10 @@ template<class Arithmetic> struct OperandSource<Q8_0Tag,NativeScalarTag,Gfx1151,
         return coefficient(*reinterpret_cast<const std::uint16_t*>(p),static_cast<std::int8_t>(p[2U+k%32U]));
     }
     __device__ __forceinline__ static std::uint8_t code_at(const unsigned char* row,unsigned feature) {
-        return row[(feature/32U)*34U+2U+feature%32U];
+        return row[q8_decode::Matrix::native_block(feature / 32U).codes + feature % 32U];
     }
     __device__ __forceinline__ static std::uint16_t scale_at(const unsigned char* row,unsigned group) {
-        return *reinterpret_cast<const std::uint16_t*>(row+group*34U);
+        return *reinterpret_cast<const std::uint16_t*>(row + q8_decode::Matrix::native_block(group).scale);
     }
     template<class Codes,class Scales> __device__ __forceinline__ static void load_lane(const unsigned char* pcodes,
         const std::uint16_t* pscales,std::uint32_t at,std::uint32_t chunks,Codes& codes,Scales& scales) {

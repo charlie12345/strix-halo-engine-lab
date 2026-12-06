@@ -330,7 +330,7 @@
 {"src/moe_core/hip_moe_wave_rows.inc", 0xb9178dd2ad6df2e4ULL},
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},
 {"src/moe_core/kquant_block_reads.hpp", 0xdc932a462990fae4ULL},
-{"src/moe_core/kquant_code_operand.hpp", 0x9660896eff3d8591ULL},
+{"src/moe_core/kquant_code_operand.hpp", 0xcddb5dd6848c6762ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
 {"src/moe_core/microscaled_grouped_decode.hpp", 0x201d1b71057d23ccULL},
 {"src/moe_core/microscaled_r1.hpp", 0x92b49a501e0f2e45ULL},

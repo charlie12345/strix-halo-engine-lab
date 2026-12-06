@@ -40,13 +40,13 @@ struct LdsCensus {
 };
 
 constexpr unsigned ways(const std::array<unsigned, 8>& slots) {
+    std::array<unsigned, 8> groups{};
     unsigned peak = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
-        unsigned distinct = 1;
-        for (std::size_t j = 0; j < i; ++j) {
-            if (slots[j] == slots[i]) break;
-            if (slots[j] % 8U == slots[i] % 8U) ++distinct;
-        }
+        bool duplicate = false;
+        for (std::size_t j = 0; j < i; ++j) duplicate = duplicate || slots[i] == slots[j];
+        if (duplicate) continue;
+        const unsigned distinct = ++groups[slots[i] % 8U];
         if (distinct > peak) peak = distinct;
     }
     return peak;

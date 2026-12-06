@@ -61,6 +61,7 @@ namespace {
 namespace codes = strix::moe_core::kquant_code;
 namespace bf16 = strix::numeric::bf16_bits;
 namespace panels = strix::core::wmma_panel;
+static_assert(codes::ways({0U, 0U, 8U, 8U, 16U, 1U, 2U, 3U}) == 3U);
 
 float round_bf16(float value) {
     return bf16::bf16_to_float(bf16::float_to_bf16(value));

@@ -585,7 +585,7 @@ CompiledSerialExecution compile_serial_execution(
 
     compiled.io =
         build_serial_execution_io_plan(
-            compiled.execution, buffer_request.parallel_moe_router);
+            compiled.execution, buffer_request.parallel_moe_router, buffer_request.fp32_router_input);
     compiled.arena =
         build_serial_execution_arena_plan(
             model,

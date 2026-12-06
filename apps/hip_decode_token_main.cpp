@@ -2288,6 +2288,22 @@ static int run_decode_entry(
     catalog_config.splitk_hyper_projection = hc_splitk_f32;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
+    // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
+    // decode. Organizations whose kernels read the raw BF16 streams keep the canonical layout (declined, noted).
+    if (options.qwen_decode_f32_residual) {
+        const char* declined = !options.parallel_hyper_mix ? "the serial HC mixer" :
+            hc_deferred_norm ? "the deferred HC normalisation" :
+            options.prefetch_hc_projection_next_tile ? "the HC next-tile prefetch" :
+            catalog_config.fast_prefill_components != 0U ? "the fast prompt components" :
+            options.known_prefix_window ? "the known-prefix window" :
+            options.mtp.enabled ? "MTP decode" : nullptr;
+        if (declined) {
+            std::cerr << "decode_f32_residual declined: " << declined << " keeps the canonical BF16 streams\n";
+            options.qwen_decode_f32_residual = false;
+        } else {
+            catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
+        }
+    }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
@@ -2377,6 +2393,10 @@ static int run_decode_entry(
         buffer_request;
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
+    if (!catalog_config.residual_precision.canonical(catalog_config.activation)) {
+        buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
+        buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
+    }
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -7220,6 +7240,7 @@ static int run_decode_entry(
               << ',' << '\n'
               << "  \"ranked_moe_router_topk\": " << (options.ranked_moe_router_topk ? "true" : "false") << ",\n"
               << "  \"parallel_moe_router\": " << (options.parallel_moe_router ? "true" : "false") << ",\n"
+              << "  \"decode_f32_residual\": " << (options.qwen_decode_f32_residual ? "true" : "false") << ",\n"
               << "  \"launch_plan_identity\": "
               << launch_plan.plan_identity
               << ',' << '\n'

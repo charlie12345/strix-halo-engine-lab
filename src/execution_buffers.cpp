@@ -65,6 +65,11 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
          model.num_experts != 512 || model.num_experts_per_token != 10))
         throw std::invalid_argument("A8 down workspace requires canonical one-row Q4K A8 topology");
 
+    if ((request.stream_element_bytes != 0U && request.stream_element_bytes != 2U && request.stream_element_bytes != 4U) ||
+        ((request.stream_element_bytes > request.activation_element_bytes || request.fp32_router_input) &&
+         model.hc_count <= 1U))
+        throw std::invalid_argument("residual precision requires 2- or 4-byte HC streams of a hyper-connection model");
+
     ExecutionBufferPlan plan;
     plan.logical_rows = request.logical_rows;
 
@@ -72,13 +77,14 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
         product(
             request.logical_rows,
             checked_mul(model.hidden_size, model.hc_count),
-            request.activation_element_bytes);
+            request.stream_element_bytes ? request.stream_element_bytes : request.activation_element_bytes);
 
     plan.hidden_bytes =
         product(
             request.logical_rows,
             model.hidden_size,
-            request.activation_element_bytes);
+            request.fp32_router_input ? std::max<std::uint32_t>(request.activation_element_bytes, 4U)
+                                      : request.activation_element_bytes);
 
     plan.injection_weight_bytes =
         product(

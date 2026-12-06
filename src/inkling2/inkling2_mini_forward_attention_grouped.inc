@@ -84,6 +84,8 @@
         };
         namespace dense = attn_core::dense;
         const auto* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
+        // The replayed-window K/V append (attn_core::PreparedGqaWindowAppend) has no HIP lane-store backend.
+        const ResidentCohortLanes* const window_prologue = nullptr;
         // Fixed identity: generated rows take one kernel form at every width (packed decode flash, own-row partition):
         // no packed WMMA decode (its crossover and panels follow the neighbouring rows). The shared-KV and paged cohort
         // launchers run that same packed kernel, so they stay bound while packed decode is on (the default).

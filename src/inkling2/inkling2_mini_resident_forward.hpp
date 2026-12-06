@@ -844,7 +844,7 @@ public:
         dispatch(end);
     }
 
-private:
+public:
     // Contiguous appends run visits [first, last) only (a pair prefill stage on a visit cut; packed batches stay whole).
     void set_visits(unsigned first, unsigned last) {
         if (first >= last || last > kLogicalVisits) throw std::invalid_argument("invalid Mini visit range");

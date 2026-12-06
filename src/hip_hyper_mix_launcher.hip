@@ -1901,7 +1901,7 @@ __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std:
         for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
             const auto offset = base + feature;
             const float value = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, offset)),
-                load_norm_weight(norm, norm_type, offset));
+                load_norm_weight(norm, norm_type, static_cast<std::uint32_t>(offset)));
             normalized[offset] = value;
             float amax = __builtin_isfinite(value) ? fabsf(value) : 0.0F;
             unsigned bad = !__builtin_isfinite(value);
@@ -7744,7 +7744,8 @@ void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16
         if(!launched) throw std::logic_error("MTP draft HC split-K width is not compiled");
         check_hip(hipGetLastError(),"MTP draft HC split-K projection");
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<std::uint16_t>),dim3(h/32U),dim3(32U*streams),
-            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output);
+            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output,
+            static_cast<float*>(nullptr));  // the draft has no router copy
         check_hip(hipGetLastError(),"MTP draft HC lane-chain output");
         return;
     }

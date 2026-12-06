@@ -1,0 +1,169 @@
+// Host test of STRIX_SERVE_ROUND_CHAIN (strix/serve/round_chain.hpp): the chained served round is admitted only for
+// FAST/TURBO, only inside an explicit fixed-depth band, only for two or more lanes, and only once the same round
+// shape repeated settle_rounds times; a shape change, a declined round or a missed successor settles again.
+#include "strix/serve/fixed_kv_cohort.hpp"
+#include "strix/serve/round_chain.hpp"
+
+#include <cstdio>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using strix::profile::Name;
+using strix::serve::FixedServeDepth;
+using strix::serve::RoundChain;
+using strix::serve::RoundChainGate;
+using strix::session::SlotRows;
+using Decision = RoundChain::Decision;
+
+int failures = 0;
+
+void require(bool condition, const char* message) {
+    if (condition) return;
+    std::fprintf(stderr, "FAIL %s\n", message);
+    ++failures;
+}
+
+std::vector<SlotRows> cohort(unsigned lanes, unsigned rows = 8U, unsigned first_slot = 0U) {
+    std::vector<SlotRows> windows;
+    for (unsigned lane = 0U; lane < lanes; ++lane) windows.push_back({first_slot + lane, rows});
+    return windows;
+}
+
+// The band rule is FixedServeDepth's (one K + 1 everywhere).
+static_assert(RoundChain::fixed_lane_rows == FixedServeDepth::depth + 1U);
+static_assert(RoundChain::every_width == FixedServeDepth::every_width);
+static_assert(RoundChain::in_band(64U, 512U) == FixedServeDepth::in_band(64U, 512U));
+static_assert(RoundChain::in_band(65U, 512U) == FixedServeDepth::in_band(65U, 512U));
+static_assert(RoundChain::in_band(2U, 0U) == FixedServeDepth::in_band(2U, 0U));
+static_assert(RoundChain::in_band(4096U, RoundChain::every_width));
+
+// Static decisions.
+static_assert(RoundChainGate().bound() == Decision::off);
+static_assert(RoundChainGate(false, Name::turbo, false, 512U).bound() == Decision::off);
+static_assert(RoundChainGate(true, Name::standard, false, 512U).bound() == Decision::tier);
+static_assert(RoundChainGate(true, Name::quality, false, 512U).bound() == Decision::tier);
+static_assert(RoundChainGate(true, Name::turbo, true, 512U).bound() == Decision::wide_bound);
+static_assert(RoundChainGate(true, Name::fast, false, 0U).bound() == Decision::not_fixed_depth);
+static_assert(RoundChainGate(true, Name::fast, false, 512U).active());
+static_assert(RoundChainGate(true, Name::turbo, false, RoundChain::every_width).active());
+
+}  // namespace
+
+int main() {
+    require(!RoundChain::requested(), "default off");
+    require(FixedServeDepth::setting_band("512") == 512U && FixedServeDepth::setting_band(nullptr) == 0U,
+            "explicit band only");
+
+    // Off: every round declines and nothing is counted as chained.
+    {
+        RoundChainGate gate(false, Name::turbo, false, 512U);
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 8U; ++round) require(gate.observe(c8) == Decision::off, "off declines");
+        require(gate.counters().chained == 0U && gate.counters().rounds == 8U, "off counters");
+    }
+    // C8 settled: rounds 1, 2 unsettled, round 3 onward chained; one stretch.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        const auto c8 = cohort(8U);
+        require(gate.observe(c8) == Decision::unsettled, "round 1 unsettled");
+        require(gate.observe(c8) == Decision::unsettled, "round 2 unsettled");
+        for (unsigned round = 0U; round < 20U; ++round) {
+            require(gate.observe(c8) == Decision::chain, "settled round chains");
+            gate.prepared(true);
+            gate.reused();
+        }
+        const auto& counters = gate.counters();
+        require(counters.rounds == 22U && counters.chained == 20U && counters.prepared == 20U &&
+                counters.reused == 20U && counters.missed == 0U && counters.shapes == 1U, "C8 counters");
+        require(counters.declined[static_cast<unsigned>(Decision::unsettled)] == 2U, "two settling rounds");
+    }
+    // Admission ramp (one lane joins per round) never settles: the two-submission round is kept.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        for (unsigned lanes = 2U; lanes <= 64U; ++lanes)
+            require(gate.observe(cohort(lanes)) == Decision::unsettled, "ramp stays unsettled");
+        require(gate.counters().chained == 0U && gate.counters().shapes == 0U, "ramp never chains");
+        // The full cohort then settles in settle_rounds rounds.
+        const auto c64 = cohort(64U);
+        require(gate.observe(c64) == Decision::unsettled, "C64 second round");  // first was the last ramp round
+        require(gate.observe(c64) == Decision::chain, "C64 third round chains");
+        require(gate.counters().shapes == 1U, "C64 one stretch");
+    }
+    // A lane whose window shrinks (its last tokens), a lane that leaves and a slot swap each change the shape.
+    {
+        RoundChainGate gate(true, Name::fast, false, 512U);
+        auto c4 = cohort(4U);
+        for (unsigned round = 0U; round < 3U; ++round) (void)gate.observe(c4);
+        require(gate.observe(c4) == Decision::chain, "settled before the change");
+        c4[2].rows = 5U;
+        for (unsigned round = 0U; round < 4U; ++round)
+            require(gate.observe(c4) == Decision::not_fixed_depth, "a shorter window is not a fixed-depth round");
+        c4[2].rows = 8U;
+        require(gate.observe(c4) == Decision::unsettled, "back to K + 1 rows settles again");
+        require(gate.observe(c4) == Decision::unsettled, "second round");
+        require(gate.observe(c4) == Decision::chain, "third round chains");
+        c4.pop_back();
+        require(gate.observe(c4) == Decision::unsettled, "a lane left");
+        require(gate.observe(cohort(3U, 1U)) == Decision::not_fixed_depth, "plain rounds never settle");
+        auto swapped = c4;
+        std::swap(swapped[0], swapped[1]);
+        require(RoundChain::shape(swapped) != RoundChain::shape(c4), "order is part of the shape");
+        require(RoundChain::shape(cohort(4U, 8U, 1U)) != RoundChain::shape(cohort(4U)), "slots are part of the shape");
+        require(gate.counters().shapes == 2U, "two settled stretches");
+    }
+    // Outside the band (65 lanes at 512 rows), a single lane, and a missed successor.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U);
+        const auto c65 = cohort(65U);
+        for (unsigned round = 0U; round < 5U; ++round)
+            require(gate.observe(c65) == Decision::not_fixed_depth, "wider than the band keeps the price");
+        const auto c1 = cohort(1U);
+        for (unsigned round = 0U; round < 5U; ++round)
+            require(gate.observe(c1) == Decision::single_lane, "one lane is the singleton route");
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 2U; ++round) (void)gate.observe(c8);
+        require(gate.observe(c8) == Decision::chain, "C8 chains");
+        gate.prepared(true);
+        gate.missed();
+        require(gate.observe(c8) == Decision::unsettled, "a miss settles again");
+        require(gate.observe(c8) == Decision::unsettled, "second round after the miss");
+        require(gate.observe(c8) == Decision::chain, "chains again");
+        // A declined round between two equal shapes breaks the stretch.
+        (void)gate.observe(c1);
+        require(gate.observe(c8) == Decision::unsettled, "a declined round breaks the stretch");
+        require(gate.counters().missed == 1U && gate.counters().shapes == 2U, "miss counters");
+    }
+    // A backend that keeps one host-fed full-step binding per width declines.
+    {
+        RoundChainGate gate(true, Name::turbo, false, 512U, RoundChain::settle_rounds, false);
+        require(gate.bound() == Decision::backend && gate.observe(cohort(8U)) == Decision::backend, "backend declines");
+    }
+    // Every width ("1"): any width is in band. settle 1 chains from the first round.
+    {
+        RoundChainGate gate(true, Name::turbo, false, RoundChain::every_width, 1U);
+        require(gate.observe(cohort(128U)) == Decision::chain, "settle 1 chains at once");
+    }
+    // Receipts.
+    {
+        RoundChainGate on(true, Name::turbo, false, 512U);
+        require(on.startup_receipt() == "strix-round-chain/v1 state=on reason=none settle_rounds=3 band_rows=512",
+                "startup receipt on");
+        RoundChainGate off(true, Name::turbo, false, 0U);
+        require(off.startup_receipt() ==
+                    "strix-round-chain/v1 state=off reason=not-fixed-depth settle_rounds=3 band_rows=0",
+                "startup receipt off");
+        const auto c8 = cohort(8U);
+        for (unsigned round = 0U; round < 4U; ++round) (void)on.observe(c8);
+        on.prepared(true);
+        on.launched();
+        on.reused();
+        require(on.final_receipt() == "strix-round-chain/v1 rounds=4 chained=2 prepared=1 launched=1 reused=1 missed=0 "
+                                      "stretches=1 unsettled=2 not_fixed_depth=0 single_lane=0",
+                "final receipt");
+    }
+    if (failures == 0) std::printf("round chain tests PASS\n");
+    return failures == 0 ? 0 : 1;
+}

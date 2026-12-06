@@ -122,6 +122,17 @@ borradores a cada carril de toda ronda por lotes de hasta 64 carriles vivos (64 
 encima; `strix-fixed-depth-band/v1` muestra `band_rows=512 max_width=64 source=env-band`. Las rondas fijas nunca
 consultan la guarda del suelo de especulacion.
 
+## Ronda servida encadenada
+
+`STRIX_SERVE_ROUND_CHAIN=1` (apagado por defecto, FAST/TURBO) hace que una ronda de profundidad fija ya estable de la
+cohorte servida corra como un solo programa capturado: filas del objetivo, cabeza, prefijo voraz en el dispositivo,
+respuesta, avance en el dispositivo de la frontera del drafter de cada carril y el draft sucesor. Las propuestas de la
+ronda siguiente se calculan mientras el host lee la respuesta, confirma y planifica. Requiere una banda explicita de
+`STRIX_SERVE_FIXED_DEPTH` y entra cuando los mismos carriles verificaron las mismas filas tres rondas completas
+seguidas; una cohorte que admite o vacia carriles conserva la ronda de dos envios. El arranque imprime
+`strix-round-chain/v1 state=<on|off> reason=...`; al cerrar, la misma etiqueta informa `rounds`, `chained`,
+`prepared`, `launched`, `reused`, `missed` y `stretches`. Solo CUDA. Solo planificacion: las filas de verify corren el mismo programa.
+
 ## Lecturas adicionales
 
 - [Servicio por HTTP](engine/serving/serving.md): contratos de petición, decode por batch, prefill de prompt

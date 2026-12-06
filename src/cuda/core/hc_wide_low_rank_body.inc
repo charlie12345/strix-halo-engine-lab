@@ -414,37 +414,37 @@ __global__ __launch_bounds__(128) void hc_output_kernel(const float* __restrict_
                     if (row < rows) output[static_cast<std::size_t>(row) * kHidden + f] = float_to_bf16(__fmul_rn(mixed, 0.25F));
                 }
             }
-            continue;
-        }
+        } else {
 #pragma unroll 1
-        for (unsigned r0 = 0; r0 < kOutHalfRows; r0 += kOutMixRows) {
-            float n[kOutMixRows][kStreams], sig[kOutMixRows][kStreams];
+            for (unsigned r0 = 0; r0 < kOutHalfRows; r0 += kOutMixRows) {
+                float n[kOutMixRows][kStreams], sig[kOutMixRows][kStreams];
 #pragma unroll
-            for (unsigned i = 0; i < kOutMixRows; ++i) {
-                const unsigned row = row0 + kOutHalfRows * h + r0 + i;
-                const float4 gv = slots[(r0 + i) * kOutThreads + threadIdx.x];
-                const float gs[kStreams] = {gv.x, gv.y, gv.z, gv.w};
+                for (unsigned i = 0; i < kOutMixRows; ++i) {
+                    const unsigned row = row0 + kOutHalfRows * h + r0 + i;
+                    const float4 gv = slots[(r0 + i) * kOutThreads + threadIdx.x];
+                    const float gs[kStreams] = {gv.x, gv.y, gv.z, gv.w};
 #pragma unroll
-                for (unsigned s = 0; s < kStreams; ++s) {
-                    sig[i][s] = amd_sigmoid(t, gs[s]);
-                    if (row >= rows) n[i][s] = 0.0F;
-                    else if constexpr (Compact)   // bit-identical rebuild (norm_value); the inverse sits at normalized[row][s]
-                        n[i][s] = norm_value(xin[static_cast<std::size_t>(row) * kWide + s * kHidden + f],
-                                             normalized[static_cast<std::size_t>(row) * kNormalizedPitch + s], wn[s]);
-                    else n[i][s] = normalized[static_cast<std::size_t>(row) * kNormalizedPitch + s * kHidden + f];
+                    for (unsigned s = 0; s < kStreams; ++s) {
+                        sig[i][s] = amd_sigmoid(t, gs[s]);
+                        if (row >= rows) n[i][s] = 0.0F;
+                        else if constexpr (Compact)   // bit-identical rebuild (norm_value); the inverse sits at normalized[row][s]
+                            n[i][s] = norm_value(xin[static_cast<std::size_t>(row) * kWide + s * kHidden + f],
+                                                 normalized[static_cast<std::size_t>(row) * kNormalizedPitch + s], wn[s]);
+                        else n[i][s] = normalized[static_cast<std::size_t>(row) * kNormalizedPitch + s * kHidden + f];
+                    }
                 }
-            }
 #pragma unroll
-            for (unsigned i = 0; i < kOutMixRows; ++i) {
-                const unsigned row = row0 + kOutHalfRows * h + r0 + i;
-                float mixed = 0.0F;
+                for (unsigned i = 0; i < kOutMixRows; ++i) {
+                    const unsigned row = row0 + kOutHalfRows * h + r0 + i;
+                    float mixed = 0.0F;
 #pragma unroll
-                for (unsigned s = 0; s < kStreams; ++s) mixed = __fmaf_rn(n[i][s], sig[i][s], mixed);
-                if (row < rows) {
-                    const std::size_t i = static_cast<std::size_t>(row) * kHidden + f;
-                    const float value = __fmul_rn(mixed, 0.25F);
-                    output[i] = float_to_bf16(value);
-                    if constexpr (RouterCopy) router_input[i] = value;
+                    for (unsigned s = 0; s < kStreams; ++s) mixed = __fmaf_rn(n[i][s], sig[i][s], mixed);
+                    if (row < rows) {
+                        const std::size_t i = static_cast<std::size_t>(row) * kHidden + f;
+                        const float value = __fmul_rn(mixed, 0.25F);
+                        output[i] = float_to_bf16(value);
+                        if constexpr (RouterCopy) router_input[i] = value;
+                    }
                 }
             }
         }

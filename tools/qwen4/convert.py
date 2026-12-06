@@ -543,6 +543,8 @@ def take_from(p, paths, pattern):
     for i, (name, shape, gtype, prod) in enumerate(p.items):
         if not rx.search(name):
             continue
+        if getattr(p, "dense_bf16", False) and DENSE_BF16_RE.match(name):
+            raise Refused("--take-from: %s is a --dense-bf16 matrix (it would keep the source type)" % name)
         hit = idx.get(name)
         if hit is None:
             raise Refused("--take-from: %s is not in %s" % (name, ", ".join(paths)))

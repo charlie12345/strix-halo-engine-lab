@@ -23,6 +23,7 @@
 #include "mtp_prompt_phase.hpp"
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_prefill_limits.hpp"
+#include "strix/levers.hpp"
 #include "hip_decode_experiment.hpp"
 #include "hip_decode_options.hpp"
 #include "http_slot_capacity.hpp"
@@ -3226,7 +3227,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             draft.context_capacity=m.draft_context_vocab;draft.q4=m.draft_q4;
             if(!draft_sampler) apply_mtp_proposal_policy(draft,m,prompt,static_cast<std::uint32_t>(model.vocab_size));
             // Runner-up probabilities feed the survival controller; STRIX_MTP_DRAFT_TOP2=1 logs them (diagnostic).
-            draft.runner_up=hip_mtp_survival_controller() || std::getenv("STRIX_MTP_DRAFT_TOP2")!=nullptr;
+            draft.runner_up=hip_mtp_survival_controller() || levers::raw("STRIX_MTP_DRAFT_TOP2")!=nullptr;
             draft_runtime.enable_draft_chain(std::move(draft),m.draft_exact);draft_runtime.observe_draft_context(prompt);
             if(draft_sampler && m.sample_speculation)draft_runtime.set_draft_sampler(draft_sampler);
         };

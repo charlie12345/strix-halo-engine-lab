@@ -44,6 +44,20 @@ up_softcap = 25.0
 
 # Explicit TURBO decode/verify candidate, pending its own gate v2 and timing.
 # Zero-based logical visits in the last pass through the repeated core.
+
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+# Layers 20-23 are the checkpoint's own MXFP8 expert layers (mxfp8_first).
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["0:all", "20-23:all"]
+evidence = "tools/a4_quality/README.md"
+
 [moe.route_prune]
 first_visit = 30
 end_visit = 42

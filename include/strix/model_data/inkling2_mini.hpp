@@ -116,6 +116,16 @@ inline constexpr std::int64_t passes_max = 3;
 inline constexpr std::int64_t passes_native = 3;
 } // namespace loop
 namespace moe {
+namespace a4_policy {
+inline constexpr std::string_view a8_layers[] = {"0:all", "20-23:all"};
+inline constexpr std::string_view evidence = "tools/a4_quality/README.md";
+inline constexpr std::int64_t group[] = {32, 32};
+inline constexpr std::int64_t rotation[] = {128, 128};
+inline constexpr double smooth_alpha = 0x1p-1 /* 0.5 */;
+inline constexpr std::string_view smooth_down = "off";
+inline constexpr std::string_view smooth_gate_up = "off";
+inline constexpr std::string_view weight = "mse_clip";
+} // namespace a4_policy
 inline constexpr std::int64_t expert_tile_capacities[] = {16, 32, 48};
 inline constexpr double gate_softcap = 0x1p+2 /* 4 */;
 inline constexpr std::int64_t grouped_decode_min_slots = 16;

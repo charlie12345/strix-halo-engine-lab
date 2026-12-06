@@ -33,7 +33,9 @@ using namespace strix::qpersist_diagnostic;
 void require(bool ok, const std::string& text) { if (!ok) throw std::runtime_error(text); }
 void check(hipError_t e) { if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e)); }
 
-constexpr unsigned kHeads = 24U, kKvHeads = 2U, kMaximum = 2051U;
+constexpr unsigned kKvHeads = 2U, kMaximum = 2051U;
+// Query heads of the current case set: 24 / 2 (12 per KV head), then 16 / 2 (8 per KV head, the Qwen4 shape).
+unsigned kHeads = 24U;
 constexpr std::size_t kGuard = 64U;
 
 struct Owner {
@@ -355,6 +357,9 @@ void admission() {
     AttentionRow row{};
     Attention a{std::span<const AttentionRow>(&row, 1U), nullptr, 24U, 2U, 256U, kMaximum};
     require(window_v2_admitted(a), "the 24 / 2 / 256 geometry must be admitted");
+    a.heads = 16U;
+    require(window_v2_admitted(a), "the 16 / 2 / 256 geometry must be admitted");
+    a.heads = 24U;
     a.kv_heads = 4U; // 6 query heads per KV head
     require(!window_v2_admitted(a), "6 query heads per KV head must not be admitted");
     a.kv_heads = 2U; a.dim = 128U;
@@ -400,6 +405,8 @@ int fixture() {
     unsigned n = 0U;
     // Counts around the slot tiles (4/8/16), a 1K-token context and the top-k cap.
     const std::array<unsigned, 14> counts{1U, 3U, 7U, 9U, 15U, 17U, 31U, 33U, 255U, 1025U, 1056U, 2048U, 2050U, 2051U};
+    for (const unsigned heads : {24U, 16U}) {
+    kHeads = heads;
     for (const unsigned rows : {1U, 2U, 4U, 8U}) for (const auto count : counts) for (const bool sparse : {false, true}) {
         if (sparse && count < 8U) continue;
         for (unsigned p = 0; p < kPatterns.size(); ++p) {
@@ -411,6 +418,8 @@ int fixture() {
     // Non-finite windows near the top-k cap with several draws of the random inputs, sparse and contiguous.
     for (unsigned seed = 0; seed < 24U; ++seed) for (const unsigned rows : {1U, 2U, 8U})
         fixture_case(rows, 2050U - seed % 3U, (seed & 1U) != 0U, Pattern::nonfinite, (seed & 2U) != 0U, poisons[n++ % poisons.size()]);
+    }
+    kHeads = 24U;
     std::cout << "window attention v2 PASS cases=" << compared << " window v2 + draft v2 (R1) byte-identical to the production kernels they replace, routing checked; informational, pre-existing lds-tree vs "
               << "default window score: " << preexisting_words << " differing words (" << preexisting_nan_words << " NaN in both)"
               << (preexisting_first.empty() ? "" : ", first: " + preexisting_first) << '\n';

@@ -5041,8 +5041,8 @@ void launch_draft_attention_tail(DraftTailVariant variant, const float* q_gate, 
 }
 
 // STRIX_QSA_WINDOW_ATTN_V2 (exact, on by default): single-session MTP verify windows of 2/4/8 rows (BF16 KV,
-// head_dim 256, a multiple of 12 query heads per KV head) score with attention_score_rows_pinned_kernel<Rows, 12, S,
-// window> (8 slots per wave at 2 rows, 16 at 4-8 rows) instead of attention_score_rows_wave_kernel<Rows, 4>; softmax
+// head_dim 256, a multiple of 12 or 8 query heads per KV head) score with attention_score_rows_pinned_kernel<Rows, G, S,
+// window> (G = 12, else 8; 8 slots per wave at 2 rows, 16 at 4-8 rows) instead of attention_score_rows_wave_kernel<Rows, 4>; softmax
 // and value/gate keep their kernels (fused tail included). The MTP draft step, where it runs attention_score_kernel
 // (no STRIX_QPERSIST_DRAFT_SCORE), scores with attention_score_rows_pinned_kernel<1, 4, 16, lds_tree> and keeps its
 // tail. Prefill tiles, multi-session cohort windows, int8 KV and other shapes keep their kernels, and so do windows
@@ -5068,17 +5068,21 @@ unsigned qsa_score_slots_per_wave() {
     }();
     return per_wave;
 }
-constexpr std::uint32_t kWindowV2Group = 12U, kDraftV2Group = 4U;
+constexpr std::uint32_t kDraftV2Group = 4U;
 bool window_attn_v2_admitted(std::uint32_t group, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim) {
     const auto per_kv = kv_heads && heads % kv_heads == 0U ? heads / kv_heads : 0U;
-    return per_kv && per_kv % group == 0U && dim == qsa_shape::kHeadDim;
+    return group && per_kv && per_kv % group == 0U && dim == qsa_shape::kHeadDim;
+}
+// Query heads per wave of the verify-window v2 score (attn_core::window_score_group): 12 or 8, 0 = not admitted.
+std::uint32_t window_v2_group(std::uint32_t heads, std::uint32_t kv_heads) {
+    return attn_core::window_score_group(kv_heads && heads % kv_heads == 0U ? heads / kv_heads : 0U);
 }
 // Whether a known-rows score launch takes the v2 window score: only the single-session verify-window caller sets
 // verify_window, and only where the replaced kernel is attention_score_rows_wave_kernel<Rows, 4>.
 bool window_attn_v2_route(bool enabled, bool verify_window, unsigned rows, bool int8, bool fast, bool window_grouped,
     unsigned score_slots, std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim) {
     return enabled && verify_window && (rows == 2U || rows == 4U || rows == 8U) && !int8 && !fast && !window_grouped &&
-        score_slots == 4U && window_attn_v2_admitted(kWindowV2Group, heads, kv_heads, dim);
+        score_slots == 4U && window_attn_v2_admitted(window_v2_group(heads, kv_heads), heads, kv_heads, dim);
 }
 // Whether the MTP draft step's score takes the v2 draft score (in place of attention_score_kernel).
 bool draft_attn_v2_route(bool enabled, bool draft, bool qpersist_draft_score, std::uint32_t heads, std::uint32_t kv_heads,
@@ -5088,7 +5092,21 @@ bool draft_attn_v2_route(bool enabled, bool draft, bool qpersist_draft_score, st
 template <unsigned Rows>
 void launch_window_attn_v2_scores(const QsaRowsAttentionViews<Rows>& views, const std::uint16_t* kv, std::uint32_t maximum,
     std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t dim, std::uint32_t count, hipStream_t stream, unsigned visible = 0U) {
-    constexpr unsigned G = kWindowV2Group, S = Rows <= 2U ? 8U : 16U;
+    constexpr unsigned S = Rows <= 2U ? 8U : 16U;
+    const auto v2_group = window_v2_group(heads, kv_heads);
+    if (v2_group == 8U) {
+        // Eight query heads per KV head (16 / 2): one wave scores all eight from each K row; same pinned products
+        // and tree per head as the 12-head form, so the bytes equal the per-head window score.
+        constexpr unsigned G = 8U;
+        const auto waves = static_cast<std::uint64_t>(Rows) * (heads / G) * ((count + S - 1U) / S);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(attention_score_rows_pinned_kernel<Rows, G, S, QsaScoreOrder::window>),
+            dim3(checked_u32((waves + 7U) / 8U, "QSA window v2 score grid")), dim3(kThreads), 0, stream, views, kv, maximum, heads,
+            kv_heads, dim, count);
+        check_hip(hipGetLastError(), "QSA window v2 score launch");
+        return;
+    }
+    if (v2_group != 12U) throw std::invalid_argument("QSA window v2 score: query heads per KV head are not a compiled group");
+    constexpr unsigned G = 12U;
     const auto grid = [&](unsigned group) {
         const auto waves = static_cast<std::uint64_t>(Rows) * (heads / group) * ((count + S - 1U) / S);
         return dim3(checked_u32((waves + 7U) / 8U, "QSA window v2 score grid"));
@@ -10420,7 +10438,7 @@ void enqueue_tail(const Attention& a, bool fused, hipStream_t stream) {
     check_hip(hipGetLastError(), "qpersist diagnostic tail");
 }
 bool window_v2_admitted(const Attention& a) {
-    return window_attn_v2_admitted(kWindowV2Group, a.heads, a.kv_heads, a.dim);
+    return window_attn_v2_admitted(window_v2_group(a.heads, a.kv_heads), a.heads, a.kv_heads, a.dim);
 }
 void enqueue_window_v2_scores(const Attention& a, hipStream_t stream) {
     validate(a, stream);

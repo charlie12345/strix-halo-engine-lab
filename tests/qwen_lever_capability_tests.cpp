@@ -188,8 +188,19 @@ int main() try {
         const auto f32 = qwen_lever::capability(q4, q4k, info, true, qwen_lever::parse_extensions("hc-lane-proj"));
         expect(f32.hyper_lane_projection, "hc-lane-proj alone on an F32-inject pack");
         PackTypes q6 = real; q6.down = 14U;
-        expect(!qwen_lever::capability(q4, qwen_manifest(q4, q6), info, true,
-            qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q6_K down outside the wave set: refused");
+        expect(qwen_lever::capability(q4, qwen_manifest(q4, q6), info, true,
+            qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q6_K down in the wave set");
+        // Per-layer admission: one layer outside the set keeps its incumbent launches, the others run the wave chain;
+        // no qualifying layer refuses the lever.
+        const auto with_down = [&](std::uint32_t type, bool every) {
+            auto mixed = qwen_manifest(q4, real);
+            for (auto& t : mixed.tensors)
+                if (t.layer && (every || *t.layer == 0U) && t.name.ends_with(".ffn_down_exps.weight")) t.ggml_type = type;
+            mixed.layout_identity = model_manifest_layout_identity(mixed);
+            return qwen_lever::capability(q4, mixed, info, true, qwen_lever::parse_extensions("moe-wave-rows"));
+        };
+        expect(with_down(2U, false).moe_wave_rows, "one Q4_0 down layer: the other layers admit the wave chain");
+        expect(!with_down(2U, true).moe_wave_rows, "no layer in the wave set: refused");
         PackTypes q8 = real; q8.gate_up = 8U; q8.down = 8U;
         expect(qwen_lever::capability(q4, qwen_manifest(q4, q8), info, true,
             qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q8_0 experts in the wave set");
@@ -218,7 +229,9 @@ int main() try {
             qwen_lever::moe_wave_rows_kinds((1U << 12U) | (1U << 13U), (1U << 12U) | (1U << 13U), (1U << 7U) | (1U << 8U)) &&
             !qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 13U, 1U << 7U) &&
             !qwen_lever::moe_wave_rows_kinds(1U << 14U, 1U << 14U, 1U << 7U) &&
-            !qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 12U, 0U), "wave kind masks");
+            !qwen_lever::moe_wave_rows_kinds(1U << 12U, 1U << 12U, 0U) &&
+            qwen_lever::moe_wave_rows_kinds(1U << 13U, 1U << 13U, 1U << 14U) &&
+            !qwen_lever::moe_wave_rows_kinds(1U << 13U, 1U << 13U, 1U << 2U), "wave kind masks");
     }
     expect(!qwen_lever::parse_switch(nullptr) && !qwen_lever::parse_switch("") &&
         qwen_lever::parse_switch("0") == qwen_lever::Mode::off && qwen_lever::parse_switch("off") == qwen_lever::Mode::off &&

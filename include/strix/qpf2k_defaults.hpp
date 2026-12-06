@@ -276,17 +276,16 @@ struct Organization {
     unsigned items = 0U;      // defaults this owner may take
     unsigned pipe_mask = ~0U; // bits of the default row-pipeline mask this owner takes
 };
-// The single-request owner also takes its reclamation and decoding items; a resident server keeps its own
-// (historical items at startup, decode organisation from its own admission) and adds only the organisation.
-constexpr Organization admitted_organization(PrefillOwner owner) noexcept {
+// Resident reclamation is admitted through the paged file owner.
+constexpr Organization admitted_organization(PrefillOwner owner, bool paged_reclaim = false) noexcept {
     return owner == PrefillOwner::single_request ? Organization{~0U, ~0U}
-        : Organization{prefill_organization_items, serving_pipe_mask};
+        : Organization{prefill_organization_items | (paged_reclaim ? bit(Item::ple_reclaim) : 0U), serving_pipe_mask};
 }
 // Every default the single-request owner takes and the resident server does not, with the reason serving requires
 // it. An item without a reason here is an unexplained difference: the parity host test fails on it.
 constexpr const char* serving_exclusion_reason(Item item) noexcept {
     switch (item) {
-    case Item::ple_reclaim: return "resident weights stay registered; reclamation keeps its own route admission";
+    case Item::ple_reclaim: return "resident reclamation requires explicit paging admission";
     case Item::cohort_lean: case Item::rows_lean: case Item::dispatch_fuse:
         return "decode organisation belongs to the batch runner's own admission";
     default: return nullptr;

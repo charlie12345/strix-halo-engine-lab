@@ -202,6 +202,34 @@ void paged_file_fixture() {
         equal = equal && std::memcmp(output.data() + i * row_bytes, expected.data(), row_bytes) == 0;
     }
     expect(equal, "paged BF16 reads a mapped file byte for byte including duplicate and cross-page rows");
+
+    // In-flight IO counters: off by default, then every reader cap reads the same bytes and counts each row once.
+    strix::reset_paged_ple_io_stats();
+    strix::force_paged_ple_io_stats(false);
+    {
+        strix::FileMappedPleLookupBackend quiet(true, 2U);
+        quiet.finish(quiet.start(request), output);
+        expect(strix::paged_ple_io_stats().batches == 0U, "paged IO counters stay off without the switch");
+    }
+    strix::force_paged_ple_io_stats(true);
+    for (const unsigned readers : {1U, 4U}) {
+        strix::reset_paged_ple_io_stats();
+        strix::FileMappedPleLookupBackend counted(true, readers);
+        std::array<std::byte, ids.size() * row_bytes> again{};
+        counted.finish(counted.start(request), again);
+        expect(again == output, "every paged reader cap reads the same bytes");
+        const auto stats = strix::paged_ple_io_stats();
+        std::uint64_t histogram = 0;
+        for (const auto count : stats.row_ns_log2) histogram += count;
+        expect(stats.batches == 1U && stats.rows == ids.size() && stats.bytes == ids.size() * row_bytes &&
+            histogram == ids.size() && stats.readers == readers && stats.peak_inflight >= 1U &&
+            stats.peak_inflight <= readers && stats.row_ns_max * ids.size() >= stats.row_ns_total,
+            "paged IO counters count each row once under the reader cap");
+        expect(strix::format_paged_ple_io_stats(stats).rfind("ple-paged-io/v1 readers=" + std::to_string(readers) + " batches=1 rows=4 ", 0) == 0,
+            "paged IO line names the reader cap and the counts");
+    }
+    strix::reset_paged_ple_io_stats();
+    strix::force_paged_ple_io_stats(false);
 }
 #endif
 }
@@ -215,6 +243,10 @@ int main() {
         "paging is opt-in and accepts both explicit values");
     expect(rejects<std::invalid_argument>([] { (void)strix::ple_paged_from("1x"); }),
         "invalid paging control fails closed");
+    expect(!strix::ple_paged_io_stats_from(nullptr) && !strix::ple_paged_io_stats_from("0") &&
+        strix::ple_paged_io_stats_from("1"), "paged IO counters are opt-in");
+    expect(rejects<std::invalid_argument>([] { (void)strix::ple_paged_io_stats_from("2"); }),
+        "invalid paged IO counter switch fails closed");
     {
         // Distinct rows and blocks ensure storage addressing uses 24-byte blocks,
         // while the destination continues to use the BF16 activation stride.
@@ -380,7 +412,7 @@ int main() {
         expect(equal, "five-block rows use compressed stride, order and duplicate row IDs");
         expect(guarded.front() == std::byte{0x5a} && guarded.back() == std::byte{0x5a},
                "unaligned byte destination has intact guard bytes");
-        strix::FileMappedPleLookupBackend paged(true), overlapping(true);
+        strix::FileMappedPleLookupBackend paged(true,1U), overlapping(true,1U);
         std::vector<std::byte> paged_output(guarded.size(), std::byte{0x5a}), overlapping_output(paged_output);
         const auto paged_handle = paged.start(request);
         const auto other_handle = overlapping.start(request);

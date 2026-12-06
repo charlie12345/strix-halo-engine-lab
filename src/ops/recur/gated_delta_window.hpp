@@ -639,9 +639,9 @@ void prefill_prepare_kernel(StridedRows rows, std::uint32_t count, typename B::C
     for (std::uint32_t index = 0; index < taps; ++index) history[index] = window[index];
 }
 // f32 state only (the binder refuses 16-bit states for this form).
-template <GdnRecurrentStorage Storage>
+template <GdnRecurrentStorage Storage, RecurrentStateType S = RecurrentStateType::f32>
 __global__ __launch_bounds__(32)
-void prefill_recurrent_kernel(StridedRows rows, std::uint32_t count, float* state, std::uint32_t key_heads,
+void prefill_recurrent_kernel(StridedRows rows, std::uint32_t count, float* state_raw, std::uint32_t key_heads,
     std::uint32_t head_dim) {
     const auto lane = static_cast<std::uint32_t>(threadIdx.x), tiles = head_dim / kWindowColumns;
     const auto value_head = static_cast<std::uint32_t>(blockIdx.x) / tiles;
@@ -662,24 +662,42 @@ void prefill_recurrent_kernel(StridedRows rows, std::uint32_t count, float* stat
         in.beta = rows.beta[row * rows.stride + value_head]; in.gate = rows.gate[row * rows.stride + value_head];
         return in;
     };
+    auto* state = reinterpret_cast<typename rstate::Codec<S>::Elem*>(state_raw);
     float retained[4][kWindowColumns];
+    constexpr bool packed = S != RecurrentStateType::f32 && Storage == GdnRecurrentStorage::key_value;
+    if constexpr (packed) {
 #pragma unroll
-    for (std::uint32_t part = 0; part < 4U; ++part)
+        for (std::uint32_t part = 0; part < 4U; ++part)
+            rstate::load_run<S, kWindowColumns>(
+                state + state_index<Storage>(value_head, part * 32U + lane, value_base, head_dim), retained[part]);
+    } else {
 #pragma unroll
-        for (std::uint32_t column = 0; column < kWindowColumns; ++column)
-            retained[part][column] = state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)];
+        for (std::uint32_t part = 0; part < 4U; ++part)
+#pragma unroll
+            for (std::uint32_t column = 0; column < kWindowColumns; ++column)
+                retained[part][column] = rstate::Codec<S>::load(
+                    state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)]);
+    }
     auto next = row_inputs(0U);
     for (std::uint32_t row = 0; row < count; ++row) {
         const auto in = next;
         if (row + 1U < count) next = row_inputs(row + 1U);
         step<true>(retained, in, rows.core + row * rows.stride + value_offset);
+        round_state<S, kWindowColumns>(retained);
     }
+    if constexpr (packed) {
 #pragma unroll
-    for (std::uint32_t part = 0; part < 4U; ++part)
+        for (std::uint32_t part = 0; part < 4U; ++part)
+            rstate::store_run<S, kWindowColumns>(
+                state + state_index<Storage>(value_head, part * 32U + lane, value_base, head_dim), retained[part]);
+    } else {
 #pragma unroll
-        for (std::uint32_t column = 0; column < kWindowColumns; ++column)
-            state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)] =
-                retained[part][column];
+        for (std::uint32_t part = 0; part < 4U; ++part)
+#pragma unroll
+            for (std::uint32_t column = 0; column < kWindowColumns; ++column)
+                state[state_index<Storage>(value_head, part * 32U + lane, value_base + column, head_dim)] =
+                    rstate::Codec<S>::store(retained[part][column]);
+    }
 }
 template <class B>
 __global__ __launch_bounds__(kWindowThreads)

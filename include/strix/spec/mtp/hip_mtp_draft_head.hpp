@@ -1,4 +1,6 @@
 #pragma once
+#include "strix/spec/mtp/mtp_draft_cut.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -45,8 +47,19 @@ public:
     HipMtpDraftHead& operator=(const HipMtpDraftHead&)=delete;
     // Admits unseen context ids (up to the cap) and enqueues their row gather.
     void observe(std::span<const std::uint32_t> tokens);
-    // Clears mapped status/tokens; the previous chain must have completed.
+    // Clears mapped status/tokens and disarms the device cut; the previous chain must have completed.
     void begin_chain();
+    // After begin_chain: evaluate `cut` on the device as each step's probability is produced. A cut
+    // stores the chain depth (plus one) in a device word and in the mapped reply; later head steps of
+    // this chain exit at entry (no logits, no argmax, no completion count), so the caller must not
+    // wait_step() past the cut. `stream` must be the head's stream (orders the word's reset).
+    void arm_cut(const spec::MtpDraftCut& cut,void* stream);
+    // Non-blocking read of the mapped cut: 0 while no step has cut, else the chain depth plus one.
+    // Final once the chain's stream has completed.
+    [[nodiscard]] std::uint32_t cut() const;
+    // The device cut word while a cut is armed (arm_cut until the next begin_chain), else nullptr. The chain
+    // passes it to every draft-step stage (MtpNativeContext::halt), so steps past a cut exit at entry.
+    [[nodiscard]] const std::uint32_t* armed_halt() const;
     // Head over the active rows for hidden BF16[hidden], then argmax into the
     // device token slot(step) and mapped token[step].
     void launch(const std::uint16_t* hidden,std::uint32_t step,void* stream);
@@ -76,6 +89,9 @@ public:
     // arrive. Equivalent to synchronising before reading probability(step). `stream` is the stream carrying
     // the step: the head's own, or the multi-session draft batch stream (launch_rows).
     void wait_step(std::uint32_t step,void* stream) const;
+    // wait_step for a chain with an armed cut: also returns once any step has cut (a step past the cut never
+    // publishes its count).
+    void wait_step_or_cut(std::uint32_t step,void* stream) const;
     // After wait_step(step): the token the step selected (unchecked; a hint, e.g. for cache warming).
     [[nodiscard]] std::uint32_t step_token(std::uint32_t step) const;
     // Sampled drafts: after wait_step(step), copy the active rows' logits to the host,
@@ -113,6 +129,7 @@ public:
     [[nodiscard]] static std::string resolve_vocabulary_spec(const std::string& spec,
         std::span<const std::uint32_t> prompt,std::uint32_t vocabulary,std::string& chosen);
 private:
+    void wait_published(std::uint32_t step,void* stream,bool or_cut) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

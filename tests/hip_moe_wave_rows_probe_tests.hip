@@ -25,6 +25,9 @@ int main() {
         {8U, 8U, 2080U, 544U, 12U, 4U, false},
         {8U, 7U, 1056U, 160U, 12U, 6U, true},
         {8U, 13U, 1056U, 768U, 12U, 3U, false},
+        {13U, 14U, 2048U, 512U, 16U, 8U, true},
+        {13U, 14U, 1280U, 768U, 12U, 3U, false},
+        {12U, 14U, 2560U, 512U, 16U, 10U, true},
         {h32, h32, 2048U, 512U, 16U, 8U, true},
         {h32, h32, 1056U, 160U, 12U, 3U, false},
     };
@@ -35,8 +38,12 @@ int main() {
             Case c = base;
             c.pair = pair;
             const auto r = strix::moe_wave_rows_probe::run(c, seed++);
-            const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U;
+            const bool ok = r.gate_up_differing_bytes == 0U && r.down_differing_bytes == 0U &&
+                r.window_down_differing_bytes == 0U;
             failures += ok ? 0 : 1;
+            std::printf("window_down_bytes=%llu window_differing_bytes=%llu ",
+                static_cast<unsigned long long>(r.window_down_bytes),
+                static_cast<unsigned long long>(r.window_down_differing_bytes));
             std::printf("moe-wave-rows probe gate_up=%u down=%u H=%u I=%u K=%u input=%s rows=%u gate_up_bytes=%llu "
                 "differing_bytes=%llu down_bytes=%llu differing_bytes=%llu %s\n",
                 c.gate_up_type, c.down_type, c.hidden, c.intermediate, c.top_k, c.bf16_input ? "bf16" : "fp32", c.pair ? 2U : 1U,

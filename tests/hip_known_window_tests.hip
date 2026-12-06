@@ -1847,7 +1847,7 @@ std::uint32_t family_hyper_rows_split_geometry() {
     std::uint32_t cases = 0;
     const auto qwen4 = ModelContract::qwen4_35b_a3b();
     for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
-        for (bool splitk : {false, true}) for (bool q8_inject : {false, true}) for (std::uint32_t rows : {2U, 8U}) {
+        for (bool splitk : {false, true}) for (bool q8_inject : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
             if (op == SerialOp::final_hyper_mix && q8_inject) continue;
             family_hyper_rows(op, splitk, true, rows, q8_inject, qwen4); ++cases;
         }

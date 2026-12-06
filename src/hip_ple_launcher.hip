@@ -3400,12 +3400,14 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         const auto hardware=std::max(1U,std::thread::hardware_concurrency());
         const auto available=w.stage.active && w.stage.serve ? hardware-w.stage.workers : hardware;
         const bool page_ple = ple_paged_enabled();
-        const auto reader_limit = page_ple ? ple_paged_max_readers : 8U;
+        const auto* backend = dynamic_cast<const FileMappedPleLookupBackend*>(rows[0].resources->ple_lookup);
+        const auto override_limit = backend ? backend->paged_inflight_ios() : 0U;
+        const auto reader_limit = page_ple ? (override_limit ? override_limit : ple_paged_max_readers) : 8U;
         const auto workers = w.prefill ? static_cast<std::size_t>(std::min(reader_limit,available)) : 1U;
         std::vector<std::exception_ptr> errors(workers);
         const auto gather = [&](std::size_t worker) {
             try {
-                FileMappedPleLookupBackend local(!w.prefill && page_ple);
+                FileMappedPleLookupBackend local(!w.prefill && page_ple,override_limit);
                 local.bind_residency(source_turn);
                 if (source.view) local.bind_prompt_source(source.view, source.table, source.offset);
                 for (std::size_t i = worker; i < deferred.size(); i += workers) {

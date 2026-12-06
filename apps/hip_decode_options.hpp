@@ -51,6 +51,7 @@
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <cerrno>
 #include <charconv>
@@ -181,7 +182,7 @@ struct MtpCliOptions {
     std::vector<std::uint32_t> window_rows_set;
     double spec_min_p=-1.0;
     std::optional<double> confidence_cut;
-    spec::MtpConfidenceDepth depth_policy;  // confidence-cut draft depth (opt-in)
+    spec::MtpConfidenceDepth confidence_depth;
     spec::MtpDecodePolicy decode_policy, shared_decode_policy;
     std::uint64_t window_arena_bytes=0,window_capture_bytes=0,window_checkpoint_bytes=0,window_total_bytes=0,window_history_intervals=0;
     double max_hidden_error=0.0,max_logit_error=0.0;
@@ -287,12 +288,15 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     draft.context_capacity = context;
     draft.full = false;
 }
-// The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
-// greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
-// it off in auto under the survival controller (the extension works with the D-022 controller only).
+inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
+    return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
+        m.sampler_options.acceptance == SampledAcceptance::rejection);
+}
+// Automatic lookup remains greedy. Sampled lookup is an explicit choice on a prefix-window route.
 inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
-    return m.draft_chain && m.window_rows && m.window_prefix && !m.sample_options && !m.metadata_only &&
-        m.cohort.empty() && m.golden_dump.empty();
+    return m.draft_chain && m.window_rows && m.window_prefix &&
+        (!m.sample_options || (m.ngram_draft && mtp_history_sampling_admissible(m))) &&
+        !m.metadata_only && m.cohort.empty() && m.golden_dump.empty();
 }
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
@@ -521,6 +525,7 @@ struct Options {
     bool virtual_q8_gdn_output = false;
     std::uint64_t ple_max_rows_per_io = 4;
     std::uint64_t ple_max_inflight_ios = 4;
+    unsigned ple_paged_inflight_ios = 0; // zero keeps the paged reader pool's automatic limit
     std::string reference_path;
     double max_logit_abs_error = 1e-3;
     std::uint64_t generate_tokens = 0;
@@ -957,8 +962,14 @@ inline void validate_serving_prefix_cache_limits(const Options& options) {
 // (route_owned_beyond_mtp stays false). Every other --mtp* option of the parser (golden dump, metadata only,
 // sampling, n-gram modes, copy-wide rows, calibration rows, cohorts, draft profile/exact, bundle, prefill gate,
 // adaptive/k/spec) owns a route of its own.
-inline bool mtp_window_organization_option(std::string_view argument) {
+inline bool mtp_native_history_option(std::string_view argument,const char* acceptance) noexcept {
     if (argument=="--mtp-ngram-draft=first") return true;
+    if (!acceptance || std::string_view(acceptance)!="rejection") return false;
+    return argument=="--mtp-ngram-draft" || argument=="--mtp-ngram-draft=on" ||
+        argument=="--mtp-ngram-draft=ctx" || argument=="--mtp-ngram-draft=copy";
+}
+inline bool mtp_window_organization_option(std::string_view argument) {
+    if (mtp_native_history_option(argument,envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT"))) return true;
     const auto key = argument.substr(0, argument.find('='));
     for (const std::string_view option : {
         // 3. MTP sidecar, provenance and budgets.
@@ -2029,7 +2040,10 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) ||
         (!resolved && o.mtp_native_bundle && !o.known_prefix_window); // the automatic prompt route tiles it
     if(!m.enabled){if(m.supplied)throw std::invalid_argument("MTP parameters require --mtp");return;}
-    (void)spec::configured_mtp_depth_policy();
+    // A fixed depth refuses the draft readback diagnostics here (CLI and HTTP startup) for every run whose
+    // cycles can be greedy; a sampled CLI run keeps the adaptive chain, so its diagnostics stay admitted.
+    if(o.http_serve || !mtp_sampling(o.mtp)) spec::validate_configured_mtp_depth_policy();
+    else (void)spec::configured_mtp_depth_policy();
     (void)spec::mtp_resident_window_enabled();
     (void)spec::mtp_window_graph_enabled();
     if(o.execution.mode!=DecodeExecutionMode::eager || o.execution.integer_head!=DecodeIntegerHead::none ||
@@ -2087,12 +2101,14 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
     if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
-    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || m.sample_options || m.metadata_only || !m.cohort.empty()))
-        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy selection and one request");
+    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
+       m.metadata_only || !m.cohort.empty()))
+        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
     if((m.ngram_lookup_first || m.confidence_cut) &&
-       (!m.draft_chain || !m.window_prefix || m.metadata_only || m.sample_options || !m.golden_dump.empty() ||
+       (!m.draft_chain || !m.window_prefix || m.metadata_only || !mtp_history_sampling_admissible(m) ||
+        (m.confidence_cut && m.sample_options) || !m.golden_dump.empty() ||
         o.session_mtp_fixed || o.baseline || o.rotary.mode()!=RotaryMode::native))
-        throw std::invalid_argument("MTP lookup-first and confidence depth require native greedy MTP prefix windows");
+        throw std::invalid_argument("MTP lookup-first requires native MTP prefix windows; confidence depth also requires greedy selection");
     if(m.confidence_cut && m.spec_min_p>=0.0)
         throw std::invalid_argument("--mtp-confidence-cut and --mtp-spec-min-p are mutually exclusive");
     if(!m.copy_wide_rows.empty()) {
@@ -2636,12 +2652,13 @@ inline Options parse_options(
         std::size_t prompt_tokens=0, leading_tokens=0;
         std::string prompt_ids_path;
         std::uint64_t generate=0;
+        const auto* acceptance=envcfg::lookup_unrecorded("STRIX_MTP_SAMPLED_ACCEPT");
         for (int i=0;i<argc;++i) {
             const std::string arg=argv[i];
             const auto eq=arg.find('=');
             const auto flag=std::string_view(arg).substr(0,eq);
             const bool sample_flag=serve::SamplingCli::matches(flag) || flag=="--mtp-sample-speculation";
-            const bool draft_policy_flag=arg=="--mtp-ngram-draft=first" || arg.starts_with("--mtp-confidence-cut=");
+            const bool draft_policy_flag=mtp_native_history_option(arg,acceptance) || arg.starts_with("--mtp-confidence-cut=");
             if (strix::session::speculation_opt_out_argument(arg)) {no_mtp=true;continue;}
             if (i >= 2 && (flag == "--pair-form")) {
                 expanded.push_back(arg);
@@ -4547,7 +4564,7 @@ inline Options parse_options(
     } else {
         options.product_profile = resolve_request_product_profile(options, options.tokens.size());
     }
-    options.mtp.depth_policy=spec::MtpConfidenceDepth::resolve(
+    options.mtp.confidence_depth=spec::MtpConfidenceDepth::resolve(
         options.product_profile_requested.value_or(profile::Name::standard),options.mtp.confidence_cut);
     // KV precision: native BF16 in every tier (no FP8 here, so turbo keeps BF16 with a note); only --kv changes it.
     options.kv = strix::session::kv_precision::resolve(options.product_profile.profile, options.kv_request,

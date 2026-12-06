@@ -5,6 +5,7 @@
 #include "strix/ple_table.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/ple_paged.hpp"
+#include "strix/recurrent_state_policy.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -124,6 +125,7 @@ inline void validate_http_serving_memory(const Options& o,const PrefillMemory& m
     }
 }
 struct EffectiveConfig {
+    RecurrentStateType recurrent_state = RecurrentStateType::f32;
     Options options;
     unsigned prefill_option_mask = 0U;
     OptimizationProfileResolution organization;
@@ -192,7 +194,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch,
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_QPF2K_CALL_COSTS", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch, kRecurrentStateEnv,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -1003,21 +1005,47 @@ inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::ui
         std::max(UINT64_C(8192), prefill_checked_add(needed, 511U) / 512U * 512U));
 }
 
+struct PagedPleAdmission {
+    bool enabled;
+    bool resident_reclaim;
+    unsigned inflight_ios;
+};
+
+inline PagedPleAdmission resolve_paged_ple(const RequestedOptions& request) {
+    const auto paged = request.environment.find(ple_paged_switch);
+    const bool explicit_paging = paged != request.environment.end() && ple_paged_from(paged->second.c_str());
+    const bool reclaim_required = env_is(request.environment, "STRIX_PLE_RECLAIMABLE", "1");
+    const bool resident_reclaim = request.options.http_serve && reclaim_required;
+    if (resident_reclaim && paged != request.environment.end() && !explicit_paging)
+        throw std::invalid_argument("resident STRIX_PLE_RECLAIMABLE=1 requires STRIX_PLE_PAGED");
+    const bool enabled = explicit_paging || resident_reclaim;
+    if (enabled && (request.options.execution.mode != DecodeExecutionMode::eager ||
+        request.options.planned_ple_io || request.options.rotary.mode() == RotaryMode::yarn ||
+        (reclaim_required && !resident_reclaim)))
+        throw std::invalid_argument("paged PLE requires native eager execution without planned I/O or CLI rolling reclaim");
+    if (enabled && request.options.supplied_options.contains("--ple-max-inflight-ios")) {
+        const auto limit = request.options.ple_max_inflight_ios;
+        if (!limit || limit > ple_paged_max_readers)
+            throw std::invalid_argument("paged --ple-max-inflight-ios must be between 1 and 64");
+        return {enabled,resident_reclaim,static_cast<unsigned>(limit)};
+    }
+    return {enabled,resident_reclaim,0U};
+}
+
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view verified_content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
-    const auto paged = request.environment.find(ple_paged_switch);
-    const bool page_ple = paged != request.environment.end() && ple_paged_from(paged->second.c_str());
-    if (page_ple && (request.options.execution.mode != DecodeExecutionMode::eager ||
-        request.options.planned_ple_io || request.options.rotary.mode() == RotaryMode::yarn ||
-        env_is(request.environment, "STRIX_PLE_RECLAIMABLE", "1")))
-        throw std::invalid_argument("STRIX_PLE_PAGED requires native eager PLE without planned I/O or explicit reclaim");
+    const auto paging = resolve_paged_ple(request);
+    const bool page_ple = paging.enabled;
     if (request.options.rotary.mode() == RotaryMode::yarn && !request.options.baseline &&
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request, model.hidden_size);
     result.options.ple_paged = page_ple;
-    if (paged != request.environment.end()) result.sources[ple_paged_switch] = OptionSource::explicit_value;
+    if (paging.resident_reclaim) result.environment[ple_paged_switch] = "1";
+    if (request.environment.contains(ple_paged_switch) || paging.resident_reclaim)
+        result.sources[ple_paged_switch] = OptionSource::explicit_value;
+    result.options.ple_paged_inflight_ios = paging.inflight_ios;
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     const auto exact_environment = [&](const char* name) -> const char* {
         const auto it = request.environment.find(name);
@@ -1794,7 +1822,7 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             // STRIX_SERVE_PREFILL_ORG=0 (or the earlier rule, STRIX_SERVE_ROUTE=0) keeps the startup items only;
             // each item keeps its own "0" switch, and GSQ owners filter injected values in their readers.
             if (shared_route && !env_is(requested,"STRIX_SERVE_PREFILL_ORG","0")) {
-                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server);
+                const auto policy = qpf2k::admitted_organization(qpf2k::PrefillOwner::resident_server,o.http_serve && env_is(requested,"STRIX_PLE_RECLAIMABLE","1"));
                 const unsigned taken = apply_prefill_organization(result,requested,policy,policy.items);
                 unsigned count = 0U;
                 for (unsigned bits = taken; bits; bits &= bits - 1U) ++count;
@@ -2288,6 +2316,8 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     // options and model writers; no candidate reaches process switch readers yet.
     auto proposed = request;
     admit_product_profile(proposed.options);
+    require_recurrent_state_tier(model.recurrent_state,proposed.options.product_profile.profile,
+        proposed.options.baseline || env_is(proposed.environment,"STRIX_BASELINE","1"));
     if (const auto* prune = proposed.options.product_profile.find("moe_route_prune");
         prune && prune->status == qwen::profile::Status::pending)
         proposed.environment.erase(std::string(prune->lever->env));
@@ -2303,6 +2333,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         return r;
     };
     auto result=resolve_prefill_effective_config(proposed,model,info,manifest,content,capabilities,charged_memory);
+    result.recurrent_state=model.recurrent_state;
     resolve_serve_prefill(result,model,content,capabilities,memory,proposed.environment,info,manifest);
     resolve_session_defaults(result.options,model,request.environment,memory.available);
     resolve_prefix_defaults(result.options,model,request.environment,memory.available);
@@ -2699,9 +2730,11 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     else out << "{\"rotary\":" << o.rotary.json() << ',';
     out << "\"weight_plans\":" << serve::Json(strix::weight::family_plan_notice(config.weight_plans)).dump() << ',';
     out << "\"profile\":" << o.product_profile.json() << ',';
+    out << "\"gdn_recurrent_state\":\"" << recurrent_state_type_name(config.recurrent_state) << "\",";
+    out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";
-    if (o.mtp.depth_policy.enabled())
+    if (o.mtp.confidence_depth.enabled())
         out << "\"mtp_confidence_cut\":" << *o.mtp.confidence_cut << ",\"mtp_confidence_max_candidates\":"
             << spec::MtpConfidenceDepth::max_candidates << ',';
     if (o.mtp.copy_wide_auto || !o.mtp.copy_wide_rows.empty() || !o.mtp.copy_wide_reason.empty()) {

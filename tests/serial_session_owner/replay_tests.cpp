@@ -4,6 +4,7 @@
 #ifndef SERIAL_ENTRY
 #include "strix/serve/serial_session_owner.hpp"
 #include "strix/serve/session_api.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
 #endif
 #include <atomic>
 #include <algorithm>
@@ -32,6 +33,7 @@ struct MtpServeRequest {
  std::vector<std::uint32_t> message_starts;
  std::uint32_t max_tokens=0;
  std::optional<bool> ngram_draft;
+ std::optional<MtpFrameDraftConfig> frame_draft;
  std::function<bool(std::span<const std::uint32_t>)> on_tokens;
  std::function<void(serve::GenerationProgress)> on_progress;
 };

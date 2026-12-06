@@ -576,7 +576,7 @@ bool window_routed_union_types(const KnownWindowGeometry& g, const ModelManifest
         static const bool gsq_window_experts=strix::envcfg::flag("STRIX_GSQ_WINDOW_EXPERTS", true);
         const bool q20=profile.a8 && moe_q4k_a8::q20_a8_enabled() && gsq_window_experts;
         // The block-GEMV and wave traits each admit their own device-tested kind set.
-        const bool wave_kind=down ? (type==13U || type==7U || type==8U) :
+        const bool wave_kind=down ? (type==13U || type==14U || type==7U || type==8U) :
             ((type==12U || type==13U || type==8U) && (!gate_type || type==gate_type));
         const bool admitted=profile.exact ? (exact_grouped_moe ? routed_exact_grouped_kind(type) : wave_kind) :
             bool(strix::weight::hip::gsq_window_expert(down,type,gate_type,{profile.q80,profile.q5k,q20}));

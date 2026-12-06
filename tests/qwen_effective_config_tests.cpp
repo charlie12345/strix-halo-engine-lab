@@ -2056,6 +2056,11 @@ void yarn_lever_admission_tests(const gguf::FileInfo& info, const ModelManifest&
             yarn_mtp_environment_refusal(mtp, Environment{}).empty(), "YaRN device handoff is inert off MTP and admitted off");
         expect(yarn_mtp_environment_refusal(mtp, on).find("STRIX_MTP_DEVICE_HANDOFF=1") != std::string::npos,
             "YaRN MTP refuses the unaudited device handoff by name");
+        const Environment fixed{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}},
+            fixed_off{{"STRIX_MTP_DEPTH_POLICY", "fixed:3"}, {"STRIX_MTP_DEVICE_HANDOFF", "0"}};
+        expect(!yarn_mtp_environment_refusal(mtp, fixed).empty() && yarn_mtp_environment_refusal(mtp, fixed_off).empty() &&
+            yarn_mtp_environment_refusal(plain, fixed).empty(),
+            "YaRN MTP refuses the handoff a fixed depth policy turns on by default, and admits it set to 0");
     }
     {
         // STRIX_QPF2K_T16K=1 on plain YaRN prefill: T16384 first with the native fallback to T8192, budgets taken from the plan.
@@ -4443,7 +4448,24 @@ int main(int argc, char** arguments) {
         paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
         bool rejected = false;
         try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
-        expect(rejected, "explicit paged and reclaim routes are mutually exclusive");
+        expect(rejected, "the CLI rolling reclaimer and paged route are mutually exclusive");
+        paged.options.http_serve = true;
+        paged.environment.erase(ple_paged_switch);
+        auto resident = resolve_paged_ple(paged);
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == 0U,
+            "explicit resident reclamation admits paging with the incumbent automatic reader limit");
+        paged.options.supplied_options.emplace("--ple-max-inflight-ios");
+        paged.options.ple_max_inflight_ios = 12U;
+        resident = resolve_paged_ple(paged);
+        expect(resident.inflight_ios == 12U, "resident paging uses the requested cap");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "auto";
+        resident = resolve_paged_ple(paged);
+        expect(!resident.enabled && !resident.resident_reclaim, "automatic resident reclaim keeps resident backing");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        paged.environment[ple_paged_switch] = "0";
+        rejected = false;
+        try { (void)resolve_paged_ple(paged); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "required resident reclaim refuses explicit paging off");
     }
     {
         namespace p = strix::profile;

@@ -122,10 +122,11 @@ public:
     MtpBridgeEngine(const MtpServeRunner& run, std::uint64_t context_tokens,
         HttpConstraintRequests& constraints, bool enabled, bool thinking_enabled, bool selection_mtp_available,
         serve::BackendProbeSlot* probe = nullptr, strix::qwen::profile::Resolution profile = {},
-        bool samples = false, TokenSamplerOptions sampler_options = {})
+        bool samples = false, TokenSamplerOptions sampler_options = {},
+        std::optional<MtpFrameDraftConfig> frame_draft = {})
         : run_(run), context_(context_tokens), constraints_(constraints), constraints_enabled_(enabled),
           thinking_enabled_(thinking_enabled), selection_mtp_available_(selection_mtp_available), probe_(probe),
-          profile_(std::move(profile)), samples_(samples), sampler_options_(sampler_options) {}
+          profile_(std::move(profile)), samples_(samples), sampler_options_(sampler_options), frame_draft_(frame_draft) {}
     serve::GenerationStats generate(serve::GenerationJob& job) override {
         if (failed_.load()) throw std::runtime_error("the engine failed during an earlier request; restart the server");
         if (job.prompt.empty() || job.prompt.size() >= context_) throw std::invalid_argument("prompt is empty or fills the context");
@@ -143,6 +144,8 @@ public:
         request.max_tokens = job.max_tokens;
         request.stop_tokens = job.stop_tokens;
         request.ngram_draft = job.ngram_draft;
+        if(job.tool_draft.value_or(request.sampler && mtp_sampled_tool_draft_default()))
+            request.frame_draft=frame_draft_;
         request.on_tokens = job.on_tokens;
         request.on_progress = job.on_progress;
         MtpServeResult result;
@@ -219,6 +222,7 @@ private:
     strix::qwen::profile::Resolution profile_;
     bool samples_;
     TokenSamplerOptions sampler_options_;
+    std::optional<MtpFrameDraftConfig> frame_draft_;
 };
 
 inline std::atomic<bool>& http_serve_stop_requested() {
@@ -469,7 +473,7 @@ inline MtpDecodeServe make_http_serve(const Options& options, std::string engine
         }
         MtpBridgeEngine bridge(run, options.context_tokens, constraints, config.engine_constraints, config.engine_thinking_budget,
             selection_mtp_available, probing ? &probe : nullptr, options.product_profile,
-            options.http_sampling_policy == "sample", options.mtp.sampler_options);
+            options.http_sampling_policy == "sample", options.mtp.sampler_options, mtp_tool_frame_config(*tokenizer));
         ImagePromptEngine engine(bridge, {});
         // --vision: image_url content parts (shared media bridge on the Qwen adapter), one image request at a time.
 #if defined(STRIX_QWEN_VISION_SERVE)

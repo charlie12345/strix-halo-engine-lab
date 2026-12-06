@@ -1,5 +1,6 @@
 #pragma once
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <string>
 #include <utility>
 #include <optional>
@@ -136,8 +137,8 @@ public:
     // head step below its threshold.
     [[nodiscard]] bool propose_chain_begin(const QualifiedMtpDraftPlan&,const ActivatedMtpDraftPlan&,
         const SerialSessionContext&,const DraftProposalStateContext&,std::uint32_t depth,float min_probability=0.0F,
-        const std::function<bool(std::span<const float>)>& keep_drafting={},spec::MtpDepthPolicy={},
-        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence={});
+        const std::function<bool(std::span<const float>)>& keep_drafting={},
+        std::span<const std::uint32_t> lookup_prefix={},spec::MtpConfidenceDepth confidence_depth={},spec::MtpDepthPolicy={});
     [[nodiscard]] bool propose_chain_launch_step();
     [[nodiscard]] bool propose_chain_after_step();
     [[nodiscard]] std::vector<std::uint32_t> propose_chain_finish();

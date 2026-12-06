@@ -1,6 +1,7 @@
 #include "strix/hip_hc_wide_rows_tests.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "strix/spec/mtp/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_stage_gate.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_runtime_launchers.hpp"
 
@@ -264,7 +265,9 @@ __global__ void inject_kernel(
     StreamStorage* output,
     std::uint32_t hidden_size,
     std::uint32_t hc_count,
-    std::uint32_t rows) {
+    std::uint32_t rows,
+    const std::uint32_t* halt) { // stage gate (MtpNativeContext::halt), nullptr = ungated
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint64_t>(blockIdx.x) *
             blockDim.x +
@@ -324,9 +327,11 @@ __global__ void inject_pitched_rows_kernel(const Storage* hyper_input, std::uint
 // Multi-session draft batch: row blockIdx.y is one session's one-row inject (same element function).
 struct MtpInjectRows {
     const std::uint16_t* hyper[8]; const std::uint16_t* hidden[8]; const float* weights[8]; std::uint16_t* output[8];
+    const std::uint32_t* halt[8]; // per-row stage gate
 };
 __global__ void mtp_inject_rows_kernel(MtpInjectRows rows, std::uint32_t hidden_size, std::uint32_t hc_count) {
     const auto r = blockIdx.y;
+    if (mtp_stage_halted(rows.halt[r])) return;
     const auto index = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const auto expanded_width = static_cast<std::uint64_t>(hidden_size) * hc_count;
     if (index >= expanded_width) return;
@@ -335,9 +340,10 @@ __global__ void mtp_inject_rows_kernel(MtpInjectRows rows, std::uint32_t hidden_
     inject_element(&rows.hyper[r][index], &rows.hidden[r][feature], rows.weights[r][stream], &rows.output[r][index]);
 }
 // Multi-session draft batch: the publish_next_state copy (wide_next -> wide_current) of every row, 16 bytes per lane.
-struct MtpCopyRows { const uint4* source[8]; uint4* destination[8]; };
+struct MtpCopyRows { const uint4* source[8]; uint4* destination[8]; const std::uint32_t* halt[8]; };
 __global__ void mtp_copy_rows_kernel(MtpCopyRows rows, std::uint64_t vectors) {
     const auto r = blockIdx.y;
+    if (mtp_stage_halted(rows.halt[r])) return;
     for (std::uint64_t i = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < vectors;
          i += static_cast<std::uint64_t>(gridDim.x) * blockDim.x)
         rows.destination[r][i] = rows.source[r][i];
@@ -348,7 +354,9 @@ __global__ void moe_combine_kernel(
     const Storage* shared,
     const Storage* routed,
     Storage* output,
-    std::uint64_t elements) {
+    std::uint64_t elements,
+    const std::uint32_t* halt) { // stage gate (MtpNativeContext::halt), nullptr = ungated
+    if (mtp_stage_halted(halt)) return;
     const auto index =
         static_cast<std::uint64_t>(blockIdx.x) *
             blockDim.x +
@@ -607,7 +615,8 @@ void launch_inject_typed(
                     output.address),
                 config.hidden_size,
                 config.hc_count,
-                context.logical_rows);
+                context.logical_rows,
+                nullptr);
         });
 }
 
@@ -817,7 +826,8 @@ void launch_moe_combine_typed(
                     routed.address),
                 reinterpret_cast<Storage*>(
                     output.address),
-                elements);
+                elements,
+                nullptr);
         });
 }
 
@@ -1287,7 +1297,7 @@ void launch_hip_mtp_moe_combine(const MtpNativeContext& c,void* stream) {
         reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden1).address),
         reinterpret_cast<const std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden2).address),
         reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::hidden0).address),
-        c.model->hidden_size);
+        c.model->hidden_size,c.halt);
     check_hip(hipGetLastError(),"MTP native MoE combine launch");
 }
 
@@ -1318,7 +1328,7 @@ void launch_hip_mtp_inject(const MtpNativeContext& c,MtpInjectRole role,void* st
         reinterpret_cast<const std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::hidden1:HipMtpBuffer::hidden0).address),
         reinterpret_cast<const float*>(c.resources->view(HipMtpBuffer::injection).address),
         reinterpret_cast<std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::wide_work:HipMtpBuffer::wide_next).address),
-        static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->hc_count),1U);
+        static_cast<std::uint32_t>(c.model->hidden_size),static_cast<std::uint32_t>(c.model->hc_count),1U,c.halt);
     check_hip(hipGetLastError(),"MTP native injection launch");
 }
 void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpInjectRole role,void* stream) {
@@ -1335,6 +1345,7 @@ void launch_hip_mtp_inject_rows(std::span<const MtpNativeContext> contexts,MtpIn
         rows.hidden[t]=reinterpret_cast<const std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::hidden1:HipMtpBuffer::hidden0).address);
         rows.weights[t]=reinterpret_cast<const float*>(c.resources->view(HipMtpBuffer::injection).address);
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(attn?HipMtpBuffer::wide_work:HipMtpBuffer::wide_next).address);
+        rows.halt[t]=c.halt;
     }
     check_hip(hipGetLastError(),"MTP injection batch pending HIP error");
     const auto wide=mtp_native::product(h,hc);
@@ -1353,6 +1364,7 @@ void launch_hip_mtp_publish_next_rows(std::span<const MtpNativeContext> contexts
             throw std::invalid_argument("MTP state publish batch views are invalid");
         bytes=source.bytes;
         rows.source[t]=reinterpret_cast<const uint4*>(source.address);rows.destination[t]=reinterpret_cast<uint4*>(destination.address);
+        rows.halt[t]=contexts[t].halt;
     }
     const auto vectors=bytes/16U;
     hipLaunchKernelGGL(mtp_copy_rows_kernel,dim3(static_cast<unsigned>(std::min<std::uint64_t>((vectors+255U)/256U,64U)),

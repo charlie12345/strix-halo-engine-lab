@@ -310,21 +310,23 @@ void prime_fusion_cases(){
         (mode && std::string(mode)=="1"?"1":"4")+")",all);
 }
 
-// HC mix: draft split-K/lane-chain mix with and without injection.
-void hyper_cases(){
+// HC mix: draft split-K/lane-chain mix with and without injection, for every core HC geometry (hidden x 4 x rank):
+// the pinned flash-next trait (2560 x 4 x 320) and the Qwen4 trait (2048 x 4 x 256).
+template<std::uint32_t Hd,std::uint32_t R> void hyper_cases(){
     Stream st;std::mt19937 g(13);
-    constexpr std::uint32_t W=H*HC,R=320;
+    constexpr std::uint32_t W=Hd*HC;
+    const strix::HipMtpHyperGeometry geometry{Hd,HC,R};
     Device<std::uint8_t> down(static_cast<std::size_t>(R)*W/32*34),inject(static_cast<std::size_t>(HC)*W/32*34),up(static_cast<std::size_t>(W)*R/32*34);
     q8_random(down,50,-8,st.s);q8_random(inject,51,-12,st.s);q8_random(up,52,-8,st.s);
     Device<float> norm(W),inject_f32(HC*W);norm.write(random_f32(W,g,1,0.2F));
     strix::launch_hip_mtp_dequantize_q8(inject.p,HC*W,inject_f32.p,st.s);check(hipStreamSynchronize(st.s));
-    struct Row {Device<std::uint16_t> input{W},out{H},ref{H};Device<float> ws{W+R},inj{HC},inj_ref{HC};};
+    struct Row {Device<std::uint16_t> input{W},out{Hd},ref{Hd};Device<float> ws{W+R},inj{HC},inj_ref{HC};};
     constexpr std::uint32_t N=strix::hip_mtp_draft_batch_rows;
     std::vector<std::unique_ptr<Row>> rows;
     for(std::uint32_t t=0;t<N;++t){rows.push_back(std::make_unique<Row>());rows.back()->input.write(random_bf16(W,g,3));}
     bool all=true;
     for(const bool with_inject:{true,false}){
-        for(auto& r:rows) strix::enqueue_hip_mtp_hyper_mix_q8(r->input.p,norm.p,down.p,with_inject?static_cast<const void*>(inject_f32.p):nullptr,up.p,
+        for(auto& r:rows) strix::enqueue_hip_mtp_hyper_mix_q8(geometry,r->input.p,norm.p,down.p,with_inject?static_cast<const void*>(inject_f32.p):nullptr,up.p,
             r->ws.p,with_inject?r->inj_ref.p:nullptr,r->ref.p,1e-6F,true,st.s);
         check(hipStreamSynchronize(st.s));
         // The F32 workspace (normalised streams and low-rank activations) is compared too, not only the BF16 output.
@@ -333,7 +335,7 @@ void hyper_cases(){
             const auto perm=order(N,g);strix::HipMtpHyperDraftRows v{};
             for(std::uint32_t r=0;r<count;++r){auto& row=*rows[perm[r]];row.out.poison();row.inj.poison();row.ws.poison();
                 v.input[r]=row.input.p;v.output[r]=row.out.p;v.workspace[r]=row.ws.p;v.injection[r]=with_inject?row.inj.p:nullptr;}
-            strix::enqueue_hip_mtp_hyper_mix_q8_rows(v,count,norm.p,down.p,with_inject?inject_f32.p:nullptr,up.p,1e-6F,st.s);
+            strix::enqueue_hip_mtp_hyper_mix_q8_rows(geometry,v,count,norm.p,down.p,with_inject?inject_f32.p:nullptr,up.p,1e-6F,st.s);
             check(hipStreamSynchronize(st.s));
             for(std::uint32_t r=0;r<count;++r){auto& row=*rows[perm[r]];
                 where="hc inject="+std::to_string(with_inject)+" count="+std::to_string(count)+" row="+std::to_string(r)+" (out,ws,inj)";
@@ -341,7 +343,8 @@ void hyper_cases(){
                     (!with_inject || same(row.inj.read(),row.inj_ref.read()));}
         }
     }
-    ok("batched draft HC mix == one-token draft HC mix per row (output, injection, F32 workspace; with/without injection, 1..8 rows, permuted)",all);
+    ok("batched draft HC mix == one-token draft HC mix per row (hidden "+std::to_string(Hd)+", rank "+std::to_string(R)+
+        "; output, injection, F32 workspace; with/without injection, 1..8 rows, permuted)",all);
 }
 
 // Draft head: Q4 subset heads with one base set and different context rows (shared prefix + own tails), every
@@ -433,7 +436,7 @@ void head_cases(bool runner_up){
 } // namespace
 int main(){
     try{
-        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases();head_cases(false);head_cases(true);
+        gemv_cases(false);gemv_cases(true);bf16_linear_cases();moe_cases();fusion_cases();prime_fusion_cases();hyper_cases<2560U,320U>();hyper_cases<2048U,256U>();head_cases(false);head_cases(true);
     }catch(const std::exception& e){std::printf("FAIL exception: %s\n",e.what());return 1;}
     std::printf("%s (%d failures)\n",failures?"FAILED":"ALL PASS",failures);
     return failures?1:0;

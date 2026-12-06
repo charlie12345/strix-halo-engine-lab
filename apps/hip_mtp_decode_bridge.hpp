@@ -13,6 +13,7 @@
 #include "strix/qwen_prefill_balance.hpp"
 #include "strix/dist/communicator.hpp"
 #include "qwen_tiled_prompt_plan.hpp"
+#include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/engine.hpp"
 #include "strix/serve/prefix_join.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -89,6 +90,26 @@ namespace strix::decode_cli {
 // Each request starts from a fresh target state (restored from the prefix state cache when a
 // cached block boundary matches) and decodes greedily with MTP verification.
 using MtpConstraintRow = serve::ConstraintRowSelection;
+// Strict tool-call frame proposals for a sampled request: off unless STRIX_BATCH_TOOL_DRAFT is set (and not 0); greedy
+// requests default on (the cohort's tool_draft_default). One default (true) for the switch, so the census sees one.
+inline bool mtp_sampled_tool_draft_default() {
+    return strix::envcfg::text("STRIX_BATCH_TOOL_DRAFT") && strix::envcfg::flag("STRIX_BATCH_TOOL_DRAFT",true);
+}
+inline std::optional<MtpFrameDraftConfig> mtp_tool_frame_config(std::uint32_t open,std::uint32_t close) {
+    if(open==UINT32_MAX || close==UINT32_MAX || open==close) return std::nullopt;
+    MtpFrameDraftConfig frame;
+    frame.open=open;
+    frame.close=close;
+    if(const char* v=envcfg::text("STRIX_TOOL_DRAFT_SINGLE_PRIOR")) {
+        const double p=std::atof(v);
+        if(p>0.0 && p<1.0) frame.single_prior=p;
+    }
+    frame.prefix_gate=parse_frame_draft_prefix_gate(envcfg::text("STRIX_TOOL_DRAFT_PREFIX_GATE"));
+    return frame;
+}
+inline std::optional<MtpFrameDraftConfig> mtp_tool_frame_config(const serve::BpeTokenizer& tokenizer) {
+    return mtp_tool_frame_config(tokenizer.find("<tool_call>"),tokenizer.find("</tool_call>"));
+}
 struct MtpServeRequest {
     std::function<void()> on_admitted;
     serve::BackendProbeSlot* backend_probe = nullptr;
@@ -104,6 +125,7 @@ struct MtpServeRequest {
     std::span<const std::uint32_t> stop_tokens;
     // Context n-gram draft extension for this request: forced on/off, or unset = the engine's default.
     std::optional<bool> ngram_draft;
+    std::optional<MtpFrameDraftConfig> frame_draft;
     // Newly verified tokens after each cycle (the first call carries the prompt's own prediction);
     // false stops the request.
     std::function<bool(std::span<const std::uint32_t>)> on_tokens;
@@ -1363,7 +1385,7 @@ struct MtpBatchRequest {
     std::uint64_t max_tokens = 0;
     std::vector<std::uint32_t> stop_tokens;
     std::shared_ptr<TokenSampler> sampler; // null: first-max selection
-    // Request field "ngram_draft": true/false forces this request's context draft source on/off (greedy only);
+    // Request field "ngram_draft": true/false forces this request's context draft source on/off (sampled requests require rejection acceptance);
     // absent: the engine's --mtp-ngram-draft mode as on the single route (mtp_batch_lookup; STRIX_BATCH_NGRAM overrides).
     std::optional<bool> ngram_draft;
     std::uint32_t draft_depth_max = 0; // request field "draft_depth_max": predictor drafts per cycle at most (0: engine)
@@ -2679,7 +2701,7 @@ private:
             if (s.window) s.greedy->use_window_verifier(s.window);
             if (m.draft_chain) {
                 s.greedy->set_draft_min_probability(mtp_draft_min_probability(m));
-                if (!s.request.constraint) s.greedy->set_draft_depth_policy(m.depth_policy);
+                if (!s.request.constraint) s.greedy->set_draft_confidence_depth(m.confidence_depth);
                 s.greedy->set_depth_grouping(!s.request.sampler && m.shared_decode_policy.group_by_depth);
             }
             s.wide_ok = !wide_rows.empty() && enable_wide && !s.request.constraint && !s.request.sampler && s.window &&
@@ -2689,18 +2711,11 @@ private:
             bind_mtp_history_copy(options_, *s.greedy, s.request.prompt,
                 !s.request.constraint && !s.request.sampler && s.request.ngram_draft.value_or(true));
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
-            if (!s.request.constraint && (s.request.tool_draft ? *s.request.tool_draft : tool_draft_default) && frame_tokens[0] != frame_tokens[1] &&
-                !s.request.sampler && s.window && !s.window->survival_controller() && m.draft_chain) {
-                MtpFrameDraftConfig frame;
-                frame.open = frame_tokens[0];
-                frame.close = frame_tokens[1];
-                if (const char* v = ::strix::levers::raw("STRIX_TOOL_DRAFT_SINGLE_PRIOR")) {
-                    const double p = std::atof(v);
-                    if (p > 0.0 && p < 1.0) frame.single_prior = p;
-                }
-                // Committed-prefix gate (default 16 tokens; STRIX_TOOL_DRAFT_PREFIX_GATE=0 turns it off, invalid values keep 16).
-                frame.prefix_gate = parse_frame_draft_prefix_gate(::strix::levers::raw("STRIX_TOOL_DRAFT_PREFIX_GATE"));
-                s.greedy->enable_frame_draft(s.request.prompt, frame);
+            if (!s.request.constraint && (s.request.tool_draft.value_or(s.request.sampler
+                    ? mtp_sampled_tool_draft_default() : tool_draft_default)) &&
+                frame_tokens[0] != frame_tokens[1] && (!s.request.sampler || !s.request.sampler->coupled()) && s.window && !s.window->survival_controller() && m.draft_chain) {
+                if(const auto frame=mtp_tool_frame_config(frame_tokens[0],frame_tokens[1]))
+                    s.greedy->enable_frame_draft(s.request.prompt,*frame);
             }
         }
     }
@@ -3193,7 +3208,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         const auto ngram_wanted=[&](bool forced){
             return forced || (mtp_ngram_draft_admissible(m) && window && !window->survival_controller());
         };
-        if((m.ngram_lookup_first || m.depth_policy.enabled()) &&
+        if((m.ngram_lookup_first || m.confidence_depth.enabled()) &&
            (hip_mtp_survival_controller() || hip_mtp_full_chain_diagnostic()))
             throw std::invalid_argument("MTP lookup-first and confidence depth exclude survival and full-chain diagnostics");
         const auto ngram_config=[]{
@@ -3405,11 +3420,17 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         if(q.constraint)q.constraint->set_execution(route.mtp?"mtp-host":"serial-host",route.fallback?route.fallback:"");
                         if((!q.constraint || route.mtp) && window)greedy.use_window_verifier(window);
                         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
-                        if(!q.constraint)greedy.set_draft_depth_policy(m.depth_policy);
+                        if(!q.constraint)greedy.set_draft_confidence_depth(m.confidence_depth);
                         // n-gram extension per request (D-055): the request's "ngram_draft" (true = on where admissible,
                         // false = off), else the engine's mode.
-                        if(!q.constraint && !q.sampler && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
-                            enable_ngram(greedy,q.prompt);
+                        if(!q.constraint && window && !window->survival_controller() && m.draft_chain) {
+                            if(!q.sampler ? (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) :
+                                    !m.ngram_off && ngram_wanted(m.ngram_draft)) :
+                                    !q.sampler->coupled() && q.ngram_draft.value_or(m.ngram_draft))
+                                enable_ngram(greedy,q.prompt);
+                            if(q.frame_draft && (!q.sampler || !q.sampler->coupled()))
+                                greedy.enable_frame_draft(q.prompt,*q.frame_draft);
+                        }
                         bind_mtp_history_copy(options,greedy,q.prompt,
                             !q.constraint && !q.sampler && q.ngram_draft.value_or(true));
                         const auto is_stop=[&](std::uint32_t t){return std::find(q.stop_tokens.begin(),q.stop_tokens.end(),t)!=q.stop_tokens.end();};
@@ -3577,7 +3598,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                     }
                     runner.enable_context=[lookup,&enable_ngram,&m](HipMtpGreedyRuntime& greedy,std::span<const std::uint32_t> prompt,
                         const std::shared_ptr<TokenSampler>& request_sampler,std::optional<bool> request) {
-                        if(!(request?*request:lookup.on) || request_sampler || !greedy.window_verifier() ||
+                        const bool wanted=request.value_or(request_sampler?m.ngram_draft:lookup.on);
+                        if(!wanted || (request_sampler && request_sampler->coupled()) || !greedy.window_verifier() ||
                            greedy.window_verifier()->survival_controller() || !m.draft_chain) return;
                         if(!lookup.default_context) {enable_ngram(greedy,prompt);return;}
                         greedy.enable_context_draft(prompt,MtpContextDraftConfig{},false);
@@ -3978,8 +4000,14 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         HipMtpGreedyRuntime greedy(runtime,qualified,activated,target,session,r,dispatcher,parents);
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
-        greedy.set_draft_depth_policy(m.depth_policy);
-        if(!qualify && !m.ngram_off && ngram_wanted(m.ngram_draft))enable_ngram(greedy,options.tokens);
+        greedy.set_draft_confidence_depth(m.confidence_depth);
+        if(!qualify && !m.ngram_off && (!sampler ? ngram_wanted(m.ngram_draft) :
+            !sampler->coupled() && m.ngram_draft && m.sample_speculation)) enable_ngram(greedy,options.tokens);
+        if(!qualify && sampler && !sampler->coupled() && m.sample_speculation &&
+            window && !window->survival_controller() && mtp_sampled_tool_draft_default()) {
+            const auto tokenizer=serve::BpeTokenizer::load_gguf(options.model_path);
+            if(const auto frame=mtp_tool_frame_config(*tokenizer)) greedy.enable_frame_draft(options.tokens,*frame);
+        }
         if(!qualify) bind_mtp_history_copy(options,greedy,options.tokens,true);
         if(qualify){
             settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);

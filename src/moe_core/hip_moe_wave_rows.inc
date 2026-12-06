@@ -8,9 +8,12 @@
 // each leaf adds `a * w` in the incumbent order, so the bits are the per-feature loaders'.
 // Rows (STRIX_QWEN_MOE_WAVE_PAIR: 2): the wave owns Rows output rows of the same tensor; the activation is read once
 // per leaf and every row's leaf keeps its own `partial[r][j] += a * w` chain, so each row's bits are the Rows = 1 bits.
-template <unsigned Rows, typename Input>
-__device__ __forceinline__ void q4k_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
+// Q4_K and Q5_K share the block layout up to the fifth bit plane: Q5_K adds bit `group` of qh[(8 * lane + j) % 32]
+// (load_k_weight's code), eight adjacent bytes per lane, packed beside the low codes.
+template <unsigned Rows, typename Block, typename Input>
+__device__ __forceinline__ void kquant_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
     const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    constexpr bool five_bit = std::is_same_v<Block, Q5KBlock>;
     const auto group = lane / 4U;  // ((8 * lane + j) % 256) / 32 for every j < 8
     float a[8];
 #pragma unroll
@@ -18,9 +21,10 @@ __device__ __forceinline__ void q4k_wave_chunk(const Input* input, const void* w
     std::uint32_t scale[Rows], minimum[Rows];
     float d[Rows], dmin[Rows];
     std::uint64_t packed[Rows];
+    [[maybe_unused]] std::uint64_t high[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {  // every row's factors and codes issued before the first FMA
-        const auto& block = static_cast<const Q4KBlock*>(weights)[rows[r] * (width / 256U) + chunk / 256U];
+        const auto& block = static_cast<const Block*>(weights)[rows[r] * (width / 256U) + chunk / 256U];
         scale[r] = 0; minimum[r] = 0;
         k_group_factors(block.scales, group, scale[r], minimum[r]);
         d[r] = __half2float(block.d); dmin[r] = __half2float(block.dmin);
@@ -28,26 +32,73 @@ __device__ __forceinline__ void q4k_wave_chunk(const Input* input, const void* w
         packed[r] = 0;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) packed[r] |= static_cast<std::uint64_t>(codes[j]) << (8U * j);
+        if constexpr (five_bit) {
+            const auto* planes = block.qh + (8U * lane) % 32U;
+            high[r] = 0;
+#pragma unroll
+            for (unsigned j = 0; j < 8U; ++j) high[r] |= static_cast<std::uint64_t>(planes[j]) << (8U * j);
+        }
     }
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto byte = static_cast<std::uint32_t>(packed[r] >> (8U * j)) & 255U;
-            const auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+            auto code = group % 2U == 0U ? byte & 15U : byte >> 4U;
+            if constexpr (five_bit) code |= ((static_cast<std::uint32_t>(high[r] >> (8U * j)) >> group) & 1U) << 4U;
             partial[r][j] += a[j] *
                 ((d[r] * static_cast<float>(scale[r])) * static_cast<float>(code) - dmin[r] * static_cast<float>(minimum[r]));
         }
     }
 }
 
-template <unsigned Rows>
-__device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const void* weights, std::uint32_t width,
+// Q6_K (210-byte blocks: ql[128], qh[64], int8 scales[16], d at byte 208). Leaves 8 * lane + j of a whole-block chunk
+// share one 128-half (lane / 16), one quarter ((lane % 16) / 4) and one 16-feature scale, so a lane reads one scale,
+// eight adjacent ql bytes and eight adjacent qh bytes with fixed shifts. Each weight is the per-element decoder's
+// (d * scale) * (q - 32) with the same rounding steps, and each leaf adds `a * w` in the incumbent order.
+template <unsigned Rows, typename Input>
+__device__ __forceinline__ void q6k_wave_chunk(const Input* input, const void* weights, std::uint32_t width,
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    constexpr std::uint64_t block_bytes = 210U;
+    const auto half = lane / 16U, quarter = (lane % 16U) / 4U, first = 8U * (lane % 4U);
+    const auto low_at = half * 64U + first + (quarter & 1U) * 32U, low_shift = 4U * (quarter >> 1U);
+    const auto high_at = 128U + half * 32U + first, high_shift = 2U * quarter;
+    const auto scale_at = 192U + half * 8U + first / 16U + 2U * quarter;
+    float a[8];
+#pragma unroll
+    for (unsigned j = 0; j < 8U; ++j) a[j] = load_activation(&input[chunk + 8U * lane + j]);
+    float factor[Rows];
+    std::uint64_t low[Rows], high[Rows];
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {  // every row's factor and codes issued before the first FMA
+        const auto* x = static_cast<const std::uint8_t*>(weights) + (rows[r] * (width / 256U) + chunk / 256U) * block_bytes;
+        factor[r] = __fmul_rn(hip_ggml::half_bits(x + 208U), static_cast<float>(static_cast<std::int8_t>(x[scale_at])));
+        low[r] = 0; high[r] = 0;
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            low[r] |= static_cast<std::uint64_t>(x[low_at + j]) << (8U * j);
+            high[r] |= static_cast<std::uint64_t>(x[high_at + j]) << (8U * j);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (unsigned j = 0; j < 8U; ++j) {
+            const auto l = (static_cast<std::uint32_t>(low[r] >> (8U * j)) >> low_shift) & 15U;
+            const auto h = (static_cast<std::uint32_t>(high[r] >> (8U * j)) >> high_shift) & 3U;
+            const int q = static_cast<int>(l | (h << 4U)) - 32;
+            partial[r][j] += a[j] * __fmul_rn(factor[r], static_cast<float>(q));
+        }
+    }
+}
+
+template <unsigned Rows, typename Input>
+__device__ __forceinline__ void q51_wave_chunk(const Input* intermediate, const void* weights, std::uint32_t width,
     const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
     const auto first = (8U * lane) % 32U;  // in-block position of leaf j = 0
     float a[8];
 #pragma unroll
-    for (unsigned j = 0; j < 8U; ++j) a[j] = intermediate[chunk + 8U * lane + j];
+    for (unsigned j = 0; j < 8U; ++j) a[j] = load_activation(&intermediate[chunk + 8U * lane + j]);
     const Q51Block* blocks[Rows];
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r)
@@ -67,6 +118,30 @@ __device__ __forceinline__ void q51_wave_chunk(const float* intermediate, const 
     }
 }
 
+// Whole-block chunk decoder of a weight kind (the WeightKind trait of the wave leaves): Q4_K, Q5_K, Q6_K and Q5_1
+// decode a lane's eight leaves of a 256-feature chunk at once; other kinds, or widths that are not whole 256-feature
+// chunks, return false and keep the per-feature load_weight<Kind> leaves. Same operands and order, so the same bits.
+template <WeightKind Kind>
+inline constexpr bool wave_block_decoder = Kind == WeightKind::q4_k || Kind == WeightKind::q5_k ||
+    Kind == WeightKind::q6_k || Kind == WeightKind::q5_1;
+
+template <WeightKind Kind, unsigned Rows, typename Input>
+__device__ __forceinline__ bool wave_block_chunk(const Input* input, const void* weights, std::uint32_t width,
+    const std::uint64_t (&rows)[Rows], std::uint32_t chunk, std::uint32_t lane, float (&partial)[Rows][8]) {
+    if constexpr (!wave_block_decoder<Kind>) {
+        return false;
+    } else {
+        if (width % 256U != 0U) return false;
+        if constexpr (Kind == WeightKind::q4_k)
+            kquant_wave_chunk<Rows, Q4KBlock>(input, weights, width, rows, chunk, lane, partial);
+        else if constexpr (Kind == WeightKind::q5_k)
+            kquant_wave_chunk<Rows, Q5KBlock>(input, weights, width, rows, chunk, lane, partial);
+        else if constexpr (Kind == WeightKind::q6_k) q6k_wave_chunk<Rows>(input, weights, width, rows, chunk, lane, partial);
+        else q51_wave_chunk<Rows>(input, weights, width, rows, chunk, lane, partial);
+        return true;
+    }
+}
+
 // FAST arithmetic. Eight consecutive values in each lane share one affine
 // group. Pair exact integer codes with BF16 activations, then apply the group's
 // scale and offset once to that lane's dot and activation sum.
@@ -75,6 +150,7 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
                                               std::uint64_t row, unsigned lane) {
     using strix::moe_core::hip_bf16_dot2;
     using strix::moe_core::pack_bf16_pair;
+    constexpr bool symmetric = Kind == WeightKind::q8_0 || Kind == WeightKind::q6_k;  // no group offset
     float partial = 0.0F;
     for (unsigned first = 8U * lane; first < width; first += 256U) {
         float scale;
@@ -109,6 +185,18 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
                 const unsigned hi = (block.qh[k / 8U] >> (k % 8U)) & 1U;
                 codes[j] = static_cast<int>(lo | (hi << 4U));
             }
+        } else if constexpr (Kind == WeightKind::q6_k) {
+            const auto* x = static_cast<const std::uint8_t*>(weights) + (row * (width / 256U) + first / 256U) * 210ULL;
+            const unsigned e = first % 256U, half = e / 128U, quarter = (e % 128U) / 32U, l = e % 32U;
+            scale = hip_ggml::half_bits(x + 208U) *
+                static_cast<float>(static_cast<std::int8_t>(x[192U + half * 8U + l / 16U + 2U * quarter]));
+            offset = 0.0F;
+#pragma unroll
+            for (unsigned j = 0U; j < 8U; ++j) {
+                const unsigned lo = (x[half * 64U + l + j + (quarter & 1U) * 32U] >> (4U * (quarter >> 1U))) & 15U;
+                const unsigned hi = (x[128U + half * 32U + l + j] >> (2U * quarter)) & 3U;
+                codes[j] = static_cast<int>(lo | (hi << 4U)) - 32;
+            }
         } else {
             static_assert(Kind == WeightKind::q8_0);
             const auto& block = static_cast<const Q8Block*>(weights)[row * (width / 32U) + first / 32U];
@@ -131,9 +219,9 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
             const auto a = pack_bf16_pair(activation(first + j), activation(first + j + 1U));
             const auto q = pack_bf16_pair(code_bf16(codes[j]), code_bf16(codes[j + 1U]));
             dot = hip_bf16_dot2(q, a, dot);
-            if constexpr (Kind != WeightKind::q8_0) sum = hip_bf16_dot2(0x3f803f80U, a, sum);
+            if constexpr (!symmetric) sum = hip_bf16_dot2(0x3f803f80U, a, sum);
         }
-        if constexpr (Kind == WeightKind::q8_0) partial = __fmaf_rn(scale, dot, partial);
+        if constexpr (symmetric) partial = __fmaf_rn(scale, dot, partial);
         else partial = __fmaf_rn(scale, dot, __fmaf_rn(offset, sum, partial));
     }
 #pragma unroll
@@ -195,12 +283,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     }
     float partial[Rows][8] = {};
     for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-        if constexpr (Kind == WeightKind::q4_k) {
-            if (input_width % 256U == 0U) {
-                q4k_wave_chunk<Rows>(input, weights, input_width, rows, chunk, lane, partial);
-                continue;
-            }
-        }
+        if (wave_block_chunk<Kind>(input, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
             const auto feature = wave_feature<Kind>(chunk, lane, j);
@@ -252,12 +335,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         }
         float partial[Rows][8] = {};
         for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
-            if constexpr (Kind == WeightKind::q5_1) {
-                if (intermediate_size % 256U == 0U) {
-                    q51_wave_chunk<Rows>(intermediate, weights, intermediate_size, rows, chunk, lane, partial);
-                    continue;
-                }
-            }
+            if (wave_block_chunk<Kind>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = wave_feature<Kind>(chunk, lane, j);

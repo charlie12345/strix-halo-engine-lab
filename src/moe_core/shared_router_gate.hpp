@@ -67,4 +67,37 @@ public:
 private:
     std::unordered_map<const void*, std::vector<Entry>> rows_;
 };
+
+// The multi-row (verify window) form of the same extra row. Each row's sigmoid
+// goes to the F32 slot after that row's top-k weights; the router kernel's last
+// blocks take one row each, and the shared-expert rows epilogue reads the slot
+// instead of the scalar gate dot of its activation launch.
+struct SharedRouterGateRows {
+    // Router forms that stage every row's activations in LDS and have a consumer: the one-row
+    // decode and the four-row window (two-row windows keep their own scalar gate; eight rows
+    // are not staged).
+    static constexpr bool admits_rows(std::uint32_t rows) noexcept {
+        return rows == 1U || rows == 4U;
+    }
+    static constexpr std::uint64_t slot_offset(std::uint32_t top_k) noexcept {
+        return std::uint64_t{top_k} * sizeof(float);
+    }
+    // The buffer plan reserves exactly one float after the weights (logical_rows 1).
+    static constexpr bool admits_route_bytes(std::uint64_t route_weight_bytes, std::uint32_t top_k) noexcept {
+        return top_k != 0U && route_weight_bytes == slot_offset(top_k) + sizeof(float);
+    }
+    // First row block b of a grid of g blocks computes; later rows step by g. Returns
+    // >= rows when the block computes none.
+    static constexpr std::uint32_t block_row(std::uint32_t grid, std::uint32_t block) noexcept {
+        return grid - 1U - block;
+    }
+    // A row's record is consumed only by the shared-expert step right after its
+    // router, on the same hidden row and behind the router's stream.
+    template <typename Record>
+    static constexpr bool consumes(const Record* record, std::uintptr_t hidden, std::uint32_t step,
+        const void* stream) noexcept {
+        return record && record->gate && record->hidden == hidden && record->route_step + 1U == step &&
+            record->stream == stream;
+    }
+};
 }

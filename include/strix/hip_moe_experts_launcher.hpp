@@ -188,7 +188,7 @@ private:
 namespace moe_wave_rows_probe {
 struct Case {
     std::uint32_t gate_up_type = 12;  // ggml type of gate and up (Q4_K 12, Q5_K 13, Q8_0 8)
-    std::uint32_t down_type = 7;      // ggml type of down (Q5_1 7, Q8_0 8, Q5_K 13)
+    std::uint32_t down_type = 7;      // ggml type of down (Q5_1 7, Q8_0 8, Q5_K 13, Q6_K 14)
     std::uint32_t hidden = 0;
     std::uint32_t intermediate = 0;
     std::uint32_t experts = 0;
@@ -201,6 +201,8 @@ struct Result {
     std::uint64_t gate_up_differing_bytes = 0;
     std::uint64_t down_bytes = 0;
     std::uint64_t down_differing_bytes = 0;
+    std::uint64_t window_down_bytes = 0;            // 4-row known window: down grouped by expert vs per-row serial
+    std::uint64_t window_down_differing_bytes = 0;
 };
 [[nodiscard]] Result run(const Case& c, std::uint64_t seed);
 }  // namespace moe_wave_rows_probe

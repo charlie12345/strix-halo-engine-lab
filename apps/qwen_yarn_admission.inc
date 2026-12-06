@@ -354,8 +354,12 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 }
 // Environment values that are classified per variable but only safe off the MTP route.
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
-    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
-        return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    // A fixed depth policy turns the handoff on by default (spec::device_handoff_default).
+    const auto policy = environment.find("STRIX_MTP_DEPTH_POLICY");
+    const bool fixed_policy = policy != environment.end() && std::string_view(policy->second).starts_with("fixed:");
+    if (o.mtp.enabled && (env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1") ||
+                          (fixed_policy && !env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "0"))))
+        return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 (the default under STRIX_MTP_DEPTH_POLICY=fixed:N) is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTINUATION", "1"))
         return "YaRN MTP with STRIX_MTP_CONTINUATION=1 requires qualification of deferred rotary readers; set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_RESIDENT_WINDOW", "1"))

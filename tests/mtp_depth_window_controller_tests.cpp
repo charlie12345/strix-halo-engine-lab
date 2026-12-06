@@ -1,7 +1,7 @@
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/serial_request.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
-#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 #include <array>
 #include <cmath>
 #include <cstdlib>

@@ -7,13 +7,16 @@
 #include "strix/mapped_model_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 #include <limits>
@@ -521,6 +524,86 @@ FileMappedPleLookupBackend::implementation_identity() const noexcept {
     return file_mapped_ple_backend_identity;
 }
 
+namespace {
+struct PagedIoCounters {
+    std::atomic<std::uint64_t> batches{0}, rows{0}, bytes{0}, row_ns_total{0}, row_ns_max{0};
+    std::atomic<std::uint64_t> wait_ns_total{0}, waits{0}, inflight{0}, peak_inflight{0}, readers{0};
+    std::atomic<std::uint64_t> row_ns_log2[ple_paged_io_latency_buckets]{};
+};
+PagedIoCounters& paged_io_counters() {
+    static PagedIoCounters counters;
+    return counters;
+}
+std::atomic<int> paged_io_forced{-1};
+void raise_to(std::atomic<std::uint64_t>& target, std::uint64_t value) {
+    auto seen = target.load(std::memory_order_relaxed);
+    while (seen < value && !target.compare_exchange_weak(seen, value, std::memory_order_relaxed)) {}
+}
+std::uint64_t elapsed_ns(std::chrono::steady_clock::time_point since) {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - since).count());
+}
+void print_paged_io_at_exit() {
+    const auto stats = paged_ple_io_stats();
+    if (stats.batches) std::fprintf(stderr, "%s\n", format_paged_ple_io_stats(stats).c_str());
+}
+void arm_paged_io_report() {
+    static const bool armed = [] { return std::atexit(print_paged_io_at_exit) == 0; }();
+    (void)armed;
+}
+}  // namespace
+
+bool ple_paged_io_stats_from(const char* value) {
+    if (!value || !*value || std::strcmp(value, "0") == 0) return false;
+    if (std::strcmp(value, "1") == 0) return true;
+    throw std::invalid_argument("STRIX_PLE_IO_STATS expects 0 or 1");
+}
+
+bool ple_paged_io_stats_enabled() {
+    const auto forced = paged_io_forced.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    static const bool enabled = ple_paged_io_stats_from(envcfg::lookup_unrecorded(ple_paged_io_stats_switch));
+    return enabled;
+}
+
+void force_paged_ple_io_stats(bool enabled) { paged_io_forced.store(enabled ? 1 : 0, std::memory_order_relaxed); }
+
+PagedPleIoStats paged_ple_io_stats() {
+    auto& c = paged_io_counters();
+    PagedPleIoStats stats;
+    stats.batches = c.batches.load(std::memory_order_relaxed);
+    stats.rows = c.rows.load(std::memory_order_relaxed);
+    stats.bytes = c.bytes.load(std::memory_order_relaxed);
+    stats.row_ns_total = c.row_ns_total.load(std::memory_order_relaxed);
+    stats.row_ns_max = c.row_ns_max.load(std::memory_order_relaxed);
+    stats.wait_ns_total = c.wait_ns_total.load(std::memory_order_relaxed);
+    stats.waits = c.waits.load(std::memory_order_relaxed);
+    stats.peak_inflight = c.peak_inflight.load(std::memory_order_relaxed);
+    stats.readers = c.readers.load(std::memory_order_relaxed);
+    for (unsigned b = 0; b < ple_paged_io_latency_buckets; ++b) stats.row_ns_log2[b] = c.row_ns_log2[b].load(std::memory_order_relaxed);
+    return stats;
+}
+
+void reset_paged_ple_io_stats() {
+    auto& c = paged_io_counters();
+    for (auto* v : {&c.batches, &c.rows, &c.bytes, &c.row_ns_total, &c.row_ns_max, &c.wait_ns_total, &c.waits,
+                    &c.peak_inflight, &c.readers}) v->store(0, std::memory_order_relaxed);
+    for (auto& v : c.row_ns_log2) v.store(0, std::memory_order_relaxed);
+}
+
+std::string format_paged_ple_io_stats(const PagedPleIoStats& stats) {
+    std::string line = "ple-paged-io/v1 readers=" + std::to_string(stats.readers) +
+        " batches=" + std::to_string(stats.batches) + " rows=" + std::to_string(stats.rows) +
+        " bytes=" + std::to_string(stats.bytes) + " row_ns_total=" + std::to_string(stats.row_ns_total) +
+        " row_ns_max=" + std::to_string(stats.row_ns_max) + " wait_ns_total=" + std::to_string(stats.wait_ns_total) +
+        " waits=" + std::to_string(stats.waits) + " peak_inflight=" + std::to_string(stats.peak_inflight) + " row_ns_log2=";
+    for (unsigned b = 0; b < ple_paged_io_latency_buckets; ++b) {
+        if (b) line += ',';
+        line += std::to_string(stats.row_ns_log2[b]);
+    }
+    return line;
+}
+
 bool ple_paged_from(const char* value) {
     if (!value || !*value || std::strcmp(value, "0") == 0) return false;
     if (std::strcmp(value, "1") == 0) return true;
@@ -596,11 +679,17 @@ struct FileMappedPleLookupBackend::PagedRead {
           row_bytes(static_cast<std::size_t>(pending.stored_row_bytes)),
           ids(pending.row_ids),
           bytes(static_cast<std::size_t>(checked_mul_lookup(pending.row_count, pending.stored_row_bytes))),
-          count(pending.row_count), remaining(count) {}
+          count(pending.row_count), remaining(count), stats(ple_paged_io_stats_enabled()) {}
 
     void wait() {
         std::unique_lock lock(mutex);
+        if (remaining == 0) return;
+        const auto since = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         done.wait(lock, [this] { return remaining == 0; });
+        if (!stats) return;
+        auto& c = paged_io_counters();
+        c.wait_ns_total.fetch_add(elapsed_ns(since), std::memory_order_relaxed);
+        c.waits.fetch_add(1, std::memory_order_relaxed);
     }
 
     struct Pool;
@@ -610,13 +699,23 @@ struct FileMappedPleLookupBackend::PagedRead {
     std::vector<std::byte> bytes;
     const std::size_t count;
     std::size_t next = 0, remaining;
+    const bool stats; // STRIX_PLE_IO_STATS at submission
     std::mutex mutex;
     std::condition_variable done;
 };
 
 struct FileMappedPleLookupBackend::PagedRead::Pool {
-    Pool() {
-        const auto limit = std::clamp(std::thread::hardware_concurrency(), 1U, ple_paged_max_readers);
+    static Pool& shared(unsigned requested) {
+        const auto limit = requested ? requested :
+            std::clamp(std::thread::hardware_concurrency(), 1U, ple_paged_max_readers);
+        static std::mutex pool_mutex;
+        static std::array<std::unique_ptr<Pool>, ple_paged_max_readers + 1U> pools;
+        const std::lock_guard lock(pool_mutex);
+        if (!pools[limit]) pools[limit] = std::make_unique<Pool>(limit);
+        return *pools[limit];
+    }
+
+    explicit Pool(unsigned limit) {
         workers.reserve(limit);
         try {
             for (unsigned i = 0; i < limit; ++i) workers.emplace_back([this] { run(); });
@@ -628,6 +727,14 @@ struct FileMappedPleLookupBackend::PagedRead::Pool {
     ~Pool() { stop(); }
 
     void submit(const std::shared_ptr<PagedRead>& batch) {
+        if (batch->stats) {
+            arm_paged_io_report();
+            auto& c = paged_io_counters();
+            c.batches.fetch_add(1, std::memory_order_relaxed);
+            c.rows.fetch_add(batch->count, std::memory_order_relaxed);
+            c.bytes.fetch_add(batch->bytes.size(), std::memory_order_relaxed);
+            c.readers.store(workers.size(), std::memory_order_relaxed);
+        }
         {
             const std::lock_guard lock(mutex);
             queue.push_back(batch);
@@ -636,6 +743,11 @@ struct FileMappedPleLookupBackend::PagedRead::Pool {
     }
 
 private:
+    static void copy_row(PagedRead& batch, std::size_t index) {
+        std::memcpy(batch.bytes.data() + index * batch.row_bytes,
+            batch.table + static_cast<std::size_t>(batch.ids[index]) * batch.row_bytes, batch.row_bytes);
+    }
+
     void stop() {
         {
             const std::lock_guard lock(mutex);
@@ -657,8 +769,19 @@ private:
                 index = batch->next++;
                 if (batch->next == batch->count) queue.pop_front();
             }
-            std::memcpy(batch->bytes.data() + index * batch->row_bytes,
-                batch->table + static_cast<std::size_t>(batch->ids[index]) * batch->row_bytes, batch->row_bytes);
+            if (batch->stats) {
+                auto& c = paged_io_counters();
+                raise_to(c.peak_inflight, c.inflight.fetch_add(1, std::memory_order_relaxed) + 1U);
+                const auto since = std::chrono::steady_clock::now();
+                copy_row(*batch, index);
+                const auto ns = elapsed_ns(since);
+                c.inflight.fetch_sub(1, std::memory_order_relaxed);
+                c.row_ns_total.fetch_add(ns, std::memory_order_relaxed);
+                raise_to(c.row_ns_max, ns);
+                const auto bucket = std::min<unsigned>(ns ? static_cast<unsigned>(std::bit_width(ns)) - 1U : 0U,
+                    ple_paged_io_latency_buckets - 1U);
+                c.row_ns_log2[bucket].fetch_add(1, std::memory_order_relaxed);
+            } else copy_row(*batch, index);
             {
                 const std::lock_guard lock(batch->mutex);
                 if (--batch->remaining == 0) batch->done.notify_all();
@@ -769,8 +892,7 @@ FileMappedPleLookupBackend::start(
         const auto total = checked_mul_lookup(pending_.row_count, stored_row_bytes);
         if (total > std::numeric_limits<std::size_t>::max()) throw std::overflow_error("PLE paged gather exceeds host extent");
         auto batch = std::make_shared<PagedRead>(pending_);
-        static PagedRead::Pool pool;
-        pool.submit(batch);
+        PagedRead::Pool::shared(inflight_ios_).submit(batch);
         paged_read_ = std::move(batch);
     }
     pending_.active = true;
@@ -974,7 +1096,10 @@ bool FileMappedPleLookupBackend::preissue_enabled() noexcept {
 }
 
 FileMappedPleLookupBackend::FileMappedPleLookupBackend() : FileMappedPleLookupBackend(ple_paged_enabled()) {}
-FileMappedPleLookupBackend::FileMappedPleLookupBackend(bool page_heads) : page_heads_(page_heads) {}
+FileMappedPleLookupBackend::FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios)
+    : page_heads_(page_heads), inflight_ios_(inflight_ios) {
+    if (inflight_ios > ple_paged_max_readers) throw std::invalid_argument("paged PLE reader cap exceeds maximum");
+}
 FileMappedPleLookupBackend::~FileMappedPleLookupBackend() {
     join_preissue();
     if (paged_read_) paged_read_->wait();

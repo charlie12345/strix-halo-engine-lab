@@ -51,14 +51,9 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(ExactAddr<const
         const std::uint16_t* in = input.at(p / top_k, 0U);
         const std::uint64_t rows[1] = {row};
         float partial[1][8] = {};
-        // wave_rows_gate_up_kernel's leaf loop at Rows = 1 (q4k_wave_chunk / load_weight, the same chains).
+        // wave_rows_gate_up_kernel's leaf loop at Rows = 1 (wave_block_chunk / load_weight, the same chains).
         for (std::uint32_t chunk = 0; chunk < input_width; chunk += 256U) {
-            if constexpr (Kind == WeightKind::q4_k) {
-                if (input_width % 256U == 0U) {
-                    q4k_wave_chunk<1U>(in, weights, input_width, rows, chunk, lane, partial);
-                    continue;
-                }
-            }
+            if (wave_block_chunk<Kind>(in, weights, input_width, rows, chunk, lane, partial)) continue;
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
                 const auto feature = chunk + 8U * lane + j;
@@ -68,6 +63,54 @@ __global__ __launch_bounds__(256) void exact_rows_gate_up_kernel(ExactAddr<const
         }
         virtual256_tree(partial[0], lane);
         if (lane == 0U) slots.at(p / top_k, p % top_k)[role * output_width + out] = partial[0][0];
+    }
+}
+// Pairs one wave of exact_rows_down_kernel can hold (rows x top_k); larger windows keep the per-row down launches.
+constexpr std::uint32_t kExactDownPairs = 128U;
+// Down of the window's (row, slot) pairs grouped by touched expert, on the same lists as the gate/up: one output row
+// per wave, the touched experts ascending and each expert's pairs in list order through
+// wave_rows_down_accumulate_kernel<1>'s leaf chains + tree, so each down weight row is read from DRAM once per window
+// and the later pairs hit the cache. The dots wait in LDS; then each row's chain current = current + dot_s * w_s runs
+// over its slots in slot order from +0 and is stored once: the serial kernel's per-row values, one launch per window.
+template <WeightKind Kind>
+__global__ __launch_bounds__(256) void exact_rows_down_kernel(ExactAddr<const float> slots,
+    ExactAddr<const float> route_weights, std::uint32_t top_k, const void* weights, std::uint32_t intermediate_size,
+    std::uint32_t hidden_size, const std::uint32_t* touched_list, const q51_known_rows::Summary* summary,
+    const std::uint32_t* offsets, const std::uint32_t* pairs, std::uint32_t active, ExactAddr<float> accumulation,
+    const std::uint32_t* status) {
+    __shared__ float dots[8][kExactDownPairs];  // per wave; written and read by lane 0 only (no barrier)
+    if (*status != 0U) return;
+    const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U, wave = static_cast<std::uint32_t>(threadIdx.x) / 32U;
+    const auto out = static_cast<std::uint32_t>(blockIdx.x) * 8U + wave;
+    if (out >= hidden_size) return;  // wave-uniform
+    const auto touched = summary->touched;
+    for (std::uint32_t t = 0; t < touched; ++t) {
+        const auto expert = touched_list[t];
+        const std::uint64_t rows[1] = {static_cast<std::uint64_t>(expert) * hidden_size + out};
+        for (auto i = offsets[expert]; i < offsets[expert + 1U]; ++i) {
+            const auto p = pairs[i];
+            const float* intermediate = slots.at(p / top_k, 0U) + 2ULL * (p % top_k) * intermediate_size;
+            float partial[1][8] = {};
+            for (std::uint32_t chunk = 0; chunk < intermediate_size; chunk += 256U) {
+                if (wave_block_chunk<Kind>(intermediate, weights, intermediate_size, rows, chunk, lane, partial)) continue;
+#pragma unroll
+                for (unsigned j = 0; j < 8U; ++j) {
+                    const auto feature = wave_feature<Kind>(chunk, lane, j);
+                    if (feature < intermediate_size)
+                        partial[0][j] += load_expert_activation<Kind>(intermediate, feature) *
+                            load_weight<Kind>(weights, intermediate_size, rows[0], feature);
+                }
+            }
+            wave_reduce_expert<Kind>(partial[0], lane);
+            if (lane == 0U) dots[wave][p] = partial[0][0];
+        }
+    }
+    if (lane != 0U) return;
+    for (std::uint32_t r = 0; r < active; ++r) {
+        const float* w = route_weights.at(r, 0U);
+        float current = 0.0F;
+        for (std::uint32_t s = 0; s < top_k; ++s) current = current + dots[wave][r * top_k + s] * w[s];
+        accumulation.at(r, 0U)[out] = current;
     }
 }
 // Rows from active on are left out of the union: their routed output is zero (the caller never accepts them).

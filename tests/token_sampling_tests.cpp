@@ -119,6 +119,25 @@ std::vector<std::uint32_t> generate(const strix::TokenSamplingPolicy& policy, st
     return out;
 }
 
+void test_history_point_draft() {
+    using namespace strix;
+    TokenSampler sampler({1.0F,0,1.0F,0.0F,0},TokenSamplerOptions{SampledAcceptance::rejection});
+    const auto draft=sampler.draft_point(1U,13U);
+    expect(draft.position==13U && draft.token==1U && sampler.stats().drafts==1U,
+        "history candidate binds its position and counts as one draft");
+    expect(draft.distribution.probability(1U)==1.0 && draft.distribution.probability(0U)==0.0,
+        "proposal law is a point mass");
+    const std::uint32_t tokens[]={0U,1U,2U};
+    const double masses[]={0.125,0.25,0.625};
+    const auto target=make_token_distribution_from_probabilities(tokens,masses);
+    const auto accept=decide_token(target,&draft,0.0,0.24,0.0);
+    const auto reject_low=decide_token(target,&draft,0.0,0.25,0.16);
+    const auto reject_high=decide_token(target,&draft,0.0,0.25,0.17);
+    expect(accept.accepted && accept.token==1U, "point draft accepted with its target mass");
+    expect(reject_low.residual && reject_low.token==0U && reject_high.residual && reject_high.token==2U,
+        "rejection draws from the complete target remainder normalized without the proposed token");
+}
+
 void test_policy_and_distribution() {
     strix::TokenSamplingPolicy greedy;
     expect(!strix::token_sampling_enabled(greedy), "temperature 0 is greedy");
@@ -309,6 +328,7 @@ void test_whole_row_matches_general() {
 
 int main() {
     test_policy_and_distribution();
+    test_history_point_draft();
     test_single_decision();
     test_sequences({1.0F, 0, 1.0F, 0.0F, 0}, "T=1");
     test_sequences({0.7F, 5, 1.0F, 0.0F, 0}, "T=0.7 top-k 5");

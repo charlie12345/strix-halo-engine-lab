@@ -107,6 +107,11 @@ void router_shared_gate_fixture_step(const std::uint16_t*, const void*, bool bf1
     std::uint32_t width, std::uint32_t experts, std::uint32_t top_k,
     std::uint32_t* ids, float* selected, const float* extra_row, float* shared_gate);
 void shared_gate_fixture_scalar(const std::uint16_t*, const float*, std::uint32_t width, float* output);
+// Four-row window arms: rows contiguous BF16 hidden rows; shared_gates[r] (and logits row r) per row.
+void router_shared_gate_rows_fixture_step(const std::uint16_t* hidden, std::uint32_t rows, const void* coefficients,
+    bool bf16, float* logits, std::uint32_t width, std::uint32_t experts, const float* extra_row, float* shared_gates);
+void shared_gate_rows_fixture_scalar(const std::uint16_t* hidden, std::uint32_t rows, const float* gate,
+    std::uint32_t width, float* output);
 
 // Native MTP entry points: declared by the speculation layer (strix/core/mtp_launchers.hpp).
 }  // namespace strix

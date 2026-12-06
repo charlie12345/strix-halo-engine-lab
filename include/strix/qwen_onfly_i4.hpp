@@ -3,6 +3,7 @@
 // prefill admission plan, the effective-config print and the loader (hip_qwen_onfly_i4.cpp).
 #include "core/iu4_onfly.hpp"
 #include "core/iu4_rows_plan.hpp"
+#include "strix/hc_split_geometry.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/onfly_i4.hpp"
 #include "strix/q6p_registry.hpp"
@@ -24,7 +25,8 @@ inline std::optional<q6p::iu4::Layout> qwen_decode_q4_layout(const ManifestTenso
     const auto k = t.dimensions[0], n = t.dimensions[1];
     if (!k || k > UINT32_MAX || k % 128U || !n || n > UINT32_MAX || t.byte_size != n * (k / 32U) * 34U)
         return std::nullopt;
-    if (t.name == "output.weight" || (k == 10240U && n == 320U && qwen_decode_q4_hc_down(t.name)))
+    // HC down: [rank][hidden * streams] of a core HC geometry (its Q4G64 split-K form is a trait of that list).
+    if (t.name == "output.weight" || (hc_split::admits_down(k, n) && qwen_decode_q4_hc_down(t.name)))
         return q6p::iu4::Layout::q4_g64;
     // GDN input and QSA stay on the incumbent GDN overlay or Q6P32.
     constexpr unsigned dense = onfly_i4::gdn_out | onfly_i4::shared_expert;

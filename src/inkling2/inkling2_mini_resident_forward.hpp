@@ -610,6 +610,15 @@ private:
             } else {
                 // A taped (staged verify) chunk keeps every input row of the stream for its partial commit: one copy
                 // per stream (the input is const, so recording before the convolution is the same bytes).
+                // Visit cut: a decode window stores its tape, convolves and commits its history in one launch.
+                if constexpr (requires {
+                    backend_.try_convolve_window(visit, stream, input, visit_state_.history[path],
+                                                 visit_state_.tape[path], output, MiniConstRows{}, false, false);
+                }) {
+                    if (backend_.try_convolve_window(visit, stream, input, visit_state_.history[path],
+                                                     visit_state_.tape[path], output, MiniConstRows{}, false, false))
+                        return;
+                }
                 record_tape(input, visit_state_.tape[path]);
                 backend_.convolve(visit, stream, input, visit_state_.history[path], output);
             }
@@ -631,6 +640,17 @@ private:
                                               convolution_first, round_sum);
                 }) {
                     const auto path = static_cast<unsigned>(stream);
+                    // Visit cut: the window's tape store, convolution, history commit and residual add, one launch.
+                    if constexpr (requires {
+                        backend_.try_convolve_window(visit, stream, input, visit_state_.history[path],
+                                                     visit_state_.tape[path], sum, residual, convolution_first,
+                                                     round_sum);
+                    }) {
+                        if (backend_.try_convolve_window(visit, stream, input, visit_state_.history[path],
+                                                         visit_state_.tape[path], sum, residual, convolution_first,
+                                                         round_sum))
+                            return true;
+                    }
                     return visit_state_.tape[path].empty() &&
                            backend_.try_convolve_add(visit, stream, input, visit_state_.history[path], convolution,
                                                      residual, sum, convolution_first, round_sum);

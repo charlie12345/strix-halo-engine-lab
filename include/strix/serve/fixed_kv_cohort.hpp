@@ -2138,14 +2138,13 @@ private:
                                ForwardPromptRows limits) requires(kPackedPromptPieces || kGenericPhases) {
         before_work();
         validate_decode_groups(groups, tokens, top);
-        if (tokens.size() > limits.co_forward_rows ||
-            (limits.members != 0U && prompts.size() + groups.size() > limits.members))
+        limits.validate_combined_rows(prompts, tokens.size());
+        if (limits.members != 0U && prompts.size() + groups.size() > limits.members)
             throw std::invalid_argument("fixed KV cohort: mixed iteration exceeds its capacity");
         std::size_t prompt_rows = 0;
         for (const auto& member : prompts) {
             if (member.lane >= lanes_ || active_slots_[member.lane] != 0U || member.tokens.empty() ||
-                member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows ||
-                member.tokens.size() > limits.co_forward_rows - tokens.size() - prompt_rows)
+                member.tokens.size() > limits.piece(member.first) || member.tokens.size() > limits.rows - prompt_rows)
                 throw std::invalid_argument("fixed KV cohort: invalid mixed iteration prompt");
             active_slots_[member.lane] = 1U;
             prompt_rows += member.tokens.size();

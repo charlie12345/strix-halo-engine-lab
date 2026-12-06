@@ -315,6 +315,38 @@ float median_us(const Fixture& f, Mode mode, bool cold, const Buffer& flush, hip
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2U];
 }
+
+void shared_down_short_k_fixture(hipStream_t stream) {
+    int device = -1;
+    hipDeviceProp_t properties{};
+    char pci[32]{};
+    check(hipGetDevice(&device), "short K fixture current device");
+    check(hipGetDeviceProperties(&properties, device), "short K fixture device properties");
+    check(hipDeviceGetPCIBusId(pci, sizeof(pci), device), "short K fixture PCI address");
+    std::cout << "shared down short K: " << properties.name << ' ' << properties.gcnArchName
+              << " PCI " << pci << " requested=" << strix::envcfg::flag("STRIX_Q8_ROWS_SHORT_K", false) << '\n';
+
+    constexpr unsigned width = 512U, outputs = 2048U;
+    constexpr std::array<unsigned, 4> row_counts{1U, 2U, 4U, 8U};
+    std::uint32_t cases = 0;
+    for (const auto rows : row_counts)
+        for (const unsigned n : {1U, 7U, 33U, outputs})
+            exact_case(stream, Site::shared_down, rows, width, n, 4U, cases);
+    std::cout << "shared down short K: " << cases << " cases match independent row launches bitwise\n";
+    if (!strix::envcfg::flag("STRIX_Q8_ROWS_BENCH", false)) return;
+
+    Buffer flush(256ULL << 20U);
+    check(hipMemset(reinterpret_cast<void*>(flush.address), 1, flush.bytes), "init short K fixture flush");
+    for (const auto rows : row_counts) {
+        Fixture f(Site::shared_down, rows, width, outputs);
+        f.prepare(0U);
+        const auto warm = median_us(f, Mode::rows, false, flush, stream);
+        const auto cold = median_us(f, Mode::rows, true, flush, stream);
+        std::cout << "rows=" << rows << " weight_bytes=" << f.weights.bytes
+                  << " warm_event_us=" << warm << " cold_event_us=" << cold << '\n';
+    }
+}
+
 struct SingleDecodeSetting {
     core::iu4_rows::ExecutionPolicy value = core::iu4_rows::execution_policy();
     core::iu4_rows::SingleDecodePolicy policy() const {
@@ -613,6 +645,11 @@ int main() try {
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
     if (strix::envcfg::flag("STRIX_Q8_ROWS_VERIFY_FIXTURE", false)) {
         verify_window_cases(stream);
+        check(hipStreamDestroy(stream), "destroy stream");
+        return 0;
+    }
+    if (strix::envcfg::flag("STRIX_SHARED_DOWN_SHORT_K_FIXTURE", false)) {
+        shared_down_short_k_fixture(stream);
         check(hipStreamDestroy(stream), "destroy stream");
         return 0;
     }

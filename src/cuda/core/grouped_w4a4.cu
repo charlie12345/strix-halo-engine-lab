@@ -413,7 +413,6 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
     pro.map = SmallMMap{a.ids, a.top_k, a.experts, padded, v.sorted, a.csr_combine_rows, a.csr_weights, v.token_of,
                         v.combine, v.weights, a.failure};
     pro.map_blocks = sm120::cdiv(padded, kPrologueThreads);
-    const auto image = contract::make_image(a.token_image, a.rows, a.hidden);
     unsigned blocks = pro.map_blocks;
     if (a.mxfp8) {
         if (a.hidden % mx8::kBlock != 0U) return cudaErrorInvalidValue;
@@ -426,6 +425,7 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
         pro.mx_x = sm120::cdiv(a.hidden / mx8::kBlock, 8U);
         blocks += pro.expert_blocks + pro.mx_x * a.rows;
     } else {
+        const auto image = contract::make_image(a.token_image, a.rows, a.hidden);
         pro.nv = contract::QuantizeArgs<float>{a.input, a.hidden, nullptr, a.rows, a.hidden, image, a.failure};
         if (!quantize_admitted(pro.nv)) return cudaErrorInvalidValue;
         pro.nv_blocks = sm120::cdiv(a.rows, 8U);
@@ -448,7 +448,7 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
             return mx8::launch_small_m<P>(gate, max_ctas, tile, stream);
         });
     }
-    contract::Args args{{v.gate_tiles, max_ctas, a.hidden, gate_width, v.tile_count, a.failure, tile}, row_base, image};
+    contract::Args args{{v.gate_tiles, max_ctas, a.hidden, gate_width, v.tile_count, a.failure, tile}, row_base, pro.nv.output};
     args.row_index = v.token_of;
     args.adaptive_decode_rows = true;
     const auto selected = sm120::select_small_m_tile(tile, a.hidden);

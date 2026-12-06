@@ -25,6 +25,7 @@
 #include "strix/cuda/qwen_cohort.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <cuda_profiler_api.h>
 
@@ -117,9 +118,9 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 7 ? argv[7] : "gate";
     qp::Config c;
     c.moe_real_rows = strix::lever::select(qp::moe_real_rows_lever, {}).on;  // STRIX_QRTX_MOE_REAL_ROWS (process arms)
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
-    if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
     c.max_positions = static_cast<std::uint32_t>(std::atoi(argv[3]));
@@ -132,9 +133,9 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::uint32_t>> sources;
     for (const auto& f : files) sources.push_back(tokens_of(f));
     const bool mtp = !c.mtp_sidecar_gguf.empty();
-    const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
-    const auto depth = std::getenv("STRIX_COHORT_DEPTH") ? static_cast<std::uint32_t>(std::atoi(std::getenv("STRIX_COHORT_DEPTH"))) : 7U;
-    const auto policy = qc::depth_policy_of(std::getenv("STRIX_COHORT_POLICY") ? std::getenv("STRIX_COHORT_POLICY") : "fair");
+    const float min_p = ::strix::levers::raw("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(::strix::levers::raw("STRIX_QWEN_MIN_P"))) : 0.7F;
+    const auto depth = ::strix::levers::raw("STRIX_COHORT_DEPTH") ? static_cast<std::uint32_t>(std::atoi(::strix::levers::raw("STRIX_COHORT_DEPTH"))) : 7U;
+    const auto policy = qc::depth_policy_of(::strix::levers::raw("STRIX_COHORT_POLICY") ? ::strix::levers::raw("STRIX_COHORT_POLICY") : "fair");
     std::uint32_t max_sessions = 0;
     const auto s_list = list_env("STRIX_COHORT_S", "2,3,4,8");
     const auto c_list = list_env("STRIX_COHORT_C", "1,2,3,4,8");
@@ -161,7 +162,7 @@ int main(int argc, char** argv) {
         sp.label = "short " + std::to_string(sp.n);
         short_prompt = static_cast<std::uint32_t>(prompts.size());
         prompts.push_back(sp);
-        if (const char* lf = std::getenv("STRIX_COHORT_LONG")) {
+        if (const char* lf = ::strix::levers::raw("STRIX_COHORT_LONG")) {
             Prompt lp;
             lp.tokens = tokens_of(lf);
             lp.n = lp.tokens.size();
@@ -244,7 +245,7 @@ int main(int argc, char** argv) {
     if (mode == "bench") {
         std::vector<int> mtp_arms;
         if (mtp) mtp_arms.push_back(1);
-        if (!mtp || (std::getenv("STRIX_COHORT_BENCH_NOMTP") && std::getenv("STRIX_COHORT_BENCH_NOMTP")[0] == '1')) mtp_arms.push_back(0);
+        if (!mtp || (::strix::levers::raw("STRIX_COHORT_BENCH_NOMTP") && ::strix::levers::raw("STRIX_COHORT_BENCH_NOMTP")[0] == '1')) mtp_arms.push_back(0);
         for (const int arm_mtp : mtp_arms) {
             for (const auto cn : c_list) {
                 std::vector<qc::Stream> streams;
@@ -272,7 +273,7 @@ int main(int argc, char** argv) {
                 qc::StepTiming tm;
                 std::uint64_t steps = 0;
                 // STRIX_COHORT_PROFILE_RANGE=1: nsys --capture-range=cudaProfilerApi sees only the timed decode
-                static const bool profile_range = [] { const char* v = std::getenv("STRIX_COHORT_PROFILE_RANGE"); return v && v[0] == '1'; }();
+                static const bool profile_range = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_PROFILE_RANGE"); return v && v[0] == '1'; }();
                 if (profile_range) cudaProfilerStart();
                 const auto t0 = Clock::now();
                 while (!live.empty()) {
@@ -570,7 +571,7 @@ int main(int argc, char** argv) {
 
     std::vector<int> graph_arms;
     {
-        const char* v = std::getenv("STRIX_COHORT_GRAPHS");
+        const char* v = ::strix::levers::raw("STRIX_COHORT_GRAPHS");
         const std::string gm = v ? v : "both";
         if (gm != "off") graph_arms.push_back(1);
         if (gm != "on") graph_arms.push_back(0);

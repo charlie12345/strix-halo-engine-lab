@@ -1,7 +1,8 @@
 // Included inside strix::decode_cli after TiledMtpPrompt. This opt-in runner
 // keeps the ordinary single-node and plain pair handoff prompt paths unchanged.
 inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::uint32_t> tokens,
-    const qwen_pp::PromptRoute& resolved,pair::StageCut cut,bool fixed_tiles,const ModelContract& model,const CompiledSerialExecution& compiled,MtpDecodeTargetParents::TiledPrompt& tiled,
+    const qwen_pp::PromptRoute& resolved,pair::StageCut cut,bool fixed_tiles,bool native_tail,
+    const ModelContract& model,const CompiledSerialExecution& compiled,MtpDecodeTargetParents::TiledPrompt& tiled,
     SerialSessionContext& session,HipMtpTargetHidden& target,HipMtpRuntime& runtime,
     const QualifiedMtpDraftPlan& qualified,const ActivatedMtpDraftPlan& activated,
     const ExecutionRuntimeResources& resources,DirectLaunchDispatcher& dispatcher,std::byte* held,std::string& receipt) {
@@ -12,16 +13,16 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
        !resources.model_weights || !tiled.block_owner ||
        tiled.block_owner->output_policy()==KnownWindowOutputPolicy::state_only)
         throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
-    const char* tiled_start=std::getenv("STRIX_MTP_TILED_START");
+    const char* tiled_start=::strix::levers::raw("STRIX_MTP_TILED_START");
     if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
-    const unsigned rank=std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
+    const unsigned rank=::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
     // A half-layer cut leaves the attention state of the cut layer with stage A.
     const auto state_begin=cut.state_begin();
     // Respect the ordinary MTP owner's tail ladder, rather than inventing a
     // partial-T numerical route for rows that single-node MTP runs serially.
     auto route_plan=tiled.numerical_plan;
     route_plan.rows=tiled.rows;
-    route_plan.schedule=qwen_bridge_plan_schedule(std::getenv("STRIX_QPF2K_SCHED"));
+    route_plan.schedule=qwen_bridge_plan_schedule(::strix::levers::raw("STRIX_QPF2K_SCHED"));
     route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
     route_plan.tiled_start=true;
     route_plan.ladder=tiled.ladder_tail_rows;
@@ -37,15 +38,22 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     QwenPlanCursor route_cursor;
     std::uint64_t legal_rows=0U;
+    bool serial_suffix = false;
     while(const auto unit=qwen_prompt_next(route_plan,route_cursor,legal_rows,tokens.size())) {
-        if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window) break;
+        if(unit->kind==QwenPlanKind::serial || unit->kind==QwenPlanKind::window) {
+            serial_suffix = unit->kind == QwenPlanKind::serial;
+            break;
+        }
         legal_rows=unit->end;
     }
     // The CLI pair block resolved the route once (resolve_pair_route: length policy, cost file, single tiles);
     // the hand-off runs that route, cut back to the rows the tiled plan carries.
     const auto route=qwen_pp::handoff_route(resolved,legal_rows,tiled.rows);
     const auto all_tokens=tokens;
-    if(fixed_tiles && route.prefix!=tokens.size())
+    if(native_tail && resolved.prefix != 0U &&
+       (route.prefix != resolved.prefix || (resolved.prefix != tokens.size() && !serial_suffix)))
+        throw std::invalid_argument("native pair tail does not match the solo tiled-to-serial boundary");
+    if(fixed_tiles && route.prefix!=tokens.size() && !native_tail)
         throw std::invalid_argument("forced pair MTP prefill requires the whole prompt on native tiles");
     if(!route.prefix) {
         if(rank==1U) return {};
@@ -80,7 +88,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
 #endif
         }
     };
-    const char* previous_range=std::getenv("STRIX_QWEN_PF_LAYER_RANGE");
+    const char* previous_range=::strix::levers::raw("STRIX_QWEN_PF_LAYER_RANGE");
     RestoreRange restore{previous_range?previous_range:"",previous_range!=nullptr};
 #ifdef _WIN32
     if(_putenv_s("STRIX_QWEN_PF_LAYER_RANGE",range.c_str())!=0)
@@ -90,7 +98,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         throw std::runtime_error("pair handoff MTP layer range update failed");
     auto link=std::make_unique<qwen_pp::PairTransport>(rank);
     if(fixed_tiles)
-        link->agree_prefill(rank,geometry,cut,frames,tokens,resources.model_weights->model_content_identity,
+        link->agree_prefill(rank,geometry,cut,frames,native_tail ? all_tokens : tokens,resources.model_weights->model_content_identity,
             session.state_layout_identity,tiled.numerical_plan.block.execution,tiled.numerical_plan.block.kernel,
             runtime.resources().binding().compatibility_identity);
     qwen_pp::Pipe pipe(rank,frames.units,
@@ -217,7 +225,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
         // The restored predictor has prefix-1 source rows and the held terminal
         // hidden row, exactly the existing session-resume frontier contract.
         TiledMtpPrompt suffix(all_tokens,model,compiled,tiled,session,target,runtime,qualified,activated,
-            resources,dispatcher,held,{}, {}, {},true);
+            resources,dispatcher,held,{}, {}, {},true,!native_tail);
         while(!suffix.done()) suffix.step();
         pending=suffix.finish(receipt);
     }

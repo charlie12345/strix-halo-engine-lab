@@ -27,6 +27,7 @@
 #include <fstream>
 #include <limits>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace {
 namespace a8 = strix::moe_q4k_a8;
@@ -1099,7 +1100,7 @@ int main(int argc, char** argv) {
                     std::printf("bench2 T%u g%u d%u power %.2f flavor %u %s core %d: median %.3f ms (min %.3f max %.3f) %.2f TOPS bits %s\n",
                         T, c.gate_type, c.down_type, power, c.flavor, c.full128 ? (c.gguf ? "real-full128" : "synthetic-full128") : c.gguf ? "real" : "synthetic", core, static_cast<double>(ms[ms.size() / 2]),
                         static_cast<double>(ms.front()), static_cast<double>(ms.back()), flop / (static_cast<double>(ms[ms.size() / 2]) * 1e9), same ? "IDENTICAL" : "DIFFER");
-                    static const bool p1stats = std::getenv("STRIX_QPF2K_MOE_P1STATS") && std::getenv("STRIX_QPF2K_MOE_P1STATS")[0] == '1';
+                    static const bool p1stats = ::strix::levers::raw("STRIX_QPF2K_MOE_P1STATS") && ::strix::levers::raw("STRIX_QPF2K_MOE_P1STATS")[0] == '1';
                     if (core == 257 && p1stats) {
                         const auto st = kr::prefill_p1_stats();
                         int khz = 0; check(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, 0), "wall clock rate");

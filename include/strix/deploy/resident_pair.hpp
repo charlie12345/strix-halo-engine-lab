@@ -12,11 +12,12 @@
 // The link cost in B/step is checked against the measured one-node step. `auto` never picks a
 // resident form: it keeps single (one node) or replica (two nodes). The command line and the server parse their
 // fields through one function (apply_field), so the same values give the same route digest.
-// The session protocol (open / step / cancel / return / reopen) runs over the pair's symmetric Exchange
-// (strix/deploy/binding.hpp), the same channel the deployment facts and plan agreement use.
+// Both ranks agree on open, return and reopen with the deployment's symmetric Exchange.
+// The layer-pair request loop accepts one-way step and cancellation frames from rank 0.
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -128,13 +129,16 @@ struct Admission {
     partition::Partition placement;      // layer Groups for the footprint and stage owners
 };
 
+inline constexpr std::size_t kControlFrameBytes = 4U + 4U + 16U + 8U;
+
 // Bytes one decode step moves over the link. tp2: two row joins per layer and slot (attention/recurrence, then the
-// expert block). Layer serving passes one seam row forward and one 8-byte token id back per slot across each cut.
+// expert block). Layer serving passes one coordinator frame, one seam row forward and one 8-byte token id back per
+// slot across each cut.
 [[nodiscard]] inline std::uint64_t step_link_bytes(partition::Form f, const LayerInventory& inv, std::uint32_t slots,
                                                    std::uint32_t stages = 2U) {
     if (f == partition::Form::tensor) return checked_mul(checked_mul(2ULL * inv.layers(), inv.tp_gather_bytes / 2U), slots);
     if (f == partition::Form::layers && stages >= 2U)
-        return checked_mul(checked_mul(checked_add(inv.decode_seam_bytes(), 8U), slots), stages - 1U);
+        return checked_mul(checked_mul(checked_add(inv.decode_seam_bytes(), kControlFrameBytes + 8U), slots), stages - 1U);
     return 0;
 }
 
@@ -250,7 +254,8 @@ enum class Owner : std::uint32_t { rank0 = 0, rank1 = 1, both = 2 };
     return layer < cut ? Owner::rank0 : Owner::rank1;
 }
 
-// Pair session over the symmetric Exchange. Each call is collective: both ranks make the same call in the same order.
+// Both ranks make the same calls in order. Setup and symmetric operations use Exchange. The layer pipeline can
+// take step instructions from the coordinator alone and return its existing result once the step completes.
 class Session {
 public:
     enum class State : std::uint32_t { closed, open, cancelled, returned, refused };
@@ -276,14 +281,27 @@ public:
     bool step(bool cancel) {
         if (state_ != State::open) throw std::logic_error("resident session step outside open state");
         const auto peer = swap(cancel ? Kind::cancel : Kind::step, ++steps_);
-        if (peer.epoch != epoch_ || peer.digest != digest_bytes() || peer.arg != steps_ ||
-            (peer.kind != Kind::step && peer.kind != Kind::cancel))
-            throw std::runtime_error("resident session step out of order");
-        if (cancel || peer.kind == Kind::cancel) {
-            state_ = State::cancelled;
-            return false;
+        check_step(peer);
+        return finish_step(cancel || peer.kind == Kind::cancel);
+    }
+
+    template <class Send, class Receive>
+    bool coordinator_step(bool cancel, const Send& send, const Receive& receive) {
+        if (state_ != State::open || a_.form != Form::layer_pair_serve)
+            throw std::logic_error("resident coordinator step requires an open layer pair");
+        if (rank_ == 1 && cancel) throw std::logic_error("resident coordinator step cancellation requires rank 0");
+        ++steps_;
+        if (rank_ == 0) {
+            const auto frame = encode(cancel ? Kind::cancel : Kind::step, steps_);
+            send(frame);
+        } else {
+            Wire frame{};
+            receive(frame);
+            const auto peer = decode(frame);
+            check_step(peer);
+            cancel = peer.kind == Kind::cancel;
         }
-        return true;
+        return finish_step(cancel);
     }
     // Return: rank 1 announces the state bytes it gives back; afterwards rank 0 owns every layer and decodes alone.
     std::uint64_t give_back(std::uint64_t local_state_bytes) {
@@ -321,21 +339,23 @@ public:
 private:
     enum class Kind : std::uint32_t { open = 1, step = 2, cancel = 3, give_back = 4 };
     struct Frame { Kind kind{}; std::uint32_t epoch = 0; std::array<char, 16> digest{}; std::uint64_t arg = 0; };
-    static constexpr std::size_t kWire = 4 + 4 + 16 + 8;
+    using Wire = std::array<std::byte, kControlFrameBytes>;
     std::array<char, 16> digest_bytes() const {
         std::array<char, 16> d{};
         std::copy_n(a_.digest.begin(), std::min<std::size_t>(a_.digest.size(), d.size()), d.begin());
         return d;
     }
-    Frame swap(Kind kind, std::uint64_t arg) {
-        std::array<std::byte, kWire> out{}, in{};
+    Wire encode(Kind kind, std::uint64_t arg) const {
+        Wire out{};
         const auto k = static_cast<std::uint32_t>(kind);
         const auto d = digest_bytes();
         std::memcpy(out.data(), &k, 4);
         std::memcpy(out.data() + 4, &epoch_, 4);
         std::memcpy(out.data() + 8, d.data(), 16);
         std::memcpy(out.data() + 24, &arg, 8);
-        x_(std::span<const std::byte>(out), std::span<std::byte>(in));
+        return out;
+    }
+    static Frame decode(const Wire& in) {
         Frame f;
         std::uint32_t pk = 0;
         std::memcpy(&pk, in.data(), 4);
@@ -344,6 +364,21 @@ private:
         std::memcpy(f.digest.data(), in.data() + 8, 16);
         std::memcpy(&f.arg, in.data() + 24, 8);
         return f;
+    }
+    Frame swap(Kind kind, std::uint64_t arg) {
+        const auto out = encode(kind, arg);
+        Wire in{};
+        x_(out, in);
+        return decode(in);
+    }
+    void check_step(const Frame& peer) const {
+        if (peer.epoch != epoch_ || peer.digest != digest_bytes() || peer.arg != steps_ ||
+            (peer.kind != Kind::step && peer.kind != Kind::cancel))
+            throw std::runtime_error("resident session step out of order");
+    }
+    bool finish_step(bool cancel) {
+        if (cancel) state_ = State::cancelled;
+        return !cancel;
     }
     unsigned rank_;
     Admission a_;

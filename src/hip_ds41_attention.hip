@@ -15,6 +15,7 @@
 #include "strix/attn/index_fp4_operands.hpp"
 #include "attn_core/select_threshold.hpp"
 #include "attn_core/sparse_flash_wmma.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -1573,7 +1574,7 @@ static unsigned select_slices(const SelectView& v) {
 }
 static dim3 select_merge_grid(const SelectView& v) { return dim3(v.pool == Pool::candidate_source ? 2U : 1U, v.rows); }
 bool select_v1() {
-    static strix::lever_cache<bool> on{[] { const char* e = std::getenv("STRIX_DS41_SELECT_V1"); return e != nullptr && e[0] == '1'; }};
+    static strix::lever_cache<bool> on{[] { const char* e = ::strix::levers::raw("STRIX_DS41_SELECT_V1"); return e != nullptr && e[0] == '1'; }};
     return on.get();
 }
 template <bool Legacy>
@@ -1609,7 +1610,7 @@ void set_attention_segment_hpw(int mode) { attention_segment_hpw_mode = mode; }
 void set_attention_min_blocks(unsigned blocks) { attention_min_blocks_value = blocks; }
 // the grid size below which a call takes fewer heads per wave (STRIX_DS41_ATTN_MIN_BLOCKS, default 40: one per two CUs)
 static unsigned attention_min_blocks() {
-    static strix::lever_cache<unsigned> env{[] { const char* e = std::getenv("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
+    static strix::lever_cache<unsigned> env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ATTN_MIN_BLOCKS"); return e != nullptr && e[0] != 0 ? static_cast<unsigned>(std::strtoul(e, nullptr, 10)) : 40U; }};
     return attention_min_blocks_value != 0U ? attention_min_blocks_value : env.get();
 }
 static bool attention_segment_hpw() {
@@ -1680,7 +1681,7 @@ void set_attention_lean(int mode) { attention_lean_mode = mode; }
 int attention_lean() {
     // default 3 (2 + permuted-key / dual-issue QK, PV addressing, rescale skip, spread exp), 2 softmax/PV + dequant, 1 softmax/PV only, 0 off
     static strix::lever_cache<int> env{[] {
-        return static_cast<int>(strix::ds41::decode_attention_lean(std::getenv("STRIX_DS41_ATTN_LEAN")));
+        return static_cast<int>(strix::ds41::decode_attention_lean(::strix::levers::raw("STRIX_DS41_ATTN_LEAN")));
     }};
     const int m = attention_lean_mode < 0 ? env.get() : attention_lean_mode;
     return m > 3 ? 3 : m;
@@ -1715,7 +1716,7 @@ static void launch_attention_floor(const AttentionView& v, hipStream_t stream) {
     hip_check(hipGetLastError(), "ds41 attention (key floor)");
 }
 void enqueue_attention_bf16_prefill(const AttentionView& v, hipStream_t stream, int variant) {
-    static strix::lever_cache<int> env_variant{[] { const char* e = std::getenv("STRIX_DS41_BF16_ATTN_VARIANT"); return e && e[0] == '2' ? 2 : 1; }};
+    static strix::lever_cache<int> env_variant{[] { const char* e = ::strix::levers::raw("STRIX_DS41_BF16_ATTN_VARIANT"); return e && e[0] == '2' ? 2 : 1; }};
     if (variant == 0) variant = env_variant.get();
     (void)attention_hpw(v); // retain the incumbent view validation
     if (v.key_floor != 0U) throw std::invalid_argument("ds41 BF16 prefill attention: no window key floor form");

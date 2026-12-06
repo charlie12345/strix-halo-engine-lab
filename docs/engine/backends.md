@@ -18,6 +18,13 @@ Gemma4 serving now executes its native grouped plans through this seam. Its
 existing target retains allocations, streams, kernels and numerical routes;
 resource adoption is separate and remains unqualified.
 
+The shared [exec catalogue](../../include/strix/exec/catalog.hpp) describes the
+operation forms used by HIP and CUDA stage programs. Each backend supplies the
+typed launch bindings for its kernels and supported operand forms. The
+[device instruction table](../../include/strix/lowprec/capability.hpp) is an
+input to admission alongside route, format and numerical policy.
+[Model specifications](../model-specification.md) · [Español](shared-cores.es.md#ejecución-y-admisión-de-pesos)
+
 ## Resources and ownership
 
 `Buffer`, `Queue` and `Event` are opaque, move-only RAII handles. Default,

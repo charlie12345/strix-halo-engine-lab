@@ -7,6 +7,7 @@
 #include "strix/hip/legacy_launch.hpp"
 #include <atomic>
 #include "glm/attn/glm_attn_tierb.hpp"
+#include "strix/levers.hpp"
 
 #include "glm/moe/glm_trellis_device.hpp"
 
@@ -445,7 +446,7 @@ std::atomic<int> g_table{-1};  // -1 not read yet; 0 legacy defaults; 1 table (s
 bool table_enabled() {
     int v = g_table.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char* s = std::getenv("STRIX_GLM_TIERB_TABLE");
+        const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_TABLE");
         const int want = (s == nullptr || *s == '\0' || std::stoi(s) != 0) ? 1 : 0;
         g_table.compare_exchange_strong(v, want);
         v = g_table.load(std::memory_order_relaxed);
@@ -500,9 +501,9 @@ unsigned workspace_counters() { return kSlots * kCntPerSlot; }
 Knobs env_knobs() {
     static const Knobs k = [] {
         Knobs r;
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_SG"); s != nullptr && *s != '\0') r.sg = static_cast<unsigned>(std::stoul(s));
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_PRIME"); s != nullptr && *s != '\0') r.prime = std::stoi(s) != 0 ? 1 : 0;
-        if (const char* s = std::getenv("STRIX_GLM_TIERB_TPW"); s != nullptr && *s != '\0') r.tpw = static_cast<unsigned>(std::stoul(s));
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_SG"); s != nullptr && *s != '\0') r.sg = static_cast<unsigned>(std::stoul(s));
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_PRIME"); s != nullptr && *s != '\0') r.prime = std::stoi(s) != 0 ? 1 : 0;
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_TIERB_TPW"); s != nullptr && *s != '\0') r.tpw = static_cast<unsigned>(std::stoul(s));
         return r;
     }();
     return k;

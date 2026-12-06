@@ -6,6 +6,7 @@
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_engram.hpp"
 #include "strix/ds41_layer.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -457,7 +458,7 @@ int main() {
     test_argmax(rng);
     test_engram_gate(rng);
     test_engram_dead();
-    if (const char* path = std::getenv("STRIX_DEEPSEEK41_GGUF")) test_real(path);
+    if (const char* path = ::strix::levers::raw("STRIX_DEEPSEEK41_GGUF")) test_real(path);
     if (failures) {
         std::cerr << failures << " failure(s)\n";
         return 1;

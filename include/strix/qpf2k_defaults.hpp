@@ -3,6 +3,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/profile/all_on_engaged.hpp"
 
@@ -92,7 +93,7 @@ inline bool cli_sched_defers(bool prefix_cache) noexcept {
 inline const char* long_context_item_suppression(const char* name, bool gsq = gsq_model) noexcept {
     if (baseline) return "baseline";
     if (gsq) return "gsq";
-    if (const char* d = std::getenv("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
+    if (const char* d = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
     if (const char* v = std::getenv(name); v && v[0] == '0') return "explicit-off";
     return nullptr;
 }
@@ -242,6 +243,33 @@ bool prepare_first_block_admission(bool early_setup, PrefillConstruction constru
     auto setup_session = live;
     hand_off(setup_session);
     return owner.prepare_prefill_geometry(setup_session);
+}
+// The single-request owner's startup first-block admission (CLI, before the generation request timer): which request
+// takes it and, when declined, the first condition that keeps the admission inside the first block. The first prompt
+// dispatch pays three cold costs: code-object loading (eager by default: strix/device/eager_code_load.hpp), the row
+// pools (reserved when the tiled owner is built, every route) and this immutable admission. The tiled capability prompt
+// route takes the same owner as the qualified route, so this one rule covers both. No kernel is launched and no
+// memory is reserved by the admission; it runs at most once per owner (prepare_first_block_admission).
+struct StartupFirstBlockRequest {
+    bool early_setup = false;            // options.early_setup (STRIX_QPF2K_EARLY_SETUP / --no-early-setup)
+    bool tiled_owner = false;            // a compiled tiled prefill plan and its owner exist
+    bool mtp = false, http_serve = false, session_cache = false, prefix_state = false, rtx_state = false;
+    bool request_timing = false;         // the generation request is timed (no recording / oracle mode)
+    std::uint64_t prompt_rows = 0, tile_rows = 0, next_position = 0;
+};
+// Empty when the startup admission is taken; else the reason it stays in the first block.
+constexpr std::string_view startup_first_block_decline(const StartupFirstBlockRequest& r) noexcept {
+    if (!r.early_setup) return "early-setup-off";
+    if (!r.tiled_owner) return "no-tiled-owner";
+    if (r.mtp) return "mtp";
+    if (r.http_serve) return "http-serve";
+    if (r.session_cache) return "session-cache";
+    if (r.prefix_state) return "prefix-state";
+    if (r.rtx_state) return "rtx-state";
+    if (r.prompt_rows < r.tile_rows) return "prompt-shorter-than-tile";
+    if (r.next_position != 0U) return "session-not-at-start";
+    if (!r.request_timing) return "untimed-request";
+    return {};
 }
 enum class PrefillOwner : unsigned { single_request, resident_server };
 struct Organization {

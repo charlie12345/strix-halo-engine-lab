@@ -8,6 +8,7 @@
 #include "ops/glu/glu_device.hpp"  // shared SwiGLU op (enqueue_swiglu_f32 binds Round::none)
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -71,13 +72,13 @@ std::uint32_t trellis_submit_sizes(std::uint32_t columns, std::uint32_t rows, st
 }
 bool trellis_headout_enabled() noexcept {
     static const bool on = [] {
-        const char* e = std::getenv("STRIX_DS41_TRELLIS_HEADOUT");
+        const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_HEADOUT");
         return e != nullptr && e[0] == '1';
     }();
     return on;
 }
 bool trellis_dense_full_enabled() noexcept {
-    static const bool on = [] { const auto* e = std::getenv("STRIX_DS41_TRELLIS_DENSE_FULL"); return e && e[0] == '1'; }();
+    static const bool on = [] { const auto* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_DENSE_FULL"); return e && e[0] == '1'; }();
     return on;
 }
 bool trellis_dense_row_slices_enabled() noexcept {
@@ -103,7 +104,7 @@ namespace {
 // STRIX_DS41_SHARED_GROUPED read once: -1 unset/empty (implicit default), 1 explicit on, 0 any other value (off).
 int shared_grouped_env() noexcept {
     static const int v = [] {
-        const auto* e = std::getenv("STRIX_DS41_SHARED_GROUPED");
+        const auto* e = ::strix::levers::raw("STRIX_DS41_SHARED_GROUPED");
         if (e == nullptr || e[0] == '\0') return -1;
         return e[0] == '1' ? 1 : 0;
     }();
@@ -916,7 +917,7 @@ constexpr std::uint32_t shared_down_input = dense_geometry::kGeometry.intermedia
 // read once: -1 unset/empty (implicit default), 1 explicit on, 0 any other value (off)
 int shared_down_env() noexcept {
     static const int v = [] {
-        const auto* e = std::getenv("STRIX_DS41_SHARED_DOWN_FUSED");
+        const auto* e = ::strix::levers::raw("STRIX_DS41_SHARED_DOWN_FUSED");
         if (e == nullptr || e[0] == '\0') return -1;
         return e[0] == '1' ? 1 : 0;
     }();

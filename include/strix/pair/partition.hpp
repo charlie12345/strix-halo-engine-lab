@@ -70,6 +70,10 @@ enum class StateOwner : std::uint8_t { decoder, layer_owner, head_share, every_r
 // One model, as its specification declares it. Bytes are what ONE rank alone reads or moves.
 struct Spec {
     std::string_view name;
+    std::string tensor_prefix;                // checkpoint namespace of the priced trunk
+    std::string head_prefix;                  // optional checkpoint name prefix relative to tensor_prefix
+    bool native_visits = false;              // price repeated reads and cut the native logical schedule
+    std::uint32_t prefill_chunk_rows = 0;    // optional upper width for priced pipeline windows
     std::uint32_t layers = 0;
     std::uint32_t width = 0;                  // residual width (elements)
     double resident_bytes = 0.0;              // weights one rank holds to run the whole model
@@ -83,6 +87,7 @@ struct Spec {
     std::uint32_t experts = 0, top_k = 0;     // routed experts per layer (0: none)
     double expert_bytes = 0.0, shared_expert_bytes = 0.0;
     split::Join expert_join = split::Join::slots; // slots: slot rows travel unreduced (exact); reduce: one partial row per rank
+    bool resident_experts = false;           // price expert-ID residency even when a whole model fits
     double head_bytes = 0.0;                  // final norm + output head
     std::uint32_t vocab_units = 1;
     // What crosses the link.
@@ -279,7 +284,7 @@ namespace detail {
     const std::uint32_t pass_rows = prefill ? q.rows : q.rows * q.ready_requests;
     const split::Pass pass{prefill ? split::Regime::prefill : q.rows > 1U ? split::Regime::verify : split::Regime::decode, pass_rows,
                            prefill ? std::max(q.windows, 1U) : 1U};
-    const auto model = stages(m, q, !whole_everywhere);
+    const auto model = stages(m, q, m.resident_experts || !whole_everywhere);
     const double out_rows = prefill ? double(q.rows) * double(pass.windows) : double(pass_rows);
     const double draft = !prefill && m.drafter && q.rows > 1U ? m.draft_ms : 0.0;
     const double handoff = prefill && !q.decode_keeps_layers ? c.link.ms(m.state_bytes_per_row * out_rows) : 0.0;

@@ -12,6 +12,7 @@
 #include "strix/dist/gpu_direct.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "deepseek41_prefill_resident.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1138,7 +1139,7 @@ int main(int argc, char** argv) try {
     }
     if (a.model.empty() || a.prompt_path.empty()) throw std::invalid_argument("usage: strix-deepseek41-prefill MODEL.gguf --prompt FILE ...");
     validate_embed_identity_args(a);
-    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && std::getenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
+    if (!a.task_levels.empty() && a.mem_guard_gib > 0.0 && ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB") == nullptr)  // the prefill checks its exact bytes too
         ::setenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB", std::to_string(a.mem_guard_gib).c_str(), 1);
     ttft_clock.on = a.ttft;
     ttft_clock.exec_to_main();

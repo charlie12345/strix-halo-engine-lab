@@ -790,14 +790,20 @@ top_k = 1
     const std::array records{place::Record{0, "mix", 64}, place::Record{1, "mix", 32},
         place::Record{0, "expert", 128}, place::Record{1, "expert", 256}, place::Record{1, "shared", 40},
         place::Record{-1, "head", 32}, place::Record{2, "draft", 8}};
-    const auto spec = place::partition_spec(*declared, records, [](std::string_view name, auto) {
+    const auto role = [](std::string_view name, auto) {
         if (name == "expert") return Role::experts;
         if (name == "head") return Role::head;
         if (name == "shared") return Role::shared_expert;
         return Role::mixer;
-    });
+    };
+    const auto spec = place::partition_spec(*declared, records, role);
     require(spec.resident_bytes == 560 && spec.mixer_bytes == 48 && spec.expert_bytes == 48 &&
             spec.shared_expert_bytes == 20 && spec.head_bytes == 32, "tensor table assigns resident and pass bytes");
+    const strix::core::LoopPlan loop{2, 1, 2, 3};
+    const auto repeated = place::partition_spec(*declared, records, role, &loop);
+    require(repeated.layers == 4 && repeated.resident_bytes == spec.resident_bytes && repeated.head_bytes == spec.head_bytes &&
+            repeated.mixer_bytes == 40 && repeated.expert_bytes == 56 && repeated.shared_expert_bytes == 30,
+            "native loop repeats pass reads and keeps resident weights unique");
     auto chain = spec;
     chain.layers = 6;
     const partition::Cluster cluster{{1000, 1000, 1000}, {}, {0.01, 100000}, partition::Graph::line};

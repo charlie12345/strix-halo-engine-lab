@@ -8,6 +8,7 @@
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_weights.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_formats.hpp"
@@ -83,7 +84,7 @@ c::A8Rows a8_of(const float* x, std::uint32_t rows, std::uint32_t width, c::Work
 }  // namespace
 
 int main(int argc, char** argv) try {
-    const char* path = std::getenv("STRIX_DS41_FIXTURE_GGUF");
+    const char* path = ::strix::levers::raw("STRIX_DS41_FIXTURE_GGUF");
     if (!path) {
         std::printf("STRIX_DS41_FIXTURE_GGUF not set: skipped\n");
         return 0;

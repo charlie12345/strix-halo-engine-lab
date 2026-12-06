@@ -75,6 +75,16 @@ scoring_func = "sqrtsoftplus"
 swiglu_limit = 10.0
 topk_method = "noaux_tc"
 
+[moe.a4_policy]
+a8_layers = ["0:all", "39:all"]
+evidence = "tools/a4_quality/README.md"
+group = [32, 32]
+rotation = [128, 128]
+smooth_alpha = 0.5
+smooth_down = "off"
+smooth_gate_up = "off"
+weight = "mse_clip"
+
 [tokens]
 bos_token_id = 0
 eos_token_id = 1

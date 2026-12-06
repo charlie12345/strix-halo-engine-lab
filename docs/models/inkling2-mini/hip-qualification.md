@@ -10,7 +10,7 @@ The HIP CLI, text HTTP service, CLI image input and CLI DSpark are connected. La
 | HIP vision | Shared tower and splice, CPU/media fixtures, standalone tower comparison | Compare pixels, tower hidden/projected rows, image placement, first language logits and complete continuation IDs. Run the built-in image recipe end to end. |
 | HIP DSpark | Separate `mtp.safetensors` shape validation, native drafter and synthetic device fixture | Official sidecar load, committed IDs/state vs serial, accepted/rejected windows and restore, with throughput and acceptance receipts. HTTP refuses DSpark. |
 | Profiles and context | BASE and FAST CLI/serve resolution, held-out gate, context and KV planning | Effective profile identity on integrated binary, quality and gain by regime, 1K–128K and long-context capacity/continuation. |
-| Placement | Single worker and two full-model replicas | Optional two-node throughput run. Layer, expert and tensor sharding require a stage/collective binding and native fidelity/transport testing. |
+| Placement | Single worker, two full-model replicas, shared PP/EP/TP predictions | Two-node throughput and native fidelity/transport checks for partitioned execution. |
 | Small reuse | Shared kernels and execution mechanisms | Small checkpoint contract and non-looped binding are tracked separately. |
 
 ## Device build and inputs
@@ -41,6 +41,19 @@ sha256sum "$b/strix-inkling2-mini-hip" "$b/strix-serve" "$model" "$tokenizer" \
 "$b/strix-inkling2-mini-inspect" "$model" "$MODEL_DIR/model.safetensors.index.json" \
   > "$OUT/checkpoint.txt"
 ```
+
+## Three-minute text and cache gate
+
+Prepare the binaries and reference pack before the device turn. Build `strix-hip-inkling2-mini-verify-rows-test` and the six `strix-hip-inkling2-mini-{attention-prepare,attention-projected-bias,attention,short-conv,residual,grouped}-test` targets in the HIP build. Use the official shard and record its SHA-256, the reference package revision and the machine settings as described above.
+
+The local reference pack contains `prompt.ids` with 2052 teacher tokens, plus `prefill.f32` and `decode.f32` with three full little-endian FP32 rows each. Each row is the 200058 scores after consuming the token at zero-based position 1023, 1024 or 1025. Use the checkpoint's independent reference for both arms. For prefill pass the first 1026 tokens and export its last three rows. For decode prefill 1023 tokens and feed the next three one at a time. `reference.json` has `schema` set to `inkling2-mini-boundary/v1`, `checkpoint_revision` set to the pinned revision, `reference_revision` identifying the independent implementation, `positions` equal to `[1023, 1024, 1025]`, and a `sha256` object keyed by the three data filenames. Set the two numerical limits before running.
+
+```bash
+python3 scripts/bench/inkling2/device-parity.py "$b" "$model" "$REF/boundary" "$OUT/boundary" \
+  --max-abs "$LOGIT_MAX_ABS" --max-rel-l2 "$LOGIT_MAX_REL_L2"
+```
+
+Append `--check-inputs` for an offline pack and binary preflight. The device command caps the operator and model run at 180 seconds and retains the logs and JSON verdict. The model fixture loads weights once. It compares independent logits and top-1 at the sliding-window boundary, then exercises the physical KV ring rollover. It captures live KV and convolution history, restores the prior checkpoint, discards a staged window and partially accepts a window across the wrap. It compares checkpoint bytes, full continuation scores and picks to serial execution on the same decoder. Independent per-visit operator tensors, block intermediates, complete generation IDs, and CLI/server and DSpark qualification have separate checks.
 
 ## Text, image and DSpark
 
@@ -142,58 +155,13 @@ done
 Run on an otherwise idle device. Measure the default HTTP path first. `ttft_ms` is client request-to-first-content. Prefill and decode rates use the server receipt. `VmHWM` is peak process RSS in KiB. GTT is device-wide sampled bytes. Record minimum MemAvailable separately on UMA to avoid double-counting. The commands run three interleaved trials per tier and context, with a fresh server per run and the model already loaded at request time. At 1M the prompt leaves room for 64 generated IDs. Record any admission refusal and its cause.
 
 ```bash
-source scripts/bench/common/runlib.sh
-run_case() (
-  set -euo pipefail
-  n=$1 tier=$2 round=$3 route=${4:-default}
-  mode_args=()
-  if [ "$route" = q8 ]; then mode_args=(--qualify-q8); fi
-  dir="$OUT/http-$n-$tier-$route-$round"
-  mkdir "$dir"
-  "$b/strix-serve" --model inkling2-mini --profile "$tier" \
-    --bind 127.0.0.1 --port 18197 --context "$((n + 64))" --slots 1 -- \
-    --checkpoint "$model" --tokenizer "$tokenizer" --backend hip "${mode_args[@]}" \
-    > "$dir/server.log" 2>&1 &
-  server_pid=$!
-  trap 'kit_sampler_stop; kill -INT "$server_pid" 2>/dev/null || true; wait "$server_pid" || true' EXIT
-  printf '%s\n' "$server_pid" > "$dir/pid"
-  kit_sampler_start "$dir"
-  for attempt in $(seq 1 1800); do
-    if curl -fsS --max-time 1 http://127.0.0.1:18197/health > "$dir/health.json" 2>/dev/null; then break; fi
-    kill -0 "$server_pid"
-    sleep 1
-  done
-  test -s "$dir/health.json"
-  python3 scripts/bench/inkling2/http-qualification.py http://127.0.0.1:18197 \
-    "$FIXTURES/prompt-$n.ids" "$n" --generate 64 > "$dir/request.json"
-  awk '/^VmHWM:/{print $2}' "/proc/$server_pid/status" > "$dir/peak-rss-kib.txt"
-  kit_sampler_stop
-  awk 'NF==9{if(!n||$6>peak) peak=$6; if(!n||$7<avail) avail=$7; n++}
-       END{if(!n) exit 1; print peak, avail}' "$dir/samples.tsv" > "$dir/peak-gtt-bytes-min-available-kib.txt"
-  kill -INT "$server_pid"
-  wait "$server_pid"
-  trap - EXIT
-)
-for n in 1024 8192 32768 131072; do
-  round=0
-  for tier in exact fast fast exact exact fast; do
-    run_case "$n" "$tier" "$((round+=1))"
-  done
-done
-run_case 1048512 exact 1
+bash scripts/bench/inkling2/hip-qualification.sh "$b" "$MODEL_DIR" "$FIXTURES" "$OUT/http"
+python3 scripts/bench/inkling2/qualification-table.py "$OUT/http" --require-complete --write
 ```
 
-For a separate gain check of explicit Q8_0, run the same function on each admitted band with interleaved controls and verify the selected storage in the server log.
+The kit emits a rendered copy at `$OUT/http/hip-qualification.md`. The optional `--write` above applies the eight default-arm rows to this document. The generator uses medians of the three timing trials, the largest RSS and GTT peaks, and the lowest available memory. It checks full completion IDs and the recorded arithmetic policy across trials within a tier. Review the referenced receipts and hardware metadata before publishing. Pass `long` or `q8` as the final kit argument and use a separate output directory for the long-context or explicit Q8_0 runs. Record their admission and quality verdicts separately.
 
-```bash
-for n in 1024 8192 32768 131072; do
-  for trial in 1 2 3; do
-    run_case "$n" exact "q8-control-$trial"
-    run_case "$n" fast "$trial" q8
-  done
-done
-```
-
+<!-- inkling2-hip-http:begin -->
 | Input tokens | Tier | Effective route/identity | TTFT ms | Prefill tok/s | Decode tok/s | Peak RSS KiB | Peak GTT bytes | Min available KiB | Receipt |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
 | 1024 | BASE | Pending | | | | | | | |
@@ -205,6 +173,21 @@ done
 | 131072 | BASE | Pending | | | | | | | |
 | 131072 | FAST | Pending | | | | | | | |
 | 1048512 | BASE | Pending | | | | | | | |
+
+<!-- inkling2-hip-http:end -->
+
+## Placement predictions
+
+For a topology of at least three ranks with measured memory and link parameters, include the checkpoint shard and a workload size. Both entry points print the shared `multi_device.partitions[].line` prediction in effective configuration.
+
+```bash
+strix run inkling2-mini --backend hip --asset "$model" --topology "$TOPOLOGY" \
+  --placement-prompt-rows 32768 --placement layers --profile exact --print-effective-config
+strix-serve --model inkling2-mini --backend hip --asset "$model" --topology "$TOPOLOGY" \
+  --placement-prompt-rows 32768 --placement layers --profile exact --print-effective-config
+```
+
+`layers` predicts pipeline prefill over logical visit cuts with windows of up to 8192 tokens and charges a state handoff for single-rank decode. The seam cost uses the largest cut payload. The state cost uses full-context BF16 KV for all visits, an upper bound before local-window clipping. `--placement tensor --profile fast` inspects TP with a partial-sum fold across GQA groups and EP with expert-ID residency and routed rows returned in slot order. `exact` refuses TP with that fold. These are cost predictions. The shared launcher admits single-device execution and the router admits replicas. The standalone two-rank prefill binder has its own device gates.
 
 For the optional replica arm, start both workers and the router as in the [two-node example](README.md#two-nodes-replicas), with the checkpoint, tokenizer, profile, context and slots of the single-worker control. Set `SINGLE` and `PAIR` to the respective base URLs. Verify complete response IDs and each worker's request count. Record one- and two-worker prefill and decode rates and ratios, batch makespan, aggregate throughput and per-node peak memory.
 

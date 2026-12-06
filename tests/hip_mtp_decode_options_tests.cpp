@@ -332,8 +332,26 @@ void campaign_defaults_contract(){
     require(wide_only.ngram_draft && wide_only.ngram_context && wide_only.ngram_copy_edit && wide_only.ngram_wide_only,
         "wide parses as the extension plus an observing copy drafter");
     require(!copied.ngram_wide_only && !context.ngram_wide_only && !n.ngram_wide_only,"only =wide is observe-only");
+    mode.back()="--mtp-ngram-draft=first";
+    const auto first=parse(mode).mtp;
+    const auto batch_first=mtp_batch_lookup(first,nullptr,true);
+    require(first.ngram_lookup_first && first.ngram_context && !first.ngram_copy_edit && !first.ngram_wide_only &&
+        batch_first.on && !batch_first.default_context && !first.depth_policy.enabled(),
+        "lookup-first is the explicit CLI and HTTP context source, independent of confidence depth");
+    auto depth=mode;
+    depth.push_back("--mtp-confidence-cut=0.9");
+    reject(depth,"confidence depth requires an explicit FAST or TURBO tier");
+    depth.insert(depth.end(),{"--profile","exact"});
+    reject_as(depth,"MTP confidence depth requires --profile fast or turbo","confidence depth refuses EXACT");
+    depth.back()="fast";
+    require(parse(depth).mtp.depth_policy.enabled() && !parse(depth).mtp.depth_policy.accepts(0.8F),
+        "FAST resolves the explicit confidence depth");
+    depth.back()="turbo";
+    require(parse(depth).mtp.depth_policy.enabled(),"TURBO resolves the same explicit confidence depth");
+    depth.push_back("--mtp-confidence-cut=0.8");
+    reject(depth,"confidence depth cannot be specified twice");
     mode=request();mode.push_back("--mtp-ngram-draft=maybe");
-    reject_as(mode,"--mtp-ngram-draft is on, off, auto, ctx, copy or wide","an unknown n-gram mode is rejected");
+    reject_as(mode,"--mtp-ngram-draft is on, off, auto, ctx, copy, wide or first","an unknown n-gram mode is rejected");
     mode=request();mode.insert(mode.end(),{"--mtp-ngram-draft=off","--mtp-ngram-draft"});
     reject(mode,"duplicate n-gram option rejected");
     mode=request();mode.push_back("--mtp-ngram-draft");

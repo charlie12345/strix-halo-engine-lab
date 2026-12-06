@@ -1,5 +1,6 @@
 // MiniMax DSpark drafter EXL3 linears (see draft_lin.hpp).
 #include "draft_lin.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -48,7 +49,7 @@ constexpr std::uint32_t kK = 1, kV = 2;  // kinds the context appends also run a
 }  // namespace
 
 DraftLinears::Mode DraftLinears::mode_from_env() {
-    const char* e = std::getenv("STRIX_MM_DRAFT_LIN");
+    const char* e = ::strix::levers::raw("STRIX_MM_DRAFT_LIN");
     if (e == nullptr || std::string(e) == "opt") return Mode::opt;
     if (std::string(e) == "lib") return Mode::lib;
     if (std::string(e) == "load") return Mode::load;

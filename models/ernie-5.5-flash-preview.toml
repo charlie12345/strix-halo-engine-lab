@@ -96,6 +96,18 @@ hidden_act = "situ"
 activation_situ_beta = 4.0
 activation_situ_linear_beta = 25.0
 
+# W4A4 expert activation recipe (strix/lowprec/a4_policy.hpp, contract moe-a4-policy-v1): [gate_up, down] pairs.
+# A FAST candidate until its gate v2 receipt (wave4 TICKET); EXACT never reads it. a8_layers keep the A8 class.
+[moe.a4_policy]
+rotation = [128, 128]
+group = [32, 32]
+weight = "mse_clip"
+smooth_gate_up = "off"
+smooth_down = "off"
+smooth_alpha = 0.5
+a8_layers = ["1:all", "42:all"]
+evidence = "tools/a4_quality/README.md"
+
 [extras]
 hc_mult = 4
 hc_post_magnitude = 2.0

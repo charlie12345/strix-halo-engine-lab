@@ -157,7 +157,7 @@ int main(int argc, char** argv) try {
     invalid = original;
     invalid.rope_theta = std::numeric_limits<double>::infinity();
     refuses([&] { (void)describe_model_toml(invalid); }, {"nonfinite"});
-    expect(checks == 234, "original adapted suite keeps 234 checks (231 + moe.prefill_operands exported leaf)");
+    expect(checks == 258, "original adapted suite keeps 258 checks (231 + moe.prefill_operands + 8 moe.a4_policy leaves)");
     std::cout << "deepseek41 reconciled baseline: " << checks << " checks, " << failures << " failures\n";
     // Supported canonical forms stay parser-positive; DS shape/type policy is separate.
     const auto supported = md::parse("x = {a = 'literal', b = [1, \"two\", 2.0, true], c = {}}\n");

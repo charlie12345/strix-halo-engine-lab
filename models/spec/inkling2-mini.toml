@@ -15,8 +15,8 @@
 # Residual shapes, checked against run_layer: add_residual (!block_start) = convolve_add(attention, conv, residual = x,
 # sum = residual, convolution_first, no round): residual = conv_attn + x unrounded (fp add commutes: same bits as the
 # declared [x, conv_attn]). layer_out = residual + conv_moe rounded to bf16 (convolution_first = false). On block_start
-# the production walk writes conv_attn alone into `residual` and hands x to the block bank (no add); the declared
-# save_block (copy [x, conv_attn] -> residual) names that hand-over: x goes to the bank, residual = conv_attn.
+# the production walk writes conv_attn alone into `residual` and hands x to the block bank (no add). save_block states
+# that hand-over with `moves`: x -> residual_bank (the new block), conv_attn -> residual (no add, no rounding).
 [model]
 schema = "strix-model/v2"
 id = "inkling2-mini"
@@ -90,7 +90,7 @@ stage = [
     { id = "attend", op = "attend", in = ["q", "rel", "gate", "sink", "kv_rows"], out = "context_row", form = "prepared_gqa", rows = "cross_row", attn = { bias = "relative", sinks = true, window = 1024, value_norm = "rms", gate = "sigmoid", keys = "dense", rope = "none", kv = "bf16", prep = ["conv4", "clip", "append"] }, call = "attention", kernels = 0 },
     { id = "attn_out", op = "linear", in = ["context_row"], out = "attention", weight = "model.llm.layers.{L}.attn.wo_ud.weight", operand = { rows = "hidden", cols = "heads*head_dim" }, call = "attention", kernels = 0 },
     { id = "attn_conv", op = "elementwise", in = ["attention"], out = "conv_attn", form = "conv4", call = "attention", kernels = 0 },
-    { id = "save_block", op = "copy", in = ["x", "conv_attn"], out = "residual", when = "block_start" },
+    { id = "save_block", op = "copy", in = ["x", "conv_attn"], out = "residual", moves = { x = "residual_bank", conv_attn = "residual" }, when = "block_start" },
     { id = "add_residual", op = "combine", in = ["x", "conv_attn"], out = "residual", form = "add", entry = "residual.add_mix", when = "!block_start", call = "attention", kernels = 0 },
     { id = "moe_read", op = "mix", in = ["residual", "residual_bank"], out = "moe_rows", form = "residual_bank", weight = "model.llm.attn_res.mlp_queries.{L}", operand = { rows = 1, cols = "hidden" }, call = "moe" },
     { id = "moe_input", op = "norm", in = ["moe_rows"], out = "expert_in", form = "message_rms", call = "moe", kernels = 0 },

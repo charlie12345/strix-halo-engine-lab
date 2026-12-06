@@ -67,6 +67,7 @@
 #include "glm_rank_startup.hpp"
 #include "glm_pair_hello.hpp"
 #include "glm_rank_transport.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/dist/communicator_hip.hpp"
 #include "glm_route_levers.hpp"
@@ -1364,14 +1365,14 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
             else if (strix::session::speculation_opt_out_argument(a)) serve_mtp = false;
             else throw std::invalid_argument("unknown option " + a);
         }
-        if (const char* b = std::getenv("STRIX_GLM_SERVE_BATCH"); b != nullptr && std::string(b) == "0") serial = true;
+        if (const char* b = ::strix::levers::raw("STRIX_GLM_SERVE_BATCH"); b != nullptr && std::string(b) == "0") serial = true;
         if (strix::envcfg::flag("STRIX_GLM_SERVE_COHORT", false, strix::EnvFlagMatch::exact)) cohort_route = true;
-        if (const char* s = std::getenv("STRIX_GLM_SERVE_SHORT_FIRST"); s != nullptr && *s != '\0') short_first = std::string(s) != "0";
+        if (const char* s = ::strix::levers::raw("STRIX_GLM_SERVE_SHORT_FIRST"); s != nullptr && *s != '\0') short_first = std::string(s) != "0";
         if (short_first_flag >= 0) short_first = short_first_flag != 0;
-        if (const char* m = std::getenv("STRIX_GLM_SERVE_MTP"); m != nullptr && std::string(m) == "0") serve_mtp = false;
+        if (const char* m = ::strix::levers::raw("STRIX_GLM_SERVE_MTP"); m != nullptr && std::string(m) == "0") serve_mtp = false;
         if (strix::session::speculation_environment_off(std::getenv(strix::session::speculation_environment))) serve_mtp = false;
         bool serve_g2 = true;
-        if (const char* g = std::getenv("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
+        if (const char* g = ::strix::levers::raw("STRIX_GLM_SERVE_G2"); g != nullptr && std::string(g) == "0") serve_g2 = false;
         const bool sparse_g2 = strix::glm::pf::aux::enabled("STRIX_GLM_SERVE_G2_SPARSE");
         if (mtp_cycles == 0 || mtp_cycles > gs::kMaxMtpCycles) throw std::invalid_argument("--mtp-cycles 1..64");
         if (opt.capacity == 0 || opt.capacity % 4 != 0) throw std::invalid_argument("--capacity must be a positive multiple of 4");
@@ -1487,7 +1488,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         std::string prefill_mode = eff.prefill;
         if (prefill_mode != "ref" && prefill_mode != "gemv" && prefill_mode != "wmma")
             throw std::invalid_argument("prefill must resolve to ref, gemv or wmma");
-        const char* oom = std::getenv("STRIX_GLM_OOM_SCORE_ADJ");
+        const char* oom = ::strix::levers::raw("STRIX_GLM_OOM_SCORE_ADJ");
         if (!(oom != nullptr && std::string(oom) == "keep") && !ge::mem::set_oom_score_adj(oom ? std::atoi(oom) : 1000))
             std::fprintf(stderr, "warning: could not set oom_score_adj\n");
         std::printf("rank %u: pid %d, slots %u capacity %llu max-rows %u prefill %s identity %s batch %s\n", opt.rank,
@@ -1794,7 +1795,7 @@ int strix::glm::serve::run_serve(int argc, char** argv, const strix::serve::Serv
         std::signal(SIGTERM, on_signal);
         std::signal(SIGPIPE, SIG_IGN);
         // Score dumps reuse the final-logits buffer before the serving call returns.
-        const char* score_last = std::getenv("STRIX_GLM_PF_SCORE_LAST");
+        const char* score_last = ::strix::levers::raw("STRIX_GLM_PF_SCORE_LAST");
         const bool sampling_vote = (!score_last || !*score_last) && sv::pair_sampling_replays_seeds();
         const auto defer_regime = sv::defer_wide_draft_context_enabled() ? sv::lane_spec_regime_max_live() : 0U;
         if (!cohort_route && defer_regime != 0U) sv::report_draft_context({0U, 0U, "shared-cohort-required"});

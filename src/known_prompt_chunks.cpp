@@ -2,6 +2,7 @@
 #include "strix/known_prompt_chunks.hpp"
 #include "strix/known_prefill_limits.hpp"
 #include "strix/qpf2k_defaults.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/serial_decode_replay.hpp"
 
@@ -90,8 +91,8 @@ bool KnownPromptChunkCursor::advance() {
     // blocks of a multiple of 128 rows (at most T), each as the first rows of the T owner's arena, instead of T blocks and
     // the 1024/256 tails; the last remaining mod 128 rows then run as the ladder runs them (64/16 tails, serial rows).
     // Bit 4: the ladder's leading multiple-of-128 tail units merged into one partial block of the T owner.
-    static const bool balanced_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
-    static const bool merged_raw=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+    static const bool balanced_raw=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+    static const bool merged_raw=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     const bool defaults_off=qpf2k::suppressed(qpf2k::Item::sched,windows_.gsq_model());
     const bool balanced_env=balanced_raw&&!defaults_off,merged_env=merged_raw&&!defaults_off;
     // Per prompt (decided at its first unit): only where the balanced plan is bitwise equal to the ladder.
@@ -140,7 +141,7 @@ bool KnownPromptChunkCursor::advance() {
         deferred_=false;
         try {windows_.finish_deferred();} catch(...) {progress_.failed=true;has_logits_=false;selection_.reset();throw;}
     }
-    static const bool defer_env=[]{const char* v=std::getenv("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&2UL)!=0UL;}();
+    static const bool defer_env=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_SCHED");return v&&(std::strtoul(v,nullptr,0)&2UL)!=0UL;}();
     const bool defer=headless&&defer_env&&!defaults_off&&request_.schedule_extensions&&request_.schedule_defer&&!tail&&backend==&windows_&&remaining-block>=(balanced?16U:request_.logical_rows);
     const auto rows=window?block:1U;
     const KnownPromptChunkUnit unit{progress_.next_position,progress_.next_position+rows,

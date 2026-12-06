@@ -1,6 +1,7 @@
 #include "strix/token_sampling.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/fnv.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -125,7 +126,7 @@ SpeculationRngIdentity token_sampling_rng(const TokenSamplingPolicy& policy,std:
 
 bool token_sampling_request_identity_counts() {
     static const bool counter=[] {
-        const char* v=std::getenv("STRIX_SAMPLING_REQUEST_IDENTITY");
+        const char* v=::strix::levers::raw("STRIX_SAMPLING_REQUEST_IDENTITY");
         if(!v || !*v || std::strcmp(v,"0")==0 || std::strcmp(v,"single")==0) return false;
         // The counter mode gave each request an identity from its admission order, so the same request with the
         // same seed drew different tokens depending on what arrived before it. It is retired: a client that wants
@@ -160,19 +161,19 @@ TokenSamplerOptions validate_sampling_startup_environment_only(SampledAcceptance
 TokenSamplerOptions token_sampler_options_from_environment(SampledAcceptance unset_acceptance) {
     TokenSamplerOptions out;
     out.acceptance=unset_acceptance;
-    if(const char* v=std::getenv("STRIX_MTP_SAMPLED_ACCEPT"); v && *v) {
+    if(const char* v=::strix::levers::raw("STRIX_MTP_SAMPLED_ACCEPT"); v && *v) {
         if(std::strcmp(v,"coupled")==0) out.acceptance=SampledAcceptance::coupled;
         else if(std::strcmp(v,"rejection")==0) out.acceptance=SampledAcceptance::rejection;
         else require(false,"STRIX_MTP_SAMPLED_ACCEPT must be rejection or coupled");
     }
-    if(const char* v=std::getenv("STRIX_MTP_SAMPLED_ARGMAX_BELOW"); v && *v) {
+    if(const char* v=::strix::levers::raw("STRIX_MTP_SAMPLED_ARGMAX_BELOW"); v && *v) {
         char* end=nullptr;
         const double t=std::strtod(v,&end);
         require(end && *end=='\0' && std::isfinite(t) && t>=0.0 && t<=100.0,
             "STRIX_MTP_SAMPLED_ARGMAX_BELOW must be a temperature in [0, 100]");
         out.argmax_draft_below=static_cast<float>(t);
     }
-    if(const char* v=std::getenv("STRIX_MTP_SAMPLED_FORCE_REJECT"); v && *v) {
+    if(const char* v=::strix::levers::raw("STRIX_MTP_SAMPLED_FORCE_REJECT"); v && *v) {
         if(std::strcmp(v,"rotate")==0) out.force_reject_row=TokenSamplerOptions::forced_rejection_rotate;
         else {
             require(v[1]=='\0' && v[0]>='0' && v[0]<='7',"STRIX_MTP_SAMPLED_FORCE_REJECT must be a row 0..7 or rotate");

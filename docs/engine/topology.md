@@ -22,8 +22,6 @@ rank = 0                               # ranks are 0..N-1, unique, contiguous
 host = "node-a"                        # optional: matched against this machine's host name
 profile = "strix-halo-128"             # a device model of the catalogue (strix-device-plan --list), or "custom"
 memory_gib = 124                       # optional usable device memory for placement
-bandwidth_gbytes_ps = 243              # optional measured memory rate
-fp16_tflops = 59.4                     # optional dense FP16 rate
 units = 40                             # optional CU / SM count
 roles = ["prefill", "decode"]          # optional; absent = every multi-node role
 
@@ -34,10 +32,11 @@ profile = "strix-halo-128"
 [links.ab]
 between = ["a", "b"]
 class = "usb4"                         # same classes as the device declaration
-gbps_measured = 36.6                   # optional measured useful Gbit/s; replaces the nominal class rate
-rtt_us_measured = 30                   # optional
 port = "usb4-0"                        # optional shared resource; two links between the same nodes need two ports
 ```
+
+Optionally supply `bandwidth_gbytes_ps` and `fp16_tflops` per node and
+`gbps_measured` and `rtt_us_measured` per link when placement has those facts.
 
 A node may differ from the others in every fact: memory, memory rate, compute and links. Each value is printed with
 where it came from: `declared`, `profile`, `observed` (discovery), `legacy` or `unknown`. Unknown is not a guess:
@@ -73,7 +72,7 @@ memory above what the node reports.
 
 ```text
 topology: source=two.toml name=two-node-usb4 ranks=2 local=1(b) uniform=yes nodes=a[r0 host=node-a strix-halo-128
-gfx1151 124GiB(declared) 243GB/s(profile) 59.4TF(profile)],b[...] links=ab[a-b usb4 4.58GB/s nominal rtt=30us
+gfx1151 124GiB(declared)],b[...] links=ab[a-b usb4
 port=link-ab] id=...
 ```
 
@@ -89,6 +88,33 @@ each one reads the topology; today's two-node result is the invariant of every s
 Tests: `tests/device_topology_tests.cpp` (1, 2 equal, 2 unequal, 3 and 4 nodes, invalid files, legacy shape,
 identity, discovery, the link-graph bridge), target `strix-device-topology-tests`.
 
+## N-node partition forms
+
+The shared host planner in `include/strix/pair/partition.hpp` takes a model
+`partition::Spec`, the cluster's ranks and link graph, and a query for prefill or
+decode. It returns layer ranges and sharing groups, join and transfer costs,
+head and drafter placement, and sequence state ownership. The planner uses the
+shared `split_plan.hpp` cost model and can price mesh, ring and line links.
+
+| Form | Work and state |
+|---|---|
+| `single` | One rank runs the pass. It can receive state from a distributed prefill. |
+| `replica` | Each rank holds a complete model and serves independent requests. |
+| `layers` | Contiguous layer ranges form a pipeline. Residual rows cross cuts and layer owners can retain state for decode. |
+| `rotated` | Ready decode cohorts rotate through the layer stages, with state held by the layer owners. |
+| `tensor` | Ranks share the work within each layer and join partial outputs. |
+| `grouped` | A pipeline of rank groups partitions layers between groups and divides each group's layers internally. |
+| `rows` | A speculative decode window is split by position across ranks with whole-model replicas. Earlier positions send new KV to later positions. |
+
+These are planner forms. The separate `[multi_device]` policy controls launcher
+selection and `executed_by` reports whether that launcher has an executor. Inspect
+the decision before starting a model. Each new form requires a bound transport,
+collectives and state hand-off for the selected route. Existing two-rank reference
+orders and the `reference` wire preserve their established contracts. A reduction
+with a different fold order needs its own numerical identity. Host tests check the
+N-rank predictions and two-rank compatibility (`strix-pair-partition-tests`).
+[Model placement policy](adding-a-model.md)
+
 ## Bound today
 
 - Device gate: every HIP binary's `bind_hip_main` takes `--topology FILE` / `--node ID` and prints `topology:` beside
@@ -99,10 +125,8 @@ identity, discovery, the link-graph bridge), target `strix-device-topology-tests
   PCIe/OCuLink refused); explicit `--rank/--peer/--transport` still win. The pair route has two ranks: a file with
   another node count is refused with the reason. Without a file the legacy flags behave exactly as before.
 - Qwen `--print-effective-config` carries the `"topology"` member when the process resolved one.
-- One link-rate source: `link_class.hpp` is the only class table (`interconnects()` is a view of it). Decisions tuned
-  on a protocol-level rate keep it as a named calibration row there (relay host path 4,400 MB/s; layer-cut handoff
-  118 / 290 / 1,180 / 4,600 MB/s; host egress 125 MB/s). Rule: declared measurement > calibration of the class > class
-  nominal. No file, or the lab's two-node `usb4` file without a measurement, gives exactly the former numbers.
+- `link_class.hpp` owns rates and named protocol calibrations. A declared measurement
+  takes precedence over a class calibration, which takes precedence over the nominal class rate.
 - One placement planner for layer chains (`include/strix/pair/chain.hpp`), bound to the declaration by
   `include/strix/pair/chain_topology.hpp`: ranks in rank order on a line, memory per node, prefill rate scaled by each
   node's `fp16_tflops` over the fastest one, line links at the declared rate. With every node's memory declared, a

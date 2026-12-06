@@ -6,6 +6,7 @@
 #include "strix/model_description.hpp"
 #include "strix/profile/all_on.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -456,10 +457,10 @@ void binding_tests(const std::filesystem::path& root) {
     {
         // An exact lever (HC normalized recompute) is exported under FAST; a pending-gate lossy one is not.
         const auto scope = ao::begin(&desc, Name::fast, "hip", "", out, true, args);
-        require(std::string(std::getenv("STRIX_QPF2K_HC_RECOMPUTE_NORM") ? std::getenv("STRIX_QPF2K_HC_RECOMPUTE_NORM") : "") == "1",
+        require(std::string(::strix::levers::raw("STRIX_QPF2K_HC_RECOMPUTE_NORM") ? ::strix::levers::raw("STRIX_QPF2K_HC_RECOMPUTE_NORM") : "") == "1",
                 "an exact lever is exported under fast");
-        require(std::getenv("STRIX_QPF2K_MOE_ROUTE_BF16") == nullptr, "a pending-gate lossy lever is not exported under fast");
-        require(std::string(std::getenv("STRIX_QWEN_ROUTER_BF16")) == "0", "an explicit value is not overwritten");
+        require(::strix::levers::raw("STRIX_QPF2K_MOE_ROUTE_BF16") == nullptr, "a pending-gate lossy lever is not exported under fast");
+        require(std::string(::strix::levers::raw("STRIX_QWEN_ROUTER_BF16")) == "0", "an explicit value is not overwritten");
         require(out.str().starts_with("all-on: tier=fast backend=hip levers="), "header line");
         require(out.str().find("lever qwen_hc_recompute source=all-on\n") != std::string::npos, "printed lever line");
         const char* exported = std::getenv(ao::kLeversEnv);
@@ -473,7 +474,7 @@ void binding_tests(const std::filesystem::path& root) {
         const auto second = ao::begin(&desc, Name::fast, "hip", "", again, true, args);
         require(again.str().empty(), "a second shell prints and applies nothing");
     }
-    require(std::getenv("STRIX_QPF2K_HC_RECOMPUTE_NORM") == nullptr && std::getenv(ao::kLeversEnv) == nullptr,
+    require(::strix::levers::raw("STRIX_QPF2K_HC_RECOMPUTE_NORM") == nullptr && std::getenv(ao::kLeversEnv) == nullptr,
             "the scope restores the environment");
     // Dry run: arguments and lines, no exports.
     std::ostringstream dry;

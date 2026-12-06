@@ -6,6 +6,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include "strix/levers.hpp"
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -606,7 +607,7 @@ int restart_child() {
                                                  "fixture", 8, 8, 1, 1, 1.1, 0.01, "host fixture"};
     const auto r = pr::resolve(pr::Name::fast, inputs, synthetic, std::span(&timing, 1));
     pr::apply(r);
-    if (!std::getenv("STRIX_TEST_PROFILE_REEXEC")) {
+    if (!::strix::levers::raw("STRIX_TEST_PROFILE_REEXEC")) {
         if (!pr::export_environment("STRIX_TEST_PROFILE_REEXEC", "1")) return 4;
         ::execl("/proc/self/exe", "qwen-product-profile-tests", "--restart-child", nullptr);
         return 2;

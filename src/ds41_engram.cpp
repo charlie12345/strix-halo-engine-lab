@@ -2,6 +2,7 @@
 // and the table locations. Hash, reader and row decode live in src/engram.
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/ds41_engram.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/ds41_formats.hpp"
 #include "strix/env_flags.hpp"
@@ -42,7 +43,7 @@ std::uint64_t engram_payload_cache_budget() {
     std::uint64_t kib = 0, available = 0;
     while (info >> key >> kib >> unit) if (key == "MemAvailable:") { available = kib * 1024U; break; }
     std::uint64_t budget = std::min<std::uint64_t>(available / 64U, 256ULL << 20U);
-    if (const char* v = std::getenv("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB")) {
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_ENGRAM_PAYLOAD_CACHE_MIB")) {
         char* end = nullptr;
         errno = 0;
         const auto mib = std::strtoull(v, &end, 10);

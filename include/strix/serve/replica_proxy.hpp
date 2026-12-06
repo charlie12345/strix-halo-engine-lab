@@ -36,6 +36,7 @@ struct ReplicaProxyConfig {
     std::size_t affinity_entries = 4096;
     std::size_t block_bytes = 1024;
     bool work_aware = false;
+    std::uint64_t kv_bytes_per_token = 0;  // explicit model/layout estimate for request placement
 };
 
 class ReplicaProxy {

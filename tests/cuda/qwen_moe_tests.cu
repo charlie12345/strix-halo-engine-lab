@@ -7,6 +7,7 @@
 //   qwen_moe_tests <tables dir> [bench|fastmma|fastmma-check|fastmma-bench|expert-bench[=GATE,DOWN]]
 // Optional: STRIX_QWEN_GGUF (real expert weights, default path of qwen_gguf_host.hpp), qrtx-build\fx\d64.dump.
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -601,7 +602,7 @@ static std::vector<u8> read_experts(const strix::qwen_gguf::Model& m, const std:
     type = static_cast<u32>(t.ggml_type);
     const u64 per = t.byte_size / 512;
     std::vector<u8> v(static_cast<size_t>(per) * n);
-    const char* e = std::getenv("STRIX_QWEN_GGUF");
+    const char* e = ::strix::levers::raw("STRIX_QWEN_GGUF");
     const std::string path = e && *e ? e : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { std::printf("cannot open %s\n", path.c_str()); std::exit(2); }
@@ -644,7 +645,7 @@ static void fixture_replay(const am::Tables& tables) {
         const u64 gper = gti.byte_size / 512, dper = dti.byte_size / 512;
         w.gate_type = gt; w.down_type = dt; w.experts_alloc = static_cast<u32>(used.size());
         w.gate.resize(gper * used.size()); w.up.resize(gper * used.size()); w.down.resize(dper * used.size());
-        const char* ge = std::getenv("STRIX_QWEN_GGUF");
+        const char* ge = ::strix::levers::raw("STRIX_QWEN_GGUF");
         const std::string gpath = ge && *ge ? ge : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
         FILE* f = std::fopen(gpath.c_str(), "rb");
         for (size_t i = 0; i < used.size(); ++i) {

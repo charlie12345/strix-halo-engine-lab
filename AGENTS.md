@@ -21,17 +21,26 @@ pass; theoretical throughput and external results do not establish local qualifi
 
 # Shared code first (all engines)
 
-Models are specifications on the shared core. Keep all reusable execution, including device
-kernels, loading, KV and state, placement, speculation and serving, in its shared owner.
-A model adds data and thin family bindings. Private engines and duplicate implementations
-of shared operations are prohibited. Bind the model's drafter by default on every generation path, with runtime
-admission and an explicit target-only switch.
+Models are TOML specifications on the shared core. The executable stage declaration supplies
+the graph and the shared exec catalogue supplies operation forms for HIP and CUDA. The loader
+and family binding supply checkpoint tensor roles, required arithmetic, state views and admitted
+launch arguments. Keep all reusable execution, including device kernels, loading, KV and state,
+placement, speculation and serving, in its shared owner. Bind the model's drafter by default on
+every supported generation path, with runtime admission and an explicit target-only switch.
+See [model specifications](docs/model-specification.md) for executable and compiled bindings.
 
-- Shared homes: `src/core` (linear/integer/IU4 kernels and plans), `src/moe_core` (MoE routing,
-  grouped GEMM, activation quantisation policies), `src/attn_core` (attention kernels),
-  `include/strix/session` and `include/strix/serve` (engine contract, KV/prefix/conversation
-  caches, scheduling, batching, fanout, receipts), `include/strix/pair` and `include/strix/dist`
-  (two-node pipelines, transports, exchange overlap).
+- Shared execution lives in `include/strix/exec`, `src/exec` and `data/catalog`. Shared
+  kernel families live in `src/core`, `src/moe_core`, `src/attn_core` and `src/cuda/core`.
+  Container readers, format semantics and binding admission live in `src/weight/readers` and
+  `include/strix/weight`. The device instruction capability table is
+  `include/strix/lowprec/capability.hpp`. A readable format still needs an admitted binding.
+- `include/strix/session` and `include/strix/serve` own the engine contract, KV and prefix
+  state, scheduling, batching, fanout and receipts. The `strix-serve` shell in `src/serve/run.cpp`
+  selects a registered family and owns the HTTP service lifecycle. `include/strix/pair` and
+  `include/strix/dist` own partition planning, transports and exchange overlap.
+- Include public headers from their canonical shared homes. Put standalone probes,
+  microbenchmarks and their build helpers under `tools/bench` or `lab`, and keep
+  test-only helpers with their tests.
 - Engine code holds only what is truly model-specific: tensor layouts and names, numerics the model
   requires, its family adapter (hooks the shared layer calls) and `models/<model>.toml` settings.
 - A variant is a policy or trait on the existing shared kernel, never a parallel copy. If a shared
@@ -73,8 +82,9 @@ reason why the specification and shared components cannot express the model's re
 1. Write the forward pass down stage by stage and map every stage to the shared component that
    already implements that mechanism on each backend. The closest existing family is extended, not
    copied.
-2. The model directory holds only what no other model can use: the tensor naming map (as data the
-   shared loader consumes), numerics the model requires, its family adapter and `models/<model>.toml`.
+2. Register `models/<model>.toml` in `models/registry.toml`, and use `[exec].spec` to point
+   to an executable declaration under `models/spec` when that route binds it. Keep the tensor
+   naming map, model-required numerics and the thin family adapter in the family.
    Declare the drafter contract in `[drafter]` and its route defaults in `[drafter.policy]`.
    Retain the runtime controls for choosing assets and turning drafting off.
    Tokenizer, chat template, quant decoders, loaders, caches, speculation, serving, placement and
@@ -107,9 +117,15 @@ reason why the specification and shared components cannot express the model's re
   apply; a quality gate judges it. Opt-in, never a default; `--loop off` keeps every model's native schedule
   ([loop depth](docs/engine/loop-and-quality.md)).
 - Levers are data (name, versioned identity, receipts, regime, default per tier, off switch). The
-  server and CLI resolve through the same code and a parity test covers it. Record a qualified
+  generated inventory in `docs/levers` records the environment keys and their metadata. Read
+  switches through `strix::levers` or the governed `strix::envcfg` helpers. The profile tables
+  govern tier eligibility and defaults. The server and CLI resolve through the same code and a
+  parity test covers it. With matching request inputs, model, backend, tier and effective lever
+  values, both entry points must produce the same output. Record a qualified
   value as the default in its measured regime, with an individual runtime switch to restore the
-  incumbent. Use one build for every tier and lever setting. EXACT admits only bit-exact levers.
+  incumbent. During integration retain incumbent defaults and EXACT arithmetic. Expose changed
+  behavior with an explicit value and list any such decisions. Use one build for every tier
+  and lever setting. EXACT admits only bit-exact levers.
 - Quality levers that spend compute for quality (for example [SCL](docs/optimizations/scl.md),
   `--scl`) are off on every model and outside the tiers; off must keep the bits.
 
@@ -177,11 +193,11 @@ reason why the specification and shared components cannot express the model's re
 
 ## Using several devices together
 
-Splitting a model across devices is a common facility, not an engine feature: the device and link
-description with measured costs, the capability table, the split planner with its cost model, the
-exchange contract and the channel interface are backend-neutral; a transport and a backend
-contribute only the channel body and the device-waited primitives; a model contributes only its
-stage declaration. See "Shared code first".
+The shared N-rank planner takes a model stage declaration, device and link facts, and a phase
+and regime. It can describe single, replica, layer, rotated, tensor, grouped and row partitions,
+including rank ownership and exchanges. Treat the result as a host prediction until the selected
+route binds that form and passes its device gates. Transports and backends supply channel bodies
+and device-waited primitives. See [topology and partition forms](docs/engine/topology.md).
 
 ## Route to main
 
@@ -365,8 +381,7 @@ default ON for eligible full-T score-ring owners;
 `STRIX_QPF2K_COMPACT_IMAGES=0` restores FP32 containers after restart.
 Calculated memory saving is 96 MiB per T8192 owner. Native local CI passed the
 host/HIP fixtures and 32K last-row bitwise logit comparison. Interleaved 32K A/B
-was neutral within noise (OFF 19.95 s, n=2, versus default 20.09 s); no speed
-gain claimed. Already rounded BF16 bits widen identically. Numerical,
+was neutral within noise. Already rounded BF16 bits widen identically. Numerical,
 rotary, kernel-plan and saved-state/cache numerical identities are unchanged.
 The physical execution identity must change because it hashes the smaller arena
 sizes, offsets and strides; it is not a numerical identity. Effective config
@@ -380,9 +395,7 @@ unchanged. Native local CI passed all 11 device/host fixtures, including the PLE
 launcher and staged-gather tests. Baseline and `STRIX_QPF2K_DEFAULTS=0` each turn
 every controlled exact organization item off. At 32K, last-row logits match bitwise between
 default and each OFF arm (early setup, eager loading, T16384, index batching, compact
-images). Three-round interleaved medians were 20.09 s default, 20.48 s early setup
-OFF, 20.34 s T16384 OFF and 20.07 s eager loading OFF. Early setup and T16384 show
-measured gains; eager loading is neutral within noise. These gains are not additive.
+images). See the linked qualification record for the interleaved comparisons.
 At 131,072 and 262,143 real-text tokens the default admits automatic T16384, and with
 `STRIX_QPF2K_T16K=0` it admits T8192 as before, with no fallback. Open, nonblocking gates
 are the seven state payloads, T16384 at 262K and pressure fallback, and staged versus

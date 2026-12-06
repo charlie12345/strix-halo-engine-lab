@@ -2,6 +2,7 @@
 #include "strix/serve/proposal_depth.hpp"
 #include "strix/spec/draft/fixed_depth.hpp"
 #include "strix/spec/lane/round_depth.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +34,7 @@ void test_fixed_depth_k() {
     expect(fixed_depth_k(7U, Caps{16U, 64U, 1U, 63U}) == 0U, "last token is a plain step");
     expect(fixed_depth_k(7U, Caps{16U, 64U, 100U, 4U}) == 4U, "chain cap");
     // The process switch is off unless the variable is set.
-    if (!std::getenv("STRIX_SPEC_FIXED_DEPTH"))
+    if (!::strix::levers::raw("STRIX_SPEC_FIXED_DEPTH"))
         expect(strix::spec::draft::fixed_depth() == 0U, "fixed depth defaults off");
 }
 
@@ -87,7 +88,7 @@ void test_round_work_fixed_priced() {
     // Equal inputs give the same choice whatever the call order (no hidden state): ids never depend on it.
     expect(strix::serve::choose_round_work(history, prior, 1U, 1U, high, false, 0.0, &band, 7U, true).shape == won.shape,
            "priced choice is a pure function of its inputs");
-    if (!std::getenv("STRIX_SPEC_FIXED_DEPTH_PRICED"))
+    if (!::strix::levers::raw("STRIX_SPEC_FIXED_DEPTH_PRICED"))
         expect(!strix::spec::draft::fixed_depth_priced(), "priced fixed depth defaults off");
 }
 

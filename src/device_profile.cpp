@@ -1,5 +1,6 @@
 #include "strix/device_profile.hpp"
 #include "strix/hip/arch.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -83,7 +84,7 @@ bool print_device_profile_if_requested(int argc, const char* const* argv) {
     const std::unique_ptr<char, decltype(&std::free)> environment_owner(environment_copy, &std::free);
     const char* env = environment_owner.get();
 #else
-    const char* env = std::getenv("STRIX_PRINT_DEVICE_PROFILE");
+    const char* env = ::strix::levers::raw("STRIX_PRINT_DEVICE_PROFILE");
 #endif
     const bool requested = explicit_request || (env != nullptr && std::string_view(env) == "1");
     if (effective_config) {

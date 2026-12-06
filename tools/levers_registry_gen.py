@@ -66,6 +66,8 @@ SITE_TIERS = {
     "STRIX_MM_XB_WARM_O": "exact",
     # docs/engine/prefill/prefill-numerical-profile.md: retain an FP16 view for the FAST HC route.
     "STRIX_HCW_NORM16": "fast",
+    "STRIX_QWEN_PAIR_NATIVE_TAIL": "fast",
+    "STRIX_SERVE_KV_LOOKAHEAD_ROWS": "operational",
 }
 
 
@@ -90,7 +92,7 @@ def helper_type(helper: str) -> str:
         h = h[len("envcfg::"):]
         return {"flag": "flag", "integer": "integer", "number": "number", "text": "text",
                 "choice": "choice"}.get(h, "text")
-    if h == "levers::raw":
+    if h in ("levers::raw", "levers::process_raw"):
         return "text"
     if h.startswith("env_flag"):
         return "flag"

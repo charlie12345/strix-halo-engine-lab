@@ -29,6 +29,7 @@
 #include "minimax_gate_common.hpp"
 #include "strix/hip_minimax_moe.hpp"
 #include "strix/minimax_moe.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -930,7 +931,7 @@ struct Bench {
         opt::enqueue_moe(v, nullptr);
     }
     static bool fused_post() {
-        static const bool f = std::getenv("STRIX_MMX_POST_ROUTER") != nullptr && std::atoi(std::getenv("STRIX_MMX_POST_ROUTER")) == 1;
+        static const bool f = ::strix::levers::raw("STRIX_MMX_POST_ROUTER") != nullptr && std::atoi(::strix::levers::raw("STRIX_MMX_POST_ROUTER")) == 1;
         return f;
     }
     void run_B(const Batch& bt) { run_B_rows(bt.h0, bt.p0, bt.p1, bt.nw, bt.n); }
@@ -1158,9 +1159,9 @@ struct Bench {
                 throw std::invalid_argument("diverse byte floor requires K3 routed weights");
         if (L.shared.gate.bits != 5 || L.shared.up.bits != 5 || L.shared.down.bits != 5)
             throw std::invalid_argument("diverse byte floor requires K5 shared weights");
-        const char* single = std::getenv("STRIX_MMX_MOE_SINGLE");
-        const char* interleave = std::getenv("STRIX_MMX_MOE_GU_INTERLEAVE");
-        const char* down = std::getenv("STRIX_MMX_MOE_DOWN_SPLIT");
+        const char* single = ::strix::levers::raw("STRIX_MMX_MOE_SINGLE");
+        const char* interleave = ::strix::levers::raw("STRIX_MMX_MOE_GU_INTERLEAVE");
+        const char* down = ::strix::levers::raw("STRIX_MMX_MOE_DOWN_SPLIT");
         const unsigned down_mode = down != nullptr ? static_cast<unsigned>(std::atoi(down)) : 0U;
         std::printf("diverse overlap SINGLE=%s GU_INTERLEAVE=%s DOWN=%u, routed=10.616832 MB/expert shared=17.694720 MB floor=220 GB/s\n",
                     single != nullptr ? single : "0", interleave != nullptr ? interleave : "0", down_mode);
@@ -1169,7 +1170,7 @@ struct Bench {
             const std::size_t mid = values.size() / 2;
             return values.size() % 2 != 0 ? values[mid] : (values[mid - 1] + values[mid]) * 0.5;
         };
-        const char* wide_env = std::getenv("STRIX_MMX_MOE_WIDE");
+        const char* wide_env = ::strix::levers::raw("STRIX_MMX_MOE_WIDE");
         const int wide_mode = wide_env != nullptr ? std::atoi(wide_env) : 2;
         const auto input = randn(8ULL * H, 0.5F);
         hip_ok(hipMemcpy(y, input.data(), input.size() * sizeof(float), hipMemcpyHostToDevice), "diverse input");
@@ -3303,7 +3304,7 @@ struct Bench {
     // Size-matched read ceiling per dense site: the same trellis buffers (rotating copies) read by read_kernel at a
     // few grid sizes; the best grid is the ceiling a GEMV of that matrix could reach in one launch.
     static bool baseline_linears() {  // ceiling / lparts only in the default (two-launch) arm
-        const char* e = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* e = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         return e == nullptr || std::atoi(e) == 4 || std::atoi(e) == 1;
     }
     void bench_ceiling() {
@@ -3387,7 +3388,7 @@ struct Bench {
         const double tick_us = 1000.0 / khz;
         constexpr std::size_t kCtas = 8192;
         auto* tr = dalloc<std::uint64_t>(kCtas * 5);
-        const char* ve = std::getenv("STRIX_MMX_LINEAR_V");
+        const char* ve = ::strix::levers::raw("STRIX_MMX_LINEAR_V");
         const std::string ver = ve != nullptr ? ve : "4";
         for (auto& g : dense_groups()) {
             if (g.size() == 1 && g[0]->name == "head") continue;

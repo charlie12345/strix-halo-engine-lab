@@ -1628,7 +1628,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     v.csr={p.csr.summary,p.csr.offsets,p.csr.touched,p.csr.rows,p.csr.slots,p.csr.experts,p.csr.begins};
     const bool step16 = count==16U && cohort_step_rows()==16U;
     static const unsigned r16_project_g=[] {
-        const char* value=std::getenv("STRIX_MOE_R16_PROJECT_G");
+        const char* value=::strix::levers::raw("STRIX_MOE_R16_PROJECT_G");
         if(!value)return strix::cohort_auto()?4U:16U;
         if(value[0]=='1' && value[1]=='6' && value[2]=='\0')return 16U;
         if((value[0]=='8' && value[1]=='\0'))return 8U;
@@ -1643,7 +1643,7 @@ void enqueue_window(const Request& request,std::span<const Bindings> rows,const 
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<G,Q5,A8>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr, \
         count,request.shape.hidden,request.shape.rows)
     // STRIX_MOE_GATEUP_CHUNK=5: half the Q4_K blocks in registers at a time (same sums).
-    static const bool half_chunk=[]{const char* v=std::getenv("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
+    static const bool half_chunk=[]{const char* v=::strix::levers::raw("STRIX_MOE_GATEUP_CHUNK");return v && v[0]=='5';}();
     const auto chunked=[&]<unsigned G>(){
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_window<G,false,true,5U>),project_grid,dim3(256),0,stream,gate,up,p.rows,p.csr,
             count,request.shape.hidden,request.shape.rows);
@@ -1756,9 +1756,9 @@ void prefill_stage_reached(unsigned stage,hipStream_t stream) {
 }
 bool prefill_stage_hook_armed(){return prefill_stage_hook_slot().hook!=nullptr;}
 unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned down_type,int form) {
-    static const unsigned tune_env=[]{const char* v=std::getenv("STRIX_INTPREFILL_MOE_TUNE");
+    static const unsigned tune_env=[]{const char* v=::strix::levers::raw("STRIX_INTPREFILL_MOE_TUNE");
         const int n=v?std::atoi(v):82;return n>=0&&n<=65535?static_cast<unsigned>(n):0U;}();
-    static const bool tune_automatic=std::getenv("STRIX_INTPREFILL_MOE_TUNE")==nullptr;
+    static const bool tune_automatic=::strix::levers::raw("STRIX_INTPREFILL_MOE_TUNE")==nullptr;
     // Forms 4..34 = tunes 1..31, forms 35..66 = tunes 64..95 (bit 6).
     // Bit 1 takes 128-assignment batches only when the prompt averages >= 96 assignments per expert: below that the
     // 64-assignment batches already hold most experts' rows (one dequantization either way) and half of the 16 waves
@@ -2093,13 +2093,13 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     // Defaulted (not explicitly set) ROUTE / DA16 are turned off for a GSQ gate type (STRIX_QPF2K_MOE_DEFAULTED, set by the
     // default-ON initialiser in hip_known_prefix_window.hip); explicit settings are still refused.
     {
-        static const unsigned defaulted=[]{const char* v=std::getenv("STRIX_QPF2K_MOE_DEFAULTED");return v?static_cast<unsigned>(std::atoi(v))&3U:0U;}();
+        static const unsigned defaulted=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_DEFAULTED");return v?static_cast<unsigned>(std::atoi(v))&3U:0U;}();
         prefill_moe_gsq_off()=q20?defaulted:0U;
     }
     if(q20&&(prefill_route()!=0U||prefill_da16()))
         throw std::invalid_argument("STRIX_QPF2K_MOE_ROUTE / STRIX_QPF2K_MOE_DA16 are not qualified with the GSQ prefill profile");
     // STRIX_PREFILL_MOE_BATCH: assignments of one expert per CTA (default 8).
-    static const unsigned dot4_cap=[]{const char* v=std::getenv("STRIX_PREFILL_MOE_BATCH");const int n=v?std::atoi(v):8;
+    static const unsigned dot4_cap=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_MOE_BATCH");const int n=v?std::atoi(v):8;
         return n>=1&&n<=64?static_cast<unsigned>(n):8U;}();
     const PrefillKernelForm kernel_form=prefill_kernel_form(request,down_type,form);
     const bool f16=h32||kernel_form==PrefillKernelForm::f16_wmma;

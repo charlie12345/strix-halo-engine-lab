@@ -2,6 +2,7 @@
 #include "strix/route_receipt.hpp"
 #include "serve_runtime.hpp"
 #include <stdexcept>
+#include "strix/levers.hpp"
 #ifdef STRIX_MINIMAX_NATIVE
 #include "strix/dist/communicator_hip.hpp"
 #include "strix/device/hip_gate.hpp"
@@ -302,7 +303,7 @@ public:
             dopt.slots = opt.slots;
             dopt.packed_blocks = lane_spec == sv::PairLaneSpec::speculate;
             dopt.capacity = opt.capacity;
-            if (const char* e = std::getenv("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
+            if (const char* e = ::strix::levers::raw("STRIX_MM_DSPARK_ATTN")) dopt.attn_variant = static_cast<std::uint32_t>(std::atoi(e));  // as the rank app
             drafter = std::make_unique<ds::DeviceDrafter>(draft_file->weights(), dopt);
             if (!dspark_exl3.empty()) eng.attach_draft_exl3(dspark_exl3, *drafter);
             eng.set_taps(true);  // for the drafter-context gate; then the startup policy below (both ranks)
@@ -324,7 +325,7 @@ public:
         const bool session_cli = !session_options.prompt.empty() || !session_options.load.empty();
         try { session_config = strix::minimax::defaults::session_policy(cli, lookup, session_cli); }
         catch (const std::exception& e) { session_config.enabled = false; session_config.reason = e.what(); }
-        const char* session_switch = std::getenv("STRIX_SESSION_CACHE");
+        const char* session_switch = ::strix::levers::raw("STRIX_SESSION_CACHE");
         const bool session_explicit = session_cli || (session_switch &&
             (std::string(session_switch) == "1" || std::string(session_switch) == "on"));
         bool prefix_agreed = false;
@@ -420,7 +421,7 @@ public:
             // first turn took 22 s instead of 13 s) and fixed-width-one drafting gave no decode gain there; output ids
             // are the same either way (target greedy). STRIX_MM_SESSION_DRAFT=1 keeps the drafter for named sessions.
             if (!session_cli) {
-                const char* draft_env = std::getenv("STRIX_MM_SESSION_DRAFT");
+                const char* draft_env = ::strix::levers::raw("STRIX_MM_SESSION_DRAFT");
                 session_options.draft = drafter != nullptr && draft_env != nullptr && std::string_view(draft_env) == "1";
             }
             session_runtime = strix::minimax::session::admit_runtime_pair(
@@ -488,13 +489,13 @@ public:
             shared.nest_rows = eng.nested_rows();
             shared.nest_reason = eng.nested_reason();
             shared.nest_taps = drafter != nullptr;
-            shared.policy.sched = ms::sched_mode(std::getenv("STRIX_MM_SERVE_SCHED"));
-            shared.policy.service_ms = ms::service_ms(std::getenv("STRIX_MM_SERVE_SERVICE_MS"));
+            shared.policy.sched = ms::sched_mode(::strix::levers::raw("STRIX_MM_SERVE_SCHED"));
+            shared.policy.service_ms = ms::service_ms(::strix::levers::raw("STRIX_MM_SERVE_SERVICE_MS"));
             shared.policy.short_first = env_num("STRIX_MM_SERVE_SHORT_FIRST", 1) != 0;
             shared.unlimited_reason = eng.prefill_unlimited_reason();
-            shared.policy.gap_ms = ms::gap_ms(std::getenv("STRIX_MM_SERVE_GAP_MS"));
+            shared.policy.gap_ms = ms::gap_ms(::strix::levers::raw("STRIX_MM_SERVE_GAP_MS"));
             shared.policy.dspark_mode = dspark_mode;
-            const char* lookup_env = std::getenv("STRIX_MM_LOOKUP");
+            const char* lookup_env = ::strix::levers::raw("STRIX_MM_LOOKUP");
             shared.policy.lookup = lookup_env == nullptr ? draft_data::lookup : std::strcmp(lookup_env, "0") != 0;
             shared.policy.dspark_prior = dspark_prior;
             shared.policy.inflight = dspark_inflight;

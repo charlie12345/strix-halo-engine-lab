@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/env_flags.hpp"
+#include "strix/spec/mtp/mtp_confidence_depth.hpp"
 
 #include <algorithm>
 #include <cstdint>

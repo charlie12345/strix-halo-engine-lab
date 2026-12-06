@@ -1,4 +1,5 @@
 #include "strix/device/hip_gate.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/device/hip_enumerator.hpp"
 #include "strix/device/lowbit_rows.hpp"
@@ -127,7 +128,7 @@ void bind_hip_service(std::FILE* receipt, CodeLoad code_load, HostRegistration r
 }
 
 HostWait set_host_wait(HostWait engine_choice, std::FILE* receipt) {
-    const char* text = std::getenv("STRIX_HOST_WAIT");
+    const char* text = ::strix::levers::raw("STRIX_HOST_WAIT");
     const auto policy = resolve_host_wait(engine_choice, text);
     if (policy != HostWait::runtime) {
         const unsigned flag = policy == HostWait::spin ? hipDeviceScheduleSpin : policy == HostWait::yield ? hipDeviceScheduleYield : hipDeviceScheduleBlockingSync;

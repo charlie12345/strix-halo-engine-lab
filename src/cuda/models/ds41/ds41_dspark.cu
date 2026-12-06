@@ -2,6 +2,7 @@
 // trees) and the resident drafter, on the CUDA layer core for the operations it shares with the target.
 #include "strix/device/graph_inspection.hpp"
 #include "strix/cuda/ds41_dspark.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_moe.hpp"
@@ -561,7 +562,7 @@ struct CudaDrafter::Impl {
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&conf_host), block_size * sizeof(float)));
         STRIX_CUDA_CHECK(cudaMallocHost(reinterpret_cast<void**>(&params_host), sizeof(DraftParams)));
         *params_host = DraftParams{};
-        if (const char* g = std::getenv("STRIX_DS41_CUDA_DSPARK_GRAPH"); g && g[0] == '0') use_graph = false;
+        if (const char* g = ::strix::levers::raw("STRIX_DS41_CUDA_DSPARK_GRAPH"); g && g[0] == '0') use_graph = false;
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&staged, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreateWithFlags(&producer_done, cudaEventDisableTiming));
         STRIX_CUDA_CHECK(cudaEventCreate(&ev_start));

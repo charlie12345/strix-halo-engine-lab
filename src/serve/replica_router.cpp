@@ -55,7 +55,7 @@ std::string_view route_reason_name(RouteReason reason) noexcept {
 
 ReplicaRouter::ReplicaRouter(std::size_t replicas, std::size_t affinity_entries, std::size_t block_bytes, bool work_aware)
     : block_bytes_(block_bytes), inflight_(replicas, 0), inflight_tokens_(work_aware ? replicas : 0U, 0),
-      sessions_(affinity_entries), chains_(affinity_entries) {
+      reserved_kv_bytes_(replicas, 0), sessions_(affinity_entries), chains_(affinity_entries) {
     if (replicas == 0 || replicas > kMaxReplicas) throw std::invalid_argument("replica router: 1..64 replicas");
     if (affinity_entries == 0) throw std::invalid_argument("replica router: affinity_entries must be positive");
     if (block_bytes == 0) throw std::invalid_argument("replica router: block_bytes must be positive");
@@ -80,7 +80,12 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     if (states.size() != inflight_.size()) throw std::invalid_argument("replica router: one state per replica");
     const std::lock_guard lock(mutex_);
     const std::size_t n = inflight_.size();
-    const auto usable = [&](std::size_t r) { return states[r].healthy && !((excluded >> r) & 1U); };
+    const auto usable = [&](std::size_t r) {
+        if (!states[r].healthy || ((excluded >> r) & 1U)) return false;
+        if (request.kv_bytes_required == 0U) return true;
+        const auto free = states[r].capacity.kv_bytes_free.value_or(0U);
+        return request.kv_bytes_required <= free - std::min(free, reserved_kv_bytes_[r]);
+    };
     const auto load = [&](std::size_t r) { return std::max(reported_load(states[r]), inflight_[r]); };
     const bool work_aware = !inflight_tokens_.empty();
     const auto incoming = estimated_work(request);
@@ -119,7 +124,11 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
         session = &sessions_[session_key % sessions_.size()];
         if (session->key == session_key && session->replica_plus_one != 0) {
             const std::size_t holder = session->replica_plus_one - 1U;
-            if (holder < n && usable(holder)) { chosen = holder; reason = RouteReason::session; }
+            if (holder < n && states[holder].healthy && !((excluded >> holder) & 1U)) {
+                if (!usable(holder)) { last_reason_ = RouteReason::none; return kNoReplica; }
+                chosen = holder;
+                reason = RouteReason::session;
+            }
         }
     }
     if (chosen == kNoReplica) {
@@ -148,6 +157,7 @@ std::size_t ReplicaRouter::place(const RouteRequest& request, std::span<const Re
     if (chosen == kNoReplica) chosen = least;
 
     ++inflight_[chosen];
+    reserved_kv_bytes_[chosen] += request.kv_bytes_required;
     if (work_aware) inflight_tokens_[chosen] += incoming;
     if (session) *session = Session{session_key, static_cast<std::uint32_t>(chosen + 1U)};
     for_each_block(request.prompt_bytes, [&](std::uint64_t key) {
@@ -164,6 +174,8 @@ void ReplicaRouter::finished(std::size_t replica, const RouteRequest& request) n
     const std::lock_guard lock(mutex_);
     if (replica >= inflight_.size() || inflight_[replica] == 0) return;
     --inflight_[replica];
+    auto& kv = reserved_kv_bytes_[replica];
+    kv -= std::min(kv, request.kv_bytes_required);
     if (!inflight_tokens_.empty()) {
         auto& tokens = inflight_tokens_[replica];
         tokens -= std::min(tokens, estimated_work(request));

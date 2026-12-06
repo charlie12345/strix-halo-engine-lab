@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/execution_runtime.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -61,7 +62,7 @@ inline std::uint64_t& known_window_cohort_cycle() noexcept {
 }
 [[nodiscard]] inline bool known_window_cohort_feature_off(std::string_view feature) {
     if (!known_window_cohort_ab() || !(known_window_cohort_cycle() & 1U)) return false;
-    static const std::string list = [] { const char* v = std::getenv("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
+    static const std::string list = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_AB_OFF"); return std::string(v ? v : ""); }();
     std::size_t at = 0;
     while (at <= list.size()) {
         const auto end = std::min(list.find(',', at), list.size());

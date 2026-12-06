@@ -3,6 +3,7 @@
 //   tables: qrtx-build\tables (STRIX_QRTX_TABLES); RoPE table: qrtx-build\fx\rope_cs_262144.bin when
 //   present (else a synthetic cos/sin table: the kernels only consume it); GGUF via qwen_gguf_host.hpp.
 #include <cuda_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -637,7 +638,7 @@ int main(int argc, char** argv) {
     }
     bool real = true, do_bench = false;
     for (int i = 1; i < argc; ++i) { if (!std::strcmp(argv[i], "--no-real")) real = false; if (!std::strcmp(argv[i], "--bench")) do_bench = true; }
-    const char* td = std::getenv("STRIX_QRTX_TABLES");
+    const char* td = ::strix::levers::raw("STRIX_QRTX_TABLES");
     const std::string tables_dir = td && *td ? td : "qrtx-build\\tables";
     g_tables = am::load_tables(tables_dir);
     hm::load(tables_dir);

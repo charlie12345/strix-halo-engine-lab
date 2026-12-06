@@ -128,6 +128,11 @@ struct CohortRowOrder {
     std::span<const std::size_t> chunk_sizes, std::span<const std::size_t> chunks_per_pass,
     std::size_t member_count);
 
+// Tile the operators inside one forward. Keep whole chunks and their leased primary in one tile.
+[[nodiscard]] std::vector<CohortChunkPass> plan_cohort_operator_tiles(
+    std::span<const std::size_t> chunk_sizes, std::span<const std::uint32_t> chunk_rows,
+    std::size_t member_count, std::uint32_t row_cap);
+
 // One cohort decode step through its passes, the transaction every pass-splitting engine runs: the input ids are copied
 // into `snapshot` for split passes (ids and top may overlap), `run_pass(first, rows, pass_ids, pass_picks)` writes
 // each pass's picks into `picks`, and `top` receives the picks only after the last pass finished. A pass that throws

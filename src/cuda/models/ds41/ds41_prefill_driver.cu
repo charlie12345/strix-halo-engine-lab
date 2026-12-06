@@ -1,4 +1,5 @@
 #include "strix/weight/admission.hpp"
+#include "strix/levers.hpp"
 // deepseek41 CUDA prefill driver (cuda_ds41_prefill.hpp): the DevicePrefill plan on the CUDA layer kernels, with the
 // cone, the tiered routed-expert provider and the Engram rows from the model file.
 
@@ -4868,7 +4869,7 @@ void CudaPrefill::commit_window(std::uint32_t kept, std::uint32_t next_token) {
         D->engram_io->wait_idle();
     }
     // STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL=1 (tests only): leave the carries of the rejected rows (must fail the gates)
-    static const bool negative = std::getenv("STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL") != nullptr;
+    static const bool negative = ::strix::levers::raw("STRIX_DS41_CUDA_COMMIT_NEGATIVE_CONTROL") != nullptr;
     if (!negative) m.seq0().attn->commit_rows(m.o.first_layer, m.o.end_layer, T - 1U, kept - 1U, m.st);
     m.seq0().last_T = T;
     m.seq0().last_tokens.resize(T);

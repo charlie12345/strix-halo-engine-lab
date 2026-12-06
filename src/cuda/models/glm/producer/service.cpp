@@ -19,6 +19,7 @@
 #include "strix/serve/json.hpp"
 #include <atomic>
 #include <cuda.h>
+#include "strix/levers.hpp"
 #include <condition_variable>
 #include <iostream>
 #include <mutex>
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include "strix/levers.hpp"
 
 namespace p=strix::glm::rtxpf::producer;
 namespace w=strix::glm::import;
@@ -363,7 +365,7 @@ int main(int argc,char** argv){p::install_crash_report();try{
     const char* visible=std::getenv("CUDA_VISIBLE_DEVICES");p::require_pro_uuid(visible?visible:"");
     if(!dgpu_given)p::dgpu::check_visible(visible,p::dgpu::enumerate()); // a non-PRO card is refused before any CUDA resource
     w::require((cache.empty()!=model.empty())&&(!cache.empty()? !manifest_hash.empty():manifest_hash.empty())&&(!key_file.empty()||!export_dir.empty()||self_check||decode_tokens||decode_commands)&&port>0&&port<=65535,"exactly one of --model or --cache (with pinned manifest SHA), key-file (HTTP) and valid port required");
-    if(const char* off=std::getenv("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");
+    if(const char* off=::strix::levers::raw("STRIX_GLM_RTX_PREFILL"))w::require(std::string(off)!="0","native prefill disabled");
     const bool decode=decode_tokens||decode_commands||enable_generate;
     // Every generation and timing entry point runs on the cached tierstream
     // backend; the reference backend only inside the untimed compare (--reference-compare).
@@ -450,9 +452,12 @@ int main(int argc,char** argv){p::install_crash_report();try{
     auto expected_key=w::read_key(key_file);p::SocketRuntime sockets;
     w::SocketOwner listener;listener.fd=socket(AF_INET,SOCK_STREAM,0);w::require(listener.fd!=w::bad_socket,"HTTP socket");sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(static_cast<u_short>(port));w::require(inet_pton(AF_INET,bind.c_str(),&address.sin_addr)==1,"numeric HTTP bind");
     w::require(::bind(listener.fd,reinterpret_cast<sockaddr*>(&address),sizeof address)==0&&listen(listener.fd,8)==0,"HTTP bind/listen");
+    const auto request_levers = strix::levers::capture_process();
     std::mutex busy;std::atomic<int> connections=0;
     for(;;){auto fd=accept(listener.fd,nullptr,nullptr);if(fd==w::bad_socket){std::this_thread::sleep_for(std::chrono::milliseconds(10));continue;}
         if(!strix::serve::spawn_counted_connection(connections,8,[&,fd]{w::SocketOwner client;client.fd=fd;DWORD timeout=120000;setsockopt(fd,SOL_SOCKET,SO_RCVTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);setsockopt(fd,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<char*>(&timeout),sizeof timeout);
+            using strix::levers::RequestScope;
+            const RequestScope lever_scope(request_levers, RequestScope::Layer::startup);
             try{auto req=request(fd);if(req.method=="GET"&&req.path=="/health"){response(fd,200,health);}
                 else if(req.method=="POST"&&req.path=="/v1/prefill"){
                     auto body=strix::serve::parse_json(req.body);fields(body,{"tokens","handoff","identity"});auto& handoff=field(body,"handoff");fields(handoff,{"rank0","rank1","key","node_identity","dsa_once","index_tail"});

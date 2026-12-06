@@ -6,6 +6,7 @@
 #include "strix/hip_check.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -92,9 +93,9 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     if (options_.world == 0U || options_.world > 2U || options_.rank >= options_.world || (options_.world == 2U && (!drafter_ || !options_.exchange)))
         throw std::invalid_argument("deepseek41 batch dspark: drafts on two ranks need rank, world 2 and an exchange");
     calib_ = options_.calib;
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_CALIB"); v != nullptr) calib_ = std::strcmp(v, "0") != 0;
     if (options_.rank == 0U) std::fprintf(stderr, "dspark: cost calibration %s\n", calib_ ? "on" : "off (old estimator)");
-    if (const char* v = std::getenv("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_COSTLOG"); v != nullptr && std::strcmp(v, "1") == 0) cost_log_ = true;
     if (calib_) controller_.seed_serving_prior();
     prompts_.resize(slots);
     positions_.assign(slots, 0U);
@@ -110,16 +111,16 @@ BatchSpeculator::BatchSpeculator(BatchForward& target, ds::DeviceDrafter* drafte
     auto& S = *slots_;
     S.count = slots;
     lookup_on_ = options_.lookup && options_.rank == 0U;
-    if (const char* v = std::getenv("STRIX_DS41_LOOKUP"); v != nullptr && v[0] == '0') lookup_on_ = false;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP"); v != nullptr && v[0] == '0') lookup_on_ = false;
     if (lookup_on_ && options_.world == 2U && slots > 32U) {  // the step command carries lookup windows as a 32-slot mask
         lookup_on_ = false;
         std::fprintf(stderr, "dspark: prompt lookup off (%u slots; at most 32 with two ranks)\n", slots);
     }
     if (lookup_on_) {
         lookup_slots_.resize(slots);
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_MARGIN"); v != nullptr && *v) lookup_margin_ = std::clamp(std::atof(v), 1.0, 2.0);
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_LOG"); v != nullptr && v[0] == '1') lookup_log_ = true;
-        if (const char* v = std::getenv("STRIX_DS41_LOOKUP_TOKENS"); v != nullptr && *v)
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_MARGIN"); v != nullptr && *v) lookup_margin_ = std::clamp(std::atof(v), 1.0, 2.0);
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_LOG"); v != nullptr && v[0] == '1') lookup_log_ = true;
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_LOOKUP_TOKENS"); v != nullptr && *v)
             lookup_capacity_ = static_cast<std::uint32_t>(std::clamp(std::atof(v), 64.0, 4194304.0));
         // spec.copy_rows (6 = today, 8 = one request's maximum segment) and spec.arbiter.ds41 (the shared per-request
         // selector, opt-in); registered for the effective config, the same for every entry point of this speculator

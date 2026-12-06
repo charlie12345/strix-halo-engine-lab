@@ -2,6 +2,7 @@
 #include "../../tools/bench/gemma4/prefill/check_profile.hpp"
 #include "gemma4/prefill/low_bit.hpp"
 #include "core/packed_f16_prefill.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <iostream>
@@ -752,13 +753,13 @@ void parsing_and_apply() {
     }
     const auto r = pr::resolve(pr::Name::standard, pr::App::engine, {{}, {{"three", "/p"}}, {}, true}, exported);
     pr::apply(r);
-    const auto* one = std::getenv("STRIX_G4_PROFILE_TEST_ONE");
-    const auto* two = std::getenv("STRIX_G4_PROFILE_TEST_TWO");
+    const auto* one = ::strix::levers::raw("STRIX_G4_PROFILE_TEST_ONE");
+    const auto* two = ::strix::levers::raw("STRIX_G4_PROFILE_TEST_TWO");
     check(one && std::string(one) == "x", "apply exports the profile value");
     check(two && std::string(two) == "mine" && r.find("two")->status == pr::Status::explicit_env, "apply keeps explicit env");
-    check(!std::getenv("STRIX_G4_PROFILE_TEST_THREE") && r.find("three")->status == pr::Status::set, "asset levers are not exported");
+    check(!::strix::levers::raw("STRIX_G4_PROFILE_TEST_THREE") && r.find("three")->status == pr::Status::set, "asset levers are not exported");
     check(r.json().find("\"status\":\"explicit-env\"") != std::string::npos, "receipt marks explicit env");
-    const auto* four = std::getenv("STRIX_G4_PROFILE_TEST_FOUR");
+    const auto* four = ::strix::levers::raw("STRIX_G4_PROFILE_TEST_FOUR");
     check(four && std::string(four) == "x" && r.qualification() == "unqualified: four", "unqualified row exported and stamped");
     check(r.json().find("\"unqualified\":[\"four\"]") != std::string::npos, "receipt lists unqualified rows");
     // The env switch enables it as well.

@@ -1,6 +1,7 @@
 // Device tests of the minimax-m3 MSA kernels: every kernel output equals the host reference bit for bit.
 // STRIX_MINIMAX_MSA_BENCH=1 adds kernel timings (R1/R8 at 8K, 32K, 128K, TP rank shape).
 #include "strix/hip_minimax_msa.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -331,7 +332,7 @@ int main() {
         {1, 32, 2, 2, 524287},
     };
     for (const Case& c : cases) run_case(c, rng);
-    if (const char* b = std::getenv("STRIX_MINIMAX_MSA_BENCH"); b != nullptr && std::strcmp(b, "1") == 0) bench(rng);
+    if (const char* b = ::strix::levers::raw("STRIX_MINIMAX_MSA_BENCH"); b != nullptr && std::strcmp(b, "1") == 0) bench(rng);
     if (g_fail != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_fail);
         return 1;

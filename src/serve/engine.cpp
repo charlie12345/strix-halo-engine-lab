@@ -1,5 +1,6 @@
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/engine.hpp"
+#include "strix/levers.hpp"
 #include "strix/serve/startup_phases.hpp"
 
 #include <algorithm>
@@ -195,7 +196,15 @@ void GenerationTicket::finish(GenerationStats stats, std::string error) {
     changed_.notify_all();
 }
 
+const std::shared_ptr<const levers::LeverSet>& GenerationQueue::request_levers() const {
+    std::call_once(request_levers_once_, [this] {
+        request_levers_ = std::make_shared<const levers::LeverSet>(levers::capture_process());
+    });
+    return request_levers_;
+}
+
 std::shared_ptr<GenerationTicket> GenerationQueue::submit(GenerationJob job) {
+    job.levers = request_levers();
     auto ticket = std::make_shared<GenerationTicket>();
     const std::lock_guard lock(mutex_);
     if (stopping_ || draining_ || entries_.size() >= max_queued_) return nullptr;
@@ -256,7 +265,10 @@ void GenerationQueue::run(GenerationEngine& engine, const std::function<void(con
             entry.job.on_tokens = [ticket, output = entry.job.output](std::span<const std::uint32_t> tokens) {
                 return publish_tokens(ticket, output, tokens);
             };
-            try { stats = engine.generate(entry.job); }
+            try {
+                const levers::RequestScope scope(*entry.job.levers, levers::RequestScope::Layer::startup);
+                stats = engine.generate(entry.job);
+            }
             catch (const GenerationRequestError& e) { stats = e.stats; error = e.what(); }
             catch (const std::exception& e) { error = e.what(); }
             catch (...) { error = "engine failure"; }

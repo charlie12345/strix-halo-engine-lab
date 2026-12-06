@@ -58,6 +58,7 @@
 #include "strix/spec/selector/declared_arms.hpp"
 #include "strix/serve/short_first.hpp"
 #include "strix/serve/prefill_group.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -179,12 +180,12 @@ struct Options {
 Options parse(int argc, char** argv) {
     Options o;
     std::optional<std::uint64_t> intermediate_limit;
-    if (const char* v = std::getenv("STRIX_QRTX_PREFIX_CACHE")) o.prefix.enabled = v[0] != '0';
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_PREFIX_CACHE")) o.prefix.enabled = v[0] != '0';
     if (const char* v = strix::envcfg::text("STRIX_QRTX_REPLY_CACHE")) o.prefix.reply = v[0] != '0';
     qo::Request request;  // common engine + profile options; serve differences are named in resolve()
     request.inputs.regime = strix::profile::startup_prefill_regime();  // no request length or admitted device yet
-    if (const char* v = std::getenv("STRIX_QRTX_HTTP_SLOTS")) o.http_slots = static_cast<std::uint32_t>(std::stoul(v));
-    if (const char* v = std::getenv("STRIX_QRTX_SLOT_MARGIN_MIB")) o.slot_margin_mib = static_cast<std::uint32_t>(std::stoul(v));
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_HTTP_SLOTS")) o.http_slots = static_cast<std::uint32_t>(std::stoul(v));
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_SLOT_MARGIN_MIB")) o.slot_margin_mib = static_cast<std::uint32_t>(std::stoul(v));
     strix::residency::CliOptions residency_cli;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -308,16 +309,16 @@ Options parse(int argc, char** argv) {
     }
     o.engine.residency = strix::residency::finish_cli(residency_cli);  // flags win over STRIX_EXPERT_RESIDENCY / STRIX_VRAM_BUDGET_GIB
     o.print_effective_config = request.print_effective_config;
-    if (const char* v = std::getenv("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_COHORT"); v && v[0] == '0') o.http_slots = 1;
     if (o.http_slots == 0) throw std::invalid_argument("--http-slots must be >= 1");
     if (const char* v = strix::envcfg::text("STRIX_QRTX_SESSION_RESERVE")) o.session.per_request = std::string(v) != "max";
     if (const int g = strix::envcfg::integer("STRIX_QRTX_SESSION_GRANULE", 0); g > 0) o.session.granule = static_cast<std::uint64_t>(g);
     if (o.session.granule == 0) throw std::invalid_argument("--session-granule must be >= 1");
     o.session.max_positions = o.engine.max_positions;
     o.engine.session_positions = static_cast<std::uint32_t>(cuda_qwen_serve::initial_positions(o.session));
-    if (const char* v = std::getenv("STRIX_QRTX_PREFILL_OVERLAP")) o.prefill_overlap = v[0] == '1';
-    if (const char* v = std::getenv("STRIX_QRTX_PREFILL_POLL")) o.prefill_poll = v[0] == '1';
-    if (const char* v = std::getenv("STRIX_QRTX_PREFILL_AUTO_K")) o.prefill_auto_k = std::stod(v);
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_PREFILL_OVERLAP")) o.prefill_overlap = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_PREFILL_POLL")) o.prefill_poll = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_QRTX_PREFILL_AUTO_K")) o.prefill_auto_k = std::stod(v);
     if (!(o.prefill_auto_k > 0)) throw std::invalid_argument("STRIX_QRTX_PREFILL_AUTO_K must be > 0");
     if (o.prefill_overlap_rows < 16) throw std::invalid_argument("--prefill-overlap-rows must be >= 16");
     if (o.cohort_depth != "fair" && o.cohort_depth != "max") throw std::invalid_argument("--cohort-depth is fair or max");
@@ -698,6 +699,8 @@ public:
     }
 
     void run() {
+        using strix::levers::RequestScope;
+        const RequestScope scope(*queue_.request_levers(), RequestScope::Layer::startup);
         for (;;) {
             admit();
             if (queue_.stopping()) {

@@ -9,6 +9,7 @@
 #include "glm/engine/glm_kvshard.hpp"
 #include "glm/engine/glm_kvshard_dump.hpp"
 #include <cstdlib>
+#include "strix/levers.hpp"
 
 #include "glm/attn/glm_attn_fast.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"  // STRIX_HIP_WMMA_* and STRIX_HIP_LAUNCH: core/resident_q8_rows.hpp expands them
@@ -80,7 +81,7 @@ class FastAttn final : public AttnPath {
 public:
     FastAttn(unsigned kda_heads, unsigned mla_heads, std::uint64_t cap)
         : Hk_(kda_heads), Hm_(mla_heads), C_(kda_heads * kKdaDim), cap_(cap), kstride_(static_cast<unsigned>(cap / kKpool)) {
-        if (const char* directory = std::getenv("STRIX_GLM_KVSHARD_DUMP")) dump_directory_ = directory;
+        if (const char* directory = ::strix::levers::raw("STRIX_GLM_KVSHARD_DUMP")) dump_directory_ = directory;
         skip_query_ = strix::sparse_select::query_skip_enabled();
         constexpr std::size_t R = F::kMaxRows;
         qkv3_ = dalloc<float>(3 * R * C_);

@@ -22,6 +22,17 @@ You only need this page to inspect a path, to debug, or to move the engine to di
 
 <a id="profiles-exact-vs-fast"></a>
 
+## Lever registry
+
+The [generated lever reference](levers/README.md) inventories `STRIX_*` switches
+with their types, recorded defaults or owning sites, tier metadata and documentation.
+`tools/levers_registry_gen.py` updates it and the compiled `levers_registry.inc`
+from the switch census. Change the owning declaration and regenerate both.
+The inventory records switch metadata. Profile rows govern qualification,
+admission and tier defaults. CLI and serving publish the resolved values through
+`strix::levers`. Use `levers::raw()` or governed `envcfg` accessors in consumers and
+inspect `--print-effective-config` to check which values the route applied.
+
 ## Profiles and automatic admission
 
 `--profile exact|fast|turbo` sets the requested tier. EXACT (also spelled `default` where

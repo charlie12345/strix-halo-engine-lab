@@ -15,7 +15,7 @@
 // depth-3 form spills 36 B for Q8_0 (emit e3) and the down is memory-bound, not latency-bound by the attribution.
 inline int& prefill_small_override(){static int v=-1;return v;}
 inline unsigned prefill_small() {
-    static const unsigned env=[]{const char* v=std::getenv("STRIX_QPF2K_MOE_SMALL");const int n=v?std::atoi(v):0;
+    static const unsigned env=[]{const char* v=::strix::levers::raw("STRIX_QPF2K_MOE_SMALL");const int n=v?std::atoi(v):0;
         return n>=1&&n<=128?static_cast<unsigned>(n):0U;}();
     const int o=prefill_small_override();
     return o<0?env:(o>=1&&o<=128?static_cast<unsigned>(o):0U);

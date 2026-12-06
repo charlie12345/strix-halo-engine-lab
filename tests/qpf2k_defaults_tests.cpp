@@ -5,6 +5,7 @@
 #include "strix/q51_known_rows.hpp"
 #include "hip_decode_options.hpp"
 #include "qwen_prefill_options.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -407,7 +408,7 @@ int reexec_child() {
         [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
     const bool restarts_again = decode_cli::apply_eager_code_loading(true, [](const char* name) { return std::getenv(name); },
         [](const char* name, const char* value) { return ::setenv(name, value, 0) == 0; });
-    const char* sched = std::getenv("STRIX_QPF2K_SCHED");
+    const char* sched = ::strix::levers::raw("STRIX_QPF2K_SCHED");
     std::cout << qpf2k::pre_injected << ' ' << qpf2k::defaulted_items << ' ' << qpf2k::pre_injected_moe_marker << ' '
               << restarts_again << ' ' << (sched ? sched : "-") << '\n';
     return 0;

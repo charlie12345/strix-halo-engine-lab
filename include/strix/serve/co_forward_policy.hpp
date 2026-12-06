@@ -49,8 +49,8 @@ inline constexpr profile::Engine kCoForwardProfile{
 }
 
 // One receipt line per requested engine: which programs a co-forward step runs, and whether the cohort bound them
-// (bound = its forward_prompt_rows().phase_programs; a cohort whose prefill does not emit the first id, or a one-lane
-// cohort, declines, and the line says so instead of labelling a run as co-forward).
+// (bound = its forward_prompt_rows().phase_programs). Generic phase programs can leave the first id to decode.
+// A one-lane cohort or a decoder with its own incompatible co-forward trait can decline the generic program.
 inline void print_co_forward_receipt(std::FILE* out, std::string_view engine, const PhaseProgram& program, bool bound) {
     if (!program.enabled) return;
     std::fprintf(out, "%.*s engine=%.*s route=%.*s bound=%d piece_rows=%u prompt_rows=%llu\n",

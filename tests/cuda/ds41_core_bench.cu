@@ -7,6 +7,7 @@
 #include "strix/cuda/ds41_common.hpp"
 #include "strix/cuda/ds41_core.hpp"
 #include "strix/cuda/ds41_weights.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/ds41_layer.hpp"
 #include "strix/head_argmax.hpp"
@@ -24,7 +25,7 @@ namespace c = strix::ds41::cuda;
 namespace d = strix::ds41;
 
 int main(int argc, char** argv) try {
-    const char* path = std::getenv("STRIX_DS41_FIXTURE_GGUF");
+    const char* path = ::strix::levers::raw("STRIX_DS41_FIXTURE_GGUF");
     if (!path) throw std::runtime_error("set STRIX_DS41_FIXTURE_GGUF");
     const std::uint32_t R = argc > 1 ? static_cast<std::uint32_t>(std::atoi(argv[1])) : 1U;
     const std::uint32_t layer = argc > 2 ? static_cast<std::uint32_t>(std::atoi(argv[2])) : 1U;

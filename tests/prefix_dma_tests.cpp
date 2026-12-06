@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <iostream>
+#include "strix/levers.hpp"
 #ifdef _WIN32
 #include <stdlib.h>
 static int setenv(const char* name, const char* value, int) { return _putenv_s(name, value); }
@@ -298,7 +299,7 @@ void prefix_dma_tests() {
             // STRIX_QPF2K_SCHED bit 2 where the route never defers (MTP bridge/HTTP, defaulted CLI prefix cache): the
             // namespace binds the executed schedule, so 14 there keeps the schedule-12 entries; a deferring route,
             // 13 and the startup provenance marker behave as before.
-            const char* old=std::getenv("STRIX_QPF2K_SCHED");
+            const char* old=::strix::levers::raw("STRIX_QPF2K_SCHED");
             const std::optional<std::string> saved=old?std::optional<std::string>{old}:std::nullopt;
             const auto key=[&](const char* sched,bool defers) {
                 ::setenv("STRIX_QPF2K_SCHED",sched,1);

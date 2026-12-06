@@ -51,8 +51,8 @@ double MtpDepthWindowController::expected(std::uint32_t rows,std::span<const flo
     spec::WindowExpectation<double> estimate;
     for(std::size_t k=0;k+1<rows && k<7;++k) {
         double a=0;
-        if(k<external_first_ && k<p.size())a=acceptance(k,p[k]);
-        else if(k>=external_first_ && k-external_first_<external_.size())a=external_[k-external_first_];
+        if(k>=external_first_ && k-external_first_<external_.size())a=external_[k-external_first_];
+        else if(k<p.size())a=acceptance(k,p[k]);
         else if(lookahead)a=prior_[k];
         else break;
         estimate.extend(a);
@@ -108,8 +108,8 @@ std::size_t MtpDepthWindowController::choose(std::span<const float> p,std::size_
     std::size_t want=1;
     while(want-1<p.size()) {
         const auto k=want-1;
-        if(k<external_first_ && p[k]<min_probability_)break;
-        if(k>=external_first_ && k-external_first_>=external_.size())break;
+        const bool external=k>=external_first_ && k-external_first_<external_.size();
+        if(!external && p[k]<min_probability_)break;
         ++want;
     }
     std::size_t cap=owners_.size()-1;
@@ -138,8 +138,9 @@ std::size_t MtpDepthWindowController::choose(std::span<const float> p,std::size_
 }
 void MtpDepthWindowController::calibrate(std::span<const float> p,std::size_t accepted,std::size_t verified) {
     validate(p);
-    const auto prefix = spec::prefix_acceptance(std::min({p.size(), external_first_, verified}), accepted);
+    const auto prefix = spec::prefix_acceptance(std::min(p.size(), verified), accepted);
     for(std::size_t k=0;k<prefix.tested;++k) {
+        if(k>=external_first_ && k-external_first_<external_.size())continue;
         const auto b=bin(p[k]);++tested_[k][b];
         if(k<accepted)++accepted_[k][b];
     }
@@ -219,7 +220,7 @@ const char* mtp_depth_domain() {
 }
 float mtp_depth_domain_min_probability(float fallback) {
     if(!mtp_depth_controller_enabled())return fallback;
-    const auto key=std::string("STRIX_MTP_MINP_")+domain_suffix();const char* v=std::getenv(key.c_str());
+    const auto key=std::string("STRIX_MTP_MINP_")+domain_suffix();const char* v=levers::raw(key.c_str());
     if(!v || !*v)return fallback;
     char* end=nullptr;const float p=std::strtof(v,&end);
     require(end!=v && !*end && std::isfinite(p) && p>=0 && p<=1,"domain min-p must be a probability");
@@ -227,7 +228,7 @@ float mtp_depth_domain_min_probability(float fallback) {
 }
 MtpDepthWindowController::Prior mtp_depth_domain_prior() {
     MtpDepthWindowController::Prior out{.5,.5,.5,.5,.5,.5,.5};
-    const auto key=std::string("STRIX_MTP_DEPTH_PRIOR_")+domain_suffix();const char* v=std::getenv(key.c_str());
+    const auto key=std::string("STRIX_MTP_DEPTH_PRIOR_")+domain_suffix();const char* v=levers::raw(key.c_str());
     if(!v || !*v)return out;
     for(std::size_t k=0;k<out.size();++k) {
         char* end=nullptr;out[k]=std::strtod(v,&end);

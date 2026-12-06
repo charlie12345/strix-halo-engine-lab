@@ -18,6 +18,7 @@ namespace strix::pair::partition {
         {"layers", &Spec::layers}, {"width", &Spec::width}, {"mixer_units", &Spec::mixer_units},
         {"dense_units", &Spec::dense_units}, {"experts", &Spec::experts}, {"top_k", &Spec::top_k},
         {"vocab_units", &Spec::vocab_units}, {"reduce_reference_world", &Spec::reduce_reference_world},
+        {"prefill_chunk_rows", &Spec::prefill_chunk_rows},
     };
     constexpr std::pair<std::string_view, double Spec::*> numbers[] = {
         {"state_bytes_per_context_row", &Spec::state_bytes_per_context_row}, {"state_fixed_bytes", &Spec::state_fixed_bytes},
@@ -27,6 +28,7 @@ namespace strix::pair::partition {
     };
     constexpr std::pair<std::string_view, bool Spec::*> flags[] = {
         {"drafter", &Spec::drafter}, {"rows_invariant", &Spec::rows_invariant}, {"keys_state_invariant", &Spec::keys_state_invariant},
+        {"native_visits", &Spec::native_visits}, {"resident_experts", &Spec::resident_experts},
     };
     for (const auto& [key, field] : *fields) {
         const auto bad = [&](std::string_view reason) {
@@ -53,6 +55,12 @@ namespace strix::pair::partition {
             const auto* value = std::get_if<bool>(&field.data);
             if (!value) bad("expected boolean");
             spec.*(flag->second) = *value;
+            continue;
+        }
+        if (key == "tensor_prefix" || key == "head_prefix") {
+            const auto* value = std::get_if<std::string>(&field.data);
+            if (!value || value->empty()) bad("expected a nonempty tensor name prefix");
+            (key == "tensor_prefix" ? spec.tensor_prefix : spec.head_prefix) = *value;
             continue;
         }
         if (key == "join" || key == "expert_join") {

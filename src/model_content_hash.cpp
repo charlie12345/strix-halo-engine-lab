@@ -2,6 +2,7 @@
 #include <atomic>
 #include "strix/model_content_hash.hpp"
 #include "cpu/core/isa.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -408,7 +409,7 @@ std::optional<HashCacheKey> hash_cache_key(const std::filesystem::path& path, [[
         std::to_string(u64(info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime));
     return HashCacheKey{dir / name, stamp};
 #else
-    const char* setting = std::getenv("STRIX_HASH_CACHE");
+    const char* setting = ::strix::levers::raw("STRIX_HASH_CACHE");
     if (setting && setting[0] == '0' && setting[1] == '\0') return std::nullopt;
     std::filesystem::path dir;
     if (setting && setting[0]) dir = setting;
@@ -489,7 +490,7 @@ FileDigest hash_file_stable(const std::filesystem::path& path, FileContentHashSt
     if(stats)stats->cache_hit=false;
     const auto start = std::chrono::steady_clock::now();
     const auto report = [&](const char* status) {
-        if (const char* log = std::getenv("STRIX_HASH_LOG"); log && std::string_view(log) == "1")
+        if (const char* log = ::strix::levers::raw("STRIX_HASH_LOG"); log && std::string_view(log) == "1")
             std::fprintf(stderr, "session content_hash=%s ms=%.3f path=%s\n", status,
                 std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(), path.string().c_str());
     };

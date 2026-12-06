@@ -2,6 +2,7 @@
 #include "strix/spec/mtp/mtp_cohort_partition.hpp"
 #include "strix/spec/mtp/mtp_window_controller.hpp"
 #include "strix/spec/mtp/mtp_batch_window_controller.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -81,7 +82,7 @@ int main() {
         expect(C::parse_rule("budget").measured_lanes==strix::mtp_serve_row_measured_lanes(),"plain budget takes the lane table");
         expect(strix::mtp_serve_row_measured_lane_list("7,8")==((1U<<7U)|(1U<<8U)) && strix::mtp_serve_row_measured_lane_list("7")==(1U<<7U)
             && strix::mtp_serve_row_measured_lane_list("9")==0U && strix::mtp_serve_row_measured_lane_list("7,x")==0U,"lane list override");
-        if(!std::getenv("STRIX_SERVE_ROW_MEASURED") && !std::getenv("STRIX_MTP_JOINT_PLAN") && !std::getenv("STRIX_SERVE_ROW_BUDGET"))
+        if(!::strix::levers::raw("STRIX_SERVE_ROW_MEASURED") && !::strix::levers::raw("STRIX_MTP_JOINT_PLAN") && !::strix::levers::raw("STRIX_SERVE_ROW_BUDGET"))
             expect(C::rule_from_env(false).measured_lanes==strix::kMtpRowMeasuredAutoLanes,"serve and CLI default = auto table");
         const std::array<float,7> p{1,1,1,1,1,1,1};
         std::vector<C::Request> q;
@@ -213,7 +214,7 @@ int main() {
                 strix::mtp_serve_joint_group_lanes(round) : 8U), "budget rule cap follows the switch above the lane bound");
             expect(strix::mtp_serve_joint_group_lanes(round) == strix::kMtpJointGroupLanesMax,
                 "default: one forward per sixteen requests above the lane bound");
-            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortWideMaxSessions, "a group fits one wide cohort step");
+            expect(strix::kMtpJointGroupLanesMax <= strix::kCohortOperatorMaxSessions, "a group fits one wide cohort step");
             std::vector<unsigned> seen(count, 0U);
             const auto groups = strix::mtp_cohort_partition(count, round, cap);
             expect(groups.size() == (count + cap - 1U) / cap, "fewest groups for the cap");
@@ -408,7 +409,7 @@ int main() {
     }
     {
         using Controller=strix::MtpBatchWindowController;
-        const char* previous=std::getenv("STRIX_MTP_JOINT_PLAN");
+        const char* previous=::strix::levers::raw("STRIX_MTP_JOINT_PLAN");
         const bool had_previous=previous!=nullptr;
         const std::string saved=previous?previous:"";
         const auto set_env=[](const char* value) {

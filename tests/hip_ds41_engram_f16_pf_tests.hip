@@ -6,6 +6,7 @@
 #include "hip_ds41_engram_diag.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -67,7 +68,7 @@ bool equal(const float* a, const float* b, std::size_t n) {
 // Arm 1 = the unset (auto) tile choice. Extra STRIX_DS41_ENGRAM_PF_TILE values (comma list in STRIX_DS41_ENGRAM_PF_BENCH_TILES): gated bitwise and timed as arms 2..
 std::vector<std::string> extra_tiles() {
     std::vector<std::string> out;
-    const char* e = std::getenv("STRIX_DS41_ENGRAM_PF_BENCH_TILES");
+    const char* e = ::strix::levers::raw("STRIX_DS41_ENGRAM_PF_BENCH_TILES");
     std::string s = e ? e : "";
     for (std::size_t at = 0; at < s.size();) {
         const std::size_t end = std::min(s.find(',', at), s.size());

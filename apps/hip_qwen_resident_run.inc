@@ -19,8 +19,8 @@
         execution_hello.profile = compiled.kernel_plan_identity;
         execution_hello.route = compiled.execution_identity;
         execution_hello.contract = {session.state_layout_identity, known_prefill_plan->prefill_execution_identity,
-                                    known_prefill_plan->prefill_kernel_plan_identity};
-        constexpr std::string_view execution_fields[] = {"state layout", "prefill execution", "prefill kernels"};
+                                    known_prefill_plan->prefill_kernel_plan_identity, options.qwen_pair_native_tail ? 1U : 0U};
+        constexpr std::string_view execution_fields[] = {"state layout", "prefill execution", "prefill kernels", "native tile tail"};
         (void)strix::pair::exchange_hello(execution_hello, resident_pair.exchange(), execution_fields);
 
         qr::SerialStage stage(rank, cut, static_cast<std::size_t>(qr::shape_of(model).decode_seam_row_bytes()), direct_dispatcher, wire);
@@ -79,6 +79,14 @@
             for (const auto& unit : cursor.cold_plan()) {
                 if (unit.owner_rows == 1U) break;
                 frames.append(unit.begin, unit.end, unit.owner_rows, unit.merged);
+            }
+            if (options.qwen_pair_native_tail) {
+                const auto prefix = strix::pair::native_prefill_prefix(prompt.size(), request.logical_rows);
+                if (prefix != 0U) {
+                    if (frames.rows != prefix)
+                        throw std::invalid_argument("resident prefill: solo cursor has a tiled remainder");
+                    frames.check_fixed_tiles(prefix, request.logical_rows);
+                }
             }
             const strix::pair::StageCut stage_cut(cut);
             wire.agree_prefill(rank, geometry, stage_cut, frames, prompt, mapped.file_sha256(),

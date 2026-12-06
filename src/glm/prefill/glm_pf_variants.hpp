@@ -5,7 +5,7 @@
 // silently selecting the default, and the printer reports the variant that actually runs.
 // Unset = default. Any set value (including empty) must be one of `allowed`.
 
-#include <cstdlib>
+#include "strix/levers.hpp"
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -58,6 +58,6 @@ inline unsigned pf_variant_parse(const PfVariant& p, const char* value) {
                                 allowed + "; unset = " + std::to_string(p.def) + ")");
 }
 
-inline unsigned pf_variant_from_env(const PfVariant& p) { return pf_variant_parse(p, std::getenv(p.env)); }
+inline unsigned pf_variant_from_env(const PfVariant& p) { return pf_variant_parse(p, levers::raw(p.env)); }
 
 }  // namespace strix::glm::pf

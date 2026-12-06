@@ -7,6 +7,7 @@
 #include "strix/model_runtime_binding.hpp"
 #include "strix/q8_projection_organization.hpp"
 #include "strix/gsq_a8_groups.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -79,7 +80,7 @@ inline ManifestPlan build_manifest_plan(const ModelContract& model, const ModelM
         // STRIX_GSQ_Q20_A8=1: GSQ-RCO typed weights are not part of the Q8 organization (the typed dense A8
         // segments run them); only their Q8_0 tensors are organized.
         if (tensor.ggml_type != 8U && gsq_a8::dense_type(tensor.ggml_type)) {
-            const char* gsq = std::getenv("STRIX_GSQ_Q20_A8");
+            const char* gsq = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
             if (gsq && gsq[0] == '1' && gsq[1] == 0) return std::uint64_t{0};
         }
         if (tensor.ggml_type != 8U || tensor.dimensions.size() != 2U ||

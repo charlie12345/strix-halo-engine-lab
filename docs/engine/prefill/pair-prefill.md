@@ -40,6 +40,12 @@ least two full tiles. Both ranks agree on the prompt, model, layer cut, frame
 plan and execution identities before the first seam. The ordinary pair policy
 still applies when this switch is off.
 
+`STRIX_QWEN_PAIR_NATIVE_TAIL=1` is a FAST and TURBO experiment. On the explicit MTP
+handoff route it requires forced native tiles. On resident layer pairs the same
+prefill check applies to CLI and HTTP requests. Where two or more full tiles
+fit, the solo cursor must agree on every native frame and on the boundary of the
+serial suffix. Both ranks must use the same setting. Device qualification is pending.
+
 For the opt-in Qwen4 35B-A3B descriptor, the seam is 20,496 bytes per token.
 At a whole-layer cut of 20, each stage executes 15 recurrent and five
 attention layers. The prefill handoff gathers the second stage's state and
@@ -270,8 +276,9 @@ cost comparison. Startup prints the form, route digest and admission reason.
 The ranks keep their respective layers through tiled prefill, any serial prompt
 suffix, and token decode. The Qwen4 cut is before layer 20 (zero-based). The tiled
 seam carries 20,496 bytes per prompt row. The serial seam carries the 16,384-byte
-BF16 residual row forward and an eight-byte token ID back. Rank 1 executes the
-terminal head. Both ranks agree on the route before placing state. Rank 0 owns
+BF16 residual row forward. Rank 0 also sends a 32-byte step or cancellation frame.
+Rank 1 validates its epoch and sequence and returns an eight-byte token ID after
+the terminal head on decode steps. Both ranks agree on the route before placing state. Rank 0 owns
 the HTTP listener, ends the epoch at a token boundary and reopens the pair for the
 next request. The HIP owner currently reserves the full backing on each node,
 so admission checks that envelope in addition to the layer placement plan.

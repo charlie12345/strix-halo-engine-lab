@@ -19,6 +19,9 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_shared_expert_launcher.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/projection_role_policy.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
+#include "strix/q8_projection_organization.hpp"
 #include "strix/hip_qwen_router_bf16.hpp"
 #include "strix/qwen_router_bf16.hpp"
 #include "strix/session_state_layout.hpp"
@@ -2868,6 +2871,135 @@ template <class Work> float median_us(RowsStepFixture& f, Span flush, bool cold,
     check(hipEventDestroy(begin), "destroy bench event"); check(hipEventDestroy(end), "destroy bench event");
     return result;
 }
+// The model geometry comes from the same role descriptors as the decode binding.
+void q8_decode_layout_case(bool gdn, bool input_side, unsigned rows, projection_role::View shape,
+                           std::string_view arm, bool cold) {
+    using q8_decode::Layout;
+    const auto matrix = q8_decode::Matrix::from_shape(shape.inputs, shape.outputs);
+    Owner owner;
+    std::array<Span, 2> inputs{}, outputs{};
+    std::array<GdnKnownWindowProjectionView, 2> gdn_in{}, gdn_out{};
+    std::array<HipQsaInputProjectionView, 2> qsa_in{}, qsa_out{};
+    std::array<std::vector<unsigned char>, 2> reference{};
+    for (unsigned r = 0; r < rows; ++r) {
+        const auto f32_input = f32(shape.inputs, 0.003F, static_cast<float>(r + 1U) * 0.04F);
+        std::vector<std::uint16_t> half(shape.inputs);
+        for (std::size_t i = 0; i < half.size(); ++i) {
+            float value;
+            std::memcpy(&value, f32_input.data() + i * sizeof(float), sizeof(value));
+            half[i] = bf16(value);
+        }
+        inputs[r] = owner.allocate(static_cast<std::uint64_t>(shape.inputs) * (input_side ? 2U : 4U));
+        outputs[r] = owner.allocate(static_cast<std::uint64_t>(shape.outputs) * (input_side ? 4U : 2U));
+        write(inputs[r], input_side ? bytes_of(half) : f32_input);
+        gdn_in[r] = {inputs[r].address, inputs[r].bytes};
+        gdn_out[r] = {outputs[r].address, outputs[r].bytes};
+        qsa_in[r] = {inputs[r].address, inputs[r].bytes};
+        qsa_out[r] = {outputs[r].address, outputs[r].bytes};
+    }
+    const auto weights = owner.allocate(matrix.bytes());
+    auto image = q8(shape.inputs, shape.outputs, 41U);
+    std::vector<std::uint8_t> tile(matrix.staging_bytes());
+    const auto run = [&](Layout layout, bool compare) {
+        using Clock = std::chrono::steady_clock;
+        const auto load_begin = Clock::now();
+        if (layout == Layout::planes4) q8_decode::repack_in_place(matrix, image, tile, layout);
+        const auto packed_at = Clock::now();
+        write(weights, image);
+        const auto loaded_at = Clock::now();
+        for (unsigned r = 0; r < rows; ++r)
+            check(hipMemset(reinterpret_cast<void*>(outputs[r].address), layout == Layout::native ? 0xA5 : 0x5A,
+                static_cast<std::size_t>(outputs[r].bytes)), "initialize Q8 decode output");
+        const auto launch = [&] {
+            if (gdn) {
+                gdn_known_window_rows_projection_probe(
+                    input_side ? GdnKnownWindowProjectionDirection::bf16_to_fp32
+                               : GdnKnownWindowProjectionDirection::fp32_to_bf16,
+                    std::span(gdn_in).first(rows), {weights.address, weights.bytes}, std::span(gdn_out).first(rows),
+                    shape.inputs, shape.outputs, owner.stream, layout == Layout::planes4
+                        ? GdnKnownWindowRowsProbeMode::decode_planes4 : GdnKnownWindowRowsProbeMode::decode_native);
+            } else {
+                launch_hip_qsa_rows_projection_probe(input_side ? HipQsaRowsProjection::input : HipQsaRowsProjection::output,
+                    layout == Layout::planes4 ? HipQsaRowsProbeMode::decode_planes4 : HipQsaRowsProbeMode::decode_native,
+                    std::span(qsa_in).first(rows), {weights.address, weights.bytes}, std::span(qsa_out).first(rows),
+                    shape.inputs, shape.outputs, owner.stream);
+            }
+        };
+        launch();
+        owner.finish();
+        guards(weights);
+        if (compare) require(read(weights) == image, "Q8 projection mutates resident weights");
+        for (unsigned r = 0; r < rows; ++r) {
+            guards(inputs[r]);
+            guards(outputs[r]);
+            if (compare && layout == Layout::planes4)
+                require(read(outputs[r]) == reference[r], "Q8 planes4 projection output differs");
+            else if (compare)
+                reference[r] = read(outputs[r]);
+        }
+        if (compare) return;
+        hipEvent_t begin{}, end{};
+        check(hipEventCreate(&begin), "create Q8 decode begin event");
+        check(hipEventCreate(&end), "create Q8 decode end event");
+        std::array<float, 15> samples{};
+        const unsigned repeats = cold ? 1U : 20U;
+        const auto flush = cold ? owner.allocate(96ULL << 20U) : Span{};
+        for (auto& sample : samples) {
+            if (cold) {
+                hipLaunchKernelGGL(bench_sweep_kernel, dim3(640), dim3(256), 0, owner.stream,
+                    reinterpret_cast<const uint4*>(flush.address), flush.bytes / 16U,
+                    reinterpret_cast<unsigned*>(flush.address));
+                check(hipGetLastError(), "sweep MALL for Q8 decode");
+            }
+            check(hipEventRecord(begin, owner.stream), "record Q8 decode begin");
+            for (unsigned i = 0; i < repeats; ++i) launch();
+            check(hipEventRecord(end, owner.stream), "record Q8 decode end");
+            check(hipEventSynchronize(end), "finish Q8 decode timing");
+            check(hipEventElapsedTime(&sample, begin, end), "time Q8 decode sample");
+        }
+        std::sort(samples.begin(), samples.end());
+        check(hipEventDestroy(begin), "destroy Q8 decode begin event");
+        check(hipEventDestroy(end), "destroy Q8 decode end event");
+        const auto us = [](auto duration) { return std::chrono::duration<double, std::micro>(duration).count(); };
+        std::cout << (gdn ? "GDN" : "QSA") << (input_side ? " input" : " output") << " T=" << rows
+                  << " K=" << shape.inputs << " N=" << shape.outputs << " layout=" << arm
+                  << " resident_bytes=" << matrix.bytes() << " staging_bytes="
+                  << (layout == Layout::planes4 ? tile.size() : 0U)
+                  << " pack_us=" << us(packed_at - load_begin) << " upload_us=" << us(loaded_at - packed_at)
+                  << (cold ? " cold_kernel_us=" : " steady_us=")
+                  << samples[samples.size() / 2U] * 1000.0F / static_cast<float>(repeats) << '\n';
+    };
+    if (arm == "compare") {
+        run(Layout::native, true);
+        run(Layout::planes4, true);
+    } else {
+        run(q8_projection_organization::resolve_decode_layout(arm), false);
+    }
+}
+
+void q8_decode_layout_fixture(std::string_view arm, bool cold) {
+    const auto flash = projection_role::kMeasuredRoles;
+    const auto qwen4 = STRIX_PROJECTION_ROLES(::strix::model_data::qwen4_35b_a3b);
+    for (bool gdn : {true, false}) {
+        for (bool input_side : {true, false}) {
+            for (unsigned rows : {1U, 2U}) {
+                if (arm == "compare") {
+                    for (unsigned outputs : {1U, 2U, 3U, 4U, 5U, 6U, 7U, 9U})
+                        q8_decode_layout_case(gdn, input_side, rows, {288U, outputs}, arm, false);
+                }
+                for (const auto roles : {flash, qwen4}) {
+                    const auto shape = gdn
+                        ? (input_side ? roles.gdn_qkv() : roles.gdn_output())
+                        : (input_side ? roles.attention_query_gate() : roles.attention_output());
+                    q8_decode_layout_case(gdn, input_side, rows, shape, arm, cold);
+                    if (gdn && input_side) q8_decode_layout_case(true, true, rows, roles.gdn_gate(), arm, cold);
+                }
+            }
+        }
+    }
+    if (arm == "compare") std::cout << "Q8 native/planes4 GDN/QSA projection bytes match\n";
+}
+
 void rows_bench() {
     for (const auto rows : {2U, 4U, 8U}) {
         RowsStepFixture f(rows);
@@ -2921,6 +3053,14 @@ int main(int argc, char** argv) try {
         return 0;
     }
     if (std::getenv("STRIX_QSA_LONG_BENCH")) { bench_qsa_long_context(); return 0; }
+    if (argc > 1 && std::string_view(argv[1]) == "--q8-decode-layout") {
+        const std::string_view arm = argc > 2 ? argv[2] : "native";
+        const std::string_view timing = argc > 3 ? argv[3] : "steady";
+        if (argc > 4 || (timing != "steady" && timing != "cold") || (arm == "compare" && timing == "cold"))
+            throw std::invalid_argument("Q8 decode layout accepts native|planes4 [steady|cold], or compare");
+        q8_decode_layout_fixture(arm, timing == "cold");
+        return 0;
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--rows-bench") { rows_bench(); return 0; }
     if (argc > 1 && std::string_view(argv[1]) == "--exact-moe-grouped") {
         // q4pf-P1: grouped exact routed experts == serial row loop, every output byte (argv[2] rows, default 512).

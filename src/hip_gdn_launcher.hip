@@ -5840,9 +5840,20 @@ void gdn_known_window_r2_projection_probe(GdnKnownWindowProjectionDirection dire
     }
 }
 template <unsigned Rows>
-void enqueue_gdn_wide_projection_probe(bool bf16, bool a8, std::span<const GdnKnownWindowProjectionView> input,
+void enqueue_gdn_wide_projection_probe(bool bf16, GdnKnownWindowRowsProbeMode mode, std::span<const GdnKnownWindowProjectionView> input,
     GdnKnownWindowProjectionView weights, std::span<const GdnKnownWindowProjectionView> output,
     std::uint32_t width, std::uint32_t outputs, hipStream_t stream) {
+    const auto launch = [&](const auto& site) {
+        if constexpr (Rows <= 2U) {
+            if (mode == GdnKnownWindowRowsProbeMode::decode_native || mode == GdnKnownWindowRowsProbeMode::decode_planes4) {
+                const auto layout = mode == GdnKnownWindowRowsProbeMode::decode_native
+                    ? q8_decode::Layout::native : q8_decode::Layout::planes4;
+                q8_rows::launch_decode_layout_probe(site, layout, stream);
+                return;
+            }
+        }
+        q8_rows::launch(site, mode == GdnKnownWindowRowsProbeMode::rows_a8, stream);
+    };
     const auto segments = q8_rows::segments({{reinterpret_cast<const void*>(weights.address), outputs}});
     if (bf16) {
         GdnInputRowsSite<Rows> site{};
@@ -5851,7 +5862,7 @@ void enqueue_gdn_wide_projection_probe(bool bf16, bool a8, std::span<const GdnKn
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[0][r] = reinterpret_cast<float*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     } else {
         GdnOutputRowsSite<Rows> site{};
         site.segments = segments; site.width = width; site.outputs = outputs;
@@ -5859,7 +5870,7 @@ void enqueue_gdn_wide_projection_probe(bool bf16, bool a8, std::span<const GdnKn
             site.input[r] = reinterpret_cast<const void*>(input[r].address);
             site.output[r] = reinterpret_cast<std::uint16_t*>(output[r].address);
         }
-        q8_rows::launch(site, a8, stream);
+        launch(site);
     }
     check_hip(hipGetLastError(), "GDN wide-window diagnostic projection launch");
 }
@@ -5875,7 +5886,9 @@ void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection di
         (direction != GdnKnownWindowProjectionDirection::bf16_to_fp32 &&
          direction != GdnKnownWindowProjectionDirection::fp32_to_bf16) ||
         (mode != GdnKnownWindowRowsProbeMode::rows && mode != GdnKnownWindowRowsProbeMode::rows_a8 &&
-         mode != GdnKnownWindowRowsProbeMode::row_loop) ||
+         mode != GdnKnownWindowRowsProbeMode::row_loop &&
+         mode != GdnKnownWindowRowsProbeMode::decode_native && mode != GdnKnownWindowRowsProbeMode::decode_planes4) ||
+        (rows > 2U && (mode == GdnKnownWindowRowsProbeMode::decode_native || mode == GdnKnownWindowRowsProbeMode::decode_planes4)) ||
         !stream || static_cast<hipStream_t>(stream) == hipStreamLegacy || static_cast<hipStream_t>(stream) == hipStreamPerThread)
         throw std::invalid_argument("GDN wide-window diagnostic requires 1..8, 16, 32 or 64 rows, a mode and an owned stream");
     const bool bf16 = direction == GdnKnownWindowProjectionDirection::bf16_to_fp32;
@@ -5912,19 +5925,18 @@ void gdn_known_window_rows_projection_probe(GdnKnownWindowProjectionDirection di
         }
         return;
     }
-    const bool a8 = mode == GdnKnownWindowRowsProbeMode::rows_a8;
     switch (rows) {
-    case 1: enqueue_gdn_wide_projection_probe<1U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 2: enqueue_gdn_wide_projection_probe<2U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 3: enqueue_gdn_wide_projection_probe<3U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 4: enqueue_gdn_wide_projection_probe<4U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 5: enqueue_gdn_wide_projection_probe<5U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 6: enqueue_gdn_wide_projection_probe<6U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 7: enqueue_gdn_wide_projection_probe<7U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 16: enqueue_gdn_wide_projection_probe<16U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 32: enqueue_gdn_wide_projection_probe<32U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    case 64: enqueue_gdn_wide_projection_probe<64U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
-    default: enqueue_gdn_wide_projection_probe<8U>(bf16, a8, input, weights, output, width, outputs, native_stream); break;
+    case 1: enqueue_gdn_wide_projection_probe<1U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 2: enqueue_gdn_wide_projection_probe<2U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 3: enqueue_gdn_wide_projection_probe<3U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 4: enqueue_gdn_wide_projection_probe<4U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 5: enqueue_gdn_wide_projection_probe<5U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 6: enqueue_gdn_wide_projection_probe<6U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 7: enqueue_gdn_wide_projection_probe<7U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 16: enqueue_gdn_wide_projection_probe<16U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 32: enqueue_gdn_wide_projection_probe<32U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    case 64: enqueue_gdn_wide_projection_probe<64U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
+    default: enqueue_gdn_wide_projection_probe<8U>(bf16, mode, input, weights, output, width, outputs, native_stream); break;
     }
 }
 template <unsigned Rows>

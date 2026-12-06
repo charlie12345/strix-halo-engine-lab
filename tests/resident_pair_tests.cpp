@@ -112,7 +112,7 @@ void test_three_stages() {
           "layer-pair-serve selects the exact layer partition with persistent ownership");
     check(cli.form == rs::Form::layer_pair_serve && rs::parse_form("tp2-resident") == pt::Form::tensor,
           "legacy option names map to the shared partition forms");
-    check(a.step_link_bytes == 2ULL * (inv.seam_row_bytes + 8U) * cli.slots && a.placement.trips == 2U,
+    check(a.step_link_bytes == 2ULL * (inv.seam_row_bytes + rs::kControlFrameBytes + 8U) * cli.slots && a.placement.trips == 2U,
           "three stages charge the seam and the token return across both cuts");
     check(a.placement.groups.size() == 3U && a.plan.ranks.size() == 3U, "each device receives a stage and a budget");
     if (a.placement.groups.size() != 3U || a.plan.ranks.size() != 3U) return;

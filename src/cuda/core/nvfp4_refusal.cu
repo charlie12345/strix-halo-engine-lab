@@ -58,4 +58,8 @@ cudaError_t launch_mxfp8_image(const contract::Args&, cudaStream_t) {
     return cudaErrorNotSupported;
 }
 
+cudaError_t small_m_gate(const SmallMArgs&, bool*, cudaStream_t) { return cudaErrorNotSupported; }
+cudaError_t small_m_down(const SmallMArgs&, cudaStream_t) { return cudaErrorNotSupported; }
+cudaError_t small_m_fused(const SmallMArgs&, float*, cudaStream_t) { return cudaErrorNotSupported; }
+
 }  // namespace strix::cuda::core::grouped_w4a4

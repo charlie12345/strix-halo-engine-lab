@@ -4,8 +4,10 @@
 // bytes and the state bytes on BOTH ranks equal a one-node verify bit for bit when the pass is row-invariant. A pass
 // whose key reduction depends on the pass's row count shows why the binder must state the invariance (and the tier
 // then refuses EXACT). Also: the measured choice, the switch default, and the wire checks.
+// The same model exercises a chain with blocking links, every three-rank cut and acceptance length, and four ranks.
 #include "strix/pair/row_split.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -31,6 +33,7 @@ struct Wire {
     std::condition_variable cv;
     std::deque<std::vector<std::byte>> q[2];
     bool aborted = false;
+    bool blocking_send = false;
 };
 class QueueTransport final : public strix::dist::Transport {
 public:
@@ -39,16 +42,24 @@ public:
         std::vector<std::byte> copy(message.begin(), message.end());
         if (corrupt_send == sent_ && !copy.empty()) copy.back() ^= std::byte{1};
         ++sent_;
-        std::lock_guard lock(wire_->m);
-        wire_->q[1 - rank_].push_back(std::move(copy));
+        std::unique_lock lock(wire_->m);
+        auto& pending = wire_->q[1 - rank_];
+        pending.push_back(std::move(copy));
         wire_->cv.notify_all();
+        if (wire_->blocking_send) {
+            if (!wire_->cv.wait_for(lock, std::chrono::seconds(5), [&] { return wire_->aborted || pending.empty(); }))
+                throw std::runtime_error("link send timed out");
+            if (wire_->aborted) throw std::runtime_error("link aborted");
+        }
     }
     void receive(std::span<std::byte> message) override {
         std::unique_lock lock(wire_->m);
-        wire_->cv.wait(lock, [&] { return wire_->aborted || !wire_->q[rank_].empty(); });
+        if (!wire_->cv.wait_for(lock, std::chrono::seconds(5), [&] { return wire_->aborted || !wire_->q[rank_].empty(); }))
+            throw std::runtime_error("link receive timed out");
         if (wire_->q[rank_].empty()) throw std::runtime_error("link aborted");
         auto got = std::move(wire_->q[rank_].front());
         wire_->q[rank_].pop_front();
+        wire_->cv.notify_all();
         if (got.size() != message.size()) throw std::runtime_error("message size mismatch");
         std::memcpy(message.data(), got.data(), got.size());
     }
@@ -327,6 +338,155 @@ std::size_t test_exact_against_one_node(bool row_count_dependent) {
     return mismatches;
 }
 
+RowSplitChainHooks chain_hooks(Toy& toy) {
+    RowSplitChainHooks h;
+    h.forward = [&](const RowSplitChainWindow& window, std::uint32_t first, std::uint32_t end, const auto& fetch,
+                    const auto& publish) {
+        toy.forward(window.tokens, first, end - first, [&](std::uint32_t v, std::vector<float>& start) {
+            const auto view = fetch(v);
+            require(view.rows.size() == first * ROW_BYTES, "chain prefix row count");
+            require(view.state.size() == (first == 0U ? 0U : STATE_BYTES), "chain boundary state size");
+            if (first != 0U) {
+                std::memcpy(toy.win[v].data(), view.rows.data(), view.rows.size());
+                std::memcpy(start.data(), view.state.data(), view.state.size());
+            }
+        }, [&](std::uint32_t v) {
+            publish(v, std::as_bytes(std::span(toy.win[v]).subspan(first * 2 * D, (end - first) * 2 * D)),
+                    std::as_bytes(std::span(toy.stash[v]).subspan((end - 1) * D, D)));
+        });
+    };
+    h.targets = [&] { return toy.ids; };
+    h.state_after = [&](std::uint32_t row) { return toy.state_after(row); };
+    h.import_rows = [&](std::uint32_t v, std::uint32_t first, std::uint32_t rows, std::span<const std::byte> bytes) {
+        require(bytes.size() == rows * ROW_BYTES, "chain commit row count");
+        std::memcpy(&toy.win[v][first * 2 * D], bytes.data(), bytes.size());
+    };
+    h.export_rows = [&](std::uint32_t v, std::uint32_t first, std::uint32_t rows) {
+        const auto bytes = std::as_bytes(std::span(toy.win[v]).subspan(first * 2 * D, rows * 2 * D));
+        return std::vector<std::byte>(bytes.begin(), bytes.end());
+    };
+    h.adopt_state = [&](std::span<const std::byte> bytes) {
+        require(bytes.size() == VISITS * STATE_BYTES, "chain commit state size");
+        toy.adopted.resize(VISITS * D);
+        std::memcpy(toy.adopted.data(), bytes.data(), bytes.size());
+    };
+    h.keep_rows = [&](std::uint32_t kept) { toy.keep(kept); };
+    return h;
+}
+
+class ChainLoopback {
+public:
+    explicit ChainLoopback(std::uint32_t world) : ranks(world), toys(world) {
+        for (std::uint32_t j = 0; j + 1U < world; ++j) {
+            auto wire = std::make_shared<Wire>();
+            wire->blocking_send = true;
+            downstream.push_back(std::make_unique<QueueTransport>(wire, 0));
+            upstream.push_back(std::make_unique<QueueTransport>(wire, 1));
+            ranks[j].next = downstream.back().get();
+            ranks[j + 1U].previous = upstream.back().get();
+        }
+        for (std::uint32_t j = 0; j < world; ++j) {
+            ranks[j].rank = j;
+            ranks[j].world = world;
+        }
+    }
+
+    std::vector<RowSplitChainResult> run(const RowSplitChainWindow& window, std::uint64_t round) {
+        const auto g = geometry();
+        std::vector<RowSplitChainResult> results(ranks.size());
+        std::vector<std::exception_ptr> errors(ranks.size());
+        std::vector<std::jthread> threads;
+        for (std::size_t j = 0; j < ranks.size(); ++j) {
+            threads.emplace_back([&, j] {
+                const auto& rank = ranks[j];
+                try {
+                    results[j] = row_split_chain_round(rank, g, round, chain_hooks(toys[j]), j == 0 ? &window : nullptr);
+                } catch (...) {
+                    errors[j] = std::current_exception();
+                    if (rank.previous) rank.previous->abort("chain rank failed");
+                    if (rank.next) rank.next->abort("chain rank failed");
+                }
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        // A post-abort failure can reach the lead before the originating rank's error.
+        for (const auto& error : errors) {
+            if (!error) continue;
+            try {
+                std::rethrow_exception(error);
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()) != "link aborted") throw;
+            }
+        }
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        return results;
+    }
+
+    std::vector<RowSplitChain> ranks;
+    std::vector<Toy> toys;
+    std::vector<std::unique_ptr<QueueTransport>> downstream, upstream;
+};
+
+std::size_t check_chain_cuts(const std::vector<std::uint32_t>& cuts) {
+    const auto M = cuts.back();
+    const auto world = static_cast<std::uint32_t>(cuts.size() - 1U);
+    std::size_t cases = 0;
+    for (std::uint32_t accept = 0; accept < M; ++accept) {
+        ChainLoopback chain(world);
+        Toy ref;
+        std::uint32_t last = 3;
+        for (std::uint64_t round = 0; round < 3; ++round) {
+            const auto accepted = (accept + static_cast<std::uint32_t>(round)) % M;
+            const RowSplitChainWindow window{cuts, make_window(ref, last, M, accepted, accept + M)};
+            std::vector<std::uint32_t> ids;
+            const auto kept = one_node(ref, window.tokens, ids);
+            require(kept == accepted + 1U, "constructed window acceptance length");
+            const auto result = chain.run(window, round);
+            for (std::uint32_t j = 0; j < world; ++j) {
+                require(result[j].kept == kept && result[j].ids == ids, "chain kept IDs differ from one node");
+                require(same(chain.toys[j], ref), "chain cache or recurrent state differs from one node");
+            }
+            last = ids.back();
+            ++cases;
+        }
+    }
+    return cases;
+}
+
+void test_chain_exact() {
+    std::size_t cases = 0;
+    for (std::uint32_t M = 3; M <= MAXR; ++M)
+        for (std::uint32_t first = 1; first + 1 < M; ++first)
+            for (std::uint32_t second = first + 1; second < M; ++second)
+                cases += check_chain_cuts({0, first, second, M});
+    std::printf("row split chain: %zu three-rank rounds, %zu four-rank rounds bit-exact\n",
+                cases, check_chain_cuts({0, 1, 3, 4, MAXR}));
+}
+
+void test_chain_wire_checks() {
+    const RowSplitChainWindow window{{0, 1, 3, 6}, make_window(Toy{}, 3, 6, 5, 1)};
+    ChainLoopback chain(3);
+    chain.downstream[1]->corrupt_send = 3;  // open header/body, then visit header/body
+    bool corrupt = false;
+    try {
+        (void)chain.run(window, 0);
+    } catch (const std::runtime_error& e) {
+        corrupt = std::string(e.what()).find("checksum") != std::string::npos;
+    }
+    require(corrupt, "chain detects corruption on the second link");
+
+    ChainLoopback invalid(3);
+    auto empty_rank = window;
+    empty_rank.cuts[1] = 0;
+    bool threw = false;
+    try {
+        (void)invalid.run(empty_rank, 0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    require(threw, "chain rejects an empty range");
+}
+
 void test_choice() {
     // Budget shape of a 48-visit MoE verify: 1 row 35.2 ms, 4 rows 64.4, 8 rows 128.8; link 34 us + 3.5 GB/s.
     std::vector<double> ms(9, 0.0);
@@ -436,6 +596,8 @@ int main() {
         test_choice();
         test_switch_default_off();
         test_wire_checks();
+        test_chain_exact();
+        test_chain_wire_checks();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

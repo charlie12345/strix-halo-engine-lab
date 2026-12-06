@@ -17,6 +17,10 @@
 //     row. After it both ranks hold the same rows, bit for bit (they are copied, never recomputed).
 // Acceptance is greedy (draft i is kept while it equals the target id of row i-1), so the emitted ids are exactly
 // those of a one-node verify of the same window when the per-row results are the same.
+// For three or more ranks, the same dependency runs along a line. Each rank imports the earlier ranks' K/V
+// and the immediately preceding rank's boundary state, then appends its own K/V and updates that boundary.
+// Rank j runs j visits behind rank 0 in the pipeline. The verdict travels to the end of the line, and the
+// commit travels back, with each link carrying the kept K/V suffix its upstream rank still needs.
 //
 // Tier. A row's result on the follow rank comes from a pass of M-m rows whose keys [0, m) were imported, instead of a
 // pass of M rows that wrote them itself; on the lead from a pass of m rows. The ids and bits equal one node's only if
@@ -242,7 +246,10 @@ struct RowSplitChoice {
 // the agreed geometry. Header words: [0] magic, [1] kind, [2] round, then kind-specific, [7] body CRC32C.
 namespace row_split_wire {
 inline constexpr std::uint64_t magic = 0x5452'4c50'5352'0001ULL;  // version 1
-enum Kind : std::uint64_t { agree = 1, open = 2, visit = 3, verdict = 4, commit = 5 };
+enum Kind : std::uint64_t {
+    agree = 1, open = 2, visit = 3, verdict = 4, commit = 5,
+    chain_open = 6, chain_visit = 7, chain_verdict = 8, chain_commit = 9,
+};
 inline constexpr std::size_t header_words = 8;
 using Header = std::array<std::uint64_t, header_words>;
 
@@ -486,6 +493,235 @@ inline RowSplitResult row_split_follow_round(dist::Transport& t, const RowSplitG
         body.insert(body.end(), st.begin(), st.end());
     }
     w::send(t, {0, w::commit, round, out.kept, all ? 1U : 0U, body.size(), 0, 0}, body);
+    h.keep_rows(out.kept);
+    return out;
+}
+
+// One ordered transport per neighbor. For a two-rank line, use the lead/follow drivers and their pair wire above.
+struct RowSplitChain {
+    std::uint32_t rank = 0;
+    std::uint32_t world = 0;
+    dist::Transport* previous = nullptr;
+    dist::Transport* next = nullptr;
+};
+
+struct RowSplitChainWindow {
+    std::vector<std::uint32_t> cuts;    // world + 1 increasing boundaries, from 0 to tokens.size()
+    std::vector<std::uint32_t> tokens;  // last committed token, then drafts
+};
+
+struct RowSplitChainResult {
+    std::uint32_t kept = 0;
+    std::vector<std::uint32_t> ids;
+};
+
+struct RowSplitChainHooks {
+    using Fetch = std::function<RowSplitVisitView(std::uint32_t)>;
+    using Publish = std::function<void(std::uint32_t, std::span<const std::byte>, std::span<const std::byte>)>;
+    // Run rows [first, end). At every visit, fetch the K/V at [0, first) and the state after first-1
+    // (empty on rank 0), then publish the visit's own K/V and state after end-1. Fetch views last until publish.
+    std::function<void(const RowSplitChainWindow&, std::uint32_t first, std::uint32_t end, const Fetch&, const Publish&)>
+        forward;
+    std::function<std::vector<std::uint32_t>()> targets;
+    std::function<std::vector<std::byte>(std::uint32_t row)> state_after;
+    std::function<void(std::uint32_t visit, std::uint32_t first, std::uint32_t rows, std::span<const std::byte>)> import_rows;
+    // Export kept rows already present in the local window, including rows imported during commit.
+    std::function<std::vector<std::byte>(std::uint32_t visit, std::uint32_t first, std::uint32_t rows)> export_rows;
+    std::function<void(std::span<const std::byte>)> adopt_state;
+    std::function<void(std::uint32_t kept)> keep_rows;
+};
+
+namespace detail {
+inline void check_chain_window(const RowSplitChainWindow& window, const RowSplitChain& chain,
+                               const RowSplitGeometry& g) {
+    if (window.cuts.size() != std::uint64_t{chain.world} + 1U || window.tokens.size() > g.max_rows ||
+        window.cuts.front() != 0U || window.cuts.back() != window.tokens.size())
+        throw std::invalid_argument("row split: invalid chain window");
+    for (std::size_t j = 1; j < window.cuts.size(); ++j)
+        if (window.cuts[j] <= window.cuts[j - 1U]) throw std::invalid_argument("row split: chain cuts must increase");
+}
+
+inline std::vector<std::byte> receive_chain_body(dist::Transport& link, const row_split_wire::Header& header,
+                                                 std::uint64_t bytes) {
+    if (header[5] != bytes || header[6] != 0U || bytes > std::numeric_limits<std::size_t>::max())
+        throw std::runtime_error("row split: chain payload size or reserved word");
+    return row_split_wire::receive_body(link, header, bytes);
+}
+}  // namespace detail
+
+// All ranks call in window order. Rank 0 supplies the window; every other rank receives it from its previous link.
+// The binder uses the same tier admission as the pair and tears down the line on a wire or hook failure.
+inline RowSplitChainResult row_split_chain_round(const RowSplitChain& chain, const RowSplitGeometry& g,
+                                                  std::uint64_t round, const RowSplitChainHooks& h,
+                                                  const RowSplitChainWindow* leader_window = nullptr) {
+    namespace w = row_split_wire;
+    if (chain.world < 3U || chain.world > g.max_rows || chain.rank >= chain.world ||
+        (chain.previous != nullptr) != (chain.rank != 0U) ||
+        (chain.next != nullptr) != (chain.rank + 1U < chain.world) ||
+        (chain.previous != nullptr && chain.previous == chain.next) ||
+        (leader_window != nullptr) != (chain.rank == 0U) || !g.valid() ||
+        g.visits.size() > std::numeric_limits<std::uint32_t>::max())
+        throw std::invalid_argument("row split: invalid chain or geometry");
+
+    RowSplitChainWindow received;
+    std::vector<std::byte> packet;
+    const auto geometry_id = g.fingerprint();
+    if (chain.previous) {
+        const auto open = w::receive_header(*chain.previous, w::chain_open, round);
+        const auto rows = open[3];
+        const auto cuts = std::uint64_t{chain.world} + 1U;
+        if (rows < chain.world || rows > g.max_rows || open[4] != geometry_id)
+            throw std::runtime_error("row split: chain open geometry or row count");
+        packet = detail::receive_chain_body(*chain.previous, open, sizeof(std::uint32_t) * (cuts + rows));
+        received.cuts.resize(static_cast<std::size_t>(cuts));
+        received.tokens.resize(static_cast<std::size_t>(rows));
+        const auto cut_bytes = received.cuts.size() * sizeof(std::uint32_t);
+        std::memcpy(received.cuts.data(), packet.data(), cut_bytes);
+        std::memcpy(received.tokens.data(), packet.data() + cut_bytes, packet.size() - cut_bytes);
+    }
+    const auto& window = leader_window ? *leader_window : received;
+    detail::check_chain_window(window, chain, g);
+    const auto rows = static_cast<std::uint32_t>(window.tokens.size());
+    const auto first = window.cuts[chain.rank], end = window.cuts[chain.rank + 1U];
+    const auto state_bytes = g.state_bytes();
+    const auto id_bytes = [](std::uint32_t count) { return std::uint64_t{count} * sizeof(std::uint32_t); };
+    const auto max_bytes = std::numeric_limits<std::size_t>::max();
+    if (state_bytes > max_bytes || id_bytes(rows) > max_bytes - state_bytes ||
+        g.row_bytes() > (max_bytes - state_bytes - id_bytes(rows)) / rows)
+        throw std::invalid_argument("row split: chain payload exceeds addressable size");
+
+    if (chain.next) {
+        if (leader_window) {
+            const auto cuts = w::bytes_of(window.cuts);
+            const auto tokens = w::bytes_of(window.tokens);
+            packet.assign(cuts.begin(), cuts.end());
+            packet.insert(packet.end(), tokens.begin(), tokens.end());
+        }
+        w::send(*chain.next, {0, w::chain_open, round, rows, geometry_id, packet.size(), 0, 0}, packet);
+    }
+
+    std::uint32_t visit = 0;
+    bool fetched = false;
+    h.forward(window, first, end, [&](std::uint32_t v) -> RowSplitVisitView {
+        if (v != visit || v >= g.visits.size() || fetched)
+            throw std::logic_error("row split: chain fetch out of order");
+        fetched = true;
+        if (!chain.previous) return {};
+        const auto& gv = g.visits[v];
+        const auto prefix = std::size_t{first} * gv.row_bytes;
+        const auto ph = w::receive_header(*chain.previous, w::chain_visit, round);
+        if (ph[3] != v || ph[4] != first) throw std::runtime_error("row split: chain visit header");
+        packet = detail::receive_chain_body(*chain.previous, ph, prefix + gv.state_bytes);
+        const std::span<const std::byte> all(packet);
+        return {all.first(prefix), all.subspan(prefix)};
+    }, [&](std::uint32_t v, std::span<const std::byte> local_rows, std::span<const std::byte> state) {
+        if (v != visit || v >= g.visits.size() || !fetched)
+            throw std::logic_error("row split: chain publish out of order");
+        const auto& gv = g.visits[v];
+        if (local_rows.size() != std::size_t{end - first} * gv.row_bytes || state.size() != gv.state_bytes)
+            throw std::logic_error("row split: chain visit bytes do not match the geometry");
+        if (chain.next) {
+            packet.resize(std::size_t{first} * gv.row_bytes);
+            packet.insert(packet.end(), local_rows.begin(), local_rows.end());
+            packet.insert(packet.end(), state.begin(), state.end());
+            w::send(*chain.next, {0, w::chain_visit, round, v, end, packet.size(), 0, 0}, packet);
+        }
+        ++visit;
+        fetched = false;
+    });
+    if (visit != g.visits.size()) throw std::logic_error("row split: chain did not complete every visit");
+
+    const auto mine = h.targets();
+    if (mine.size() != end - first) throw std::logic_error("row split: chain target count");
+    RowSplitChainResult out;
+    std::vector<std::byte> final_state;
+    bool stopped = false;
+    if (chain.previous) {
+        const auto vh = w::receive_header(*chain.previous, w::chain_verdict, round);
+        stopped = vh[4] == 1U;
+        if (vh[4] > 1U || vh[3] == 0U || vh[3] > first || (!stopped && vh[3] != first))
+            throw std::runtime_error("row split: chain verdict count");
+        out.kept = static_cast<std::uint32_t>(vh[3]);
+        const auto bytes = static_cast<std::size_t>(id_bytes(out.kept));
+        packet = detail::receive_chain_body(*chain.previous, vh, bytes + (stopped ? state_bytes : 0U));
+        out.ids.resize(out.kept);
+        std::memcpy(out.ids.data(), packet.data(), bytes);
+        for (std::uint32_t i = 0; i < out.kept; ++i) {
+            const bool match = out.ids[i] == window.tokens[i + 1U];
+            const bool should_match = !stopped || i + 1U < out.kept;
+            if (match != should_match)
+                throw std::runtime_error("row split: chain verdict acceptance inconsistent");
+        }
+        if (stopped) final_state.assign(packet.begin() + static_cast<std::ptrdiff_t>(bytes), packet.end());
+    }
+    if (!stopped) {
+        for (std::uint32_t i = first; i < end; ++i) {
+            out.ids.push_back(mine[i - first]);
+            out.kept = i + 1U;
+            if (out.kept < rows && out.ids.back() != window.tokens[out.kept]) {
+                stopped = true;
+                break;
+            }
+        }
+        if (stopped || !chain.next) {
+            final_state = h.state_after(out.kept - 1U);
+            detail::check_state(final_state, g);
+        }
+    }
+    if (chain.next) {
+        const auto ids = w::bytes_of(out.ids);
+        packet.assign(ids.begin(), ids.end());
+        packet.insert(packet.end(), final_state.begin(), final_state.end());
+        w::send(*chain.next, {0, w::chain_verdict, round, out.kept, stopped ? 1U : 0U, packet.size(), 0, 0}, packet);
+
+        const auto ch = w::receive_header(*chain.next, w::chain_commit, round);
+        if (ch[3] > rows || ch[4] != 0U || (stopped ? ch[3] != out.kept : ch[3] <= end))
+            throw std::runtime_error("row split: chain commit disagrees with verdict");
+        if (!stopped) {
+            const auto kept = static_cast<std::uint32_t>(ch[3]);
+            const auto extra = kept - end;
+            const auto bytes = static_cast<std::size_t>(id_bytes(extra));
+            packet = detail::receive_chain_body(*chain.next, ch, bytes + extra * g.row_bytes() + state_bytes);
+            out.ids.resize(kept);
+            std::memcpy(out.ids.data() + end, packet.data(), bytes);
+            for (std::uint32_t i = end; i + 1U < kept; ++i)
+                if (out.ids[i] != window.tokens[i + 1U])
+                    throw std::runtime_error("row split: chain commit acceptance inconsistent");
+            if (kept < rows && out.ids.back() == window.tokens[kept])
+                throw std::runtime_error("row split: chain commit rejection inconsistent");
+            std::size_t at = bytes;
+            const std::span<const std::byte> body(packet);
+            for (std::uint32_t v = 0; v < g.visits.size(); ++v) {
+                const auto n = std::size_t{extra} * g.visits[v].row_bytes;
+                if (n != 0U) h.import_rows(v, end, extra, body.subspan(at, n));
+                at += n;
+            }
+            const auto state = body.subspan(at);
+            final_state.assign(state.begin(), state.end());
+            out.kept = kept;
+        } else {
+            (void)detail::receive_chain_body(*chain.next, ch, 0U);
+        }
+    }
+
+    if (chain.previous) {
+        packet.clear();
+        if (out.kept > first) {
+            const auto ids = w::bytes_of(out.ids).subspan(static_cast<std::size_t>(id_bytes(first)));
+            packet.assign(ids.begin(), ids.end());
+            for (std::uint32_t v = 0; v < g.visits.size(); ++v) {
+                const auto count = out.kept - first;
+                const auto n = std::size_t{count} * g.visits[v].row_bytes;
+                if (n == 0U) continue;
+                const auto kv = h.export_rows(v, first, count);
+                if (kv.size() != n) throw std::logic_error("row split: chain export bytes do not match the geometry");
+                packet.insert(packet.end(), kv.begin(), kv.end());
+            }
+            packet.insert(packet.end(), final_state.begin(), final_state.end());
+        }
+        w::send(*chain.previous, {0, w::chain_commit, round, out.kept, 0, packet.size(), 0, 0}, packet);
+    }
+    if (state_bytes != 0U && (out.kept <= first || out.kept > end)) h.adopt_state(final_state);
     h.keep_rows(out.kept);
     return out;
 }

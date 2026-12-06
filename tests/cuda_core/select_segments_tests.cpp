@@ -1,4 +1,5 @@
 #include "cuda/core/select_segments.hpp"
+#include "strix/model_data/ernie_5_5_flash_preview.hpp"
 
 #include <array>
 #include <cstdio>
@@ -19,9 +20,51 @@ void require(bool ok, const char* message) {
     std::fprintf(stderr, "K5B segment producer FAIL: %s\n", message);
     std::exit(EXIT_FAILURE);
 }
+// Index shapes of every described model with a selected-key index, from the generated model_data headers.
+// The descriptor-derived membership must admit and decline exactly as the former literals (ReLU 4x128,
+// weighted 32x128 behind the 128 dim gate).
+void check_index_shapes() {
+    namespace md = strix::model_data;
+    namespace shape = strix::attn_core::select_index;
+    using strix::model::narrow;
+    struct Described {
+        const char* name;
+        unsigned heads, dim;
+        bool relu, weighted;
+    };
+    const Described models[] = {
+        {"qwen3.8-flash-next", narrow<unsigned>(md::qwen3_8_flash_next::indexer::n_heads),
+         narrow<unsigned>(md::qwen3_8_flash_next::indexer::head_dim), true, false},
+        {"qwen4-35b-a3b", narrow<unsigned>(md::qwen4_35b_a3b::indexer::n_heads),
+         narrow<unsigned>(md::qwen4_35b_a3b::indexer::head_dim), true, false},
+        {"deepseek-v4.1-flash", narrow<unsigned>(md::deepseek_v4_1_flash::attention::index_n_heads),
+         narrow<unsigned>(md::deepseek_v4_1_flash::attention::index_head_dim), false, true},
+        {"glm-5.3-flash", narrow<unsigned>(md::glm_5_3_flash::attention::select::heads),
+         narrow<unsigned>(md::glm_5_3_flash::attention::select::head_dim), false, true},
+        {"minimax-m3.1-flash", narrow<unsigned>(md::minimax_m3_1_flash::dims::index_heads),
+         narrow<unsigned>(md::minimax_m3_1_flash::dims::index_q / md::minimax_m3_1_flash::dims::index_heads), true,
+         false},
+        {"ernie-5.5-flash-preview", narrow<unsigned>(md::ernie_5_5_flash_preview::attention::indexer::index_n_heads),
+         narrow<unsigned>(md::ernie_5_5_flash_preview::attention::indexer::index_head_dim), false, false},
+    };
+    for (const auto& m : models) {
+        const sel::ScoreSpec spec{512, m.heads, m.dim, 4};
+        const bool relu_before = m.heads == 4 && m.dim == 128;
+        const bool weighted_before = m.heads == 32 && m.dim == 128;
+        const bool relu = sel::relu_index_spec(spec), weighted = sel::weighted_index_spec(spec);
+        std::printf("index shape %-24s %2ux%-3u relu %s weighted %s\n", m.name, m.heads, m.dim,
+                    relu ? "admit" : "decline", weighted ? "admit" : "decline");
+        require(relu == relu_before && weighted == weighted_before, m.name);
+        require(relu == m.relu && weighted == m.weighted, "recorded index shape admission");
+        require(sel::detail::tiled_relu_spec(spec) == relu, "segment admission uses the shared predicate");
+    }
+    require(shape::relu.heads == 4 && shape::relu.dim == 128 && shape::weighted.heads == 32 && shape::dim == 128,
+            "compiled index shapes");
+}
 } // namespace
 
 int main() {
+    check_index_shapes();
     constexpr sel::ScoreSpec spec{512, 4, 128, 4};
     constexpr sel::SegmentScoreShape shape{96, 70, 550};
     constexpr sel::RowStrides stride{8, 5, 6};

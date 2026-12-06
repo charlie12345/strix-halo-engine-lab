@@ -10,12 +10,17 @@
 #include "strix/cuda_core/attention_score_reduce.hpp"
 
 #include <type_traits>
+#include <iterator>
+#include <utility>
 
 namespace strix::cuda::core::attn {
 namespace {
 
 namespace legacy = ::strix::cuda_core;
 constexpr unsigned kWarps = kSplitKeys / 32U;
+// Width of the vector-lane score body (score_splits<.., Dim256>): 32 lanes, one 16-byte load of 8 BF16 per lane. A body
+// geometry, not a model value; the native split width is head_shapes::kNativeHeadDim (kNativeSplitHeadDim).
+constexpr unsigned kLaneVectorDim = 32U * 8U;
 static_assert(kSplitKeys == attn_core::position_split_keys);
 
 // Only the generic kernels' device operands are passed to the fallback grid.
@@ -296,7 +301,7 @@ template <unsigned Dim, class Work>
 cudaError_t launch_global(Work job, unsigned splits, cudaStream_t stream) {
     const auto& spec = job.plan.spec;
     const dim3 grid(splits, spec.kv_heads, spec.rows);
-    if (const auto status = launch_scores<Dim == 256>(job, grid, stream); status != cudaSuccess) return status;
+    if (const auto status = launch_scores<Dim == kLaneVectorDim>(job, grid, stream); status != cudaSuccess) return status;
     if (const auto status = ::strix::cuda_core::resident_tail::launch_step(value_splits<Dim, Work>, grid, kSplitKeys, 0, stream, job);
         status != cudaSuccess) return status;
     return ::strix::cuda_core::resident_tail::launch_step(merge_splits<Work>, dim3(spec.heads, spec.rows), kSplitKeys, 0, stream, job);
@@ -491,6 +496,16 @@ cudaError_t launch(Job job, cudaStream_t stream) {
     return launch_global<Dim>(job, splits, stream);
 }
 
+// The compiled members of head_shapes::kDecodeDimClasses, the list the plan's dim_class is drawn from.
+template <std::size_t... I>
+cudaError_t launch_dim_class(std::uint32_t dim_class, const Job& job, cudaStream_t stream, std::index_sequence<I...>) {
+    namespace hs = ::strix::attn::head_shapes;
+    cudaError_t status = cudaSuccess;
+    const bool member = ((dim_class == hs::kDecodeDimClasses[I] &&
+                          (status = launch<hs::kDecodeDimClasses[I]>(job, stream), true)) || ...);
+    return member ? status : launch<0>(job, stream);
+}
+
 }  // namespace
 
 cudaError_t decode(const DecodePlan& plan, const DecodeInput& in, float* out,
@@ -506,7 +521,8 @@ cudaError_t decode(const DecodePlan& plan, const DecodeInput& in, float* out,
         (spec.sinks && !in.sinks) || (spec.relative_extent != 0 && !in.relative_bias) ||
         (plan.scratch_floats != 0 && (!scratch || scratch_floats < plan.scratch_floats)) ||
         (!in.row_map.pos && !in.device_position && in.first_position > spec.max_context - spec.rows) ||
-        ((spec.order == DecodeOrder::online_bf16 || spec.head_dim == 256) &&
+        ((spec.order == DecodeOrder::online_bf16 || spec.head_dim == kNativeSplitHeadDim ||
+          spec.head_dim == kLaneVectorDim) &&
             (!aligned(in.k) || !aligned(in.v)))) return cudaErrorInvalidValue;
 
     const cuda_core::AttentionDims dims{spec.heads, spec.kv_heads, spec.head_dim, spec.scale, spec.cache_slots};
@@ -536,7 +552,7 @@ cudaError_t decode(const DecodePlan& plan, const DecodeInput& in, float* out,
     }
     if (mapped || strided || in.shadow || spec.order == DecodeOrder::online_e4m3 ||
         spec.gate == OutputGate::sigmoid_strided) return cudaErrorInvalidValue;
-    if (spec.order == DecodeOrder::online_bf16 && spec.head_dim == 128) {
+    if (spec.order == DecodeOrder::online_bf16 && spec.head_dim == ::strix::attn::head_shapes::kPreparedHeadDim) {
         const cuda_core::PreparedBf16Flash prepared{
             in.relative_bias, spec.sinks ? in.sinks : nullptr, spec.relative_extent, spec.window,
             spec.layout == KvLayout::ring};
@@ -549,15 +565,8 @@ cudaError_t decode(const DecodePlan& plan, const DecodeInput& in, float* out,
     }
     const Job job{plan, {in.q, in.k, in.v, in.relative_bias, in.sinks, in.gate,
                          in.first_position, in.device_position}, out, scratch};
-    switch (plan.dim_class) {
-        case 64: return launch<64>(job, stream);
-        case 96: return launch<96>(job, stream);
-        case 128: return launch<128>(job, stream);
-        case 192: return launch<192>(job, stream);
-        case 256: return launch<256>(job, stream);
-        case 512: return launch<512>(job, stream);
-        default: return launch<0>(job, stream);
-    }
+    return launch_dim_class(plan.dim_class, job, stream,
+                            std::make_index_sequence<std::size(::strix::attn::head_shapes::kDecodeDimClasses)>{});
 }
 
 cudaError_t decode_position_split(const DecodePlan& plan, const DecodeInput& in, float* out,
@@ -572,7 +581,7 @@ cudaError_t decode_position_split(const DecodePlan& plan, const DecodeInput& in,
         (!map.pos && !in.device_position && in.first_position > spec.max_context - spec.rows))
         return cudaErrorInvalidValue;
 
-    if (spec.head_dim == 256 &&
+    if (spec.head_dim == kLaneVectorDim &&
         ((reinterpret_cast<std::uintptr_t>(in.k) | reinterpret_cast<std::uintptr_t>(in.v)) % 16U != 0 ||
          (map.slot && map.slot_stride % 8U != 0))) return cudaErrorInvalidValue;
 
@@ -581,7 +590,7 @@ cudaError_t decode_position_split(const DecodePlan& plan, const DecodeInput& in,
                                  in.first_position, in.device_position}, out, scratch}, geometry, map};
     const unsigned splits = map.pos || in.device_position ? geometry.split_count() :
         attn_core::position_split(in.first_position + spec.rows - 1U) + 1U;
-    if (spec.head_dim == 256) return launch_global<256>(job, splits, stream);
+    if (spec.head_dim == kLaneVectorDim) return launch_global<kLaneVectorDim>(job, splits, stream);
     return launch_global<0>(job, splits, stream);
 }
 

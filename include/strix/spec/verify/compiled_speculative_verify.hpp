@@ -114,9 +114,11 @@ struct KnownWindowRequest {
     bool combine_inject_rows = false;
     // Verify against the serial target; unmatched promotions retain serial rows.
     bool require_serial_rows = false;
-    // All-Q8 GDN rows8 entry (known prefill tiles only; other windows keep the R2 pair tiles). Last member:
+    // All-Q8 GDN rows8 entry (known prefill tiles only; other windows keep the R2 pair tiles). Trailing members:
     // positional initializers of this request stay valid.
     bool r2_gdn_q8_gate_rows = false;
+    // The prefill owner provisions the block-GEMV grouped trait.
+    bool exact_grouped_moe = false;
 };
 
 struct CompiledKnownPrefixWindow {
@@ -143,6 +145,7 @@ struct CompiledKnownPrefixWindow {
     std::uint32_t logical_rows = 2;
     // Rows-variant operand geometry of the compiled contract (implied by the serial kernel ids; not an identity input).
     KnownWindowGeometry geometry{};
+    bool exact_grouped_moe = false;
     std::uint32_t shared_rows_steps = 0;
     std::uint32_t gdn_rows_steps = 0;
     std::uint32_t routed_expert_union_steps = 0;
@@ -157,6 +160,9 @@ struct CompiledKnownPrefixWindow {
     // Compact result.logits entries correspond to these original source rows.
     std::vector<std::uint32_t> logit_row_indices;
 };
+
+[[nodiscard]] bool known_window_has_exact_routed_union(const CompiledKnownPrefixWindow&,
+    const CompiledSerialExecution&);
 
 // Complete wide entries do not contribute to the legacy paired-step counter.
 // Admission must cover every closed mode without adding counters that could overflow.

@@ -219,6 +219,23 @@ void shell_tests(const std::filesystem::path& root) {
                   "native rank and serve resolve the same tier and equals-spelled overrides without a device");
         }
     }
+    {
+        namespace hp = strix::hy4::profile;
+        namespace sp = strix::profile;
+        const hp::Regime regime{hp::Device::gfx1151, hp::Topology::one_node, 8192};
+        for (const auto tier : {sp::Name::standard, sp::Name::fast, sp::Name::turbo}) {
+            sp::Inputs inputs;
+            inputs.profile = tier;
+            inputs.env = [](const char*) -> const char* { return nullptr; };
+            check(!strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).moe_route_bf16,
+                  "unqualified compact MoE slot image leaves the incumbent selected");
+            inputs.env = [](const char* name) -> const char* {
+                return std::string_view(name) == "STRIX_HY4_MOE_ROUTE_BF16" ? "1" : nullptr;
+            };
+            check(strix::hy4::forward_profile(hp::resolve(regime, inputs)->resolution).moe_route_bf16 ==
+                      (tier != sp::Name::standard), "explicit compact MoE slot image is FAST/TURBO only");
+        }
+    }
     for (const auto& switches : std::vector<std::vector<std::string>>{
              {"--head-q8", "10"}, {"--prompt-rows", "2048x"}, {"--prompt-rows", "4294967296"}}) {
         std::vector<std::string> argv{"serve", "--registry-root", r, "--model", "hy4_flash", "--", "--ctx", "8192",

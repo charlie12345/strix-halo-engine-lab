@@ -32,6 +32,7 @@ struct HipMoeExpertsLauncherConfig {
     // instead of one 256-thread block (the same 256 virtual leaves and tree, so bitwise the incumbent); gate and up in
     // one launch. Kinds outside the wave set keep the incumbent launches.
     bool wave_rows = false;
+    bool decode_bf16_dot2 = false;  // FAST serial wave rows on gfx1151
     // STRIX_QWEN_MOE_WAVE_PAIR=1 (default off, read once by parse_options): with wave_rows, each wave owns two output
     // rows (one activation read per leaf, twice the weight bytes in flight); every row keeps its own chain and tree.
     bool wave_pair = false;
@@ -62,11 +63,12 @@ struct HipMoeExpertsLauncherConfig {
     return !c.q4k_a8g32_gate_up && !c.q5k_a8g32_gate_up && !c.a8_down_q51 && !c.a8_down_q80 && !c.grouped_exact_q51_down &&
         !c.q51_slot_parallel_down && c.deferred_moe_status && c.activation == HipActivationStorage::bf16;
 }
-// Block-GEMV chain scratch of the exact profile, owned by the window: status, per-expert lists, the pairs' [gate | up]
-// slots and down dots of one chunk of at most moe_exact_serial_chunk_rows rows (a full-T step runs chunk after chunk).
-inline constexpr std::uint32_t moe_exact_serial_chunk_rows = 1024U;
-struct MoeExactSerialScratch { std::uintptr_t base = 0; std::uint64_t bytes = 0; };
-[[nodiscard]] std::uint64_t moe_exact_serial_scratch_bytes(std::uint32_t rows, const HipMoeExpertsLauncherConfig& config);
+// Binding of the prefill arena's retained grouped scratch slice.
+struct MoeExactSerialScratch {
+    std::uintptr_t base = 0;
+    std::uint64_t bytes = 0;
+    std::uint32_t chunk_rows = 0;
+};
 
 void register_hip_moe_experts_kernel_variant(
     const ModelContract& model,

@@ -12,6 +12,7 @@
 #include "strix/hip_runtime_launchers.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
+#include "strix/hc_tile_geometry.hpp"
 #include "strix/lowprec/prefill_projection_selection.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include <memory>
@@ -35,6 +36,7 @@ struct HipLauncherCatalogConfig {
     bool hc_q8_injection = false;
     bool hc_lane_chain_projection = false;
     bool moe_wave_rows = false;
+    bool moe_decode_dot2 = false;
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
@@ -136,6 +138,7 @@ private:
     bool device_graph_inputs_ = false;
     bool deferred_moe_status_ = false;
     bool splitk_deferred_norm_ = false;
+    hc_tile::Geometry hc_geometry_;  // HC tile geometry of the bound model (deferred-norm admission)
     std::shared_ptr<integer_projection::HipIntegerProjectionRuntimeBundle> alternate_lm_head_;
     HipElementwiseLauncherBundle elementwise_;
     HipPleLauncherBundle ple_;

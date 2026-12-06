@@ -5,7 +5,7 @@
     float(*red)[8][NT * 128] = reinterpret_cast<float(*)[8][NT * 128]>(smem);
     uint4* stg = reinterpret_cast<uint4*>(smem) + warp_id_of(threadIdx.x) * 272;
     pdl_trigger();
-    const std::uint32_t tile = blockIdx.x;
+    const std::uint32_t tile = blockIdx.x * OT;  // OT consecutive tiles of one projection
     const void* wsel = ma.w[0];
     float* y = ma.y[0];
     std::uint32_t start = 0, out = ma.out[0];

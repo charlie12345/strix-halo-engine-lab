@@ -235,6 +235,12 @@ inline weight::WeightLoadExtent gate_weight_extent(std::span<const session::Head
 inline constexpr unsigned kLatencyFormsMix = 3U, kLatencyFormsMoe = 4U, kLatencyFormsAll = 7U;
 inline constexpr unsigned kLatencyFormsBatch = kLatencyFormsMix | 8U, kLatencyFormsB3 = kLatencyFormsBatch | 16U;
 inline constexpr unsigned kLatencyFormsCtl = kLatencyFormsMix | 32U;  // mix + the two-launch controller tail
+// batch + controller tail (q / k / v tails as one site launch per leaf); site-off keeps one launch pair per controller.
+inline constexpr unsigned kLatencyFormsSite = kLatencyFormsBatch | 32U, kLatencyFormsSiteOff = kLatencyFormsSite | 64U;
+// Every mask extract_step_program can produce (0 = --no-latency-forms); each one has a case in the CUDA main's
+// select_mini_cuda_program, which refuses any other mask.
+inline constexpr unsigned kLatencyFormsSelectable[]{0U, kLatencyFormsMix, kLatencyFormsMoe, kLatencyFormsAll,
+    kLatencyFormsBatch, kLatencyFormsB3, kLatencyFormsCtl, kLatencyFormsSite, kLatencyFormsSiteOff};
 
 struct StepProgramOptions {
     bool requested = false;
@@ -266,7 +272,7 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
         }
         if (value == "--latency-forms" || value == "--latency-forms=mix" || value == "--latency-forms=moe" ||
             value == "--latency-forms=batch" || value == "--latency-forms=b3" || value == "--latency-forms=ctl" ||
-            value == "--no-latency-forms") {
+            value == "--latency-forms=site" || value == "--latency-forms=site-off" || value == "--no-latency-forms") {
             if (options.latency_forms_set) throw std::invalid_argument("duplicate latency forms option");
             options.latency_forms_set = true;
             options.latency_forms = value == "--no-latency-forms" ? 0U
@@ -274,6 +280,8 @@ inline StepProgramOptions extract_step_program(std::vector<char*>& args) {
                                   : value == "--latency-forms=batch" ? kLatencyFormsBatch
                                   : value == "--latency-forms=b3" ? kLatencyFormsB3
                                   : value == "--latency-forms=ctl" ? kLatencyFormsCtl
+                                  : value == "--latency-forms=site" ? kLatencyFormsSite
+                                  : value == "--latency-forms=site-off" ? kLatencyFormsSiteOff
                                   : value == "--latency-forms=moe" ? kLatencyFormsMoe : kLatencyFormsAll;
             continue;
         }

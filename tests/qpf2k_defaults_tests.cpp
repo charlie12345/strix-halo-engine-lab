@@ -229,7 +229,7 @@ public:
     }
 };
 void schedule_tests() {
-    expect(known_prefill_max_rows == 16384U, "known prefill caps stop at T16384");
+    expect(known_prefill_max_rows == 32768U, "known prefill caps stop at T32768");
     for (const auto rows : {16U,1024U,8192U,8193U,16384U}) {
         expect(known_prefill_pool_rows(rows) == (rows <= 8192U ? 8192U : (rows + 511U) / 512U * 512U) &&
             known_prefill_stage_groups(rows) == (known_prefill_pool_rows(rows) / 64U),

@@ -169,7 +169,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         result.metadata = add(result.metadata, add(tail.host_metadata_payload_bytes, tail.host_metadata_payload_bytes));
         if (options.teacher_prompt_route)
             result.runtime_payload = add(result.runtime_payload, mul(mul(rows, model.vocab_size), sizeof(float)));
-        if (options.teacher_prompt_route || options.known_prefix_prefill_rows == 16384U)
+        if (options.teacher_prompt_route || options.known_prefix_prefill_rows >= 16384U)
             result.metadata = add(result.metadata, static_cast<std::uint64_t>(tail.logit_row_indices.size()) * 2U * sizeof(std::uint32_t));
     }
     if (full_owners)

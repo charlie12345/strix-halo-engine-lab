@@ -1293,12 +1293,25 @@ void make_fp8_row(Values& values, const Row& layout, float amplitude, std::uint8
     }
 }
 
+// The decoded BF16 row of one stored FP8 row (the device reader's values).
+template <class Row>
+void decode_fp8_row(const Row& layout, const std::uint8_t* row, __nv_bfloat16* decoded) {
+    namespace kv_rows = strix::attn::kv_grouped_rows;
+    for (unsigned head = 0U; head < layout.heads; ++head)
+        for (unsigned c = 0U; c < layout.dim; ++c) {
+            const std::uint16_t bits = kv_rows::Fp8::decode(layout.codes(row, head)[c], layout.scales(row, head)[c / Row::group]);
+            std::memcpy(static_cast<void*>(decoded + std::size_t{head} * layout.dim + c), &bits, sizeof(bits));
+        }
+}
+
 // C1 verify window (one request, 4 rows) at the Mini GQA shape (24 query / 8 KV heads, D128): the paged row split
 // equals the contiguous BF16 row split bit for bit on the same K/V values (same kernel body, GQA-packed tiles, merge;
 // only the tile loader resolves pages). Sliding window 1024 on a ring (contexts 300 and 1100, the latter wraps the
 // ring) and one full-attention case; unpacked and packed rows. The pages are permuted (non-affine table). Paged FP8
 // (E4M3 + E8M0 / 32): the contiguous cache holds the decoded BF16 values of the same rows, so the claim is that the
-// FP8 piece reader feeds the BF16 tile exactly the values the BF16 cache holds.
+// FP8 piece reader feeds the BF16 tile exactly the values the BF16 cache holds. FP8 uses the served page width
+// (page_rows_for: 128 rows) and runs a second arm where the paged FP8 writer stores the window's 4 rows first
+// (kv_written = false); the contiguous cache then takes the decoded bytes the writer left in the pages.
 template <strix::kv::Form Form>
 bool paged_c1() {
     namespace kv_rows = strix::attn::kv_grouped_rows;
@@ -1306,9 +1319,10 @@ bool paged_c1() {
     constexpr bool fp8 = Form == strix::kv::Form::e4m3_e8m0_g32;
     static_assert(fp8 || Form == strix::kv::Form::bf16);
     constexpr unsigned width = 4U, heads = 24U, kv_heads = 8U, dim = 128U, bias_extent = 64U, context = 4096U;
-    constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, page_rows = kv_rows::prefix_page_rows;
-    constexpr kv_rows::Row<Form> layout{kv_heads, dim};
-    constexpr std::size_t row_bytes = layout.bytes();
+    constexpr unsigned q_width = heads * dim, kv_width = kv_heads * dim, page_rows =
+        fp8 ? kv_rows::page_rows_for(Form) : kv_rows::prefix_page_rows;
+    constexpr kv_rows::Row<Form> row_layout{kv_heads, dim};
+    constexpr std::size_t row_bytes = row_layout.bytes();
     constexpr auto plane_bytes = std::size_t{page_rows} * row_bytes;
     static_assert(fp8 || row_bytes == std::size_t{kv_width} * sizeof(__nv_bfloat16));
     struct Case { unsigned position, window, slots; };
@@ -1327,8 +1341,8 @@ bool paged_c1() {
             key_rows.resize(std::size_t{c.slots} * row_bytes);
             value_rows.resize(key_rows.size());
             for (unsigned slot = 0U; slot < c.slots; ++slot) {
-                make_fp8_row(values, layout, 0.9F, key_rows.data() + slot * row_bytes, keys.data() + slot * kv_width);
-                make_fp8_row(values, layout, 1.1F, value_rows.data() + slot * row_bytes, vals.data() + slot * kv_width);
+                make_fp8_row(values, row_layout, 0.9F, key_rows.data() + slot * row_bytes, keys.data() + slot * kv_width);
+                make_fp8_row(values, row_layout, 1.1F, value_rows.data() + slot * row_bytes, vals.data() + slot * kv_width);
             }
         } else {
             keys = values.make<__nv_bfloat16>(std::size_t{c.slots} * kv_width, 0.9F);
@@ -1378,31 +1392,49 @@ bool paged_c1() {
         const strix::attn::PagedStepLanes paged_step{paged_directory.lanes(width), {0U, 0U}, geometry, 0U, width};
         const cc::PreparedBf16StepLanes contiguous_step{contiguous.lanes(width), {0U, 0U}, {1U, 0U}, c.slots,
                                                         wrapped ? 1U : 0U, {work, 1U}};
-        for (const bool pack : {false, true}) {
+        for (const bool written : {true, false}) {
+          if (!written && !fp8) continue;
+          for (const bool pack : {false, true}) {
             const auto layout = pack ? cc::PreparedDecodeLanes::packed_queries : cc::PreparedDecodeLanes::four_rows;
             for (auto* out : {&out_contiguous, &out_paged})
                 check(cudaMemsetAsync(out->data(), 0xff, width * q_width * sizeof(float), stream.get()), "poison C1 output");
-            // The K/V rows of the window are already in both caches (kv_written): the claim is the attention read.
+            // written: the K/V rows of the window are already in both caches (kv_written), the claim is the attention
+            // read. Otherwise the paged writer stores them first and the contiguous cache takes their decoded bytes.
+            const cc::PreparedBf16LaneImages paged_images{q.data(), k.data(), v.data(), bias.data(), sinks.data(),
+                                                          out_paged.data()};
+            check(cc::append_attention_prepared_paged_step_lanes(dims, shape, paged_images, paged_step,
+                Form, stream.get(), failure.data(), {work, pack}, written), "C1 paged row split");
+            if constexpr (fp8) {
+                if (!written) {
+                    check(cudaStreamSynchronize(stream.get()), "C1 paged write");
+                    const auto stored = page_storage.download();
+                    for (unsigned slot = 0U; slot < c.slots; ++slot) {
+                        const auto base = physical(slot / page_rows) * 2U * plane_bytes + std::size_t{slot % page_rows} * row_bytes;
+                        decode_fp8_row(row_layout, stored.data() + base, keys.data() + std::size_t{slot} * kv_width);
+                        decode_fp8_row(row_layout, stored.data() + base + plane_bytes, vals.data() + std::size_t{slot} * kv_width);
+                    }
+                    key_cache.upload(keys);
+                    value_cache.upload(vals);
+                }
+            }
             const cc::PreparedBf16LaneImages contiguous_images{q.data(), k.data(), v.data(), bias.data(), sinks.data(),
                                                                out_contiguous.data()};
             check(cc::append_attention_prepared_bf16_step_lanes(dims, shape, contiguous_images, contiguous_step,
                 stream.get(), cc::FlashPipe::pad2, failure.data(), layout, {.row_split = true}, nullptr, true),
                 "C1 contiguous row split");
-            const cc::PreparedBf16LaneImages paged_images{q.data(), k.data(), v.data(), bias.data(), sinks.data(),
-                                                          out_paged.data()};
-            check(cc::append_attention_prepared_paged_step_lanes(dims, shape, paged_images, paged_step,
-                Form, stream.get(), failure.data(), {work, pack}, true), "C1 paged row split");
             check(cudaStreamSynchronize(stream.get()), "C1 finish");
             const auto a = out_contiguous.download(), b = out_paged.download();
             const bool finite = std::ranges::all_of(a, [](float x) { return std::isfinite(x); });
             const bool same = failure.download().front() == 0U && finite && same_bytes(a, b);
-            if (!same) std::fprintf(stderr, "C1 paged %s != contiguous position=%u window=%u pack=%d\n",
-                                    fp8 ? "FP8" : "BF16", c.position, c.window, static_cast<int>(pack));
+            if (!same) std::fprintf(stderr, "C1 paged %s != contiguous position=%u window=%u pack=%d written=%d\n",
+                                    fp8 ? "FP8" : "BF16", c.position, c.window, static_cast<int>(pack),
+                                    static_cast<int>(written));
             ok = ok && same;
+          }
         }
     }
     std::printf("C1 paged %s row split == contiguous BF16 row split (4 rows, GQA 24/8, ctx 300/1100, window 1024 and full) %s\n",
-                fp8 ? "FP8 (E4M3 + E8M0/32)" : "BF16", ok ? "PASS" : "FAIL");
+                fp8 ? "FP8 (E4M3 + E8M0/32, pre-written and writer arms)" : "BF16", ok ? "PASS" : "FAIL");
     return ok;
 }
 

@@ -5569,7 +5569,7 @@ int main() { return 0; }"
     # The A8 kernels are built into every HIP runtime build; STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME selects them at
     # launch (strix/q4k_a8_runtime.hpp) and the CMake option of the same name is only its default.
     # Only these isolated arithmetic TUs receive the strict experimental flags.
-    add_library(strix_q4k_a8_hip_probe STATIC tools/bench/hip/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
+    add_library(strix_q4k_a8_hip_probe STATIC src/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
     target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
     target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
     foreach(target strix_q4k_a8_hip_probe)

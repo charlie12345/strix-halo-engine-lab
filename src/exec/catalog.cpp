@@ -288,9 +288,9 @@ constexpr LauncherRef hip_decode_gate_up_microscaled{"strix::moe_core::microscal
 constexpr LauncherRef hip_decode_down_combine_microscaled{"strix::moe_core::microscaled_r1::enqueue_down_combine",
     "src/moe_core/microscaled_r1.hpp", "r1.k8", 1U};
 constexpr LauncherRef hip_decode_gate_up_q4k_a8{"strix::moe_q4k_a8::enqueue_probe",
-    "tools/bench/hip/hip_moe_q4k_a8_probe.hip", "c1", 1U};
+    "src/hip_moe_q4k_a8_probe.hip", "c1", 1U};
 constexpr LauncherRef hip_decode_down_q4k_a8{"strix::moe_q4k_a8::enqueue_down_rawdots",
-    "tools/bench/hip/hip_moe_q4k_a8_probe.hip", "c1.quantize_rawdots", 1U};
+    "src/hip_moe_q4k_a8_probe.hip", "c1.quantize_rawdots", 1U};
 constexpr LauncherRef hip_decode_moe_combine{"strix::moe_core::enqueue_combine",
     "src/moe_core/route_wave_kernel.hpp", "bf16_steps", 1U};
 constexpr LauncherRef hip_decode_hc_mixes{"strix::core::hc::enqueue_mixes",

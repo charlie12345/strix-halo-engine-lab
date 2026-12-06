@@ -6,7 +6,8 @@
 //   gather_rotary_rows  a per-row rotary table composed from the native one: out[p][j] = native[positions[p][axis[j]]][j]
 //                       for p < positions.size(), native rows elsewhere (rows whose axes agree are native bit for bit).
 // A family binds them from its spec (image token, sections); text-only runs open nothing and are unchanged.
-#include <cuda_runtime.h>
+// Host-includable: the stream is the runtime's CUstream_st* (cudaStream_t), forward-declared here.
+struct CUstream_st;
 
 #include <array>
 #include <cstddef>
@@ -29,14 +30,14 @@ public:
     ImageRowSplice& operator=(const ImageRowSplice&) = delete;
     // rows: host BF16 [total][width] (copied to the device). Spans ascend, do not overlap, end before max_positions.
     void set(const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width, std::vector<Span> spans,
-             std::uint32_t token, std::uint64_t max_positions, cudaStream_t stream);
-    void clear(cudaStream_t stream);
+             std::uint32_t token, std::uint64_t max_positions, CUstream_st* stream);
+    void clear(CUstream_st* stream);
     [[nodiscard]] bool active() const noexcept { return !spans_.empty(); }
     // A run segment: positions [p0, p0 + rows), host token ids of those rows, the device BF16 embedding rows
     // (row-major, `width` per row). Copies the provided rows over the looked-up ones; throws when a replaced position
     // does not carry the image token.
     void apply(std::uint64_t p0, std::uint32_t rows, const std::uint32_t* tokens, std::uint16_t* embeddings,
-               cudaStream_t stream) const;
+               CUstream_st* stream) const;
 
 private:
     std::uint16_t* device_ = nullptr;
@@ -48,6 +49,6 @@ private:
 // (the caller frees it). Throws std::invalid_argument on positions outside [0, extent).
 [[nodiscard]] void* gather_rotary_rows(const void* native, std::size_t pair_bytes, std::uint64_t extent,
                                        std::span<const std::array<std::int64_t, 3>> positions,
-                                       const std::array<std::uint8_t, 32>& axis, cudaStream_t stream);
+                                       const std::array<std::uint8_t, 32>& axis, CUstream_st* stream);
 
 }  // namespace strix::cuda_core

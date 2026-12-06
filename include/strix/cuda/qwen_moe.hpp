@@ -5,7 +5,7 @@
 // moe_q4k_a8::known_rows::enqueue_prefill(form -1 = iu8 WMMA) (src/hip_moe_q4k_a8_known_rows.hip:1492).
 //
 // Kernels, in stream order (one launch each per layer):
-//   prologue  = prefill_prologue<Bf16=true>        (tools/bench/hip/hip_moe_q4k_a8_probe.hip:159, quantize_row :41)
+//   prologue  = prefill_prologue<Bf16=true>        (src/hip_moe_q4k_a8_probe.hip:159, quantize_row :41)
 //   csr       = build_prefill_csr_waves, cap 16     (src/hip_moe_q4k_a8_known_rows.hip:460) + this port's 64-assignment tiles
 //   project   = project_prefill_wmma<Q4K|Q5K,16>    (:860, gate_up_chains :791, SwiGLU + h quantizer :885-909)
 //   down      = down_prefill_wmma<Q51|Q80,16>       (:1005, down_chains :957)

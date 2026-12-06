@@ -336,14 +336,19 @@ bool packed_decode_lanes() {
 }
 
 // Launch geometry of the row split only (attn::RowSplitWork): the arithmetic and
-// the attention identity are those of the row grid. Default off until timed.
-bool row_split_compact_grid() {
-    static const bool enabled = [] {
-        const bool on = envcfg::flag("STRIX_CUDA_ROW_SPLIT_COMPACT", false, EnvFlagMatch::exact);
-        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n", on ? "compact" : "rows");
-        return on;
+// the attention identity are those of the row grid. A packed launch takes the
+// compact grid: its row grid gives every follower row of a tile (up to 7 of 8)
+// and every shard past a row's splits a CTA that only reads the lane words and
+// exits. Unset: compact for packed launches, row grid otherwise; 1: compact
+// always; 0: row grid always (the same-build control).
+bool row_split_compact_grid(bool pack) {
+    static const int mode = [] {
+        const int m = envcfg::integer("STRIX_CUDA_ROW_SPLIT_COMPACT", -1);
+        std::fprintf(stderr, "cuda_row_split_grid=%s (STRIX_CUDA_ROW_SPLIT_COMPACT)\n",
+                     m == 1 ? "compact" : m == 0 ? "rows" : "packed-compact");
+        return m;
     }();
-    return enabled;
+    return mode == 1 || (mode != 0 && pack);
 }
 
 bool wide_decode_lane_tiles() {
@@ -2654,7 +2659,7 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
-    if (row_split_compact_grid()) {
+    if (row_split_compact_grid(pack)) {
         if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
         if (const auto status = flash_smem::reserve<bytes>(flash_row_split_decode_work<Lanes>); status != cudaSuccess)
             return status;

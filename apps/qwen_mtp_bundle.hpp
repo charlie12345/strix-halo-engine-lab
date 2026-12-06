@@ -6,6 +6,7 @@
 #include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
 #include "strix/spec/draft/drafter_discovery.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/qpf2k_defaults.hpp"
@@ -280,8 +281,9 @@ inline MtpBundleArguments profile_mtp_bundle_arguments(const MtpDraftProfile& pr
             const int n = depth_env && !adaptive ? std::atoi(depth_env) : 0;
             return n >= 1 && n <= 7 ? static_cast<std::uint32_t>(n) : 0U;
         }();
-        if (const auto depth = profile.target.default_draft_depth && !adaptive ? (depth_override ? depth_override :
-                profile.target.default_draft_depth) : 0U) {
+        // A fixed STRIX_MTP_DEPTH_POLICY=fixed:N without the profile key also replaces the default depth.
+        if (const auto depth = spec::bundle_draft_depth(profile.target.default_draft_depth, adaptive, depth_override,
+                spec::configured_mtp_depth_policy())) {
             // depth d verifies d+1 rows: one window of d+1 rows (2, 4 or 8)
             const auto rows = depth + 1U <= 2U ? 2U : depth + 1U <= 4U ? 4U : 8U;
             if (key=="--mtp-candidate-depth") {put(key,std::to_string(depth));continue;}

@@ -49,6 +49,19 @@ void resident_mtp_depth_policy() {
         }
     }
 
+    // Production bundle depth: a capped target default (Qwen4: 1) yields to fixed:N without the profile key.
+    const auto adaptive_policy = sp::parse_mtp_depth_policy("adaptive");
+    const auto fixed3 = sp::parse_mtp_depth_policy("fixed:3"), fixed8 = sp::parse_mtp_depth_policy("fixed:8");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, adaptive_policy) == 1U, "adaptive keeps the target default depth");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, fixed3) == 3U, "fixed:3 lifts a capped target default to 3");
+    MC_CHECK(fixed3.cap(sp::bundle_draft_depth(1U, false, 0U, fixed3)) == 3U, "the runtime cap then keeps depth 3");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 0U, fixed8) == 7U, "fixed:8 stops at the 8-row window");
+    MC_CHECK(sp::bundle_draft_depth(1U, false, 2U, fixed3) == 2U, "an explicit profile depth wins over the policy");
+    MC_CHECK(sp::bundle_draft_depth(1U, true, 0U, fixed3) == 0U, "profile adaptive drops the cap");
+    MC_CHECK(sp::bundle_draft_depth(0U, false, 0U, fixed3) == 0U, "an uncapped target keeps the bundle depth set");
+    MC_CHECK(!sp::device_handoff_default(adaptive_policy) && sp::device_handoff_default(fixed3),
+             "the reconcile handoff defaults on only under a fixed depth policy");
+
     // The CPU enqueues dependent slot operations. Only a synchronization
     // runs the queued device operations or makes their replies visible here.
     const auto run = [](sp::MtpDepthPolicy policy, std::uint32_t limit) {

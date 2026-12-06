@@ -185,6 +185,58 @@ void run(const Fixture& data, bool bf16, std::string_view arm) {
     }
     std::cout << (bf16 ? "BF16" : "F32") << " " << arm << " " << tokens << " rows passed\n";
 }
+
+// Four-row verify windows: the router rows kernel with the shared gate trait against the window
+// rows' scalar gate launch it replaces (gate bytes), and against itself without the trait (logits).
+void run_rows(const Fixture& data, bool bf16, std::string_view arm) {
+    constexpr std::uint32_t rows = 4U, windows = tokens / rows;
+    const auto layout = strix::moe_core::SharedRouterGateLayout::make(width, experts, bf16);
+    std::vector<std::byte> packed(static_cast<std::size_t>(layout.bytes));
+    for (std::size_t i = 0; i < data.router.size(); ++i) {
+        const auto bits = std::bit_cast<std::uint32_t>(data.router[i]);
+        if (!bf16) {
+            std::memcpy(packed.data() + i * sizeof(bits), &bits, sizeof(bits));
+            continue;
+        }
+        if ((bits & 0xffffU) != 0U) throw std::runtime_error("fixture router is not exactly representable in BF16");
+        const auto stored = static_cast<std::uint16_t>(bits >> 16U);
+        std::memcpy(packed.data() + i * sizeof(stored), &stored, sizeof(stored));
+    }
+    std::memcpy(packed.data() + layout.gate_offset, data.gate.data(), sizeof(data.gate));
+    Device<std::byte> weights(packed.size());
+    Device<float> scalar(width), logits(rows * experts), gates(tokens);
+    Device<std::uint16_t> hidden(data.activations.size());
+    check(hipMemcpy(weights.data, packed.data(), packed.size(), hipMemcpyHostToDevice));
+    check(hipMemcpy(scalar.data, data.gate.data(), sizeof(data.gate), hipMemcpyHostToDevice));
+    check(hipMemcpy(hidden.data, data.activations.data(), data.activations.size() * sizeof(std::uint16_t), hipMemcpyHostToDevice));
+    const auto* extra = reinterpret_cast<const float*>(weights.data + layout.gate_offset);
+    std::vector<float> plain(tokens * experts), fused(tokens * experts);
+    const auto capture = [&](bool with_gate, std::vector<float>& out) {
+        check(hipMemset(gates.data, 0xA5, tokens * sizeof(float)));
+        for (std::uint32_t window = 0; window < windows; ++window) {
+            const auto* x = hidden.data + window * rows * width;
+            strix::router_shared_gate_rows_fixture_step(x, rows, weights.data, bf16, logits.data, width, experts,
+                with_gate ? extra : nullptr, gates.data + window * rows);
+            if (!with_gate) strix::shared_gate_rows_fixture_scalar(x, rows, scalar.data, width, gates.data + window * rows);
+            check(hipMemcpy(out.data() + window * rows * experts, logits.data, rows * experts * sizeof(float),
+                hipMemcpyDeviceToHost));
+        }
+        std::array<float, tokens> result{};
+        check(hipMemcpy(result.data(), gates.data, sizeof(result), hipMemcpyDeviceToHost));
+        return result;
+    };
+    if (arm == "compare") {
+        const auto separate = capture(false, plain);
+        const auto routed = capture(true, fused);
+        if (std::memcmp(separate.data(), routed.data(), sizeof(routed)) != 0)
+            throw std::runtime_error("window rows scalar sigmoid bytes differ");
+        if (std::memcmp(plain.data(), fused.data(), plain.size() * sizeof(float)) != 0)
+            throw std::runtime_error("window rows logits differ");
+    } else {
+        (void)capture(arm == "on", arm == "on" ? fused : plain);
+    }
+    std::cout << (bf16 ? "BF16" : "F32") << " " << arm << " " << windows << " four-row windows passed\n";
+}
 }
 
 int main(int argc, char** argv) try {
@@ -198,8 +250,14 @@ int main(int argc, char** argv) try {
         (format != "f32" && format != "bf16" && format != "both"))
         throw std::invalid_argument("usage: strix-hip-shared-router-gate-tests [compare|off|on] [f32|bf16|both] [layer.bin]");
     const auto data = fixture(argc > 3 ? argv[3] : nullptr);
-    if (format != "bf16") run(data, false, arm);
-    if (format != "f32") run(data, true, arm);
+    if (format != "bf16") {
+        run(data, false, arm);
+        run_rows(data, false, arm);
+    }
+    if (format != "f32") {
+        run(data, true, arm);
+        run_rows(data, true, arm);
+    }
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

@@ -86,6 +86,16 @@ int main(int argc,char** argv) try {
     require(selected.mtp.golden==admission_file.string(),"admission selects cached exact identity");
     require(selected.mtp.golden_sha256==model_content_identity_hex(sha256_file_content(admission_file,FileHashPolicy::cached)) &&
         mtp_sha256_text(selected.mtp.golden_sha256),"admission pins the selected golden digest for the serving check");
+    {
+        // FAST-identity decode levers key the golden apart; with none on the identity keeps its bytes.
+        auto levered=selected;levered.hc_splitk_capability=true;
+        require(mtp_bundle_golden_identity(levered,model)!=admission_id,"split-K HC keys the golden apart");
+        auto paired=selected;paired.q4k_a8g32_gate_up=true;
+        require(mtp_bundle_golden_identity(paired,model)!=admission_id &&
+            mtp_bundle_golden_identity(paired,model)!=mtp_bundle_golden_identity(levered,model),"each lever keys apart");
+        select_mtp_bundle_golden(levered,model);
+        require(levered.mtp.golden.empty(),"a levered run never reuses the lever-free golden");
+    }
     ++selected.context_tokens;select_mtp_bundle_golden(selected,model);
     require(selected.mtp.golden.empty() && selected.mtp.golden_sha256.empty(),"changed geometry misses cache and clears the pin");
     env("XDG_CACHE_HOME",(dir/"remaining-cache").string());

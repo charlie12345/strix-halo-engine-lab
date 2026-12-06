@@ -47,8 +47,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
+#include <thread>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -326,6 +326,12 @@ void validate_config(
         throw std::invalid_argument(
             "HIP PLE v1 targets canonical BF16 activations only");
     }
+    if (config.stream_activation.has_value() &&
+        *config.stream_activation != HipActivationStorage::bf16 &&
+        *config.stream_activation != HipActivationStorage::fp32) {
+        throw std::invalid_argument(
+            "HIP PLE supports BF16 or FP32 HC streams only");
+    }
     // Described Qwen PLE geometry: 16 n-gram heads (ngram 3 x 8), conv 4, four HC streams. The gather and the
     // projections take the head width at run time (multiple of 32: Q8_0 block rows); Flash Next 160, the
     // described 35B-A3B contract 128.
@@ -537,6 +543,17 @@ std::uint64_t small_weight_bytes(
         "unreachable PLE small weight kind");
 }
 
+// HC stream element access: BF16 (canonical) or FP32 streams; the arithmetic around them is unchanged.
+__device__ __forceinline__ float ple_stream_load(const std::uint16_t* p) { return bf16_to_float(*p); }
+__device__ __forceinline__ float ple_stream_load(const float* p) { return *p; }
+__device__ __forceinline__ void ple_stream_store(std::uint16_t* p, float v) { *p = float_to_bf16(v); }
+__device__ __forceinline__ void ple_stream_store(float* p, float v) { *p = v; }
+
+// True when the launcher's HC streams are FP32 (activation stays BF16).
+bool ple_fp32_streams(const HipPleLauncherConfig& config) noexcept {
+    return hip_stream_storage(config.activation, config.stream_activation) == HipActivationStorage::fp32;
+}
+
 template <WeightKind Kind>
 struct ProjectBf16ToFp32 {
     using Input = std::uint16_t;
@@ -587,56 +604,160 @@ __global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_kernel(
     }
 }
 
-// project_wave8_q8_bf16_to_fp32_kernel for Rows inputs at once: each Q8 block is decoded once and
-// applied to every row with that row's own leaf accumulation and tree (bit-identical per row).
-template <unsigned Rows>
-__global__ __launch_bounds__(256) void project_wave8_q8_bf16_to_fp32_rows_kernel(
+// Weight kinds of the wave8 rows kernel: the eight weights of features feature .. feature + 7 of one
+// output row as float, each the value load_weight<Kind> returns for it, and the eight BF16
+// activations of the same features as float.
+//   q8_0: width % 32 == 0 (the eight features sit in one block); activations read element-wise.
+//   bf16: width % 8 == 0, weights, input rows and the input stride 16-byte aligned; weights and
+//         activations read as one 16-byte vector each.
+template <WeightKind Kind>
+struct Wave8Weights;
+
+template <>
+struct Wave8Weights<WeightKind::q8_0> {
+    static __device__ __forceinline__ void weights(const void* weights, std::uint32_t width, std::uint32_t row,
+                                                   std::uint32_t feature, float (&weight)[8]) {
+        const auto& block = (static_cast<const Q8Block*>(weights) + static_cast<std::uint64_t>(row) * (width / 32U))[feature / 32U];
+#pragma unroll
+        for (unsigned local = 0; local < 8; ++local)
+            weight[local] = __half2float(block.scale) * static_cast<float>(block.values[feature % 32U + local]);
+    }
+    static __device__ __forceinline__ void activations(const std::uint16_t* input, float (&activation)[8]) {
+#pragma unroll
+        for (unsigned local = 0; local < 8; ++local) activation[local] = bf16_to_float(input[local]);
+    }
+};
+
+template <>
+struct Wave8Weights<WeightKind::bf16> {
+    static __device__ __forceinline__ void unpack(const uint4 bits, float (&value)[8]) {
+        const std::uint32_t words[4] = {bits.x, bits.y, bits.z, bits.w};
+#pragma unroll
+        for (unsigned word = 0; word < 4; ++word) {
+            value[2U * word] = bf16_to_float(static_cast<std::uint16_t>(words[word]));
+            value[2U * word + 1U] = bf16_to_float(static_cast<std::uint16_t>(words[word] >> 16U));
+        }
+    }
+    static __device__ __forceinline__ void weights(const void* weights, std::uint32_t width, std::uint32_t row,
+                                                   std::uint32_t feature, float (&weight)[8]) {
+        unpack(*reinterpret_cast<const uint4*>(static_cast<const std::uint16_t*>(weights) +
+                                               static_cast<std::uint64_t>(row) * width + feature), weight);
+    }
+    static __device__ __forceinline__ void activations(const std::uint16_t* input, float (&activation)[8]) {
+        unpack(*reinterpret_cast<const uint4*>(input), activation);
+    }
+};
+
+// project_wave8_q8_bf16_to_fp32_kernel for Rows inputs at once, tiles times over consecutive groups of
+// Rows rows (input and output advance by Rows strides per tile): the eight weights of a lane are read
+// once per tile and applied to every row of the tile with that row's own leaf accumulation and tree.
+// Per row this is the 256-leaf DAG of core::gemv_tree::rows_kernel<ProjectBf16ToFp32<Kind>>: leaf
+// t = 8 * lane + local accumulates features t, t + 256, ... in ascending order as sum += activation *
+// weight from +0 (the same expression), then the tree folds leaf t + stride into leaf t for strides
+// 128 .. 1 (strides 128 .. 8 are the lane shuffles 16 .. 1 of the same local leaf, strides 4 .. 1 the
+// local pairs), so every row is bit-identical to its block-per-output launch.
+template <WeightKind Kind, unsigned Rows>
+__global__ __launch_bounds__(256) void project_wave8_bf16_to_fp32_rows_kernel(
     const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
-    std::uint32_t input_width, std::uint32_t output_width, float* output, std::uint32_t output_stride) {
+    std::uint32_t input_width, std::uint32_t output_width, float* output, std::uint32_t output_stride,
+    std::uint32_t tiles) {
     const auto row = static_cast<std::uint32_t>(blockIdx.x) * 8U + static_cast<std::uint32_t>(threadIdx.x) / 32U;
     if (row >= output_width) return;
     const auto lane = static_cast<std::uint32_t>(threadIdx.x) % 32U;
-    float partial[Rows][8]{};
-    const auto* blocks = static_cast<const Q8Block*>(weights) + static_cast<std::uint64_t>(row) * (input_width / 32U);
-    for (std::uint32_t chunk = 0; chunk < input_width; chunk += kThreads) {
-        const auto feature = chunk + 8U * lane;
-        if (feature < input_width) {
-            const auto& block = blocks[feature / 32U];
-            float weight[8];
+    for (std::uint32_t tile = 0; tile < tiles; ++tile) {
+        const auto* tile_input = input + static_cast<std::uint64_t>(tile) * Rows * input_stride;
+        float partial[Rows][8]{};
+        for (std::uint32_t chunk = 0; chunk < input_width; chunk += kThreads) {
+            const auto feature = chunk + 8U * lane;
+            if (feature < input_width) {
+                float weight[8];
+                Wave8Weights<Kind>::weights(weights, input_width, row, feature, weight);
 #pragma unroll
-            for (unsigned local = 0; local < 8; ++local)
-                weight[local] = __half2float(block.scale) * static_cast<float>(block.values[feature % 32U + local]);
+                for (unsigned r = 0; r < Rows; ++r) {
+                    float activation[8];
+                    Wave8Weights<Kind>::activations(tile_input + r * input_stride + feature, activation);
 #pragma unroll
-            for (unsigned r = 0; r < Rows; ++r)
-#pragma unroll
-                for (unsigned local = 0; local < 8; ++local)
-                    partial[r][local] += bf16_to_float(input[r * input_stride + feature + local]) * weight[local];
-        }
-    }
-#pragma unroll
-    for (unsigned r = 0; r < Rows; ++r) {
-#pragma unroll
-        for (unsigned distance = 16; distance > 0; distance /= 2) {
-#pragma unroll
-            for (unsigned local = 0; local < 8; ++local) {
-                const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
-                if (lane < distance) partial[r][local] += partner;
+                    for (unsigned local = 0; local < 8; ++local)
+                        partial[r][local] += activation[local] * weight[local];
+                }
             }
         }
-        if (lane == 0) {
-            auto* p = partial[r];
-            p[0] += p[4]; p[1] += p[5];
-            p[2] += p[6]; p[3] += p[7];
-            p[0] += p[2]; p[1] += p[3];
-            p[0] += p[1];
-            output[static_cast<std::uint64_t>(r) * output_stride + row] = p[0];
+        auto* tile_output = output + static_cast<std::uint64_t>(tile) * Rows * output_stride;
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+#pragma unroll
+            for (unsigned distance = 16; distance > 0; distance /= 2) {
+#pragma unroll
+                for (unsigned local = 0; local < 8; ++local) {
+                    const auto partner = strix::qwen_dpp::down_tree32(partial[r][local], distance);
+                    if (lane < distance) partial[r][local] += partner;
+                }
+            }
+            if (lane == 0) {
+                auto* p = partial[r];
+                p[0] += p[4]; p[1] += p[5];
+                p[2] += p[6]; p[3] += p[7];
+                p[0] += p[2]; p[1] += p[3];
+                p[0] += p[1];
+                tile_output[static_cast<std::uint64_t>(r) * output_stride + row] = p[0];
+            }
         }
     }
 }
 
+// Rows * tiles consecutive rows of one projection (outputs per row, output stride = outputs).
+template <WeightKind Kind, unsigned Rows>
+void launch_wave8_rows(const std::uint16_t* input, std::uint32_t input_stride, const void* weights, std::uint32_t width,
+    std::uint32_t outputs, float* output, std::uint32_t tiles, auto stream) {
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_bf16_to_fp32_rows_kernel<Kind, Rows>),
+        dim3((outputs + 7U) / 8U), dim3(256), 0, stream, input, input_stride, weights, width, outputs, output, outputs, tiles);
+}
+
+// The launch shapes of the rows paths: count <= 8 rows (one tile of count rows; eight rows as two
+// tiles of four, since eight register-resident rows run 3x slower than two four-row passes) and the
+// prefill wide group of kPleWideRows rows (tiles of four). False when count is outside 1 .. 8.
+template <WeightKind Kind>
+bool launch_wave8_rows_count(std::uint32_t count, const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
+    std::uint32_t width, std::uint32_t outputs, float* output, auto stream) {
+    const auto launch = [&](auto rows, std::uint32_t tiles) {
+        launch_wave8_rows<Kind, decltype(rows)::value>(input, input_stride, weights, width, outputs, output, tiles, stream);
+    };
+    switch (count) {
+    case 1: launch(std::integral_constant<unsigned, 1>{}, 1U); return true;
+    case 2: launch(std::integral_constant<unsigned, 2>{}, 1U); return true;
+    case 3: launch(std::integral_constant<unsigned, 3>{}, 1U); return true;
+    case 4: launch(std::integral_constant<unsigned, 4>{}, 1U); return true;
+    case 5: launch(std::integral_constant<unsigned, 5>{}, 1U); return true;
+    case 6: launch(std::integral_constant<unsigned, 6>{}, 1U); return true;
+    case 7: launch(std::integral_constant<unsigned, 7>{}, 1U); return true;
+    case 8: launch(std::integral_constant<unsigned, 4>{}, 2U); return true;
+    default: return false;
+    }
+}
+constexpr unsigned kWave8WideTile = 4U;
+template <WeightKind Kind>
+void launch_wave8_rows_wide(std::uint32_t rows, const std::uint16_t* input, std::uint32_t input_stride, const void* weights,
+    std::uint32_t width, std::uint32_t outputs, float* output, auto stream) {
+    launch_wave8_rows<Kind, kWave8WideTile>(input, input_stride, weights, width, outputs, output, rows / kWave8WideTile, stream);
+}
+
+// The weight kind of the wave8 rows kernel for a key/value pair of this kind, input rows at
+// `input` and `stride` bytes apart; none when the pair or its operands do not fit (rows project one
+// by one through launch_projection_by_kind, the same per-row arithmetic).
+std::optional<WeightKind> wave8_rows_admit(WeightKind key, WeightKind value, const void* key_weights, const void* value_weights,
+    std::uint32_t width, const void* input, std::uint64_t stride) {
+    if (key != value) return std::nullopt;
+    if (key == WeightKind::q8_0 && width % 32U == 0U) return key;
+    const auto aligned = (reinterpret_cast<std::uintptr_t>(key_weights) | reinterpret_cast<std::uintptr_t>(value_weights) |
+                          reinterpret_cast<std::uintptr_t>(input) | stride) % 16U == 0U;
+    if (key == WeightKind::bf16 && width % 8U == 0U && aligned && stride / 2U <= UINT32_MAX) return key;
+    return std::nullopt;
+}
+
+template <typename StreamT = std::uint16_t>
 __global__ void normalize_key_and_gate_kernel(
     float* key,
-    const std::uint16_t* query,
+    const StreamT* query,
     const void* key_norm,
     SmallWeightKind key_norm_kind,
     const void* query_norm,
@@ -673,8 +794,8 @@ __global__ void normalize_key_and_gate_kernel(
         const float k =
             key[base + feature];
         const float q =
-            bf16_to_float(
-                query[base + feature]);
+            ple_stream_load(
+                &query[base + feature]);
         key_square += k * k;
         query_square += q * q;
     }
@@ -733,8 +854,8 @@ __global__ void normalize_key_and_gate_kernel(
             normalized_key;
 
         const float normalized_query =
-            bf16_to_float(
-                query[index]) *
+            ple_stream_load(
+                &query[index]) *
             inverse_query *
             load_small(
                  query_norm,
@@ -887,14 +1008,15 @@ __global__ void grouped_norm_kernel(
     }
 }
 
+template <typename StreamT = std::uint16_t>
 __global__ void conv_residual_kernel(
-    const std::uint16_t* hidden,
+    const StreamT* hidden,
     const float* gated,
     const float* normalized,
     std::uint16_t* conv_state,
     const void* conv_weight,
     SmallWeightKind conv_kind,
-    std::uint16_t* output,
+    StreamT* output,
     std::uint32_t channels,
     std::uint32_t history,
     std::uint32_t kernel_size,
@@ -954,10 +1076,10 @@ __global__ void conv_residual_kernel(
         conv /
         (1.0F +
          expf(-conv));
-    output[channel] =
-        float_to_bf16(
-            bf16_to_float(
-                hidden[channel]) +
+    ple_stream_store(
+        &output[channel],
+        ple_stream_load(
+            &hidden[channel]) +
             gated[channel] +
             silu);
 }
@@ -1540,11 +1662,14 @@ PreparedPleLaunch prepare_ple_launch(const ExecutionDispatchContext& context, vo
     const auto expanded_bytes =
         expanded *
         config.model.bytes_bf16;
+    // HC stream buffers (input read, output write) are sized in stream bytes.
+    const auto stream_bytes =
+        ple_fp32_streams(config) ? expanded * sizeof(float) : expanded_bytes;
 
     if (input.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         output.bytes <
-            expanded_bytes ||
+            stream_bytes ||
         temporary.bytes <
             workspace_layout.total_bytes) {
         throw std::invalid_argument(
@@ -1722,17 +1847,18 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         value);
     }
 
+    const bool fp32_streams = ple_fp32_streams(config);
+    const auto normalize_gate = [&](auto* query) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(query)>>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-        normalize_key_and_gate_kernel,
+        HIP_KERNEL_NAME(normalize_key_and_gate_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 config.model.hc_count)),
         dim3(kThreads),
         0, hip_execution_stream(),
         key,
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        query,
         reinterpret_cast<
             const void*>(
                 tensors.norm_key.
@@ -1753,6 +1879,11 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         static_cast<std::uint32_t>(
             config.model.hc_count),
         config.model.rms_norm_epsilon);
+    };
+    if (fp32_streams)
+        normalize_gate(reinterpret_cast<const float*>(input.address));
+    else
+        normalize_gate(reinterpret_cast<const std::uint16_t*>(input.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE key/query gate launch");
@@ -1814,16 +1945,16 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
          kThreads - 1ULL) /
         kThreads;
 
+    const auto conv_residual = [&](auto* stream_in, auto* stream_out) {
+        using Stream = std::remove_const_t<std::remove_pointer_t<decltype(stream_in)>>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
-        conv_residual_kernel,
+        HIP_KERNEL_NAME(conv_residual_kernel<Stream>),
         dim3(
             static_cast<std::uint32_t>(
                 conv_blocks)),
         dim3(kThreads),
         0, hip_execution_stream(),
-        reinterpret_cast<
-            const std::uint16_t*>(
-                input.address),
+        stream_in,
         gated,
         normalized,
         reinterpret_cast<
@@ -1836,9 +1967,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
         small_weight_kind(
             tensors.conv.manifest->
                 ggml_type),
-        reinterpret_cast<
-            std::uint16_t*>(
-                output.address),
+        stream_out,
         static_cast<std::uint32_t>(
             expanded),
         history,
@@ -1846,6 +1975,11 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
             config.model.ple_conv_kernel_size),
         static_cast<std::uint32_t>(
             config.model.ngram_size), hip_graph_status());
+    };
+    if (fp32_streams)
+        conv_residual(reinterpret_cast<const float*>(input.address), reinterpret_cast<float*>(output.address));
+    else
+        conv_residual(reinterpret_cast<const std::uint16_t*>(input.address), reinterpret_cast<std::uint16_t*>(output.address));
     check_hip(
         hipGetLastError(),
         "HIP PLE convolution launch");
@@ -2079,6 +2213,7 @@ std::string kernel_id(
                     HipActivationStorage::bf16
                 ? "bf16"
                 : "fp32") +
+        (ple_fp32_streams(config) && config.activation != HipActivationStorage::fp32 ? ".sfp32" : "") +
         ".h" +
         std::to_string(
             config.model.hidden_size) +
@@ -2117,6 +2252,9 @@ std::uint64_t implementation_identity(
         static_cast<std::uint64_t>(
             config.activation));
     hash_u64(hash, config.enable_resident_graph ? 1 : 0);
+    // Distinct stream storage enters the identity only when set and different from the activation.
+    if (config.stream_activation.has_value() && *config.stream_activation != config.activation)
+        hash_u64(hash, 0x73747265616d7331ULL ^ static_cast<std::uint64_t>(*config.stream_activation));
     if (config.upload_pool != nullptr || config.enable_owned_event_upload) {
         hash_u64(hash, 0x484f535455504c31ULL);
     }
@@ -2150,11 +2288,11 @@ void testing::enqueue_ple_tail(bool rows_form,float* keys,const float* values,co
     for(std::uint32_t r=0;r<rows;++r){
         float* key=keys+static_cast<std::uint64_t>(r)*expanded;const float* value=values+static_cast<std::uint64_t>(r)*hidden_size;
         const auto* in=input+static_cast<std::uint64_t>(r)*input_stride;auto* out=output+static_cast<std::uint64_t>(r)*output_stride;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, normalize_key_and_gate_kernel,dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t>),dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
             hidden_size,hc_count,epsilon);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_value_kernel,dim3(blocks),dim3(kThreads),0,s,value,gates,gated,hidden_size,hc_count);
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, grouped_norm_kernel,dim3(hc_count),dim3(kThreads),0,s,gated,norm_conv,kind,normalized,hidden_size,hc_count,epsilon);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, conv_residual_kernel,dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_residual_kernel<std::uint16_t>),dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
             history,kernel_size,ngram_size,nullptr);
     }
     check_hip(hipGetLastError(),"PLE tail test launch");
@@ -2330,6 +2468,34 @@ register_for_compiled_execution(
 }
 
 #include "hip_ple_rows_site.inc"
+void testing::enqueue_ple_bf16_projection_rows(bool rows_form, const std::uint16_t* input, std::uint32_t input_stride,
+    const void* bf16, std::uint32_t input_width, std::uint32_t output_width, std::uint32_t rows, float* output, void* stream) {
+    const auto s = static_cast<decltype(hip_execution_stream())>(stream);
+    std::uint32_t first = 0;
+    if (rows_form) {
+        if (!wave8_rows_admit(WeightKind::bf16, WeightKind::bf16, bf16, bf16, input_width, input,
+                std::uint64_t{input_stride} * sizeof(std::uint16_t)))
+            throw std::invalid_argument("PLE BF16 rows fixture: operands outside the rows admission");
+        for (; rows - first >= kPleWideRows; first += kPleWideRows)
+            launch_wave8_rows_wide<WeightKind::bf16>(kPleWideRows, input + std::uint64_t{first} * input_stride, input_stride, bf16,
+                input_width, output_width, output + std::uint64_t{first} * output_width, s);
+        for (; first < rows; first += 8U)
+            static_cast<void>(launch_wave8_rows_count<WeightKind::bf16>(std::min<std::uint32_t>(8U, rows - first),
+                input + std::uint64_t{first} * input_stride, input_stride, bf16, input_width, output_width,
+                output + std::uint64_t{first} * output_width, s));
+    } else {
+        // The production per-row path: the launcher's launch_projection_by_kind on the stream s.
+        HipLaunchContext context;
+        context.stream = s;
+        const HipLaunchScope scope(context);
+        RuntimeTensorBinding weights;
+        weights.address = reinterpret_cast<std::uintptr_t>(bf16);
+        for (; first < rows; ++first)
+            launch_projection_by_kind(WeightKind::bf16, input + std::uint64_t{first} * input_stride, weights, input_width,
+                output_width, output + std::uint64_t{first} * output_width);
+    }
+    check_hip(hipGetLastError(), "PLE BF16 rows projection test launch");
+}
 // FAST ple_rows_f16: the same rows and FP32 stores for q8_rows::tiled (row r at input0 + r * input_stride).
 struct PleTiledSite {
     using Input = std::uint16_t;
@@ -2537,8 +2703,16 @@ struct HipPleKnownWindow::Impl {
     // Key and value projections of all rows, each Q8 weight block read once (the per-row
     // wave8 arithmetic). False when a projection is not wave8 Q8: rows project one by one.
     // project_rows for kPleWideRows rows at once (prefill); false when the shapes or alignment do not fit.
+    // BF16 weights: one launch per projection over all kPleWideRows rows in tiles of four rows, each
+    // weight row read from memory once per launch (the per-row gemv_tree arithmetic, bitwise).
     bool project_rows_wide(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t first) const {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
+        if (wave8_rows_kind(p, gathered) == WeightKind::bf16) {
+            static_assert(kPleWideRows % kWave8WideTile == 0U);
+            project_rows_wave8<WeightKind::bf16>(p, gathered, kPleWideRows, true, first);
+            check_hip(hipGetLastError(), "prefill PLE wide BF16 rows projection launch");
+            return true;
+        }
         if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
             weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U ||
             (reinterpret_cast<std::uintptr_t>(gathered) | stride) % 16U) return false;
@@ -2624,45 +2798,39 @@ struct HipPleKnownWindow::Impl {
         check_hip(hipGetLastError(), "prefill PLE batched projection launch");
         return true;
     }
-    bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
+    // The wave8 rows kind of this launch's key/value pair for input rows at gathered (stride bytes apart).
+    std::optional<WeightKind> wave8_rows_kind(const PreparedPleLaunch& p, const std::uint16_t* gathered) const {
+        return wave8_rows_admit(weight_kind(p.tensors.key.manifest->ggml_type), weight_kind(p.tensors.value.manifest->ggml_type),
+            reinterpret_cast<const void*>(p.tensors.key.runtime->address), reinterpret_cast<const void*>(p.tensors.value.runtime->address),
+            static_cast<std::uint32_t>(config.model.ple_embed_dim), gathered, stride);
+    }
+    // Key and value projections of the rows from gathered into the projection rows from first on: count
+    // <= 8 rows (launch_wave8_rows_count), or wide (kPleWideRows rows, launch_wave8_rows_wide).
+    template <WeightKind Kind>
+    bool project_rows_wave8(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, bool wide,
+        std::uint32_t first) const {
         const auto width = static_cast<std::uint32_t>(config.model.ple_embed_dim);
-        if (weight_kind(p.tensors.key.manifest->ggml_type) != WeightKind::q8_0 ||
-            weight_kind(p.tensors.value.manifest->ggml_type) != WeightKind::q8_0 || width % 32U) return false;
         const auto expanded = static_cast<std::uint32_t>(p.expanded), hidden = static_cast<std::uint32_t>(config.model.hidden_size);
         const auto in_stride = static_cast<std::uint32_t>(stride / sizeof(std::uint16_t));
         float* keys = projections + static_cast<std::uint64_t>(first) * expanded;
         float* values = projections + static_cast<std::uint64_t>(max_rows) * expanded + static_cast<std::uint64_t>(first) * hidden;
-        const auto launch = [&](auto rows) {
-            constexpr unsigned R = decltype(rows)::value;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<R>), dim3((expanded + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), gathered, in_stride, reinterpret_cast<const void*>(p.tensors.key.runtime->address), width,
-                expanded, keys, expanded);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<R>), dim3((hidden + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), gathered, in_stride, reinterpret_cast<const void*>(p.tensors.value.runtime->address), width,
-                hidden, values, hidden);
-        };
-        switch (count) {
-        case 1: launch(std::integral_constant<unsigned, 1>{}); break;
-        case 2: launch(std::integral_constant<unsigned, 2>{}); break;
-        case 3: launch(std::integral_constant<unsigned, 3>{}); break;
-        case 4: launch(std::integral_constant<unsigned, 4>{}); break;
-        case 5: launch(std::integral_constant<unsigned, 5>{}); break;
-        case 6: launch(std::integral_constant<unsigned, 6>{}); break;
-        case 7: launch(std::integral_constant<unsigned, 7>{}); break;
-        case 8: {
-            // Eight register-resident rows run 3x slower than two four-row passes (same rows' arithmetic).
-            launch(std::integral_constant<unsigned, 4>{});
-            const auto* upper = gathered + 4U * in_stride;
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<4>), dim3((expanded + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), upper, in_stride, reinterpret_cast<const void*>(p.tensors.key.runtime->address), width,
-                expanded, keys + 4ULL * expanded, expanded);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_wave8_q8_bf16_to_fp32_rows_kernel<4>), dim3((hidden + 7U) / 8U), dim3(256), 0,
-                hip_execution_stream(), upper, in_stride, reinterpret_cast<const void*>(p.tensors.value.runtime->address), width,
-                hidden, values + 4ULL * hidden, hidden);
-            break;
+        const auto* key_weights = reinterpret_cast<const void*>(p.tensors.key.runtime->address);
+        const auto* value_weights = reinterpret_cast<const void*>(p.tensors.value.runtime->address);
+        if (wide) {
+            launch_wave8_rows_wide<Kind>(count, gathered, in_stride, key_weights, width, expanded, keys, hip_execution_stream());
+            launch_wave8_rows_wide<Kind>(count, gathered, in_stride, value_weights, width, hidden, values, hip_execution_stream());
+            return true;
         }
-        default: return false;
-        }
+        return launch_wave8_rows_count<Kind>(count, gathered, in_stride, key_weights, width, expanded, keys, hip_execution_stream()) &&
+            launch_wave8_rows_count<Kind>(count, gathered, in_stride, value_weights, width, hidden, values, hip_execution_stream());
+    }
+    // Key and value projections of count <= 8 rows (Q8_0 or BF16 key/value weights), each weight row
+    // read once per launch; false when the weights or operands do not fit (rows project one by one).
+    bool project_rows(const PreparedPleLaunch& p, const std::uint16_t* gathered, std::uint32_t count, std::uint32_t first = 0U) const {
+        const auto kind = wave8_rows_kind(p, gathered);
+        if (!kind || count == 0U || count > 8U) return false;
+        if (*kind == WeightKind::bf16) project_rows_wave8<WeightKind::bf16>(p, gathered, count, false, first);
+        else project_rows_wave8<WeightKind::q8_0>(p, gathered, count, false, first);
         check_hip(hipGetLastError(), "known-window PLE rows projection launch");
         return true;
     }

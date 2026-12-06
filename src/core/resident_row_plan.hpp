@@ -283,6 +283,16 @@ constexpr bool sp4_m32_rows(unsigned live_rows, unsigned panels, unsigned comput
     return std::uint64_t{panels} * row_blocks >= compute_units;
 }
 
+// Row tiles (16 rows each) of one CTA of the SP4 head over a wide pass. Every row tile runs the same K chain on the
+// same decoded weight fragment, so each row keeps its one-row bits at 1, 2 or 4 tiles; the wider tile only cuts the
+// re-reads of the panel. 17..32 rows: one M32 block; 33..64 rows: one M64 block (the panel is read once) when the
+// panels alone cover the device, else the M32 geometry of sp4_m32_rows, else M16.
+constexpr unsigned sp4_head_row_tiles(unsigned live_rows, unsigned panels, unsigned compute_units) {
+    if (live_rows <= 16U || live_rows > rows::kWideVerifyRows || panels == 0U || compute_units == 0U) return 1U;
+    if (panels >= compute_units) return live_rows <= 32U ? 2U : 4U;
+    return sp4_m32_rows(live_rows, panels, compute_units) ? 2U : 1U;
+}
+
 // The plan bound to a runtime device ordinal (the backend's own device index), or the empty plan.
 inline LowBitRowPlan bound_lowbit_row_plan(int device, bool allow_profile = true) noexcept {
     const auto rows = device::bound_lowbit_rows(device, allow_profile);

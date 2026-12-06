@@ -26,11 +26,12 @@ static_assert(contract::kTileRows == kRows && contract::kTileOutputs == kOutputs
 // 8 q and scale byte q (canonical row-major). A bool, not the rule enum: the host stub of an enum-alias kernel parameter does
 // not compile. Terms 2 (two-term rule r2@1, moe_core/nvfp4_act_rule.hpp): the group's residual after term 1 is encoded with the
 // same rule and row scale into code bytes width / 2 + 8 q and scale byte width / 16 + q.
+// The body is one warp of 256-thread block `block` (8 rows per block); the small-M prologue
+// (grouped_w4a4.cu small_m_prologue) runs the same body from a block range of its own grid.
 template <class T, bool Mse = false, unsigned Terms = 1U>
-__global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArgs<T> a, bool overlap) {
-    ::strix::cuda_core::resident_tail::enter_if(overlap);
+__device__ __forceinline__ void quantize_rows_block(const contract::QuantizeArgs<T>& a, unsigned block) {
     if (a.failure && *a.failure != 0U) return;
-    const unsigned lane = threadIdx.x & 31U, row = blockIdx.x * 8U + (threadIdx.x >> 5U);
+    const unsigned lane = threadIdx.x & 31U, row = block * 8U + (threadIdx.x >> 5U);
     if (row >= a.rows) return;
     const std::size_t source_row = a.index ? a.index[row] : row;
     const T* src = a.source + source_row * a.source_row;
@@ -63,6 +64,12 @@ __global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArg
             *reinterpret_cast<uint2*>(codes + 8U * (half + q)) = make_uint2(word[0], word[1]);
         }
     }
+}
+
+template <class T, bool Mse = false, unsigned Terms = 1U>
+__global__ void __launch_bounds__(256) quantize_rows(const contract::QuantizeArgs<T> a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    quantize_rows_block<T, Mse, Terms>(a, blockIdx.x);
 }
 
 __device__ __forceinline__ std::uint16_t bf16_bits(float value) {
@@ -449,9 +456,8 @@ struct PlanDescriptorArgs {
     unsigned expert_stride{1U};
     const unsigned* failure{};
 };
-static __global__ void plan_descriptors(const PlanDescriptorArgs a, bool overlap) {
-    ::strix::cuda_core::resident_tail::enter_if(overlap);
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+// Descriptor i of the plan (one thread per tile; the thread of tile 0 also stores the live count).
+__device__ __forceinline__ void plan_descriptor(const PlanDescriptorArgs& a, unsigned i) {
     if (a.failure && *a.failure != 0U) return;
     const unsigned word = a.plan[plan_live_word(a.max_ctas)];
     const unsigned live = word < a.max_ctas ? word : a.max_ctas;
@@ -466,7 +472,7 @@ static __global__ void plan_descriptors(const PlanDescriptorArgs a, bool overlap
 }
 
 // Grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas), the reference grid with x and z swapped (z bounded by the live count).
-// args.tiles: descriptors from plan_descriptors, count = max_ctas, tile_count = the live word they wrote.
+// args.tiles: descriptors from plan_descriptor (the small-M prologue), count = max_ctas, tile_count = the live word they wrote.
 template <class Policy, bool Bf16Out = false, bool Activate = false>
 cudaError_t launch_small_m(const contract::Args& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
     static_assert(!Activate || Policy::kBN >= 64U, "the gate-up epilogue pairs 64-output tiles");

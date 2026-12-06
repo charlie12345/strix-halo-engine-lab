@@ -532,6 +532,9 @@ def main():
     ap.add_argument("--isa-base", action="append", help="base-tree binary (repeatable): fail when a matching kernel's machine code changed")
     ap.add_argument("--isa-kernels", default="*", help="fnmatch pattern of the functions --isa-base compares")
     ap.add_argument("--known", help="known over-allowance kernels: pass while at or below their recorded values")
+    ap.add_argument("--known-toolchain", action="append", default=[],
+                    help="records measured on one toolchain only (repeatable): they cover kernels like --known but take no "
+                         "part in the --known-base growth check or in --write-known")
     ap.add_argument("--known-base", help="the known list at the base commit: fail when --known adds or raises an entry")
     ap.add_argument("--write-known", help="write the kernels at fault (merged with --known, maximum per value)")
     ap.add_argument("--summary", help="append the verdict and failure lines as Markdown (e.g. $GITHUB_STEP_SUMMARY)")
@@ -604,6 +607,16 @@ def main():
     if args.allowance:
         rules = load_allowance(args.allowance)
         known = load_known(args.known) if args.known else None
+        cover = known  # known + toolchain-only records (coverage only)
+        if args.known_toolchain:
+            cover = {name: dict(values) for name, values in (known or {}).items()}
+            for path in args.known_toolchain:
+                for name, values in load_known(path).items():
+                    entry = cover.setdefault(name, {})
+                    for k, v in values.items():
+                        if k == "from":  # rename marker of the CI list: not a measured value
+                            continue
+                        entry[k] = max(entry.get(k, 0), v)
         failed = []    # (row, faults the baseline does not cover, its record or None)
         covered = {}   # known kernel name -> rows at fault within their record
         at_fault = {}  # kernel name -> maximum per value over its rows at fault (for --write-known)
@@ -616,15 +629,15 @@ def main():
                 record[k] = max(record.get(k, 0), r[k])
             for k, v, _ in found:
                 record[k] = max(record.get(k, 0), v)
-            rest = found if known is None else uncovered(known, r, found)
+            rest = found if cover is None else uncovered(cover, r, found)
             if rest:
-                failed.append((r, rest, None if known is None else known.get(r["name"])))
+                failed.append((r, rest, None if cover is None else cover.get(r["name"])))
             else:
                 covered.setdefault(r["name"], []).append(r)
         lines = []
         for r, rest, record in failed:
             scratch = [f for f in rest if f[0] not in BUDGET_KEYS]
-            if known is None:
+            if cover is None:
                 tag = ""
             elif record is None:
                 tag = " [new kernel over the allowance]"

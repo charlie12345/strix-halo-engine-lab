@@ -91,10 +91,11 @@ __device__ __forceinline__ void mma_m16n8k32(float (&c)[4], const unsigned (&a)[
 }  // namespace detail
 
 // One warp per 32-input block, lane = input. Grid (cdiv(width / 32, 8), rows), 256 threads.
+// The body is one warp of grid block (bx, row); the small-M prologue (grouped_w4a4.cu small_m_prologue) runs it from a
+// flattened block range of its own grid.
 template <class T>
-__global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bool overlap) {
-    ::strix::cuda_core::resident_tail::enter_if(overlap);
-    const unsigned lane = threadIdx.x & 31U, block = blockIdx.x * 8U + (threadIdx.x >> 5U), row = blockIdx.y;
+__device__ __forceinline__ void quantize_rows_block(const QuantizeArgs<T>& a, unsigned bx, unsigned row) {
+    const unsigned lane = threadIdx.x & 31U, block = bx * 8U + (threadIdx.x >> 5U);
     if (block >= a.width / kBlock || row >= a.rows) return;
     const std::size_t source_row = a.index ? a.index[row] : row;
     const float x = detail::load_value(a.source + source_row * a.source_row + block * kBlock + lane);
@@ -105,6 +106,12 @@ __global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bo
     const std::uint8_t e = act_block_exponent(amax);
     a.codes[std::size_t{row} * a.width + block * kBlock + lane] = detail::e4m3_rn_satfinite(__fmul_rn(x, act_block_inverse(e)));
     if (lane == 0U) a.scales[std::size_t{row} * (a.width / kBlock) + block] = e;
+}
+
+template <class T>
+__global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bool overlap) {
+    ::strix::cuda_core::resident_tail::enter_if(overlap);
+    quantize_rows_block<T>(a, blockIdx.x, blockIdx.y);
 }
 
 // Grid (outputs / BN, cdiv(tile_rows, BM), max_ctas). CTA (x, y, z): outputs [BN x, BN x + BN) of plan tile z, sorted rows

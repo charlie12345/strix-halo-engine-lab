@@ -188,6 +188,11 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
                                                        : base * static_cast<float>(k / 4U) * weight_sum;
                     // TURBO register-B W6 (scale after a K32 WMMA pair): FP32 reassociation, relative contract.
                     float tolerance = 1e-5F;
+                    // The E4M3 grid row needs 2^-9 resolution under a sum of about 252 * k / 4 (27 bits at k 2304),
+                    // so no FP32 accumulation order keeps every -2^-9 lane term: allow up to that lane's total.
+                    // Up to K 1152 the strict bound holds and still catches a flushed -2^-9 decode.
+                    if (format == lp::TensorWeight::e4m3_row && !activation8 && !varied && k > 1152U)
+                        tolerance += std::fabs(base * static_cast<float>(k / 4U) * weight_for_cell(col, 3U));
 #if defined(__HIPCC__)
                     if (register_b)
                         tolerance += 8e-3F * std::fabs(expected);  // exact d x code vs the BF16(d x code) grid

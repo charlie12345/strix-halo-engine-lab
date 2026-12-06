@@ -2543,7 +2543,7 @@ void cuda_served_route_incumbent() {
 
 } // namespace
 
-// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds the head-only sp4t) keeps its
+// A serve preset that binds the SP4 gate arm (options.preset_gate; turbo-wide binds it on plain decode) keeps its
 // measured band (kMiniSp4GateDecodeBand: gfx1151, context 2,286..8,230, one lane). Inside: the gate pack is required. Outside (or the arm did not apply): the
 // arm lowers to sp4t-attn, the cell states it, and the pack is not required.
 void preset_gate_band() {
@@ -2599,17 +2599,22 @@ void preset_gate_band() {
 // them) goes through the real profile resolution and the resident tensor-weight admission of the command line and the
 // server (resolve_mini_profile + mini_tensor_weights), which refuse a member whose prerequisite lever is missing
 // (e.g. W6 register-B without the tiled W6 attention). Generic: no member list is repeated here.
-void preset_members_admitted() {
+// plain: speculation off, so the plain member set (SP4 gate arm, no W6 attention) replaces its switches.
+void preset_members_admitted(bool plain) {
     std::optional<strix::profile::Name> tier;
     strix::profile::Lookup env = [](const char* key) -> const char* {
         return std::string_view(key) == "STRIX_SERVE_PRESET" ? "turbo-wide" : nullptr;
     };
-    (void)mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, env,
+    (void)mini::bind_mini_serve_preset_options("hip", tier, false, plain, nullptr, env,
                                                [](const char*, const char*) { return true; });
     require(tier == strix::profile::Name::turbo, "turbo-wide binds TURBO");
     for (const auto& member : mini::mini_serve_preset::kTurboWideMembers) {
+        std::string_view want = member.value;
+        if (plain)
+            for (const auto& over : mini::mini_serve_preset::kTurboWidePlainMembers)
+                if (over.env == member.env) want = over.value;
         const char* v = strix::profile::environment(env, std::string(member.env).c_str());
-        require(v != nullptr && std::string_view(v) == member.value, "every member is in the bound lookup");
+        require(v != nullptr && std::string_view(v) == want, "every member is in the bound lookup");
     }
     mini::MiniWeightOptions options;
     options.tier.profile = tier;
@@ -2625,7 +2630,8 @@ void preset_members_admitted() {
 }
 
 int main(int argc, char** argv) try {
-    preset_members_admitted();
+    preset_members_admitted(false);
+    preset_members_admitted(true);
     preset_gate_band();
     test_resident_screen_identity();
     test_packed_head_role_arbitration();

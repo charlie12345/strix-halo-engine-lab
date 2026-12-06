@@ -539,6 +539,16 @@ inline std::string mtp_bundle_golden_identity(const Options& options, const Mode
     identity_text += model.rotary_identity().json()+std::to_string(options.context_tokens)+":"+
         std::to_string(numerical_profile_identity(options.numerical_profile))+":"+
         std::to_string(numerical_profile_identity(numerical_profile_pair(options).prefill));
+    // FAST-identity decode levers resolved outside the numerical profile (capability TURBO: A8 gate/up, Q5_1 down
+    // forms, split-K HC, paired wave rows) change the target hidden bits, so a golden dumped without them must not be
+    // reused with them (that aborted with "actual completed target hidden differs"). Appended only when one is on:
+    // EXACT and default identities keep their bytes and their cached goldens.
+    std::string levers;
+    for (const auto& [on, name] : {std::pair{options.q4k_a8g32_gate_up, "a8"}, std::pair{options.grouped_exact_q51_down, "q51g"},
+             std::pair{options.q51_slot_parallel_down, "q51s"}, std::pair{options.hc_splitk_capability, "hcsk"},
+             std::pair{options.moe_wave_pair, "wpair"}})
+        if (on) levers += std::string(":") + name;
+    if (!levers.empty()) identity_text += ":levers" + levers;
     const auto calibration_tokens=mtp_tiled_prompt(options)
         ? mtp_calibration_rows(options)+1U : options.tokens.size();
     for (std::size_t i=0;i<calibration_tokens;++i) identity_text += ":"+std::to_string(options.tokens[i]);
@@ -634,6 +644,15 @@ inline EffectiveConfig initialize_prefill_config(const RequestedOptions& request
             throw std::invalid_argument("decode_q6p (lossy Q6P32 decode copies) runs only under --profile fast|turbo; "
                                         "EXACT and quality refuse it (unset STRIX_QWEN_DECODE_Q6P)");
         result.options.qwen_decode_q6p = admission == strix::OnflyQ6pAdmission::on;
+    }
+    // FAST decode residual precision (row decode_f32_residual): FP32 HC streams and an FP32 router input in the serial
+    // decode (HipResidualPrecision). EXACT and quality keep the canonical BF16 storage and refuse an explicit request.
+    if (const auto* row = result.options.product_profile.find("decode_f32_residual"); row && row->value == "1") {
+        const auto& tier = result.options.product_profile;
+        if (!tier.is_turbo() && tier.profile != strix::qwen::profile::Name::fast)
+            throw std::invalid_argument("decode_f32_residual (FP32 residual streams and router input) runs only under "
+                                        "--profile fast|turbo; EXACT and quality refuse it (unset STRIX_QWEN_DECODE_F32_RESIDUAL)");
+        result.options.qwen_decode_f32_residual = true;
     }
     // TURBO+ weight source: one resolver for the CLI and the server (both build their Options through this function).
     decline_profile_lowbit_on_batching(result.options, result.environment);
@@ -824,8 +843,14 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
     apply_measured_prompt_organization(candidate);
     if (candidate.lever_capability_applied) {
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
-        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit.
-        route.arithmetic_fallback = "capability-exact-prompt";
+        // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit. The one
+        // exception is the TURBO-class FP16 WMMA prompt arithmetic of the families whose kernels admit the contract
+        // geometry (resolve_capability_profile: capability_prompt_f16; TURBO default, FAST explicit opt-in), which
+        // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
+        // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
+        // launcher's run-time gate).
+        const bool f16 = (candidate.capability_prompt_f16 & kFastPrefillCapF16) != 0U;
+        route.arithmetic_fallback = f16 ? std::string() : std::string("capability-exact-prompt");
         return route;
     }
     if (!candidate.numerical_profile_explicit && !shape.keep_decode_profile) candidate.numerical_profile = dense_a8_profile;

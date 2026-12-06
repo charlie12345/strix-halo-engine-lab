@@ -24,6 +24,8 @@ namespace integer_projection { struct RuntimeConfig; class HipIntegerProjectionR
 struct HipLauncherCatalogConfig {
     HipActivationStorage activation =
         HipActivationStorage::bf16;
+    // Residual-stream / router-input precision (FAST capability; default = canonical BF16 storage, bytes unchanged).
+    HipResidualPrecision residual_precision;
     bool enable_device_graph_inputs = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
@@ -40,6 +42,9 @@ struct HipLauncherCatalogConfig {
     bool moe_wave_pair = false;  // STRIX_QWEN_MOE_WAVE_PAIR: two output rows per wave-row wave
     bool prefetch_hc_projection_next_tile = false;
     bool splitk_hyper_projection = false;
+    // The split-K request above comes from the eager split-K rows lever (TURBO capability, eager only): besides the
+    // fast-path geometries it then admits the eager split-K rows geometries (strix/hc_split_geometry.hpp).
+    bool splitk_hyper_rows_eager = false;
     bool splitk_hyper_projection_fp64 = false;
     bool virtual_q8_lm_head = false;
     bool prefetch_q8_lm_head = false;
@@ -83,6 +88,9 @@ struct HipLauncherCatalogConfig {
     // Fast prefill profile components (kFastPrefill* bits; zero for every other profile): the prefill
     // launchers' HC (hyper_mix), dense (GDN/QSA/shared expert) and routed MoE arithmetic.
     std::uint32_t fast_prefill_components = 0;
+    // Capability prompt route FP16 WMMA families (kFastPrefillCap* bits, STRIX_QWEN_CAPABILITY_PROMPT_F16): they ride the
+    // unsplit decode profile, so they are not fast prefill profile components; only a known-prefix prefill owner reads them.
+    std::uint32_t capability_prefill_f16 = 0;
     // Empty keeps the incumbent; otherwise one entry per layer for known-prefix prefill.
     std::vector<lowprec::PrefillProjectionSelection> prefill_projections;
     // HipIndexedAttentionLauncherConfig::decode_pool for the runtime's QSA launcher (plain append-only serial decode).

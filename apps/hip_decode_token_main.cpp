@@ -1782,6 +1782,13 @@ static int run_decode_entry(
                   options.known_prefix_prefill_rows ? rr::Reason::selected : rr::Reason::disabled, true, effective.serve_prefill_notice);
         if (!effective.arithmetic_fallback.empty())
             rr::lever("qwen.prefill_arithmetic", "auto", "fallback", rr::Reason::no_match, true, effective.arithmetic_fallback);
+        // Capability prompt route FP16 WMMA families (STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo): each family
+        // engaged or declined with its reason.
+        if (!options.capability_prompt_f16_receipt.empty())
+            rr::lever("qwen.capability_prompt_f16", options.capability_prompt_f16_request ? "explicit" : "tier",
+                      options.capability_prompt_f16 ? "families=" + std::to_string(options.capability_prompt_f16) : "off",
+                      options.capability_prompt_f16 ? rr::Reason::selected : rr::Reason::disabled, true,
+                      options.capability_prompt_f16_receipt);
         if (!effective.tile_fallback.empty())
             rr::lever("qwen.prefill_tile", "auto", "fallback", rr::Reason::no_match, true, effective.tile_fallback);
     }
@@ -2285,15 +2292,45 @@ static int run_decode_entry(
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
     if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    catalog_config.capability_prefill_f16 = options.capability_prompt_f16 & strix::kFastPrefillCapF16;
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
+    catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
+    // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
+    // decode. Organizations whose kernels read the raw BF16 streams keep the canonical layout (declined, noted).
+    if (options.qwen_decode_f32_residual) {
+        const char* declined = !options.parallel_hyper_mix ? "the serial HC mixer" :
+            hc_deferred_norm ? "the deferred HC normalisation" :
+            options.prefetch_hc_projection_next_tile ? "the HC next-tile prefetch" :
+            catalog_config.fast_prefill_components != 0U ? "the fast prompt components" :
+            options.known_prefix_window ? "the known-prefix window" :
+            options.known_prefix_prefill_rows ? "the known-prefix prefill rows" :
+            options.prompt_lookup ? "prompt-lookup windows" :
+            options.http_serve ? "the HTTP serving route" :
+            options.mtp.enabled ? "MTP decode" : nullptr;
+        if (declined) {
+            std::cerr << "decode_f32_residual declined: " << declined << " keeps the canonical BF16 streams\n";
+            options.qwen_decode_f32_residual = false;
+            // The receipt names the declined row as off, not the requested FP32 identity.
+            for (auto& entry : options.product_profile.entries)
+                if (entry.lever && entry.lever->name == "decode_f32_residual") {
+                    entry.target = entry.value;
+                    entry.value = std::string(entry.lever->builtin);
+                    entry.status = strix::profile::Status::off;
+                }
+        } else {
+            catalog_config.residual_precision = {strix::HipActivationStorage::fp32, true};
+        }
+    }
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
     binding_request.prefetch_hc_projection_next_tile = options.prefetch_hc_projection_next_tile;
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
     catalog_config.hc_q8_injection = options.hc_q8_injection;
-    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
@@ -2377,6 +2414,10 @@ static int run_decode_entry(
         buffer_request;
     buffer_request.logical_rows = 1;
     buffer_request.parallel_moe_router = options.parallel_moe_router;
+    if (!catalog_config.residual_precision.canonical(catalog_config.activation)) {
+        buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
+        buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
+    }
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2426,6 +2467,7 @@ static int run_decode_entry(
     const auto profile_pair = strix::decode_cli::numerical_profile_pair(options);
     std::optional<strix::CompiledSerialExecution> compiled_prefill;
     auto prefill_catalog_config = catalog_config;
+    prefill_catalog_config.residual_precision = {};  // prompt rows keep the canonical BF16 streams
     if (profile_pair.split()) {
         const bool prefill_dense_a8 = strix::numerical_profile_dense_a8(profile_pair.prefill);
         // A fast prefill profile keeps its decode sibling's kernel plan (dense A8 equal) and differs in the
@@ -7220,6 +7262,7 @@ static int run_decode_entry(
               << ',' << '\n'
               << "  \"ranked_moe_router_topk\": " << (options.ranked_moe_router_topk ? "true" : "false") << ",\n"
               << "  \"parallel_moe_router\": " << (options.parallel_moe_router ? "true" : "false") << ",\n"
+              << "  \"decode_f32_residual\": " << (options.qwen_decode_f32_residual ? "true" : "false") << ",\n"
               << "  \"launch_plan_identity\": "
               << launch_plan.plan_identity
               << ',' << '\n'

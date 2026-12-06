@@ -108,6 +108,19 @@ inline unsigned crossover() {
     return rows >= kMinRegisterRowsPerExpert ? rows : 0U;
 }
 
+// Format traits of the predecoded short schedule. An SP3 operand (PackedOperand<sp3>::kSp3Run) keeps a compact K64 run
+// (7 dwords against NVFP4's 9), so it takes the NVFP4 lookahead order, and reads its own N128 wide image.
+template <class Weights>
+inline constexpr bool kSp3Operand = requires { requires Weights::kSp3Run; };
+template <class Weights>
+inline constexpr bool kCompactRun = Weights::kNvfp4 || kSp3Operand<Weights>;
+
+template <class Weights>
+__device__ __forceinline__ auto wide_operand(const Weights& weights, const std::uint8_t* image) {
+    if constexpr (kSp3Operand<Weights>) return core::microscaled_pretile::Sp3WideOperand{weights, image};
+    else return core::microscaled_pretile::WideOperand{weights, image};
+}
+
 template <bool Cached, class Weights>
 __device__ __forceinline__ ops::Frag weight_fragment(const Weights& weights, const typename Weights::Tile16& tile,
                                                      const core::Nvfp4Bf16ScaleCache* cache) {
@@ -218,7 +231,7 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
     constexpr bool Fp16 = is_fp16(Mode);
     const auto weights = [&] {
         if constexpr (Interleaved && Pretiled) {
-            return core::microscaled_pretile::WideOperand{tile.weights, image};
+            return wide_operand(tile.weights, image);
         } else if constexpr (Pretiled) {
             static_assert(decltype(tile.weights)::kNvfp4);
             return core::microscaled_pretile::Operand<requires { tile.pair; }>{tile.weights, image};
@@ -255,9 +268,10 @@ __device__ __forceinline__ void project_decode(const Tile& tile, unsigned batch,
         }
     }
 
-    constexpr bool nvfp4 = decltype(tile.weights)::kNvfp4;
-    constexpr bool predecode = Interleaved ? Early && nvfp4 : (Pretiled || Early);
-    constexpr bool lookahead = (Interleaved ? predecode : sparse_workgroup || predecode) && nvfp4;
+    constexpr bool compact = kCompactRun<decltype(tile.weights)>;
+    static_assert(!kSp3Operand<decltype(tile.weights)> || (Interleaved && Pretiled && Early && !Fp16 && !Cached));
+    constexpr bool predecode = Interleaved ? Early && compact : (Pretiled || Early);
+    constexpr bool lookahead = (Interleaved ? predecode : sparse_workgroup || predecode) && compact;
     const bool upper = lane >= 16U;
     const unsigned physical_column = upper ? second : column;
     const unsigned weight_column = Interleaved && !Pretiled
@@ -568,10 +582,17 @@ __device__ __forceinline__ void project_m128(const Tile& tile, unsigned batch, u
     }
 }
 
-template <bool Pretiled, class Args>
+template <class Binding>
+using KernelWeights = decltype(Binding::Tile::weights);  // unevaluated: no host std::declval in device code
+
+template <bool Pretiled, class Args, class Weights = void>
 __device__ __forceinline__ const std::uint8_t* pretile_image(const Args& descriptors, unsigned batch) {
     if constexpr (!Pretiled) {
         return nullptr;
+    } else if constexpr (kSp3Operand<Weights>) {
+        return descriptors.nvfp4_pretile + descriptors.descriptor_experts[batch] *
+            (std::size_t{descriptors.inputs} / core::microscaled_pretile::kInputs * descriptors.outputs *
+             core::microscaled_pretile::kSp3LaneBytes);
     } else {
         return descriptors.nvfp4_pretile + descriptors.descriptor_experts[batch] *
             (std::size_t{descriptors.inputs} / core::microscaled_pretile::kInputs *
@@ -612,7 +633,7 @@ void kernel(typename Binding::Args descriptors) {
             const auto tile = Binding::bind(descriptors, tile_index);
             project_decode<1U, SparseWaves, false, Pretiled, Early, Short, SharedA, 16U, Mode, Depth, Straight>(
                 tile, tile_index, 0U, lane, wave, item % n_tiles, stages, nullptr,
-                pretile_image<Pretiled>(descriptors, tile_index), descriptors.pair_rows != nullptr);
+                pretile_image<Pretiled, typename Binding::Args, KernelWeights<Binding>>(descriptors, tile_index), descriptors.pair_rows != nullptr);
             // The next item writes stage half 0 again: retire this item's readers first.
             __syncthreads();
         }
@@ -630,7 +651,7 @@ void kernel(typename Binding::Args descriptors) {
             cache = descriptors.nvfp4_scales + descriptors.descriptor_experts[batch];
         }
     }
-    const std::uint8_t* image = pretile_image<Pretiled>(descriptors, batch);
+    const std::uint8_t* image = pretile_image<Pretiled, typename Binding::Args, KernelWeights<Binding>>(descriptors, batch);
     if constexpr (PanelRows == 128U) {
         static_assert(Mode == Arithmetic::bf16 && Pretiled && SparseWaves == 0U);
         __shared__ M128Stage<WideM128Layout<PanelColumns>::kRows> a_stage;
@@ -807,6 +828,22 @@ inline hipError_t launch_short(const typename Binding::Args& args, hipStream_t s
         }
     }
     return launch_decode<Binding, waves, false, false, true, true, true>(args, stream);
+}
+
+// SP3 format trait of the short schedule: BF16 arithmetic on the SP3 N128 wide image (args.nvfp4_pretile carries it)
+// with the one-stage predecoded body (the depth-2 word runs and the FP16 fragments are NVFP4 forms).
+template <class Binding>
+inline hipError_t launch_short_sp3(const typename Binding::Args& args, hipStream_t stream) {
+    static_assert(kSp3Operand<KernelWeights<Binding>>);
+    constexpr unsigned waves = kSparseWorkgroupWaves;
+    const unsigned panels = args.outputs / core::microscaled_pretile::kWideColumns;
+    if (panels == 0U || args.count > std::numeric_limits<unsigned>::max() / panels || !args.nvfp4_pretile ||
+        is_fp16(args.arithmetic))
+        return hipErrorInvalidValue;
+    if (short_straight_switch())
+        return launch_decode<Binding, waves, false, true, true, true, true, 0U, Arithmetic::bf16,
+                             core::microscaled_pretile::kWideColumns, false, 1U, true>(args, stream);
+    return launch_decode<Binding, waves, false, true, true, true, true, 0U, Arithmetic::bf16>(args, stream);
 }
 
 template <class Binding, unsigned Waves>

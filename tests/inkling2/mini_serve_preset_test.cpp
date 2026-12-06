@@ -61,13 +61,14 @@ Outcome cli_shape(FakeEnv env, std::string_view backend, std::optional<prof::Nam
     return {tier, log.str(), env.exported, binding.active()};
 }
 
-// The server's call shape (src/inkling2/inkling2_mini_serve.cpp): --no-mtp or --speculation off, --dflash off.
+// The server's call shape (src/inkling2/inkling2_mini_serve.cpp): --no-mtp, --speculation off or the speculation
+// environment off switch (env_off: session::speculation_environment_requested_off), --dflash off.
 Outcome server_shape(FakeEnv env, std::string_view backend, std::optional<prof::Name> tier, bool dflash_off,
-                     bool no_mtp, std::optional<bool> explicit_speculation) {
+                     bool no_mtp, std::optional<bool> explicit_speculation, bool env_off = false) {
     std::ostringstream log;
     auto lookup = env.lookup();
     const auto binding = mini::bind_mini_turbo_wide_preset(backend, tier, dflash_off,
-        no_mtp || explicit_speculation == std::optional<bool>(false), &log, lookup, env.put());
+        no_mtp || explicit_speculation == std::optional<bool>(false) || env_off, &log, lookup, env.put());
     return {tier, log.str(), env.exported, binding.active()};
 }
 
@@ -118,6 +119,58 @@ int main() {
         check(env.exported.empty(), "the caller's copy is untouched (fixture sanity)");
         check(out.exported.at("STRIX_SPEC_FIXED_DEPTH") == "7" && out.exported.at("STRIX_SERVE_FIXED_DEPTH") == "1",
               "K = 7 at every width");
+    }
+
+    // Plain decode (speculation or drafter off): the plain set replaces the attention format (SP4 gate arm, no W6
+    // attention images) in the command line and the server alike; an explicit switch still wins.
+    {
+        const auto& plain = mini::mini_serve_preset::kTurboWidePlainMembers;
+        FakeEnv env;
+        env.values[sp::kEnv] = "turbo-wide";
+        const auto c = cli_shape(env, "hip", std::nullopt, false, true);
+        const auto d = cli_shape(env, "hip", std::nullopt, true, false);
+        const auto s = server_shape(env, "hip", std::nullopt, false, false, false);
+        const auto e = server_shape(env, "hip", std::nullopt, false, false, std::nullopt, true);
+        check(c.exported == d.exported && c.exported == s.exported && c.receipt == s.receipt && e.exported == s.exported,
+              "plain set: CLI --speculation off = --dflash off = server (flag or environment off)");
+        std::size_t plain_only = 0;
+        for (const auto& member : plain) {
+            bool listed = false;
+            for (const auto& base : members) listed = listed || base.env == member.env;
+            plain_only += listed ? 0U : 1U;
+        }
+        check(c.exported.size() == members.size() + plain_only, "plain set replaces members, adds its own levers");
+        for (const auto& member : plain)
+            check(c.exported.at(std::string(member.env)) == member.value &&
+                      c.receipt.find(" " + std::string(member.env) + "=" + std::string(member.value) + "(preset)") !=
+                          std::string::npos, "plain member bound: " + std::string(member.env));
+        check(c.exported.at("STRIX_INK_LOWBIT_HEAD") == mini::mini_serve_preset::kPresetGateArm &&
+                  c.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "1", "plain decode: SP4 gate arm, K-split router on");
+        const auto spec = cli_shape(env, "hip", std::nullopt, false, false);
+        check(spec.exported.at("STRIX_INK_LOWBIT_HEAD") == mini::mini_serve_preset::kTurboWideLowBitHead &&
+                  spec.exported.at("STRIX_INK_W6_REGISTER_B") == "1" &&
+                  spec.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "1",
+              "speculative rounds keep W6 attention + SP4 head, K-split router on");
+        {
+            FakeEnv fresh = env;
+            auto lookup = fresh.lookup();
+            std::optional<prof::Name> tier;
+            check(mini::bind_mini_serve_preset_options("hip", tier, false, true, nullptr, lookup, fresh.put()).preset_gate,
+                  "plain set: the preset gate arm keeps its band check (preset_gate)");
+        }
+        {
+            FakeEnv fresh = env;
+            auto lookup = fresh.lookup();
+            std::optional<prof::Name> tier;
+            check(!mini::bind_mini_serve_preset_options("hip", tier, false, false, nullptr, lookup, fresh.put()).preset_gate,
+                  "speculative set binds no gate arm");
+        }
+        FakeEnv own = env;
+        own.values["STRIX_INK_LOWBIT_HEAD"] = "sp4t-attn";
+        const auto o = cli_shape(own, "hip", std::nullopt, false, true);
+        check(!o.exported.contains("STRIX_INK_LOWBIT_HEAD") &&
+                  o.receipt.find(" STRIX_INK_LOWBIT_HEAD=sp4t-attn(explicit)") != std::string::npos,
+              "an explicit low-bit arm wins over the plain set");
     }
 
     // Explicit switches win and are not re-exported; explicit --profile turbo is kept.

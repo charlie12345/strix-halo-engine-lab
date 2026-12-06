@@ -13,15 +13,52 @@
 typedef _Float16 hcw_v16h __attribute__((ext_vector_type(16)));
 typedef float hcw_v8f __attribute__((ext_vector_type(8)));
 
-constexpr unsigned kHcwRank = HcwGeometry::rank, kHcwWidth = HcwGeometry::width, kHcwStages = HcwGeometry::stages;
-// Projection: blocks of 256 rows x 64 low outputs, 8 waves of 32 rows x 64 outputs (2 x 4 tiles).
-constexpr unsigned kHcwProjCols = 64U, kHcwProjRows = 256U, kHcwProjColBlocks = kHcwRank / kHcwProjCols;
+// Geometry-independent tile shapes. Projection: blocks of 256 rows x 64 low outputs, 8 waves of 32 rows x 64 outputs
+// (2 x 4 tiles). Output: blocks of 256 rows x 16 features (x 4 streams), 8 waves of 32 rows.
+constexpr unsigned kHcwProjCols = 64U, kHcwProjRows = 256U;
 constexpr unsigned kHcwPitch = HcwGeometry::stage_pitch;  // halves per staged LDS row of 32 K values (80 bytes)
-// Output: blocks of 256 rows x 16 features (x 4 streams), 8 waves of 32 rows.
-constexpr unsigned kHcwOutRows = 256U, kHcwOutFeatures = 16U, kHcwK16 = kHcwRank / 16U;
-constexpr std::uint64_t kHcwDownPackHalves = HcwGeometry::down_pack_halves;
-constexpr std::uint64_t kHcwUpPackHalves = HcwGeometry::up_pack_halves;
+constexpr unsigned kHcwOutRows = 256U, kHcwOutFeatures = 16U;
 constexpr std::uint32_t kHcwLowRows = known_prefill_max_rows;
+// Layout of one compiled WMMA geometry G (HcPromptGeometries): the kernels of this route take G as a template trait
+// and derive every extent from it. Low outputs: rank, projection column blocks of 64 (the first `streams` blocks
+// also form the injection), K16 steps of the up GEMM, FP16 pack sizes.
+template <class G>
+struct HcwShape {
+    static constexpr unsigned hidden = G::hidden, streams = G::streams, rank = G::rank, width = G::width,
+                              stages = G::stages, stream_stages = G::stream_stages, rank_blocks = G::rank_blocks;
+    static constexpr unsigned proj_col_blocks = rank / kHcwProjCols, k16 = rank / 16U;
+    // Up-weight tile of one output block in LDS (halves): K16 steps x 4 streams x 16 features x 16 K values.
+    static constexpr unsigned out_tile = k16 * 4U * kHcwOutFeatures * 16U;
+    static constexpr std::uint64_t down_pack_halves = G::down_pack_halves, up_pack_halves = G::up_pack_halves;
+    // Bytes of one Q8_0 up-weight row (rank codes).
+    static constexpr std::uint64_t up_row_bytes = std::uint64_t{rank_blocks} * 34U;
+    static_assert(streams == 4U, "the WMMA kernels mix four streams (four accumulators, / 4 epilogue)");
+    static_assert(rank % kHcwProjCols == 0U, "the projection covers the rank with whole 64-output column blocks");
+    static_assert(proj_col_blocks >= streams, "the first `streams` column blocks also form the injection");
+    static_assert(G::stage_pitch == kHcwPitch, "staged K32 rows share one LDS pitch");
+    static_assert(stages % 2U == 0U, "the depth-2 projection consumes stages in pairs");
+    static_assert(hidden % 128U == 0U, "the out16 CTA covers 128 features, the WMMA output 16");
+    static_assert(out_tile % (8U * 256U) == 0U && out_tile * 2U <= 65536U, "the up tile loads as whole uint4 rounds and fits LDS");
+};
+// Scratch extents: the maximum over the compiled geometries (the fast-path geometry is the largest).
+struct HcwScratchExtents {
+    std::uint64_t down = 0, up = 0, rank = 0;
+};
+template <class... Gs>
+constexpr HcwScratchExtents hcw_scratch_extents(::strix::core::hc::GeometryList<Gs...>) {
+    HcwScratchExtents e;
+    ((e.down = Gs::down_pack_halves > e.down ? Gs::down_pack_halves : e.down,
+      e.up = Gs::up_pack_halves > e.up ? Gs::up_pack_halves : e.up, e.rank = Gs::rank > e.rank ? Gs::rank : e.rank), ...);
+    return e;
+}
+constexpr std::uint64_t kHcwDownPackHalves = hcw_scratch_extents(HcPromptGeometries{}).down;
+constexpr std::uint64_t kHcwUpPackHalves = hcw_scratch_extents(HcPromptGeometries{}).up;
+constexpr std::uint32_t kHcwMaxRank = static_cast<std::uint32_t>(hcw_scratch_extents(HcPromptGeometries{}).rank);
+static_assert(kHcwDownPackHalves == HcwGeometry::down_pack_halves && kHcwUpPackHalves == HcwGeometry::up_pack_halves &&
+                  kHcwMaxRank == HcwGeometry::rank, "the fast-path geometry sizes the scratch (its layout is unchanged)");
+// Fast-path geometry extents used by the forms compiled for it only (FP16 normalized rows, lane-chain / output v3 /
+// packed-coefficient outputs, recompute tile projection, inverse reuse).
+constexpr unsigned kHcwRank = HcwGeometry::rank, kHcwWidth = HcwGeometry::width, kHcwStages = HcwGeometry::stages;
 // Row pitch (halves) of the FP16 normalized rows: 128 bytes of padding keep the rows of one load instruction off
 // one memory channel (an unpadded 20480-byte pitch made the projection 2.5x slower).
 constexpr std::uint32_t kHcwNorm16Pitch = kHcwWidth + 64U;  // padded feature pitch
@@ -34,15 +71,18 @@ __device__ __forceinline__ float hcw_q8_value(const unsigned char* block, unsign
     return __half2float(__ushort_as_half(bits)) * static_cast<float>(static_cast<signed char>(block[2U + k]));
 }
 
-// Down weights (Q8_0 [320][10240]) -> FP16 [column block 5][stage 320][output 64][32 K values].
-// One thread per (output, Q8 block). Sets *overflow when an effective weight is not finite in FP16.
+// Down weights (Q8_0 [rank][width], 320 x 10240 on the fast-path geometry) -> FP16 [column block rank / 64][stage
+// width / 32][output 64][32 K values]. One thread per (output, Q8 block). Sets *overflow when an effective weight is
+// not finite in FP16.
+template <class G = HcwGeometry>
 __global__ __launch_bounds__(256) void hcw_pack_down_kernel(const unsigned char* __restrict__ down, _Float16* __restrict__ out,
     unsigned* __restrict__ overflow) {
+    using H = HcwShape<G>;
     const unsigned index = blockIdx.x * 256U + threadIdx.x;
-    if (index >= kHcwRank * kHcwStages) return;
-    const unsigned o = index / kHcwStages, j = index % kHcwStages;
-    const auto* block = down + (static_cast<std::uint64_t>(o) * kHcwStages + j) * 34U;
-    auto* dst = out + ((static_cast<std::uint64_t>(o / kHcwProjCols) * kHcwStages + j) * kHcwProjCols + o % kHcwProjCols) * 32U;
+    if (index >= H::rank * H::stages) return;
+    const unsigned o = index / H::stages, j = index % H::stages;
+    const auto* block = down + (static_cast<std::uint64_t>(o) * H::stages + j) * 34U;
+    auto* dst = out + ((static_cast<std::uint64_t>(o / kHcwProjCols) * H::stages + j) * kHcwProjCols + o % kHcwProjCols) * 32U;
     bool bad = false;
 #pragma unroll
     for (unsigned q = 0; q < 4U; ++q) {
@@ -60,18 +100,21 @@ __global__ __launch_bounds__(256) void hcw_pack_down_kernel(const unsigned char*
     if (bad) atomicOr(overflow, 1U);
 }
 
-// Up weights (Q8_0 [4 * 2560][320], row s * 2560 + f) -> FP16 [feature block 160][k16 20][stream 4][feature 16][16 K values].
+// Up weights (Q8_0 [4 * hidden][rank], row s * hidden + f; [4 * 2560][320] on the fast-path geometry) -> FP16
+// [feature block hidden / 16][k16 rank / 16][stream 4][feature 16][16 K values].
+template <class G = HcwGeometry>
 __global__ __launch_bounds__(256) void hcw_pack_up_kernel(const unsigned char* __restrict__ up, _Float16* __restrict__ out,
     unsigned hidden, unsigned* __restrict__ overflow) {
+    using H = HcwShape<G>;
     const unsigned index = blockIdx.x * 256U + threadIdx.x;
-    if (index >= 4U * hidden * (kHcwRank / 32U)) return;
-    const unsigned n = index / (kHcwRank / 32U), j = index % (kHcwRank / 32U), s = n / hidden, f = n % hidden;
+    if (index >= 4U * hidden * H::rank_blocks) return;
+    const unsigned n = index / H::rank_blocks, j = index % H::rank_blocks, s = n / hidden, f = n % hidden;
     const auto* block = up + static_cast<std::uint64_t>(index) * 34U;
     bool bad = false;
 #pragma unroll
     for (unsigned h = 0; h < 2U; ++h) {
         const unsigned k16 = 2U * j + h;
-        auto* dst = out + (((static_cast<std::uint64_t>(f / kHcwOutFeatures) * kHcwK16 + k16) * 4U + s) * kHcwOutFeatures +
+        auto* dst = out + (((static_cast<std::uint64_t>(f / kHcwOutFeatures) * H::k16 + k16) * 4U + s) * kHcwOutFeatures +
             f % kHcwOutFeatures) * 16U;
 #pragma unroll
         for (unsigned q = 0; q < 2U; ++q) {
@@ -99,8 +142,10 @@ __device__ __forceinline__ hcw_v16h hcw_lds_fragment(const _Float16* p) {
 }
 
 // FP16-input form of hcw_projection_kernel (see there).
+template <class G>
 __device__ __forceinline__ void hcw_projection_half(const HyperWideRows& rows, const _Float16* __restrict__ pack,
     const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
+    using H = HcwShape<G>;
     __shared__ __align__(16) _Float16 bs[2][kHcwProjCols * kHcwPitch];
     __shared__ __align__(16) _Float16 as[8][32U * kHcwPitch];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, cb = blockIdx.x, sub = lane % 4U, rq = lane / 4U;
@@ -111,8 +156,8 @@ __device__ __forceinline__ void hcw_projection_half(const HyperWideRows& rows, c
 #pragma unroll
     for (unsigned q = 0; q < 4U; ++q) valid |= (row0 + 8U * q + rq < rows.count ? 1U : 0U) << q;
     const bool injecting = inject && cb < streams;
-    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * kHcwWidth + 8U * sub : nullptr;
-    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * kHcwStages * kHcwProjCols * 32U) + threadIdx.x;
+    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * H::width + 8U * sub : nullptr;
+    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * H::stages * kHcwProjCols * 32U) + threadIdx.x;
     const unsigned bdst = (threadIdx.x / 4U) * kHcwPitch + (threadIdx.x % 4U) * 8U;
     uint4 xa[4];
     uint4 bw;
@@ -132,7 +177,7 @@ __device__ __forceinline__ void hcw_projection_half(const HyperWideRows& rows, c
 #pragma unroll
     for (unsigned q = 0; q < 4U; ++q) injection[q] = 0.0F;
     load(0U);
-    for (unsigned stage = 0; stage < kHcwStages; ++stage) {
+    for (unsigned stage = 0; stage < H::stages; ++stage) {
         const unsigned buffer = stage & 1U;
         *reinterpret_cast<uint4*>(&bs[buffer][bdst]) = bw;
 #pragma unroll
@@ -149,7 +194,7 @@ __device__ __forceinline__ void hcw_projection_half(const HyperWideRows& rows, c
             }
         }
         __syncthreads();
-        if (stage + 1U < kHcwStages) load(stage + 1U);
+        if (stage + 1U < H::stages) load(stage + 1U);
 #pragma unroll
         for (unsigned h = 0; h < 2U; ++h) {
             const hcw_v16h a0 = hcw_lds_fragment(as[wave] + (lane % 16U) * kHcwPitch + 16U * h);
@@ -172,8 +217,8 @@ __device__ __forceinline__ void hcw_projection_half(const HyperWideRows& rows, c
                 const unsigned r = row0 + 16U * t + 2U * e + lane / 16U, col = cb * kHcwProjCols + 16U * c + lane % 16U;
                 if (r >= rows.count) continue;
                 const float scaled = acc[t][c][e] / divisor, low = scaled * sigmoid(scaled);
-                wide_row(rows.normalized, rows.normalized_stride, r)[kHcwWidth + col] = low;
-                low16[static_cast<std::uint64_t>(r) * kHcwRank + col] = static_cast<_Float16>(low);
+                wide_row(rows.normalized, rows.normalized_stride, r)[H::width + col] = low;
+                low16[static_cast<std::uint64_t>(r) * H::rank + col] = static_cast<_Float16>(low);
                 if (rows.low_t) rows.low_t[static_cast<std::uint64_t>(col) * rows.low_t_pitch + r] = low;
             }
     if (!injecting) return;
@@ -259,10 +304,11 @@ __global__ void rows_prepare_hyper_inverse_kernel(HyperTileRows rows, std::uint3
 // Recompute (STRIX_HCW_NORMFREE): the rows are recomputed from the BF16 input streams as the norm computes them,
 // (input * inverse) * weight in FP32, when staged (load q reads the same row's 4 BF16 values, 8 bytes); the FP16
 // operands and the injection chains see the same FP32 values.
-template <bool Half, bool Recompute = false>
+template <bool Half, bool Recompute = false, class G = HcwGeometry>
 __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
     const float* __restrict__ inject, unsigned streams, _Float16* __restrict__ low16) {
-    if constexpr (Half) { hcw_projection_half(rows, pack, inject, streams, low16); return; } else {
+    using H = HcwShape<G>;
+    if constexpr (Half) { hcw_projection_half<G>(rows, pack, inject, streams, low16); return; } else {
     __shared__ __align__(16) _Float16 bs[2][kHcwProjCols * kHcwPitch];
     __shared__ __align__(16) _Float16 as[8][32U * kHcwPitch];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, cb = blockIdx.x, sub = lane % 8U, rq = lane / 8U;
@@ -275,8 +321,8 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
 #pragma unroll
     for (unsigned q = 0; q < 8U; ++q) valid |= (row0 + 4U * q + rq < rows.count ? 1U : 0U) << q;
     const bool injecting = inject && cb < streams;
-    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * kHcwWidth + 4U * sub : nullptr;
-    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * kHcwStages * kHcwProjCols * 32U) + threadIdx.x;
+    const float* w = injecting ? inject + static_cast<std::uint64_t>(cb) * H::width + 4U * sub : nullptr;
+    const auto* bsrc = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(cb) * H::stages * kHcwProjCols * 32U) + threadIdx.x;
     const unsigned bdst = (threadIdx.x / 4U) * kHcwPitch + (threadIdx.x % 4U) * 8U;
     float4 xa[8];
     uint2 xraw[8];
@@ -302,11 +348,11 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
 #pragma unroll
     for (unsigned q = 0; q < 8U; ++q) injection[q] = 0.0F;
     load(0U);
-    for (unsigned stage = 0; stage < kHcwStages; ++stage) {
+    for (unsigned stage = 0; stage < H::stages; ++stage) {
         const unsigned buffer = stage & 1U;
         *reinterpret_cast<uint4*>(&bs[buffer][bdst]) = bw;
         if constexpr (Recompute) {
-            constexpr unsigned kStreamStages = kHcwStages / 4U;
+            constexpr unsigned kStreamStages = H::stages / 4U;
             if (stage % kStreamStages == 0U)
 #pragma unroll
                 for (unsigned q = 0; q < 8U; ++q)
@@ -341,7 +387,7 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
             }
         }
         __syncthreads();
-        if (stage + 1U < kHcwStages) load(stage + 1U);
+        if (stage + 1U < H::stages) load(stage + 1U);
 #pragma unroll
         for (unsigned h = 0; h < 2U; ++h) {
             const hcw_v16h a0 = hcw_lds_fragment(as[wave] + (lane % 16U) * kHcwPitch + 16U * h);
@@ -364,8 +410,8 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
                 const unsigned r = row0 + 16U * t + 2U * e + lane / 16U, col = cb * kHcwProjCols + 16U * c + lane % 16U;
                 if (r >= rows.count) continue;
                 const float scaled = acc[t][c][e] / divisor, low = scaled * sigmoid(scaled);
-                wide_row(rows.normalized, rows.normalized_stride, r)[kHcwWidth + col] = low;
-                low16[static_cast<std::uint64_t>(r) * kHcwRank + col] = static_cast<_Float16>(low);
+                wide_row(rows.normalized, rows.normalized_stride, r)[H::width + col] = low;
+                low16[static_cast<std::uint64_t>(r) * H::rank + col] = static_cast<_Float16>(low);
                 // Transposed FP32 copy for the lane-chain output kernel (wide2_hyper_output_kernel).
                 if (rows.low_t) rows.low_t[static_cast<std::uint64_t>(col) * rows.low_t_pitch + r] = low;
             }
@@ -387,10 +433,11 @@ __global__ __launch_bounds__(256) void hcw_projection_kernel(HyperWideRows rows,
 // streams' tiles, reading its FP16 low fragments from global, then mixes the streams in the lane
 // (gate -> sigmoid -> normalized * gate in stream order, / streams) as the lane-chain kernels. The
 // epilogue's normalized values are loaded before the GEMM so their DRAM latency overlaps it.
-template <typename Storage>
+template <typename Storage, class G = HcwGeometry>
 __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, const _Float16* __restrict__ pack,
     const _Float16* __restrict__ low16, std::uint32_t hidden) {
-    constexpr unsigned Tile = kHcwK16 * 4U * kHcwOutFeatures * 16U;
+    using H = HcwShape<G>;
+    constexpr unsigned Tile = H::out_tile;
     __shared__ __align__(16) _Float16 bt[Tile];
     const unsigned lane = threadIdx.x % 32U, wave = threadIdx.x / 32U, fb = blockIdx.y;
     const auto* src = reinterpret_cast<const uint4*>(pack + static_cast<std::uint64_t>(fb) * Tile);
@@ -400,8 +447,8 @@ __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, con
     const unsigned row0 = blockIdx.x * kHcwOutRows + wave * 32U;
     const unsigned ar0 = row0 + lane % 16U, ar1 = ar0 + 16U;
     const bool v0 = ar0 < rows.count, v1 = ar1 < rows.count;
-    const auto* l0 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v0 ? ar0 : 0U) * kHcwRank);
-    const auto* l1 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v1 ? ar1 : 0U) * kHcwRank);
+    const auto* l0 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v0 ? ar0 : 0U) * H::rank);
+    const auto* l1 = reinterpret_cast<const uint4*>(low16 + static_cast<std::uint64_t>(v1 ? ar1 : 0U) * H::rank);
     const auto fragment = [](uint4 lo, uint4 hi) {
         hcw_v16h v;
         __builtin_memcpy(&v, &lo, 16U);
@@ -427,9 +474,9 @@ __global__ __launch_bounds__(256) void hcw_output_kernel(HyperWideRows rows, con
             for (unsigned s = 0; s < 4U; ++s) nv[t][e][s] = normalized[static_cast<std::uint64_t>(s) * hidden + feature];
         }
     __syncthreads();
-    for (unsigned k = 0; k < kHcwK16; ++k) {
+    for (unsigned k = 0; k < H::k16; ++k) {
         const hcw_v16h a0 = fragment(p0, p1), a1 = fragment(q0, q1);
-        if (k + 1U < kHcwK16) {
+        if (k + 1U < H::k16) {
             p0 = v0 ? l0[2U * k + 2U] : zero; p1 = v0 ? l0[2U * k + 3U] : zero;
             q0 = v1 ? l1[2U * k + 2U] : zero; q1 = v1 ? l1[2U * k + 3U] : zero;
         }
@@ -478,12 +525,52 @@ struct HcwScratch {
 HcwScratch hcw_scratch(std::uint32_t rows = 8192U, bool setup = false) {
     static HipPrefillPool pool;
     const auto capacity = hc_prefill_pool_owner().rows(rows);
-    const std::uint64_t bytes = (kHcwDownPackHalves + kHcwUpPackHalves + std::uint64_t{capacity} * kHcwRank) * 2U + 256U;
+    const std::uint64_t bytes = (kHcwDownPackHalves + kHcwUpPackHalves + std::uint64_t{capacity} * kHcwMaxRank) * 2U + 256U;
     auto* base = static_cast<_Float16*>(pool.get(bytes, "HC WMMA rows: scratch", setup));
     HcwScratch s;
     s.down = base; s.up = base + kHcwDownPackHalves; s.low16 = s.up + kHcwUpPackHalves;
-    s.overflow = reinterpret_cast<unsigned*>(s.low16 + std::uint64_t{capacity} * kHcwRank);
+    s.overflow = reinterpret_cast<unsigned*>(s.low16 + std::uint64_t{capacity} * kHcwMaxRank);
     if (setup && hipMemset(s.overflow, 0, 256U) != hipSuccess)
         throw std::runtime_error("HC WMMA rows: scratch initialization failed");
     return s;
+}
+
+// Q8_0 injection weights [streams][width] (one row per stream) expanded to the FP32 weights the WMMA projections read:
+// scale * code, exact in FP32 (the effective Q8_0 value). One thread per Q8_0 block of 32 values.
+__global__ __launch_bounds__(256) void hcw_unpack_injection_kernel(const unsigned char* __restrict__ inject,
+    float* __restrict__ out, std::uint32_t blocks) {
+    const unsigned index = blockIdx.x * 256U + threadIdx.x;
+    if (index >= blocks) return;
+    const auto* block = inject + static_cast<std::uint64_t>(index) * 34U;
+    auto* dst = reinterpret_cast<float4*>(out + static_cast<std::uint64_t>(index) * 32U);
+#pragma unroll
+    for (unsigned q = 0; q < 8U; ++q)
+        dst[q] = make_float4(hcw_q8_value(block, 4U * q), hcw_q8_value(block, 4U * q + 1U), hcw_q8_value(block, 4U * q + 2U),
+            hcw_q8_value(block, 4U * q + 3U));
+}
+template <class... Gs>
+constexpr std::uint64_t hcw_injection_floats(::strix::core::hc::GeometryList<Gs...>) {
+    std::uint64_t m = 0;
+    ((m = std::uint64_t{Gs::streams} * Gs::width > m ? std::uint64_t{Gs::streams} * Gs::width : m), ...);
+    return m;
+}
+// FP32 copy of a Q8_0 injection (streams x width floats of the largest WMMA geometry). Launches on one stream are
+// ordered, so a site's copy is consumed by its projection before the next site rewrites it.
+float* hcw_injection_scratch(bool setup = false) {
+    static HipPrefillPool pool;
+    return static_cast<float*>(pool.get(hcw_injection_floats(HcPromptGeometries{}) * sizeof(float),
+        "HC WMMA rows: FP32 injection scratch", setup));
+}
+// The FP32 injection weights of a WMMA call: the tensor itself (FP32), or its per-call FP32 expansion (Q8_0).
+const void* hcw_injection_f32(const void* inject, std::uint32_t type, std::uint64_t streams, std::uint64_t width,
+    hipStream_t stream) {
+    if (!inject || type == 0U) return inject;
+    if (type != 8U || width % 32U || streams * width > hcw_injection_floats(HcPromptGeometries{}))
+        throw std::invalid_argument("HC WMMA rows: injection weights must be FP32 or Q8_0 of a compiled geometry");
+    const auto blocks = static_cast<std::uint32_t>(streams * width / 32U);
+    auto* out = hcw_injection_scratch();
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_unpack_injection_kernel, dim3((blocks + 255U) / 256U), dim3(256U), 0, stream,
+        static_cast<const unsigned char*>(inject), out, blocks);
+    check_hip(hipGetLastError(), "HC WMMA rows: injection expansion launch");
+    return out;
 }

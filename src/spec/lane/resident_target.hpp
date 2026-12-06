@@ -53,6 +53,8 @@ public:
         return target_->tensor_formats_.draft_schedule;
     }
     [[nodiscard]] bool draft_selector_w6_requested() const { return target_->tensor_formats_.w6_draft_head; }
+    // CUDA TURBO W8A8 row band (STRIX_*_TENSOR_W8A8=band): the drafter's 8-bit layer images bind it as well.
+    [[nodiscard]] bool draft_w8a8_band() const { return target_->tensor_formats_.w8a8_band; }
     [[nodiscard]] device::native::Stream stream() const { return target_->stream_.get(); }
     [[nodiscard]] unsigned max_rows() const { return target_->max_rows_; }
     void dense(const float* input, unsigned width, unsigned rows, std::span<const core::Bf16RowProjection> projections,

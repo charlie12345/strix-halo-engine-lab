@@ -8,14 +8,15 @@
 // fixed depth K = 7 for every live width, its W6 projections and W6 shared head, the replayed speculative round and
 // decode step, and the HIP decode / prefill levers of this configuration. HIP gfx1151 only.
 //
-// turbo-wide is also the low-bit image, one format per role: the attention projections are W6 tiled images
-// (STRIX_INK_W6_TILED_ATTENTION, read by STRIX_INK_W6_REGISTER_B), so SP4 (strix.sp4t) takes only the head
+// turbo-wide is also the low-bit image, one format per role. With its drafter, the attention projections are W6 tiled
+// images (STRIX_INK_W6_TILED_ATTENTION, read by STRIX_INK_W6_REGISTER_B), so SP4 (strix.sp4t) takes only the head
 // (STRIX_INK_LOWBIT_HEAD=sp4t; an SP4 attention arm would bind a second format to the attention roles, which
-// profile::resolve_resident_weight_roles refuses at startup), NVFP4 experts on
-// every layer (STRIX_MOE_EXPERTS_NVFP4=optimal21: the checkpoint's MXFP8 layers are transcoded at load by the shared
-// NVFP4 codec, weight/formats/microscaled_encode.hpp); K/V stays with the shared resolver (no preset word, see
-// kTurboWideKv; the wide set keeps nvfp4 under TURBO on HIP). A preset that binds the SP4 gate arm
-// (kPresetGateArm; turbo-wide does not) keeps its measured band (kMiniSp4GateDecodeBand, checked at load by
+// profile::resolve_resident_weight_roles refuses at startup). Plain decode (drafter or speculation off) binds the
+// plain set instead (kTurboWidePlainMembers): SP4 attention projections, output gate and head, no W6 attention.
+// NVFP4 experts on every layer (STRIX_MOE_EXPERTS_NVFP4=optimal21: the checkpoint's MXFP8 layers are transcoded at
+// load by the shared NVFP4 codec, weight/formats/microscaled_encode.hpp); K/V stays with the shared resolver (no
+// preset word, see kTurboWideKv; the wide set keeps nvfp4 under TURBO on HIP). When the plain set binds the SP4 gate
+// arm (kPresetGateArm), the load keeps its measured band (kMiniSp4GateDecodeBand, checked by
 // mini_preset_gate_admission): outside it the instance runs sp4t-attn with a strix-decline line; inside it a missing
 // gate pack refuses the start (no silent fallback).
 #include "strix/profile/serve_preset.hpp"
@@ -39,7 +40,7 @@ namespace mini_serve_preset {
 
 namespace sp = profile::serve_preset;
 
-inline constexpr std::array<sp::Member, 22> kTurboWideMembers{{
+inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     // Drafter: W6 projections, W6 shared head (selector), W6 split-K schedule, one-pass top-k.
     {"draft-w6", "STRIX_DRAFT_W6", "1"},
     {"draft-w6-head", "STRIX_INK_W6_DRAFT_HEAD", "1"},
@@ -69,6 +70,11 @@ inline constexpr std::array<sp::Member, 22> kTurboWideMembers{{
     // "1" (window) on purpose, not the lever's one-row "row" mode: verify windows are multi-row by construction.
     {"decode-wmma-window", "STRIX_HIP_DECODE_WMMA", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
+    // Router: K-split (one CTA per expert, K split over its waves; TURBO, bit-changing). The C1 rounds that went to
+    // plain with it bound (m18 C1: 399 of 438 passes) were priced from a stalled startup verify curve kept in the
+    // cost-table cache, not by the router: the startup calibration now remeasures a contradicting verify curve and
+    // never stores one. Explicit =0 still turns it off.
+    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "1"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
@@ -77,6 +83,26 @@ inline constexpr std::array<sp::Member, 22> kTurboWideMembers{{
     {"sp4-head", "STRIX_INK_LOWBIT_HEAD", "sp4t"},
     // ... and NVFP4 experts on every layer (MXFP8 layers transcoded at load, optimal21 scale search).
     {"experts-nvfp4", "STRIX_MOE_EXPERTS_NVFP4", "optimal21"},
+}};
+// Plain decode (drafter or speculation off): SP4 attention projections, output gate and head (the gate arm,
+// band-checked at load) in place of the W6 attention images. gfx1151 C1 6.4K, same binary: plain 43.4 (W6) -> 46.0
+// tok/s, while the speculative round loses with SP4 attention (94.5 -> 81.1 tok/s), so only the plain set binds it.
+// The SP4 projections refill their weight ring after the stage's WMMAs, and the SP4 output projection carries its round,
+// post convolution, residual add and next readout (+ RMS) as one launch (both bit-equal to the separate schedule).
+// sp3-short: SP3 experts (when STRIX_MOE_EXPERTS_SP3=1 selects them) decode on the short register-WMMA program with
+// their own N128 image; a no-op on NVFP4 experts.
+// residual-split: the one-row residual readouts / transitions on the split schedule (same bits).
+inline constexpr std::array<sp::Member, 8> kTurboWidePlainMembers{{
+    {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
+    {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
+    {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    {"sp4-refill-after", "STRIX_HIP_SP4_REFILL_AFTER", "1"},
+    {"sp4-row-tail", "STRIX_HIP_SP4_ROW_TAIL", "1"},
+    {"sp3-short", "STRIX_HIP_MOE_SP3_SHORT", "1"},
+    // Attention: sliding visits run 16 key splits x 8 KV heads. The E4M3 visit ring (STRIX_HIP_DECODE_FP8_RING) is
+    // one-lane only and stays an explicit switch.
+    {"step-splits", "STRIX_HIP_DECODE_STEP_SPLITS", "16"},
+    {"residual-split", "STRIX_HIP_RESIDUAL_SPLIT", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).
@@ -94,7 +120,7 @@ inline constexpr std::array<std::string_view, 2> kTurboWidePending{{
 
 inline constexpr std::array<sp::Preset, 1> kPresets{{
     {.name = "turbo-wide", .tier = profile::Name::turbo, .backend = "hip", .members = kTurboWideMembers,
-     .pending = kTurboWidePending, .kv = kTurboWideKv},
+     .pending = kTurboWidePending, .kv = kTurboWideKv, .plain = kTurboWidePlainMembers},
 }};
 
 
@@ -158,7 +184,7 @@ inline profile::serve_preset::Binding bind_mini_turbo_wide_preset(std::string_vi
 // Each stage ignores the other's value; both go through mini_serve_preset_requested(), so an unknown value throws once, at the
 // option stage.
 // The option stage's result: which sub-binder owns the value, and whether the SP4 gate arm came from a preset (not
-// from an explicit STRIX_INK_LOWBIT_HEAD; turbo-wide binds the head-only arm, so it is false there): the launcher copies it into MiniWeightOptions::preset_gate, which makes the
+// from an explicit STRIX_INK_LOWBIT_HEAD; turbo-wide binds it on plain decode only): the launcher copies it into MiniWeightOptions::preset_gate, which makes the
 // load check the gate's measured band and require its pack (mini_preset_gate_admission).
 struct MiniServePresetOptions {
     MiniServePreset kind = MiniServePreset::none;

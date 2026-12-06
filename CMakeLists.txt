@@ -6503,8 +6503,16 @@ int main() { return 0; }"
             endforeach()
         endforeach()
 
-        add_test(NAME strix-hip-shared-pre-fixtures COMMAND strix-hip-shared-known-window-rows-tests)
-        set_tests_properties(strix-hip-shared-pre-fixtures PROPERTIES ENVIRONMENT "STRIX_SHARED_PRE_FIXTURES_ONLY=1")
+        # The shared pre byte matrix as subsets with their own TIMEOUT (names / rows / timeouts:
+        # tests/shared_pre_case_select.hpp, checked by strix-shared-pre-case-select-tests); one progress line per case.
+        foreach(subset_timeout short:150 mid:150 wide:150 r8192:300)
+            string(REPLACE ":" ";" subset_pair "${subset_timeout}")
+            list(GET subset_pair 0 subset)
+            list(GET subset_pair 1 timeout)
+            add_test(NAME strix-hip-shared-pre-fixtures-${subset} COMMAND strix-hip-shared-known-window-rows-tests ${subset})
+            set_tests_properties(strix-hip-shared-pre-fixtures-${subset} PROPERTIES
+                ENVIRONMENT "STRIX_SHARED_PRE_FIXTURES_ONLY=1" TIMEOUT ${timeout})
+        endforeach()
 
         add_executable(strix-hip-gdn-retained-window-tests tests/hip_gdn_retained_window_tests.hip)
         set_target_properties(strix-hip-gdn-retained-window-tests PROPERTIES
@@ -7483,6 +7491,20 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qsa-shape-tests)
     add_test(NAME strix-qsa-shape-tests COMMAND strix-qsa-shape-tests)
     set_tests_properties(strix-qsa-shape-tests PROPERTIES LABELS cpu)
+
+    add_executable(strix-qsa-index-mapping-cells-tests tests/qsa_index_mapping_cells_tests.cpp)
+    target_include_directories(strix-qsa-index-mapping-cells-tests PRIVATE include tests)
+    target_compile_features(strix-qsa-index-mapping-cells-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-qsa-index-mapping-cells-tests)
+    add_test(NAME strix-qsa-index-mapping-cells-tests COMMAND strix-qsa-index-mapping-cells-tests)
+    set_tests_properties(strix-qsa-index-mapping-cells-tests PROPERTIES LABELS cpu)
+
+    add_executable(strix-shared-pre-case-select-tests tests/shared_pre_case_select_tests.cpp)
+    target_include_directories(strix-shared-pre-case-select-tests PRIVATE tests)
+    target_compile_features(strix-shared-pre-case-select-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-shared-pre-case-select-tests)
+    add_test(NAME strix-shared-pre-case-select-tests COMMAND strix-shared-pre-case-select-tests)
+    set_tests_properties(strix-shared-pre-case-select-tests PROPERTIES LABELS cpu)
     add_executable(strix-hc-geometry-tests tests/hc_geometry_tests.cpp)
     target_include_directories(strix-hc-geometry-tests PRIVATE include src)
     target_compile_features(strix-hc-geometry-tests PRIVATE cxx_std_20)

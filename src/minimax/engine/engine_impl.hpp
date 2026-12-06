@@ -797,14 +797,14 @@ struct Engine::Impl {
     std::size_t pf_sws_bytes = 0;
     std::uint32_t pf_sws_rows = 0;
     bool pf_inplace = false;                   // STRIX_MM_PFX_INPLACE: o_proj / FFN outputs written straight into the TX slot
-    // STRIX_TP2_EXCHANGE_FMT (shared trait xport/exchange_format.hpp, one resolver mm_defaults prefill_policy): f16 =
-    // FAST only. The producers then write FP32 into device buffers (part / grp_part), the module's pack kernel rounds
+    // STRIX_TP2_EXCHANGE_FMT (resolved by prefill_policy). For packed formats the producers write FP32 into
+    // device buffers (part / grp_part), and the module's pack kernel rounds
     // them to binary16 into the TX slot, and post_exchange widens both ranks' halves (same bits on both ranks).
     strix::xport::ExchangeFormat pf_fmt = strix::xport::ExchangeFormat::f32;
-    bool pf_fmt_half_ready = false;   // resolved f16 at load: the per-member device partials exist (--ab x16fmt needs it)
+    bool pf_packed_ready = false;   // the per-member FP32 device partials exist (--ab x16fmt needs them)
     std::uint64_t pf_pack_overflow0 = 0;  // module overflow count at the prefill start
     strix::minimax::pfx::Stats pf_stats0{};  // module counters at the prefill start (exchange receipt)
-    bool pf_half() const { return pf_active && pf_fmt != strix::xport::ExchangeFormat::f32; }
+    bool pf_packed() const { return pf_active && pf_fmt != strix::xport::ExchangeFormat::f32; }
     void check_prefill_pack(bool packed);
     bool pf_async_start = true, pf_late_src_fence = true;
     std::size_t pf_async_min_rows = 2048;
@@ -1067,7 +1067,7 @@ struct Engine::Impl {
     // (STRIX_MM_STAGING=fused, host-path routes only: no device-to-host copy; the post-exchange kernel then reads the
     // peer's partial in the pinned receive buffer), else the device buffer `part`.
     float* send_buffer(std::size_t n) {
-        if (pf_half()) return part;  // f16 exchange: the pack kernel reads the FP32 partial from device memory
+        if (pf_packed()) return part;  // the pack kernel reads the FP32 partial from device memory
         if (pf_active && (pf_inplace || (pf_tx_uncached && n > kMaxStepRows))) return static_cast<float*>(pf->tx());  // direct prefill TX
         if (xb_inplace_now()) {  // STRIX_MM_XB_INPLACE: the decode producer writes the module's next TX slot
             xb_tx = static_cast<float*>(xf->tx());
@@ -1117,7 +1117,7 @@ struct Engine::Impl {
     // Consumer slab bytes of an n-row FP32 prefill message (STRIX_MM_PFX_SLABS); 0 = whole message (always for the f16
     // exchange form, whose rows are not kHidden floats wide).
     std::size_t pf_slab_bytes(std::size_t n) const {
-        return pf_active && !pf_half() ? strix::xport::row_slab_bytes(n, pf_slabs, kHidden * sizeof(float)) : 0;
+        return pf_active && !pf_packed() ? strix::xport::row_slab_bytes(n, pf_slabs, kHidden * sizeof(float)) : 0;
     }
 
     void post_view(std::size_t n, const strix::minimax::pfx::Exchanger::View& x, const float* norm_w, const float* router_w,

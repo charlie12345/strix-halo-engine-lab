@@ -254,12 +254,24 @@ PrefillPolicy prefill_policy(const Lookup& env) {
     // FAST member; the exact baseline (STRIX_MM_BASELINE=1) refuses it (fail closed) and no profile selects it.
     const char* const format_env = env(strix::xport::kExchangeFormatEnv);
     const auto requested_format = strix::xport::parse_exchange_format(format_env);
-    const std::string_view policy_name = requested_format == strix::xport::ExchangeFormat::bf16
-        ? "tp2-xchg-bf16-rne-v1" : "tp2-xchg-f16-v0";
+    const bool block_format = xport::exchange_block_bits(requested_format) != 0;
+    const std::string policy_name = block_format
+        ? std::string("tp2-xchg-") + xport::exchange_format_name(requested_format) + "-maxabs-v1"
+        : requested_format == xport::ExchangeFormat::bf16 ? "tp2-xchg-bf16-rne-v1" : "tp2-xchg-f16-v0";
     const bool allow_packed = !baseline(env) &&
         (requested_format != strix::xport::ExchangeFormat::bf16 || profile_column_selects_bundle(env));
+    const auto tier = block_format ? resolve_startup_profile(env, env, true).profile : profile::Name::standard;
+    const bool block_baseline = block_format && strix::envcfg::parse_flag(env("STRIX_BASELINE"), false, strix::EnvFlagMatch::exact);
     const auto xf = strix::xport::resolve_exchange_format(format_env, allow_packed,
-                                                          std::string(policy_name) + ", not under STRIX_MM_BASELINE=1");
+        policy_name + ", not under STRIX_MM_BASELINE=1", kBlockPrefillFormats, tier, baseline(env) || block_baseline);
+    if (block_format) {
+        const char* interleave = env("STRIX_MM_PF_INTERLEAVE");
+        if (interleave != nullptr && std::string_view(interleave) == "comm")
+            throw std::invalid_argument("block-scaled TP2 exchange requires the PFX route instead of STRIX_MM_PF_INTERLEAVE=comm");
+        const char* pfx = env("STRIX_MM_PFX");
+        if (pfx != nullptr && std::string_view(pfx) != "on")
+            throw std::invalid_argument("block-scaled TP2 exchange requires STRIX_MM_PFX=on");
+    }
     p.exchange_fmt = xf.format;
     p.exchange_fmt_reason = xf.reason;
     if (xf.format != strix::xport::ExchangeFormat::f32) {

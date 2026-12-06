@@ -175,6 +175,9 @@ public:
   void touch(const std::string&);
   void erase(const std::string&);
   bool put(const std::string&, Bytes, PrefixStateCache::Reservation* = nullptr);
+  // Keep the caller's payload-plus-index charge for replayed retention
+  // policies. The ledger also records the actual encoded allocation.
+  bool put_charged_encoded(const std::string&, Bytes, std::uint64_t charge);
   // Adopt a structured snapshot with its family-declared charge. The report
   // lists scoped capacity victims in eviction order, excluding replacement.
   bool put_owned(const std::string&, std::shared_ptr<const void>, std::uint64_t charge,

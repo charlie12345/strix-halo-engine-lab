@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/serve/conversation_keep.hpp"
+#include "strix/session/prefix_cache.hpp"
 
 #include <utility>
 
@@ -21,14 +22,14 @@ public:
     }
     const KeepEntry* get(std::uint64_t id) const { return keep_.get(id); }
     const std::vector<std::uint8_t>* state(std::uint64_t id) const {
-        for (const auto& p : payload_) if (p.first == id) return &p.second;
-        return nullptr;
+        return keep_.get(id) ? payload_->find(std::to_string(id)) : nullptr;
     }
     std::uint64_t replacement_id() const { return keep_.replacement_id(); }
     std::uint64_t oldest() const { return keep_.oldest(); }
     bool erase(std::uint64_t id, KeepEvict reason = KeepEvict::lru) {
+        const auto key = std::to_string(id);
         if (!keep_.erase(id, reason)) return false;
-        payload_.remove_if([id](const auto& p) { return p.first == id; });
+        payload_->erase(key);
         return true;
     }
     void touch(std::uint64_t id) { keep_.touch(id); }
@@ -39,8 +40,16 @@ public:
         c.payload_bytes = state.size();
         if (!keep_.can_stage(c.payload_bytes, c.ids.size())) { note_refused(); return false; }
         try {
-            pending_payload_.emplace_back(c.id, std::move(state));
-            if (!keep_.prepare(std::move(c))) { commit(false); return false; }
+            const auto charge = ConversationKeep::charged_bytes(c.payload_bytes, c.ids.size());
+            auto key = std::to_string(c.id);
+            if (!keep_.prepare(std::move(c))) return false;
+            if (!payload_) payload_.emplace(UINT64_MAX, UINT64_MAX);
+            pending_ = std::move(key);
+            if (!payload_->put_charged_encoded(pending_, std::move(state), charge)) {
+                commit(false);
+                note_refused();
+                return false;
+            }
         } catch (...) { commit(false); note_refused(); return false; }
         return true;
     }
@@ -48,8 +57,10 @@ public:
     bool victims(std::vector<std::uint64_t>& out) const { return keep_.victims(out); }
     bool pending_fits() const { return keep_.pending_fits(); }
     void commit(bool accept) noexcept {
-        if (keep_.commit(accept)) payload_.splice(payload_.end(), pending_payload_);
-        pending_payload_.clear(); // destroy the owner, including vector capacity
+        // Staging has already attached the encoded owner. A successful vote
+        // changes its visibility in the index without allocating.
+        if (!keep_.commit(accept) && !pending_.empty()) payload_->erase(pending_);
+        pending_.clear();
     }
     bool can_stage(std::uint64_t bytes, std::size_t tokens) const { return keep_.can_stage(bytes, tokens); }
     std::vector<std::uint64_t> reclaim_plan(std::uint64_t target) const { return keep_.reclaim_plan(target); }
@@ -67,8 +78,8 @@ public:
         return true;
     }
     void set_budget(std::uint64_t b) { keep_.set_budget(b); }
-    void clear() { commit(false); keep_.clear(); payload_.clear(); }
-    std::uint64_t bytes() const { return keep_.bytes(); }
+    void clear() { commit(false); keep_.clear(); payload_.reset(); }
+    std::uint64_t bytes() const { return payload_ ? payload_->bytes() - keep_.pending_bytes() : 0; }
     std::uint64_t pending_bytes() const { return keep_.pending_bytes(); }
     std::uint64_t budget() const { return keep_.budget(); }
     std::size_t size() const { return keep_.size(); }
@@ -76,6 +87,7 @@ public:
     void note_refused() { ++refused_; }
     KeepStats stats() const {
         auto k = keep_.stats();
+        k.bytes = bytes();
         k.refused += refused_;
         return k;
     }
@@ -85,7 +97,10 @@ public:
 private:
     ConversationKeep keep_;
     std::uint64_t refused_ = 0;
-    std::list<std::pair<std::uint64_t, std::vector<std::uint8_t>>> payload_, pending_payload_;
+    // The keep policy governs budget and victim order, including staged
+    // charge and paired replay. This scope owns the bytes and physical receipts.
+    std::optional<session::NamedStateCache> payload_;
+    std::string pending_;
 };
 
 

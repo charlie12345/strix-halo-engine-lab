@@ -713,7 +713,9 @@ bool PrefixStateCache::retain_chain(std::shared_ptr<PrefixCacheCheckpoint> c,
     } catch(...) { unpin(); throw; }
 }
 bool PrefixStateCache::retain_encoded(std::shared_ptr<PrefixCacheCheckpoint> c, std::vector<std::uint8_t> bytes, Reservation* staging) {
-    if (!c || bytes.size() > c->retention.max_bytes || !c->retention.max_entries) return false;
+    if (!c || !c->retention.max_entries) return false;
+    if (!c->charge) c->charge = bytes.size();
+    if (c->charge < bytes.size() || c->charge > c->retention.max_bytes) return false;
     // Hold the exact physical commitment before adopting the staging buffer.
     // The resolver/family still admits codec/capture peaks before producing it.
     auto own_credit = staging ? Reservation{} : reserve(bytes.capacity(), nullptr, {}, true);
@@ -726,10 +728,9 @@ bool PrefixStateCache::retain_encoded(std::shared_ptr<PrefixCacheCheckpoint> c, 
         reinterpret_cast<std::byte*>(const_cast<std::uint8_t*>(encoded->data()))), encoded->capacity()};
     auto pool = std::make_shared<PrefixPayloadPool>(std::move(backing), 1);
     c->fixed = pool->allocate(encoded->size());
-    c->charge = c->fixed.bytes;
     const auto control = sizeof(PrefixCacheCheckpoint) + sizeof(PrefixPayloadPool) + sizeof(Receipt) + 256;
     if (c->name.size() > (UINT64_MAX - control) / 3) return false;
-    c->declared_metadata = control + c->name.size() * 3;
+    c->declared_metadata = std::max<std::uint64_t>(control + c->name.size() * 3, c->charge - c->fixed.bytes);
     c->legacy_index_exemption = true;
     // Use the existing physical Receipt and ledger. Publication registers it;
     // its pool extent remains charged until the final checkpoint/read lease dies.

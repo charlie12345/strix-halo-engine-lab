@@ -292,6 +292,12 @@ bool NamedStateCache::put(const std::string& id, Bytes value, PrefixStateCache::
   c->retention = policy_; c->name = id; c->replacement = id;
   return owner_->retain_encoded(std::move(c), std::move(value), staging);
 }
+bool NamedStateCache::put_charged_encoded(const std::string& id, Bytes value, std::uint64_t charge) {
+  if (charge < value.size() || charge > policy_.max_bytes) return false;
+  auto c = std::make_shared<PrefixCacheCheckpoint>();
+  c->retention = policy_; c->name = id; c->replacement = id; c->charge = charge;
+  return owner_->retain_encoded(std::move(c), std::move(value));
+}
 bool NamedStateCache::put_owned(const std::string& id, std::shared_ptr<const void> value,
     std::uint64_t charge, std::vector<std::string>* victims) {
   if (victims) victims->clear();

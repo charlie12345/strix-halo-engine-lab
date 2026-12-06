@@ -1295,6 +1295,21 @@ public:
     }
     void step_program_screened_pick() { note_screened_pick(); }
 #endif
+    // HIP TOML spec walk runner (tests/exec/spec_decode.hip): the one decode row's embedding, its full softcap head and
+    // greedy pick exactly as append() runs them for a decode row that returns its score row (no screened head). No
+    // production path calls these.
+    void step_program_embed(unsigned token) {
+        embed(std::span<const unsigned>(&token, 1U), embeddings_.span().first(Model::hidden_width), 1U,
+              ResidentAppendKind::decode);
+    }
+    void step_program_head(const float* final_row) {
+        const auto row_scores = logits_.span().subspan(::strix::head::logit_row_offset(0U, kLogitPitch),
+                                                       Model::output_vocabulary);
+        project_head(final_row, row_scores, true);
+        greedy_.enqueue(row_scores, stream_.get(), true);
+    }
+    [[nodiscard]] std::span<float> step_program_scores() noexcept { return logits_.span().first(Model::output_vocabulary); }
+    [[nodiscard]] unsigned step_program_pick() { return checked_token(greedy_, 0U); }
 
     void with_decode_overlap(serve::DecodeOverlap& overlap, const serve::DecodeOverlap::Forward& forward) {
         backend_.programs().with_decode_overlap(overlap, forward);

@@ -38,6 +38,7 @@ ScheduledStageGraph::ScheduledStageGraph(const graph::ModelDecl& declaration)
         }
     }
     stages_.layer = layer_;
+    stages_.visits.clear();  // this projection indexes logical visits as layers itself
 
     for (std::size_t i = 0; i < stages_.formats.size(); ++i) {
         auto rule = stages_.formats[i];

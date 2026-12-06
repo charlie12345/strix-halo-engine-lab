@@ -63,6 +63,7 @@ struct ProgramStage {
     std::string id;
     std::int32_t layer;
     graph::Format format;
+    std::uint32_t pass = 0;  // visit pass of `layer` (looped schedules)
 };
 
 // Opaque binding handle. The stable identity string is independent of this handle.

@@ -237,10 +237,39 @@ void rows() {
     check(p2.macs == 2ULL * (64ULL * 256U * 16U + 4ULL * 8U * 100U), "rows_plan: MACs scale with rows");
     check(p2.stages[1].rule == RowRule::block_causal && p2.stages[0].rule == RowRule::independent, "rows_plan: cross-row rule");
 }
+
+// Looped schedules: instances walk the declared visits with per-visit traits and carry the pass; a stage guarded on
+// a later pass is live; launches never join across visits; an empty visit list is the identity schedule.
+void visits() {
+    constexpr Traits later = 1U << 8;
+    static constexpr StageDecl layer[] = {
+        {.id = "n", .op = Op::norm, .in = {"x"}, .out = "x"},
+        {.id = "restore", .op = Op::copy, .in = {"e"}, .out = "x", .when_all = later},
+    };
+    StageGraph g;
+    g.layer = layer;
+    g.layers = {0U, 0U};
+    check(instances(g, 0).size() == 2U && instances(g, 0)[1].layer == 1 && instances(g, 0)[1].pass == 0U,
+          "visits: identity schedule without a visit list");
+    check(throws([&] { validate(g); }), "visits: a pass-guarded stage is dead without visits");
+    g.visits = {{0U, 0U, 0U}, {1U, 0U, 0U}, {1U, 1U, later}, {1U, 2U, later}};
+    validate(g);
+    const auto in = instances(g, 0);
+    check(in.size() == 6U, "visits: one instance per active stage per visit");
+    check(in[4].decl->id == "n" && in[4].layer == 1 && in[4].pass == 2U && in[5].decl->id == "restore" && in[5].pass == 2U,
+          "visits: per-visit traits and pass");
+    const auto plan = launch_plan(g, 0U, 1U, {.mode = Fusion::today});
+    for (const auto& l : plan.launches)
+        for (const auto i : l.stages)
+            check(plan.instances[i].layer == l.layer && plan.instances[i].pass == l.pass, "visits: a launch stays in one visit");
+    g.visits = {{2U, 0U, 0U}};
+    check(throws([&] { (void)instances(g, 0); }), "visits: a visit past the trunk");
+}
 }  // namespace
 
 int main() {
     contracts();
+    visits();
     rows();
     qwen_dense();
     if (failures != 0) {

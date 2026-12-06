@@ -62,6 +62,7 @@ struct Launch {
     std::vector<std::uint32_t> epilogue = {};  // instance indices applied in the launch store
     std::uint32_t kernels = 1;            // today: kernels the entry call issues (fused: 1)
     std::int32_t layer = -1;
+    std::uint32_t pass = 0;               // visit pass of `layer` (looped schedules)
     std::uint32_t rows = 1;
     ChainId prologue_chain = 0;               // shared by every job, or empty when job chains differ
     std::array<ChainId, 8> job_prologue_chain = {};

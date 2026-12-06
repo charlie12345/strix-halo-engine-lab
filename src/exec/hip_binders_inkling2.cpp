@@ -96,12 +96,7 @@ Inkling2Visit inkling2_visit_of(const LaunchBindingRequest& request) {
     const auto index = request.launch.stages.front().instance;
     if (index >= request.plan.instances.size()) throw std::invalid_argument("inkling2 spec binder: stage out of range");
     const auto& here = request.plan.instances[index];
-    Inkling2Visit v{here.layer, 0U};
-    for (std::uint32_t i = 0; i < index; ++i) {
-        const auto& other = request.plan.instances[i];
-        if (other.decl == here.decl && other.layer == here.layer) ++v.pass;
-    }
-    return v;
+    return Inkling2Visit{here.layer, here.pass};  // the stage graph's visit (graph::instances over the schedule)
 }
 
 std::vector<HipStageBinder> inkling2_stage_binders(const HipBindContext& context, const Inkling2BindState& state) {

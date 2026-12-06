@@ -203,6 +203,12 @@ void inkling(const ModelDecl& decl) {
               any("capture_boundary") == mini::captures_message_boundary(e) &&
               any("capture_pass") == (e.physical_layer + 1 == mini::kCoreLast && e.pass + 1 < mini::kCorePasses),
               "Inkling visit guard");
+        // The stage graph carries the same visit (per-visit traits): every layer stage is active there exactly when
+        // the declaration's visit guard says so.
+        check(g.visits.size() == expected.size() && g.visits.at(e.logical_layer).layer == e.physical_layer &&
+              g.visits.at(e.logical_layer).pass == e.pass, "Inkling stage-graph visit");
+        for (const auto& stage : g.layer)
+            check(active(g, stage, g.visits.at(e.logical_layer).traits, 0U) == any(stage.id), "Inkling per-visit traits");
         check((g.layers.at(e.physical_layer) & (trait::attn_dense | trait::attn_window | trait::ffn_moe)) ==
               (trait::ffn_moe | (full ? trait::attn_dense : trait::attn_window)), "Inkling legacy traits");
     }

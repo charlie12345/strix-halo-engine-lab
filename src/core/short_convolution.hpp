@@ -317,6 +317,13 @@ __global__ void convolve_prefill_store(const ShortConvolution plan, const Args a
     convolve_grid<false, false, RoundOutput, false, Ops>(plan, args, 0U, store);
 }
 
+// Decode window: one thread per channel convolves the window's rows in order and then commits that channel's history
+// (convolve_grid on a grid of one row group, Decode = true). `store` consumes each value as in convolve_prefill_store.
+template <bool RoundOutput, class Ops, class Store>
+__global__ void convolve_window_store(const ShortConvolution plan, const Args args, Store store) {
+    convolve_grid<false, true, RoundOutput, false, Ops>(plan, args, 0U, store);
+}
+
 template <bool RoundOutput, bool RoundInput = false>
 __global__ void commit_prefill(const ShortConvolution plan, const Args args) {
     const std::size_t first_channel = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -485,6 +492,38 @@ inline pointwise::Status launch_prefill_store(const ShortConvolution& plan, cons
     const auto status = pointwise::last_error();
     if (status != success || plan.taps == 1) return status;
     detail::commit_prefill<RoundOutput><<<config.channel_blocks, LaunchPlan::threads, 0, stream>>>(plan, args);
+    return pointwise::last_error();
+}
+
+// Store trait of a taped window: the input row element goes to the tape (the bytes the separate tape copy stores),
+// then `store` consumes the convolved value. A null tape stores nothing extra.
+template <class Store>
+struct TapedStore {
+    Store store;
+    const float* input;
+    float* tape;
+    __device__ __forceinline__ void operator()(float* output, std::size_t index, float value) const {
+        if (tape) tape[index] = input[index];
+        store(output, index, value);
+    }
+};
+
+// Decode window of one sequence (2 or more rows, no dynamic taps): the multi-row decode of launch_with_store
+// (convolve + commit_prefill) as ONE launch. A thread owns its channel for every row, so each row reads the window's
+// earlier input rows and the uncommitted history exactly as the row-owned blocks do, and the history commit follows in
+// the same thread (commit_channel, the function of commit_prefill). `store` consumes each convolved value in place of
+// the plain store (a residual add of the split chain, same operands and rounding); `tape`, when given, receives the
+// input rows. Output and tape must not alias input or history; the store's own operands may alias output exactly.
+template <bool RoundOutput, class Ops = IncumbentOps, class Store>
+inline pointwise::Status launch_window_store(const ShortConvolution& plan, const Args& args, float* tape, Store store,
+                                             pointwise::Stream stream) {
+    if (args.rows < 2U || plan.dynamic_groups != 0U || !valid(plan, args) || args.input == args.output ||
+        tape == args.input || (tape != nullptr && (tape == args.output || tape == args.history)) ||
+        args.output == args.history)
+        return pointwise::invalid;
+    const auto geometry = launch_plan(plan, args).step_geometry();
+    detail::convolve_window_store<RoundOutput, Ops><<<geometry.grid<dim3>(), geometry.block<dim3>(), 0, stream>>>(
+        plan, args, TapedStore<Store>{store, args.input, tape});
     return pointwise::last_error();
 }
 

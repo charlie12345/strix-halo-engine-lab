@@ -8,6 +8,8 @@
 // 4. resolve_prompt_route on the capability route keeps the decode arithmetic (exact_v5), leaves the A8 items and the
 //    routed-expert union off and applies only the admitted EXACT organization; the qualified route is unchanged.
 // 5. The served shared-expert cohort staging layout follows the contract (Flash Next = former literals, Qwen4 own).
+// 6. STRIX_QWEN_CAPABILITY_PROMPT_F16 / --profile turbo: per-family FP16 admission at the contract geometry, its tier rule
+//    and its numerical identity, end to end on the CLI, server and scorer routes.
 #include "../apps/qwen_prompt_organization.hpp"
 #include "strix/decode_numerical_profile.hpp"
 #include "strix/known_window_geometry.hpp"
@@ -166,6 +168,51 @@ int main() try {
             "STRIX_QWEN_PROMPT_MOE_WMMA: FAST/TURBO with the grouped MoE only, never EXACT/quality");
         expect((strix::kFastPrefillMoeKQuant & strix::kFastPrefillKnown) == 0U,
             "the prompt MoE WMMA component has no --prefill-fast-components spelling");
+        // STRIX_QWEN_CAPABILITY_PROMPT_F16: TURBO default, FAST explicit opt-in, never EXACT/quality; 0 wins everywhere.
+        expect(!qwen_lever::parse_prompt_f16_switch(nullptr).has_value() && !qwen_lever::parse_prompt_f16_switch("").has_value() &&
+            qwen_lever::parse_prompt_f16_switch("1") == true && qwen_lever::parse_prompt_f16_switch("0") == false,
+            "STRIX_QWEN_CAPABILITY_PROMPT_F16: explicit on/off and absent tier default");
+        refused = false;
+        try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
+        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+            !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
+            qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
+            !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
+            "prompt FP16 tier rule");
+        expect((strix::kFastPrefillCapF16 & (strix::kFastPrefillKnown | strix::kFastPrefillMoeKQuant)) == 0U,
+            "the capability FP16 families have no --prefill-fast-components spelling");
+        // Qwen4 geometry: every dense width (2048, 4096, 512) is one the FP16 forms take; HC goes to its launcher.
+        const auto f16 = qwen_lever::prompt_f16_families(q4, p);
+        expect(f16.families == strix::kFastPrefillCapF16, "Qwen4: GDN, QSA, shared and HC families handed over");
+        for (const char* site : {" gdn_in=engaged", " gdn_out=engaged", " qsa_qkv=engaged", " qsa_out=engaged",
+                 " shared_gate_up=engaged", " shared_down=engaged", " hc=launcher-gated"})
+            expect(f16.receipt.find(site) != std::string::npos, std::string("receipt names") + site + ": " + f16.receipt);
+        expect(qwen_lever::prompt_f16_width(64U) && qwen_lever::prompt_f16_width(8192U) && !qwen_lever::prompt_f16_width(0U) &&
+            !qwen_lever::prompt_f16_width(96U) && !qwen_lever::prompt_f16_width(8256U), "FP16 form width rule");
+        auto narrow = p; narrow.qsa_rows = false;
+        const auto nf = qwen_lever::prompt_f16_families(q4, narrow);
+        expect(!(nf.families & strix::kFastPrefillCapQsa) && (nf.families & strix::kFastPrefillCapGdn) &&
+            nf.receipt.find(" qsa_qkv=declined:qsa-rows-not-admitted") != std::string::npos,
+            "a rows family off the route is declined with its reason: " + nf.receipt);
+        auto odd = q4; odd.shared_expert_intermediate_size = 544U;
+        const auto of = qwen_lever::prompt_f16_families(odd, p);
+        expect(!(of.families & strix::kFastPrefillCapShared) && (of.families & strix::kFastPrefillCapGdn) &&
+            of.receipt.find(" shared_down=declined:width-544") != std::string::npos &&
+            of.receipt.find(" shared_gate_up=declined:family-width") != std::string::npos,
+            "a width the FP16 forms refuse declines the whole launcher family: " + of.receipt);
+        // The families ride the unsplit decode profile with their own identity; without them nothing changes.
+        const strix::NumericalProfilePair plain{}, kq{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillMoeKQuant};
+        const strix::NumericalProfilePair cf{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillCapF16}, cg{DecodeNumericalProfile::exact_v5, DecodeNumericalProfile::exact_v5,
+            strix::kFastPrefillCapGdn | strix::kFastPrefillMoeKQuant};
+        expect(strix::numerical_profile_pair_admitted(cf) && strix::numerical_profile_pair_admitted(cg) && !cf.split(),
+            "capability FP16 pairs are admitted on the decode profile");
+        const auto id = [](strix::NumericalProfilePair x) { return strix::numerical_profile_pair_identity(x); };
+        expect(id(plain) == strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5) && id(cf) != id(plain) &&
+            id(cf) != id(kq) && id(cg) != id(kq) && id(cg) != id(cf),
+            "capability FP16 identity distinct per family set, plain and moekquant identities unchanged");
         // Flash Next-shaped beta/alpha (48 heads) inside a Qwen4 file: GDN rows refused with the reason.
         const auto wrong = prompt_manifest(q4, 48U);
         const auto w = qwen_lever::prompt_capability(q4, wrong, full_decode());
@@ -348,6 +395,64 @@ int main() try {
                 const auto declined = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 expect(!declined.admitted && declined.error.starts_with("teacher prompt route not admitted:"),
                     "an unavailable prompt route fails the scorer instead of silently scoring serial");
+            }
+        }
+    }
+
+    // 6. The tier switch end to end (CLI, server, scorer): TURBO engages the FP16 families by default, FAST only on the
+    // explicit switch, EXACT never; the route arithmetic receipt follows.
+    {
+        constexpr std::uint64_t gib = 1ULL << 30U;
+        PrefillMemory memory;
+        memory.total = memory.available = memory.gtt_limit = 120U * gib;
+        memory.gtt_used = 0;
+        memory.estimate = [](const Options&) {
+            PrefillRequirements r;
+            r.workspace = r.metadata = 1U << 20U;
+            return r;
+        };
+        const gguf::FileInfo info;
+        const auto file = prompt_manifest(q4);
+        const PrefillCapabilities caps{true, true, true};
+        constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
+        for (const std::string_view tier : {"exact", "fast", "turbo"}) {
+            for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}}) {
+                Options prompt;
+                prompt.tokens.resize(1024, 1U);
+                prompt.generate_tokens = 1;
+                prompt.context_tokens = 4096;
+                prompt.context_explicit = true;
+                prompt.prompt_capability = true;
+                prompt.capability_prompt_f16_request = request;
+                prompt.product_profile_requested = qwen::profile::parse(tier);
+                prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
+                Options server = prompt;
+                server.tokens.clear();
+                server.http_serve = true;
+                Options score = prompt;
+                score.teacher_forced_score = score.teacher_prompt_route = true;
+                const auto cli = resolve_effective_config({prompt, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
+                const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
+                const bool on = tier != "exact" && request.value_or(tier == "turbo");
+                const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
+                expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
+                expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
+                    served.options.capability_prompt_f16 == cli.options.capability_prompt_f16 &&
+                    scored.options.capability_prompt_f16 == cli.options.capability_prompt_f16,
+                    "FP16 families follow the tier rule on every entry point: " + what);
+                expect(cli.arithmetic_fallback == (on ? "" : "capability-exact-prompt") &&
+                    cli.options.numerical_profile == DecodeNumericalProfile::exact_v5 && !cli.options.prefill_numerical_profile,
+                    "route arithmetic receipt and unsplit decode profile: " + what + " fallback '" + cli.arithmetic_fallback + "'");
+                expect(numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
+                        numerical_profile_pair_identity(numerical_profile_pair(served.options)) &&
+                    (numerical_profile_pair_identity(numerical_profile_pair(cli.options)) ==
+                        strix::numerical_profile_identity(DecodeNumericalProfile::exact_v5)) == !on,
+                    "numerical identity: unchanged when off, own identity when on: " + what);
+                expect(on ? cli.options.capability_prompt_f16_receipt.starts_with("prompt_f16=") &&
+                        cli.organization.prompt_capability_receipt.find("gdn_in=engaged") != std::string::npos :
+                    cli.options.capability_prompt_f16_receipt.find("engaged") == std::string::npos,
+                    "receipt names the engaged families: " + what + " '" + cli.organization.prompt_capability_receipt + "'");
             }
         }
     }

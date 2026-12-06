@@ -1160,6 +1160,10 @@ struct HipKnownPrefixWindow::Impl {
             selected.prefill_f16wmma = false;
         return selected;
     }
+    // A capability prompt route FP16 family (kFastPrefillCap* bit) of this owner: prefill owners only.
+    [[nodiscard]] bool capability_f16(std::uint32_t bit) const noexcept {
+        return prefill.has_value() && (config.capability_prefill_f16 & bit) != 0U;
+    }
     void setup_r2() {
         shared_config.hidden_size = u32(model.hidden_size);
         shared_config.intermediate_size = u32(model.shared_expert_intermediate_size);
@@ -1169,7 +1173,10 @@ struct HipKnownPrefixWindow::Impl {
         shared_config.prefetch_stats = config.shared_expert_prefetch_stats;
         shared_config.dense_a8_projections = config.dense_a8;
         // Fast prefill profile (prefill catalog only): FP16 WMMA dense projections in 32..256-row prompt launches.
-        shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U;
+        // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
+        // prefill owner only (a decode/verify window keeps its decode arithmetic).
+        shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            capability_f16(kFastPrefillCapShared);
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         shared_fallback = shared_config;
         shared_fallback.prefetch_q8 = false; shared_fallback.prefetch_eligible_layers.clear();
@@ -1181,7 +1188,8 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.wave8_q8_output_projection = config.wave8_q8_gdn_output;
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
-        gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U;
+        gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            capability_f16(kFastPrefillCapGdn);
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
         r2_entries[0] = {KnownWindowR2Variant::shared_q8_virtual256_r2_v1, this,
             [](std::span<const ExecutionDispatchContext, 2> rows, void* object) {
@@ -1384,7 +1392,8 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.wave8_q8_output=config.wave8_q8_qsa_output;
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
-        qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U;
+        qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
+            capability_f16(kFastPrefillCapQsa);
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
@@ -1513,7 +1522,10 @@ struct HipKnownPrefixWindow::Impl {
         hyper_config.q8_injection=config.hc_q8_injection; // Q8_0 injection rows: rows_batched_typed_hyper_projection_kernel<.., 8>
         hyper_config.prefetch_hc_projection_next_tile=config.prefetch_hc_projection_next_tile;
         hyper_config.arithmetic_stats=config.arithmetic_stats;
-        hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U;
+        // The capability route's HC bit only hands the fast WMMA forms to the launcher, which admits them by its own
+        // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
+        hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
+            capability_f16(kFastPrefillCapHc);
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1,this,
@@ -2853,6 +2865,7 @@ struct HipKnownPrefixWindow::Impl {
             prefill->logical_rows, member.prefill->output_policy, member.prefill->logical_rows, rows, head) &&
             member.serial.execution_identity == serial.execution_identity && same_model(member.resources, resources) &&
             member.config.fast_prefill_components == config.fast_prefill_components && member.config.dense_a8 == config.dense_a8 &&
+            member.config.capability_prefill_f16 == config.capability_prefill_f16 &&
             config.prefill_projections.empty() && member.config.prefill_projections.empty();
     }
     std::vector<KnownWindowResult> execute_segments(std::span<const PrefillSegment> requests, bool stage_ple) {

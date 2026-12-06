@@ -6,6 +6,7 @@
 // EXACT levers are bitwise the lever-off arithmetic (each has a device test against its off path); the A8 routed set is
 // a separate numerical identity (int8 activations) and is reported apart so that only an explicit FAST request uses it.
 
+#include "strix/decode_numerical_profile.hpp"
 #include "strix/gdn_output_admission.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/known_window_geometry.hpp"
@@ -104,6 +105,21 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
 // K-quant FP16 WMMA envelope. FAST and TURBO tiers only; EXACT and quality keep the grouped exact chain.
 [[nodiscard]] constexpr bool prompt_moe_wmma(bool requested, bool grouped_moe, Tier tier) noexcept {
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
+}
+
+// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 = off; unset/empty = the tier default). Any other value is refused.
+[[nodiscard]] inline std::optional<bool> parse_prompt_f16_switch(const char* value) {
+    if (!value || !*value) return std::nullopt;
+    if (std::string_view(value) == "1") return true;
+    if (std::string_view(value) == "0") return false;
+    throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16 must be 0 or 1");
+}
+// The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding, lossy vs the serial rows: a
+// TURBO-class numerical identity, unqualified). TURBO takes it by default, FAST only on the explicit 1, EXACT and quality
+// never (their explicit 1 is declined in the receipt); an explicit 0 turns it off under every tier.
+[[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier) noexcept {
+    if (tier == Tier::exact || tier == Tier::quality) return false;
+    return requested.value_or(tier == Tier::turbo);
 }
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {
@@ -466,6 +482,40 @@ inline void require(bool ok, const std::string& what) { if (!ok) throw std::inva
         " gdn_rows=" + yn(p.gdn_rows) + " qsa_rows=" + yn(p.qsa_rows) + " shared_rows=" + yn(p.shared_rows) +
         " hyper_rows=" + yn(p.hyper_rows) + " head_rows=" + yn(p.head_rows) + " moe=" + (grouped_moe ? "grouped-exact" : "serial-row-loop") + " missing " +
         (p.first_missing.empty() ? std::string("none") : p.first_missing);
+}
+
+// Per-family admission of the FP16 WMMA prompt arithmetic (prompt_f16 selected) at the contract geometry: a launcher
+// family is engaged only when its rows family is on the prompt route and every one of its dense widths is one the
+// q8_rows FP16 forms take (launch_dense_f16 refuses any other width; q8_rows::dense_a8_width: a positive multiple of
+// 64, at most 8192). The HC family is handed to its launcher, which keeps its own fast-geometry list and split-K wide
+// rows admission (hip_hyper_mix_launcher.hip hc_fast_geometry, wide_hyper_rows) and otherwise runs its generic path.
+struct PromptF16 {
+    std::uint32_t families = 0;  // kFastPrefillCap* bits
+    std::string receipt;         // one "family=engaged|declined:reason" entry per dense site, then HC
+};
+[[nodiscard]] constexpr bool prompt_f16_width(std::uint64_t width) noexcept {
+    return width != 0U && width % 64U == 0U && width <= 8192U;
+}
+[[nodiscard]] inline PromptF16 prompt_f16_families(const ModelContract& model, const PromptCapability& p) {
+    PromptF16 r;
+    const auto g = KnownWindowGeometry::of(model);
+    struct Site { const char* name; std::uint64_t width; };
+    const auto family = [&](std::uint32_t bit, bool rows, const char* rows_name, std::initializer_list<Site> sites) {
+        bool widths = true;
+        for (const auto& s : sites) widths = widths && prompt_f16_width(s.width);
+        if (rows && widths) r.families |= bit;
+        for (const auto& s : sites)
+            r.receipt += std::string(" ") + s.name + "=" + (!rows ? std::string("declined:") + rows_name + "-not-admitted" :
+                !prompt_f16_width(s.width) ? "declined:width-" + std::to_string(s.width) :
+                !widths ? std::string("declined:family-width") : std::string("engaged"));
+    };
+    family(kFastPrefillCapGdn, p.gdn_rows, "gdn-rows", {{"gdn_in", g.hidden}, {"gdn_out", g.gdn_value_width()}});
+    family(kFastPrefillCapQsa, p.qsa_rows, "qsa-rows", {{"qsa_qkv", g.hidden}, {"qsa_out", g.qsa_out_width()}});
+    family(kFastPrefillCapShared, p.shared_rows, "shared-rows",
+        {{"shared_gate_up", g.hidden}, {"shared_down", g.shared_intermediate}});
+    if (p.hyper_rows) r.families |= kFastPrefillCapHc;
+    r.receipt += p.hyper_rows ? " hc=launcher-gated:hc-fast-geometry+split-k" : " hc=declined:hyper-rows-not-admitted";
+    return r;
 }
 
 } // namespace strix::qwen_lever

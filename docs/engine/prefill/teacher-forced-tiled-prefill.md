@@ -38,6 +38,16 @@ The WMMA switch applies only to admitted FAST or TURBO routes. Pass
 window, matching tile and row coverage across arms, an execution witness in
 both FAST arms, and the normal route-file replay evidence.
 
+On the same capability prompt route, `--profile turbo` (or
+`STRIX_QWEN_CAPABILITY_PROMPT_F16=1` under FAST; `=0` turns it off) runs the
+dense projections (GDN in/out, QSA q|k|v/out, shared expert) on the FP16
+WMMA tiled forms for each family whose widths those kernels take, and hands
+HC its fast WMMA forms where the HC launcher admits the geometry. EXACT and
+quality never take it. The `qwen prompt capability` stderr line and the
+`qwen.capability_prompt_f16` route-receipt lever list every family as
+`engaged` or `declined:<reason>`; the arithmetic has its own profile-pair
+identity.
+
 ## Execution
 
 - Every complete T-row block runs with every row's LM head (no block is headless). The head of a block

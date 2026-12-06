@@ -50,6 +50,7 @@ inline PrefillOptions arm_precision(const std::string& label) {
     o.fast_i4 = 0;  // named controls must not inherit the candidate from the process
     o.decoder_replay_override = true;  // every named arm is explicit, including exact/null OFF
     if (label == "exact") return o;
+    if (label == "q8f16") { o.prompt_q8_f16 = true; return o; }
     if (label == "dense") { o.fp16_dense = true; return o; }
     if (label == "attention") { o.bf16_attention = true; return o; }
     // the FAST levers: f16 WMMA attention, relaxed-order MoE, both (the composed DS FAST prefill)
@@ -128,7 +129,7 @@ inline PrefillOptions executed_precision(PrefillOptions o, const PrefillResult& 
 inline std::string arm_profile(const PrefillOptions& o) {
     if (o.fast_i4 != 0 || (!o.decoder_replay_override && o.decoder_replay_rows == 0U)) return "diagnostic";
     const bool fast3 = o.fast_attention && o.fast_attention_flash && o.fast_moe && o.fast_dense;
-    const bool other = o.fp16_dense || o.bf16_attention || o.fp16_fast || o.fp16_keep_a8 || o.fp16_wsplit ||
+    const bool other = o.fp16_dense || o.prompt_q8_f16 || o.bf16_attention || o.fp16_fast || o.fp16_keep_a8 || o.fp16_wsplit ||
                        o.fp16_projections != 31U || o.approx_layer_first != 0U || o.approx_layer_end != 1000U || o.fp16_min_rows != 0U;
     if (other) return "diagnostic";
     if (fast3 && o.null_ulp_layer < 0) return "fast-prefill";

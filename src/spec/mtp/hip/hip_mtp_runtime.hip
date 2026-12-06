@@ -143,7 +143,7 @@ struct HipMtpRuntime::Impl {
     bool active=false,broken=false,cache_only_active=false;
     // STRIX_MTP_DEVICE_HANDOFF: the next reconciliation leaves its teacher cache rows queued (owner->defer_completion).
     bool defer_reconcile=false;
-    std::shared_ptr<const std::uint32_t> device_seed;
+    HipMtpDeviceSeed device_seed;
     // Rows of a submitted, not yet completed prime_hidden_rows_submit (STRIX_PREFILL_PIPE).
     std::size_t primed_rows=0;
     // STRIX_MTP_PRIME_ROWS (default on; "0" restores one row at a time): per-row scratch of the batched prompt priming.
@@ -253,6 +253,7 @@ struct HipMtpRuntime::Impl {
         if(owner->qsa_pool()) owner->qsa_pool()->cancel();
         if(batch_stream) {(void)hipStreamSynchronize(batch_stream);batch_stream=nullptr;}
         broken=true;active=false;cache_only_active=false;checkpoint.first_cache_reusable=false;primed_rows=0;owner->fail();validation.reset();
+        device_seed={};
     }
     // The owner stream waits for every batch step enqueued for this chain (before completion or reuse).
     void batch_leave() {
@@ -474,6 +475,7 @@ struct HipMtpRuntime::Impl {
         ++epoch;active=true;
         try {
             void* stream=owner->stream();
+            if(device_seed.packet) device_seed.feedback->wait_for_packet(stream);
             cs=ChainState{};cs.requested=cs.depth=depth;cs.min_probability=min_probability;cs.keep=keep_drafting;cs.policy=policy;
             cs.hidden=reinterpret_cast<const std::uint16_t*>(owner->view(HipMtpBuffer::hidden0).address);
             copy(owner->view(HipMtpBuffer::wide_current),checkpoint.anchor->view());
@@ -497,9 +499,13 @@ struct HipMtpRuntime::Impl {
             const bool device_draft=cs.device_draft;
             const auto k=cs.k;
             {
-                const auto c=context(next_source+k);
+                auto c=context(next_source+k);
                 if(k) launch_hip_mtp_embedding_device(c,draft->device_token(k-1U),stream);
-                else if(device_seed) launch_hip_mtp_embedding_device(c,device_seed.get(),stream);
+                else if(device_seed.packet) {
+                    c.continuation=device_seed.continuation();
+                    const std::uint32_t* token=nullptr;
+                    launch_hip_mtp_embedding_rows({&c,1U},{&token,1U},{&checkpoint.pending,1U},stream);
+                } else if(device_seed.input) launch_hip_mtp_embedding_device(c,device_seed.input.get(),stream);
                 else launch_hip_mtp_embedding(c,checkpoint.pending,stream);
                 if(!forms.fusion) launch_hip_mtp_input_fusion(fusion(),stream);
                 else launch_hip_mtp_input_fusion_draft(fusion(),stream);
@@ -844,7 +850,7 @@ void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTick
     begin_cycle(token,ticket,{});
 }
 void HipMtpRuntime::begin_cycle(std::uint32_t token,const HipMtpTargetHiddenTicket& ticket,
-    std::shared_ptr<const std::uint32_t> device_seed) {
+    HipMtpDeviceSeed device_seed) {
     auto& p=*impl_;p.validate_ticket(ticket);require(!p.checkpoint.live() && !p.active && ticket.source_position()==p.next_source &&
         ticket.source_position()+1U==ticket.committed_session().next_position &&
         token==ticket.predicted_token(),"MTP cycle requires the actual pending target selection/frontier");
@@ -1313,9 +1319,10 @@ void HipMtpRuntime::draft_batch_launch(std::span<HipMtpRuntime* const> rows,void
             require(p.active && p.batch_stream==static_cast<hipStream_t>(stream) && p.draft && p.forms.all() && !p.sampler &&
                 !p.cs.device_draft && !p.cs.stop && p.cs.k<p.cs.requested && p.cs.k==k,"MTP draft batch row is not an entered open chain at this step");
             contexts.push_back(p.context(p.next_source+k));
+            if(!k) contexts.back().continuation=p.device_seed.continuation();
             fusion.push_back(p.fusion());moe.push_back(p.fast_moe());
             if(k) tokens[r]=p.draft->device_token(k-1U);
-            else if(p.device_seed) tokens[r]=p.device_seed.get();
+            else if(p.device_seed.input) tokens[r]=p.device_seed.input.get();
             else values[r]=p.checkpoint.pending;
             heads[r]=p.draft.get();hidden[r]=p.cs.hidden;
         }

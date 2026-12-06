@@ -5795,7 +5795,7 @@ int main() { return 0; }"
         set_tests_properties(strix-hip-qwen-yarn-rotary-tests PROPERTIES LABELS "gpu" SKIP_RETURN_CODE 77)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_QPERSIST_DIAGNOSTIC=1)
         target_compile_definitions(strix_hip_runtime PRIVATE STRIX_BUILD_MOE_BATCHED_ACTIVATION_DIAGNOSTIC=1)
-        foreach(mtp_fixture input-fusion forward-replay target-checkpoint draft-head fast-draft draft-batch)
+        foreach(mtp_fixture input-fusion forward-replay target-checkpoint draft-head fast-draft draft-batch continuation)
             string(REPLACE "-" "_" mtp_fixture_file "${mtp_fixture}")
             add_executable(strix-hip-mtp-${mtp_fixture}-tests tests/hip_mtp_${mtp_fixture_file}_tests.hip)
             target_link_libraries(strix-hip-mtp-${mtp_fixture}-tests PRIVATE strix_hip_runtime)

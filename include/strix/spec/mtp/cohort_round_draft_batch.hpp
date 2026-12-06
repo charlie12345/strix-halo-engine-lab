@@ -12,7 +12,7 @@
 // the verify windows, the accepted rows and the emitted tokens are unchanged. A member the batch cannot run (sampled
 // drafts, another kernel branch, an owner with other weights) declines and drafts alone, as before.
 //
-// Switches: STRIX_COHORT_DRAFT_BATCH=0 drafts each lane alone (the previous schedule). STRIX_MTP_DRAFT_BATCH set to 0
+// Switches: STRIX_COHORT_DRAFT_BATCH=1 opts in to the served batch. STRIX_MTP_DRAFT_BATCH set to 0
 // or 1 still decides every route's batch, this one included. Host-only header (no HIP), for engines and host tests.
 
 #include "strix/lever.hpp"
@@ -22,10 +22,10 @@
 namespace strix::spec {
 
 inline constexpr lever::Decl cohort_round_draft_batch_lever{
-    "cohort-round-draft-batch", "STRIX_COHORT_DRAFT_BATCH", lever::Exactness::bitwise, true, {}, {},
-    "q4c4 t2 (12-06): Qwen4 C4 served cohort route, four per-lane draft chains on four queues, >= 23 % of the step wall"};
+    "cohort-round-draft-batch", "STRIX_COHORT_DRAFT_BATCH", lever::Exactness::bitwise, false, {}, {},
+    "Qwen4 served cohort batch; integrated device identity and timing pending"};
 
-// The choice for a raw switch value (nullptr or empty: automatic, which is ON).
+// The choice for a raw switch value (nullptr or empty: automatic, which is OFF).
 [[nodiscard]] inline lever::Choice cohort_round_draft_batch_choice(const char* value) {
     return lever::select(cohort_round_draft_batch_lever, lever::Inputs{}, value);
 }

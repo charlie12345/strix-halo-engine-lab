@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/spec/verify/device_window_accept.hpp"
 #include <span>
 #include "strix/compiled_mtp_draft_plan.hpp"
 #include "strix/hip_model_residency.hpp"
@@ -63,6 +64,7 @@ struct MtpNativeContext {
     const MtpNativeTensorViews* tensors=nullptr;
     const HipMtpResources* resources=nullptr;
     std::uint64_t position=0;
+    spec::MtpContinuationRead continuation{};
 };
 // Independent proposal allocations; no SerialSessionContext or target state
 // identity is synthesized. One caller owns progress and keeps metadata stable.

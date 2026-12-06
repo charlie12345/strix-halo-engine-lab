@@ -301,6 +301,20 @@ __global__ void mtp_embedding_rows_kernel(const void* weights, std::uint32_t row
     const auto id = rows.token[r] ? (*rows.token[r] < vocabulary_size ? *rows.token[r] : 0U) : rows.value[r];
     mtp_embedding_row_body<Output,Kind>(weights,row_width,id,rows.output[r]);
 }
+struct MtpEmbeddingContinuationRows {
+    MtpEmbeddingRows base;
+    spec::MtpContinuationRead continuation[8];
+    std::uint64_t position[8];
+};
+template <EmbeddingWeightKind Kind>
+__global__ void mtp_embedding_continuation_rows_kernel(const void* weights, std::uint32_t row_width,
+    std::uint32_t vocabulary_size, MtpEmbeddingContinuationRows rows) {
+    const auto r = blockIdx.y;
+    const auto next = rows.continuation[r];
+    const auto id = spec::mtp_continuation_matches(next,rows.position[r]) ? next.packet->plan.next_input :
+        rows.base.token[r] ? (*rows.base.token[r] < vocabulary_size ? *rows.base.token[r] : 0U) : rows.base.value[r];
+    mtp_embedding_row_body<std::uint16_t,Kind>(weights,row_width,id,rows.base.output[r]);
+}
 template <EmbeddingWeightKind Kind>
 __global__ void mtp_embedding_prime_rows_kernel(const void* weights,std::uint32_t row_width,std::uint32_t,
     HipMtpEmbeddingPrimeRows rows) {
@@ -984,6 +998,8 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
         throw std::invalid_argument("MTP embedding batch is invalid");
     const auto& c0=contexts.front();
     MtpEmbeddingRows rows{};
+    MtpEmbeddingContinuationRows continuation{};
+    bool packet=false;
     for(std::size_t t=0;t<contexts.size();++t) {
         const auto& c=contexts[t];
         preflight_hip_mtp_embedding(c,tokens[t]?0U:values[t]);
@@ -991,10 +1007,21 @@ void launch_hip_mtp_embedding_rows(std::span<const MtpNativeContext> contexts,st
            c.model->vocab_size!=c0.model->vocab_size)
             throw std::invalid_argument("MTP embedding batch members do not share one embedding table");
         rows.token[t]=tokens[t];rows.value[t]=values[t];
+        continuation.continuation[t]=c.continuation;
+        continuation.position[t]=c.position;
+        packet=packet || c.continuation.packet;
         rows.output[t]=reinterpret_cast<std::uint16_t*>(c.resources->view(HipMtpBuffer::embedding).address);
     }
     check_hip(hipGetLastError(),"MTP embedding batch pending HIP error");
+    continuation.base=rows;
     auto launch=[&]<EmbeddingWeightKind Kind>() {
+        if(packet) {
+            hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_embedding_continuation_rows_kernel<Kind>),
+                dim3((static_cast<std::uint32_t>(c0.model->hidden_size)+kThreads-1)/kThreads,static_cast<unsigned>(contexts.size())),
+                dim3(kThreads),0,reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c0.tensors->embedding.runtime->address),
+                static_cast<std::uint32_t>(c0.model->hidden_size),static_cast<std::uint32_t>(c0.model->vocab_size),continuation);
+            return;
+        }
         hipLaunchKernelGGL(HIP_KERNEL_NAME(mtp_embedding_rows_kernel<std::uint16_t,Kind>),
             dim3((static_cast<std::uint32_t>(c0.model->hidden_size)+kThreads-1)/kThreads,static_cast<unsigned>(contexts.size())),
             dim3(kThreads),0,reinterpret_cast<hipStream_t>(stream),reinterpret_cast<const void*>(c0.tensors->embedding.runtime->address),

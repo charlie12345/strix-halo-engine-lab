@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include <strix/weight/family.hpp>
 
 #include "strix/ple_table.hpp"
@@ -2222,6 +2223,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DIRECT_B", direct.effective, direct.reason, std::cerr);
             strix::profile::all_on::engaged("STRIX_MTP_DEVICE_HANDOFF", o.mtp.enabled, "no MTP route", std::cerr);
+            static_cast<void>(hip_mtp_continuation_enabled());
             strix::profile::all_on::engaged("STRIX_MTP_SAMPLED_ACCEPT", o.http_serve || (o.mtp.enabled && o.mtp.sample_temperature > 0.0),
                 o.mtp.enabled ? "greedy decoding has no sampled acceptance" : "no MTP route", std::cerr);
             return true;

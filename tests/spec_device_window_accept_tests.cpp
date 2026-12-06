@@ -1,3 +1,4 @@
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/spec/verify/device_window_accept.hpp"
 
 #include <array>
@@ -54,10 +55,72 @@ void check(std::span<const std::uint32_t> drafts, std::span<const std::uint32_t>
         overrun.commit.pending_slot == bank && overrun.next_position == position, "terminal overrun keeps no rows");
 }
 
+void check_continuation_epochs() {
+    using namespace strix::spec;
+    const auto& lever=strix::hip_mtp_continuation_lever;
+    require(!strix::lever::select(lever,{},nullptr).on &&
+            strix::lever::select(lever,{},"1").on && !strix::lever::select(lever,{},"0").on,
+        "continuation requires explicit opt-in");
+
+    MtpContinuationEpochs epochs(UINT64_MAX - 1U);
+    const auto a=epochs.reserve({false,false});
+    const auto b=epochs.reserve({true,false});
+    require(a.slot==0U && a.epoch==UINT64_MAX && b.slot==1U && b.epoch==1U,"two slots across epoch wrap");
+    require(epochs.reserve({true,true}).epoch==0U,"a third epoch cannot claim a busy slot");
+    const auto c=epochs.reserve({false,true});
+    require(c.slot==0U && c.epoch==2U,"reuse completed slot beside the pending epoch");
+
+    const std::array<std::uint32_t,3> drafts{7U,8U,9U};
+    const std::array<std::array<std::uint32_t,4>,3> targets{
+        std::array{1U,8U,9U,2U},std::array{7U,1U,9U,2U},std::array{7U,8U,9U,2U}};
+    const std::array<std::uint32_t,3> keeps{1U,2U,4U};
+    std::array<MtpContinuationPacket,2> storage{};
+    std::uint64_t position=(1ULL<<32U)+24U;
+    std::uint32_t bank=0U;
+    const std::array reservations{a,b,c};
+    for(std::size_t n=0;n<targets.size();++n) {
+        const auto d=reservations[n];
+        const auto pick=[&](std::size_t row) {
+            return std::pair{row<drafts.size()?drafts[row]:0U,targets[n][row]};
+        };
+        const auto keep=keeps[n];
+        const auto input=targets[n][keep-1U];
+        const auto plan=plan_device_window_accept(position,drafts.size(),4U,5U,false,{2U,bank},pick,{nullptr,0U});
+        const MtpContinuationPacket expected{{position+keep,input,keep-1U,{keep,bank^1U},false},
+            d.epoch,position+keep-1U};
+        if(n==2U) require(mtp_continuation_matches({&storage[a.slot],a.epoch,targets[0][0],storage[a.slot].plan.commit},
+            storage[a.slot].predictor_position),"previous slot is intact until reuse");
+        storage[d.slot]={plan,d.epoch,plan.next_position-1U};
+        require(mtp_continuation_agrees(storage[d.slot],expected,true),"full feedback matches the host oracle");
+        require(mtp_continuation_matches({&storage[d.slot],d.epoch,input,expected.plan.commit},expected.predictor_position),
+            "device draft reads committed token and 64-bit predictor position");
+        require(!mtp_continuation_matches({&storage[d.slot],d.epoch,input,expected.plan.commit},expected.predictor_position+1U),
+            "the wrong frontier cannot seed");
+        require(!can_use_device_window_seed(plan,0U) && !can_use_device_window_seed(plan,keep-1U),
+            "cancelled and truncated keeps cannot publish");
+        auto stale_bank=expected;
+        stale_bank.plan.commit.pending_slot^=1U;
+        require(!mtp_continuation_agrees(storage[d.slot],stale_bank,true),"feedback validates the bank");
+        require(!mtp_continuation_matches({&storage[d.slot],d.epoch,input,stale_bank.plan.commit},
+            expected.predictor_position),"the wrong bank cannot seed");
+        const auto eos=plan_device_window_accept(position,drafts.size(),4U,5U,false,{2U,bank},pick,{&input,1U});
+        require(eos.terminal && !can_use_device_window_seed(eos,keep),"EOS cannot publish");
+        const auto capped=plan_device_window_accept(position,drafts.size(),4U,keep,false,{2U,bank},pick,{nullptr,0U});
+        require(capped.terminal && !can_use_device_window_seed(capped,keep),"terminal budget cannot publish");
+        position+=keep;
+        bank^=1U;
+    }
+    require(!mtp_continuation_matches({&storage[c.slot],a.epoch,storage[c.slot].plan.next_input,storage[c.slot].plan.commit},
+        storage[c.slot].predictor_position),"stale reader after slot reuse cannot seed");
+    require(mtp_continuation_matches({&storage[b.slot],b.epoch,storage[b.slot].plan.next_input,storage[b.slot].plan.commit},
+        storage[b.slot].predictor_position),"other slot survives reuse unchanged");
+}
+
 } // namespace
 
 int main() {
     try {
+        check_continuation_epochs();
         std::mt19937 random(2969U);
         std::array<std::uint32_t,7> drafts{};
         std::array<std::uint32_t,8> target{};

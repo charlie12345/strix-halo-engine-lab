@@ -271,8 +271,9 @@ void ModelPreset::append_options(std::vector<std::string>& args) const {
             args.push_back(value);
         }
     }
-    // The preset's TURBO model file is a default in the same way: an explicit weight request keeps the given model.
-    if (requested == Name::turbo && !model_file.empty() && !has(turbo::kWeightsOption) && !has(turbo::kBitsOption) &&
+    // Enable neighboring preset packs explicitly while the integrated route is qualified.
+    if (requested == Name::turbo && !model_file.empty() &&
+        envcfg::flag(turbo::kPresetModelSwitch, false, EnvFlagMatch::exact) && !has(turbo::kWeightsOption) && !has(turbo::kBitsOption) &&
         !has(turbo::kPackOption) && !has(turbo::kProfilePackOption) && !has(turbo::kProfileModelOption) &&
         !has(turbo::kProfileModelPackOption)) {
         args.emplace_back(turbo::kProfileModelOption);

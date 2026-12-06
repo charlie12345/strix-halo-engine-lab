@@ -99,10 +99,11 @@ public:
         return {workspace_ ? workspace_->span() : std::span<float>{}, 1U};
     }
 
-    [[nodiscard]] cuda_core::PreparedPagedRowSplit paged_launch(bool enabled,
-                                                            cuda_core::PreparedDecodeLanes layout) const {
-        return {enabled && workspace_ ? workspace_->span() : std::span<float>{},
-                layout == cuda_core::PreparedDecodeLanes::packed_queries};
+    // The row split packs the verify rows of one request into one tile whatever the decode lane layout: the packed
+    // tile visits the same key blocks, shards and merge per row, so the bits are the per-row ones
+    // (step_lanes_fixture --row-split-pack) and each K/V tile is read once per request, KV head and shard.
+    [[nodiscard]] cuda_core::PreparedPagedRowSplit paged_launch(bool enabled) const {
+        return {enabled && workspace_ ? workspace_->span() : std::span<float>{}, true};
     }
 
     [[nodiscard]] unsigned multiprocessors() const noexcept { return multiprocessors_; }

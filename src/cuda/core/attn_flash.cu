@@ -2832,7 +2832,7 @@ cudaError_t launch_paged_row_split(const AttentionDims& d, const PreparedBf16Fla
     const unsigned splits = attn::DecodeRowSplit::capacity(shape.window == 0U ? d.max_positions : shape.window);
     const auto launch = [&]<kv::Form Form>() {
         return launch_canonical_row_split(d, shape, images, PagedCanonicalLanes<Form, Block>{block, failure},
-            block.count, row_split.workspace, splits, row_split.pack_queries, stream);
+            block.count, row_split.workspace, splits, row_split.pack_queries && packed_decode_lanes(), stream);
     };
     return attn::kv_grouped_rows::dispatch_row_split_paged(form, launch, cudaErrorNotSupported);
 }

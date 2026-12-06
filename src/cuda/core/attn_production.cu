@@ -1302,7 +1302,7 @@ cudaError_t append_attention_prepared_bf16_lanes(const AttentionDims& d, const P
         if (status != cudaSuccess) return status;
         status = stable_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
                 {.eager = block, .device_position = row_split.position}, row_split.workspace, split_bound,
-                layout == PreparedDecodeLanes::packed_queries, stream)
+                true, stream)
             : lanes_detail::launch_prepared_bf16_lanes_flash(d, shape, images, block, stream, pipe, layout, plan);
         if (status != cudaSuccess) return status;
     }
@@ -1370,7 +1370,7 @@ cudaError_t append_attention_prepared_bf16_step_lanes(const AttentionDims& d, co
         kv_written ? cudaSuccess : resident_tail::launch_step(kv_store_prepared_step_lanes_kernel, grid, threads, 0, stream, d, shape, images, lanes);
     if (status == cudaSuccess) {
         status = planning.row_split ? lanes_detail::launch_prepared_bf16_row_split(d, shape, images,
-                {.step = lanes}, lanes.split.workspace, split_bound, layout == PreparedDecodeLanes::packed_queries, stream,
+                {.step = lanes}, lanes.split.workspace, split_bound, true, stream,
                 planning.gate_logits, planning.gated_output)
             : lanes_detail::launch_prepared_bf16_step_lanes_flash(d, shape, images, lanes, stream, pipe, layout, plan, planning);
     }

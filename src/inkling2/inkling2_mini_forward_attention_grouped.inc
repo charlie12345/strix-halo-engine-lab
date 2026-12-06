@@ -324,7 +324,7 @@
         auto* attended_bf16 = reinterpret_cast<std::uint16_t*>(attended);
         bool direct_bf16 = false;
         bool gate_fused = false;  // the attention producer stored the gated rows (STRIX_CUDA_ATTN_FUSED_GATE)
-        const auto paged_split = step_attention_split_.paged_launch(row_split, cuda_decode_lanes_);
+        const auto paged_split = step_attention_split_.paged_launch(row_split);
         const ResidentCohortLanes* cohort = programs_.active_cohort_lanes() ? &*programs_.active_cohort_lanes() : nullptr;
         if (cohort && device_position) throw std::logic_error("Inkling 2 Mini: lane mode inside a one-row step capture");
         const auto cache_for_prologue = [&](const MiniResidentAttentionGroup& group) {

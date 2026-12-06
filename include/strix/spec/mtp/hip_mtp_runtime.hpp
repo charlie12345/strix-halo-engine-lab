@@ -187,6 +187,9 @@ public:
     [[nodiscard]] std::uint32_t read_greedy_token(const QualifiedMtpDraftPlan&,const MtpDraftCycleInput&,
         const MtpForwardExecutionResult&,std::uint32_t candidate_index) override;
 private:
+    friend class HipMtpGreedyRuntime;
+    void begin_cycle(std::uint32_t actual_pending_token,const HipMtpTargetHiddenTicket&,
+        std::shared_ptr<const std::uint32_t> device_seed);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

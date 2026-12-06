@@ -6821,12 +6821,12 @@ void enqueue_qsa_known_rows(const QsaKnownRows<Rows>& prepared, const HipIndexed
     const auto attend = [&]<bool Int8>() {
         const auto* kv = reinterpret_cast<const std::uint16_t*>(a.kv_state.address);
         // Prefill groups: KV-head-grouped score / output kernels. STRIX_QSA_PREFILL_GROUP=0 keeps the
-        // window kernels; =2|3|4|6|8|12 query heads per score wave (default: all query heads of a KV head,
-        // qsa_head_group) with STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16);
-        // STRIX_QSA_PREFILL_OUT_GROUP=2|3|4|6|8|12 heads per output block (same default). Measured at T = 256
+        // window kernels. Use 2|3|4|6|8|12 query heads per score wave (default 12) or -1 to choose from the shape,
+        // with STRIX_QSA_PREFILL_SLOTS=4|8|16 slots per wave (default 16).
+        // STRIX_QSA_PREFILL_OUT_GROUP takes the same head counts per output block. Measured at T = 256
         // (1032-token prompt).
-        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", -1);
-        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", -1);
+        static const int head_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_GROUP", 12);
+        static const int out_group_requested = strix::envcfg::integer("STRIX_QSA_PREFILL_OUT_GROUP", 12);
         static const unsigned group_slots = [] {
             const char* v = ::strix::levers::raw("STRIX_QSA_PREFILL_SLOTS");
             const int n = v ? std::atoi(v) : 16;

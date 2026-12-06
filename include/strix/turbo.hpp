@@ -47,6 +47,7 @@ inline constexpr std::string_view kProfilePackOption = "--turbo-weights-profile-
 // The model's TURBO model file (preset data, projected by the launcher): a whole model file beside the given one that
 // holds the TURBO pack, and the pack id its admission must return. A default like the profile pack: the launcher never
 // projects it over an explicit weight source, width or pack, and an absent file keeps the given model (with a note).
+inline constexpr char kPresetModelSwitch[] = "STRIX_TURBO_PROFILE_MODEL";
 inline constexpr std::string_view kProfileModelOption = "--turbo-profile-model";
 inline constexpr std::string_view kProfileModelPackOption = "--turbo-profile-model-pack";
 

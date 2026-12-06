@@ -48,10 +48,11 @@ inline bool hip_visit_store_enabled(kv::Form form, unsigned dim) {
 
 // The per-head KV store of the prepared GQA glue (one wave32 per head, prepared_gqa_glue_hip.hpp store_paged_head):
 // the fused visit-store forms, plus E4M3 group-32 rows, which the glue packs with the separate store's own pack
-// (kv_pack::pack_head, the write pass of paged_kv::enqueue): same bytes, one launch fewer per visit.
-inline bool hip_glue_store_enabled(kv::Form form, unsigned dim) {
+// (kv_pack::pack_head, the write pass of paged_kv::enqueue): same bytes, one launch fewer per visit. The E4M3 branch
+// serves only the contiguous visit ring (TURBO STRIX_HIP_DECODE_FP8_RING); a paged E4M3 cache keeps its separate store.
+inline bool hip_glue_store_enabled(kv::Form form, unsigned dim, bool contiguous_ring) {
     return hip_visit_store_enabled(form, dim) ||
-           (form == kv::Form::e4m3_e8m0_g32 && hip_packed_store(dim) && fused_store_enabled());
+           (contiguous_ring && form == kv::Form::e4m3_e8m0_g32 && hip_packed_store(dim) && fused_store_enabled());
 }
 
 template <kv::Form Form>

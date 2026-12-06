@@ -201,6 +201,9 @@
                 packed.count = rows;
                 const auto& kv = lanes.front().state.kv;
                 if (kv.pages) {
+                    if (attn::kv_grouped_rows::is_contiguous_ring(kv.pages, kv.keys))
+                        throw std::invalid_argument("Inkling 2 Mini: the E4M3 visit ring is one-lane only "
+                                                    "(STRIX_HIP_DECODE_FP8_RING=0 for lane replay)");
                     const unsigned window = mini_prepared_gqa_window(visit);
                     unsigned eager_splits = 0U;
                     if (host_attention_positions()) {

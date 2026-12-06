@@ -1248,7 +1248,10 @@ private:
         constexpr auto form = kv::Form::e4m3_e8m0_g32;
         constexpr attn::kv_grouped_rows::Row<form> layout{kKvHeads, kHeadWidth};
         static_assert(layout.bytes() <= std::size_t{kKvWidth} * sizeof(std::uint16_t));
-        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U)
+        // One-lane decode only: the lane replay planes (cohort capture, window lanes) address pages through a per-lane
+        // directory and cannot carry the ring's affine run.
+        if (!hip_attention_wmma_.fp8_rows || cache.form != kv::Form::bf16 || cache.host_keys || cache.slots == 0U ||
+            programs_.cohort_capturing() || programs_.active_window_lanes())
             return;
         const auto pages = attn::kv_grouped_rows::contiguous_ring_pages(cache.keys, cache.values, cache.slots,
                                                                         layout.bytes());

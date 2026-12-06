@@ -123,6 +123,12 @@ inline Pages contiguous_ring_pages(const void* keys, const void* values, unsigne
             {k, static_cast<unsigned>(std::size_t{block_rows} * row_bytes), pages}, block_rows};
 }
 
+// True when `pages` is the contiguous ring of `keys` (contiguous_ring_pages): its `blocks` marker is the K ring itself.
+// A per-lane directory plane (PagedStepLanes) drops the affine run, so such a ring must not be read through lanes.
+inline bool is_contiguous_ring(const Pages& pages, const void* keys) {
+    return keys != nullptr && pages.blocks == reinterpret_cast<const std::uintptr_t*>(keys);
+}
+
 struct Lane {
     Pages pages;
     unsigned position;

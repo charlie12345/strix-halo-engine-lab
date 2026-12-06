@@ -407,11 +407,11 @@ struct Options {
     // STRIX_QWEN_PROMPT_MOE_WMMA=1 (FAST/TURBO tier only, unqualified): the grouped prompt MoE runs on the K-quant FP16
     // WMMA envelope instead of the exact chain (fast component kFastPrefillMoeKQuant). Never on EXACT/quality.
     bool prompt_moe_wmma = false;
-    // STRIX_QWEN_CAPABILITY_PROMPT_F16 (read once by parse_options: absent = the tier default, 1 = on, 0 = off) and its
-    // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
-    // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
+    // STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 or absent = off): explicit FP16 WMMA prompt arithmetic
+    // on admitted descriptor geometries in FAST/TURBO. EXACT and quality decline it.
     std::optional<bool> capability_prompt_f16_request;
     bool capability_prompt_q8_bf16_request = false;
+    bool capability_prompt_hc_inject_norm_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
     bool capability_wave8_lm_head = false;
@@ -4390,6 +4390,8 @@ inline Options parse_options(
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
     options.capability_prompt_q8_bf16_request =
         strix::envcfg::flag("STRIX_PREFILL_Q8_BF16", false, strix::EnvFlagMatch::exact);
+    options.capability_prompt_hc_inject_norm_request =
+        strix::envcfg::flag("STRIX_PREFILL_HC_INJECT_NORM", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4483,7 +4485,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if (requested_wmma)
             result.prompt_capability_receipt += options.prompt_moe_wmma ? " moe_wmma=kquant-f16-fast-unqualified" :
                 tier_admits_wmma ? " moe_wmma=declined-no-grouped-moe" : " moe_wmma=declined-tier";
-        // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
+        // Capability prompt WMMA is opt-in in FAST and TURBO until separately qualified.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
         const bool q8_bf16 = options.capability_prompt_q8_bf16_request &&
@@ -4493,8 +4495,7 @@ inline OptimizationProfileResolution resolve_capability_profile(
         if ((qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16) && options.prompt_rows_admitted) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = f16.families;
-            options.capability_prompt_f16_receipt = std::string("prompt_f16=") +
-                (options.capability_prompt_f16_request || q8_bf16 ? "explicit" : "turbo") + f16.receipt;
+            options.capability_prompt_f16_receipt = "prompt_f16=explicit" + f16.receipt;
         } else if (options.capability_prompt_f16_request == false && tier == qwen_lever::Tier::turbo)
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
         else if (options.capability_prompt_f16_request == true)
@@ -4506,6 +4507,15 @@ inline OptimizationProfileResolution resolve_capability_profile(
         } else if (options.capability_prompt_q8_bf16_request) {
             if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
             options.capability_prompt_f16_receipt += "q8_operand=declined";
+        }
+        if (options.capability_prompt_hc_inject_norm_request) {
+            const bool enabled = (options.capability_prompt_f16 & strix::kFastPrefillCapHc) &&
+                !options.prefill_exact_fp16 &&
+                !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+            if (enabled) options.capability_prompt_f16 |= strix::kFastPrefillCapHcInjectNorm;
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += enabled ? "hc_inject_norm=launcher-gated:hc-inject-norm-v1" :
+                "hc_inject_norm=declined:requires-capability-hc-and-no-master-off";
         }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;

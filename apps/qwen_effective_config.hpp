@@ -826,7 +826,7 @@ inline PromptRoute resolve_prompt_route(Options& candidate, const Environment& r
         // The dense-A8 and FP16 prompt arithmetics are admitted only at the qualified geometry (launcher catalog): the
         // capability route keeps the resolved decode arithmetic (exact_v5), so tiled == untiled bit for bit. The one
         // exception is the TURBO-class FP16 WMMA prompt arithmetic of the families whose kernels admit the contract
-        // geometry (resolve_capability_profile: capability_prompt_f16; TURBO default, FAST explicit opt-in), which
+        // geometry (resolve_capability_profile: capability_prompt_f16; FAST/TURBO explicit opt-in), which
         // rides the same decode profile: its receipt names every family engaged or declined. Any admitted family selects
         // it, HC included (admitted only for a geometry the launcher compiles WMMA forms for; its receipt names the
         // launcher's run-time gate).

@@ -287,7 +287,10 @@ void compare_half(std::uint32_t rows, bool bf16, unsigned flavor, hipStream_t st
 
 // STRIX_QPF2K_HC folded inject (+ combine) + norm against the window kernel (tile by tile), every written byte: streams
 // (in place and separate), normalized rows, combined rows; BF16 inputs with edge values (zeros, denormals, large, ties).
-void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsigned flavor, hipStream_t stream) {
+void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsigned flavor, hipStream_t stream,
+    const strix::HipHyperMixLauncherConfig& geometry = config(true)) {
+    const auto hidden_size = geometry.hidden_size, streams = geometry.hc_count;
+    const auto width = hidden_size * streams;
     std::mt19937 rng(777U + rows + (combine ? 1U : 0U) + (in_place ? 2U : 0U) + flavor * 5U);
     std::normal_distribution<float> normal(0.0F, 1.0F);
     const auto bf16 = [](float v) {
@@ -306,7 +309,8 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
         if (flavor == 2U && i % 640U < 3U) v *= 500.0F;
         return bf16(v);
     };
-    constexpr std::uint64_t hs = (kWidth + 64U) * 2U, ds = (kHidden + 32U) * 2U, gs = 32U, ns = (kWidth + kRank + 64U) * 4U;
+    const std::uint64_t hs = (width + 64U) * 2ULL, ds = (hidden_size + 32U) * 2ULL, gs = 32U,
+        ns = (width + geometry.lowrank + 64U) * 4ULL;
     std::vector<std::uint16_t> hyper(rows * hs / 2U), hidden(rows * ds / 2U), routed(rows * ds / 2U);
     for (std::size_t i = 0; i < hyper.size(); ++i) hyper[i] = value(i);
     for (std::size_t i = 0; i < hidden.size(); ++i) { hidden[i] = value(i + 3U); routed[i] = value(i + 11U); }
@@ -322,7 +326,7 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
             routed[i] = half[(i / 5U) % 2U];
         }
     }
-    std::vector<float> gates(rows * gs / 4U), norm(kWidth);
+    std::vector<float> gates(rows * gs / 4U), norm(width);
     for (auto& g : gates) g = flavor == 4U ? 1.0F : 2.0F / (1.0F + std::exp(-normal(rng)));
     for (auto& w : norm) w = 1.0F + 0.1F * normal(rng);
     if (flavor == 1U) { gates[0] = 0.0F; gates[1] = -0.0F; norm[5] = 0.0F; }
@@ -358,13 +362,13 @@ void compare_inject_norm(std::uint32_t rows, bool combine, bool in_place, unsign
             // The production prefill kernels in launch order: combine, inject, HC norm.
             const void* hidden_in = bd.p;
             if (combine) {
-                strix::testing::enqueue_elementwise_prefill_rows_test(true, bd.p, ds, br.p, ds, nullptr, 0U, v.combined, ds, rows, kHidden, kStreams, stream);
+                strix::testing::enqueue_elementwise_prefill_rows_test(true, bd.p, ds, br.p, ds, nullptr, 0U, v.combined, ds, rows, hidden_size, streams, stream);
                 hidden_in = v.combined;
             }
             strix::testing::enqueue_elementwise_prefill_rows_test(false, bh.p, hs, hidden_in, ds, static_cast<const float*>(bg.p), gs, v.streams, hs, rows,
-                kHidden, kStreams, stream);
+                hidden_size, streams, stream);
         }
-        strix::testing::enqueue_qpf2k_inject_norm_test(config(true), v, reference, stream);
+        strix::testing::enqueue_qpf2k_inject_norm_test(geometry, v, reference, stream);
         check(hipStreamSynchronize(stream), "inject norm");
         auto out = bh.download();
         for (const auto& b : {bs.download(), bd.download(), bc.download(), bn.download()}) out.insert(out.end(), b.begin(), b.end());
@@ -1207,6 +1211,17 @@ int main(int argc, char** argv) try {
     if (std::getenv("STRIX_HC_WIDE_V3_FIXTURES_ONLY")) {
         fixtures_v3(stream);
         if (std::getenv("STRIX_HC_WIDE_BENCH")) bench(stream);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
+    if (std::getenv("STRIX_HC_INJECT_NORM_FIXTURES_ONLY")) {
+        const auto qwen4 = prompt_geometry::config(true);
+        for (const std::uint32_t rows : {16U, 24U, 264U})
+            for (const bool combine : {false, true})
+                for (const bool in_place : {false, true})
+                    for (unsigned flavor = 0; flavor < 5U; ++flavor)
+                        compare_inject_norm(rows, combine, in_place, flavor, stream, qwen4);
+        compare_inject_norm(8192U, true, true, 2U, stream, qwen4);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }

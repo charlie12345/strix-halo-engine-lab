@@ -109,7 +109,7 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     return requested && grouped_moe && (tier == Tier::fast || tier == Tier::turbo);
 }
 
-// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 = off; unset/empty = the tier default). Any other value is refused.
+// STRIX_QWEN_CAPABILITY_PROMPT_F16 (1 = on, 0 or unset/empty = off). Any other value is refused.
 [[nodiscard]] inline std::optional<bool> parse_prompt_f16_switch(const char* value) {
     if (!value || !*value) return std::nullopt;
     if (std::string_view(value) == "1") return true;
@@ -117,11 +117,10 @@ enum class Tier : std::uint8_t { exact, quality, fast, turbo };
     throw std::invalid_argument("STRIX_QWEN_CAPABILITY_PROMPT_F16 must be 0 or 1");
 }
 // The capability prompt route's FP16 WMMA prompt arithmetic (FP16 operand rounding, lossy vs the serial rows: a
-// TURBO-class numerical identity, unqualified). TURBO takes it by default, FAST only on the explicit 1, EXACT and quality
-// never (their explicit 1 is declined in the receipt); an explicit 0 turns it off under every tier.
+// candidate numerical identity). FAST and TURBO take the explicit 1; EXACT and quality decline it.
 [[nodiscard]] constexpr bool prompt_f16(std::optional<bool> requested, Tier tier) noexcept {
     if (tier == Tier::exact || tier == Tier::quality) return false;
-    return requested.value_or(tier == Tier::turbo);
+    return requested.value_or(false);
 }
 
 [[nodiscard]] constexpr Mode tier_mode(Tier tier, bool fast_gate_v2) noexcept {

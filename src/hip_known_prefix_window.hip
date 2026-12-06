@@ -1,3 +1,4 @@
+#include "core/hc_prefill_fold.hpp"
 #include "strix/hip_check.hpp"
 #include "core/row_layout.hpp"
 #include "moe_core/decode_schedule.hpp"
@@ -826,6 +827,26 @@ struct HipKnownPrefixWindow::Impl {
     // streams (bit 1), or a MoE combine, the MLP inject and that HC step (bit 2), run as the folded inject + norm kernel
     // and the HC projection / output at the first step; the later steps are then recorded without a launch.
     std::vector<std::size_t> prefill_folded;
+    std::unique_ptr<void, HipFree> hc_fold_workspace;
+    std::uint64_t hc_fold_workspace_bytes = 0U, hc_fold_declined_bytes = UINT64_MAX;
+
+    float* reserve_hc_fold_workspace(std::uint64_t bytes) {
+        if (hc_fold_workspace_bytes >= bytes) return static_cast<float*>(hc_fold_workspace.get());
+        if (bytes >= hc_fold_declined_bytes) return nullptr;
+        void* memory = nullptr;
+        const auto status = hipMalloc(&memory, bytes);
+        if (status == hipErrorOutOfMemory) {
+            (void)hipGetLastError();
+            hc_fold_declined_bytes = bytes;
+            return nullptr;
+        }
+        hip_check(status, "allocate capability HC fold workspace");
+        std::unique_ptr<void, HipFree> next(memory);
+        if (hc_fold_workspace) hip_check(hipStreamSynchronize(scope.stream), "drain capability HC fold workspace");
+        hc_fold_workspace = std::move(next);
+        hc_fold_workspace_bytes = bytes;
+        return static_cast<float*>(hc_fold_workspace.get());
+    }
     std::vector<std::byte> pp_seam_bytes;
     std::vector<std::uint32_t> pp_seam_tokens;
     std::uint64_t pp_seam_position = 0;
@@ -1060,32 +1081,24 @@ struct HipKnownPrefixWindow::Impl {
     }
 
     bool prefill_fold(std::size_t i, std::span<const ExecutionDispatchContext> rows, const std::function<bool(std::size_t)>& full,
-        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+        const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of, bool capability) {
         if (!prefill_folded.empty() && prefill_folded.front() == i) { prefill_folded.erase(prefill_folded.begin()); return true; }
         if (!prefill_folded.empty()) throw std::logic_error("known prefill folded step was not reached in order");
-        const auto& st = serial.execution.steps;
-        const auto inject_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_inject || st[s].op == SerialOp::mlp_inject) && full(s);
-        };
-        const auto hc_step = [&](std::size_t s) {
-            return s < st.size() && (st[s].op == SerialOp::attn_hyper_mix || st[s].op == SerialOp::mlp_hyper_mix ||
-                st[s].op == SerialOp::final_hyper_mix) && full(s);
-        };
-        if (st[i].op == SerialOp::moe_combine && hyper_mix_prefill_fold_enabled(true) && inject_step(i + 1U) && hc_step(i + 2U)) {
-            const auto inject = contexts_of(i + 1U), hc = contexts_of(i + 2U);
-            if (hyper_mix_known_prefill_rows_launch_folded(rows, inject, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U, i + 2U};
-                return true;
-            }
-        }
-        if (inject_step(i) && hyper_mix_prefill_fold_enabled(false) && hc_step(i + 1U)) {
-            const auto hc = contexts_of(i + 1U);
-            if (hyper_mix_known_prefill_rows_launch_folded({}, rows, hc, hyper_for(hc), elementwise_config)) {
-                prefill_folded = {i + 1U};
-                return true;
-            }
-        }
-        return false;
+        if (!core::hc::prefill_fold_rows(rows.size())) return false;
+        const auto following = core::hc::prefill_fold_steps(serial.execution.steps, i,
+            capability || hyper_mix_prefill_fold_enabled(true), capability || hyper_mix_prefill_fold_enabled(false), full);
+        if (!following) return false;
+        const auto hc = contexts_of(i + following);
+        const auto inject = following == 2U ? contexts_of(i + 1U) : std::vector<ExecutionDispatchContext>{};
+        const auto combine_rows = following == 2U ? rows : std::span<const ExecutionDispatchContext>{};
+        const auto inject_rows = following == 2U ? std::span<const ExecutionDispatchContext>(inject) : rows;
+        std::function<float*(std::uint64_t)> workspace;
+        if (capability) workspace = [this](std::uint64_t bytes) { return reserve_hc_fold_workspace(bytes); };
+        prefill_folded.reserve(following);
+        if (!hyper_mix_known_prefill_rows_launch_folded(combine_rows, inject_rows, hc, hyper_for(hc),
+                elementwise_config, workspace)) return false;
+        for (std::size_t offset = 1U; offset <= following; ++offset) prefill_folded.push_back(i + offset);
+        return true;
     }
     // STRIX_HC_PERSISTENT=1 STRIX_HC_PERSISTENT_INJECT=1: an inject rows step followed by its HC rows step
     // (attn inject -> MLP mix, MLP inject -> next attention mix or the final mix) runs as one persistent HC
@@ -2764,10 +2777,13 @@ struct HipKnownPrefixWindow::Impl {
                         pp_dump_layer_input(pp_step, pp_rows, pp_context);
                     };
             }
-            if(prefill&&(hyper_mix_prefill_fold_enabled(false)||hyper_mix_prefill_fold_enabled(true)))
-                hooks.prefill_before_step=[this](std::size_t i,std::span<const ExecutionDispatchContext> rows,
-                    const std::function<bool(std::size_t)>& full,const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
-                    return prefill_fold(i,rows,full,contexts_of);
+            // Rank-split seams have their own folded-marker protocol. Keep their existing policy.
+            const bool capability_hc_fold = !pp_native_range.enabled && capability_f16(kFastPrefillCapHcInjectNorm);
+            hc_fold_declined_bytes = UINT64_MAX;
+            if (prefill && (capability_hc_fold || hyper_mix_prefill_fold_enabled(false) || hyper_mix_prefill_fold_enabled(true)))
+                hooks.prefill_before_step = [this, capability_hc_fold](std::size_t i, std::span<const ExecutionDispatchContext> rows,
+                    const std::function<bool(std::size_t)>& full, const std::function<std::vector<ExecutionDispatchContext>(std::size_t)>& contexts_of) {
+                    return prefill_fold(i, rows, full, contexts_of, capability_hc_fold);
                 };
             hooks.preflight_memo=&preflight_memo;hooks.recipe_memo=&recipe_memo;hooks.preflight_slots=&preflight_slots;
             hooks.rows_binding_cache=&rows_binding_cache;

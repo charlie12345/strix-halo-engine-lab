@@ -235,7 +235,7 @@ int main() try {
         refused = false;
         try { (void)qwen_lever::parse_prompt_f16_switch("on"); } catch (const std::invalid_argument&) { refused = true; }
         expect(refused, "STRIX_QWEN_CAPABILITY_PROMPT_F16 refuses other values");
-        expect(qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
+        expect(!qwen_lever::prompt_f16(std::nullopt, Tier::turbo) && !qwen_lever::prompt_f16(std::nullopt, Tier::fast) &&
             !qwen_lever::prompt_f16(std::nullopt, Tier::exact) && !qwen_lever::prompt_f16(std::nullopt, Tier::quality) &&
             qwen_lever::prompt_f16(true, Tier::fast) && !qwen_lever::prompt_f16(true, Tier::exact) &&
             !qwen_lever::prompt_f16(true, Tier::quality) && !qwen_lever::prompt_f16(false, Tier::turbo),
@@ -500,8 +500,7 @@ int main() try {
         }
     }
 
-    // 6. The tier switch end to end (CLI, server, scorer): TURBO engages the FP16 families by default, FAST only on the
-    // explicit switch, EXACT never; the route arithmetic receipt follows.
+    // 6. CLI, server and scorer admit FP16 and the HC fold only on their explicit switches in FAST/TURBO.
     {
         constexpr std::uint64_t gib = 1ULL << 30U;
         PrefillMemory memory;
@@ -518,7 +517,7 @@ int main() try {
         constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {
             for (const std::optional<bool> request : {std::optional<bool>{}, std::optional<bool>{true}, std::optional<bool>{false}})
-            for (const bool bf16 : {false, true}) {
+            for (const bool bf16 : {false, true}) for (const bool fold : {false, true}) {
                 Options prompt;
                 prompt.tokens.resize(1024, 1U);
                 prompt.generate_tokens = 1;
@@ -527,6 +526,7 @@ int main() try {
                 prompt.prompt_capability = true;
                 prompt.capability_prompt_f16_request = request;
                 prompt.capability_prompt_q8_bf16_request = bf16;
+                prompt.capability_prompt_hc_inject_norm_request = fold;
                 prompt.product_profile_requested = qwen::profile::parse(tier);
                 prompt.product_profile = resolve_request_product_profile(prompt, prompt.tokens.size());
                 Options server = prompt;
@@ -538,7 +538,8 @@ int main() try {
                 const auto served = resolve_effective_config({server, {}, false}, q4, info, file, "other-content", caps, memory);
                 const auto scored = resolve_effective_config({score, {}, false}, q4, info, file, "other-content", caps, memory);
                 const bool bf16_on = tier != "exact" && bf16 && request.value_or(true);
-                const bool on = tier != "exact" && (request.value_or(tier == "turbo") || bf16_on);
+                const bool on = tier != "exact" && (request.value_or(false) || bf16_on);
+                const bool fold_on = on && fold;
                 const auto what = std::string(tier) + " request " + (request ? (*request ? "1" : "0") : "unset");
                 expect(cli.admitted && cli.options.automatic_prefill, "capability prompt admitted: " + what + " " + cli.reason);
                 expect((cli.options.capability_prompt_f16 & dense) == (on ? dense : 0U) &&
@@ -548,6 +549,26 @@ int main() try {
                 const auto pair = numerical_profile_pair(cli.options);
                 auto f16_pair = pair;
                 f16_pair.fast_components &= ~kFastPrefillCapQ8Bf16;
+                auto no_fold = pair;
+                no_fold.fast_components &= ~kFastPrefillCapHcInjectNorm;
+                auto no_hc = pair;
+                no_hc.fast_components &= ~kFastPrefillCapHc;
+                expect(((pair.fast_components & kFastPrefillCapHcInjectNorm) != 0U) == fold_on &&
+                    (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(no_fold)) == fold_on &&
+                    (!fold_on || !numerical_profile_pair_admitted(no_hc)),
+                    "HC fold requires admitted HC and has its own identity: " + what);
+                if (fold) {
+                    const auto& receipt = cli.options.capability_prompt_f16_receipt;
+                    expect(receipt.find(fold_on ? "hc_inject_norm=launcher-gated" : "hc_inject_norm=declined") != std::string::npos,
+                        "HC fold receipt reports admission or decline: " + what);
+                }
+                if (fold_on) {
+                    auto master = prompt;
+                    master.prefill_exact_fp16 = true;
+                    const auto off = resolve_effective_config({master, {}, false}, q4, info, file, "other-content", caps, memory);
+                    expect((off.options.capability_prompt_f16 & kFastPrefillCapHcInjectNorm) == 0U,
+                        "master off restores the incumbent HC schedule: " + what);
+                }
                 expect(numerical_profile_pair_admitted(pair) &&
                     ((pair.fast_components & kFastPrefillCapQ8Bf16) != 0U) == bf16_on &&
                     (numerical_profile_pair_identity(pair) != numerical_profile_pair_identity(f16_pair)) == bf16_on,

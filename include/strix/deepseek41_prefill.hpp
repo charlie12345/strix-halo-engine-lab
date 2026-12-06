@@ -159,6 +159,16 @@ struct PrefillOptions {
     std::uint32_t group_rows = 64;
 };
 
+// Layer admission of prompt_q8_f16 (the explicit Q8 FP16 prompt projection): the lever is on, the FP16 backend is
+// off (fp16_dense wins), the layer lies in the approximate-layer window [approx_layer_first, approx_layer_end) the
+// other non-exact prefill levers honor, and below exact_dense_from (the decoder layers the bounded replay pins to the
+// exact dense form; ~0 = no pin). Outside it the layer keeps the exact dense route. The view checks follow in dense().
+[[nodiscard]] constexpr bool prompt_q8_f16_at(const PrefillOptions& o, std::uint32_t layer,
+                                              std::uint32_t exact_dense_from = 0xFFFFFFFFU) noexcept {
+    return o.prompt_q8_f16 && !o.fp16_dense && layer >= o.approx_layer_first && layer < o.approx_layer_end &&
+           layer < exact_dense_from;
+}
+
 // One member of a group pass: a fresh sequence from position 0 (no resume, no snapshot points, no splice).
 struct PrefillSegment {
     std::span<const std::uint32_t> tokens;

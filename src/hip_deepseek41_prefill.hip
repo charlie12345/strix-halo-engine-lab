@@ -474,6 +474,9 @@ struct DevicePrefill::Impl {
     bool fast_attn_at(std::uint32_t layer) const {
         return options.fast_attention && layer >= options.approx_layer_first && layer < options.approx_layer_end;
     }
+    // prompt_weight: the Q8 FP16 prompt projection's tensor of a q_a / kv / q_b view, only where prompt_q8_at admits the
+    // layer (else null: the view keeps its dense route)
+    bool prompt_q8_at(std::uint32_t layer) const { return prompt_q8_f16_at(options, layer, exact_dense_from); }
     // true: the view's output A8 (a8_codes) was written
     bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16,
                const ManifestTensor* prompt_weight = nullptr) {
@@ -2839,7 +2842,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 v.out_stride = v.count;
                 v.exact = pin_exact(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv);
                 m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16,
-                        m.options.prompt_q8_f16 ? m.tensors.at(s.weights[0]) : nullptr);
+                        m.prompt_q8_at(layer) ? m.tensors.at(s.weights[0]) : nullptr);
                 break;
             }
             ds41::Q8A8PrefillView v;
@@ -2981,7 +2984,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                             q16_chunk = true;
                         else
                             m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
-                                    m.options.prompt_q8_f16 ? m.tensors.at(p + "attn_q_b.weight") : nullptr);
+                                    m.prompt_q8_at(layer) ? m.tensors.at(p + "attn_q_b.weight") : nullptr);
                     } else {
                         ds41::Q8A8PrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);

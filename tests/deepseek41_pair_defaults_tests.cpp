@@ -1042,6 +1042,44 @@ void test_pending_weights_inspection() {
     }
 }
 
+// prompt_q8_f16 layer admission (deepseek41::prompt_q8_f16_at): the approximate-layer window, the pinned exact
+// decoder layers and the FP16 backend bound it exactly as they bound the FP16 dense form; off admits no layer.
+void test_prompt_q8_layer_window() {
+    using strix::deepseek41::PrefillOptions;
+    using strix::deepseek41::prompt_q8_f16_at;
+    PrefillOptions o;
+    for (std::uint32_t layer : {0U, 20U, 39U})
+        check(!prompt_q8_f16_at(o, layer), "prompt Q8 FP16 off: every layer keeps the exact route");
+    o.prompt_q8_f16 = true;
+    for (std::uint32_t layer : {0U, 20U, 39U})
+        check(prompt_q8_f16_at(o, layer), "prompt Q8 FP16 on, default window: every layer admitted");
+    o.approx_layer_first = 4U;
+    o.approx_layer_end = 12U;
+    check(!prompt_q8_f16_at(o, 3U), "window [4, 12): layer 3 below the window keeps the exact route");
+    check(prompt_q8_f16_at(o, 4U), "window [4, 12): first layer admitted");
+    check(prompt_q8_f16_at(o, 11U), "window [4, 12): last layer admitted");
+    check(!prompt_q8_f16_at(o, 12U), "window [4, 12): end layer keeps the exact route");
+    check(!prompt_q8_f16_at(o, 39U), "window [4, 12): layer above keeps the exact route");
+    check(!prompt_q8_f16_at(o, 8U, 8U) && prompt_q8_f16_at(o, 7U, 8U),
+          "bounded replay pin from layer 8: pinned layers keep the exact route");
+    check(!prompt_q8_f16_at(o, 4U, 0U), "pin from layer 0: no layer admitted");
+    o.approx_layer_first = 5U;
+    o.approx_layer_end = 5U;
+    check(!prompt_q8_f16_at(o, 5U), "empty window: no layer admitted");
+    o.approx_layer_first = 0U;
+    o.approx_layer_end = PrefillOptions{}.approx_layer_end;
+    o.fp16_dense = true;
+    check(!prompt_q8_f16_at(o, 0U), "FP16 backend on: the prompt projection declines");
+    // Sweep: admission is exactly the window membership (fp16_at in src/hip_deepseek41_prefill.hip reads the same fields).
+    PrefillOptions w;
+    w.prompt_q8_f16 = true;
+    w.approx_layer_first = 2U;
+    w.approx_layer_end = 6U;
+    for (std::uint32_t layer = 0U; layer < 10U; ++layer)
+        check(prompt_q8_f16_at(w, layer) == (layer >= w.approx_layer_first && layer < w.approx_layer_end),
+              "prompt Q8 FP16 admission equals the approximate-layer window, layer " + std::to_string(layer));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--print-effective-config") {
         pd::Effective effective(pd::App::serve, argc, argv, {});
@@ -1058,6 +1096,7 @@ int main(int argc, char** argv) {
     test_profile();
     test_d1_request_profile();
     test_common_adapter();
+    test_prompt_q8_layer_window();
     if (failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

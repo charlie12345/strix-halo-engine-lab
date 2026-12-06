@@ -33,19 +33,19 @@ PromptLinearF32 site(const Q8Rows& v) {
 
 bool supports_q8_f16(const Q8Rows& v) {
     namespace tile = q8_rows::tiled;
-    return v.rows >= tile::kBM && v.weights && v.input && v.output &&
-           v.input_stride >= v.width && v.input_stride <= UINT32_MAX / sizeof(float) &&
-           v.output_stride >= v.outputs && v.input_stride % 4U == 0U &&
-           reinterpret_cast<std::uintptr_t>(v.input) % 16U == 0U &&
-           tile::supported(site(v), v.rows, tile::kF32) &&
+    return v.rows >= tile::kBM && view_contract(v) && tile::supported(site(v), v.rows, tile::kF32) &&
            hip::arch::detail::current_device_caps().rdna3_refusal.empty();
 }
 
 bool try_q8_f16(const Q8Rows& v, void* stream) {
     if (!supports_q8_f16(v)) return false;
     namespace tile = q8_rows::tiled;
-    // Inline FP32 input staging does not use a stream scratch image. Use the
-    // compact output tile for wide-K matrices and preserve the original store.
+    // launch(site, rows, stream, any_order = false, mode = kF32, raster_m = 0, form_id = 0):
+    // queued after the previous kernel; FP32 rows converted to FP16 inline (no scratch image);
+    // raster 0 = the mode's default raster; form 0 = project_kernel with 256 x 128 blocks (8 waves
+    // of 64 x 64) instead of the inline-A default form 3 (256 x 256). The explicit form also keeps
+    // the STRIX_QPF2K_DENSE_FORM override off this route. Forms 0 and 3 share the K16 order and
+    // the site's store (hip_dense_f16_tiled.hpp: same bits); form 0 is the pinned identity here.
     tile::launch(site(v), v.rows, static_cast<hipStream_t>(stream), false, tile::kF32, 0U, 0U);
     hip_check(hipGetLastError(), "Q8 FP16 prompt projection");
     return true;

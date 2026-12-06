@@ -61,6 +61,10 @@ struct HipGdnLauncherConfig {
     bool dense_a8_projections = false;
     // fast-prefill-f16wmma-v1: prompt launches of 32..256 rows run q8_rows::launch_dense_f16 (prefill only).
     bool dense_f16_prefill = false;
+    // The capability prompt route's FP16 family of this launcher (kFastPrefillCap* bit; dense_f16_prefill is then set
+    // without dense A8): every prompt launch of 32..256 rows runs launch_dense_f16, whatever the dense A8 row width and
+    // the STRIX_QPF2K_DENSE tiled forms (same bits), so the family is FP16 at every 32-row group of any row count.
+    bool capability_prompt_f16 = false;
     // fast-prefill component dense8: prompt launches of 64..256 rows run q8_rows::launch_dense_g64 (prefill only).
     bool dense_g64_prefill = false;
     // Select either projection independently for a mixed allocation.

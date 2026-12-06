@@ -2918,6 +2918,8 @@ inline cudaError_t launch_tail(const Args& source, const Tail& tail, cudaStream_
 #endif
     args.stream_weights = serve::resident_tail_overlap_enabled();
 #if defined(__HIPCC__)
+    if constexpr (detail::kHipReferenceRows<Format>)
+        args.ordered_gate_sum = detail::hip_ordered_gate_sum_selected();
     if (const auto status = detail::enqueue_gate_up<Format, TopK>(args, stream, rows); status != hipSuccess) return status;
     return detail::enqueue_down_combine<Format, TopK>(args, stream, rows, tail);
 #else

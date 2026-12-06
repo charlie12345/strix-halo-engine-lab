@@ -371,13 +371,15 @@ int code_fixture(bool code, unsigned reps) {
             guarded(output.raw, f.rawdots, c.K * c.H);
         output.raw[0] += 1e5F;
         const bool negative = compare(f, output, limit, clamped, checked, 0U, 1U, nullptr, code) != 0U;
+        const bool declined = !code || (throws([&] { f.enqueue(limit, 8U, form); }) &&
+            throws([&] { f.enqueue(limit, 0U, form, 8U); }));
         double ms[3]{};
         if (reps) stage_times(f, limit, c.T, reps, ms, form);
         std::printf("%s %s %s rows=%u ref_fail=%u guards=%u negative_detected=%u "
-            "rel_l2_f32=%.6g csr_ms=%.4f gate_up_ms=%.4f down_ms=%.4f\n",
-            bad == 0U && guards && negative ? "PASS" : "FAIL", code ? "bf16-code" : "f16-product", c.name,
-            c.T, bad, guards ? 1U : 0U, negative ? 1U : 0U, std::sqrt(drift.e32 / drift.n32), ms[0], ms[1], ms[2]);
-        failures += bad + (guards && negative ? 0U : 1U);
+            "unsupported_declined=%u rel_l2_f32=%.6g csr_ms=%.4f gate_up_ms=%.4f down_ms=%.4f\n",
+            bad == 0U && guards && negative && declined ? "PASS" : "FAIL", code ? "bf16-code" : "f16-product", c.name,
+            c.T, bad, guards ? 1U : 0U, negative ? 1U : 0U, declined ? 1U : 0U, std::sqrt(drift.e32 / drift.n32), ms[0], ms[1], ms[2]);
+        failures += bad + (guards && negative && declined ? 0U : 1U);
     }
     return failures ? 1 : 0;
 }

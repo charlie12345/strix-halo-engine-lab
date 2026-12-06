@@ -1,6 +1,7 @@
 #include "strix/profile/multi_device.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -88,7 +89,8 @@ Name parse_min_tier(const Value& v, const std::string& path) {
 Form form_word(const Value& v, const std::string& path) {
     const auto& s = text(v, path);
     const auto form = parse_form(s);
-    if (!form) refuse(path + " names an unknown form '" + s + "' (single, replica, layers, tensor, speculation, hybrid_ep_tp)");
+    if (!form) refuse(path + " names an unknown form '" + s +
+                      "' (single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode)");
     return *form;
 }
 
@@ -102,7 +104,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
             if (std::ranges::find(forms, form) == forms.end()) refuse("unknown key " + at);
         };
         if (key == "ranks") {
-            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp});
+            allowed({Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
             spec.ranks = static_cast<std::uint32_t>(integer(item, at, 2, 64));
         } else if (key == "objective") {
             allowed({Form::replica});
@@ -148,7 +150,7 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
                 if (list->size() < 2 || sum < 0.999 || sum > 1.001) refuse(at + " fractions must sum to 1");
             } else if (text(item, at) != "auto") refuse(at + " must be \"auto\" or an array of fractions");
         } else if (key == "wire") {
-            allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp});
+            allowed({Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp, Form::prefill_decode});
             spec.wire = one_of(item, at, kWires);
         } else if (key == "draft_placement") {
             allowed({Form::tensor, Form::speculation, Form::hybrid_ep_tp});
@@ -164,6 +166,8 @@ FormSpec parse_form_spec(Form form, const Value& v, const std::string& path) {
     if (spec.expert_schedule == ExpertSchedule::route_balanced &&
         (spec.ranks != 2 || spec.wire != "reference" || !spec.fields.contains("expert_partition")))
         refuse(path + ".expert_schedule needs two ranks, expert_ids and the reference wire");
+    if (form == Form::prefill_decode && (spec.ranks != 2 || spec.wire != "reference"))
+        refuse(path + " requires two ranks and the reference wire");
     if (spec.draft_rank >= spec.ranks) refuse(path + ".draft_rank must name one of the form's ranks");
     if (spec.form == Form::speculation && spec.draft_placement == "none")
         refuse(path + ".draft_placement must be leader or split for the speculation form");
@@ -200,7 +204,8 @@ Regime parse_regime(const std::string& name, const Value& v, const std::string& 
             (key == "enabled" ? r.enabled : r.measured) = *b;
         } else refuse("unknown key " + at);
     }
-    if (r.measured && (r.lever.empty() || r.phase != Phase::decode || r.min_tier != Name::fast ||
+    if (r.measured && r.prefer != std::vector{Form::prefill_decode} &&
+                      (r.lever.empty() || r.phase != Phase::decode || r.min_tier != Name::fast ||
                        r.prefer != std::vector{Form::tensor}))
         refuse(path + " measured placement needs a FAST decode lever preferring tensor");
     if (r.prefer.empty()) refuse(path + ".prefer is required");
@@ -222,6 +227,11 @@ void validate_regime(const Policy& policy, const Regime& r, const std::string& p
         if (!policy.forms.contains(form))
             refuse(path + ".prefer names '" + std::string(form_name(form)) +
                    "', which the model does not declare under multi_device.forms");
+        if (form == Form::prefill_decode &&
+            (r.prefer.size() != 1U || r.phase != Phase::prefill || !r.measured || r.lever.empty() ||
+             r.min_prompt_rows.value_or(0) == 0U || r.min_ready_requests.value_or(0) < 2U ||
+             (!r.wire.empty() && r.wire != "reference")))
+            refuse(path + " needs a measured prefill regime with a prompt minimum and concurrent requests for prefill_decode");
         const bool carries_wire = form != Form::single && form != Form::replica;
         if (!r.wire.empty() && !carries_wire)
             refuse(path + ".wire '" + r.wire + "' cannot apply to '" + std::string(form_name(form)) +
@@ -244,6 +254,18 @@ std::string measured_reference(const Regime& regime, const Query& q) {
         *q.prompt_rows < r->min_prompt_rows || *q.prompt_rows > r->max_prompt_rows ||
         e.decode_tokens < r->min_decode_tokens || e.decode_tokens > r->max_decode_tokens)
         return {};
+    if (regime.prefer.front() == Form::prefill_decode) {
+        if (!r->prefill_decode || !q.prefill_decode) return {};
+        const auto& band = *r->prefill_decode;
+        const auto active = q.prefill_decode->active_decodes;
+        if (band.tier != q.tier || e.context < r->min_context || e.context > r->max_context ||
+            active == 0U || active < band.min_active_decodes || active > band.max_active_decodes ||
+            !std::isfinite(band.ttft_limit_ms) || !(band.p95_ttft_ms > 0 && band.p95_ttft_ms <= band.ttft_limit_ms) ||
+            !(band.p99_itl_ratio > 0 && band.p99_itl_ratio <= 1.0) || !ladder_gain(r->speedup, r->noise))
+            return {};
+        return "prefill-decode@1/" + r->id;
+    }
+    if (r->prefill_decode) return {};
     LadderArms arms;
     arms.execution = "pair-placement/v1";
     // Length prefixes keep the tuple unambiguous. Reject delimiters reserved by LadderArms::over.
@@ -294,6 +316,13 @@ std::string blocked(const Policy& policy, Form form, const Query& q, std::string
     if (q.devices < it->second.ranks)
         return std::string(form_name(form)) + " needs " + std::to_string(it->second.ranks) + " devices, " +
                std::to_string(q.devices) + " available";
+    if (form == Form::prefill_decode) {
+        if (q.phase == Phase::decode || q.devices != 2U || wire != "reference")
+            return "prefill_decode needs a two-device prefill request with the reference wire";
+        if (!q.prefill_decode || !q.prefill_decode->compatible_whole_models ||
+            !q.prefill_decode->producer_available || !q.prefill_decode->decode_slot_reserved)
+            return "prefill_decode needs a bound producer, compatible whole-model state and a reserved decode slot";
+    }
     if (!exact_wire(wire) && tier_rank(q.tier) == 0)
         return std::string(form_name(form)) + " wire '" + std::string(wire) + "' changes bits and the tier is exact";
     return {};
@@ -324,12 +353,14 @@ std::string_view form_name(Form form) noexcept {
     case Form::tensor: return "tensor";
     case Form::speculation: return "speculation";
     case Form::hybrid_ep_tp: return "hybrid_ep_tp";
+    case Form::prefill_decode: return "prefill_decode";
     }
     return "single";
 }
 
 std::optional<Form> parse_form(std::string_view word) noexcept {
-    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp})
+    for (auto f : {Form::single, Form::replica, Form::layers, Form::tensor, Form::speculation, Form::hybrid_ep_tp,
+                   Form::prefill_decode})
         if (form_name(f) == word) return f;
     return std::nullopt;
 }
@@ -347,7 +378,7 @@ BandReceipt load_band_receipt(const std::string& path) {
         if (!value) refuse(std::string("missing receipt key ") + key);
         return *value;
     };
-    (void)one_of(field("schema"), "schema", {"strix-placement-receipt/v1"});
+    const auto& schema = one_of(field("schema"), "schema", {"strix-placement-receipt/v1", "strix-prefill-decode-receipt/v1"});
     const auto word = [&](const char* key) { return text(field(key), key); };
     const auto bound = [&](const char* key) {
         return static_cast<std::uint64_t>(integer(field(key), key, 1, std::numeric_limits<std::int64_t>::max()));
@@ -365,6 +396,15 @@ BandReceipt load_band_receipt(const std::string& path) {
     if (r.min_context > r.max_context || r.min_prompt_rows > r.max_prompt_rows || r.min_decode_tokens > r.max_decode_tokens ||
         !valid_ladder_measurement(r.speedup, r.noise) || !valid_ladder_measurement(r.single_speedup, r.noise))
         refuse("invalid placement receipt bounds or measurement");
+    if (schema == "strix-prefill-decode-receipt/v1") {
+        r.prefill_decode = PrefillDecodeBand{parse_min_tier(field("tier"), "tier"), bound("min_active_decodes"),
+            bound("max_active_decodes"), real("p95_ttft_ms"), real("ttft_limit_ms"), real("p99_itl_ratio")};
+        const auto& band = *r.prefill_decode;
+        if (band.min_active_decodes > band.max_active_decodes || !std::isfinite(band.p95_ttft_ms) ||
+            !std::isfinite(band.ttft_limit_ms) || !std::isfinite(band.p99_itl_ratio) ||
+            band.p95_ttft_ms <= 0 || band.ttft_limit_ms <= 0 || band.p99_itl_ratio <= 0)
+            refuse("invalid prefill_decode receipt bounds or measurement");
+    }
     return r;
 }
 
@@ -406,6 +446,7 @@ Policy parse_policy(const model_description::ModelDescription& description) {
     if (policy.version != 1) refuse("multi_device.version = 1 is required");
     policy.default_form = declared_default.value_or(Form::single);
     policy.fallback = declared_fallback.value_or(Form::single);
+    if (policy.default_form == Form::prefill_decode) refuse("prefill_decode requires a measured regime or explicit placement");
     for (const auto& [form, path] : {std::pair{policy.default_form, "default"}, std::pair{policy.fallback, "fallback"}})
         if (!policy.forms.contains(form)) refuse(std::string("multi_device.") + path + " names an undeclared form");
     if (policy.fallback != Form::single) refuse("multi_device.fallback must be \"single\" (it runs on one device)");
@@ -472,6 +513,7 @@ std::vector<LegacyOverride> legacy_overrides(const Policy& policy, const Lookup&
 }
 
 std::string_view executed_by(Form form) noexcept {
+    if (form == Form::prefill_decode) return "prefill_decode";
     return form == Form::single ? "engine" : form == Form::replica ? "router" : "none";
 }
 
@@ -483,7 +525,13 @@ void admit(const Decision& d, Executor executor) {
             throw std::invalid_argument(what + " runs behind strix-router, which holds the endpoints; this launch runs "
                                         "one engine: start each worker with --device-count 1 and strix-router with the "
                                         "worker endpoints");
+        if (d.form == Form::prefill_decode)
+            throw std::invalid_argument(what + " requires a bound prefill/decode scheduler");
         throw std::invalid_argument(what + " is not executed by any engine yet; a run / serve launch executes single");
+    }
+    if (executor == Executor::prefill_decode) {
+        if (d.form == Form::prefill_decode) return;
+        throw std::invalid_argument(what + " is not a prefill_decode placement");
     }
     if (d.form == Form::replica) return;
     throw std::invalid_argument(what + " is not a replica placement; strix-router executes only replica");

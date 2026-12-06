@@ -29,6 +29,7 @@
 //   [multi_device.forms.hybrid_ep_tp] same fields as tensor, expert_partition = "expert_ids";
 //                                      optional expert_schedule = "route-balanced" (explicit placement only)
 //   [multi_device.forms.speculation] ranks, draft_placement, draft_rank, wire, rows_per_message
+//   [multi_device.forms.prefill_decode] two whole-model ranks, reference wire
 //
 //   [multi_device.regimes.NAME]     phase, min/max_prompt_rows, min/max_context_tokens,
 //                                   min/max_ready_requests, min_tier, prefer,
@@ -40,7 +41,7 @@
 // whose `enabled = false` is kept as data (awaiting its receipt) and never selected.
 namespace strix::profile::multi_device {
 
-enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp };
+enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp, prefill_decode };
 enum class Phase { request, prefill, decode };
 enum class ExpertSchedule { incumbent, route_balanced };
 
@@ -90,12 +91,19 @@ struct Policy {
 [[nodiscard]] Policy parse_policy(const model_description::ModelDescription&);
 
 // The deployment's measured comparison is scoped to a single pair, link and layout.
+struct PrefillDecodeBand {
+    Name tier = Name::standard;
+    std::uint64_t min_active_decodes = 0, max_active_decodes = 0;
+    double p95_ttft_ms = 0, ttft_limit_ms = 0, p99_itl_ratio = 0;
+};
+
 struct BandReceipt {
     std::string id, model, lever, pair, link, layout, device;
     std::uint64_t min_context = 0, max_context = 0;
     std::uint64_t min_prompt_rows = 0, max_prompt_rows = 0;
     std::uint64_t min_decode_tokens = 0, max_decode_tokens = 0;
     double speedup = 0, single_speedup = 0, noise = 0;
+    std::optional<PrefillDecodeBand> prefill_decode{};
 };
 [[nodiscard]] BandReceipt load_band_receipt(const std::string& path);
 
@@ -103,6 +111,14 @@ struct Execution {
     std::string model, pair, link, layout, device;
     std::uint64_t context = 0, decode_tokens = 0;  // context 0: unknown for a bounded regime
     const BandReceipt* receipt = nullptr;
+};
+
+// Set by the request scheduler after checking residency, native state compatibility and slot capacity.
+struct PrefillDecodeAdmission {
+    bool compatible_whole_models = false;
+    bool producer_available = false;
+    bool decode_slot_reserved = false;
+    std::uint64_t active_decodes = 0;
 };
 
 struct Query {
@@ -114,6 +130,7 @@ struct Query {
     Execution execution;
     bool rank_executor = false;   // native binding executes both layer and tensor pair forms
     std::optional<Form> placement;              // explicit --placement: wins or refuses, never silently replaced
+    std::optional<PrefillDecodeAdmission> prefill_decode{};
 };
 
 struct LegacyOverride {
@@ -145,11 +162,12 @@ struct Decision {
 // Inspection and execution are distinct. Inspection (--print-effective-config, --dry-run) reports any selected form
 // (Decision::json names who executes it). A launch is admitted only for the form its entry point executes:
 //   engine  one engine process (strix run / serve, strix-serve, a native backend launcher) executes `single`;
-//   router  strix-router, which holds the whole-model endpoints, executes `replica`.
+//   router  strix-router, which holds the whole-model endpoints, executes `replica`;
+//   prefill_decode  a scheduler with compatible whole-model peers and a reserved import slot.
 // Anything else throws std::invalid_argument with the rule and reason (a replica launch outside the router is told
 // to start one worker per endpoint and the router). No executed form carries a bit-changing wire.
-enum class Executor { engine, router };
-[[nodiscard]] std::string_view executed_by(Form) noexcept;   // "engine" | "router" | "none"
+enum class Executor { engine, router, prefill_decode };
+[[nodiscard]] std::string_view executed_by(Form) noexcept;
 void admit(const Decision&, Executor);
 
 // One call for every launcher: parse + select + legacy report.
@@ -184,7 +202,7 @@ void agree_placement(const PlacementVote& mine, Exchange&& exchange) {
         throw std::runtime_error("pair placement agreement: the peer sent no placement vote (different build or route)");
     if (peer.form == mine.form && peer.reference == mine.reference) return;
     const auto name = [](std::uint32_t f) {
-        return f <= static_cast<std::uint32_t>(Form::hybrid_ep_tp) ? std::string(form_name(static_cast<Form>(f)))
+        return f <= static_cast<std::uint32_t>(Form::prefill_decode) ? std::string(form_name(static_cast<Form>(f)))
                                                                   : "form#" + std::to_string(f);
     };
     throw std::runtime_error("pair placement agreement: this rank decided " + name(mine.form) + " (reference fnv " +

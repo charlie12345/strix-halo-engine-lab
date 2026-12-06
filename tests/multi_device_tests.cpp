@@ -315,6 +315,87 @@ void legacy_environment(const std::filesystem::path& root) {
 // Regression (review r5): the form's declared wire never contradicts the regime's effective wire in the report.
 std::string word(const strix::serve::Json* value) { return value ? value->as_string() : "<absent>"; }
 
+void prefill_decode_placement() {
+    const auto description = strix::model_description::parse(R"(
+[multi_device]
+version = 1
+order = ["mixed", "concurrent"]
+[multi_device.forms.prefill_decode]
+ranks = 2
+wire = "reference"
+[multi_device.forms.replica]
+ranks = 2
+[multi_device.regimes.mixed]
+phase = "prefill"
+min_prompt_rows = 32768
+min_ready_requests = 2
+prefer = ["prefill_decode"]
+lever = "prefill-decode@1"
+measured = true
+[multi_device.regimes.concurrent]
+min_ready_requests = 2
+prefer = ["replica"]
+)");
+    const auto p = md::parse_policy(description);
+    require(md::parse_form("prefill_decode") == md::Form::prefill_decode, "the shared explicit switch parses");
+    auto q = query(Name::standard, 2, md::Phase::prefill, 32768, 3);
+    md::BandReceipt receipt{"id", "model", "prefill-decode@1", "pair", "usb4", "whole", "device", 32768, 65536,
+                            32768, 65536, 1, 128, 1.24, 1.50, 0.02};
+    receipt.prefill_decode = md::PrefillDecodeBand{Name::standard, 1, 4, 19500.0, 20000.0, 0.90};
+    q.execution = {"model", "pair", "usb4", "whole", "device", 40000, 128, &receipt};
+    require(md::select(p, q).form == md::Form::replica, "an unbound executor keeps replica scheduling");
+    q.placement = md::Form::prefill_decode;
+    refuses([&] { (void)md::select(p, q); }, "bound producer");
+    q.placement.reset();
+    q.prefill_decode = md::PrefillDecodeAdmission{true, true, true, 2};
+    const auto expected = md::resolve(description, q);
+    require(expected.form == md::Form::prefill_decode && expected.ranks == 2 && expected.rule == "regime:mixed" &&
+            expected.wire == "reference" && !expected.ladder_reference.empty(), "qualified candidate resolves on the reference wire");
+    md::admit(expected, md::Executor::prefill_decode);
+    refuses([&] { md::admit(expected, md::Executor::engine); }, "prefill/decode scheduler");
+    const auto preset = strix::profile::resolve_model_preset(description, Name::standard, "hip", q);
+    require(preset.placement.form == expected.form && preset.placement.ladder_reference == expected.ladder_reference &&
+            word(expected.json(p, q).find("executed_by")) == "prefill_decode", "CLI/serve preset uses the same decision");
+
+    const auto fallback = [&](md::Query other) {
+        require(md::select(p, other).form == md::Form::replica, "outside the mixed receipt band keeps the replica policy");
+    };
+    auto other = q;
+    other.execution.receipt = nullptr;
+    fallback(other);
+    other.placement = md::Form::prefill_decode;
+    require(md::select(p, other).rule == "explicit", "the bound explicit experiment is independent of performance receipts");
+    other.prefill_decode->decode_slot_reserved = false;
+    refuses([&] { (void)md::select(p, other); }, "reserved decode slot");
+    other = q;
+    other.prompt_rows = 32767;
+    fallback(other);
+    other = q;
+    other.prefill_decode->active_decodes = 0;
+    fallback(other);
+    other.prefill_decode->active_decodes = 5;
+    fallback(other);
+    other = q;
+    other.prefill_decode->producer_available = false;
+    fallback(other);
+    other = q;
+    other.tier = Name::fast;
+    fallback(other);
+    other = q;
+    other.execution.link = "other";
+    fallback(other);
+    receipt.prefill_decode->p99_itl_ratio = 1.01;
+    fallback(q);
+    receipt.prefill_decode->p99_itl_ratio = 0.90;
+    receipt.prefill_decode->p95_ttft_ms = 20001.0;
+    fallback(q);
+
+    refuses([] { (void)policy("[multi_device]\nversion = 1\n[multi_device.forms.prefill_decode]\nwire = 'bf16-exact'\n"); },
+            "reference wire");
+    refuses([] { (void)policy("[multi_device]\nversion = 1\ndefault = 'prefill_decode'\n[multi_device.forms.prefill_decode]\n"); },
+            "measured regime or explicit placement");
+}
+
 void effective_wire_report() {
     const auto p = policy(R"(
 [multi_device]
@@ -479,14 +560,22 @@ void registered_models(const std::filesystem::path& root) {
             require(md::select(p, q).expert_schedule == md::ExpertSchedule::route_balanced,
                     entry.name + ": explicit expert placement is described");
         }
-        // Whole-model engines that fit one node and serve concurrent requests as replicas.
+        // Whole-model engines that fit one node and serve one request or concurrent replicas by default.
         if (entry.name == "inkling2-mini" || entry.name == "qwen3.8-flash-next" || entry.name == "qwen4-35b-a3b" ||
             entry.name == "nemotron-3.5-bolt-e4b") {
             const std::string name = entry.name;
             // Two whole-model devices: single for one ready request, replicas for two or more (G21), explicit replicas
             // for every tier and phase.
-            require(p.regimes.size() == 1 && p.regimes[0].name == "concurrent" && p.forms.size() == (expert_pair ? 3U : 2U),
-                    name + ": one concurrency regime and the expected explicit forms");
+            if (name == "qwen3.8-flash-next") {
+                require(p.forms.size() == (expert_pair ? 4U : 3U) && p.forms.contains(md::Form::prefill_decode) &&
+                        p.regimes.size() == 2 && p.regimes.front().name == "prefill_with_active_decode" &&
+                        !p.regimes.front().enabled,
+                        name + ": the new prefill candidate ships disabled");
+            } else {
+                require(p.regimes.size() == 1 && p.forms.size() == (expert_pair ? 3U : 2U),
+                        name + ": one concurrency regime and the expected explicit forms");
+            }
+            require(!p.regimes.empty() && p.regimes.back().name == "concurrent", name + ": incumbent concurrency regime");
             for (Name tier : {Name::standard, Name::fast, Name::turbo})
                 for (auto phase : {md::Phase::request, md::Phase::prefill, md::Phase::decode}) {
                     auto selected = query(tier, 2, phase, 32768, 1);
@@ -576,6 +665,7 @@ int main(int argc, char** argv) {
     validation();
     legacy_environment(argv[1]);
     effective_wire_report();
+    prefill_decode_placement();
     launch_applies_single_and_replica();
     measured_expert_schedule();
     registered_models(argv[1]);

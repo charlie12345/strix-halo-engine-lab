@@ -109,6 +109,10 @@ inline constexpr std::string_view expert_schedule = "route-balanced";
 inline constexpr std::int64_t ranks = 2;
 inline constexpr std::string_view wire = "reference";
 } // namespace hybrid_ep_tp
+namespace prefill_decode {
+inline constexpr std::int64_t ranks = 2;
+inline constexpr std::string_view wire = "reference";
+} // namespace prefill_decode
 namespace replica {
 inline constexpr std::string_view objective = "throughput";
 inline constexpr std::int64_t ranks = 2;
@@ -122,12 +126,22 @@ inline constexpr std::string_view STRIX_QWEN_PF_PIPE = "forms.layers";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CHUNK = "forms.layers.window_rows";
 inline constexpr std::string_view STRIX_QWEN_PF_PIPE_CUT = "forms.layers.cut";
 } // namespace legacy_env
+inline constexpr std::string_view order[] = {"prefill_with_active_decode", "concurrent"};
 namespace regimes {
 namespace concurrent {
 inline constexpr std::int64_t min_ready_requests = 2;
 inline constexpr std::string_view phase = "request";
 inline constexpr std::string_view prefer[] = {"replica"};
 } // namespace concurrent
+namespace prefill_with_active_decode {
+inline constexpr bool enabled = false;
+inline constexpr std::string_view lever = "prefill-decode@1";
+inline constexpr bool measured = true;
+inline constexpr std::int64_t min_prompt_rows = 32768;
+inline constexpr std::int64_t min_ready_requests = 2;
+inline constexpr std::string_view phase = "prefill";
+inline constexpr std::string_view prefer[] = {"prefill_decode"};
+} // namespace prefill_with_active_decode
 } // namespace regimes
 inline constexpr std::int64_t version = 1;
 } // namespace multi_device
@@ -135,6 +149,39 @@ inline constexpr std::string_view name = "qwen3.8-flash-next";
 namespace norm {
 inline constexpr double rms_epsilon = 0x1.0c6f7a0b5ed8dp-20 /* 1e-06 */;
 } // namespace norm
+namespace pair {
+inline constexpr std::int64_t block_rows = 64;
+inline constexpr std::string_view family = "qwen3.8-flash-next";
+inline constexpr bool prefix_rows_invariant = false;
+inline constexpr std::string_view rows_of = "N";
+inline constexpr bool shared_once_default = false;
+inline constexpr std::string_view shared_once_source = "no shared pieces";
+namespace state {
+inline constexpr std::size_t count = 14;
+inline constexpr std::int64_t bytes[] = {2048, 256, 3145728, 3145728, 3145728, 81920, 81920, 81920, 184320, 2048,
+    256, 20480, 8, 8};
+inline constexpr std::string_view extent[] = {"rows", "rows", "fixed", "fixed", "fixed", "fixed", "fixed", "fixed",
+    "fixed", "rows", "rows", "fixed", "fixed", "fixed"};
+inline constexpr std::int64_t kind[] = {0, 1, 2, 2, 2, 3, 3, 3, 4, 5, 6, 7, 8, 9};
+inline constexpr std::int64_t layer0[] = {3, 3, 0, 1, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0};
+inline constexpr std::int64_t layer_stride[] = {4, 4, 4, 4, 4, 4, 4, 4, 1, 1, 1, 1, 1, 1};
+inline constexpr std::int64_t layers[] = {12, 12, 12, 12, 12, 12, 12, 12, 1, 1, 1, 1, 1, 1};
+inline constexpr std::string_view name[] = {"qsa_kv", "qsa_ik", "gdn_s_0", "gdn_s_1", "gdn_s_2", "gdn_conv_0",
+    "gdn_conv_1", "gdn_conv_2", "ple", "mtp_kv", "mtp_ik", "mtp_held", "ngram_ids", "position"};
+inline constexpr std::string_view owner[] = {"stage", "stage", "stage", "stage", "stage", "stage", "stage",
+    "stage", "stage", "stage", "stage", "stage", "stage", "replica"};
+inline constexpr std::int64_t row_div[] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+inline constexpr std::int64_t rows_less[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0};
+inline constexpr std::string_view source[] = {"src/hip_indexed_attention_launcher.hip:4384-4440",
+    "apps/hip_prefix_state_cache.hpp:349-373", "src/hip_gdn_launcher.hip:1490-1508",
+    "src/hip_gdn_launcher.hip:1490-1508", "src/hip_gdn_launcher.hip:1490-1508",
+    "src/hip_gdn_launcher.hip:1217-1248", "src/hip_gdn_launcher.hip:1217-1248",
+    "src/hip_gdn_launcher.hip:1217-1248", "src/hip_ple_launcher.hip:1066-1094",
+    "apps/hip_prefix_state_cache.hpp:317-331", "apps/hip_prefix_state_cache.hpp:317-331",
+    "apps/hip_prefix_state_cache.hpp:317-331", "src/memory_plan.cpp:167-179", "src/memory_plan.cpp:167-179"};
+} // namespace state
+inline constexpr std::int64_t world = 2;
+} // namespace pair
 namespace ple {
 inline constexpr std::int64_t conv_kernel_size = 4;
 inline constexpr std::int64_t embed_dim = 2560;

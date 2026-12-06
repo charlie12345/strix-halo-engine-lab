@@ -1205,6 +1205,7 @@ struct HipKnownPrefixWindow::Impl {
         // The capability prompt route's FP16 families (capability_prefill_f16) take the same launcher flags, on a
         // prefill owner only (a decode/verify window keeps its decode arithmetic).
         shared_config.capability_prompt_f16 = capability_f16(kFastPrefillCapShared);
+        shared_config.prefill_q8_bf16 = shared_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         shared_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             shared_config.capability_prompt_f16;
         shared_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1219,6 +1220,7 @@ struct HipKnownPrefixWindow::Impl {
         gdn_config.dense_a8_projections = config.dense_a8;
         gdn_config.dense_trellis_projections = numerical_profile_dense_trellis(config.numerical_profile);
         gdn_config.capability_prompt_f16 = capability_f16(kFastPrefillCapGdn);
+        gdn_config.prefill_q8_bf16 = gdn_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         gdn_config.dense_f16_prefill = (config.fast_prefill_components & kFastPrefillDense) != 0U ||
             gdn_config.capability_prompt_f16;
         gdn_config.dense_g64_prefill = (config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1420,6 +1422,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.dense_a8_projections=config.dense_a8;
         qsa_config.dense_trellis_projections=numerical_profile_dense_trellis(config.numerical_profile);
         qsa_config.capability_prompt_f16=capability_f16(kFastPrefillCapQsa);
+        qsa_config.prefill_q8_bf16 = qsa_config.capability_prompt_f16 && capability_f16(kFastPrefillCapQ8Bf16);
         qsa_config.dense_f16_prefill=(config.fast_prefill_components & kFastPrefillDense) != 0U ||
             qsa_config.capability_prompt_f16;
         qsa_config.dense_g64_prefill=(config.fast_prefill_components & kFastPrefillDense8) != 0U;
@@ -1504,6 +1507,7 @@ struct HipKnownPrefixWindow::Impl {
         routed_config.prefill_f16wmma=(config.fast_prefill_components & kFastPrefillMoe) != 0U;
         routed_config.prefill_moe_route_bf16=(config.fast_prefill_components & kFastPrefillMoeRouteBF16) != 0U;
         routed_config.prompt_kquant_wmma=(config.fast_prefill_components & kFastPrefillMoeKQuant) != 0U;
+        routed_config.prompt_kquant_bf16_code=(config.fast_prefill_components & kFastPrefillMoeBf16Code) != 0U;
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
         // Its scratch and pools for the full-T rows, reserved here under the setup guard (the steps only check them).
         if(routed_config.prompt_kquant_wmma && prefill && prefill->logical_rows>=16U &&
@@ -1554,6 +1558,7 @@ struct HipKnownPrefixWindow::Impl {
         // fast-geometry list and split-K wide rows (else the generic HC path, unchanged).
         hyper_config.fast_prefill_wmma=(config.fast_prefill_components & kFastPrefillHc) != 0U ||
             capability_f16(kFastPrefillCapHc);
+        hyper_config.prefill_q8_bf16 = capability_f16(kFastPrefillCapHc) && capability_f16(kFastPrefillCapQ8Bf16);
         hyper_fallback=hyper_config; hyper_fallback.lane_chain_output=false;
         rows_entries.push_back({window.logical_rows==2U?KnownWindowR2Variant::hyper_mix_rows2_v1:
             window.logical_rows==4U?KnownWindowR2Variant::hyper_mix_rows4_v1:KnownWindowR2Variant::hyper_mix_rows8_v1,this,

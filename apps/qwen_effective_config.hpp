@@ -2174,6 +2174,18 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     resolve_prefix_defaults(result.options,model,request.environment,memory.available);
     resolve_http_session_ram(result,memory);
     auto& o = result.options;
+    for (auto& entry : o.product_profile.entries) {
+        if (entry.value != "1") continue;
+        const auto name = entry.lever->name;
+        const bool moe_declined = name == "moe_bf16_code" && !(o.prompt_moe_components & kFastPrefillMoeBf16Code);
+        const bool q8_declined = name == "q8_bf16" && !(o.capability_prompt_f16 & kFastPrefillCapQ8Bf16);
+        if (!moe_declined && !q8_declined) continue;
+        entry.status = qwen::profile::Status::pending;
+        entry.value = std::string(entry.lever->builtin);
+        entry.target = std::string(entry.lever->target);
+        entry.reason = moe_declined ? "requires FAST/TURBO K-quant grouped WMMA prompt with the prefill master enabled" :
+            "requires an admitted FAST/TURBO Q8 WMMA prompt family with the prefill master enabled";
+    }
     // A profile proposal may fall back to builtin storage. Explicit requests
     // retain the hard-refusal contract, including native CLI precedence.
     const bool profile_route = moe_route_bf16_profile_owned(o);

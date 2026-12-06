@@ -1567,7 +1567,7 @@ if(BUILD_TESTING)
     set_tests_properties(strix-xport-minimax-wire-tests PROPERTIES LABELS "cpu;xport;exactness")
     include(cmake/StrixMoePairGather.cmake)
     add_executable(strix-moe-grouped-prefill-host-tests tests/moe_grouped_prefill_host_tests.cpp)
-    target_include_directories(strix-moe-grouped-prefill-host-tests PRIVATE src)
+    target_include_directories(strix-moe-grouped-prefill-host-tests PRIVATE src include)
     target_compile_features(strix-moe-grouped-prefill-host-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-moe-grouped-prefill-host-tests)
     add_test(NAME strix-moe-grouped-prefill-host-tests COMMAND strix-moe-grouped-prefill-host-tests)
@@ -5653,6 +5653,8 @@ int main() { return 0; }"
             target_compile_options(strix-hip-moe-f16x-kquant-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
             strix_target_warnings(strix-hip-moe-f16x-kquant-prefill-tests)
             add_test(NAME strix-hip-moe-f16x-kquant-prefill-tests COMMAND strix-hip-moe-f16x-kquant-prefill-tests)
+            add_test(NAME strix-hip-moe-kquant-bf16-code-tests
+                     COMMAND strix-hip-moe-f16x-kquant-prefill-tests bf16-code)
             add_executable(strix-hip-route-prune-tests tests/hip_route_prune_tests.hip)  # shared RoutePrune policy + pruned CSR plan
             target_link_libraries(strix-hip-route-prune-tests PRIVATE strix_core)
             set_target_properties(strix-hip-route-prune-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -6680,6 +6682,7 @@ int main() { return 0; }"
             ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         strix_target_warnings(strix-hip-known-window-tests)
         add_test(NAME strix-hip-known-window-tests COMMAND strix-hip-known-window-tests)
+        set_tests_properties(strix-hip-known-window-tests PROPERTIES ENVIRONMENT "STRIX_HIP_SHARED_GATE_SERIAL_ORDER=1")
         add_test(NAME strix-hip-qwen-router-bf16-tests COMMAND strix-hip-known-window-tests --router-bf16)
         set_tests_properties(strix-hip-qwen-router-bf16-tests PROPERTIES LABELS "gpu" RUN_SERIAL TRUE
             ENVIRONMENT "STRIX_Q6P=1;STRIX_QWEN_ROUTER_BF16=1")

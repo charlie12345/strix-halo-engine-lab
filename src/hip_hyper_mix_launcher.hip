@@ -12,6 +12,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
+#include "core/lowprec_hip/q8_wmma_operand.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/cohort_step_plan.hpp"
 #include "strix/hip_mtp_prime_rows.hpp"
@@ -5570,6 +5571,12 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
     // Projection kernels 3 / 4 = the STRIX_QPF2K_HC projection, register prefetch depth 2 (v1) / 1 (v2, the engine's form).
     // Form 14 is the output-only / paired fixture seam; the env selects only the
     // normal fused FP32-normalized route and leaves fast_output_kernel() at 1.
+    // The Q8 operand candidate uses the shared packed output WMMA kernel. Keep diagnostic
+    // seams, exact chains and explicit alternative storage forms on their incumbent contract.
+    const bool q8_bf16 = config.prefill_q8_bf16 && !Recompute && projection_kernel == 2U &&
+        !wide.normalized16 && !wide.inverse && !qpf2k_hc_check() &&
+        (output_kernel == 2U || (output_kernel == 1U && qpf2k_hc_out16()));
+    if (q8_bf16) output_kernel = 2U;
     const bool reuse_explicit = output_kernel == 15U;
     const bool reuse_auto = output_kernel == 1U && qpf2k_hc_inverse_reuse_requested();
     const bool out16 = output_kernel == 15U || output_kernel == 14U || (output_kernel == 1U && qpf2k_hc_out16() &&
@@ -5664,9 +5671,17 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
             throw std::invalid_argument("HC WMMA rows: row count or stream count unsupported");
         const auto scratch = hcw_scratch(wide.count);
         if (projection_kernel == 2U) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_kernel<G>, dim3((H::rank * H::stages + 255U) / 256U), dim3(256U), 0, stream,
-                static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
+            const dim3 pack_grid((H::rank * H::stages + 255U) / 256U);
             const dim3 grid(H::proj_col_blocks, (wide.count + kHcwProjRows - 1U) / kHcwProjRows);
+            if (q8_bf16) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_down_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
+                    pack_grid, dim3(256U), 0, stream, static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_projection_q8_bf16_kernel<G>,
+                    grid, dim3(256U), 0, stream, wide, scratch.down, static_cast<const float*>(inject), config.hc_count, scratch.low16,
+                    static_cast<const unsigned char*>(down));
+            } else {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_kernel<G>, pack_grid, dim3(256U), 0, stream,
+                    static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
             if (wide.normalized16) {
                 if constexpr (kFastPath)
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<true>), grid, dim3(256U), 0, stream, wide, scratch.down,
@@ -5761,6 +5776,7 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
                 } else fast_path_only("the qpf2k projection check");
             } else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_kernel<false, false, G>), grid, dim3(256U), 0, stream, wide, scratch.down,
                     static_cast<const float*>(inject), config.hc_count, scratch.low16);
+            }
             check_hip(hipGetLastError(), "prefill HC WMMA projection launch");
         } else if (projection_kernel != kSkipKernel) throw std::invalid_argument("HC WMMA output requires the WMMA projection");
         if (output_kernel == kSkipKernel) return;
@@ -5796,14 +5812,24 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
         } else {
         if (wide.inverse) throw std::invalid_argument("HC norm-free rows require the lane-chain output");
         if (output_kernel != 2U) throw std::invalid_argument("HC WMMA projection requires the WMMA or lane-chain output");
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_up_kernel<G>, dim3((4U * config.hidden_size * H::rank_blocks + 255U) / 256U), dim3(256U), 0, stream,
-            static_cast<const unsigned char*>(up), scratch.up, config.hidden_size, scratch.overflow);
+        const dim3 pack_grid((4U * config.hidden_size * H::rank_blocks + 255U) / 256U);
         const dim3 grid((wide.count + kHcwOutRows - 1U) / kHcwOutRows, config.hidden_size / kHcwOutFeatures);
-        if (config.activation == HipActivationStorage::bf16)
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_output_kernel<std::uint16_t, G>), grid, dim3(256U), 0, stream, wide, scratch.up,
-                scratch.low16, config.hidden_size);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_output_kernel<float, G>), grid, dim3(256U), 0, stream, wide, scratch.up, scratch.low16,
-                config.hidden_size);
+        const auto launch = [&]<typename Storage>() {
+            const auto* raw = static_cast<const unsigned char*>(up);
+            if (q8_bf16) {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_up_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
+                    pack_grid, dim3(256U), 0, stream, raw, scratch.up, config.hidden_size, scratch.overflow);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_output_q8_bf16_kernel<Storage, G>),
+                    grid, dim3(256U), 0, stream, wide, scratch.up, config.hidden_size, raw);
+            } else {
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_up_kernel<G>, pack_grid, dim3(256U), 0, stream,
+                    raw, scratch.up, config.hidden_size, scratch.overflow);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_output_kernel<Storage, G>),
+                    grid, dim3(256U), 0, stream, wide, scratch.up, scratch.low16, config.hidden_size);
+            }
+        };
+        if (config.activation == HipActivationStorage::bf16) launch.template operator()<std::uint16_t>();
+        else launch.template operator()<float>();
         check_hip(hipGetLastError(), "prefill HC WMMA output launch");
         return;
         }

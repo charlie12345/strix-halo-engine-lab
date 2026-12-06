@@ -8,6 +8,7 @@
     using T=F16Tile<Tune>;
 #endif
     [[maybe_unused]] constexpr bool Panel=requires { T::RowTiles; };
+    constexpr bool Code=f16_code_operand<T>;
     constexpr unsigned RowTiles=F16StageOf<T>::row_tiles;
     constexpr unsigned Batch=T::Batch,Columns=T::Columns,TPC=T::TPC,AParts=(Batch*4U+(Panel?T::Threads-1U:0U))/T::Threads;
     STRIX_F16X_BATCH_TILE
@@ -24,7 +25,7 @@
     }
     const auto row_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.row[a];else return a<count?csr.rows[begin+a]:0U;};
     const auto slot_of=[&](unsigned a)->unsigned{if constexpr(T::Table)return rows.slot[a];else return a<count?csr.slots[begin+a]:0U;};
-    const auto exp_of=[&](unsigned a)->int{if constexpr(T::Table)return rows.exponent[a];else return a<count?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,row_of(a))[slot_of(a)]))):0;};
+    const auto exp_of=[&](unsigned a)->int{if constexpr(Code)return 0;else if constexpr(T::Table)return rows.exponent[a];else return a<count?f16_exponent(__uint_as_float(static_cast<unsigned>(at(view.down_sums,row_of(a))[slot_of(a)]))):0;};
     __syncthreads();
 #ifdef STRIX_F16X_DOWN_KQ
     // K-quant down trait (down_prefill_f16x_kq, `KQ` = F16xKQuantDown<Type>): rows of width/256 superblocks; the B lines below
@@ -71,13 +72,14 @@
     using Regs1=std::conditional_t<KQ::pair,RegsA,Regs>;
     static_assert((Tune&1U)==0U,"K-quant reads keep step s-2's bytes in the register stage: they need the two register stages");
     [[maybe_unused]] uint4 held[BBlocks][4];
+    [[maybe_unused]] kquant_code::Affine held_coeff[BBlocks];
 #define STRIX_F16X_DOWN_REGS auto
 #else
 #define STRIX_F16X_DOWN_REGS Regs
     const auto* b_src=weights+(static_cast<unsigned long long>(b_expert)*hidden+tile*Columns+b_col)*groups*block_bytes;
     struct Regs { uint4 a[AParts][4]{}; DownBlock<Q51> b[BBlocks]; };
 #endif
-    struct Cvt { uint4 a[AParts][2],b[BBlocks][4]; };
+    struct Cvt { uint4 a[AParts][2],b[BBlocks][4]; kquant_code::Affine coeff[BBlocks]; };
     const auto fetch=[&](unsigned step,STRIX_F16X_DOWN_REGS& r) {
         if constexpr((Tune&1024U)!=0U)return;
 #ifdef STRIX_F16X_DOWN_A16
@@ -119,27 +121,35 @@
             else
 #endif
             {
-            cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
-            cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);
+            if constexpr(Code) {
+                cv.a[j][0]=bf16_from_f32(r.a[j][0],r.a[j][1]);
+                cv.a[j][1]=bf16_from_f32(r.a[j][2],r.a[j][3]);
+            } else {
+                cv.a[j][0]=f16_from_f32(r.a[j][0],r.a[j][1],a_scale[j]);
+                cv.a[j][1]=f16_from_f32(r.a[j][2],r.a[j][3],a_scale[j]);
+            }
             }
             if constexpr(Core!=0U)if(!a_live[j]){cv.a[j][0]=uint4{0U,0U,0U,0U};cv.a[j][1]=uint4{0U,0U,0U,0U};}
         }
 #ifdef STRIX_F16X_DOWN_KQ
         if constexpr(KQ::pair) {  // even stage: both steps' words (the odd ones to held); odd stage: the held words
             if constexpr(std::is_same_v<std::remove_cvref_t<decltype(r)>,Regs>)
-                KQ::template decode_pair<Tune,BBlocks>(r.b,BBlocks*b_part,cv.b,held);
-            else
+                KQ::template decode_pair<Tune,BBlocks,Code>(r.b,BBlocks*b_part,cv.b,held,cv.coeff,held_coeff);
+            else {
 #pragma unroll
-            for(unsigned k=0;k<BBlocks;++k)
+                for(unsigned k=0;k<BBlocks;++k) {
+                    if constexpr(Code) cv.coeff[k]=held_coeff[k];
 #pragma unroll
-                for(unsigned q=0;q<4U;++q)cv.b[k][q]=held[k][q];
+                    for(unsigned q=0;q<4U;++q)cv.b[k][q]=held[k][q];
+                }
+            }
         } else
 #endif
 #pragma unroll
         for(unsigned k=0;k<BBlocks;++k) {
             const unsigned half=BBlocks*b_part+k;
 #ifdef STRIX_F16X_DOWN_KQ
-            KQ::template decode<Tune>(r.b[k],step,half,cv.b[k]);
+            KQ::template decode<Tune,Code>(r.b[k],step,half,cv.b[k],&cv.coeff[k]);
 #else
             if constexpr(Q51) {
                 wmma_v4i b0,b1;float d,m;
@@ -212,6 +222,10 @@
                 }
 #pragma unroll
                 for(unsigned q=0;q<4U;++q)if(b_part==Half)*sb[0].b16(b_col,8U*q)=cv.b[0][q];
+                if constexpr(Code) if(b_part==Half) {
+                    sb[0].scale[b_col]=cv.coeff[0].scale;
+                    sb[0].second[b_col]=cv.coeff[0].bias;
+                }
             });
         });
     } else

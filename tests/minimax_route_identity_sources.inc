@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0x0967e5564a9e819eULL},
+{"CMakeLists.txt", 0xb28e922b1c68a2a5ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x7cf94b000cebd6dfULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -318,9 +318,9 @@
 {"src/moe_core/hip_moe_da16_lds_epilogue.inc", 0xfbec15443bfb8050ULL},
 {"src/moe_core/hip_moe_exact_grouped.inc", 0x663140f1e766c05aULL},
 {"src/moe_core/hip_moe_exact_rows.inc", 0x9bb03bc56aa87876ULL},
-{"src/moe_core/hip_moe_f16x_down_body.inc", 0x8cf56634c29f67a0ULL},
-{"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x07e56e002dd9cb61ULL},
-{"src/moe_core/hip_moe_f16x_project_body.inc", 0x951b0adb07838a90ULL},
+{"src/moe_core/hip_moe_f16x_down_body.inc", 0x5db60c8ad91eed6aULL},
+{"src/moe_core/hip_moe_f16x_kquant_down.inc", 0x42a0750923f98a4cULL},
+{"src/moe_core/hip_moe_f16x_project_body.inc", 0x843c32129475d798ULL},
 {"src/moe_core/hip_moe_gsq_f16_prefill.inc", 0xb8f6d2d331e8e3b9ULL},
 {"src/moe_core/hip_moe_gsq_weights.inc", 0xd960fad228155111ULL},
 {"src/moe_core/hip_moe_gsq_wmma_prefill.inc", 0x505d8bf584761a02ULL},
@@ -332,6 +332,7 @@
 {"src/moe_core/hip_moe_wave_rows.inc", 0x0abea82821ebbf80ULL},
 {"src/moe_core/int4_layer_policy.hpp", 0x907bf99b08c9a6d6ULL},
 {"src/moe_core/kquant_block_reads.hpp", 0xdc932a462990fae4ULL},
+{"src/moe_core/kquant_code_operand.hpp", 0xcddb5dd6848c6762ULL},
 {"src/moe_core/latent_experts_reference.hpp", 0x737fbf851cb58f91ULL},
 {"src/moe_core/microscaled_grouped_decode.hpp", 0x201d1b71057d23ccULL},
 {"src/moe_core/microscaled_r1.hpp", 0xeb1ef63ed91f62d5ULL},
@@ -345,7 +346,7 @@
 {"src/moe_core/packed_expert_rows.hpp", 0x33a865e3ec028e28ULL},
 {"src/moe_core/packed_matrix_overrides.hpp", 0xbd4758d2fd4b76aaULL},
 {"src/moe_core/pair_gather.hpp", 0x13062296b78c132cULL},
-{"src/moe_core/qwen_grouped_tiles.inc", 0xbcff0f123e4d9156ULL},
+{"src/moe_core/qwen_grouped_tiles.inc", 0xceccfcfcceeb85e9ULL},
 {"src/moe_core/qwen_k_scalar_decode.inc", 0xdbccbbb61a21d2f6ULL},
 {"src/moe_core/qwen_k_weight_decode.inc", 0xf49ccca6c9854029ULL},
 {"src/moe_core/r1_route.hpp", 0xdeeb6fc69b6df138ULL},

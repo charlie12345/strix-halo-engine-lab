@@ -653,7 +653,8 @@ inline cudaError_t prepare_tight_row_weight(const lp::GemmQContract& contract, l
         return cudaErrorInvalidValue;
     const auto bind = [&]<lp::Format A, lp::Format W>() {
         RowWeightLaunch::Producer reuse = nullptr;
-        if constexpr (A == bf16) reuse = reuse_min_blocks != 0U ? detail::row_weight_produce<A, W, 2U, false, true> : nullptr;
+        if constexpr (A == bf16)
+            if (reuse_min_blocks != 0U) reuse = detail::row_weight_produce<A, W, 2U, false, true>;
         return detail::bind_row_weight_kernels(contract, plan, caps, request_pdl, output, reuse ? reuse_min_blocks : 0U,
             detail::row_weight_produce<A, W, 1U, false, true>, reuse, false, false,
             local_min_blocks == 0U ? nullptr : detail::row_weight_local_split<A, W, false, true>,

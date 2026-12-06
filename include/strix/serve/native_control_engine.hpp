@@ -13,6 +13,7 @@ public:
     NativeControlEngine(std::uint64_t context, std::uint32_t slots, std::string error, bool sampling = false,
                         std::uint32_t batch = 1, bool embed_rows = false)
         : error_(std::move(error)) {
+        caps_.embed_rows = embed_rows;
         caps_.max_context = context;
         caps_.max_slots = slots;
         caps_.max_batch = batch;

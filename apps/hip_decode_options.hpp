@@ -61,9 +61,19 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <span>
 #include <utility>
 #include "strix/qwen_lever_capability.hpp"
 #include "strix/hc_split_geometry.hpp"
+
+namespace strix::session { class EmbedTable; }
+namespace strix::vision { struct EncoderConfig; struct EncoderWeights; class EncoderBackend; }
+namespace strix::decode_cli {
+// One image request of a serving route (Options::image_request_scope): (prompt with virtual ids, its table, resolved
+// vocabulary ids out) -> the scope of the backend's image hooks for that request.
+using ImageRequestScope = std::function<std::shared_ptr<void>(std::span<const std::uint32_t>,
+    const std::shared_ptr<const strix::session::EmbedTable>&, std::vector<std::uint32_t>&)>;
+}  // namespace strix::decode_cli
 
 namespace strix::decode_cli {
 inline std::uint64_t parse_u64(
@@ -666,9 +676,18 @@ struct Options {
     bool rtx_state_import = false;
     std::uint64_t rtx_state_import_position = 0; // CPU-validated CLI prefix boundary.
     std::string rtx_state_import_file;  // CLI canonical JSON/bin pair; shares the import registry.
-    // --image-rows FILE: one image of the prompt (embed rows file of strix-qwen4-vision; the prompt holds its image
-    // placeholder run, see strix-qwen4-vision expand). Eager execution; multi-axis rotary rows (strix/vision/mrope.hpp).
-    std::string image_rows;
+    // --image-rows FILE (repeatable, prompt order): the images of the prompt (embed rows files of strix-qwen4-vision;
+    // the prompt holds their image placeholder runs, see strix-qwen4-vision expand). Eager execution; multi-axis rotary
+    // rows (strix/vision/image_prompt.hpp).
+    std::vector<std::string> image_rows;
+    // --vision MMPROJ.gguf (--http-serve): image_url content parts through the shared media bridge (Qwen4 projector).
+    std::string vision_projector;
+    // Set by the engine setup when the serving route can run image prompts: resolves a request's virtual ids into
+    // `tokens` and returns the scope of the backend's image hooks for that request (vision::plan_image_prompt).
+    ImageRequestScope image_request_scope;
+    std::uint32_t image_hidden = 0;  // LM hidden width the projector must feed
+    // The device tower of --vision (empty: the shared host reference).
+    std::function<std::unique_ptr<vision::EncoderBackend>(const vision::EncoderConfig&, const vision::EncoderWeights&)> image_tower_backend;
     // --rtx-state-import-decode-threads N: background workers that decode X-Chunk-Encoding: bp-v1 chunks (the
     // connection thread decodes too; created on the first encoded chunk).
     std::uint32_t rtx_state_import_decode_threads = 4;
@@ -1318,7 +1337,7 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
     static constexpr std::string_view skip[]{"--prompt-ids", "--seqs-file", "--json", "--qual-dump", "--session-dump",
         "--state-out", "--logprob-token", "--chat-logits", "--http-api-key-file", "--http-bind", "--http-model-id",
         "--http-max-connections", "--http-max-queue", "--http-sse-keepalive", "--http-sse-progress-interval",
-        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows"};
+        "--http-stream-receipts", "--mtp-ngram-draft", "--mtp-copy-wide-rows", "--image-rows", "--vision"};
     for (const auto s : skip) if (s == name) return false;
     return true;
 }
@@ -2747,9 +2766,14 @@ inline Options parse_options(
             continue;
         }
         if (argument == "--image-rows") {
-            if (!options.image_rows.empty() || index + 1 >= argc) throw std::invalid_argument("duplicate or missing --image-rows value");
-            options.image_rows = argv[++index];
-            if (options.image_rows.empty()) throw std::invalid_argument("empty --image-rows");
+            if (index + 1 >= argc || std::string_view(argv[index + 1]).empty()) throw std::invalid_argument("missing --image-rows value");
+            options.image_rows.emplace_back(argv[++index]);
+            continue;
+        }
+        if (argument == "--vision") {
+            if (!options.vision_projector.empty() || index + 1 >= argc || std::string_view(argv[index + 1]).empty())
+                throw std::invalid_argument("duplicate or missing --vision value");
+            options.vision_projector = argv[++index];
             continue;
         }
         if (argument == "--rtx-state-import-file") {

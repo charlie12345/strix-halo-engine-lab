@@ -4,6 +4,8 @@
 // the M-RoPE positions of a prompt against the reference rope-index formula, the interleaved frequency map and the
 // placeholder expansion. The tower is a small synthetic one with the real metadata keys and tensor names.
 #include "qwen/vision/qwen_vision.hpp"
+#include "qwen/vision/qwen_image_binding.hpp"
+#include "strix/vision/image_prompt.hpp"
 
 #include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/vision/encoder.hpp"
@@ -523,6 +525,66 @@ void test_engine_rows() {
     CHECK([&] { try { vision::mrope_gather_rows<32>(small, k, axis, out); } catch (const std::out_of_range&) { return true; } return false; }());
 }
 
+// Shared image prompt plan (strix/vision/image_prompt.hpp) with the Qwen binding: two images, multi-axis positions,
+// spans and rows in prompt order; the compressed index-key pool rule.
+void test_image_prompt_plan() {
+    const auto b = qwen_vision::qwen4_image_prompt_binding();
+    CHECK(b.width == 2048 && b.image_token == 248056 && b.multi_axis);
+    const std::uint32_t I = b.image_token;
+    auto rows_of = [&](std::uint32_t n, std::uint16_t fill) {
+        session::EmbedRows r;
+        r.rows = n;
+        r.width = b.width;
+        r.real_token_id = I;
+        r.data.assign(std::size_t{n} * b.width, fill);
+        return r;
+    };
+    const session::EmbedRows a = rows_of(6, 1), c = rows_of(4, 2);  // grids 2x3 and 2x2
+    // text 0..2, image A at 3..8, text 9..10, image B at 11..14, text 15..16
+    std::vector<std::uint32_t> ids{1, 2, 3};
+    ids.insert(ids.end(), 6, I);
+    ids.insert(ids.end(), {4, 5});
+    ids.insert(ids.end(), 4, I);
+    ids.insert(ids.end(), {6, 7});
+    const vision::ImageRowsInput in[2]{{&a, 2, 3}, {&c, 2, 2}};
+    const auto plan = vision::plan_image_prompt(ids, in, b, 32);
+    CHECK(plan.spans.size() == 2 && plan.spans[0].first == 3 && plan.spans[0].count == 6 && plan.spans[1].first == 11 &&
+          plan.spans[1].row == 6 && plan.image_rows() == 10 && plan.rows[6U * 2048U] == 2);
+    CHECK(plan.positions.size() == 32);
+    // Raw positions: text 0,1,2; A base 3 rows (3+0,3+r,3+c) next 3+2+1=6? max lm coord 2 -> next = 3 + 2 + 1 = 6;
+    // text 6,7; B base 8, max 1 -> next 10; text 10,11. delta = 12 - 17 = -5, every row shifted by +5.
+    CHECK(plan.delta == -5);
+    CHECK(plan.positions[0] == (std::array<std::int64_t, 3>{5, 5, 5}));
+    CHECK(plan.positions[3 + 5] == (std::array<std::int64_t, 3>{8, 9, 10}));   // A row 5 = (0, 1, 2)
+    CHECK(plan.positions[11 + 3] == (std::array<std::int64_t, 3>{13, 14, 14})); // B row 3 = (0, 1, 1)
+    CHECK(plan.positions[16] == (std::array<std::int64_t, 3>{16, 16, 16}));     // last text row at its KV index
+    CHECK(plan.positions[20] == (std::array<std::int64_t, 3>{20, 20, 20}));     // decode: native
+    // Refusals: a run of another length, an extra run.
+    const vision::ImageRowsInput one[1]{{&a, 2, 3}};
+    CHECK(throws([&] { (void)vision::plan_image_prompt(ids, one, b, 32); }));
+    const vision::ImageRowsInput bad[2]{{&a, 3, 3}, {&c, 2, 2}};
+    CHECK(throws([&] { (void)vision::plan_image_prompt(ids, bad, b, 32); }));
+    // Text only: nothing to open.
+    const std::vector<std::uint32_t> text{1, 2, 3};
+    CHECK(vision::plan_image_prompt(text, std::span<const vision::ImageRowsInput>{}, b, 8).empty());
+
+    // Compressed index-key pool (model reference: the indexer pools each group of compress_ratio KV rows by mean,
+    // norms it, then rotates it with the cos / sin of the group's FIRST row, its full (t, h, w) M-RoPE position).
+    // The engines' pool kernels rotate a group at the table row token_start = group * ratio
+    // (hip_qsa_prefill_stages.inc block_pool_kernel, cuda attn_index_prepare_body.inc block_pool_kernel_body); with the
+    // per-row table that row holds exactly the first row's multi-axis coefficients. Check on the plan: the group of
+    // KV rows 4..7 (inside image A) reads row 4 = A row 1 = (0, 0, 1).
+    const auto axis = qwen_vision::qwen4_rotary_axis();
+    std::vector<float> native(64U * 64U);
+    for (std::size_t i = 0; i < native.size(); ++i) native[i] = static_cast<float>(i);
+    std::vector<float> table(plan.positions.size() * 64U);
+    vision::mrope_gather_rows<32>(native, plan.positions, axis, table);
+    const std::uint64_t ratio = 4, group = 1, first = group * ratio;
+    CHECK(plan.positions[first] == (std::array<std::int64_t, 3>{8, 8, 9}));
+    for (unsigned j = 0; j < 32U; ++j)
+        CHECK(table[first * 64U + 2U * j] == native[static_cast<std::size_t>(plan.positions[first][axis[j]]) * 64U + 2U * j]);
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +595,7 @@ int main() {
         test_tower_and_span();
         test_mrope_axis();
         test_engine_rows();
+        test_image_prompt_plan();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL exception: %s\n", e.what());
         return 1;

@@ -464,10 +464,8 @@ struct Prefill::Impl : BlockFields {
     std::function<void(std::uint32_t)> after_layer;        // called (host) after layer l's launches of a block
     am::Tables tables{};
     qsa::RopeTable* rope = nullptr;
-    qsa::RopeTable* rope_native = nullptr;
-    std::uint16_t* image_rows = nullptr;               // set_image_rows: [count][kHidden] BF16
-    std::uint64_t image_first = 0;
-    std::uint32_t image_count = 0, image_token = 0;             // set_mrope_rows: the native table while `rope` is a gathered copy
+    qsa::RopeTable* rope_native = nullptr;             // set_rotary_rows: the native table while `rope` is a gathered copy
+    cuda_core::ImageRowSplice image_rows;              // set_image_rows
     weight::WeightMap source_weights;
     std::vector<weight::LegacyConversion> source_conversions;
     weight::TensorLaunchPlans qsa_output_weight_plans;
@@ -523,8 +521,7 @@ struct Prefill::Impl : BlockFields {
         if (mtp_stash_next) cudaFree(mtp_stash_next);
         if (gdn_replay) cudaFree(gdn_replay);
         if (gdn_replay_pinned) cudaFreeHost(gdn_replay_pinned);
-        if (rope_native) { cudaFree(rope); rope = rope_native; }  // set_mrope_rows left a gathered table
-        if (image_rows) cudaFree(image_rows);
+        if (rope_native) { cudaFree(rope); rope = rope_native; }  // set_rotary_rows left a gathered table
     }
     std::size_t graph_cap = 512;                   // layouts up to 16 rows (C8 with 1-draft windows: 256)
     std::uint64_t graph_clock = 0, graph_captures = 0, graph_replays = 0, graph_evictions = 0, eager_windows = 0;
@@ -1811,79 +1808,33 @@ Prefill::Prefill(const Config& config) : impl_(std::make_unique<Impl>()) {
     }
 }
 
-namespace {
-struct MropeAxis { std::uint8_t axis[32]; };
-// out[p][j] = native[positions[p][axis[j]]][j] for p < rows; native rows elsewhere.
-__global__ void mrope_gather_kernel(const qsa::RopeTable* native, const std::int64_t* positions, std::uint64_t rows,
-                                    std::uint64_t extent, MropeAxis map, qsa::RopeTable* out) {
-    const std::uint64_t p = blockIdx.x;
-    const unsigned j = threadIdx.x;
-    if (p >= extent || j >= 32U) return;
-    const std::uint64_t q = p < rows ? static_cast<std::uint64_t>(positions[p * 3ULL + map.axis[j]]) : p;
-    out[p * 32ULL + j] = native[q * 32ULL + j];
-}
-}  // namespace
-
-void Prefill::set_image_rows(const std::uint16_t* rows, std::uint32_t count, std::uint64_t first_position, std::uint32_t token) {
+void Prefill::set_image_rows(const std::uint16_t* rows, std::uint64_t total_rows, std::uint32_t width,
+                             std::span<const cuda_core::ImageRowSplice::Span> spans, std::uint32_t token) {
     auto& m = *impl_;
-    if (m.image_rows) {
-        ck(cudaStreamSynchronize(m.stream), "image rows clear");
-        ck(cudaFree(m.image_rows), "image rows free");
-        m.image_rows = nullptr;
-    }
-    m.image_count = 0;
-    if (count == 0) return;
-    if (rows == nullptr || first_position + count > m.cfg.max_positions) throw std::invalid_argument("image rows: span outside the context");
-    ck(cudaMalloc(&m.image_rows, std::uint64_t{count} * kHidden * sizeof(std::uint16_t)), "image rows");
-    ck(cudaMemcpy(m.image_rows, rows, std::uint64_t{count} * kHidden * sizeof(std::uint16_t), cudaMemcpyHostToDevice), "image rows upload");
-    m.image_first = first_position;
-    m.image_count = count;
-    m.image_token = token;
+    if (!spans.empty() && width != kHidden) throw std::invalid_argument("image rows: width differs from the model's hidden size");
+    m.image_rows.set(rows, total_rows, kHidden, std::vector<cuda_core::ImageRowSplice::Span>(spans.begin(), spans.end()), token,
+                     m.cfg.max_positions, m.stream);
 }
 
-void Prefill::set_mrope_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis) {
+void Prefill::set_rotary_rows(std::span<const std::array<std::int64_t, 3>> positions, const std::array<std::uint8_t, 32>& axis) {
     auto& m = *impl_;
-    if (positions.empty()) {
-        if (m.rope_native) {
-            ck(cudaStreamSynchronize(m.stream), "mrope clear");
-            ck(cudaFree(m.rope), "mrope free");
-            m.rope = m.rope_native;
-            m.rope_native = nullptr;
-        }
-        return;
+    if (m.rope_native) {  // drop a previous gathered table
+        ck(cudaStreamSynchronize(m.stream), "rotary rows clear");
+        ck(cudaFree(m.rope), "rotary rows free");
+        m.rope = m.rope_native;
+        m.rope_native = nullptr;
     }
-    if (m.use_graphs) throw std::invalid_argument("multi-axis rotary rows run eager only (STRIX_QRTX_GRAPHS=0)");
+    if (positions.empty()) return;
+    if (m.use_graphs) throw std::invalid_argument("per-row rotary rows run eager only (STRIX_QRTX_GRAPHS=0)");
     // MTP stays bound: its rows keep the native table and token embeddings, so over an image span they only change
     // which drafts are proposed; the target verifies every token.
-    const std::uint64_t extent = m.cfg.max_positions;
-    if (positions.size() > extent) throw std::invalid_argument("multi-axis rotary rows exceed the rope table");
-    MropeAxis map{};
-    for (unsigned j = 0; j < 32U; ++j) {
-        if (axis[j] > 2U) throw std::invalid_argument("multi-axis rotary rows: axis");
-        map.axis[j] = axis[j];
-    }
-    for (const auto& p : positions)
-        for (const auto v : p)
-            if (v < 0 || static_cast<std::uint64_t>(v) >= extent) throw std::invalid_argument("multi-axis rotary rows: position outside the rope table");
-    set_mrope_rows({}, axis);  // drop a previous gathered table
-    std::int64_t* dev_positions = nullptr;
-    qsa::RopeTable* gathered = nullptr;
-    ck(cudaMalloc(&dev_positions, positions.size_bytes()), "mrope positions");
-    try {
-        ck(cudaMalloc(&gathered, extent * 32ULL * sizeof(qsa::RopeTable)), "mrope table");
-        ck(cudaMemcpyAsync(dev_positions, positions.data(), positions.size_bytes(), cudaMemcpyHostToDevice, m.stream), "mrope upload");
-        mrope_gather_kernel<<<static_cast<unsigned>(extent), 32, 0, m.stream>>>(m.rope, dev_positions, positions.size(), extent, map, gathered);
-        ck(cudaGetLastError(), "mrope gather");
-        ck(cudaStreamSynchronize(m.stream), "mrope gather");
-    } catch (...) {
-        if (gathered) (void)cudaFree(gathered);
-        (void)cudaFree(dev_positions);
-        throw;
-    }
-    (void)cudaFree(dev_positions);
+    auto* gathered = static_cast<qsa::RopeTable*>(
+        cuda_core::gather_rotary_rows(m.rope, sizeof(qsa::RopeTable), m.cfg.max_positions, positions, axis, m.stream));
     m.rope_native = m.rope;
     m.rope = gathered;
 }
+
+std::uint32_t Prefill::hidden_size() const noexcept { return static_cast<std::uint32_t>(kHidden); }
 
 Prefill::~Prefill() = default;
 const weight::WeightMap& Prefill::weight_map() const noexcept { return impl_->source_weights; }
@@ -1960,16 +1911,9 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
     nv.push("embed");
     hc::token_embedding(w.get("token_embd.weight"), ids, pad, emb, stream);
-    if (image_count != 0)  // image prompt: the rows of the positions inside the span replace the looked-up rows
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const std::uint64_t p0 = seg[i].p0, p1 = p0 + seg[i].rows;
-            const std::uint64_t a = std::max(p0, image_first), b = std::min(p1, image_first + image_count);
-            for (std::uint64_t p = a; p < b; ++p)
-                if (seg[i].tokens[p - p0] != image_token) throw std::invalid_argument("image rows: a replaced position does not carry the image token");
-            if (a < b)
-                ck(cudaMemcpyAsync(emb + (seg[i].offset + (a - p0)) * kHidden, image_rows + (a - image_first) * kHidden,
-                                   (b - a) * kHidden * sizeof(std::uint16_t), cudaMemcpyDeviceToDevice, stream), "image rows");
-        }
+    if (image_rows.active())  // image prompt: the rows of the positions inside a span replace the looked-up rows
+        for (std::uint32_t i = 0; i < count; ++i)
+            image_rows.apply(seg[i].p0, seg[i].rows, seg[i].tokens, emb + seg[i].offset * kHidden, stream);
     hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
     std::uint16_t* wide = wide_a;

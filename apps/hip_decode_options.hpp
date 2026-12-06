@@ -42,6 +42,7 @@
 #include "strix/session/drafter_discovery.hpp"
 #include "strix/session/speculation_default.hpp"
 #include "strix/spec/wide_window.hpp"
+#include "strix/spec/lookup/history_copy.hpp"
 #include "strix/mtp_depth_window_controller.hpp"
 #include "strix/spec/mtp/mtp_decode_policy.hpp"
 #include "strix/spec/mtp/mtp_depth_policy.hpp"
@@ -181,6 +182,8 @@ struct MtpCliOptions {
     // default (=auto) runs it wherever it is admissible: its learned per-request gate stays closed unless
     // the output copies the context.
     bool ngram_draft=false,ngram_off=false;
+    lookup::HistoryCopyMode history_copy=lookup::HistoryCopyMode::off;
+    bool history_copy_ordinary_controller=true;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
@@ -677,6 +680,38 @@ struct Options {
 // Qualification only: the bound production MTP command, independent of the
 // storage/certificate identity. Q4 weights derive from the pinned sidecar bytes;
 // auto vocabulary contents are checked separately before constructing FAMILY.
+inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o) noexcept {
+    const auto tier=o.product_profile.profile;
+    const bool native_window=o.mtp.enabled && o.mtp.draft_chain && o.mtp.window_prefix && o.mtp.window_rows &&
+        !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
+    return lookup::resolve_history_copy(o.mtp.history_copy,
+        tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
+        native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
+}
+
+inline const char* mtp_history_copy_reason(lookup::HistoryCopyAdmission admission) noexcept {
+    using enum lookup::HistoryCopyAdmission;
+    switch(admission) {
+    case off: return "off";
+    case tier: return "tier";
+    case route: return "route";
+    case selection: return "selection";
+    case controller: return "controller";
+    case gpu: return "admitted-for-greedy-prefix-windows";
+    }
+    return "route";
+}
+
+inline serve::Json mtp_history_copy_policy(const Options& o) {
+    const auto admission=mtp_history_copy_admission(o);
+    auto json=serve::Json::object();
+    json.set("requested",serve::Json(o.mtp.history_copy==lookup::HistoryCopyMode::gpu?"gpu":"off"));
+    json.set("admitted",serve::Json(admission==lookup::HistoryCopyAdmission::gpu));
+    json.set("reason",serve::Json(mtp_history_copy_reason(admission)));
+    json.set("identity",serve::Json(std::string(lookup::history_copy_identity)));
+    return json;
+}
+
 inline bool cache_mtp_contract_qualified(const Options& o) {
     const auto& m=o.mtp;
     return m.enabled==true &&
@@ -4396,6 +4431,13 @@ inline Options parse_options(
     // The capability prompt route is on by default (with or without a drafter bundle; the bundle's verify window is
     // that route's window); STRIX_QWEN_PROMPT_CAPABILITY=0 turns it off. The resolver still admits it only for a
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
+    if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
+        options.mtp.history_copy = lookup::parse_history_copy_mode(history);
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+        const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
+        options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
+            !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);
+    }
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
     options.prompt_grouped_moe_request =
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));

@@ -68,6 +68,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_HISTORY_COPY", YarnEnvironmentClass::nonrotary, "off|gpu"},
     // Serving prompt-group size by load (STRIX_PROMPT_BATCH_AUTO) and sampled MTP acceptance (STRIX_MTP_SAMPLED_ACCEPT): both are inert on this route.
     // yarn_route_refusal refuses HTTP serving and MTP sampling before either reader runs, so the variables choose nothing and the composition profile
     // can export them (the sampled reader accepts rejection or coupled, src/token_sampling.cpp:68).

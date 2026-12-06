@@ -700,9 +700,12 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         for (const auto* tier : {"exact", "fast", "turbo"}) {
             // The server arm is this function's serving command line (a server needs its tiled MTP route); the rank
             // arm is the same words without the serving switches.
+            // A server resolves the FAST cells (fast_regimes) at its context bound and the rank at its prompt length:
+            // a context inside the qualified 8,192-token band puts both arms in the same regime (above it the server
+            // keeps those rows provisional; checked below).
             auto request_words = args;
             for (const auto& [flag, value] : {std::pair<const char*, const char*>{"--profile", tier},
-                                              {"--prefill-moe-route-prune", "off"}}) {
+                                              {"--prefill-moe-route-prune", "off"}, {"--context", "8192"}}) {
                 const auto it = std::find(request_words.begin(), request_words.end(), flag);
                 if (it == request_words.end()) request_words.insert(request_words.end(), {flag, value});
                 else *(it + 1) = value;
@@ -746,6 +749,23 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
                        "Qwen HIP matched request facts produce the full same profile receipt");
             }
         }
+        // Above the 8,192-token band a server (C24576) cannot claim the 8K FAST gate at start-up, while a short rank
+        // prompt does.
+        auto server_words = args;
+        if (const auto it = std::find(server_words.begin(), server_words.end(), "--profile"); it != server_words.end())
+            *(it + 1) = "fast";
+        else server_words.insert(server_words.end(), {"--profile", "fast"});
+        auto rank_words = server_words;
+        std::erase(rank_words, std::string("--http-serve"));
+        if (const auto batch = std::find(rank_words.begin(), rank_words.end(), "--http-batch"); batch != rank_words.end())
+            rank_words.erase(batch, batch + 2);
+        const auto server_wide = parsed_options(std::move(server_words)).product_profile;
+        const auto rank_short = parsed_options(std::move(rank_words)).product_profile;
+        const auto* wide = server_wide.find("qsa_budget");
+        const auto* narrow = rank_short.find("qsa_budget");
+        expect(wide && narrow && wide->value == narrow->value && wide->status == strix::qwen::profile::Status::provisional &&
+                   narrow->status == strix::qwen::profile::Status::set,
+               "Qwen HIP: a server above the 8K band keeps the FAST bundle provisional; a short rank prompt qualifies");
     }
     {
         // Native joining gate shape: pinned MTP server args (C24576, T8192 serving prefill),

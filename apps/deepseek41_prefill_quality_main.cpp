@@ -115,6 +115,7 @@ std::string numerical_config(const PrefillOptions& a, const PrefillOptions& load
       << "\nrow_split=" << load.row_split << "\nquality_head_rows=" << load.quality_head_rows << "\nmax_positions=" << load.max_positions
       << "\nwindow_rows=" << load.window_rows << "\nworld=" << load.world
       << "\nfast_dense_min_rows=" << strix::ds41::fast_profile::dense_min_rows() << "\n";
+    if (a.prompt_q8_f16) o << "prompt_q8=q8-prompt-f16-v1\n";
     std::vector<std::string> env;
     for (char** e = environ; e && *e; ++e)
         if (std::strncmp(*e, "STRIX_", 6) == 0) env.emplace_back(*e);

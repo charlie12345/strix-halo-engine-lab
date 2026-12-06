@@ -914,6 +914,10 @@ int run(int argc, char** argv) {
                             promotion_execution};
     const auto resolved = hp::resolve(regime, inputs);
     const auto& profile = resolved->resolution;
+    const auto load_profile = strix::hy4::forward_profile(profile);
+    if (load_profile.prompt_q8_f16 && tp_rank >= 0)
+        throw std::invalid_argument("STRIX_HY4_PROMPT_Q8_F16 requires one-node FAST or TURBO");
+    o.prompt_q8_f16 = load_profile.prompt_q8_f16;
     o.prefill_expert_a8 = resolved->prefill_expert_a8;
     // A run that spells the promotion key prints its profile receipt (levers.LEVER.promotion_reference), the evidence a
     // promotion seal reads.
@@ -926,7 +930,6 @@ int run(int argc, char** argv) {
         std::cout << config.dump() << '\n';
         return 0;
     }
-    const auto load_profile = strix::hy4::forward_profile(profile);
     if (!rows_explicit) o.prompt_rows = load_profile.prompt_rows.value_or(o.prompt_rows);
     if (!head_explicit) o.head_q8 = load_profile.head_q8.value_or(o.head_q8);
     o.decode_iu4 = load_profile.decode_iu4;

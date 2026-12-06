@@ -4995,7 +4995,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         PATH_SUFFIXES lib lib64
         REQUIRED
     )
-    add_library(strix_tiled_core STATIC src/core/wmma_tiled.hip)
+    add_library(strix_tiled_core STATIC src/core/wmma_tiled.hip src/core/hip_prompt_projection.hip)
     target_include_directories(strix_tiled_core PUBLIC src include PRIVATE "${STRIX_HIP_INCLUDE_DIR}")
     target_compile_options(strix_tiled_core PRIVATE -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off
         -fhip-fp32-correctly-rounded-divide-sqrt)
@@ -6563,6 +6563,15 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-dense-f16-tiled-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-dense-f16-tiled-tests)
         add_test(NAME strix-hip-dense-f16-tiled-tests COMMAND strix-hip-dense-f16-tiled-tests)
+        # Shared Q8 FP16 prompt projection through try_q8_f16: FP32 and BF16+bias publication vs an FP64 reference, tails.
+        add_executable(strix-hip-prompt-projection-tests tests/hip_prompt_projection_tests.hip)
+        set_target_properties(strix-hip-prompt-projection-tests PROPERTIES
+            HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-prompt-projection-tests PRIVATE
+            ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
+        target_link_libraries(strix-hip-prompt-projection-tests PRIVATE strix_tiled_core strix_hip_runtime)
+        strix_target_warnings(strix-hip-prompt-projection-tests)
+        add_test(NAME strix-hip-prompt-projection-tests COMMAND strix-hip-prompt-projection-tests)
         # Decoded row images (e4m3_b128 / mxfp4_b32) on the f16 projection tile (FAST) vs FP64 reference + row sweep.
         add_executable(strix-hip-decoded-f16-staging-tests tests/hip_decoded_f16_staging_tests.hip)
         set_target_properties(strix-hip-decoded-f16-staging-tests PROPERTIES
@@ -7649,6 +7658,10 @@ if(BUILD_TESTING)
     target_link_libraries(strix-deepseek41-pair-defaults-tests PRIVATE strix_ds41_runtime)
     strix_target_warnings(strix-deepseek41-pair-defaults-tests)
     add_test(NAME strix-deepseek41-pair-defaults-tests COMMAND strix-deepseek41-pair-defaults-tests)
+    add_executable(strix-prompt-projection-contract-tests tests/prompt_projection_contract_tests.cpp)
+    target_compile_features(strix-prompt-projection-contract-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-prompt-projection-contract-tests)
+    add_test(NAME strix-prompt-projection-contract-tests COMMAND strix-prompt-projection-contract-tests)
 endif()
 if(BUILD_TESTING AND NOT STRIX_CUDA_DS41_ONLY)
     add_subdirectory(tests/ds41_session_owner)
@@ -8196,7 +8209,7 @@ endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_device_prefill STATIC src/hip_deepseek41_prefill.hip)
     target_link_libraries(strix_ds41_device_prefill PUBLIC strix_ds41_xport strix_ds41_device_forward strix_ds41_prefill_hip strix_ds41_layer_hip
-        strix_ds41_attention_hip strix_dist)
+        strix_ds41_attention_hip strix_dist PRIVATE strix_tiled_core)
     target_include_directories(strix_ds41_device_prefill PUBLIC include "${STRIX_HIP_INCLUDE_DIR}")
     set_target_properties(strix_ds41_device_prefill PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
     target_compile_options(strix_ds41_device_prefill PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off

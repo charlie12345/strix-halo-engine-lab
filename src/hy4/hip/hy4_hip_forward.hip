@@ -21,6 +21,7 @@
 #include "attn_core/group_select_kernel.hpp"
 #include "attn_core/sparse_flash_mla.hpp"
 #include "core/f16_dense_q8a8.hpp"
+#include "core/hip_prompt_projection.hpp"
 #include "core/hc_core.hpp"
 #include "core/wmma_tiled.hpp"
 #include "core/hip_range_weight_loader.hpp"
@@ -166,6 +167,8 @@ struct Forward::Impl {
     // Explicit candidate until the grouped attention projections pass the model identity check.
     bool attn_group = false;
     bool pf_expert_a8 = false;
+    bool prompt_q8_f16 = false;
+    bool window_q8_f16 = false;
     bool pf_store_epilogue = true;  // STRIX_HY4_PF_STORE_EPILOGUE: prompt windows' bf16 epilogues in the producer's store (EXACT)
     bool q_image = false;           // pf_store_epilogue: K_b stores the bf16 query operand image in the GEMM (allocate_prompt)
     // STRIX_HY4_PF_MHA (FAST, default off until gate v2): the sliding layers' prompt attention in the expanded-MHA form
@@ -1628,6 +1631,9 @@ struct Forward::Impl {
             throw std::runtime_error("hy4 hip forward: shape of " + name);
         a8_drop(y);
         if (tw.type == 8U) {
+            if (window_q8_f16 && round && strix::core::prompt_projection::try_q8_f16(
+                    {tw.p, x, y, width, outputs, R, width, outputs, bias, true}, s))
+                return;
             // pf_store_epilogue: the epilogue below runs in the GEMM's store instead (same function, same FP32 sum: same bits)
             const bool fused = round && pf_store_epilogue;
             q8a8_rows(tw.p, width, outputs, R, x, width, y, outputs, 1U, 0U, 0U, fused, bias);
@@ -1657,7 +1663,14 @@ struct Forward::Impl {
     void linear_rows_pre(const std::string& name, const Pre& op, Separate&& separate, float* x, std::uint32_t width, std::uint32_t outputs,
                          std::uint32_t R, float* y) {
         const std::uint32_t pitch = strix::a8_row_pitch(width);
-        if (!pf_a8_producer || t(name).type != 8U || width % 32U != 0U || R > rmax) {
+        const auto& weight = t(name);
+        if (window_q8_f16 && weight.type == 8U && strix::core::prompt_projection::supports_q8_f16(
+                {weight.p, x, y, width, outputs, R, width, outputs})) {
+            separate();
+            linear_rows(name, x, width, outputs, R, y);
+            return;
+        }
+        if (!pf_a8_producer || weight.type != 8U || width % 32U != 0U || R > rmax) {
             separate();
             linear_rows(name, x, width, outputs, R, y);
             return;
@@ -2028,6 +2041,11 @@ struct Forward::Impl {
     // window's Engram rows stay queued for its later ranges (released by the last range or engram_release_all).
     void prefill_window(std::uint32_t p0, std::uint32_t R, bool head, bool resident = false, bool keep_engram = false,
                         const std::function<void()>& prefetch_next = {}) {
+        struct PromptScope {
+            bool& active;
+            ~PromptScope() { active = false; }
+        } projection_scope{window_q8_f16};
+        window_q8_f16 = prompt_q8_f16;
         engram_submit(p0, R, [this](std::uint32_t q) { return tokens[q]; });  // no-op when prefill() queued it ahead
         struct EngramRelease {  // after the window sync below (or on a throw): the uploads have consumed the rows
             Impl& m;
@@ -2880,6 +2898,7 @@ Forward::Forward(const ForwardOptions& o) : impl_(std::make_unique<Impl>()) {
     impl_->head_q8_on = o.head_q8;
     impl_->iu4_set = o.decode_iu4;
     impl_->pf_expert_a8 = o.prefill_expert_a8;
+    impl_->prompt_q8_f16 = o.prompt_q8_f16;
     impl_->q6_set = o.decode_q6;
     impl_->nx.on = o.nextn;  // before load(): wanted() admits the next-token block
     impl_->nx.head = o.nextn_head;

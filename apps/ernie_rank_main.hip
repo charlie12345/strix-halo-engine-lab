@@ -730,6 +730,7 @@ int run(int argc, char** argv) {
         const pr::RankOptions options{
             .layout = layout,
             .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4 && !use_decoded_tile &&
+                                !settings.prompt_e4m3_f16 &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),

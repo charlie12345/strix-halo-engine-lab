@@ -253,6 +253,7 @@ namespace {
 bool startup_explicit(const strix::profile::Resolution& startup) {
     namespace p = strix::profile;
     return std::any_of(startup.entries.begin(), startup.entries.end(), [](const p::Entry& entry) {
+        if (entry.lever->name == "prompt_q8_f16" && entry.value == "0") return false;
         return entry.status == p::Status::off || entry.status == p::Status::explicit_env ||
                entry.status == p::Status::explicit_cli;
     });
@@ -312,6 +313,7 @@ std::string prefill_profile_decline(const strix::profile::Resolution& startup, c
         {o.attention_lanes != 4U, "attention_lanes != 4"},
         {o.moe_chunk_rows != 0U && o.moe_chunk_rows != 4096U, "moe_chunk_rows"},
         {!o.engram_direct_io, "engram direct I/O off"}, {o.fp16_dense, "explicit fp16 dense"},
+        {o.prompt_q8_f16, "explicit prompt Q8 FP16"},
         {o.bf16_attention, "explicit bf16 attention"}, {o.fast_attention, "explicit fast attention"},
         {o.fast_dense, "explicit fast dense"}, {o.fast_moe, "explicit fast moe"}, {o.fast_engram, "explicit fast engram"},
         {o.fast_shared, "explicit fast shared"}, {o.fast_moe_f16, "explicit fast moe f16"}, {o.fast_i4 > 0, "explicit fast i4"},
@@ -458,6 +460,11 @@ Resolved resolve(App app, const std::vector<std::string>& in, const Getenv& raw_
         fast_env.insert_or_assign("STRIX_DS41_FAST_MOE", "0");
     profile_inputs.env = fp::lookup(fast_env, raw_env);
     r.profile = strix::profile::resolve(profile_engine(), profile_inputs);
+    const auto& prompt_f16 = r.profile->find("prompt_q8_f16")->value;
+    if (prompt_f16 != "0" && prompt_f16 != "1")
+        throw std::invalid_argument("STRIX_DS41_PROMPT_Q8_F16 expects 0 or 1");
+    if (prompt_f16 == "1" && r.profile->profile != strix::profile::Name::fast && !r.profile->is_turbo())
+        throw std::invalid_argument("STRIX_DS41_PROMPT_Q8_F16 requires --profile fast or turbo");
     r.kv = strix::session::kv_precision::resolve(r.profile->profile, kv_request, kKvCaps);
     const auto profile_env = strix::profile::exports(*r.profile, fast_env);
     r.set_env = profile_env;

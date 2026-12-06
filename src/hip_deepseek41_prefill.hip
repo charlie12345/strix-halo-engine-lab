@@ -21,6 +21,7 @@
 #include "core/tp_join_sum.hpp"
 #include "core/hip_host_ready.hpp"
 #include "core/layer_read_ahead.hpp"
+#include "core/hip_prompt_projection.hpp"
 #include "core/null_ulp.hpp"
 #include <optional>
 #include "strix/ds41_engram.hpp"
@@ -473,9 +474,18 @@ struct DevicePrefill::Impl {
     bool fast_attn_at(std::uint32_t layer) const {
         return options.fast_attention && layer >= options.approx_layer_first && layer < options.approx_layer_end;
     }
+    // prompt_weight: the Q8 FP16 prompt projection's tensor of a q_a / kv / q_b view, only where prompt_q8_at admits the
+    // layer (else null: the view keeps its dense route)
+    bool prompt_q8_at(std::uint32_t layer) const { return prompt_q8_f16_at(options, layer, exact_dense_from); }
     // true: the view's output A8 (a8_codes) was written
-    bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16) {
+    bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16,
+               const ManifestTensor* prompt_weight = nullptr) {
         (void)input_x;
+        if (options.prompt_q8_f16 && !options.fp16_dense && !dense_exact && prompt_weight != nullptr && prompt_weight->ggml_type == 8U &&
+            !v.exact && v.row_width == 0U && v.k_offset == 0U && v.k_parts == 1U && !v.accumulate && v.a8_codes == nullptr &&
+            core::prompt_projection::try_q8_f16(
+                {v.weight, input_x, v.out, v.width, v.count, v.rows, v.x_stride, v.out_stride}, st))
+            return false;
         if (fp16) {
 #ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
             dense_fp16.enqueue(v,input_x,st,options.fp16_keep_a8);
@@ -1647,6 +1657,7 @@ void DevicePrefill::set_precision_for_new_sequence(const PrefillOptions& p) {
     set_precision_for_new_sequence(p.fp16_dense, p.bf16_attention);
     auto& o = impl_->options;
     o.fp16_projections = p.fp16_projections;
+    o.prompt_q8_f16 = p.prompt_q8_f16;
     o.approx_layer_first = p.approx_layer_first;
     o.approx_layer_end = p.approx_layer_end;
     o.fp16_min_rows = p.fp16_min_rows;
@@ -2830,7 +2841,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                 v.out = s.op == Op::q_a ? m.qr.p + std::size_t{r0} * QA : m.kv.p + std::size_t{r0} * D;
                 v.out_stride = v.count;
                 v.exact = pin_exact(layer, s.op == Op::q_a ? ds41::kDenseQa : ds41::kDenseKv);
-                m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16);
+                m.dense(v, m.x.p + std::size_t{r0} * H, st, fp16,
+                        m.prompt_q8_at(layer) ? m.tensors.at(s.weights[0]) : nullptr);
                 break;
             }
             ds41::Q8A8PrefillView v;
@@ -2971,7 +2983,8 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
                         if (!v.exact && !fp16_q_b && q16_layer && ds41::enqueue_q_b_rope_image(v, reinterpret_cast<std::uint16_t*>(m.q.p), qrope, st))
                             q16_chunk = true;
                         else
-                            m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b);
+                            m.dense(v, m.qr.p + std::size_t{r0} * QA, st, fp16_q_b,
+                                    m.prompt_q8_at(layer) ? m.tensors.at(p + "attn_q_b.weight") : nullptr);
                     } else {
                         ds41::Q8A8PrefillView v;
                         v.weight = q8_rows(m.dev(p + "attn_q_b.weight"), std::size_t{head0} * c.head_dim, QA);
@@ -4358,7 +4371,7 @@ serve::PrefillGroupCapacity DevicePrefill::group_capacity() const noexcept {
     cap.local_rows = m.streams[0].n / (std::size_t{m.model.config.hc_mult} * m.model.config.hidden_size);
     cap.split_class_mask = 1U;
     cap.rejected_class_mask = kSoloRouteClass;  // the dense route class of every member is represented (bit 2 of #591 retired)
-    cap.fast = o.fast_dense || o.fast_moe || o.fast_attention || o.bf16_attention;
+    cap.fast = o.fast_dense || o.fast_moe || o.fast_attention || o.bf16_attention || o.prompt_q8_f16;
     cap.reason = declined != nullptr ? declined :
                  cap.members < 2U ? "no-group-storage" : "eligible-routes-only; member-dense-dispatch-mismatch-solo";
     return cap;

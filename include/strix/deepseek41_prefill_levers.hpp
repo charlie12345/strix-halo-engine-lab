@@ -218,6 +218,7 @@ inline constexpr PrefillLever kPrefillLevers[] = {
     {"STRIX_DS41_PREFILL_WINDOW_MEAN", PrefillLeverClass::reload},
     {"STRIX_DS41_PREPARED_ROOT", PrefillLeverClass::reload},  // where the weights are loaded from
     {"STRIX_DS41_PROFILE_ALLOW_PENDING", PrefillLeverClass::reload},
+    {"STRIX_DS41_PROMPT_Q8_F16", PrefillLeverClass::construct},
     {"STRIX_DS41_QA_KV", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_QNORM_A8", PrefillLeverClass::reload},
     {"STRIX_DS41_R1FUSE_ROUTES", PrefillLeverClass::cached},

@@ -514,6 +514,8 @@ std::string prefix_continuation_decline() {
     if (fp::shared_on())
         add("FAST shared ds41-shared-f16-v1 selects its route by the locally owned rows of each piece (dense_min_rows=" +
             std::to_string(fp::dense_min_rows()) + "): a cache hit or another cut changes the arithmetic of the same prompt");
+    if (strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", false, EnvFlagMatch::exact))
+        add("Q8 FP16 prompt projections depend on the rows of each prefill piece");
     return why;
 }
 
@@ -540,6 +542,8 @@ PrefixNamespace prefix_namespace_from_env(bool expert_tp_decode) {
         t += strix::ds41::fast_profile::attention_flash() ? "prefill_attention=bf16flash-v1;" : "prefill_attention=f16wmma-v1;";
     if (strix::ds41::fast_profile::dense_on())
         t += "prefill_dense=q8a8-f16-v1;dense_min_rows=" + std::to_string(strix::ds41::fast_profile::dense_min_rows()) + ";";
+    if (strix::envcfg::flag("STRIX_DS41_PROMPT_Q8_F16", false, EnvFlagMatch::exact))
+        t += "prefill_q8=q8-prompt-f16-v1;";
     if (strix::ds41::fast_profile::engram_on()) t += "prefill_engram=f16wmma-v1;";
     if (strix::ds41::fast_profile::shared_on()) {
         t += "prefill_shared=q8a8-f16-v1;";

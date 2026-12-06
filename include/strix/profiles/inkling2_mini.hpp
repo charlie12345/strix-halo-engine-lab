@@ -6,6 +6,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
+#include "strix/moe/expert_gemm_override.hpp"
 #include "strix/profile/tensor_w6.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/profile/switch_set.hpp"
@@ -1050,11 +1051,22 @@ inline bool mini_hip_register_grouped_moe(const profile::Resolution& tier) {
            (entry->status == profile::Status::provisional || entry->status == profile::Status::set);
 }
 
-// The TURBO tier of the shared expert body table (moe_core/expert_gemm_select.hpp, Tier::turbo) follows the
-// block-scaled TURBO column: the one binding of the TURBO expert body, read by the command line and the server
-// (configure_mini_decoder also requires the image to have bound).
+[[nodiscard]] inline bool mini_fused_expert_gemm(profile::Name tier) {
+    namespace gemm = moe_core::expert_gemm;
+    return tier == profile::Name::turbo && gemm::override_from_env() == gemm::Override::fused;
+}
+
+[[nodiscard]] inline std::string_view mini_fused_expert_gemm_identity(profile::Name tier) {
+    return mini_fused_expert_gemm(tier) ? moe_core::expert_gemm::kFusedIdentity : std::string_view{};
+}
+
+// The split body keeps its TURBO column policy. The explicit fused body also
+// admits a block-scaled image that the user or a serving preset selects.
 [[nodiscard]] inline bool mini_expert_gemm_turbo(const profile::Resolution& tier) {
-    return tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier);
+    if (tier.profile != profile::Name::turbo) return false;
+    if (mini_block_scaled_moe_from_column(tier)) return true;
+    const auto* entry = tier.find(kMiniBlockScaledMoeDecode);
+    return entry && entry->value == "1" && mini_fused_expert_gemm(tier.profile);
 }
 
 inline bool mini_block_scaled_moe_decode(const profile::Resolution& tier, std::string_view backend) {

@@ -4,9 +4,12 @@
 // stored canonically.
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 #include "moe_core/expert_activation.hpp"
 #include "moe_core/grouped_w4a4.hpp"
 #include "grouped_w4a4_layout.hpp"
+#include "expert_fused.cuh"
 #include "strix/cuda/core/nvfp4_tile.hpp"
 #include "nvfp4_mma.cuh"
 #include "nvfp4_quant.cuh"
@@ -198,6 +201,59 @@ __device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, 
     }
 }
 
+struct GateQuantize {
+    contract::Image image;
+    float row_scale;
+};
+using FusedGateArgs = expert_fused::ProjectionArgs<contract::Args, GateQuantize>;
+using FusedDownArgs = expert_fused::ProjectionArgs<contract::Args, expert_fused::DownTail>;
+
+// Materialize only a CTA-local BF16 tile, overlaying the drained cp.async
+// ring. Each 16-channel group keeps the canonical nearest NVFP4 encoder.
+// The activation cap supplies a common outer scale across all output CTAs.
+template <unsigned Rows, unsigned Fragments>
+__device__ __forceinline__ void store_quantized_gate(const FusedGateArgs& a,
+                                                    const float (&acc)[4][Fragments][4],
+                                                    std::size_t first, unsigned rows, unsigned live,
+                                                    unsigned first_output, unsigned warp, unsigned lane,
+                                                    float outer, std::uint8_t* smem) {
+    namespace act = ::strix::moe_core::expert_activation::detail;
+    const ::strix::moe::SoftcappedSwiglu<act::DeviceMath> activation{a.tiles.gate_cap, a.tiles.up_cap};
+    auto* const local = reinterpret_cast<std::uint16_t*>(smem);
+    __syncthreads();
+#pragma unroll
+    for (unsigned nt = 0U; nt < Fragments; ++nt) {
+        if (nt >= live) continue;
+#pragma unroll
+        for (unsigned z = 0U; z < 4U; ++z) {
+            const unsigned row = acc_row<64U, Rows>(warp, nt, lane, z);
+            if (row >= rows) continue;
+            const float m = __fmul_rn(outer, a.input.row_scale[a.row_index[first + row]]);
+            const unsigned col = lane / 4U + 8U * (z >> 1U);
+#pragma unroll
+            for (unsigned mt = 0U; mt < 2U; ++mt)
+                local[row * 32U + col + 16U * mt] =
+                    act::activate_bf16(activation, __fmul_rn(acc[mt][nt][z], m), __fmul_rn(acc[mt + 2U][nt][z], m));
+        }
+    }
+    __syncthreads();
+
+    const auto image = a.tail.image;
+    const float row_scale = a.tail.row_scale;
+    for (unsigned i = threadIdx.x; i < rows * 2U; i += blockDim.x) {
+        const unsigned row = i / 2U, group = i % 2U;
+        const std::size_t assignment = first + row;
+        const unsigned dst = first_output / 32U + group;
+        float values[16];
+        quant::load_row_group(local + row * 32U, group, values);
+        std::uint32_t words[2];
+        image.scales[assignment * image.scale_row + dst] = quant::encode_values(values, row_scale, words);
+        *reinterpret_cast<uint2*>(image.codes + assignment * image.code_row + 8U * dst) =
+            make_uint2(words[0], words[1]);
+        if (dst == 0U) image.row_scale[assignment] = row_scale;
+    }
+}
+
 // Grid (outputs / Outputs, row slices, tile count). Slice y covers up to Rows
 // rows starting at Rows * y. Stage s (128 inputs) of weight row o: codes + 64 s, scales + 8 s of physical
 // row o; activation row r < slice rows, term t: image row first + r at codes + t K / 2 + 64 s, scales + t K / 16 + 8 s; rows in
@@ -208,8 +264,9 @@ __device__ __forceinline__ void store_nvfp4_activation(const contract::Args& a, 
 // (one FP32 chain per accumulator: block 0 q1, block 0 q2, block 1 q1, ...); same epilogue.
 template <unsigned Terms = 1U, unsigned Outputs = kOutputs, unsigned Rows = kRows,
           unsigned Stages = stage_count(Terms), bool MxFp8 = false, bool Activate = false,
-          bool EvictFirst = false, unsigned Panels = 1U, bool Bf16Out = false>
-__global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) projection(const contract::Args a, bool overlap) {
+          bool EvictFirst = false, unsigned Panels = 1U, bool Bf16Out = false,
+          class ProjArgs = contract::Args>
+__global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) projection(const ProjArgs a, bool overlap) {
     ::strix::cuda_core::resident_tail::enter_if(overlap);
     static_assert(Terms == 1U || Terms == 2U, "one or two terms");
     static_assert(!MxFp8 || Terms == 1U);
@@ -400,7 +457,10 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
     ::strix::cuda::core::ptx::cp_async_wait<0>();
 
     if constexpr (Activate) {
-        if constexpr (MxFp8)
+        if constexpr (std::is_same_v<ProjArgs, FusedGateArgs>)
+            store_quantized_gate<Rows>(a, acc, first, rows, live, first_output, warp, lane,
+                                       tile.weights.outer_scale, smem);
+        else if constexpr (MxFp8)
             store_mxfp8_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane);
         else
             store_nvfp4_activation<Outputs, Rows>(a, acc, first, rows, live, first_output, warp, lane,
@@ -429,15 +489,17 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
             }
         }
     }
+    if constexpr (std::is_same_v<ProjArgs, FusedDownArgs>)
+        expert_fused::combine_down<Outputs, Rows>(a.tail, first, rows, first_output);
 }
 
 
 // ---- Small-M expert-tile launch (moeport B; tile table and grid adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay
 // moe_sm120.py _expert_gemm). A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
 // Activate: the gate-up epilogue of the incumbent decode tile (SiLU*up softcapped, BF16 rows at tiles.rebase_to in sorted order).
-template <class Policy, bool Bf16Out = false, bool Activate = false>
+template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args>
 constexpr auto small_m_projection() {
-    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, Activate, false, Policy::kPanels, Bf16Out>;
+    return &projection<1U, Policy::kBN, Policy::kBM, Policy::kStages, false, Activate, false, Policy::kPanels, Bf16Out, ProjArgs>;
 }
 
 // Plan -> tile descriptors (one thread per plan tile): plan tile i < live = TileRows{weights of expert plan[i], rows
@@ -473,16 +535,21 @@ __device__ __forceinline__ void plan_descriptor(const PlanDescriptorArgs& a, uns
 
 // Grid (cdiv(N, BN), cdiv(tile_rows, BM), max_ctas), the reference grid with x and z swapped (z bounded by the live count).
 // args.tiles: descriptors from plan_descriptor (the small-M prologue), count = max_ctas, tile_count = the live word they wrote.
-template <class Policy, bool Bf16Out = false, bool Activate = false>
-cudaError_t launch_small_m(const contract::Args& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
+template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args>
+cudaError_t launch_small_m(const ProjArgs& args, unsigned max_ctas, unsigned tile_rows, cudaStream_t stream) {
     static_assert(!Activate || Policy::kBN >= 64U, "the gate-up epilogue pairs 64-output tiles");
     // K: whole 128-input panels; a BK 256 policy runs a trailing single panel (projection: stage * Panels + panel < panels).
     if (args.tiles.outputs % Policy::kBN != 0U || args.tiles.inputs % kStageInputs != 0U || args.terms != 1U ||
-        max_ctas == 0U || max_ctas > 65535U || tile_rows == 0U || (Bf16Out && args.bf16_output == nullptr) ||
-        (Activate && args.tiles.rebase_to == nullptr))
+        max_ctas == 0U || max_ctas > 65535U || tile_rows == 0U)
         return cudaErrorInvalidValue;
-    const auto kernel = small_m_projection<Policy, Bf16Out, Activate>();
-    if (Policy::kSmemBytes > kDefaultSharedBytes) {
+    if constexpr (Bf16Out) {
+        if (args.bf16_output == nullptr) return cudaErrorInvalidValue;
+    }
+    if constexpr (Activate && !std::is_same_v<ProjArgs, FusedGateArgs>) {
+        if (args.tiles.rebase_to == nullptr) return cudaErrorInvalidValue;
+    }
+    const auto kernel = small_m_projection<Policy, Bf16Out, Activate, ProjArgs>();
+    if constexpr (Policy::kSmemBytes > kDefaultSharedBytes) {
         const auto attr = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                static_cast<int>(Policy::kSmemBytes));
         if (attr != cudaSuccess) return attr;

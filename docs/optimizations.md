@@ -219,6 +219,12 @@ Engine matrix: inkling2-mini=unaffected, qwen3.8-flash-next=unaffected, qwen3.8-
 
 DeepSeek and GLM bind the HIP option. Inkling, both Qwen engines, MiniMax, Hy4 and Nemotron keep their existing routes.
 
+### HIP completion and prefill scratch
+
+`STRIX_HIP_COMPLETION_SPIN_US` sets the active wait budget for selected HIP reply fences in the CLI and server. The default `0` uses the incumbent blocking wait. An explicit budget from `1` to `1000` polls the recorded event or the submitted stream before falling back to the same blocking wait. Stream replies still take the native synchronization fence before the host reads them. Use a fresh process for each setting.
+
+`STRIX_HIP_PREFILL_CSR_ARENA=1` defers the tiled A8 MoE prefill CSR reservation and its static admission to the first live block. One slab per native prefill owner is sized for its compiled tile and serves subsequent full and partial blocks on that owner's stream. The owner retains it between requests and releases it after draining at teardown. The default `0` retains eager full-tile setup and independent partial-row allocations. The existing prefill memory admission remains conservative on both paths. Native identity and timing qualification are pending for both controls.
+
 <a id="hy4-engram-request-staging-reuse"></a>
 ### Hy4 Engram request staging reuse
 

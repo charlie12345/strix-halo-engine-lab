@@ -241,8 +241,7 @@ bool prepare_first_block_admission(bool early_setup, PrefillConstruction constru
         return false;
     auto setup_session = live;
     hand_off(setup_session);
-    owner.prepare_prefill_geometry(setup_session);
-    return true;
+    return owner.prepare_prefill_geometry(setup_session);
 }
 enum class PrefillOwner : unsigned { single_request, resident_server };
 struct Organization {

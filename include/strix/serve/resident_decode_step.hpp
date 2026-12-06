@@ -44,6 +44,7 @@ struct ResidentDecodeStepMembers {
     bool paged, host_tail, packed, block_scaled;
     lowprec::GroupedDecodeCapability grouped_moe;
     bool graphs, async, drafter;
+    std::string_view block_scaled_body{};
 };
 
 struct ResidentDecodeStepSettings {
@@ -194,7 +195,8 @@ struct ResidentDecodeStepPlan {
             : resident_bf16_head_identity(tensors.wide_bf16_head, tensors.pad_narrow_head);
         const auto fields = std::to_array<std::pair<std::string_view, std::string_view>>({
             {"tier", turbo ? "turbo"sv : "fast"sv},
-            {"moe", members.block_scaled ? lowprec::kBlockScaledDecodeIdentity :
+            {"moe", members.block_scaled
+                ? (members.block_scaled_body.empty() ? lowprec::kBlockScaledDecodeIdentity : members.block_scaled_body) :
                 grouped != "off" ? grouped : members.packed ? "packed-r1"sv : "incumbent-grouped"sv},
             {"expert_bank", members.expert_bank},
             {"moe_tiles", block_scaled() && members.block_scaled ? "narrow"sv : "incumbent"sv},

@@ -3,6 +3,9 @@
 #include "strix/serve/cohort_host_timing.hpp"
 #include "core/pointwise.hpp"
 #include "strix/device/runtime.hpp"
+#if defined(__HIPCC__)
+#include "strix/device/hip_completion_wait.hpp"
+#endif
 #include "strix/serve/speculative_lookahead.hpp"
 #include "strix/spec/speculative_frontier.hpp"
 
@@ -105,7 +108,7 @@ public:
     void wait() const {
         const CohortHostTimingScope::ReplyWait timing;
 #if defined(__HIPCC__)
-        device::native::check(hipEventSynchronize(event_), "receive speculative reply");
+        device::native::check(device::hip_wait_event(event_), "receive speculative reply");
 #else
         device::native::check(cudaEventSynchronize(event_), "receive speculative reply");
 #endif

@@ -646,7 +646,7 @@ inline MiniServeCohort make_mini_device_cohort(
                 ? std::string_view(experts->value) : "checkpoint",
             serve::controller_fusion_enabled() ? dense_policy.cuda_controller : serve::ResidentCudaControllerBand::off,
             selected_kv.paged, tail, packed_decode, block_scaled_moe_decode, wide_grouped_moe,
-            served_graphs, advance, lanes_bound && drafters.block.enabled()}, "load");
+            served_graphs, advance, lanes_bound && drafters.block.enabled(), mini_fused_expert_gemm_identity(opt.tier)}, "load");
     }
 #endif
     if constexpr (kServeHip) {

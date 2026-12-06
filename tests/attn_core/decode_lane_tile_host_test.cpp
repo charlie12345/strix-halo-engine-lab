@@ -432,6 +432,38 @@ void step_split_startup_default() {
     static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, false, false));
 }
 
+// Rows one row-split launch covers: scratch floats / records per row at the
+// launch's split bound (the arithmetic of lanes_detail::row_split_slice_rows).
+constexpr unsigned split_slice_rows(unsigned mixed_rows, unsigned context, unsigned bound) {
+    using Row = strix::attn::DecodeRowSplit;
+    constexpr unsigned heads = 24U, dim = 128U;  // the prepared GQA-3 shape (24 query heads, dim 128)
+    const auto scratch = Row::workspace_floats(strix::serve::row_split_workspace_rows(mixed_rows),
+                                               Row::capacity(context), heads, dim);
+    return static_cast<unsigned>(scratch / Row::workspace_floats(1U, bound, heads, dim));
+}
+
+constexpr bool one_slice_per_pass() {
+    using Row = strix::attn::DecodeRowSplit;
+    for (const unsigned rows : {64U, 128U, 384U, 512U, 1024U})
+        for (const unsigned context : {4096U, 32768U})
+            if (split_slice_rows(rows, context, Row::capacity(context)) < rows ||
+                split_slice_rows(rows, context, Row::capacity(1024U)) < rows)
+                return false;
+    return true;
+}
+
+void row_split_scratch_rows() {
+    using Row = strix::attn::DecodeRowSplit;
+    // The widest mixed pass (wide verify, up to 512 rows) is one launch at the
+    // full-context bound and at the sliding-window bound: no serial slices.
+    static_assert(one_slice_per_pass());
+    static_assert(split_slice_rows(512U, 32768U, Row::capacity(32768U)) == 512U);
+    static_assert(split_slice_rows(384U, 32768U, Row::capacity(32768U)) == 384U);
+    // Bounds: at least 64 rows; never above the cohort table (the slice cap).
+    static_assert(strix::serve::row_split_workspace_rows(1U) == 64U);
+    static_assert(strix::serve::row_split_workspace_rows(4096U) == strix::exec::kCohortTableMaxRows);
+}
+
 }  // namespace
 
 int main() {
@@ -444,5 +476,6 @@ int main() {
     split_sink();
     row_stable_splits();
     resolver();
+    row_split_scratch_rows();
     std::puts("decode lane panels, sliding shards, window partitions, plan, strided coverage, row-stable split/fold and profile PASS");
 }

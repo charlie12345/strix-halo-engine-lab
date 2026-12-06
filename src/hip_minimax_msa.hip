@@ -2,6 +2,7 @@
 // host reference bit for bit (tests/hip_minimax_msa_tests.hip).
 #include "strix/hip_check.hpp"
 #include "strix/hip_minimax_msa.hpp"
+#include "minimax/attn/msa_norm_rope.hpp"
 
 #include <stdexcept>
 #include <string>
@@ -15,33 +16,7 @@ constexpr unsigned kMaxSelBlocks = 8192;     // 1M positions (32 KB of keys in L
 constexpr unsigned kAttnWaves = kGroup;  // one wave per query head of the KV group
 constexpr unsigned kPartial = 2 + kHeadDim;
 
-__device__ __forceinline__ float butterfly_sum(float v) {
-    for (unsigned d = 16; d >= 1; d >>= 1U) v = v + __shfl_xor(v, static_cast<int>(d), 32);
-    return v;
-}
 __device__ __forceinline__ float max_of(float a, float b) { return a < b ? b : a; }  // std::max(a, b)
-
-// Lane l holds dims 4l..4l+3 of one head in x[4]. Norm + RoPE in place (host head_norm_rope order).
-__device__ __forceinline__ void norm_rope_lane(float* x, const float* w, const RopeRow& rope, unsigned lane) {
-    float acc = 0.0F;
-    for (unsigned i = 0; i < kDimsPerLane; ++i) acc = __builtin_fmaf(x[i], x[i], acc);
-    const float sum = butterfly_sum(acc);
-    const float r = 1.0F / __builtin_sqrtf(sum / static_cast<float>(kHeadDim) + kNormEps);
-    for (unsigned i = 0; i < kDimsPerLane; ++i) x[i] = (x[i] * r) * (1.0F + w[lane * kDimsPerLane + i]);
-    float partner[kDimsPerLane];
-    for (unsigned i = 0; i < kDimsPerLane; ++i) partner[i] = __shfl_xor(x[i], 8, 32);
-    if (lane < 8) {  // dims 0..31: a = own, b = dim + 32
-        for (unsigned i = 0; i < kDimsPerLane; ++i) {
-            const unsigned d = lane * kDimsPerLane + i;
-            x[i] = __builtin_fmaf(-partner[i], rope.sin[d], x[i] * rope.cos[d]);
-        }
-    } else if (lane < 16) {  // dims 32..63: b = own, a = dim - 32
-        for (unsigned i = 0; i < kDimsPerLane; ++i) {
-            const unsigned d = (lane - 8) * kDimsPerLane + i;
-            x[i] = __builtin_fmaf(partner[i], rope.sin[d], x[i] * rope.cos[d]);
-        }
-    }
-}
 
 __global__ __launch_bounds__(32) void prep_kernel(PrepView v) {
     const unsigned r = blockIdx.x, item = blockIdx.y, lane = threadIdx.x;

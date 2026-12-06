@@ -3,6 +3,7 @@
 // the gfx1151 disassembly of hip_indexed_attention_launcher (S: line numbers).
 // Every FP operation is an explicit IEEE intrinsic (__fadd_rn, __fmul_rn, __fmaf_rn, __fdiv_rn) in the HIP order.
 #include "../../core/attn_rowgroup_launch.cuh"
+#include "cuda/core/norms/row_math.cuh"
 #include "cuda/core/kv_scalar16.cuh"
 #include "../../core/select_rows.cuh"
 #include "../../core/select_relu_screen.cuh"

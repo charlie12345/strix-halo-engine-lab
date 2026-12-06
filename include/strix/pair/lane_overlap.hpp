@@ -93,12 +93,13 @@ inline DecodeCohorts split_decode_cohorts(std::span<const DecodeRow> rows, std::
     if (stages == 0U) throw std::invalid_argument("decode cohorts: need at least one stage");
     std::vector<std::size_t> order(rows.size());
     std::iota(order.begin(), order.end(), std::size_t{0});
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (!std::isfinite(rows[i].state_cost) || rows[i].state_cost < 0.0)
+    for (const auto& row : rows)
+        if (!std::isfinite(row.state_cost) || row.state_cost < 0.0)
             throw std::invalid_argument("decode cohorts: row state cost must be finite and >= 0");
-        for (std::size_t j = 0; j < i; ++j)
-            if (rows[j].lane == rows[i].lane) throw std::invalid_argument("decode cohorts: duplicate lane");
-    }
+    std::ranges::sort(order, {}, [&](std::size_t i) { return rows[i].lane; });  // one O(n log n) duplicate scan
+    if (std::ranges::adjacent_find(order, {}, [&](std::size_t i) { return rows[i].lane; }) != order.end())
+        throw std::invalid_argument("decode cohorts: duplicate lane");
+    std::iota(order.begin(), order.end(), std::size_t{0});
     std::stable_sort(order.begin(), order.end(),
                      [&](std::size_t x, std::size_t y) { return rows[x].state_cost > rows[y].state_cost; });
     std::vector<double> cost(stages);

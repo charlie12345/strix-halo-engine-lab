@@ -270,8 +270,9 @@ cost comparison. Startup prints the form, route digest and admission reason.
 The ranks keep their respective layers through tiled prefill, any serial prompt
 suffix, and token decode. The Qwen4 cut is before layer 20 (zero-based). The tiled
 seam carries 20,496 bytes per prompt row. The serial seam carries the 16,384-byte
-BF16 residual row forward and an eight-byte token ID back. Rank 1 executes the
-terminal head. Both ranks agree on the route before placing state. Rank 0 owns
+BF16 residual row forward. Rank 0 also sends a 32-byte step or cancellation frame.
+Rank 1 validates its epoch and sequence and returns an eight-byte token ID after
+the terminal head on decode steps. Both ranks agree on the route before placing state. Rank 0 owns
 the HTTP listener, ends the epoch at a token boundary and reopens the pair for the
 next request. The HIP owner currently reserves the full backing on each node,
 so admission checks that envelope in addition to the layer placement plan.

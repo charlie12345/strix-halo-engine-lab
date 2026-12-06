@@ -68,6 +68,7 @@ public:
         receive(in);
     }
     std::string name() const override { return "test-queue"; }
+    [[nodiscard]] long messages_sent() const { return sent_; }
     void abort(const std::string&) override {
         std::lock_guard lock(wire_->m);
         wire_->aborted = true;
@@ -315,7 +316,10 @@ std::size_t test_exact_against_one_node(bool row_count_dependent) {
                                                     static_cast<std::uint32_t>(round + M + m));
                     std::vector<std::uint32_t> ref_ids;
                     one_node(ref, tokens, ref_ids);
+                    const auto sent_before = tl.messages_sent();
                     const auto run = split_round(lead, follow, tl, tf, g, round, tokens, m);
+                    require(tl.messages_sent() - sent_before == 4L + static_cast<long>(VISITS),
+                            "lead sends one message per visit plus open and verdict");
                     ++cases;
                     const bool ok = run.lead.ids == ref_ids && run.follow.ids == ref_ids && run.lead.kept == run.follow.kept &&
                                     same(ref, lead) && same(ref, follow);
@@ -552,7 +556,7 @@ void test_wire_checks() {
     {
         auto wire = std::make_shared<Wire>();
         QueueTransport tl(wire, 0), tf(wire, 1);
-        tl.corrupt_send = 3;  // sends: open hdr, open body, visit0 hdr, visit0 body
+        tl.corrupt_send = 2;  // sends: open header, open body, complete visit 0
         Toy ref, lead, follow;
         const auto tokens = make_window(ref, 3, 6, 5, 1);
         bool threw = false;

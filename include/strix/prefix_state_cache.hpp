@@ -383,10 +383,10 @@ public:
     // the tokens, hashes every block and, with a disk tier, reads which blocks have a checkpoint file and of
     // which class. It takes no cache lock and changes nothing, so it can run on any thread before the request
     // is admitted. find_longest(ticket) then decides under the cache state of that moment and returns what
-    // the one-step lookup returns: it probes the host tier of every block in one lock acquisition, verifies
+    // the one-step lookup returns: it probes the longest candidates first on the host-only path, verifies
     // the stored tokens exactly, and loads a disk checkpoint (payload read, budget credits, certificate
-    // check) itself. Prepared disk metadata is used only while this cache has not published or removed a
-    // checkpoint file since it was read; otherwise the lookup probes the files as the one-step form does.
+    // check) itself when the disk tier participates. Prepared disk metadata is used only while this cache
+    // has not published or removed a checkpoint file since it was read; otherwise the lookup probes the files.
     // probe_disk=false is owned, host-only preparation: hashes/copies only, with no filesystem work.
     [[nodiscard]] PrefixLookupTicket prepare_lookup(const ModelContentIdentity& identity, std::span<const std::uint32_t> tokens,
         std::uint32_t block_rows, std::uint64_t limit, bool probe_disk = true) const;

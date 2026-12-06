@@ -1779,8 +1779,8 @@ unsigned prefill_effective_tune(const Request& request,unsigned count,unsigned d
 // the plain f16x schedule (prologue with the FP16 A image, shared CSR, gate/up, K-quant down; tune 82, or 80 below 96
 // assignments per expert, the rule of prefill_effective_tune). The qpf2k schedule levers (ROUTE, DA16, certificate, core2,
 // SMALL, DIRECT_B, tiers, TILE64, P1) size LDS, images or tables by max_rows / max_top_k (:2644, :1984, :2238) or are qualified
-// on the Qwen geometry only: they are not applied here (witness line); bit-changing view levers (route BF16 / I8, route
-// prune) are refused. The caller merges the raw slot dots (rawdots[r][slot*hidden + o]) as for every other form. CSR capacity
+// on the Qwen geometry only: the unsupported organizations emit a witness. Route I8 and route pruning are refused.
+// The caller merges slot dots (rawdots[r][slot*hidden + o]), in FP32 or from the compact BF16 epilogue. CSR capacity
 // is reserve_prefill_pools(rows) x 10 assignments: a top-16 caller reserves ceil(rows * 16 / 10).
 static void enqueue_prefill_kquant(const Request& request,const PrefillRows& rows,unsigned count,unsigned clear_words,
     const unsigned char* gate,const unsigned char* up,unsigned down_type,const unsigned char* down_weights,hipStream_t stream,int form) {

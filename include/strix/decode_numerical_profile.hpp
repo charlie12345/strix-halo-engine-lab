@@ -183,7 +183,7 @@ inline constexpr bool moe_kquant_prefill_components_admitted(std::uint32_t compo
 struct NumericalProfilePair {
     DecodeNumericalProfile prefill = DecodeNumericalProfile::exact_v5;
     DecodeNumericalProfile decode = DecodeNumericalProfile::exact_v5;
-    // Non-zero exactly when prefill is a fast prefill profile, apart from kFastPrefillMoeKQuant (any profile).
+    // Components of a fast prefill profile, or capability prompt components on the decode profile.
     std::uint32_t fast_components = 0;
     [[nodiscard]] constexpr bool split() const noexcept { return prefill != decode; }
     friend constexpr bool operator==(const NumericalProfilePair&, const NumericalProfilePair&) = default;

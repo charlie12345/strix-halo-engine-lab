@@ -117,11 +117,25 @@ def test_gdn_planes4(tmp):
             offset += active * blocks * 34
         check(new[0] == cv.q8_planes4.GGUF_TYPE and bytes(rebuilt) == raw, name + " preserves scale and code bytes")
 
+    restored = os.path.join(tmp, "restored.gguf")
+    restored_receipt = cv.convert(hf, restored, "q8_0", reuse=packed)
+    check(read_gguf(restored) == (meta_native, tensors_native), "packed reuse restores the native pack byte-for-byte")
+    check(restored_receipt["main"]["reused_tensors"] == len(tensors_native), "packed planes4 tensors reused")
+    mixed = os.path.join(tmp, "mixed.gguf")
+    mixed_selection = (selected[0], "blk.2.attn_gate.weight")
+    cv.convert(hf, mixed, "q8_0", reuse=packed, q8_gdn_planes4=mixed_selection)
+    _, tensors_mixed = read_gguf(mixed)
+    check(tensors_mixed[selected[0]] == tensors_packed[selected[0]], "retained layout preserves packed bytes")
+    check(tensors_mixed[selected[1]] == tensors_native[selected[1]], "omitted matrix restores the native layout")
+    check(tensors_mixed[mixed_selection[1]][0] == cv.q8_planes4.GGUF_TYPE, "new matrix selects the packed layout")
+
     # Partitions are deliberately unrelated to blocks, rows and tiles.
     raw = bytes(i % 251 for i in range(7 * 3 * 34))
     reference = b"".join(cv.q8_planes4.pack_chunks([raw], 96))
     for split in (1, 33, 71, 409, 612):
         assert b"".join(cv.q8_planes4.pack_chunks((raw[i:i+split] for i in range(0, len(raw), split)), 96)) == reference
+        assert b"".join(cv.q8_planes4.unpack_chunks(
+            (reference[i:i+split] for i in range(0, len(reference), split)), 96)) == raw
     for name in ("blk.3.attn_output.weight", "blk.4.attn_qkv.weight", "output.weight"):
         try:
             cv.convert(hf, packed, "q8_0", plan_only=True, q8_gdn_planes4=(name,))

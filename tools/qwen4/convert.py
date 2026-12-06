@@ -553,14 +553,22 @@ def gguf_index(path):
 
 def reuse_from(p, path, exclude=()):
     """Plan items whose name, type and shape equal a tensor of `path` copy its stored bytes instead of re-quantizing
-    (the same deterministic quantizers wrote them). Returns the reused names."""
+    (the same deterministic quantizers wrote them). Q8_0 GDN tensors may also be reused across the two layouts.
+    Returns the reused names."""
     idx, reused = gguf_index(path), []
     for i, (name, shape, gtype, prod) in enumerate(p.items):
         hit = idx.get(name)
-        if name in exclude or not hit or hit[0] != gtype or tuple(hit[1]) != tuple(shape):
+        if name in exclude or not hit or tuple(hit[1]) != tuple(shape):
             continue
+        source_type, _, offset = hit
+        permute = None
+        if source_type != gtype:
+            if ({source_type, gtype} != {GGML_Q8_0, q8_planes4.GGUF_TYPE} or
+                    not GDN_PLANES4_NAME.fullmatch(name)):
+                continue
+            permute = q8_planes4.pack_chunks if gtype == q8_planes4.GGUF_TYPE else q8_planes4.unpack_chunks
 
-        def copy(off=hit[2], n=nbytes(shape, gtype)):
+        def copy(off=offset, n=nbytes(shape, source_type)):
             with open(path, "rb") as f:
                 f.seek(off)
                 while n:
@@ -569,7 +577,11 @@ def reuse_from(p, path, exclude=()):
                         raise Refused("reused pack is truncated: " + path)
                     n -= len(b)
                     yield Raw(b)
-        p.items[i] = (name, shape, gtype, copy)
+        produce = copy
+        if permute:
+            def produce(copy=copy, width=shape[-1], permute=permute):
+                return (Raw(chunk) for chunk in permute(copy(), width))
+        p.items[i] = (name, shape, gtype, produce)
         reused.append(name)
     return reused
 
@@ -964,12 +976,12 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     if pm:
         rec["mtp"] = {"path": mtp_out, "blocks": tc["num_hidden_layers"] + 1, "tensors": len(pm.items),
                       "bytes": sum(nbytes(s, t) for _, s, t, _ in pm.items)}
+    prepare_gdn_planes4(p, q8_gdn_planes4)
     if reuse:
         if os.path.abspath(reuse) == os.path.abspath(out):
             raise Refused("--reuse must name another file than OUT")
         rec["main"]["reused_from"] = os.path.abspath(reuse)
         rec["main"]["reused_tensors"] = len(reuse_from(p, reuse, ple_from_release))
-    prepare_gdn_planes4(p, q8_gdn_planes4)
     planes4_tensors = [name for name, _, gtype, _ in p.items if gtype == q8_planes4.GGUF_TYPE]
     if planes4_tensors:
         rec["main"]["q8_0_planes4"] = planes4_tensors
@@ -1152,8 +1164,8 @@ def main(argv=None):
                          "product rule for q8_0 / q4_k)")
     ap.add_argument("--ple-proj-q8", action="store_true",
                     help="quantize PLE key/value from the release as Q8_0 (TURBO candidate; default BF16)")
-    ap.add_argument("--reuse", metavar="GGUF", help="copy the stored bytes of every tensor whose name, type and shape "
-                    "equal one of this earlier pack (e.g. only the PLE table changes)")
+    ap.add_argument("--reuse", metavar="GGUF", help="copy matching tensors from an earlier pack, converting Q8_0 GDN "
+                    "layouts by byte permutation when needed")
     ap.add_argument("--repack-ple", metavar="PACK", help="write OUT = PACK with only its BF16 PLE table re-stored as "
                     "--ple-type (default iq4_nl); no release needed")
     ap.add_argument("--take-from", metavar="GGUF[,GGUF2]", help="copy the tensors matching --take byte for byte, with their "

@@ -6654,10 +6654,12 @@ static int run_decode_entry(
         // Plans, streams, arenas, prepared tensor maps and pool reservations above already
         // precede this timer. Move only the remaining immutable first-block admission here;
         // this is startup work, not removed work. No prompt is read or kernel launched.
-        if (options.early_setup && known_prefill_plan && known_prefix_owner &&
-            !options.mtp.enabled && !options.http_serve && !session_cache_enabled && !prefix_state &&
-            !rtx_state_session && options.tokens.size()>=known_prefill_plan->logical_rows &&
-            session.next_position==0 && generation_request_timing_enabled) {
+        if (strix::qpf2k::startup_first_block_decline({.early_setup=options.early_setup,
+                .tiled_owner=known_prefill_plan && known_prefix_owner, .mtp=options.mtp.enabled,
+                .http_serve=options.http_serve, .session_cache=session_cache_enabled, .prefix_state=bool(prefix_state),
+                .rtx_state=bool(rtx_state_session), .request_timing=generation_request_timing_enabled,
+                .prompt_rows=options.tokens.size(), .tile_rows=known_prefill_plan ? known_prefill_plan->logical_rows : 0U,
+                .next_position=session.next_position}).empty()) {
             const auto setup_start=std::chrono::steady_clock::now();
             // Use the existing sibling handoff on a copy; the live decode session and
             // persistent state stay at their original frontier until the real block.

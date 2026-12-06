@@ -84,6 +84,7 @@ struct HipMtpGreedyRuntime::Impl {
     std::unique_ptr<QualifiedMtpDraftBackend> backend;
     bool busy=false,failed=false,cycled=false;
     float min_probability=0.0F;
+    spec::MtpDepthPolicy depth_policy;
     bool group_by_depth=false;
     // The drafts of the cycle in progress (between begin_cycle_draft and finish_cycle).
     std::vector<std::uint32_t> candidates;
@@ -94,12 +95,14 @@ struct HipMtpGreedyRuntime::Impl {
         // Candidate rows this cycle could hold whatever the drafted depth (window, budget, context and retained
         // rows): the room of a cohort cycle's context extension (extend_cohort_drafts).
         std::uint32_t room=0;
+        std::uint64_t forward_start=0;
         std::chrono::steady_clock::time_point start{};
     } ds;
     std::unique_ptr<MtpNgramDraft> ngram;
     std::unique_ptr<MtpFrameDraft> frame; // strict tool-call frames (batch runner default on; before the n-gram extension)
     std::unique_ptr<MtpContextDraft> context; // opt-in replacement of `ngram`, or beside it when context_observe
     bool context_observe=false; // the context drafter only learns and proposes wide cycles
+    bool context_first=false;
     double mtp_accepted_ema=-1.0; // accepted candidates per drafted (not copy-first) cycle, for copy-first
     // Wide copy verify: the open proposal's frontier and pre-proposal state (abandon_wide_cycle restores it), and
     // the cooldown after an abandoned cycle (no proposal while the committed frontier is at or before wide_resume).
@@ -166,12 +169,13 @@ void HipMtpGreedyRuntime::enable_ngram_draft(std::span<const std::uint32_t> prom
     i.ngram=std::make_unique<MtpNgramDraft>(config);
     i.ngram->reset(prompt);
 }
-void HipMtpGreedyRuntime::enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config,bool observe_only) {
+void HipMtpGreedyRuntime::enable_context_draft(std::span<const std::uint32_t> prompt,MtpContextDraftConfig config,bool observe_only,
+    bool lookup_first) {
     auto& i=*impl_;
     require(!i.busy && !i.cycled && i.window && !i.window->survival_controller() && !i.target->token_sampler() &&
-        (observe_only || !i.ngram),
+        (observe_only || !i.ngram) && (!lookup_first || !observe_only),
         "MTP context draft needs the window verifier with the min-p controller, greedy selection, no n-gram extension and no cycle yet");
-    i.context=std::make_unique<MtpContextDraft>(config);i.context_observe=observe_only;
+    i.context=std::make_unique<MtpContextDraft>(config);i.context_observe=observe_only;i.context_first=lookup_first;
     i.context->reset(prompt);
 }
 void HipMtpGreedyRuntime::enable_frame_draft(std::span<const std::uint32_t> prompt,MtpFrameDraftConfig config) {
@@ -193,6 +197,10 @@ const MtpNgramDraftStats* HipMtpGreedyRuntime::ngram_stats() const noexcept {
 void HipMtpGreedyRuntime::set_draft_min_probability(float p) {
     auto& i=*impl_;require(!i.busy && !i.cycled && p>=0.0F && p<=1.0F,"MTP draft minimum probability is set once in [0, 1] before cycles");
     i.min_probability=p;
+}
+void HipMtpGreedyRuntime::set_draft_depth_policy(spec::MtpDepthPolicy policy) {
+    auto& i=*impl_;require(!i.busy && !i.cycled,"MTP draft depth policy must be set before cycles");
+    i.depth_policy=policy;
 }
 void HipMtpGreedyRuntime::set_depth_grouping(bool enabled) noexcept {impl_->group_by_depth=enabled;}
 bool HipMtpGreedyRuntime::depth_grouping() const noexcept {return impl_->group_by_depth;}
@@ -267,8 +275,10 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
     // At most depth_max predictor drafts per cycle (the "MTP depth N" policy); the window controller still sizes
     // the window and context rows may still fill it.
     if(i.depth_max)limit=std::min(limit,i.depth_max);
-    const auto depth=static_cast<std::uint32_t>(std::min<std::uint64_t>(
-        std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3)));
+    const auto sampler=i.target->token_sampler();
+    const auto depth_policy=sampler?spec::MtpDepthPolicy{}:i.depth_policy;
+    const auto depth=depth_policy.limit(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3))));
     i.candidates.clear();i.probabilities.clear();i.external_first=SIZE_MAX;
     const auto pending=initial.predicted_token();
     if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {i.mtp->settle_deferred();return depth;}
@@ -293,12 +303,15 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             std::function<bool(std::span<const float>)>([&](std::span<const float> p){
                 return i.window->worth_drafting(p,i.mtp->draft_runner_up_probabilities());}):
             std::function<bool(std::span<const float>)>{};
-        const auto sampler=i.target->token_sampler();
         require(!sampler || !depth || i.mtp->draft_head(),"MTP speculative sampling requires the draft chain");
         i.ds=Impl::DraftState{};
         i.ds.depth=depth;i.ds.room=room;i.ds.pending=pending;i.ds.cost_model=cost_model;i.ds.survival=survival;i.ds.full_chain=full_chain;
+        i.ds.forward_start=i.mtp->execution_stats().full_forward_rows;
         i.ds.start=std::chrono::steady_clock::now();
-        if(i.context && !i.context_observe && cost_model && !survival && !full_chain && i.window && i.mtp->draft_head()) {
+        if(i.context_first && !survival && !full_chain && i.mtp->draft_head()) {
+            i.candidates=i.context->begin_lookup_first(pending,depth,i.ngram_acceptance);
+            i.ds.copy_first=!i.candidates.empty() && i.candidates.size()==depth;
+        } else if(i.context && !i.context_observe && cost_model && !survival && !full_chain && i.window && i.mtp->draft_head()) {
             i.candidates=i.context->begin_copy_cycle(pending,depth,i.ngram_acceptance,i.min_probability,i.mtp_accepted_ema);
             i.ds.copy_first=!i.candidates.empty();
         }
@@ -313,10 +326,13 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
             // but perform no predictor forward for an already gated context span (depth 0 opens no chain).
             i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,0U,i.min_probability,{});
             for(const auto p:i.ngram_acceptance)i.probabilities.push_back(static_cast<float>(p));
-        } else if(i.mtp->draft_head())
-            i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
+        } else if(i.mtp->draft_head()) {
+            if((depth_policy.enabled() || !i.candidates.empty()) && !survival && !full_chain) {
+                i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
+                    depth_policy.enabled()?0.0F:i.min_probability,{},i.candidates,depth_policy);
+            } else i.ds.open=i.mtp->propose_chain_begin(i.plan,i.activation,*i.session,i.draft,depth,
                 full_chain || survival?0.0F:i.min_probability,keep);
-        else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
+        } else i.candidates=i.backend->propose_candidates(*i.session,i.draft,depth);
     } catch(...) {fail_cycle();throw;}
     return depth;
 }
@@ -345,12 +361,29 @@ void HipMtpGreedyRuntime::draft_end() {
     try {
         if(i.ds.open) {i.candidates=i.mtp->propose_chain_finish();i.ds.open=false;}
         else if(i.mtp->draft_head() && !i.ds.copy_first) i.candidates.clear();
-        if(survival || (i.window && i.window->depth_controller())) i.window->note_draft(i.ds.copy_first?0U:static_cast<std::uint32_t>(i.candidates.size()),
-            std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
+        if(survival || (i.window && i.window->depth_controller())) {
+            const auto steps=i.context_first || i.depth_policy.enabled()
+                ? i.mtp->execution_stats().full_forward_rows-i.ds.forward_start
+                : i.ds.copy_first?0U:i.candidates.size();
+            i.window->note_draft(static_cast<std::uint32_t>(steps),
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-i.ds.start).count());
+        }
         i.runner_ups.clear();
         if(i.mtp->draft_head() && !i.ds.copy_first){
             const auto p=i.mtp->draft_probabilities();i.probabilities.assign(p.begin(),p.end());
             const auto q=i.mtp->draft_runner_up_probabilities();i.runner_ups.assign(q.begin(),q.end());
+        }
+        if(i.context_first) {
+            if(!survival && !full_chain && !i.ngram_acceptance.empty()) {
+                for(std::size_t row=0;row<i.ngram_acceptance.size();++row)
+                    i.probabilities[row]=static_cast<float>(i.ngram_acceptance[row]);
+                i.window->set_external_rows(0U,i.ngram_acceptance);
+                i.external_first=0U;i.cohort_external=true;
+            }
+            host_phase_mark("2 draft chain");
+            finish_draft_proposal(i.draft);
+            host_phase_mark("3 finish proposal");
+            return;
         }
         // Chain copy-first cycles keep the observing shadow (t36: without it the wide cells learn less, wide cycles
         // 18 -> 9 on rewrite-py-es); STRIX_MTP_CHAIN_SHADOW=0 drops it (diagnostic).
@@ -475,10 +508,13 @@ std::span<const TokenDraft> HipMtpGreedyRuntime::drafted_distributions() const n
 }
 std::span<const float> HipMtpGreedyRuntime::drafted_probabilities() const noexcept {return impl_->probabilities;}
 std::size_t HipMtpGreedyRuntime::drafted_external_first() const noexcept {return impl_->external_first;}
+std::size_t HipMtpGreedyRuntime::drafted_external_count() const noexcept {
+    return impl_->context_first?impl_->ngram_acceptance.size():SIZE_MAX;
+}
 std::size_t HipMtpGreedyRuntime::extend_cohort_drafts(std::uint32_t rows,double gate) {
     auto& i=*impl_;
     require(i.busy && !i.failed && !i.ds.open,"MTP cohort extension requires an ended draft chain");
-    if((!i.ngram && !i.context && !i.frame) || !i.window || i.ds.copy_first || i.ds.survival || i.ds.full_chain || i.context_observe ||
+    if((!i.ngram && !i.context && !i.frame) || !i.window || i.ds.copy_first || i.ds.survival || i.ds.full_chain || i.context_observe || i.context_first ||
        !i.mtp->draft_head() || i.target->token_sampler() || i.probabilities.size()!=i.candidates.size() ||
        i.external_first!=SIZE_MAX || rows<2U) return 0U;
     const std::size_t room=std::min<std::size_t>(rows-1U,i.ds.room);
@@ -1206,7 +1242,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
         std::uint32_t draft_steps=0;
         std::vector<std::size_t> retained(members.size(),0U);
         // The controller's acceptance history learns from predictor drafts only (context rows have their own).
-        auto observed=requests;
+        std::vector<std::size_t> predictor_rows(members.size(),0U);
         if(cohort_cycle_pack(members.size()) && !draft_batch_enabled(members)) {
             std::vector<bool> chains(members.size(),false);
             for(std::size_t k=0;k<members.size();++k) chains[k]=open[k] && members[k].runtime->draft_chain_open();
@@ -1218,9 +1254,11 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
             static_cast<void>(members[k].runtime->extend_cohort_drafts(requests[k].limit,cohort_context_gate()));
             requests[k].probabilities=members[k].runtime->drafted_probabilities();
             requests[k].external_first=members[k].runtime->drafted_external_first();
-            const auto own=std::min(requests[k].probabilities.size(),members[k].runtime->drafted_external_first());
-            observed[k].probabilities=requests[k].probabilities.first(own);
-            draft_steps+=static_cast<std::uint32_t>(own);
+            requests[k].external_count=members[k].runtime->drafted_external_count();
+            const auto total=requests[k].probabilities.size();
+            const auto external=std::min(total-std::min(total,requests[k].external_first),requests[k].external_count);
+            predictor_rows[k]=total-external;
+            draft_steps+=static_cast<std::uint32_t>(predictor_rows[k]);
         }
         const auto drafted=clock::now();
         const auto rows=controller.choose(requests,budget);
@@ -1255,7 +1293,7 @@ std::vector<HipMtpGreedyCycleResult> joint_cycle(std::span<const HipMtpGreedyCoh
             for(std::size_t k=0;k<members.size();++k)
                 std::fprintf(stderr,"%s%u:%llu:%u:%u:%u/%u/%zu/%zu/%zu/%u/%u/%zu",k?",":"",members[k].slot,
                     static_cast<unsigned long long>(members[k].runtime->target_session().next_position),requests[k].limit,
-                    members[k].budget,plan[k],executed[k],retained[k],observed[k].probabilities.size(),
+                    members[k].budget,plan[k],executed[k],retained[k],predictor_rows[k],
                     requests[k].probabilities.size(),rows[k],out[k].accepted_candidates,out[k].emitted_tokens.size());
             std::fprintf(stderr," draft_ms=%.6f target_ms=%.6f phases=%.3f/%.3f/%.3f/%.3f/%.3f p=",draft_ms,target_ms,
                 ms(start,planned),ms(planned,chained),ms(chained,drafted),ms(drafted,chosen),ms(chosen,end));

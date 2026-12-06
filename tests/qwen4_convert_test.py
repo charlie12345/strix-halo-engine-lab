@@ -380,6 +380,63 @@ def test_iq4_nl(tmp):
     check(same >= len(B) - 1, "iq4_nl byte-equal to the scalar port on %d/%d blocks" % (same, len(B)))
 
 
+def test_h32_iq4_nl(tmp):
+    # Dense Sylvester matrix gives an independent reference for block order,
+    # sign placement and the transposed inverse.
+    h = np.ones((1, 1), dtype=np.float64)
+    for _ in range(5):
+        h = np.block([[h, h], [h, -h]])
+    signs = np.array([-1 if (0x6A09E667 >> i) & 1 else 1 for i in range(32)])
+    basis = signs[:, None] * h / np.sqrt(32.0)
+    rng = np.random.default_rng(59)
+    w = rng.standard_normal((6, 96), dtype=np.float32)
+    w[0, :32] = 0.0
+    w[1, 32:64] = np.eye(32, dtype=np.float32)[3]
+    x = rng.standard_normal((4, 96), dtype=np.float32)
+    wr = (w.reshape(-1, 32) @ basis).reshape(w.shape)
+    xr = (x.reshape(-1, 32) @ basis).reshape(x.shape)
+    got = gq_quant.h32_transform(w)
+    np.testing.assert_allclose(got, wr, atol=6e-7, rtol=0)
+    np.testing.assert_allclose(gq_quant.h32_transform(got, inverse=True), w, atol=7e-7, rtol=0)
+    np.testing.assert_allclose(xr @ wr.T, x.astype(np.float64) @ w.T, atol=2e-14, rtol=0)
+
+    raw = gq_quant.quant_h32_iq4_nl(w)
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+    scales = blocks[:, :2].copy().view("<f2").astype(np.float64)
+    codes = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113])
+    q = blocks[:, 2:]
+    qr = np.concatenate((codes[q % 16], codes[q // 16]), axis=1) * scales
+    ref = (qr @ basis.T).reshape(w.shape)
+    np.testing.assert_allclose(gq_quant.dequant_h32_iq4_nl(raw, *w.shape), ref, atol=7e-7, rtol=0)
+    actual = gq_quant.h32_transform(x) @ gq_quant.dequant_iq4_nl(raw, *w.shape).T
+    np.testing.assert_allclose(actual, x @ ref.T, atol=5e-6, rtol=0)
+    check(np.linalg.norm(actual - x @ w.T) < 0.14 * np.linalg.norm(x @ w.T),
+          "H32 IQ4_NL matmul quality on the synthetic fixture")
+
+    hf, bf16, packed, mtp = (os.path.join(tmp, p) for p in ("hf", "bf16.gguf", "h32.gguf", "mtp.gguf"))
+    cv.synthetic_hf(hf)
+    cv.convert(hf, bf16, "bf16")
+    rec = cv.convert(hf, packed, "h32_iq4_nl", mtp_out=mtp)
+    _, original = read_gguf(bf16)
+    _, candidate = read_gguf(packed)
+    _, draft = read_gguf(mtp)
+    check(rec["main"]["expert_basis"] == "h32-iq4-nl-v1", "versioned basis receipt")
+    check(candidate["per_layer_token_embd.weight"] == original["per_layer_token_embd.weight"], "BF16 PLE passthrough")
+    experts = {n for n in candidate if n.endswith("_exps.weight")}
+    check(bool(experts), "synthetic release has routed experts")
+    for n in experts:
+        gt, shape, raw = candidate[n]
+        check(gt == 201 and raw == gq_quant.quant_h32_iq4_nl(f32_of(original[n])), "H32 pack expert " + n)
+    check(all(gt != 201 for n, (gt, _, _) in candidate.items() if n not in experts), "H32 is routed only")
+    check(all(gt != 201 for gt, _, _ in draft.values()), "draft keeps the Q8_0 pack")
+    try:
+        gq_quant.h32_transform(np.zeros((2, 33), dtype=np.float32))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("partial H32 block must be refused")
+
+
 def test_golden_compare(tmp):
     import golden_compare as gc
     g = {"gen": [5, 6, 7, 8], "steps": [{"margin": 1.0}, {"margin": 0.01}, {"margin": 2.0}, {"margin": 2.0}]}
@@ -693,7 +750,7 @@ def test_pack_ref_q8_0(tmp):
 
 
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_h32_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

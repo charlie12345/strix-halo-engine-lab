@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Official Qwen4 MoE release (HF safetensors, BF16) -> GGUF "qwen4exp" in the layout the shared Qwen engine reads.
 
-  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0] [--mtp-out MTP.gguf] [--receipt OUT.json]
+  convert.py HF_DIR OUT.gguf [--pack bf16|q8_0|q4_k|h32_iq4_nl] [--mtp-out MTP.gguf] [--receipt OUT.json]
   convert.py --synthetic-hf OUTDIR        (tiny random model in the release's layout, for the tests)
 
 The engine reads the split layout (attn_qkv / attn_gate / ssm_beta / ssm_alpha / hc_*_down / hc_*_inject, separate
@@ -18,6 +18,8 @@ Packs:
   q4_k  the q8_0 pack with the routed experts in the family's Strix product mix (include/strix/qwen_weight_packs.hpp
         product_rules: gate/up Q4_K, down Q5_1), ggml reference quantizers without an importance matrix
         (tools/weight/ggml_ref_quant.py).
+  h32_iq4_nl  Q8_0 dense with rotated IQ4_NL routed experts and BF16 PLE storage.
+              The optional MTP sidecar keeps the q8_0 layout.
 The vision tower (model.visual.*) is not converted; it is listed in the receipt.
 Home: model-specific tool (the naming map is model data); the reader, writer and Q8_0 quantizer are the shared
 ones of tools/qwen35/convert.py.
@@ -44,14 +46,15 @@ import ggml_ref_quant  # noqa: E402
 GGML_F32, GGML_Q8_0, GGML_BF16 = base.GGML_F32, base.GGML_Q8_0, base.GGML_BF16
 GGML_Q5_1, GGML_Q4_K, GGML_IQ4_NL = 7, 12, 20
 GGML_F16, GGML_Q5_K, GGML_Q6_K = 1, 13, 14   # F16 only copied (--take-from); Q5_K / Q6_K: --expert-raise
-TYPE_NAMES = {GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
+GGML_H32_IQ4_NL = ggml_ref_quant.GGML_STRIX_H32_IQ4_NL
+TYPE_NAMES = {GGML_H32_IQ4_NL: "H32_IQ4_NL", GGML_F32: "F32", GGML_BF16: "BF16", GGML_Q8_0: "Q8_0", GGML_Q5_1: "Q5_1", GGML_Q4_K: "Q4_K",
               GGML_IQ4_NL: "IQ4_NL", GGML_F16: "F16", GGML_Q5_K: "Q5_K", GGML_Q6_K: "Q6_K"}
-PACKS = ("bf16", "q8_0", "q4_k")
+PACKS = ("bf16", "q8_0", "q4_k", "h32_iq4_nl")
 # PLE n-gram table storage: the types the engine's PLE gathers read (include/strix/ple_table.hpp). The family's
 # product rules store it IQ4_NL (include/strix/qwen_weight_packs.hpp `ple`), so the Strix packs (q8_0, q4_k) default
 # to IQ4_NL; only the bf16 reference file keeps the release BF16 values. --ple-type overrides (judged by gate v2).
 PLE_TYPES = {"bf16": GGML_BF16, "q5_1": GGML_Q5_1, "iq4_nl": GGML_IQ4_NL}
-PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl"}
+PLE_DEFAULT = {"bf16": "bf16", "q8_0": "iq4_nl", "q4_k": "iq4_nl", "h32_iq4_nl": "bf16"}
 U32, I32, F32, BOOL, STR, ARR, U64 = base.U32, base.I32, base.F32, base.BOOL, base.STR, base.ARR, base.U64
 ARCH = "qwen4exp"
 LM = "model.language_model."
@@ -126,6 +129,8 @@ class Plan:
         return GGML_BF16 if (self.pack == "bf16" or keep_bf16) else GGML_Q8_0
 
     def expert_type(self, role):
+        if self.pack == "h32_iq4_nl":
+            return GGML_H32_IQ4_NL
         if self.pack != "q4_k":
             return self.mat_type()
         return GGML_Q5_1 if role == "down" else GGML_Q4_K
@@ -541,6 +546,8 @@ def take_from(p, paths, pattern):
         if hit is None:
             raise Refused("--take-from: %s is not in %s" % (name, ", ".join(paths)))
         src_type, src_shape, off, path, size = hit
+        if src_type == GGML_H32_IQ4_NL:
+            raise Refused("--take-from: H32 experts require --pack h32_iq4_nl (use --reuse for H32 tensors)")
         if src_shape != tuple(shape):
             raise Refused("--take-from: %s shape %s, the plan has %s" % (name, src_shape, tuple(shape)))
         if src_type not in TYPE_NAMES:
@@ -655,7 +662,8 @@ def repack_ple(src, out, ple_type):
 class Writer(base.GGUFWriter):
     quantizers = {GGML_Q4_K: _rows_parallel(ggml_ref_quant.quant_q4_k), GGML_Q5_1: _rows_parallel(ggml_ref_quant.quant_q5_1),
                   GGML_Q5_K: _rows_parallel(ggml_ref_quant.quant_q5_k), GGML_Q6_K: _rows_parallel(ggml_ref_quant.quant_q6_k),
-                  GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl}  # compiled loop, threads = --jobs
+                  GGML_IQ4_NL: ggml_ref_quant.quant_iq4_nl,  # compiled loop, threads = --jobs
+                  GGML_H32_IQ4_NL: ggml_ref_quant.quant_h32_iq4_nl}
 
 
     def kv(self, key, typ, val):
@@ -665,7 +673,7 @@ class Writer(base.GGUFWriter):
 def nbytes(shape, gtype):
     n = int(np.prod(shape, dtype=np.int64))
     block = {GGML_Q8_0: (32, 34), GGML_Q5_1: (32, 24), GGML_Q4_K: (256, 144), GGML_IQ4_NL: (32, 18),
-             GGML_Q5_K: (256, 176), GGML_Q6_K: (256, 210)}.get(gtype)
+             GGML_Q5_K: (256, 176), GGML_Q6_K: (256, 210), GGML_H32_IQ4_NL: (32, 18)}.get(gtype)
     if block:
         if shape[-1] % block[0]:
             raise Refused("%s needs rows %% %d" % (TYPE_NAMES[gtype], block[0]))
@@ -738,7 +746,9 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
     st = base.SafeTensors(hf_dir)
     tok = hf_tokenizer.build(hf_dir)
     p, ple = plan_main(st, tc, pack, ple_type)
-    pm = plan_mtp(st, tc, pack) if mtp_out else None
+    if pack == "h32_iq4_nl" and (take or q8_expert_layers or raises):
+        raise Refused("h32_iq4_nl requires all routed experts from the checkpoint in one basis")
+    pm = plan_mtp(st, tc, "q8_0" if pack == "h32_iq4_nl" else pack) if mtp_out else None
     used = p.used | (pm.used if pm else set())
     skipped = sorted(k for k in st.index if k not in used)
     vision = [k for k in skipped if k.startswith("model.visual.")]
@@ -764,6 +774,8 @@ def convert(hf_dir, out, pack, mtp_out=None, receipt=None, plan_only=False, ple_
            "tokenizer": {"pre": tok["pre"], "tokens": len(tok["tokens"]), "merges": len(tok["merges"])},
            "main": {"path": out, "blocks": tc["num_hidden_layers"], "tensors": len(p.items),
                     "bytes": sum(nbytes(s, t) for _, s, t, _ in p.items)}}
+    if pack == "h32_iq4_nl":
+        rec["main"]["expert_basis"] = "h32-iq4-nl-v1"
     if hi:
         rec["main"]["q8_0_experts"] = hi
     if raised:

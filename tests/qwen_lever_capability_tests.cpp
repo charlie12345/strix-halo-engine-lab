@@ -43,6 +43,7 @@ struct PackTypes {
 std::uint64_t q_bytes(std::uint32_t type, std::uint64_t input, std::uint64_t rows) {
     switch (type) {
     case 8U: return input / 32U * 34U * rows;
+    case strix::moe_core::h32::gguf_type: return input / 32U * 18U * rows;
     case 7U: return input / 32U * 24U * rows;
     case 12U: return input / 256U * 144U * rows;
     case 14U: return input / 256U * 210U * rows;
@@ -192,6 +193,14 @@ int main() try {
         PackTypes q8 = real; q8.gate_up = 8U; q8.down = 8U;
         expect(qwen_lever::capability(q4, qwen_manifest(q4, q8), info, true,
             qwen_lever::parse_extensions("moe-wave-rows")).moe_wave_rows, "Q8_0 experts in the wave set");
+        constexpr auto rotated = strix::moe_core::h32::gguf_type;
+        PackTypes h32 = real; h32.gate_up = rotated; h32.down = rotated;
+        const auto wave = qwen_lever::parse_extensions("moe-wave-rows");
+        expect(qwen_lever::capability(q4, qwen_manifest(q4, h32), info, true, wave).moe_wave_rows,
+            "H32 expert basis is admitted as one wave format");
+        h32.down = 8U;
+        expect(!qwen_lever::capability(q4, qwen_manifest(q4, h32), info, true, wave).moe_wave_rows,
+            "mixed H32 and native expert bases are outside the wave format");
     }
     {
         const auto e = qwen_lever::parse_extensions("hc-q8-inject,moe-wave-rows");

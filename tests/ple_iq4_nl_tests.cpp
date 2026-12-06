@@ -121,6 +121,45 @@ int main() {
         backend.cancel(invalid_handle);
     }
     {
+        // Q8_0 rows: 34-byte blocks (fp16 scale + 32 int8 codes), value = code x scale (exact in FP32), BF16 RNE.
+        std::vector<std::byte> table(3U * 2U * 34U);
+        constexpr std::array<std::uint16_t, 6> scale{0x3800, 0x3801, 0x0001, 0xb800, 0x35bd, 0x7bff};
+        for (unsigned block = 0; block < 6U; ++block) {
+            auto* packed = table.data() + block * 34U;
+            packed[0] = static_cast<std::byte>(scale[block] & 255U);
+            packed[1] = static_cast<std::byte>(scale[block] >> 8U);
+            for (unsigned e = 0; e < 32U; ++e)
+                packed[2U + e] = static_cast<std::byte>(static_cast<std::uint8_t>(static_cast<int>(e * 9U + block * 37U) % 256 - 128));
+        }
+        auto tensor = manifest(64, 3, table.size());
+        tensor.ggml_type = 8;
+        auto runtime = mapping(table);
+        strix::FileMappedPleLookupBackend backend;
+        const std::array<std::uint64_t, 3> ids{2, 0, 2};
+        const strix::PleLookupRequest request{ids, 128, &tensor, &runtime};
+        std::array<std::uint16_t, 193> output{};
+        output.back() = 0xffffU;
+        backend.finish(backend.start(request), std::as_writable_bytes(std::span(output)));
+        bool equal = true;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            for (std::size_t e = 0; e < 64U; ++e) {
+                const auto block = ids[i] * 2U + e / 32U;
+                const int code = static_cast<int>((e % 32U) * 9U + block * 37U) % 256 - 128;
+                const auto value = static_cast<float>(static_cast<double>(code) * reference_scale(scale[block]));
+                equal = equal && output[i * 64U + e] == reference_bf16(value);
+            }
+        expect(equal && output.back() == 0xffffU, "Q8_0 row addressing, duplicate gathers and BF16 rounding");
+        tensor.dimensions[0] = 63U;
+        expect(rejects<std::invalid_argument>([&] { (void)backend.start(request); }), "Q8_0 rejects partial blocks");
+        tensor.dimensions[0] = 64U;
+        table[1] = std::byte{0x7c};
+        const auto invalid_handle = backend.start(request);
+        expect(rejects<std::invalid_argument>([&] {
+            backend.finish(invalid_handle, std::as_writable_bytes(std::span(output)));
+        }), "Q8_0 rejects a nonfinite scale");
+        backend.cancel(invalid_handle);
+    }
+    {
         // Every finite binary16 scale, every codebook entry and both nibble
         // planes, including signed zero, subnormals and BF16 ties/carries.
         std::vector<std::byte> table(65536U * 18U);

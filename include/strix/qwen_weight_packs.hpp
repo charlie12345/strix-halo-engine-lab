@@ -140,14 +140,29 @@ inline constexpr weight_pack::Decl qwen4_g5_pack{
 inline constexpr std::string_view qwen4_turbo_pack_id = qwen4_g5_pack_id;
 // The explicit Qwen4 4-bit packs (UD keeps an IQ4_NL embedding and a Q6_K head, UD+5 and G5 Q8_0 for both; G5 is the
 // narrower of the last two and comes first).
-inline constexpr std::array<weight_pack::Decl, 3> qwen4_explicit{{qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack}};
+inline constexpr std::array<std::uint32_t, 1> q8hc_bf16{t::bf16}, q8hc_f32{t::f32};
+inline constexpr std::array<std::uint32_t, 2> q8hc_other{t::q8_0, t::f32};
+inline constexpr std::array<weight_pack::Rule, 11> qwen4_q8hc_rules{{
+    {"routed gate/up", "_gate_exps", udplus_q8}, {"routed gate/up", "_up_exps", udplus_q8},
+    {"routed down", "_down_exps", udplus_q8}, {"PLE table", "per_layer_token_embd", udplus_q8},
+    {"embedding", "token_embd", udplus_q8}, {"lm head", "output.weight", udplus_q8},
+    {"norms", "_norm.weight", q8hc_f32},
+    {"HC attention", ".hc_attn_", q8hc_bf16}, {"HC FFN", ".hc_ffn_", q8hc_bf16},
+    {"HC head", "output_hc_", q8hc_bf16}, {"dense and auxiliaries", "", q8hc_other}}};
+inline constexpr std::string_view qwen4_q8hc_pack_id = "qwen4-strix-q8hc-v1";
+inline constexpr weight_pack::Decl qwen4_q8hc_pack{
+    qwen4_q8hc_pack_id, "native:qwen4-strix-q8hc-v1",
+    "Q8_0 matrices and PLE with BF16 hyper-connection matrices (FAST gate pending)", qwen4_q8hc_rules};
+
+inline constexpr std::array<weight_pack::Decl, 4> qwen4_explicit{
+    {qwen4_ud_pack, qwen4_g5_pack, qwen4_udplus_pack, qwen4_q8hc_pack}};
 inline weight_pack::Admission admit_qwen4_pack(const gguf::FileInfo& info) {
     std::vector<weight_pack::Tensor> v;
     v.reserve(info.tensors.size());
     for (const auto& tensor : info.tensors) v.push_back({tensor.name, tensor.ggml_type, tensor.dimensions});
     static constexpr std::array<weight_pack::TypePair, 1> paired{{{"_gate_exps", "_up_exps"}}};
     auto admission = weight_pack::admit(qwen4_explicit, v, paired);
-    // The rules check the types of the tensors present; a Qwen4 4-bit pack must also carry its defining tensors, so an
+    // The rules check types of tensors present; a Qwen4 pack must also carry its defining tensors, so an
     // all-Q8_0 file of another model (no routed experts, no PLE table) is never labelled with it.
     static constexpr std::array<std::string_view, 6> required{
         "_gate_exps", "_up_exps", "_down_exps", "per_layer_token_embd.weight", "token_embd.weight", "output.weight"};

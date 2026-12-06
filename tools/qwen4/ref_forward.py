@@ -76,7 +76,7 @@ def silu(x):
 
 
 class PackPle:
-    """PLE n-gram rows read from a pack's per_layer_token_embd.weight (BF16 / Q5_1 / IQ4_NL, dequantized with the
+    """PLE n-gram rows read from a pack's per_layer_token_embd.weight (BF16 / Q5_1 / Q8_0 / IQ4_NL, dequantized with the
     ggml reference formulas) in place of the release shards: the reference then sees the same table values as an
     engine run on that pack, so a logit comparison measures the forward math alone."""
 
@@ -90,12 +90,18 @@ class PackPle:
         gtype, shape, off = conv.gguf_index(path)["per_layer_token_embd.weight"]
         self.rows, self.dim = shape
         q = conv.ggml_ref_quant
-        blk = {conv.GGML_BF16: (1, 2), conv.GGML_Q5_1: (32, 24), conv.GGML_IQ4_NL: (32, 18)}
+        blk = {conv.GGML_BF16: (1, 2), conv.GGML_Q5_1: (32, 24), conv.GGML_Q8_0: (32, 34), conv.GGML_IQ4_NL: (32, 18)}
         if gtype not in blk or self.dim % blk[gtype][0]:
             raise RuntimeError("unsupported PLE table type %d / dim %d in %s" % (gtype, self.dim, path))
         self.row_bytes = self.dim // blk[gtype][0] * blk[gtype][1]
         if gtype == conv.GGML_BF16:
             self.deq = lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).to(F)
+        elif gtype == conv.GGML_Q8_0:  # value = int8 code x fp16 scale (exact in float32)
+            def deq(raw):
+                b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+                d = b[:, :2].copy().view(np.float16).astype(np.float32)
+                return torch.from_numpy((b[:, 2:].view(np.int8).astype(np.float32) * d).reshape(-1).copy())
+            self.deq = deq
         else:
             fn = q.dequant_q5_1 if gtype == conv.GGML_Q5_1 else q.dequant_iq4_nl
             self.deq = lambda raw: torch.from_numpy(np.asarray(fn(raw, 1, self.dim), np.float32).reshape(-1).copy())

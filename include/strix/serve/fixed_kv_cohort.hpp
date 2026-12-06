@@ -2368,7 +2368,8 @@ private:
                 windows_.push_back({group.lane, group.lane, static_cast<std::uint32_t>(offset), group.rows, group.reads_scores});
                 mixed_lanes_.push_back({group.lane, group.rows});
                 mixed_prompt_windows_.push_back(static_cast<std::uint8_t>(group.prompt_window));
-                if (kMixedScoreReaderSet || !usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
+                if constexpr (kMixedScoreReaderSet) mixed_score_readers_.push_back(group.reads_scores);
+                else if (!usable.empty()) mixed_score_readers_.push_back(group.reads_scores);
                 const auto rows = tokens.subspan(offset, group.rows);
                 window_tokens_.insert(window_tokens_.end(), rows.begin(), rows.end());
                 staged_rows += group.rows;

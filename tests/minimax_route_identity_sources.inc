@@ -50,7 +50,7 @@
 {"include/strix/serve/cohort_session_cli.hpp", 0xc58ef7da0ddd8a96ULL},
 {"include/strix/serve/decode_route.hpp", 0x29be0ae034b0d35cULL},
 {"include/strix/serve/engine.hpp", 0xf07c7b72eae87288ULL},
-{"include/strix/serve/fixed_kv_cohort.hpp", 0x4ed33141c7f485e0ULL},
+{"include/strix/serve/fixed_kv_cohort.hpp", 0x1c75d5abd7322d05ULL},
 {"include/strix/serve/forward_graphs.hpp", 0x5c264afcbc5a1485ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x9e0830438d53853eULL},

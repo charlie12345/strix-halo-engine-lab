@@ -455,6 +455,12 @@ void test_radix_order() {
             if (std::isfinite(score[i])) reference.offer(score[i], i, k);
             keys[i] = rank_key(score[i], i);
         }
+        if (pattern == 0U) {
+            // Pins the incumbent key layout: ordered FP32 bits high, complemented 32-bit ID low.
+            expect(rank_key(1.0F, 5U) == ((std::uint64_t{0xbf800000U} << 32U) | std::uint64_t{0xfffffffaU}) &&
+                       rank_key(-1.0F, 0U) == ((std::uint64_t{0x407fffffU} << 32U) | std::uint64_t{0xffffffffU}),
+                   "radix key layout is the incumbent one");
+        }
         std::partial_sort(keys.begin(), keys.begin() + k, keys.end(), std::greater<>{});
         for (unsigned i = 0; i < k; ++i) {
             const float value = rank_value(keys[i], score.data());

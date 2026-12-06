@@ -356,8 +356,8 @@ void fixture_case(unsigned rows, unsigned count, bool sparse, Pattern pattern, b
 
 int split_k_fixture() {
     constexpr unsigned dim = 256U;
-    constexpr std::size_t score_floats = static_cast<std::size_t>(kHeads) * kMaximum;
-    constexpr std::size_t output_floats = static_cast<std::size_t>(kHeads) * dim;
+    const std::size_t score_floats = static_cast<std::size_t>(kHeads) * kMaximum;
+    const std::size_t output_floats = static_cast<std::size_t>(kHeads) * dim;
     float worst = 0.0F;
     for (const unsigned count : {1U, 31U, 32U, 33U, 225U, 2048U, 2051U}) {
         Owner owner;

@@ -180,6 +180,7 @@ struct MtpCliOptions {
     // the output copies the context.
     bool ngram_draft=false,ngram_off=false;
     lookup::HistoryCopyMode history_copy=lookup::HistoryCopyMode::off;
+    bool history_copy_ordinary_controller=true;
     // =ctx / =copy (experimental, never by default): the context drafter (strix/mtp_context_draft.hpp) replaces
     // the extension, required like =on; copy also lets long context spans replace confident drafts.
     bool ngram_context=false,ngram_copy_edit=false;
@@ -673,7 +674,7 @@ inline lookup::HistoryCopyAdmission mtp_history_copy_admission(const Options& o)
         !o.baseline && !o.mtp.metadata_only && o.mtp.golden_dump.empty() && o.rotary.mode()!=RotaryMode::yarn;
     return lookup::resolve_history_copy(o.mtp.history_copy,
         tier==decltype(o.product_profile.profile)::fast || tier==decltype(o.product_profile.profile)::turbo,
-        native_window,!mtp_sampling(o.mtp));
+        native_window,!mtp_sampling(o.mtp),o.mtp.history_copy_ordinary_controller);
 }
 
 inline const char* mtp_history_copy_reason(lookup::HistoryCopyAdmission admission) noexcept {
@@ -4416,6 +4417,11 @@ inline Options parse_options(
     // contract whose rows families qualify (capability_prompt_candidate); the qualified Flash Next content never enters.
     if (const char* history = strix::envcfg::lookup_unrecorded("STRIX_MTP_HISTORY_COPY"))
         options.mtp.history_copy = lookup::parse_history_copy_mode(history);
+    if (options.mtp.history_copy==lookup::HistoryCopyMode::gpu) {
+        const char* controller=strix::envcfg::lookup_unrecorded("STRIX_MTP_CONTROLLER");
+        options.mtp.history_copy_ordinary_controller=(!controller || std::string_view(controller)!="survival") &&
+            !strix::envcfg::flag("STRIX_MTP_DIAG_FULL_CHAIN",false);
+    }
     options.prompt_capability = qwen_lever::parse_prompt_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_CAPABILITY"));
     options.prompt_grouped_moe_request =
         qwen_lever::parse_grouped_moe_switch(strix::envcfg::lookup_unrecorded("STRIX_QWEN_PROMPT_GROUPED_MOE"));

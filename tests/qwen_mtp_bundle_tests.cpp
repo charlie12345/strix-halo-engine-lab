@@ -394,7 +394,7 @@ int main(int argc,char** argv) try {
         const auto& q4_profile=*find_mtp_draft_profile("qwen4-base");
         const auto q4_incumbent=profile_mtp_bundle_arguments(q4_profile,inputs);
         for (const auto* key : {"--mtp-draft-vocab", "--mtp-draft-context-vocab", "--mtp-draft-q4"})
-            require(std::ranges::find(q4_incumbent.argv,key)==q4_incumbent.argv.end(),"Qwen4 default keeps full Q8 draft head");
+            require(std::find(q4_incumbent.argv.begin(),q4_incumbent.argv.end(),std::string_view(key))==q4_incumbent.argv.end(),"Qwen4 default keeps full Q8 draft head");
         inputs.use_prefix_vocabulary=true;
         const auto q4=profile_mtp_bundle_arguments(q4_profile,inputs);
         bool union_rows=false,hyper_rows=false,q4_rows=false,chain=false,pinned=false;

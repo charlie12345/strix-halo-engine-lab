@@ -97,7 +97,11 @@ void check_seed(std::uint32_t seed) {
     for (const auto room : {1U, 3U, 7U}) {
         HistoryCopyRing history;
         HistoryCopyLedger ledger;
-        history.append(std::span(route).first(32));
+        const auto prompt = std::span(route).first(32);
+        history.append(prompt);
+#ifdef STRIX_HISTORY_COPY_NATIVE_TEST
+        strix::HipMtpHistoryCopy device(prompt);
+#endif
         const auto expected = std::span(route).subspan(33, 205);
         std::vector<std::uint32_t> emitted;
         std::size_t neural = 0;
@@ -113,14 +117,25 @@ void check_seed(std::uint32_t seed) {
                 ledger.proposed(copy.count, 0.0);
             }
             const auto picks = std::span(copy.tokens).first(copy.count);
+#ifdef STRIX_HISTORY_COPY_NATIVE_TEST
+            const auto native = device.propose(pending, limit, stops, false);
+            require(std::ranges::equal(picks, std::span(native.tokens).first(native.count)), "seeded device continuation");
+#endif
             if (picks.empty()) ++neural;
             const auto rows = strix::spec::greedy_verified_rows(picks, truth, truth.size(), stops);
             const auto output = truth.first(rows);
             const auto accepted = strix::spec::greedy_matching_prefix(picks, output.first(rows - 1U));
             ledger.finish(history, pending, output, copy.count, static_cast<std::uint32_t>(accepted));
+#ifdef STRIX_HISTORY_COPY_NATIVE_TEST
+            device.finish(pending, output, copy.count, static_cast<std::uint32_t>(accepted));
+#endif
             emitted.insert(emitted.end(), output.begin(), output.end());
         }
         const auto& stats = ledger.stats();
+#ifdef STRIX_HISTORY_COPY_NATIVE_TEST
+        require(device.stats().hits == stats.hits && device.stats().probes == stats.probes &&
+            device.stats().accepted == stats.accepted, "seeded device ledger");
+#endif
         require(std::ranges::equal(emitted, expected) && emitted.back() == eos, "seeded greedy identity and EOS");
         require(stats.hits && stats.hits < stats.probes && stats.accepted < stats.proposed && neural &&
             neural + stats.hits < expected.size(), "seeded hit skips neural, miss drafts, and rejection occurs");

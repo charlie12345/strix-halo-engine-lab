@@ -28,9 +28,30 @@
 
 #include "strix/lever_cache.hpp"
 
-
+// Run-time cache policy lever STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT: src/hip_ds41_formats_mall_q2_nt.hip compiles this
+// translation unit a second time with STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT and STRIX_DS41_FORMATS_VARIANT=mall_q2_nt, so
+// every Q2_K weight load of that instance is non-temporal. The default instance below is compiled exactly as before and
+// forwards its Q2_K entry points to the variant when the switch is set (off by default).
 namespace strix::ds41 {
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+namespace STRIX_DS41_FORMATS_VARIANT {
+void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t rows, std::uint32_t pitch, std::int8_t* codes,
+                         float* deltas, std::int32_t* sums, void* stream);
+#else
+namespace mall_q2_nt {
+void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream);
+void enqueue_product(WeightFormat format, const ProductView& view, void* stream);
+void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream);
+void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail);
+}  // namespace mall_q2_nt
+#endif
 namespace {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+bool mall_q2_nt_selected(WeightFormat format) {
+    static const bool enabled = strix::envcfg::flag("STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT", false);
+    return format == WeightFormat::q2_k && enabled;
+}
+#endif
 
 __device__ const unsigned long long iq2_grid_device[256] = {
 #include "strix/ds41_iq2_xxs_grid.inc"
@@ -2028,6 +2049,7 @@ bool tp_down(const RoutesProductView& view, bool packed, hipStream_t stream) {
 
 } // namespace
 
+#if !defined(STRIX_DS41_FORMATS_VARIANT)  // one tuning state, shared by both instances
 MoeKernelTuning& moe_kernel_tuning() {
     static MoeKernelTuning tuning = [] {
         MoeKernelTuning t;
@@ -2048,8 +2070,12 @@ MoeKernelTuning& moe_kernel_tuning() {
     }();
     return tuning;
 }
+#endif
 
 void enqueue_decode_blocks(WeightFormat format, const void* blocks, std::size_t block_count, float* out, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_decode_blocks(format, blocks, block_count, out, stream);
+#endif
     const auto groups = static_cast<unsigned long long>(block_count) * block_elements(format) / 32U;
     if (!groups) return;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, decode_kernel, dim3(static_cast<unsigned>((groups + 255U) / 256U)), dim3(256), 0,
@@ -2085,6 +2111,9 @@ void enqueue_quantize_a8(const float* values, std::uint32_t width, std::uint32_t
     check(hipGetLastError(), "A8 quantize launch");
 }
 void enqueue_product(WeightFormat format, const ProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.experts || !view.codes || !view.deltas || !view.out || view.rows == 0U ||
         view.rows > product_max_rows || view.width == 0U || view.width % elements != 0U || view.outputs == 0U ||
@@ -2101,6 +2130,9 @@ void enqueue_product(WeightFormat format, const ProductView& view, void* stream)
     check(hipGetLastError(), "product launch");
 }
 void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, void* stream) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product(format, view, stream);
+#endif
     const auto elements = block_elements(format);
     if (!view.weights || !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs ||
         !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
@@ -2120,6 +2152,9 @@ void enqueue_routes_product(WeightFormat format, const RoutesProductView& view, 
     check(hipGetLastError(), "routes product launch");
 }
 void enqueue_routes_product_groups(WeightFormat format, const RoutesProductView& view, void* stream, bool half_tail) {
+#if !defined(STRIX_DS41_FORMATS_VARIANT)
+    if (mall_q2_nt_selected(format)) return mall_q2_nt::enqueue_routes_product_groups(format, view, stream, half_tail);
+#endif
     const std::uint64_t need = half_tail ? view.width / 256U * q2_k_block_bytes + 44U : (view.width + 255U) / 256U * q2_k_block_bytes;
     if (format != WeightFormat::q2_k || (half_tail && view.width % 256U != 128U) || view.row_bytes < need || !view.weights ||
         !view.routes.experts || !view.routes.begins || !view.routes.inputs || !view.routes.outputs || !view.codes || !view.deltas || !view.out || view.routes.expert_count == 0U || view.routes.max_rows == 0U ||
@@ -2319,4 +2354,7 @@ void enqueue_build_routes(const BuildRoutesView& view, void* stream) {
     else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, build_routes_kernel, dim3(1), dim3(64), 0, static_cast<hipStream_t>(stream), view);
     check(hipGetLastError(), "build routes launch");
 }
+#if defined(STRIX_DS41_FORMATS_VARIANT)
+}  // namespace STRIX_DS41_FORMATS_VARIANT
+#endif
 } // namespace strix::ds41

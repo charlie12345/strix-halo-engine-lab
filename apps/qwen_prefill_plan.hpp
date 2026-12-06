@@ -4,6 +4,7 @@
 #include "qwen_mtp_owner_plan.hpp"
 #include "strix/spec/verify/compiled_speculative_verify.hpp"
 #include "strix/ple_lookup.hpp"
+#include "strix/ple_paged.hpp"
 namespace strix::decode_cli {
 // Compile and size the admitted prompt before HIP setup or state mutation.
 inline PrefillRequirements compile_prompt_requirements(const Options& options,
@@ -89,7 +90,8 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     // Automatic native HTTP separates registered backing from warmed file cache.
     // Registration aliases count once in UMA and also consume GTT; the uncovered
     // PLE pages are reserved separately on the host. Use registration geometry.
-    if (options.automatic_prefill && options.http_serve && options.rotary.mode()==RotaryMode::native) {
+    const bool registered_http = options.automatic_prefill && options.http_serve && options.rotary.mode()==RotaryMode::native;
+    if (registered_http || options.ple_paged) {
 #ifdef __linux__
         const auto page=::sysconf(_SC_PAGESIZE);
         if (page<=0) throw std::runtime_error("target registration page size unavailable");
@@ -97,7 +99,15 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
         throw std::runtime_error("target registration page size unavailable");
         const std::uint64_t page=0;
 #endif
-        account_http_registered_target(result,options,manifest,model_bytes,static_cast<std::uint64_t>(page));
+        if (registered_http)
+            account_http_registered_target(result,options,manifest,model_bytes,static_cast<std::uint64_t>(page));
+        else {
+            // The mapping keeps these clean file pages reclaimable. Runtime
+            // checks the actual registered aliases before admitting this bound.
+            const auto interior = paged_ple_interior(paged_ple_table(manifest), model_bytes, static_cast<std::uint64_t>(page));
+            result.model_backing -= interior.bytes;
+            result.organization["paged_ple_table_interior_bytes"] = interior.bytes;
+        }
     }
     // The serial decode pool (qsa_decode_pool_route) is retained device state from the first decode step on.
     const auto gsq = qpf2k::has_gsq_gate(manifest);

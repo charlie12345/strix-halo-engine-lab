@@ -480,6 +480,7 @@ struct Options {
     std::optional<std::uint64_t> model_retained_budget, model_setup_peak_budget;
     std::uint64_t coalesce_gap_bytes = 4096;
     bool planned_ple_io = false;
+    bool ple_paged = false;
     bool parallel_hyper_mix = false;
     bool staged_hyper_projections = false;
     bool fused_staged_hyper_mix = false;

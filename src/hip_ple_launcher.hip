@@ -20,6 +20,7 @@
 #include "strix/dispatch_resources.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/ple_lookup.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/ple_reclaim.hpp"
 #include "strix/ple_gap_witness.hpp"
 #include "strix/ple_staged_gather.hpp"
@@ -2695,7 +2696,7 @@ static void gather_staged_rows(std::byte* staging, std::uint64_t stride, std::ui
     std::vector<std::uint64_t> faults(workers, 0);
     const auto gather = [&](std::size_t worker) {
         try {
-            FileMappedPleLookupBackend local;
+            FileMappedPleLookupBackend local(false); // The block already partitions its token rows.
             local.bind_residency(turn);
             if (source) local.bind_prompt_source(source->view, source->table, source->offset);
             std::array<std::uint64_t, PleHashContract::maximum_heads> ids{};
@@ -3103,7 +3104,7 @@ HipPleKnownWindow::HipPleKnownWindow(const ModelContract& model, HipActivationSt
     w.prefill = prefill;
     w.config.model = model; w.config.activation = activation; validate_config(w.config);
     w.max_rows = max_rows;
-    w.stride = PleHashContract::maximum_heads * 512ULL;
+    w.stride = ple_window_staging_stride(model, ple_paged_enabled());
     w.conv_bytes = static_cast<std::uint64_t>(model.hidden_size * model.hc_count) *
         (model.ple_conv_kernel_size - 1ULL) * model.ngram_size * model.bytes_bf16;
     for (std::size_t i = 0; i < 2; ++i) {
@@ -3304,7 +3305,7 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
     // Prefill blocks on the file-mapped backend: the n-gram hashes chain row to row, but each row's
     // gather (IQ4_NL decode to BF16) is independent, so the rows are hashed in order on this thread and
     // gathered by up to 8 threads, each with its own stateless file-mapped backend.
-    static const std::uint64_t mapped_identity = FileMappedPleLookupBackend{}.implementation_identity();
+    static const std::uint64_t mapped_identity = FileMappedPleLookupBackend{false}.implementation_identity();
     auto* const mapped_backend = dynamic_cast<FileMappedPleLookupBackend*>(&backend);
     const auto source_turn = mapped_backend ? mapped_backend->residency() : nullptr;
     const bool leased_prompt = source_turn && w.prefill && source_turn->prompt();
@@ -3398,11 +3399,13 @@ void HipPleKnownWindow::launch(std::span<const ExecutionDispatchContext> rows) {
         // remain parallel. Both consume immutable owned bytes on leased turns.
         const auto hardware=std::max(1U,std::thread::hardware_concurrency());
         const auto available=w.stage.active && w.stage.serve ? hardware-w.stage.workers : hardware;
-        const auto workers = w.prefill ? static_cast<std::size_t>(std::min(8U,available)) : 1U;
+        const bool page_ple = ple_paged_enabled();
+        const auto reader_limit = page_ple ? ple_paged_max_readers : 8U;
+        const auto workers = w.prefill ? static_cast<std::size_t>(std::min(reader_limit,available)) : 1U;
         std::vector<std::exception_ptr> errors(workers);
         const auto gather = [&](std::size_t worker) {
             try {
-                FileMappedPleLookupBackend local;
+                FileMappedPleLookupBackend local(!w.prefill && page_ple);
                 local.bind_residency(source_turn);
                 if (source.view) local.bind_prompt_source(source.view, source.table, source.offset);
                 for (std::size_t i = worker; i < deferred.size(); i += workers) {

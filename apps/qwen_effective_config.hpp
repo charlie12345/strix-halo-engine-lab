@@ -3,6 +3,7 @@
 
 #include "strix/ple_table.hpp"
 #include "strix/gsq_a8_groups.hpp"
+#include "strix/ple_paged.hpp"
 #include "strix/deploy/device.hpp"
 #include "strix/deploy/footprint.hpp"
 #include "qwen_yarn_memory.hpp"
@@ -187,7 +188,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_KNOWN_PREFIX_WINDOW", "STRIX_KNOWN_PREFIX_FULL_ROWS", "STRIX_KNOWN_PREFIX_EXPERT_UNION",
             "STRIX_KNOWN_WINDOW_ROUTER_ROWS", "STRIX_KNOWN_PREFIX_PREFILL_ROWS",
             "STRIX_RTX_EXPORT_STATE", "STRIX_QRTX_STEP_DUMP", "STRIX_PROMPT_BATCH_ROWS", "STRIX_PREFILL_LOGITS_DIGEST",
-            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT",
+            "STRIX_PREFILL_EXACT_FP16", "STRIX_QPF2K_T16K", "STRIX_MODEL_COPY_ALL", "STRIX_PLE_RECLAIM_DECODE_BYTES", "STRIX_PLE_PRESTART_PROMPT", ple_paged_switch,
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
@@ -360,7 +361,7 @@ inline PrefillNativePools prefill_native_pools(const Options& o, const ModelCont
     charge("native_dense_operands", mul(t, 2U * (10240U + 64U) * 2U));
     std::uint64_t ple_rows = o.known_prefix_prefill_rows;
     for (const auto rows : o.known_prefix_tail_rows) ple_rows = add(ple_rows, rows);
-    charge("native_ple_staging", mul(ple_rows, 2U * PleHashContract::maximum_heads * 512U), false, true);
+    charge("native_ple_staging", mul(ple_rows, 2U * ple_window_staging_stride(m, o.ple_paged)), false, true);
     charge("native_ple_hashes", mul(ple_rows, sizeof(PleHashResult)), false);
     charge("native_ple_projections_gates", mul(ple_rows, add(mul(m.hidden_size, m.hc_count + 1U), m.hc_count) * 4U));
     const auto conv = mul(mul(mul(m.hidden_size, m.hc_count), m.ple_conv_kernel_size - 1U), m.ngram_size * m.bytes_bf16);
@@ -386,7 +387,7 @@ inline PrefillNativePools prefill_native_pools(const Options& o, const ModelCont
 // admits allocations against the actual credit, including zero on setup failure.
 inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& options, const ModelContract& model,
     const ModelManifest& manifest, const Environment& environment, std::optional<std::uint64_t> page) {
-    if (!page || !*page) return {};
+    if (options.ple_paged || !page || !*page) return {};
     const auto mode = environment.find("STRIX_PLE_RECLAIMABLE");
     if (mode != environment.end() && mode->second != "auto" && mode->second != "1") return {};
     const auto copy = environment.find("STRIX_MODEL_COPY_ALL");
@@ -966,16 +967,24 @@ inline std::uint64_t prompt_context_capacity(const ModelContract& model, std::ui
 inline EffectiveConfig resolve_prefill_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view verified_content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
+    const auto paged = request.environment.find(ple_paged_switch);
+    const bool page_ple = paged != request.environment.end() && ple_paged_from(paged->second.c_str());
+    if (page_ple && (request.options.execution.mode != DecodeExecutionMode::eager ||
+        request.options.planned_ple_io || request.options.rotary.mode() == RotaryMode::yarn ||
+        env_is(request.environment, "STRIX_PLE_RECLAIMABLE", "1")))
+        throw std::invalid_argument("STRIX_PLE_PAGED requires native eager PLE without planned I/O or explicit reclaim");
     if (request.options.rotary.mode() == RotaryMode::yarn && !request.options.baseline &&
         !env_is(request.environment, "STRIX_BASELINE", "1"))
         return resolve_yarn_config(request, model, info, manifest, verified_content, capabilities, memory);
     auto result = initialize_prefill_config(request, model.hidden_size);
+    result.options.ple_paged = page_ple;
+    if (paged != request.environment.end()) result.sources[ple_paged_switch] = OptionSource::explicit_value;
     result.router_bf16_reservation = qwen_router_bf16_reservation(manifest, result.options.qwen_router_bf16);
     const auto exact_environment = [&](const char* name) -> const char* {
         const auto it = request.environment.find(name);
         return it == request.environment.end() ? nullptr : it->second.c_str();
     };
-    result.options.ple_rolling_explicit_opt_in = env_is(request.environment,"STRIX_PLE_ROLLING","1") &&
+    result.options.ple_rolling_explicit_opt_in = !page_ple && env_is(request.environment,"STRIX_PLE_ROLLING","1") &&
         ple_mtp_lease_inactive_reason(exact_environment).empty() &&
         !env_is(request.environment,"STRIX_PLE_RECLAIMABLE","0");
     const bool wide_switch = strix::envcfg::parse_flag(exact_environment("STRIX_MTP_SERVE_WIDE"), true);
@@ -1656,13 +1665,13 @@ inline bool try_serve_prefill_context(EffectiveConfig& result, const ModelContra
             // Opt-in (STRIX_PLE_SERVE_RESERVE=1): on a full node it trades T8192 and slots for a resident table.
             bool table_reserved=false;
             const auto reserve=result.environment.find("STRIX_PLE_SERVE_RESERVE");
-            if(enabled("STRIX_PLE_WARM") && reserve!=result.environment.end() && !reserve->second.empty() && reserve->second[0]=='1')
+            if(!candidate.ple_paged && enabled("STRIX_PLE_WARM") && reserve!=result.environment.end() && !reserve->second.empty() && reserve->second[0]=='1')
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     { total=add(total,table->second); table_reserved=true; }
             // The automatic T16384 owner must leave the file-backed table resident beside every requested slot:
             // without this bound one node at context 33,280 built 3 of 4 slots and re-read part of the table.
             // STRIX_QPF2K_T16K=1 asks for the owner explicitly and keeps the plain bound.
-            if(rows==16384U && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
+            if(rows==16384U && !candidate.ple_paged && !table_reserved && !env_is(requested,"STRIX_QPF2K_T16K","1"))
                 if(const auto table=required.organization.find("target_file_backed_unregistered_bytes");table!=required.organization.end())
                     total=add(total,table->second);
             const auto fit = [](const char* resource, std::uint64_t need, std::uint64_t limit) {

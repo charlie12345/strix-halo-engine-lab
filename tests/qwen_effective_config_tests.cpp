@@ -4336,6 +4336,26 @@ int main(int argc, char** arguments) {
         return resolve_w7_case(value,model,info,manifest,validated_model_content_identity,capabilities,observation);
     };
     {
+        auto paged = request;
+        paged.environment[ple_paged_switch] = "1";
+        const auto config = resolve(paged, memory);
+        expect(config.options.ple_paged && config.ple_reclaim_credit == 0 &&
+            !config.options.ple_rolling_explicit_opt_in, "paged PLE excludes rolling credit");
+        auto sized = config.options;
+        sized.known_prefix_prefill_rows = 2048U;
+        sized.known_prefix_tail_rows.clear();
+        const auto compact = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        sized.ple_paged = false;
+        const auto incumbent = prefill_native_pools(sized, model).bytes.at("native_ple_staging");
+        expect(compact == 2U * 2048U * model.ple_embed_dim * model.bytes_bf16 && compact < incumbent,
+            "paged PLE prices both compact device-visible slots in prefill admission");
+
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        bool rejected = false;
+        try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "explicit paged and reclaim routes are mutually exclusive");
+    }
+    {
         namespace p = strix::profile;
         namespace q = strix::qwen::profile;
         constexpr auto key = "STRIX_QPF2K_MOE_ROUTE_PRUNE";

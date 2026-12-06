@@ -391,7 +391,7 @@ bool valid_window(const GdnDims& d, std::uint32_t rows) {
 
 }  // namespace
 
-cudaError_t gdn_window_convolution(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win,
+cudaError_t gdn_row_span_convolution(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win,
                                    std::uint32_t rows, cudaStream_t stream, const std::uint32_t* leaf_dev) {
     if (!valid_window(d, rows)) return cudaErrorInvalidValue;
     const std::uint32_t C = d.conv_channels();
@@ -408,7 +408,7 @@ cudaError_t gdn_window_convolution(const GdnDims& d, const GdnLayer& layer, cons
 }
 
 // Read the current committed image on the device, including on graph replay.
-cudaError_t gdn_window_recurrence(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win,
+cudaError_t gdn_row_span_recurrence(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win,
                                   const float* z, float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev,
                                   cudaStream_t stream, const std::uint32_t* leaf_dev) {
     if (!valid_window(d, rows)) return cudaErrorInvalidValue;
@@ -433,7 +433,7 @@ namespace {
 
 using namespace strix::cuda_core;
 
-cudaError_t enqueue(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t enqueue(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                     float* out, float eps, std::uint32_t groups, const GdnSlotTable& t, cudaStream_t stream) {
     if (!compiled_heads(d) || groups == 0 || groups > kMaxRows || !t.row0) return cudaErrorInvalidValue;
     const std::uint32_t C = d.conv_channels();
@@ -499,7 +499,7 @@ cudaError_t enqueue_commit(const GdnDims& d, const GdnCommitLayer* layers, std::
     return cudaGetLastError();
 }
 
-cudaError_t enqueue_prefill(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t enqueue_prefill(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                             float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, const GdnChunkWork& chunk,
                             cudaStream_t stream) {
     if (!compiled_heads(d) || rows == 0) return cudaErrorInvalidValue;
@@ -534,14 +534,14 @@ cudaError_t enqueue_publish(std::uint32_t* parity_dev, cudaStream_t stream) {
 
 namespace strix::cuda_core {
 
-cudaError_t gdn_window(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t gdn_row_span(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                        float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, cudaStream_t stream,
                        const std::uint32_t* leaf_dev) {
-    if (auto e = gdn_window_convolution(d, layer, state, win, rows, stream, leaf_dev); e != cudaSuccess) return e;
-    return gdn_window_recurrence(d, layer, state, win, z, out, rows, eps, parity_dev, stream, leaf_dev);
+    if (auto e = gdn_row_span_convolution(d, layer, state, win, rows, stream, leaf_dev); e != cudaSuccess) return e;
+    return gdn_row_span_recurrence(d, layer, state, win, z, out, rows, eps, parity_dev, stream, leaf_dev);
 }
 
-cudaError_t gdn_window_slots(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t gdn_row_span_slots(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                              float* out, std::uint32_t groups, const GdnSlotTable& t, float eps, cudaStream_t stream) {
     return cuda::recur::enqueue(d, layer, state, win, z, out, eps, groups, t, stream);
 }
@@ -563,12 +563,12 @@ cudaError_t gdn_commit(const GdnDims& d, const GdnCommitLayer* layers, std::uint
     return gdn_commit_path(d, layers, n, window_rows, k, 0u, k < window_rows, parity_dev, stream);
 }
 
-cudaError_t gdn_prefill_layer(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t gdn_prefill_layer(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                               float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, cudaStream_t stream) {
     return gdn_prefill_layer(d, layer, state, win, z, out, rows, eps, parity_dev, GdnChunkWork{}, stream);
 }
 
-cudaError_t gdn_prefill_layer(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnWindow& win, const float* z,
+cudaError_t gdn_prefill_layer(const GdnDims& d, const GdnLayer& layer, const GdnState& state, const GdnRowSpan& win, const float* z,
                               float* out, std::uint32_t rows, float eps, const std::uint32_t* parity_dev, const GdnChunkWork& chunk,
                               cudaStream_t stream) {
     return cuda::recur::enqueue_prefill(d, layer, state, win, z, out, rows, eps, parity_dev, chunk, stream);

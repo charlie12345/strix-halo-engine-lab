@@ -1,5 +1,5 @@
-#include "strix/q8_projection_organization.hpp"
-#include "strix/q8_projection_manifest.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
+#include "strix/q8_weight_projection_manifest.hpp"
 #include "strix/compiled_execution.hpp"
 
 #include <cstdint>
@@ -13,7 +13,7 @@
 #include <string_view>
 #include <utility>
 
-namespace q8 = strix::q8_projection_organization;
+namespace q8 = strix::q8_weight_projection_organization;
 namespace {
 int failures = 0;
 void expect(bool value, const char* message) {

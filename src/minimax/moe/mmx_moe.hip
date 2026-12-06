@@ -1,6 +1,6 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "../../moe_core/decode.hpp"
 #include "../../moe_core/route.hpp"
 #include "../../core/exl3_rows_plan.hpp"
@@ -29,7 +29,7 @@ namespace strix::minimax::moe::opt {
 namespace {
 
 namespace d = dev;
-namespace grouped = strix::moe_core::grouped_decode;
+namespace grouped = strix::moe_core::expert_batch_decode;
 using RouteTable = grouped::CompactStorage<kMaxRows * kTopE>;
 namespace route = strix::minimax::route;
 

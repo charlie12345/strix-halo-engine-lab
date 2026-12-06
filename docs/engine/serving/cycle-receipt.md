@@ -26,6 +26,9 @@ serve cycle seq=N lanes=L rows=R useful=U pad=P emitted=E draft_rows=a/b/c/d/e/f
 | `draft_ms` | Wall time spent proposing drafts. |
 | `verify_ms` | The rest of the runtime's cycle: target verification and selection. |
 | `host_ms` | The rest of the round: applying results and delivering tokens. |
+| `unaccounted_ms` | The shared cohort's signed residual after removing the measured host decision, commit, and row planning from `host_ms`. Device accept/repair is already inside verify wall time. |
+| `majflt` / `minflt` / `nivcsw` | Major faults, minor faults, and involuntary context switches of the Linux scheduler thread during this decode interval. |
+| `process_page_faults` / `thread_context_switches` | Windows deltas for total page faults across the process and total dispatch switches of the scheduler thread. These counters have no hard/soft or voluntary/involuntary split. The log uses `-1` for unavailable counters on either OS. |
 | `ms` | Wall time of the round. A prompt unit of the same scheduler step is not included. |
 | `prompt` | 1 when a prompt unit ran in the same scheduler step: the round is outside the steady-state window. |
 
@@ -64,6 +67,18 @@ published after that mark. The ready-to-first-token time includes the wait for t
 For a startup measurement, send the first request promptly after readiness and record the model,
 profile, cache state, and prompt. The batch service gate also records process-launch to client-observed
 readiness.
+
+The model loader emits `serve startup stage=model_load begin_ns=... end_ns=... elapsed_ms=...`
+on the instrumented routes. This interval follows the real load, including its admission retries when
+they occur inside the loader, and excludes listening and first-token time.
+
+On Linux, `scripts/bench/rtx/serve-route.sh --host-health` writes `host-health.json` per arm with
+before and after snapshots of `MemAvailable` and memory and I/O PSI. A separate runner can wrap its
+arm command with `python3 tools/serve_host_health.py run --out host-health.json --log server.log -- COMMAND ...`.
+After all arms finish, run `python3 tools/serve_host_health.py check ARM1/host-health.json ARM2/host-health.json ...`.
+The session check exits nonzero for failed arms, missing load or memory evidence, load times above
+1.5 times the session median, or changes in `MemAvailable` or cumulative memory stall time.
+The I/O stall totals are recorded for diagnosis.
 
 The receipt is read-only: it does not change scheduling, drafting or selection, so token ids are those of a
 run without it.

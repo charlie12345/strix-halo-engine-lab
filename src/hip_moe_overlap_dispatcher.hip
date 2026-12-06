@@ -365,8 +365,8 @@ struct HipMoeOverlapDispatcher::Impl {
         require(resources.scratch == resource_snapshot.scratch && resources.scratch && same_memory(*resources.scratch,scratch) &&
             resources.model_manifest == resource_snapshot.model_manifest && resources.model_weights == resource_snapshot.model_weights &&
             resources.tensor_access == resource_snapshot.tensor_access && resources.session_state_layout == resource_snapshot.session_state_layout &&
-            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_lookup == resource_snapshot.ple_lookup &&
-            resources.ple_hash_contract == resource_snapshot.ple_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
+            resources.session_state_memory == resource_snapshot.session_state_memory && resources.ple_embedding_lookup == resource_snapshot.ple_embedding_lookup &&
+            resources.ple_history_hash_contract == resource_snapshot.ple_history_hash_contract && resources.ple_prefetch == resource_snapshot.ple_prefetch &&
             resources.model_manifest->layout_identity == manifest_identity && resources.tensor_access->plan_identity == access_identity &&
             same_state_memory(*resources.session_state_memory,state_memory) && same_layout(*resources.session_state_layout,state_layout) &&
             resources.model_weights->manifest_layout_identity == weights.manifest_layout_identity &&

@@ -105,7 +105,7 @@ strix::QualifiedMtpDraftPlan qualified_fixture(
     plan.base.steps = {
         strix::MtpDraftPlanStep::input_fusion,
         strix::MtpDraftPlanStep::attention_hyper_mix,
-        strix::MtpDraftPlanStep::qsa_indexer,
+        strix::MtpDraftPlanStep::sparse_index_projection,
         strix::MtpDraftPlanStep::sparse_attention,
         strix::MtpDraftPlanStep::attention_combine,
         strix::MtpDraftPlanStep::mlp_hyper_mix,

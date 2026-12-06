@@ -7,6 +7,7 @@
 #include "strix/device/runtime.hpp"
 #include "strix/weight/registry.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>

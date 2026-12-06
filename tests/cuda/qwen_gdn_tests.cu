@@ -104,7 +104,7 @@ static std::vector<float> oracle(int op, const std::vector<float>& x) {
 // ------------------------------------------------------------------------------------------------ host references
 constexpr u32 H = g::kHidden, CW = g::kConvWidth, VW = g::kValueWidth, VH = g::kValueHeads, KH = g::kKeyHeads, D = g::kHeadDim;
 
-// gdn_window_key_sum, literal on 32 lanes: (p0+p2)+(p1+p3); permlanex16 (lane l reads l^16); DPP row_shl d (lane l reads
+// gdn_row_span_key_sum, literal on 32 lanes: (p0+p2)+(p1+p3); permlanex16 (lane l reads l^16); DPP row_shl d (lane l reads
 // l+d when inside its 16-lane row, else keeps its own value, bound_ctrl off); readfirstlane = lane 0.
 static float ref_key_sum(const float* v128 /* channel c = part*32+lane */, bool squares) {
     float s[32], tmp[32];
@@ -158,7 +158,7 @@ static void ref_gates(const std::vector<u16>& hidden, u32 count, const std::vect
     }
 }
 
-// Serial conv (gdn_window_prepare_rows structure: shift window, append, fma chain oldest first) with the prefill
+// Serial conv (gdn_row_span_prepare_rows structure: shift window, append, fma chain oldest first) with the prefill
 // kernel's arithmetic. qkv [count][10240] rewritten; history [10240][4] updated.
 static void ref_conv(std::vector<float>& qkv, u32 count, std::vector<u16>& history, const std::vector<float>& cw, float eps) {
     std::vector<float> sums(static_cast<size_t>(count) * CW), neg(sums.size());

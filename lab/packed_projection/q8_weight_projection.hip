@@ -39,7 +39,7 @@ __global__ void report_wave_size_kernel(std::uint32_t* output) {
 }
 
 template <unsigned Rows>
-__global__ void q8_projection_kernel(const float* activations,
+__global__ void q8_weight_projection_kernel(const float* activations,
                                      const Q8Block* weights,
                                      float* output,
                                      std::uint32_t input_features,
@@ -209,7 +209,7 @@ void launch_projection(const DeviceBuffer<float>& activations,
                        std::uint32_t input_features,
                        std::uint32_t output_features) {
     hipLaunchKernelGGL(
-        HIP_KERNEL_NAME(q8_projection_kernel<Rows>),
+        HIP_KERNEL_NAME(q8_weight_projection_kernel<Rows>),
         dim3(output_features),
         dim3(kThreads),
         Rows * kThreads * sizeof(float),
@@ -373,7 +373,7 @@ KernelAttributes attributes() {
         hipFuncGetAttributes(
             &value,
             reinterpret_cast<const void*>(
-                q8_projection_kernel<Rows>)),
+                q8_weight_projection_kernel<Rows>)),
         "hipFuncGetAttributes q8 projection");
     return KernelAttributes{
         value.numRegs,
@@ -517,6 +517,6 @@ int main() try {
               << "}\n";
     return 0;
 } catch (const std::exception& error) {
-    std::cerr << "strix-q8-projection: " << error.what() << '\n';
+    std::cerr << "strix-q8-weight-projection: " << error.what() << '\n';
     return 1;
 }

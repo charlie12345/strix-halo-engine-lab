@@ -8,6 +8,9 @@
 
 namespace strix::core {
 
+// The H3 block kernels below are static (one copy per including TU); TUs that only take the snapshot leave them
+// unused.
+
 // Snapshot the residual for a consumer with BF16 input, leaving the live stream in FP32.
 template <class = void>
 __global__ void __launch_bounds__(256) copy_residual_to_bf16_kernel(const float* __restrict__ input,

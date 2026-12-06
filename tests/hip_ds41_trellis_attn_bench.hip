@@ -182,7 +182,7 @@ std::uint64_t g_ws_bytes = 0;
 strix_weights prepare(const Pack& p) {
     strix_weights w{};
     const auto d = p.desc();
-    check(strix_weights_prepare(g_ctx, &d, &g_stream, &w), "weights_prepare");
+    check(strix_stage_resident_weights(g_ctx, &d, &g_stream, &w), "stage_resident_weights");
     return w;
 }
 strix_matmul_desc linear(strix_weights w, const Pack& p, const float* x, float* y, std::uint32_t rows, float beta = 0.0F) {

@@ -2381,10 +2381,10 @@ private:
         }
         const std::size_t elements = std::size_t{c_.block} * c_.hidden;
         const auto* kernel = weights_.layer(l, (prefix + "base_kernel").c_str());
-        const device_ops::GroupedConv<std::uint16_t, true> operation{rows, kernel, delta_.data(), t_.data(),
+        const device_ops::GroupedDeltaConvolution<std::uint16_t, true> operation{rows, kernel, delta_.data(), t_.data(),
             c_.hidden, c_.conv_taps, c_.conv_group, side};
         if (batch_pointwise_ && blocks > 1U) {
-            device_ops::transform(blocks * elements, device_ops::GroupedConvBlocks{operation, c_.block, plan_.delta_width},
+            device_ops::transform(blocks * elements, device_ops::GroupedDeltaConvolutionBlocks{operation, c_.block, plan_.delta_width},
                                   stream_, "DFlash grouped block convolution");
         } else {
             for (unsigned block = 0; block < blocks; ++block) {
@@ -2577,7 +2577,7 @@ private:
         device_ops::rms(x_.data(), weights_.get("norm.weight"), n_.data(), R, c_.hidden, c_.eps, stream_);
         // Proposal j reads block row j + 1.
         score_block_rows(n_.data() + c_.hidden, k, fuse_tail);
-        score_edges(0U, k, token, device_input);
+        score_token_transitions(0U, k, token, device_input);
     }
 
     void score_block_rows(const float* rows, unsigned k, bool fuse_tail = false) {
@@ -2617,7 +2617,7 @@ private:
     }
 
     template <class Input = exec::ResidentDraftVerifyInput>
-    void score_edges(unsigned first, unsigned k, std::uint32_t token, const Input* device_input = nullptr) {
+    void score_token_transitions(unsigned first, unsigned k, std::uint32_t token, const Input* device_input = nullptr) {
         if (!c_.selector_rank) return;
         const auto count = std::size_t{k} * plan_.top_k * plan_.top_k;
         const auto score = edge_scores(first, token);
@@ -2683,7 +2683,7 @@ private:
         } else {
             for (unsigned lane = 0U; lane < blocks; ++lane) {
                 const auto first = lane * depth;
-                score_edges(first, depth, lanes[lane].anchor, device_lanes ? device_lanes + lane : nullptr);
+                score_token_transitions(first, depth, lanes[lane].anchor, device_lanes ? device_lanes + lane : nullptr);
                 enqueue_greedy_path(depth, first);
             }
         }

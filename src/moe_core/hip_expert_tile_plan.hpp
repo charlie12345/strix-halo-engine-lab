@@ -105,8 +105,8 @@ constexpr unsigned shared_words(etp::Plan p) { return etp::tiles_len(p) + p.rows
 // Thin plan-build kernel: one CTA builds the shared plan in LDS and publishes it
 // in the incumbent compact layout. Threads >= Experts.
 template<unsigned Experts, unsigned Threads>
-__global__ __launch_bounds__(Threads) void build_compact_from_plan(grouped_decode::CompactRoutes r,
-                                                                  grouped_decode::CompactOutput out,
+__global__ __launch_bounds__(Threads) void build_compact_from_plan(expert_batch_decode::CompactRoutes r,
+                                                                  expert_batch_decode::CompactOutput out,
                                                                   etp::Plan p) {
     static_assert(Experts <= Threads);
     extern __shared__ unsigned lds[];
@@ -169,7 +169,7 @@ inline bool selected() {
 
 inline constexpr std::size_t kMaxSharedBytes = 48U * 1024U;
 
-// Same routes/output contract as grouped_decode::enqueue_compact. Returns false
+// Same routes/output contract as expert_batch_decode::enqueue_compact. Returns false
 // when the plan does not fit LDS (caller keeps the incumbent planner).
 template<unsigned Experts>
 inline bool fits(unsigned rows, unsigned top_k, unsigned height) {
@@ -178,7 +178,7 @@ inline bool fits(unsigned rows, unsigned top_k, unsigned height) {
 }
 
 template<unsigned Experts, unsigned Threads = (Experts + 31U) / 32U * 32U>
-inline auto enqueue(grouped_decode::CompactRoutes routes, grouped_decode::CompactOutput output, unsigned rows,
+inline auto enqueue(expert_batch_decode::CompactRoutes routes, expert_batch_decode::CompactOutput output, unsigned rows,
                     device_plan::detail::Stream stream) {
     const auto p = etp::plan_for(rows, routes.top_k, Experts, output.tile_rows);
     build_compact_from_plan<Experts, Threads><<<1U, Threads, shared_words(p) * sizeof(unsigned), stream>>>(

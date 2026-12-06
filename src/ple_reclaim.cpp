@@ -114,7 +114,7 @@ std::uint64_t decode_allowance(std::uint64_t generate_tokens, std::uint64_t look
     return std::max<std::uint64_t>({256ULL << 20U, checked_mul(lookups, checked_mul(2U, page)), requested_bytes});
 }
 
-PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
+PromptPlan plan_prompt(const Config& config, const PleHistoryHashContract& contract,
     std::span<const std::uint32_t> prompt) {
     const auto page = config.page;
     if (!page || (page & (page - 1U)) || !config.stored_row_bytes || !config.table_rows ||
@@ -132,8 +132,8 @@ PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
         throw std::invalid_argument("PLE reclaim table exceeds the model mapping");
     if (prompt.empty() || config.prompt_begin >= prompt.size())
         throw std::invalid_argument("PLE reclaim requires a nonempty known prompt suffix");
-    if (!contract.head_count || contract.head_count > PleHashContract::maximum_heads || contract.ngram_size < 2 ||
-        contract.ngram_size > PleHashContract::maximum_ngram)
+    if (!contract.head_count || contract.head_count > PleHistoryHashContract::maximum_heads || contract.ngram_size < 2 ||
+        contract.ngram_size > PleHistoryHashContract::maximum_ngram)
         throw std::invalid_argument("PLE reclaim hash contract is invalid");
     std::uint64_t reclaimable = 0;
     for (std::size_t i = 0; i < config.reclaim.size(); ++i) {
@@ -155,7 +155,7 @@ PromptPlan plan_prompt(const Config& config, const PleHashContract& contract,
     const auto positions = prompt.size() - config.prompt_begin;
     result.rows.resize(static_cast<std::size_t>(checked_mul(positions, heads)));
     const auto context_count = static_cast<std::size_t>(contract.ngram_size - 1U);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> previous{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> previous{};
     std::fill_n(previous.begin(), context_count, contract.eos_token_id);
     // Seed from the actual prefix in chronological order, just like restored PLE state.
     for (std::size_t i = 0; i < context_count && i < config.prompt_begin; ++i)
@@ -243,7 +243,7 @@ std::uint64_t planned_owner_bytes(const Config& config, std::uint64_t heads, std
     return owner_bytes(config, heads, checked_mul(positions, heads), checked_add(pages, 63U) / 64U);
 }
 
-Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span<const std::uint32_t> prompt,
+Prefetcher::Prefetcher(Config config, const PleHistoryHashContract& contract, std::span<const std::uint32_t> prompt,
     bool automatic)
     : config_(std::move(config)) {
 #if !defined(__linux__)
@@ -256,7 +256,7 @@ Prefetcher::Prefetcher(Config config, const PleHashContract& contract, std::span
         throw std::invalid_argument("PLE reclaim configuration is incomplete");
     if (config_.bounded_turns && !config_.rolling_positions)
         throw std::invalid_argument("PLE bounded turn leases require rolling admission");
-    startup::Phase hash_marker(config_.credit_only ? "preflight_ple_hash" : "runtime_ple_hash");
+    startup::Phase hash_marker(config_.credit_only ? "preflight_ple_history_hash" : "runtime_ple_history_hash");
     auto plan = plan_prompt(config_, contract, prompt);
     hash_marker.end();
     // Validate the *actual* syscall sets before opening readers, starting
@@ -406,7 +406,7 @@ std::shared_ptr<ResidencyManager::Turn> Prefetcher::begin_turn(ResidencyManager:
         observer = [this](std::uint64_t first, std::span<const std::uint64_t> ids,
             std::uint64_t ns, std::uint64_t minflt, std::uint64_t majflt) {
             if (ids.size() % heads_) throw std::runtime_error("PLE residency: incomplete prompt source receipt");
-            std::vector<PleHashResult> hashes(ids.size() / heads_);
+            std::vector<PleHistoryHashResult> hashes(ids.size() / heads_);
             for (std::size_t i = 0; i < hashes.size(); ++i) {
                 hashes[i].row_count = heads_;
                 std::copy_n(ids.begin() + static_cast<std::ptrdiff_t>(i * heads_), heads_, hashes[i].row_ids.begin());
@@ -643,7 +643,7 @@ std::uint64_t Prefetcher::stage_rows(std::uint64_t first, std::uint64_t max_coun
     return count;
 }
 
-void Prefetcher::on_gather(std::uint64_t first_position, std::span<const PleHashResult> hashes, const GatherReceipt& receipt) {
+void Prefetcher::on_gather(std::uint64_t first_position, std::span<const PleHistoryHashResult> hashes, const GatherReceipt& receipt) {
     if (first_position < config_.prompt_begin) throw std::out_of_range("PLE receipt precedes suffix");
     const auto absolute_first = first_position;
     first_position -= config_.prompt_begin;

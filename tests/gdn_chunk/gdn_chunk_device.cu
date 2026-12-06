@@ -91,12 +91,12 @@ struct Fixture {
     }
     cudaError_t layer(bool chunk, std::uint8_t scan = 0) {
         const cc::GdnLayer L{conv_w.p, ssm_a.p, dt_bias.p, gain.p};
-        return cc::gdn_prefill_layer(d, L, cc::GdnState{conv.p, delta.p}, cc::GdnWindow{raw.p, qkvc.p, ar.p, br.p}, z.p, out.p, rows,
+        return cc::gdn_prefill_layer(d, L, cc::GdnState{conv.p, delta.p}, cc::GdnRowSpan{raw.p, qkvc.p, ar.p, br.p}, z.p, out.p, rows,
                                      1e-6f, parity, chunk ? cc::GdnChunkWork{ws.p, ws.n, false, scan} : cc::GdnChunkWork{}, nullptr);
     }
     cudaError_t delta_only(std::uint8_t scan = 0) {
         const cc::GdnLayer L{conv_w.p, ssm_a.p, dt_bias.p, gain.p};
-        return cc::gdn_chunk_delta(d, L, cc::GdnState{conv.p, delta.p}, cc::GdnWindow{raw.p, qkvc.p, ar.p, br.p}, z.p, out.p, rows,
+        return cc::gdn_chunk_delta(d, L, cc::GdnState{conv.p, delta.p}, cc::GdnRowSpan{raw.p, qkvc.p, ar.p, br.p}, z.p, out.p, rows,
                                    1e-6f, parity, cc::GdnChunkWork{ws.p, ws.n, false, scan}, nullptr);
     }
 };

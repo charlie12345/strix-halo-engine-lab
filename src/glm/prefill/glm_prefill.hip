@@ -2358,7 +2358,7 @@ __global__ __launch_bounds__(256) void hc_norm_factor_rows_kernel(const float* X
     const float ss = lds_tree256_lane0(s, a);
     if (l == 0) rr_out[r] = inv_sqrt(ss / static_cast<float>(n) + kEps);
 }
-// hc_expand (dev::hc_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
+// hc_expand (dev::hc_residual_expand_kernel expressions) fused with the next site's hc_norm_rows_kernel: lane l keeps the 64
 // outputs it owns in the norm (element l + 256 j, j = stream * 16 + block) and runs the same fmaf chain in ascending j
 // and the same lds_tree; it stores rr per row and F is never materialised: the chain kernel forms F = X * rr on load
 // (one product, as hc_norm_rows writes it). The file is built with -ffp-contract=off, as is the expand kernel.

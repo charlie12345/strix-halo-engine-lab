@@ -1,5 +1,5 @@
 if(BUILD_TESTING)
-    add_executable(strix-k3r-host-test tests/moe_core/route_project_test.cpp)
+    add_executable(strix-k3r-host-test tests/moe_core/router_logit_projection_test.cpp)
     target_include_directories(strix-k3r-host-test PRIVATE include)
     target_compile_features(strix-k3r-host-test PRIVATE cxx_std_20)
     strix_target_warnings(strix-k3r-host-test)

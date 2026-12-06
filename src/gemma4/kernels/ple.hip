@@ -303,7 +303,7 @@ __global__ void __launch_bounds__(256) norm_residual_fast_kernel(const float* __
 // Each gate output is then the chunk kernel's lane-chunk dot over those values
 // (the same inputs, visits and order) followed by the fused activation store.
 template <NormWeights F, unsigned W, unsigned Rows, WeightFormat Format, bool WideHeader, bool Streaming>
-__global__ void __launch_bounds__(128) ffn_ple_gate_kernel(const float* __restrict__ branch, LinearView norm,
+__global__ void __launch_bounds__(128) ffn_gate_layer_embedding_kernel(const float* __restrict__ branch, LinearView norm,
                                                            float* __restrict__ residual, LinearView gate,
                                                            const float* __restrict__ ple, unsigned product_stride,
                                                            float* __restrict__ out, unsigned* failure, unsigned* ticket,
@@ -530,7 +530,7 @@ __global__ void ple_kernel(float* p, LinearView table, LinearView w, const unsig
             finite_flag(x[i], failure);
     }
 }
-__global__ void ple_gate_kernel(float* gate, const float* ple, unsigned layer_count, unsigned layer, unsigned width,
+__global__ void gate_layer_embedding_kernel(float* gate, const float* ple, unsigned layer_count, unsigned layer, unsigned width,
                                unsigned* failure) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
     if (i < width) {
@@ -631,7 +631,7 @@ template <NormWeights F, unsigned Rows, WeightFormat Format, bool Streaming>
 void launch_ffn_ple_gate(const float* branch, LinearView norm, float* residual, LinearView gate, const float* ple,
                          unsigned product_stride, float* out, unsigned* failure, unsigned* ticket, bool hardware_half,
                          Queue q) {
-    hipLaunchKernelGGL((ffn_ple_gate_kernel<F, 10, Rows, Format, true, Streaming>), dim3((gate.outputs + 3U) / 4U),
+    hipLaunchKernelGGL((ffn_gate_layer_embedding_kernel<F, 10, Rows, Format, true, Streaming>), dim3((gate.outputs + 3U) / 4U),
                        dim3(128), 0, static_cast<hipStream_t>(q), branch, norm, residual, gate, ple, product_stride,
                        out, failure, ticket, prefetch_norm(), bounded_search(), interval_search(), seeded_rsqrt(),
                        hardware_half);
@@ -715,7 +715,7 @@ bool norm(const float* x, LinearView w, float* out, unsigned vectors, unsigned w
     launch_checked();
     return false;
 }
-void head_norm_rope(float* x, LinearView w, unsigned rows, unsigned count, unsigned dim, const std::uint64_t* p,
+void normalize_and_rotate_heads(float* x, LinearView w, unsigned rows, unsigned count, unsigned dim, const std::uint64_t* p,
                     const float* t, bool global, Queue q, unsigned* failure) {
     valid_rows(rows);
     if (!count || !dim || dim % 2 || dim > (global ? 512U : 256U) || (w.data && (w.inputs != dim || w.outputs != 1)))
@@ -872,7 +872,7 @@ void ple_gate(float* g, const float* p, unsigned rows, unsigned layer_count, uns
     valid_rows(rows);
     if (layer >= layer_count || !width)
         throw std::runtime_error("device PLE gate geometry");
-    hipLaunchKernelGGL(ple_gate_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(q), g,
+    hipLaunchKernelGGL(gate_layer_embedding_kernel, dim3((width + 255U) / 256U, rows), dim3(256), 0, static_cast<hipStream_t>(q), g,
                        p, layer_count, layer, width, failure);
     launch_checked();
 }

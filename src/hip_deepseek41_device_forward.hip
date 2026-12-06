@@ -1707,7 +1707,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
     };
     // Native FP8 shared expert (fp8_swiglu_identity): gate and up rows [first, first + count) as products, then the clamped
     // SwiGLU and its A8 rows (count values each) into act_codes / act_deltas / act_sums.
-    const auto fp8_shared_gate_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
+    const auto fp8_shared_expert_gate_and_up = [&](const Step& s, std::uint32_t first, std::uint32_t count, std::int8_t* act_codes, float* act_deltas,
                                         std::int32_t* act_sums) {
         fp8_site(s.weights[0], H, first, count, m.codes.p, m.deltas.p, m.fp8_gate.p, count);
         fp8_site(s.weights[1], H, first, count, m.codes.p, m.deltas.p, m.fp8_up.p, count);
@@ -1736,7 +1736,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
             return;
         }
         if (m.native_fp8.contains(s.weights[0])) {
-            fp8_shared_gate_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
+            fp8_shared_expert_gate_and_up(s, 0U, I, m.sh_act_codes.p, m.sh_act_deltas.p, m.sh_act_sums.p);
             fp8_site(s.weights[2], I, 0U, H, m.sh_act_codes.p, m.sh_act_deltas.p, m.shared.p, H);
             return;
         }
@@ -2640,7 +2640,7 @@ const std::vector<std::uint32_t>& DeviceForward::run_step(std::span<const std::u
                 // activation halves are exchanged while the routed experts run; the down rows follow in the combine.
                 const std::uint32_t hI = I / 2U;
                 if (m.native_fp8.contains(s.weights[0])) {
-                    fp8_shared_gate_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
+                    fp8_shared_expert_gate_and_up(s, hI * m.options.rank, hI, reinterpret_cast<std::int8_t*>(m.shx_own.p),
                                        reinterpret_cast<float*>(m.shx_own.p + std::size_t{R} * hI), m.sh_act_sums.p);
                     split_raw_exchange.emplace(*m.options.communicator, st, m.shx_own.p, m.shx_other.p, std::size_t{R} * hI + std::size_t{R} * hI / 32U * 4U,
                                                   dist::Tag{static_cast<std::uint32_t>(dist::TagKind::raw_slots), layer, position});

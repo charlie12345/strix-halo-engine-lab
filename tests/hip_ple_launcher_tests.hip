@@ -16,7 +16,7 @@ catch (const std::exception& e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); 
 #include "strix/model_contract.hpp"
 #include "strix/model_manifest.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/session_state_layout.hpp"
 #include "strix/session_state_memory.hpp"
 
@@ -87,7 +87,7 @@ struct Q8Block {
 static_assert(sizeof(Q8Block) == 34);
 
 class FixtureLookup final
-    : public strix::PleLookupBackend {
+    : public strix::PleEmbeddingLookupBackend {
 public:
     explicit FixtureLookup(
         std::vector<std::uint16_t> gathered)
@@ -98,8 +98,8 @@ public:
         return 0x504c455445535401ULL;
     }
 
-    strix::PleLookupHandle start(
-        const strix::PleLookupRequest& request) override {
+    strix::PleEmbeddingLookupHandle start(
+        const strix::PleEmbeddingLookupRequest& request) override {
         if (active_) {
             throw std::logic_error(
                 "fixture lookup already active");
@@ -113,7 +113,7 @@ public:
     }
 
     void finish(
-        strix::PleLookupHandle handle,
+        strix::PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) override {
         if (!active_ || handle != 1) {
             throw std::invalid_argument(
@@ -134,7 +134,7 @@ public:
     }
 
     void cancel(
-        strix::PleLookupHandle handle) noexcept override {
+        strix::PleEmbeddingLookupHandle handle) noexcept override {
         if (handle == 1) {
             active_ = false;
         }
@@ -224,14 +224,14 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     config.upload_pool = nullptr;
     config.enable_owned_event_upload = false;
     config.enable_resident_graph = false;
-    auto contract = strix::build_ple_hash_contract(config.model);
+    auto contract = strix::build_ple_history_hash_contract(config.model);
     auto manifest = *source.resources->model_manifest;
     auto runtime = *source.resources->model_weights;
     auto access = *source.resources->tensor_access;
     auto resources = *source.resources;
     auto context = source;
-    strix::FileMappedPleLookupBackend backend;
-    strix::PleLookupPrefetchState pending;
+    strix::FileMappedPleEmbeddingLookupBackend backend;
+    strix::PleEmbeddingLookupPrefetchState pending;
     // Nonfinite payloads are deliberate: metadata admission must never inspect
     // table/activation/history values or produce the future row's hash.
     std::vector<std::uint16_t> table(
@@ -251,8 +251,8 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     resources.model_manifest = &manifest;
     resources.model_weights = &runtime;
     resources.tensor_access = &access;
-    resources.ple_lookup = &backend;
-    resources.ple_hash_contract = &contract;
+    resources.ple_embedding_lookup = &backend;
+    resources.ple_history_hash_contract = &contract;
     resources.ple_prefetch = &pending;
     context.resources = &resources;
     auto launcher = strix::make_hip_ple_launcher("test.ple.pure-preflight", &config);
@@ -337,7 +337,7 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     rebind_manifest(); reject(extent_error);
     --manifest.tensors[0].byte_size; rebind_manifest(); reject(extent_error);
     contract.ngram_size = 0; reject(hash_error);
-    contract.ngram_size = strix::PleHashContract::maximum_ngram + 1U; reject(hash_error);
+    contract.ngram_size = strix::PleHistoryHashContract::maximum_ngram + 1U; reject(hash_error);
     contract.multipliers[0] ^= 2U; reject(hash_error);
     contract.row_bytes += 2U; reject(hash_error);
     contract.head_offsets[0] += 1U; reject(hash_error);
@@ -381,11 +381,11 @@ void pure_preflight_cases(const strix::ExecutionDispatchContext& source,
     check(hipStreamDestroy(stream), "destroy pure PLE capture stream");
     unchanged();
 
-    // FileMappedPleLookupBackend is final. Its first real handle proves that
+    // FileMappedPleEmbeddingLookupBackend is final. Its first real handle proves that
     // none of the preceding callbacks started even a subsequently cancelled
     // lookup. This request reads no table payload and performs no upload.
     const std::array<std::uint64_t, 1> row{0};
-    strix::PleLookupRequest lookup;
+    strix::PleEmbeddingLookupRequest lookup;
     lookup.row_ids = row; lookup.row_bytes = contract.row_bytes;
     lookup.table_manifest = &manifest.tensors[0]; lookup.table_runtime = &runtime.tensors[0];
     const auto first_handle = backend.start(lookup);
@@ -599,7 +599,7 @@ int main(int argc, char** argv) try {
     const auto model =
         strix::ModelContract::qwen38_flash_next();
     const auto hash_contract =
-        strix::build_ple_hash_contract(
+        strix::build_ple_history_hash_contract(
             model);
 
     const auto plan =
@@ -986,7 +986,7 @@ int main(int argc, char** argv) try {
         &state_layout;
     resources.session_state_memory =
         &state_memory;
-    resources.ple_lookup =
+    resources.ple_embedding_lookup =
         &lookup_backend;
 
     strix::ExecutionDispatchContext context;
@@ -1037,8 +1037,8 @@ int main(int argc, char** argv) try {
     strix::AllocationGenerationSource upload_generations;
     strix::HipHostUploadBackend upload_backend(1);
     strix::HostUploadPool uploads(upload_backend, upload_generations,
-        {1, strix::PleHashContract::maximum_heads * 512,
-         strix::PleHashContract::maximum_heads * 512, 4096});
+        {1, strix::PleHistoryHashContract::maximum_heads * 512,
+         strix::PleHistoryHashContract::maximum_heads * 512, 4096});
     config.upload_pool = &uploads;
 
     auto launcher =
@@ -1049,7 +1049,7 @@ int main(int argc, char** argv) try {
         context,
         launcher.user_data);
     expect(uploads.active_uploads() == 0 &&
-               uploads.allocated_bytes() == strix::PleHashContract::maximum_heads * 512,
+               uploads.allocated_bytes() == strix::PleHistoryHashContract::maximum_heads * 512,
            "PLE event upload retires its exact-generation host source before projections");
 
     std::vector<std::uint16_t> actual(

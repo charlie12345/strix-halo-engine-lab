@@ -58,7 +58,7 @@ template <bool RoundBf16 = false>
 inline hipError_t linear(const Matrix& m, const float* x, float* y, unsigned rows, hipStream_t stream) {
     if (core::decoded_f16::use_decoded_tile(m.tile, rows)) {
         namespace tg = core::f16_tile_gemm;
-        tg::Q8ProjectionGroup<1> group{};
+        tg::Q8WeightProjectionGroup<1> group{};
         group.append({m.view.data, m.view.outputs, y});
         if (m.format == wd::Format::e4m3_b128)
             return tg::gemm_decoded_projections<wd::Format::e4m3_b128, RoundBf16>(x, rows, m.view.inputs, group, stream);

@@ -31,7 +31,7 @@ void attention(const float* q, const KvRead* reads, std::uint32_t rows, std::uin
                std::uint32_t* failure, Queue queue = nullptr, bool allow_fusion = true);
 
 // Fused decode schedule (STRIX_G4_FUSED_ATTN, default on): the same values as
-// head_norm_rope + store_overlay and head_norm_rope + attention, one launch
+// normalize_and_rotate_heads + store_overlay and normalize_and_rotate_heads + attention, one launch
 // each. They return false, enqueueing nothing, when the geometry is not admitted.
 // Spans above STRIX_G4_FUSED_ATTN_CHUNKS use two chunk-parallel launches instead
 // (scores with the query norm; partials with ordered max and last-block merge);

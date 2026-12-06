@@ -1,8 +1,8 @@
 // RouteAccMulAdd is two roundings whatever the host contraction flags are: this translation unit is compiled with the
 // compiler's default contraction (GCC gnu++20: fast; Clang: on) and FMA enabled where the compiler supports it (CMake),
-// the setting under which a literal acc + w * x contracts. It also pins route_project_rows_ref to validated spans: no bias span is formed over an operand
+// the setting under which a literal acc + w * x contracts. It also pins router_logit_projection_rows_ref to validated spans: no bias span is formed over an operand
 // the call did not validate (selection bias off, or an image-only row class).
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <array>
 #include <cmath>
@@ -68,7 +68,7 @@ void bias_spans_are_validated_only() {
     std::array<std::uint32_t, 1> ids{};
     std::array<float, 1> weights{};
     const float short_bias[1] = {100.0F};
-    route_project_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(
+    router_logit_projection_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(
         policy, std::span<const float>(x.data(), 1U), 1U, 1U, weight, std::span<const float>(short_bias, 1U), {}, {},
         scores, ids, weights);
     check(ids[0] == 0U, "no selection bias: pick ignores the short bias span");
@@ -81,7 +81,7 @@ void bias_spans_are_validated_only() {
     std::array<float, 4> scores2{};
     std::array<std::uint32_t, 2> ids2{};
     std::array<float, 2> weights2{};
-    route_project_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(policy, xs, 2U, 1U, weight, bias, bias_image, marks,
+    router_logit_projection_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(policy, xs, 2U, 1U, weight, bias, bias_image, marks,
                                                                      scores2, ids2, weights2);
     check(ids2[0] == 0U && ids2[1] == 1U, "image-marked row selects with bias_image");
 }
@@ -99,7 +99,7 @@ void wrapped_geometry_is_rejected() {
     const auto rows = std::numeric_limits<std::size_t>::max() / 2U + 1U;
     bool rejected = false;
     try {
-        route_project_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(
+        router_logit_projection_rows_ref<RouteLaneDot<RouteAccMulAdd, 1U>, StdMath>(
             policy, {}, rows, 2U, weight, {}, {}, {}, {}, {}, {});
     } catch (const std::invalid_argument&) {
         rejected = true;

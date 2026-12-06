@@ -1,4 +1,4 @@
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_gap_witness.hpp"
 
 #include <algorithm>
@@ -31,15 +31,15 @@ void expect(bool condition, const char* message) {
 }
 
 class PrefetchFixtureBackend final
-    : public strix::PleLookupBackend {
+    : public strix::PleEmbeddingLookupBackend {
 public:
     std::uint64_t implementation_identity()
         const noexcept override {
         return 0x5052464554434801ULL;
     }
 
-    strix::PleLookupHandle start(
-        const strix::PleLookupRequest& request) override {
+    strix::PleEmbeddingLookupHandle start(
+        const strix::PleEmbeddingLookupRequest& request) override {
         if (active_ ||
             request.row_ids.empty() ||
             request.row_bytes == 0) {
@@ -54,7 +54,7 @@ public:
     }
 
     void finish(
-        strix::PleLookupHandle handle,
+        strix::PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) override {
         if (!active_ || handle != 9 ||
             destination.size() < bytes_) {
@@ -69,7 +69,7 @@ public:
     }
 
     void cancel(
-        strix::PleLookupHandle handle) noexcept override {
+        strix::PleEmbeddingLookupHandle handle) noexcept override {
         if (handle == 9) active_ = false;
     }
 
@@ -165,17 +165,17 @@ void qualify_row_cache_source_contract() {
     strix::RuntimeTensorBinding runtime;
     runtime.storage = strix::RuntimeTensorStorage::file_mapped;
     runtime.bytes = 64; runtime.allocation_generation = 7;
-    strix::PlannedPleLookupPolicy policy;
+    strix::PlannedPleEmbeddingLookupPolicy policy;
     policy.max_rows_per_io = 1; policy.max_inflight_ios = 1;
     policy.cache_capacity_rows = 2; policy.cache_byte_budget = 16;
     policy.cache_model_content.bytes[0] = 0x51;
-    const auto reservation = strix::PlannedPleLookupBackend::cache_reservation_bytes(policy);
+    const auto reservation = strix::PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(policy);
     expect(reservation > 16U, "row cache reservation includes preallocated tags and complete raw BF16 payloads");
     {
-        strix::PlannedPleLookupBackend backend(*source, policy, source);
+        strix::PlannedPleEmbeddingLookupBackend backend(*source, policy, source);
         expect(backend.cache_stats().reserved_bytes == reservation, "cache reserve uses the public pure calculation");
         const auto gather = [&](std::span<const std::uint64_t> rows) {
-            const strix::PleLookupRequest request{rows, 8, &table, &runtime};
+            const strix::PleEmbeddingLookupRequest request{rows, 8, &table, &runtime};
             const auto handle = backend.start(request);
             std::vector<std::byte> result(rows.size() * 8U, std::byte{0xcd});
             backend.finish(handle, result);
@@ -210,7 +210,7 @@ void qualify_row_cache_source_contract() {
         expect(source->calls.load() == before_namespace + 1U && backend.cache_stats().invalidations == 2U,
             "same row ID with a different file window never returns old content");
         const std::array<std::uint64_t, 1> row6{6};
-        const strix::PleLookupRequest cancelled{row6, 8, &table, &runtime};
+        const strix::PleEmbeddingLookupRequest cancelled{row6, 8, &table, &runtime};
         const auto insert_before = backend.cache_stats().inserted;
         const auto handle = backend.start(cancelled);
         backend.cancel(handle);
@@ -241,34 +241,34 @@ void qualify_row_cache_source_contract() {
     expect(weak.expired(), "source owner is released after backend and its async pending work are destroyed");
     auto dummy = std::make_shared<CachePleSource>();
     bool owner_rejected = false;
-    try { strix::PlannedPleLookupBackend invalid(*dummy, policy); }
+    try { strix::PlannedPleEmbeddingLookupBackend invalid(*dummy, policy); }
     catch (const std::invalid_argument&) { owner_rejected = true; }
     expect(owner_rejected, "cache requires a strong immutable source owner");
     auto no_content = policy; no_content.cache_model_content = {};
     bool content_rejected = false;
-    try { strix::PlannedPleLookupBackend invalid(*dummy, no_content, dummy); }
+    try { strix::PlannedPleEmbeddingLookupBackend invalid(*dummy, no_content, dummy); }
     catch (const std::invalid_argument&) { content_rejected = true; }
     expect(content_rejected, "cache requires explicit model content identity, not just address and generation");
     auto partial = policy; partial.cache_byte_budget = 0;
     bool partial_rejected = false;
-    try { (void)strix::PlannedPleLookupBackend::cache_reservation_bytes(partial); }
+    try { (void)strix::PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(partial); }
     catch (const std::invalid_argument&) { partial_rejected = true; }
     expect(partial_rejected, "partial cache budgets fail admission");
     auto overflow = policy; overflow.cache_capacity_rows = std::numeric_limits<std::uint64_t>::max();
     bool overflow_rejected = false;
-    try { (void)strix::PlannedPleLookupBackend::cache_reservation_bytes(overflow); }
+    try { (void)strix::PlannedPleEmbeddingLookupBackend::cache_reservation_bytes(overflow); }
     catch (const std::overflow_error&) { overflow_rejected = true; }
     expect(overflow_rejected, "cache tag reservation overflow fails before allocation");
     auto tiny = policy; tiny.cache_byte_budget = 7;
-    strix::PlannedPleLookupBackend too_small(*dummy, tiny, dummy);
+    strix::PlannedPleEmbeddingLookupBackend too_small(*dummy, tiny, dummy);
     const std::array<std::uint64_t, 1> valid_row{0};
     bool short_rejected = false;
     try { (void)too_small.start({valid_row, 8, &table, &runtime}); }
     catch (const std::invalid_argument&) { short_rejected = true; }
     expect(short_rejected && dummy->calls == 0U, "undersized complete-row cache rejects before I/O");
     auto changed_content = policy; changed_content.cache_model_content.bytes[0] ^= 1U;
-    strix::PlannedPleLookupBackend first_content(*dummy, policy, dummy);
-    strix::PlannedPleLookupBackend second_content(*dummy, changed_content, dummy);
+    strix::PlannedPleEmbeddingLookupBackend first_content(*dummy, policy, dummy);
+    strix::PlannedPleEmbeddingLookupBackend second_content(*dummy, changed_content, dummy);
     expect(first_content.implementation_identity() != second_content.implementation_identity(),
         "source cache identity distinguishes model content even with equal geometry and runtime addresses");
     const std::array<std::uint64_t, 2> late_invalid{0, 8};
@@ -276,18 +276,18 @@ void qualify_row_cache_source_contract() {
     try { (void)first_content.start({late_invalid, 8, &table, &runtime}); }
     catch (const std::out_of_range&) { row_rejected = true; }
     expect(row_rejected && dummy->calls == 0U, "late invalid row rejects before any cache lookup I/O");
-    strix::PlannedPleLookupBackend legacy(*dummy);
+    strix::PlannedPleEmbeddingLookupBackend legacy(*dummy);
     expect(legacy.cache_stats().reserved_bytes == 0U, "default backend does not allocate or admit a payload cache");
 }
 
 // The pre-issue helper is owned by exactly one backend.
-static_assert(!std::is_copy_constructible_v<strix::FileMappedPleLookupBackend> &&
-    !std::is_copy_assignable_v<strix::FileMappedPleLookupBackend> &&
-    !std::is_move_constructible_v<strix::FileMappedPleLookupBackend>,
+static_assert(!std::is_copy_constructible_v<strix::FileMappedPleEmbeddingLookupBackend> &&
+    !std::is_copy_assignable_v<strix::FileMappedPleEmbeddingLookupBackend> &&
+    !std::is_move_constructible_v<strix::FileMappedPleEmbeddingLookupBackend>,
     "file-mapped PLE backend owns its pre-issue helper exclusively");
 
 void qualify_preissue_switches() {
-    using B = strix::FileMappedPleLookupBackend;
+    using B = strix::FileMappedPleEmbeddingLookupBackend;
     expect(B::preissue_enabled_from(nullptr, nullptr, nullptr), "pre-issue defaults on");
     expect(!B::preissue_enabled_from("0", nullptr, nullptr), "STRIX_PLE_PREISSUE=0 turns it off");
     expect(B::preissue_enabled_from("1", nullptr, nullptr), "explicit STRIX_PLE_PREISSUE=1 keeps it on");
@@ -341,7 +341,7 @@ int main() {
     const auto model =
         strix::ModelContract::qwen38_flash_next();
     const auto contract =
-        strix::build_ple_hash_contract(
+        strix::build_ple_history_hash_contract(
             model);
 
     expect(
@@ -479,7 +479,7 @@ int main() {
 
         const std::array<std::uint64_t, 2>
             requested_rows{2, 0};
-        strix::PleLookupRequest lookup;
+        strix::PleEmbeddingLookupRequest lookup;
         lookup.row_ids =
             requested_rows;
         lookup.row_bytes =
@@ -489,7 +489,7 @@ int main() {
         lookup.table_runtime =
             &table_runtime;
 
-        strix::FileMappedPleLookupBackend backend;
+        strix::FileMappedPleEmbeddingLookupBackend backend;
         expect(
             backend.implementation_identity() != 0,
             "file-mapped PLE backend has stable non-zero identity");
@@ -624,7 +624,7 @@ int main() {
 
         const std::array<std::uint64_t, 3>
             requested_rows{2, 0, 2};
-        strix::PleLookupRequest lookup;
+        strix::PleEmbeddingLookupRequest lookup;
         lookup.row_ids =
             requested_rows;
         lookup.row_bytes =
@@ -636,10 +636,10 @@ int main() {
 
         MemoryIoSource source(
             std::move(file_bytes));
-        strix::PlannedPleLookupPolicy policy;
+        strix::PlannedPleEmbeddingLookupPolicy policy;
         policy.max_rows_per_io = 2;
         policy.max_inflight_ios = 2;
-        strix::PlannedPleLookupBackend backend(
+        strix::PlannedPleEmbeddingLookupBackend backend(
             source,
             policy);
 
@@ -716,7 +716,7 @@ int main() {
             BudgetPleSource tracked(source);
             auto bounded_policy = policy; bounded_policy.cpu_helper_threads = helpers;
             bounded_policy.max_rows_per_io = 1; bounded_policy.max_inflight_ios = 8;
-            strix::PlannedPleLookupBackend bounded(tracked, bounded_policy);
+            strix::PlannedPleEmbeddingLookupBackend bounded(tracked, bounded_policy);
             budget_identities[identity_index++] = bounded.implementation_identity();
             std::vector<std::uint16_t> bounded_rows(gathered.size(), 0xdead);
             const auto pending = bounded.start(lookup);
@@ -727,7 +727,7 @@ int main() {
             // Cancel while a real source read is blocked. The cancellation
             // thread is test control, not another backend/source worker.
             BudgetPleSource blocked(source, true);
-            strix::PlannedPleLookupBackend cancelling(blocked, bounded_policy);
+            strix::PlannedPleEmbeddingLookupBackend cancelling(blocked, bounded_policy);
             struct ReleaseOnExit { BudgetPleSource& source; ~ReleaseOnExit() { source.release(); } } release{blocked};
             const auto cancelled_handle = cancelling.start(lookup);
             blocked.wait_started();
@@ -757,7 +757,7 @@ int main() {
             BudgetPleSource untouched(source);
             auto invalid_policy = policy; invalid_policy.cpu_helper_threads = invalid_budget;
             bool rejected = false;
-            try { strix::PlannedPleLookupBackend invalid_backend(untouched, invalid_policy); }
+            try { strix::PlannedPleEmbeddingLookupBackend invalid_backend(untouched, invalid_policy); }
             catch (const std::invalid_argument&) { rejected = true; }
             expect(rejected && untouched.calls.load() == 0,
                 "invalid helper admission fails before creating a lookup or consuming source I/O");
@@ -826,8 +826,8 @@ int main() {
         memory.device_allocation_generation = 2;
 
         PrefetchFixtureBackend backend;
-        strix::PleLookupPrefetchState prefetch;
-        strix::start_ple_lookup_prefetch(
+        strix::PleEmbeddingLookupPrefetchState prefetch;
+        strix::start_ple_embedding_lookup_prefetch(
             contract, 3, 42, 0,
             manifest, weights, access,
             layout, memory, backend, prefetch);
@@ -842,7 +842,7 @@ int main() {
         std::vector<std::byte> staging(
             static_cast<std::size_t>(prefetch.lookup_bytes));
         const auto prefetched_hash =
-            strix::finish_ple_lookup_prefetch(
+            strix::finish_ple_embedding_lookup_prefetch(
                 42, 0, backend, prefetch, staging);
         expect(
             !prefetch.active &&
@@ -850,11 +850,11 @@ int main() {
                 staging.front() == std::byte{0x2a},
             "PLE prefetch finish consumes exact token lookup handle");
 
-        strix::start_ple_lookup_prefetch(
+        strix::start_ple_embedding_lookup_prefetch(
             contract, 3, 43, 0,
             manifest, weights, access,
             layout, memory, backend, prefetch);
-        strix::cancel_ple_lookup_prefetch(
+        strix::cancel_ple_embedding_lookup_prefetch(
             backend, prefetch);
         expect(
             !prefetch.active,

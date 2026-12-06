@@ -2,7 +2,7 @@
 #include "cuda/models/glm/indexed_mtp_bind.hpp"
 #include "cuda/core/few_row_schedule.hpp"
 #include "cuda/core/norms/bf16_halving.cuh"
-#include "cuda/core/route_project_serial.cuh"
+#include "cuda/core/router_logit_projection_serial.cuh"
 #include "cuda/core/paired_half_dot.hpp"
 #include "moe_core/expert_gemm_select.hpp"
 // Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the GLM CUDA MoE expert storage has no table row on any backend

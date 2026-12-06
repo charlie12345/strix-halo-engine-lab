@@ -6,7 +6,7 @@
 #include "strix/indexed_attention_state.hpp"
 #include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/q51_known_rows.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/levers.hpp"
 
 namespace strix::decode_cli {

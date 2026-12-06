@@ -5,7 +5,7 @@ string(REGEX MATCHALL "bind_cli_hip_grouped_moe[(]" binds "${text}")
 list(LENGTH binds n_binds)
 string(REGEX MATCHALL "resolve_hip_grouped_switch[(]" switches "${text}")
 list(LENGTH switches n_switches)
-string(REGEX MATCHALL "set_wide_grouped_decode[(]" images "${text}")
+string(REGEX MATCHALL "set_wide_expert_batch_decode[(]" images "${text}")
 list(LENGTH images n_images)
 # Image binds: the binder's grouped bind, its TURBO FP16 trait rebind, the resident route's grouped image (CUDA fixed
 # grouped MoE and the shared resolver's row-width bind) and the decode-step plan's grouped image.

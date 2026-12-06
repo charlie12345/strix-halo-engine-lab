@@ -616,8 +616,8 @@ void test_options() {
             "CUDA forced verify comparison must use the native CLI parser");
     expect_invalid([] { (void)parse({"1", "--verify-compare"}); });
     require(parse({"1"}).generation.packed_decode, "expected packed default");
-    require(!parse({"1", "--grouped-decode"}).generation.packed_decode, "expected grouped override");
-    expect_invalid([] { (void)parse({"1", "--packed-decode", "--grouped-decode"}); });
+    require(!parse({"1", "--expert-batch-decode"}).generation.packed_decode, "expected grouped override");
+    expect_invalid([] { (void)parse({"1", "--packed-decode", "--expert-batch-decode"}); });
     // The command line's decode form for every tier and flag, against the shared resolver the server also calls
     // (the server side of the same table is tested in mini_serve_test).
     for (const char* tier : {"exact", "fast", "turbo"}) {
@@ -625,9 +625,9 @@ void test_options() {
         require(parse({"1", "--profile", tier}).generation.packed_decode == packed, "tier changed the default decode form");
         require(parse({"1", "--profile", tier, "--packed-decode"}).generation.packed_decode ==
                     strix::inkling2::mini_packed_decode(true, false), "--packed-decode not honoured");
-        require(parse({"1", "--profile", tier, "--grouped-decode"}).generation.packed_decode ==
-                    strix::inkling2::mini_packed_decode(false, true), "--grouped-decode not honoured");
-        expect_invalid([&] { (void)parse({"1", "--profile", tier, "--grouped-decode", "--packed-decode"}); });
+        require(parse({"1", "--profile", tier, "--expert-batch-decode"}).generation.packed_decode ==
+                    strix::inkling2::mini_packed_decode(false, true), "--expert-batch-decode not honoured");
+        expect_invalid([&] { (void)parse({"1", "--profile", tier, "--expert-batch-decode", "--packed-decode"}); });
     }
     expect_invalid([] { (void)parse({"--messages", "chat.json", "--tokenize", "input.txt"}); });
     expect_invalid([] { (void)parse({"--tokenize", "input.txt", "--generate", "0"}); });

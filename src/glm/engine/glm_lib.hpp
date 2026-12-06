@@ -129,7 +129,7 @@ public:
     Linear in_slice_raw(const std::string& p, std::uint64_t i0, std::uint64_t n) { return raw_only(stage_in(p, i0, n)); }
     Linear whole_raw(const std::string& p) { return out_slice_raw(p, 0, pack_.info(p + ".svh").shape[0]); }
     // Gives a raw-only Linear a prepared handle from its own device raw parts (copied back to the host, then
-    // strix_weights_prepare_parts exactly as the loader does for the file parts); the raw pointers stay. No-op if prepared.
+    // strix_stage_resident_weights_parts exactly as the loader does for the file parts); the raw pointers stay. No-op if prepared.
     void prepare_from_raw(Linear& l, const std::string& what) {
         if (l.prepared != nullptr) return;
         if (l.raw.trellis == nullptr) throw std::logic_error("prepare_from_raw: no raw parts: " + what);
@@ -491,7 +491,7 @@ private:
         }
     }
     Linear linear(const std::string& what, const Staged& g) {
-        if (plan_) {  // strix_weights_prepare_parts = ONE hipMalloc of the 256 B-aligned regions (prepare_regions)
+        if (plan_) {  // strix_stage_resident_weights_parts = ONE hipMalloc of the 256 B-aligned regions (prepare_regions)
             plan_->add(mem::prepared_bytes(g.tr_bytes, g.suh_bytes, g.svh_bytes, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT));
             if (keep_raw_) (void)arena(g.tr_bytes + 256 + g.suh_bytes + 256 + g.svh_bytes);
             Linear l;
@@ -514,7 +514,7 @@ private:
         p.svh = {g.svh, g.svh_bytes};
         Linear l;
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare " + what);
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare " + what);
         all_.push_back(w);
         device_bytes_ += g.tr_bytes + g.suh_bytes + g.svh_bytes;  // the library's device copy of the parts (lower bound)
         allocated_ += mem::prepared_bytes(g.tr_bytes, g.suh_bytes, g.svh_bytes, 0, STRIX_TRELLIS_WORKSPACE_ALIGNMENT);

@@ -108,7 +108,7 @@ inline constexpr WeightLoadPolicy kHeadSP4TPolicy{
     {"weights.head.sp4t", 1}, kBf16WeightStorage, {}, kSP4TWeightStorage};
 // Attention projections (the tagged query, key, value and output roles) and the output head in Strix pack SP4 with the
 // fixed table, from a calibrated pack; the projections of one input run as one grouped launch
-// (core/resident_q8_rows.hpp enqueue_resident_q8_projections).
+// (core/resident_q8_rows.hpp enqueue_resident_q8_weight_projections).
 inline constexpr WeightLoadPolicy kAttentionHeadSP4TPolicy{{"weights.attention_head.sp4t", 1}, kSP4TWeightStorage};
 // The same roles plus the attention output gate (WeightLoadPolicy::gate) in Strix pack SP4 with the fixed table, from a
 // calibrated pack; the gate shares the query input, so it runs in that input's grouped low-bit launch.

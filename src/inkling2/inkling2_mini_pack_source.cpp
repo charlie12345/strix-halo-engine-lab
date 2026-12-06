@@ -45,7 +45,7 @@ weight::Status mini_pack_source(const weight::PackCheckpoint& checkpoint, const 
     if (!down && !up && !gate_up && fields != ".gate.weight") return missing();
     const auto projection = down ? MiniExpertProjection::down : MiniExpertProjection::gate_up;
     weight::microscaled::MatrixView view;
-    if (auto status = weights.expert_matrix(layer, expert, projection, view); !status) return status;
+    if (auto status = weights.expert_weight_view(layer, expert, projection, view); !status) return status;
     return weight::PackMatrixSource::bind(view, mini_expert_row_order(projection), up ? kExpertWidth : 0U,
                                           down ? kHiddenWidth : (gate_up ? 2U * kExpertWidth : kExpertWidth), out);
 }

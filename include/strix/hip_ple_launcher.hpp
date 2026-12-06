@@ -5,7 +5,7 @@
 #include "strix/hip_host_upload_backend.hpp"
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_contract.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -25,7 +25,7 @@ struct HipPleLauncherConfig {
     // Default keeps the existing synchronous copy and creates no upload pool.
     // Opt-in bundles require this fixed additional pinned-host admission budget.
     static constexpr std::uint64_t owned_event_upload_maximum_bytes =
-        PleHashContract::maximum_heads * 512;
+        PleHistoryHashContract::maximum_heads * 512;
     bool enable_owned_event_upload = false;
     // Captured path uses a resident BF16 or Q8_0 table (ple_resident_row_bytes) and stable
     // device n-gram IO.
@@ -125,7 +125,7 @@ bool enqueue_ple_projection_pair(int mode, const std::uint16_t* input, const voi
     float* values, std::uint32_t value_stride, void* stream);
 // Raw PLE Q8 projection (generic block-per-row or the wave8 kernel with the same
 // 256-leaf summation tree); width % 32 == 0 for wave8. Bit-exactness fixture only.
-void enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
+void enqueue_ple_q8_weight_projection(bool wave8,const std::uint16_t* input,const void* q8,std::uint32_t input_width,
     std::uint32_t output_width,float* output,void* stream);
 // Raw PLE BF16 projection of rows inputs (input_stride elements apart; 16-byte aligned rows,
 // input_width % 8 == 0) to rows x output_width FP32 (row stride output_width). rows_form binds the

@@ -9,7 +9,7 @@
 #include "strix/env_flags.hpp"
 #include "strix/serve/hip_grouped_moe_default.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 
 #include <cstdio>
 #include <limits>

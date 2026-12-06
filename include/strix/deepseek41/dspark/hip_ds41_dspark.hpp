@@ -44,7 +44,7 @@ void enqueue_block_attention(const float* q, std::uint32_t rows, const std::uint
 void enqueue_embed_block(const std::uint16_t* token_embd, const std::uint32_t* tokens, std::uint32_t rows, float* streams, void* stream);
 // Markov step i of the head: markov[i] = embed[tokens[i]], logits[i][v] += wave_dot(head[v], markov[i]),
 // tokens[i + 1] = argmax(logits[i]).
-void enqueue_markov_step(const std::uint16_t* embed, const std::uint16_t* head, std::uint32_t* tokens, std::uint32_t step, float* logits,
+void enqueue_apply_transition_bias(const std::uint16_t* embed, const std::uint16_t* head, std::uint32_t* tokens, std::uint32_t step, float* logits,
                          float* markov, void* stream);
 // confidence[r] = wave_dot(weight, concat(x[r], markov[r])).
 void enqueue_confidence(const float* weight, const float* x, const float* markov, std::uint32_t rows, float* out, void* stream);

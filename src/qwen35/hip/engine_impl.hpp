@@ -381,7 +381,7 @@ struct HipEngine::Impl {
         }
     }
 
-    void begin_gdn_window(unsigned rows);
+    void begin_gdn_row_span(unsigned rows);
 
     struct GdnProjections { float *qkv, *beta, *gate; };
 
@@ -395,7 +395,7 @@ struct HipEngine::Impl {
     void save_gdn_projections(GdnProjections projection, std::size_t layer,
                               unsigned qkv_elements, unsigned scalar_elements) const;
 
-    void bind_gdn_window(HipGdnDimsStep& step, std::size_t layer) const {
+    void bind_gdn_row_span(HipGdnDimsStep& step, std::size_t layer) const {
         step.matrix_out = gdn_buf.target_at(layer * matrix_stride());
         if (!round_mode) {
             const auto channels = (2U * step.key_heads + step.value_heads) * step.head_dim;
@@ -414,7 +414,7 @@ struct HipEngine::Impl {
 
     void replay_legacy(unsigned keep);
 
-    void commit_gdn_window(unsigned keep);
+    void commit_gdn_row_span(unsigned keep);
 
     // ---------------- exact tensor-parallel decode (HipEngine::enable_tp) ----------------
     // Rank r computes the columns / heads of its shares with the one-rank kernels (core::dense_iu4::run_cols, the GDN

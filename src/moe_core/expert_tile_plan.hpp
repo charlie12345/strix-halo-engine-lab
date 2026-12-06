@@ -85,7 +85,7 @@ MoeExpertExecutionPlan plan_tiles_from_offsets(
 
 }  // namespace strix::moe_core::expert_tiles
 
-// Expert tile plan (moe_align), adapted from vLLM Inkling2 sm_120 overlay moe_sm120.py (Apache-2.0).
+// Expert tile assignment plan. See src/core/NOTICE.md for attribution.
 // tiles[0..max_ctas) expert id (kEmpty unused), tiles[max_ctas..2*max_ctas) row_end (exclusive,
 // absolute padded row, valid rows only), tiles[2*max_ctas] live count. Order: expert asc, assignment asc.
 // Docs: wave4/merge/moeport-SPEC.md

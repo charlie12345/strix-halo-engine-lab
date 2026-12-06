@@ -1045,9 +1045,9 @@ inline int mixed_windows(const char* checkpoint, weight::FormatId storage, bool 
         decoder.bind_dense_profile(tier.profile, {}, {}, serve::ResidentArithmeticPolicy::served(tier.profile, false));
         decoder.bind_mixed_verify_profile(tier.profile);
         if (mini_cuda_fixed_grouped_moe(tier)) {
-            const auto caps = lowprec::grouped_decode_capability(
+            const auto caps = lowprec::expert_batch_decode_capability(
                 lowprec::capabilities(lowprec::Device::sm_120), true);
-            decoder.set_wide_grouped_decode(caps);
+            decoder.set_wide_expert_batch_decode(caps);
         }
         if (mini_block_scaled_moe_decode(tier, "cuda")) {
             decoder.set_expert_gemm_turbo(tier.profile == profile::Name::turbo && mini_block_scaled_moe_from_column(tier));
@@ -1370,27 +1370,27 @@ int main(int argc, char** argv) {
             const std::string_view lever{argv[3]};
             if (lever != "controller" && lever != "router")
                 throw std::invalid_argument("CUDA cohort gate lever must be controller or router");
-            return inkling2::test::run_grouped_decode_gate(argv[1], argv[4], argv[5], argv[6],
+            return inkling2::test::run_expert_batch_decode_gate(argv[1], argv[4], argv[5], argv[6],
                 session::head_gate_u32(argv[7]), session::head_gate_u32(argv[8]),
                 lever == "controller" ? CudaCohortGate::controller : CudaCohortGate::router);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-gate") {
             if (argc != 7)
                 throw std::invalid_argument("expected MODEL --wide-gate MANIFEST OUT ARM ROWS");
-            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+            return inkling2::test::run_expert_batch_decode_gate(argv[1], argv[3], argv[4], argv[5],
                                                             session::head_gate_u32(argv[6]));
         }
         if (argc > 2 && std::string_view(argv[2]) == "--fixed-grouped-gate") {
             if (argc != 8)
                 throw std::invalid_argument("expected MODEL --fixed-grouped-gate MANIFEST OUT ARM ROWS LANES");
-            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+            return inkling2::test::run_expert_batch_decode_gate(argv[1], argv[3], argv[4], argv[5],
                 session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
                 inkling2::test::CudaCohortGate::fixed_grouped_moe);
         }
         if (argc > 2 && std::string_view(argv[2]) == "--wide-dense-gate") {
             if (argc != 8)
                 throw std::invalid_argument("expected MODEL --wide-dense-gate MANIFEST OUT ARM ROWS LANES");
-            return inkling2::test::run_grouped_decode_gate(argv[1], argv[3], argv[4], argv[5],
+            return inkling2::test::run_expert_batch_decode_gate(argv[1], argv[3], argv[4], argv[5],
                 session::head_gate_u32(argv[6]), session::head_gate_u32(argv[7]),
                 inkling2::test::CudaCohortGate::wide_dense);
         }

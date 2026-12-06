@@ -59,7 +59,7 @@
 #include "strix/spec/mtp/mtp_draft_qualification.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/linux_uma_observation.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/session_executor_handoff.hpp"
 #include <algorithm>
 #include <array>
@@ -201,10 +201,10 @@ using MtpDecodeBatchServe = std::function<void(MtpBatchRunner&)>;
 struct MtpDecodeTargetParents final {
     std::shared_ptr<HipDecodeExperimentResources> experiment;
     std::shared_ptr<HipLauncherCatalog> catalog;
-    std::shared_ptr<PleLookupBackend> ple;
+    std::shared_ptr<PleEmbeddingLookupBackend> ple;
     std::shared_ptr<const HipMtpAssets> assets; // final sidecar registrations precede credited table drop
-    PleHashContract hash;
-    PleLookupPrefetchState prefetch;
+    PleHistoryHashContract hash;
+    PleEmbeddingLookupPrefetchState prefetch;
     ExecutionRuntimeResources resources;
     // Split prefill numerical profile: the sibling serial execution that runs the prompt rows,
     // its launch dispatcher and `resources` with the sibling view of the target scratch. All are
@@ -270,11 +270,11 @@ struct MtpDecodeTargetParents final {
         std::uint64_t retained_window_bytes = 0;
     } window_setup;
     MtpDecodeTargetParents(std::shared_ptr<HipDecodeExperimentResources> actual,
-        std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleLookupBackend> lookup,const PleHashContract& contract)
+        std::shared_ptr<HipLauncherCatalog> launchers,std::shared_ptr<PleEmbeddingLookupBackend> lookup,const PleHistoryHashContract& contract)
         :experiment(std::move(actual)),catalog(std::move(launchers)),ple(std::move(lookup)),hash(contract) {
         if(!experiment || !catalog || !ple)throw std::invalid_argument("MTP CLI requires actual retained target/launcher/PLE parents");
         resources=experiment->resources;
-        resources.ple_lookup=ple.get();resources.ple_hash_contract=&hash;resources.ple_prefetch=&prefetch;
+        resources.ple_embedding_lookup=ple.get();resources.ple_history_hash_contract=&hash;resources.ple_prefetch=&prefetch;
     }
     MtpDecodeTargetParents(const MtpDecodeTargetParents&)=delete;
     MtpDecodeTargetParents& operator=(const MtpDecodeTargetParents&)=delete;
@@ -3239,7 +3239,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         // Rolling PLE: issue the prompt pipeline's first-block reads now, behind the calibration GPU work; the
         // turn->phase(true) below adopts the pipeline (shared page ledger; bytes and order unchanged).
         if(tiled_prompt && strix::envcfg::flag("STRIX_PLE_PRESTART_PROMPT", true))
-            if(auto* lookup=dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+            if(auto* lookup=dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
                 if(auto turn=lookup->residency()) (void)turn->prestart_prompt();
         const auto calibration_start=std::chrono::steady_clock::now();
         for(std::size_t i=0;i<prompt_rows;++i) {
@@ -3387,9 +3387,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             pending={};
             runtime.reset();
             runtime=std::make_shared<HipMtpRuntime>(native);
-            if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+            if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
                 if (auto turn = lookup->residency()) {
-                    cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                    cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                     turn->phase(true);
                 }
             if(parents->resources.qsa_committed_pool) parents->resources.qsa_committed_pool->begin_epoch();
@@ -4115,9 +4115,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             if(serial_split)pending=target->hand_off_prompt(session,pending,parents->prompt.resources,r);
             enable_draft(options.tokens);
         }
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->phase(false);
             }
         if(parents->tiled.cache && prompt_state_digest_request()) {
@@ -4177,9 +4177,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         }
         const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         if(generated.back()==eos.front())stop="eos";
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->finish();
             }
         mtp_pool_finish_diagnostics(*parents,*runtime,session,pending);
@@ -4401,9 +4401,9 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         });
     } catch(...) {
         if(runtime)runtime->cancel();
-        if (auto* lookup = dynamic_cast<FileMappedPleLookupBackend*>(parents->ple.get()))
+        if (auto* lookup = dynamic_cast<FileMappedPleEmbeddingLookupBackend*>(parents->ple.get()))
             if (auto turn = lookup->residency()) {
-                cancel_ple_lookup_prefetch(*parents->ple, parents->prefetch);
+                cancel_ple_embedding_lookup_prefetch(*parents->ple, parents->prefetch);
                 turn->cancel();
             }
         throw;

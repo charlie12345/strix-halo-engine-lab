@@ -65,7 +65,7 @@ have the same calibration input.
 
 Capture the activations presented to each expert projection with a model tap.
 In Inkling's resident CLI, set `STRIX_CALIB_EXPERT_MOMENTS` to a new output file
-and pass a teacher-forced manifest with `--profile exact --grouped-decode
+and pass a teacher-forced manifest with `--profile exact --expert-batch-decode
 --no-step-graph --gate-mode prefill --gate-rows 2 --gate-arm CAL --gate-out DIR
 --gate-manifest FILE`. Use the native checkpoint and free routing. The capture
 records BF16 gate/up and down operands for the MXFP8 coda layers and tags every

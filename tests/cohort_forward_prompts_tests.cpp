@@ -952,7 +952,7 @@ void packed_binding() {
 }
 
 struct RetainedGdnFixture {
-    using Control = strix::GdnWindowControl;
+    using Control = strix::GdnRowSpanControl;
     struct Lane {
         float state = 0.0F;
         Control control;

@@ -36,10 +36,10 @@ struct AcceptRows {
 };
 
 __global__ void mtp_accept_greedy_window(const AcceptArgs* args, const HipGreedyRowsReply* replies,
-    const GdnWindowControl* gdn, spec::MtpContinuationPacket* result) {
+    const GdnRowSpanControl* gdn, spec::MtpContinuationPacket* result) {
     const spec::DeviceWindowStops stop{args->stops, args->stop_count};
     const auto plan = spec::plan_device_window_accept(args->position, args->draft_count, args->rows, args->budget,
-        stop(args->pending), gdn ? *gdn : GdnWindowControl{}, AcceptRows{*args, replies}, stop);
+        stop(args->pending), gdn ? *gdn : GdnRowSpanControl{}, AcceptRows{*args, replies}, stop);
     *result = {plan, args->epoch, plan.next_position - static_cast<std::uint64_t>(plan.next_position != 0U)};
 }
 
@@ -97,19 +97,19 @@ bool HipMtpDeviceAccept::fits(std::size_t drafts, std::size_t stops) noexcept {
     return drafts < hip_greedy_rows_max && stops <= max_stops;
 }
 
-void HipMtpDeviceAccept::enqueue(const HipGreedyRowsReply* replies, const GdnWindowControl* gdn,
+void HipMtpDeviceAccept::enqueue(const HipGreedyRowsReply* replies, const GdnRowSpanControl* gdn,
     void* stream, std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
     std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops, std::uint64_t epoch) {
     enqueue_impl(replies,gdn,stream,position,pending,drafts,nullptr,static_cast<std::uint32_t>(drafts.size()),
         rows,budget,stops,epoch);
 }
-void HipMtpDeviceAccept::enqueue_resident(const HipGreedyRowsReply* replies,const GdnWindowControl* gdn,
+void HipMtpDeviceAccept::enqueue_resident(const HipGreedyRowsReply* replies,const GdnRowSpanControl* gdn,
     void* stream,std::uint64_t position,std::uint32_t pending,const std::uint32_t* drafts,std::uint32_t count,
     std::uint32_t rows,std::uint32_t budget,std::span<const std::uint32_t> stops, std::uint64_t epoch) {
     if(!drafts) throw std::invalid_argument("MTP resident acceptance needs device proposals");
     enqueue_impl(replies,gdn,stream,position,pending,{},drafts,count,rows,budget,stops,epoch);
 }
-void HipMtpDeviceAccept::enqueue_impl(const HipGreedyRowsReply* replies,const GdnWindowControl* gdn,
+void HipMtpDeviceAccept::enqueue_impl(const HipGreedyRowsReply* replies,const GdnRowSpanControl* gdn,
     void* stream,std::uint64_t position,std::uint32_t pending,std::span<const std::uint32_t> drafts,
     const std::uint32_t* resident,std::uint32_t count,std::uint32_t rows,std::uint32_t budget,
     std::span<const std::uint32_t> stops, std::uint64_t epoch) {

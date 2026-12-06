@@ -1,5 +1,5 @@
-// Link stubs for the CUDA PLE tests: src/ple_lookup.cpp is compiled as is (the engine's own hashing and
-// FileMappedPleLookupBackend are the references), but its prefetch and planned-I/O backends reference
+// Link stubs for the CUDA PLE tests: src/ple_embedding_lookup.cpp is compiled as is (the engine's own hashing and
+// FileMappedPleEmbeddingLookupBackend are the references), but its prefetch and planned-I/O backends reference
 // engine modules the tests do not build. These entry points are never called by the tests; each throws.
 #include "strix/execution_tensor_access.hpp"
 #include "strix/session_state_memory.hpp"

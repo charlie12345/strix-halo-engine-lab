@@ -28,7 +28,9 @@ constexpr float sign(float value, unsigned lane) noexcept {
 // Low stages operate within each contiguous fragment. The backend supplies
 // the exchange for stages that cross lanes.
 template <unsigned Fragment, class Exchange>
-#if defined(__HIPCC__) || defined(__CUDACC__)
+#if defined(__HIPCC__)
+__device__ inline __attribute__((always_inline))  // = __forceinline__, no runtime header
+#elif defined(__CUDACC__)
 __device__ __forceinline__
 #else
 inline

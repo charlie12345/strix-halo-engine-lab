@@ -9,7 +9,7 @@
 // (contiguous slots or BF16 pages), the [row][head][backward distance] FP32 bias image (zero beyond its extent, as
 // RelativeBiasRows) instead of the sheared table, our sliding-window mask (distance < window) and an un-gated FP32
 // output (the output gate stays in the output projection). Not ported: the hybrid far path through an external SDPA
-// (_gather_paged_kv_hnd_kernel + the near-merge kernel) and the prologue kernels (turbo_attention_prologue).
+// (page gathering and a near-region merge) and the input preparation kernels.
 //
 // Lossy relative to EXACT (BF16 Q and P, different summation order): TURBO only, switch STRIX_HIP_TURBO_PREFILL_ATTN
 // (default off). admit_tier refuses the switch outside --profile turbo.
@@ -212,7 +212,7 @@ __device__ __forceinline__ void stage(Smem<Dim, Heads>& s, const Kv& kv, unsigne
 }  // namespace detail
 
 template <unsigned Dim, unsigned Group, class Kv, unsigned Heads = 1U>
-__global__ __launch_bounds__(Heads * kThreads) void turbo_prefill_rel_attn_kernel(Args a, Kv kv) {
+__global__ __launch_bounds__(Heads * kThreads) void bf16_relative_bias_prefill_kernel(Args a, Kv kv) {
     static_assert(Dim % 16U == 0U && Dim <= 256U);
     static_assert(Group % Heads == 0U);
     constexpr unsigned chunks = Dim / 16U, pieces = Dim / 8U;
@@ -374,11 +374,11 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
     const auto launch = [&]<class Kv>(const Kv& kv) {
         if constexpr (dim == 128U && group == 3U) {
             if (placement == group) {
-                turbo_prefill_rel_attn_kernel<dim, group, Kv, group><<<grid, group * kThreads, 0, stream>>>(args, kv);
+                bf16_relative_bias_prefill_kernel<dim, group, Kv, group><<<grid, group * kThreads, 0, stream>>>(args, kv);
                 return;
             }
         }
-        turbo_prefill_rel_attn_kernel<dim, group, Kv><<<grid, kThreads, 0, stream>>>(args, kv);
+        bf16_relative_bias_prefill_kernel<dim, group, Kv><<<grid, kThreads, 0, stream>>>(args, kv);
     };
     if (pages) {
         launch(PagedKv{pages, kv_heads, cache.wrapped ? cache.slots : 0U});

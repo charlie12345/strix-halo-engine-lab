@@ -1,11 +1,11 @@
-// Serial-lane route projection (src/moe_core/route_serial_plan.hpp; CUDA bodies src/cuda/core/route_project_serial.cuh):
+// Serial-lane route projection (src/moe_core/route_serial_plan.hpp; CUDA bodies src/cuda/core/router_logit_projection_serial.cuh):
 // - plan: form by rows / weight width / geometry, grids, refusals;
 // - both forms replayed on the host thread by thread with the index maps the bodies use (staged_pair, tiled_slot,
 //   tiled_group), staging included: every logit is stored exactly once and equals the one-lane chain of
-//   include/strix/moe/route_project.hpp (RouteLaneDot<RouteAccFma, 1>::dot_ref) bit for bit, and the literal serial
+//   include/strix/moe/router_logit_projection.hpp (RouteLaneDot<RouteAccFma, 1>::dot_ref) bit for bit, and the literal serial
 //   loop v = fmaf(x[k], w[k], v) from +0 (the CUDA GLM router's chain), with FP16 weights widened exactly.
 #include "moe_core/route_serial_plan.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 
 #include <bit>

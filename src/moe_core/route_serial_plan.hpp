@@ -1,8 +1,8 @@
 #pragma once
-// Plan of the serial-lane route projection (include/strix/moe/route_project.hpp, RouteLaneDot<Acc, 1>): router logit
+// Plan of the serial-lane route projection (include/strix/moe/router_logit_projection.hpp, RouteLaneDot<Acc, 1>): router logit
 // z[r][e] = the one-lane chain over x[r] and weight row e, elements 0 .. hidden - 1 folded in ascending order from +0 by
 // Acc::step, no butterfly. Backend-neutral: the tile geometry and the form choice live here, a backend holds only the
-// bodies (CUDA: src/cuda/core/route_project_serial.cuh). The order of work across threads is free; each logit's chain is
+// bodies (CUDA: src/cuda/core/router_logit_projection_serial.cuh). The order of work across threads is free; each logit's chain is
 // the contract, so every form gives the same bits for any number of rows.
 //
 // Forms:

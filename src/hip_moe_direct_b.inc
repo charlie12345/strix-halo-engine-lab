@@ -60,7 +60,7 @@ template<unsigned Tune> struct DirectBTile {
 // share adjacent-plane decode across replicas. Their epilogue rendezvous reuses
 // the A storage.
 template<unsigned Tune,bool DA16>
-__device__ __forceinline__ void project_prefill_direct_b_body(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__device__ __forceinline__ void project_quantized_prefill_direct_b_body(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,const uint4* a16,unsigned* arrive,uint4* image) {
     using T=DirectBTile<Tune>;
     static_assert(T::Threads==(T::Split?512U:256U));
@@ -256,28 +256,28 @@ __device__ __forceinline__ void project_prefill_direct_b_body(const unsigned cha
 #define STRIX_DIRECT_B_VALUES gate,up,view,hidden,outputs,a16,arrive,image
 #define STRIX_DIRECT_B_ENTRY(Name,Tune,DA16) \
 __global__ __launch_bounds__(DirectBTile<Tune>::Threads,2) void Name(STRIX_DIRECT_B_ARGS) { \
-    project_prefill_direct_b_body<Tune,DA16>(STRIX_DIRECT_B_VALUES); \
+    project_quantized_prefill_direct_b_body<Tune,DA16>(STRIX_DIRECT_B_VALUES); \
 }
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_80,80U,false)
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_80_da16,80U,true)
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_82,82U,false)
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_82_da16,82U,true)
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_88,88U,false)
-STRIX_DIRECT_B_ENTRY(project_prefill_direct_b_88_da16,88U,true)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_80,80U,false)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_80_da16,80U,true)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_82,82U,false)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_82_da16,82U,true)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_88,88U,false)
+STRIX_DIRECT_B_ENTRY(project_quantized_prefill_direct_b_88_da16,88U,true)
 #undef STRIX_DIRECT_B_ENTRY
 template<unsigned Tune,bool DA16> constexpr auto direct_b_kernel() {
     static_assert(Tune==80U||Tune==82U||Tune==88U);
-    if constexpr(Tune==80U) {if constexpr(DA16)return project_prefill_direct_b_80_da16;else return project_prefill_direct_b_80;}
-    else if constexpr(Tune==82U) {if constexpr(DA16)return project_prefill_direct_b_82_da16;else return project_prefill_direct_b_82;}
-    else {if constexpr(DA16)return project_prefill_direct_b_88_da16;else return project_prefill_direct_b_88;}
+    if constexpr(Tune==80U) {if constexpr(DA16)return project_quantized_prefill_direct_b_80_da16;else return project_quantized_prefill_direct_b_80;}
+    else if constexpr(Tune==82U) {if constexpr(DA16)return project_quantized_prefill_direct_b_82_da16;else return project_quantized_prefill_direct_b_82;}
+    else {if constexpr(DA16)return project_quantized_prefill_direct_b_88_da16;else return project_quantized_prefill_direct_b_88;}
 }
 template<unsigned Tune,bool DA16>
 void launch_prefill_direct_b(dim3 grid,hipStream_t stream,STRIX_DIRECT_B_ARGS) {
 #define STRIX_DIRECT_B_LAUNCH(Name) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, Name,grid,dim3(DirectBTile<Tune>::Threads),0,stream,STRIX_DIRECT_B_VALUES)
     static_assert(Tune==80U||Tune==82U||Tune==88U);
-    if constexpr(Tune==80U) {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_80_da16);else STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_80);}
-    else if constexpr(Tune==82U) {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_82_da16);else STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_82);}
-    else {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_88_da16);else STRIX_DIRECT_B_LAUNCH(project_prefill_direct_b_88);}
+    if constexpr(Tune==80U) {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_80_da16);else STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_80);}
+    else if constexpr(Tune==82U) {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_82_da16);else STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_82);}
+    else {if constexpr(DA16)STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_88_da16);else STRIX_DIRECT_B_LAUNCH(project_quantized_prefill_direct_b_88);}
 #undef STRIX_DIRECT_B_LAUNCH
 }
 #undef STRIX_DIRECT_B_VALUES

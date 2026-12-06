@@ -1,4 +1,4 @@
-// q4pf-P1: the EXACT grouped routed-expert trait (src/hip_moe_experts_launcher.hip, exact_grouped_projection_kernel and
+// q4pf-P1: the EXACT grouped routed-expert trait (src/hip_moe_experts_launcher.hip, exact_batched_expert_projection_kernel and
 // exact_grouped_merge_kernel) evaluates the serial kernels' arithmetic in a different thread layout. CPU reference of
 // both layouts: every dot (core/gemv_tree.inc, 256 leaves, LDS tree) and every row merge (selected_down_accumulate_kernel
 // chain + commit) must give the same bits. A wrong leaf mapping is shown to differ (sensitivity control).

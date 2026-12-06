@@ -481,8 +481,8 @@ void test_conv() {
     for (auto& x : base) x = to_bf16(u(rng));
     std::vector<float> rounded(in.size());
     for (unsigned side = 0; side < 2U; ++side) {
-        run(in.size(), GroupedConv{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
-        run(in.size(), GroupedConv<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
+        run(in.size(), GroupedDeltaConvolution{in.data(), base.data(), delta.data(), out.data(), width, taps, group, side});
+        run(in.size(), GroupedDeltaConvolution<std::uint16_t, true>{in.data(), base.data(), delta.data(), rounded.data(),
                                                        width, taps, group, side});
         for (unsigned r = 0; r < rows; ++r)
             for (unsigned c = 0; c < width; ++c) {
@@ -518,10 +518,10 @@ void test_batched_conv() {
 
     for (unsigned side = 0U; side < 2U; ++side) {
         for (unsigned block = 0U; block < blocks; ++block)
-            run(stride, GroupedConv<std::uint16_t, true>{input.data() + block * stride,
+            run(stride, GroupedDeltaConvolution<std::uint16_t, true>{input.data() + block * stride,
                 base.data(), delta.data() + block * rows * delta_width, expected.data() + block * stride,
                 width, taps, group, side});
-        run(result.size(), GroupedConvBlocks{{input.data(), base.data(), delta.data(), result.data(),
+        run(result.size(), GroupedDeltaConvolutionBlocks{{input.data(), base.data(), delta.data(), result.data(),
             width, taps, group, side}, rows, delta_width});
         expect(std::memcmp(result.data(), expected.data(), sizeof(result)) == 0,
                "batched convolution preserves bits and restarts its tap history in each block");

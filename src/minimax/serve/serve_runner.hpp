@@ -232,7 +232,7 @@ struct Runner {
             for (std::uint32_t depth = 0; depth < depth_max; ++depth) {
                 for (std::size_t i = 0; i < part.size(); ++i)
                     if (depth < part[i].room)
-                        local[i] = dd->markov_step_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
+                        local[i] = dd->apply_transition_bias_host(prev[i], dd->block_logits_row(i, depth, width), base, base + width, nullptr);
                 eng.exchange_bytes(local.data(), peer.data(), part.size() * sizeof(ds::Candidate));
                 for (std::size_t i = 0; i < part.size(); ++i)
                     if (depth < part[i].room) {

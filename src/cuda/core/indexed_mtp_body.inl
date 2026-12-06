@@ -17,7 +17,7 @@ struct MtpArena {
 };
 __global__ void mtp_cat(const float* e,const float* h,float* cat,unsigned rows) {auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*mtp_hidden){unsigned r=j/mtp_hidden,d=j%mtp_hidden;cat[std::size_t(r)*mtp_cat_width+d]=e[j];cat[std::size_t(r)*mtp_cat_width+mtp_hidden+d]=h[j];}}
 __global__ void mtp_add(const float* a,const float* b,float* y,unsigned rows,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<std::size_t(rows)*mtp_hidden){float v=a[j]+b[j];finite(v,flag);y[j]=v;}}
-// MTP router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh), each expert's
+// MTP router logits: the shared serial-lane route projection (src/cuda/core/router_logit_projection_serial.cuh), each expert's
 // ascending fmaf chain over the mtp_hidden inputs from +0 (FP16 weights widened exactly); this epilogue keeps the logit and
 // raises the nonfinite flag.
 struct MtpRouteLogit{

@@ -368,7 +368,7 @@ inline PrefillNativePools prefill_native_pools(const Options& o, const ModelCont
     std::uint64_t ple_rows = o.known_prefix_prefill_rows;
     for (const auto rows : o.known_prefix_tail_rows) ple_rows = add(ple_rows, rows);
     charge("native_ple_staging", mul(ple_rows, 2U * ple_window_staging_stride(m, o.ple_paged)), false, true);
-    charge("native_ple_hashes", mul(ple_rows, sizeof(PleHashResult)), false);
+    charge("native_ple_hashes", mul(ple_rows, sizeof(PleHistoryHashResult)), false);
     charge("native_ple_projections_gates", mul(ple_rows, add(mul(m.hidden_size, m.hc_count + 1U), m.hc_count) * 4U));
     const auto conv = mul(mul(mul(m.hidden_size, m.hc_count), m.ple_conv_kernel_size - 1U), m.ngram_size * m.bytes_bf16);
     charge("native_ple_snapshots", mul(conv, o.known_prefix_tail_rows.size() + 1U));
@@ -455,7 +455,7 @@ inline std::optional<ple_reclaim::Config> prefill_reclaim_config(const Options& 
             (config.table_offset + *page - 1U) / *page * *page;
         if (reclaim_bytes != interior) config.rolling_positions = 0;
         if (options.mtp.enabled && !config.rolling_positions) return {};
-        const auto contract = build_ple_hash_contract(model);
+        const auto contract = build_ple_history_hash_contract(model);
         const auto allowance = environment.find("STRIX_PLE_RECLAIM_DECODE_BYTES");
         config.decode_allowance_bytes = ple_reclaim::decode_allowance(config.rolling_positions ? 0U : options.generate_tokens, 1U, contract.head_count, *page,
             allowance == environment.end() ? 0U : std::strtoull(allowance->second.c_str(), nullptr, 10));
@@ -474,9 +474,9 @@ inline std::uint64_t prefill_reclaim_credit(const Options& options, const ModelC
     try {
         const auto config = prefill_reclaim_config(options,model,manifest,environment,page);
         if (!config) return 0;
-        const auto stats = ple_reclaim::plan_prompt(*config,build_ple_hash_contract(model),options.tokens).stats;
+        const auto stats = ple_reclaim::plan_prompt(*config,build_ple_history_hash_contract(model),options.tokens).stats;
         if (rolling_cap && config->rolling_positions)
-            *rolling_cap = ple_reclaim::rolling_budget(*config, build_ple_hash_contract(model).head_count).cap;
+            *rolling_cap = ple_reclaim::rolling_budget(*config, build_ple_history_hash_contract(model).head_count).cap;
         if (rolling_h) *rolling_h = config->rolling_positions;
         if (rolling_bound && config->rolling_positions)
             *rolling_bound = prefill_checked_add(stats.admitted_bytes, config->stored_row_bytes * config->table_rows - stats.reclaimable_bytes);
@@ -490,7 +490,7 @@ inline std::uint64_t prefill_rolling_owner_bytes(const Options& options, const M
     const ModelManifest& manifest, const Environment& environment, std::optional<std::uint64_t> page) {
     const auto config = prefill_reclaim_config(options,model,manifest,environment,page);
     return config && config->rolling_positions ? ple_reclaim::planned_owner_bytes(*config,
-        build_ple_hash_contract(model).head_count,options.tokens.size() - config->prompt_begin) : 0U;
+        build_ple_history_hash_contract(model).head_count,options.tokens.size() - config->prompt_begin) : 0U;
 }
 // Shared CPU preflight for execution and HTTP --print-effective-config. Capacity
 // requiring actual device allocations is resolved later and remains provisional.
@@ -520,7 +520,7 @@ inline void validate_effective_options(const Options& o, const ModelContract& mo
         throw std::invalid_argument("STRIX_QPF2K_QSA_BUDGET must be a multiple of the indexer compression ratio");
     validate_resolved_mtp_cli(o);
     validate_resolved_prefix_roundtrip(o);
-    validate_resolved_q8_projection_organization(o);
+    validate_resolved_q8_weight_projection_organization(o);
     validate_resolved_hc_projection_next_tile(o);
     validate_resolved_q51_slot_parallel_down(o);
     validate_resolved_gdn_islands(o);
@@ -2761,7 +2761,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
     out << "\"profile\":" << o.product_profile.json() << ',';
     out << "\"gdn_recurrent_state\":\"" << recurrent_state_type_name(config.recurrent_state) << "\",";
     out << "\"ple_paged_inflight_ios\":" << o.ple_paged_inflight_ios << ',';
-    out << "\"q8_decode_layout\":\"" << q8_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
+    out << "\"q8_decode_layout\":\"" << q8_weight_projection_organization::decode_layout_name(qwen::profile::q8_layout(o.product_profile))
         << "\",\"q8_planes4_tensors\":" << o.q8_planes4_tensors << ',';
     out << "\"kv\":" << o.kv.json() << ',';
     if (o.mtp.ngram_lookup_first) out << "\"mtp_ngram_draft_mode\":\"first\",";

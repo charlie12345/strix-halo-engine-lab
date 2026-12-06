@@ -138,7 +138,7 @@ Lin prepare(Ctx& cx, const std::string& dir, const Shape& sh) {
     p.suh = {suh.data(), suh.size()};
     p.svh = {svh.data(), svh.size()};
     Lin l;
-    sok(strix_weights_prepare_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
+    sok(strix_stage_resident_weights_parts(cx.c, &p, &cx.st, &l.w), std::string("prepare ") + sh.name);
     l.N = static_cast<unsigned>(p.rows);
     l.I = static_cast<unsigned>(p.columns);
     return l;

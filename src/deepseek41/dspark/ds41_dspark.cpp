@@ -77,7 +77,7 @@ std::vector<float> rms_norm(std::span<const float> x, std::uint32_t rows, std::s
     return out;
 }
 
-std::vector<float> q8_linear(const Q8Matrix& w, std::span<const float> x, std::uint32_t rows) {
+std::vector<float> q8_linear(const Q8WeightGrid& w, std::span<const float> x, std::uint32_t rows) {
     require(rows != 0U && w.width % 32U == 0U && x.size() == static_cast<std::size_t>(rows) * w.width &&
                 w.bytes.size() == w.row_bytes() * w.outputs,
             "q8 linear geometry");
@@ -312,7 +312,7 @@ void draft_head(const Weights& w, std::span<const float> streams, std::span<cons
     std::vector<float> value(size);
     for (std::uint32_t i = 0; i < rows; ++i) {
         float* e = out.markov.data() + static_cast<std::size_t>(i) * markov_rank;
-        const std::uint16_t* row = w.markov_embed.bits.data() + static_cast<std::size_t>(out.tokens[i]) * markov_rank;
+        const std::uint16_t* row = w.transition_token_embedding.bits.data() + static_cast<std::size_t>(out.tokens[i]) * markov_rank;
         for (std::uint32_t j = 0; j < markov_rank; ++j) e[j] = f16_value(row[j]);
         const float* l = logits.data() + static_cast<std::size_t>(i) * size;
         parallel_for(size, [&](std::size_t j) {

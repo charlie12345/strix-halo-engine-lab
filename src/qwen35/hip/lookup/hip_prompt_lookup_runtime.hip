@@ -4,7 +4,7 @@
 #include "strix/hip_session_snapshot_transfer.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include <hip/hip_runtime.h>
 #include <array>
 #include <algorithm>
@@ -224,7 +224,7 @@ struct HipPromptLookupRuntime::Impl {
         require_lookup(current.scratch==resources.scratch && current.model_manifest==resources.model_manifest &&
             current.model_weights==resources.model_weights && current.tensor_access==resources.tensor_access &&
             current.session_state_layout==resources.session_state_layout && current.session_state_memory==resources.session_state_memory &&
-            current.ple_lookup==resources.ple_lookup && current.ple_hash_contract==resources.ple_hash_contract &&
+            current.ple_embedding_lookup==resources.ple_embedding_lookup && current.ple_history_hash_contract==resources.ple_history_hash_contract &&
             current.ple_prefetch==resources.ple_prefetch,"prompt lookup caller resource handles changed");
     }
     const Point& frontier(const SerialSessionContext& session) const {

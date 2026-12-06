@@ -21,7 +21,7 @@
 
 namespace strix {
 
-struct PleHashContract {
+struct PleHistoryHashContract {
     static constexpr std::size_t maximum_heads = 32;
     static constexpr std::size_t maximum_ngram = 8;
 
@@ -40,67 +40,67 @@ struct PleHashContract {
 [[nodiscard]] inline std::uint64_t ple_window_staging_stride(const ModelContract& model, bool paged) noexcept {
     // Both projection row paths require 16-byte alignment.
     return paged ? ((model.ple_embed_dim * model.bytes_bf16 + 15U) & ~UINT64_C(15))
-                 : PleHashContract::maximum_heads * 512ULL;
+                 : PleHistoryHashContract::maximum_heads * 512ULL;
 }
 
-[[nodiscard]] PleHashContract build_ple_hash_contract(
+[[nodiscard]] PleHistoryHashContract build_ple_history_hash_contract(
     const ModelContract& model);
 
-struct PleHashResult {
-    std::array<std::uint64_t, PleHashContract::maximum_heads> row_ids{};
+struct PleHistoryHashResult {
+    std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> row_ids{};
     std::uint32_t row_count = 0;
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1> next_context{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1> next_context{};
     std::uint32_t context_count = 0;
 };
 
-[[nodiscard]] PleHashResult hash_ple_token(
-    const PleHashContract& contract,
+[[nodiscard]] PleHistoryHashResult hash_ple_token(
+    const PleHistoryHashContract& contract,
     std::uint32_t token_id,
     std::span<const std::uint32_t> previous_context);
 
-void hash_ple_tokens(const PleHashContract& contract, std::span<const std::uint32_t> tokens,
-    std::span<const std::uint32_t> previous, std::span<PleHashResult> out);
+void hash_ple_tokens(const PleHistoryHashContract& contract, std::span<const std::uint32_t> tokens,
+    std::span<const std::uint32_t> previous, std::span<PleHistoryHashResult> out);
 
-using PleLookupHandle = std::uint64_t;
+using PleEmbeddingLookupHandle = std::uint64_t;
 
-struct PleLookupRequest {
+struct PleEmbeddingLookupRequest {
     std::span<const std::uint64_t> row_ids;
     std::uint64_t row_bytes = 0;
     const ManifestTensor* table_manifest = nullptr;
     const RuntimeTensorBinding* table_runtime = nullptr;
 };
 
-class PleLookupBackend {
+class PleEmbeddingLookupBackend {
 public:
-    virtual ~PleLookupBackend() = default;
+    virtual ~PleEmbeddingLookupBackend() = default;
 
     [[nodiscard]] virtual std::uint64_t implementation_identity() const noexcept = 0;
 
-    [[nodiscard]] virtual PleLookupHandle start(
-        const PleLookupRequest& request) = 0;
+    [[nodiscard]] virtual PleEmbeddingLookupHandle start(
+        const PleEmbeddingLookupRequest& request) = 0;
 
     virtual void finish(
-        PleLookupHandle handle,
+        PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) = 0;
 
     virtual void cancel(
-        PleLookupHandle handle) noexcept = 0;
+        PleEmbeddingLookupHandle handle) noexcept = 0;
 };
 
-class FileMappedPleLookupBackend final
-    : public PleLookupBackend {
+class FileMappedPleEmbeddingLookupBackend final
+    : public PleEmbeddingLookupBackend {
 public:
-    FileMappedPleLookupBackend();   // out of line: the helper type is complete only in ple_lookup.cpp
+    FileMappedPleEmbeddingLookupBackend();   // out of line: the helper type is complete only in ple_embedding_lookup.cpp
     // Prompt staging already spreads independent token rows across workers.
-    explicit FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios = 0);
+    explicit FileMappedPleEmbeddingLookupBackend(bool page_heads, unsigned inflight_ios = 0);
     // The mapping owner must outlive the backend or finish/cancel of its lookup.
     // Destruction drains workers before returning to that owner.
-    ~FileMappedPleLookupBackend() override;
+    ~FileMappedPleEmbeddingLookupBackend() override;
     // Exclusive helper ownership: a copy or move would share or orphan an in-flight pre-issue.
-    FileMappedPleLookupBackend(const FileMappedPleLookupBackend&) = delete;
-    FileMappedPleLookupBackend& operator=(const FileMappedPleLookupBackend&) = delete;
-    FileMappedPleLookupBackend(FileMappedPleLookupBackend&&) = delete;
-    FileMappedPleLookupBackend& operator=(FileMappedPleLookupBackend&&) = delete;
+    FileMappedPleEmbeddingLookupBackend(const FileMappedPleEmbeddingLookupBackend&) = delete;
+    FileMappedPleEmbeddingLookupBackend& operator=(const FileMappedPleEmbeddingLookupBackend&) = delete;
+    FileMappedPleEmbeddingLookupBackend(FileMappedPleEmbeddingLookupBackend&&) = delete;
+    FileMappedPleEmbeddingLookupBackend& operator=(FileMappedPleEmbeddingLookupBackend&&) = delete;
     void bind_residency(std::shared_ptr<ple_reclaim::ResidencyManager::Turn> turn) {
         if (pending_.active) throw std::logic_error("PLE binding requires cancelled/drained lookup");
         residency_ = std::move(turn);
@@ -128,25 +128,25 @@ public:
     // Master switches first: STRIX_BASELINE=1 or STRIX_QPF2K_DEFAULTS=0 turn it off even with an explicit =1.
     [[nodiscard]] static bool preissue_enabled_from(const char* preissue, const char* defaults, const char* baseline) noexcept;
 
-    [[nodiscard]] PleLookupHandle start(
-        const PleLookupRequest& request) override;
+    [[nodiscard]] PleEmbeddingLookupHandle start(
+        const PleEmbeddingLookupRequest& request) override;
 
     void finish(
-        PleLookupHandle handle,
+        PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) override;
 
     void cancel(
-        PleLookupHandle handle) noexcept override;
+        PleEmbeddingLookupHandle handle) noexcept override;
 
 private:
     struct Pending {
-        PleLookupHandle handle = 0;
+        PleEmbeddingLookupHandle handle = 0;
         std::uintptr_t table_address = 0;
         std::uint64_t table_bytes = 0;
         std::uint64_t row_bytes = 0;
         std::uint64_t stored_row_bytes = 0;
         std::uint32_t ggml_type = 0;
-        std::array<std::uint64_t, PleHashContract::maximum_heads> row_ids{};
+        std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> row_ids{};
         std::uint32_t row_count = 0;
         bool active = false;
         std::uint64_t mapping_generation = 0, residency_epoch = 0;
@@ -158,7 +158,7 @@ private:
     struct PagedRead;
     void join_preissue() noexcept;
 
-    PleLookupHandle next_handle_ = 1;
+    PleEmbeddingLookupHandle next_handle_ = 1;
     Pending pending_;
     std::unique_ptr<PreissueWorker> preissue_;
     std::shared_ptr<PagedRead> paged_read_;
@@ -175,15 +175,15 @@ private:
 // and scatter the decoded bytes in the original token/head order. A false
 // result leaves destination untouched and selects ordinary gathering.
 [[nodiscard]] bool gather_file_mapped_iq4_nl_unique(
-    const PleLookupRequest&, std::size_t heads, std::size_t stride,
+    const PleEmbeddingLookupRequest&, std::size_t heads, std::size_t stride,
     std::span<std::byte> destination, std::size_t workers, std::uint64_t* major_faults = nullptr);
 
 // The first occurrence of each ID owns a packed IQ4_NL row in its output
 // slot. The final words of each staging row hold the anchor slot of each head.
 [[nodiscard]] bool stage_file_mapped_iq4_nl_raw(
-    const PleLookupRequest&, std::size_t heads, std::size_t stride, std::span<std::byte> destination);
+    const PleEmbeddingLookupRequest&, std::size_t heads, std::size_t stride, std::span<std::byte> destination);
 
-struct PlannedPleLookupPolicy {
+struct PlannedPleEmbeddingLookupPolicy {
     std::uint64_t max_rows_per_io = 4;
     std::uint64_t max_inflight_ios = 4;
     // Zero preserves the legacy executor. Explicit 1..8 counts the outer
@@ -206,8 +206,8 @@ struct PlannedPleCacheStats {
     bool saturated = false;
 };
 
-class PlannedPleLookupBackend final
-    : public PleLookupBackend {
+class PlannedPleEmbeddingLookupBackend final
+    : public PleEmbeddingLookupBackend {
 public:
     // Source/config callers retain their owners until finish/cancel or backend
     // destruction has joined every submitted helper. No interruptible read
@@ -215,40 +215,40 @@ public:
     // Single active lookup / externally serialized instance, including stats.
     // With caching enabled source_owner must retain this exact source and its
     // immutable model bytes. Cached payloads are raw BF16 rows, not decoded IQ4.
-    explicit PlannedPleLookupBackend(
+    explicit PlannedPleEmbeddingLookupBackend(
         SparseLookupIoSource& source,
-        PlannedPleLookupPolicy policy = {},
+        PlannedPleEmbeddingLookupPolicy policy = {},
         std::shared_ptr<const void> source_owner = {});
 
     [[nodiscard]] std::uint64_t implementation_identity() const noexcept override;
     [[nodiscard]] PlannedPleCacheStats cache_stats() const noexcept;
-    [[nodiscard]] static std::uint64_t cache_reservation_bytes(PlannedPleLookupPolicy policy);
+    [[nodiscard]] static std::uint64_t cache_reservation_bytes(PlannedPleEmbeddingLookupPolicy policy);
 
-    [[nodiscard]] PleLookupHandle start(
-        const PleLookupRequest& request) override;
+    [[nodiscard]] PleEmbeddingLookupHandle start(
+        const PleEmbeddingLookupRequest& request) override;
 
     void finish(
-        PleLookupHandle handle,
+        PleEmbeddingLookupHandle handle,
         std::span<std::byte> destination) override;
 
     void cancel(
-        PleLookupHandle handle) noexcept override;
+        PleEmbeddingLookupHandle handle) noexcept override;
 
 private:
     struct Pending {
-        PleLookupHandle handle = 0;
+        PleEmbeddingLookupHandle handle = 0;
         std::uint64_t row_bytes = 0;
-        std::array<std::uint64_t, PleHashContract::maximum_heads> row_ids{};
+        std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> row_ids{};
         std::uint32_t row_count = 0;
         std::vector<SparseLookupIoOperation> io_plan;
         std::future<SparseLookupIoExecution> future;
-        std::array<std::size_t, PleHashContract::maximum_heads> cached_slots{};
+        std::array<std::size_t, PleHistoryHashContract::maximum_heads> cached_slots{};
         bool cache_enabled = false;
         bool active = false;
     };
 
     SparseLookupIoSource* source_ = nullptr;
-    PlannedPleLookupPolicy policy_{};
+    PlannedPleEmbeddingLookupPolicy policy_{};
     std::shared_ptr<const void> source_owner_;
     struct CacheSlot { std::uint64_t row = 0, age = 0; bool valid = false; };
     std::vector<CacheSlot> cache_slots_;
@@ -261,35 +261,35 @@ private:
     PlannedPleCacheStats cache_counters_{};
     void cache_count(std::uint64_t& counter) noexcept;
     void cache_touch(std::size_t slot) noexcept;
-    void cache_admit(const PleLookupRequest& request);
+    void cache_admit(const PleEmbeddingLookupRequest& request);
     void cache_insert(std::uint64_t row, const std::byte* bytes) noexcept;
-    PleLookupHandle next_handle_ = 1;
+    PleEmbeddingLookupHandle next_handle_ = 1;
     Pending pending_;
 };
 
-struct PleLookupSessionState {
-    PleLookupHandle handle = 0;
+struct PleEmbeddingLookupSessionState {
+    PleEmbeddingLookupHandle handle = 0;
     bool active = false;
     std::uint64_t sequence = 0;
-    std::array<std::uint64_t, PleHashContract::maximum_heads> row_ids{};
+    std::array<std::uint64_t, PleHistoryHashContract::maximum_heads> row_ids{};
     std::uint32_t row_count = 0;
 };
 
-struct PleLookupPrefetchState {
-    PleLookupHandle handle = 0;
+struct PleEmbeddingLookupPrefetchState {
+    PleEmbeddingLookupHandle handle = 0;
     std::uint64_t backend_identity = 0;
     std::uint32_t input_token_id = 0;
     std::uint64_t position = 0;
     std::uint64_t lookup_bytes = 0;
-    PleHashResult hash;
+    PleHistoryHashResult hash;
     bool active = false;
 };
 
-[[nodiscard]] std::uint64_t ple_hash_contract_identity(
-    const PleHashContract& contract) noexcept;
+[[nodiscard]] std::uint64_t ple_history_hash_contract_identity(
+    const PleHistoryHashContract& contract) noexcept;
 
-void start_ple_lookup_prefetch(
-    const PleHashContract& contract,
+void start_ple_embedding_lookup_prefetch(
+    const PleHistoryHashContract& contract,
     std::uint32_t ple_step_id,
     std::uint32_t input_token_id,
     std::uint64_t position,
@@ -298,21 +298,21 @@ void start_ple_lookup_prefetch(
     const ExecutionTensorAccessPlan& tensor_access,
     const SerialSessionStateLayout& state_layout,
     const SessionStateMemoryBinding& state_memory,
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch,
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch,
     // False skips the read pre-issue: verify windows (their rows are warmed during the draft phase; an
     // admission-time issue of the whole window measured no gain) and prompt blocks (staged ahead already).
     bool preissue = true);
 
-[[nodiscard]] PleHashResult finish_ple_lookup_prefetch(
+[[nodiscard]] PleHistoryHashResult finish_ple_embedding_lookup_prefetch(
     std::uint32_t input_token_id,
     std::uint64_t position,
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch,
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch,
     std::span<std::byte> destination);
 
-void cancel_ple_lookup_prefetch(
-    PleLookupBackend& backend,
-    PleLookupPrefetchState& prefetch) noexcept;
+void cancel_ple_embedding_lookup_prefetch(
+    PleEmbeddingLookupBackend& backend,
+    PleEmbeddingLookupPrefetchState& prefetch) noexcept;
 
 }  // namespace strix

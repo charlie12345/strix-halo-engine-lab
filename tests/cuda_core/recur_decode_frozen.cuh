@@ -213,7 +213,7 @@ __global__ __launch_bounds__(Threads) void conv_rollback_kernel(const float* __r
     }
 }
 
-// gdn_window_key_sum (hip_gdn_launcher.hip:2255-2262): lane l holds channels l, l+32, l+64, l+96 as p[0..3];
+// gdn_row_span_key_sum (hip_gdn_launcher.hip:2255-2262): lane l holds channels l, l+32, l+64, l+96 as p[0..3];
 // s = (p0+p2)+(p1+p3); then lane l (< d) adds lane l+d for d = 16 (permlanex16), 8, 4, 2, 1 (DPP row_shl); the root is
 // lane 0's value (readfirstlane). Lane 0's cone only reads lanes l+d with l+d inside the 16-lane row, so the xor
 // butterfly gives lane 0 the same operands at every level, and (commutativity) every lane the same root bits.

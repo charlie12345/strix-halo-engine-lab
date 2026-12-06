@@ -10,7 +10,7 @@
 #include "strix/execution_telemetry.hpp"
 #include "strix/known_window_cohort.hpp"
 #include "strix/launch_dispatch.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/runtime_launchers.hpp"
 #include "strix/rows_launch_registry.hpp"
 #include <algorithm>
@@ -380,11 +380,11 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     startup::first_prefill_tile();
     DirectLaunchDispatcher dispatcher(launch);
     const auto ple=std::find_if(serial.execution.steps.begin(),serial.execution.steps.end(),[](const auto& s){return s.op==SerialOp::ple;});
-    if((!pp_range.enabled || pp_range.begin == 0) && resources.ple_lookup&&resources.ple_hash_contract&&resources.ple_prefetch) {
+    if((!pp_range.enabled || pp_range.begin == 0) && resources.ple_embedding_lookup&&resources.ple_history_hash_contract&&resources.ple_prefetch) {
         require(ple!=serial.execution.steps.end(),"known prefill has PLE resources without PLE step");
-        start_ple_lookup_prefetch(*resources.ple_hash_contract,ple->id,tokens[0],session.next_position,*resources.model_manifest,
+        start_ple_embedding_lookup_prefetch(*resources.ple_history_hash_contract,ple->id,tokens[0],session.next_position,*resources.model_manifest,
             *resources.model_weights,*resources.tensor_access,*resources.session_state_layout,*resources.session_state_memory,
-            *resources.ple_lookup,*resources.ple_prefetch,false);
+            *resources.ple_embedding_lookup,*resources.ple_prefetch,false);
     }
     std::array<double,32> launch_ms{};std::array<std::uint32_t,32> launch_steps{};
     const auto observe=[&](std::size_t step) {
@@ -586,10 +586,10 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
         std::uint64_t final_position=0;std::memcpy(&final_position,reinterpret_cast<const void*>(position.address),sizeof(final_position));
         if(final_position!=post-1U) throw std::logic_error("known prefill final host position differs from completed row frontier");
     } catch(const KnownPrefillCancelled&) {
-        if(resources.ple_lookup&&resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+        if(resources.ple_embedding_lookup&&resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
         session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;throw;
     } catch(...) {
-        if(resources.ple_lookup&&resources.ple_prefetch) cancel_ple_lookup_prefetch(*resources.ple_lookup,*resources.ple_prefetch);
+        if(resources.ple_embedding_lookup&&resources.ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources.ple_embedding_lookup,*resources.ple_prefetch);
         session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;
         try {hooks.quiesce_or_fail_stop();} catch(...) {std::terminate();}throw;
     }
@@ -930,13 +930,13 @@ std::vector<KnownWindowResult> execute_known_prefix_prefill_segments_eager(const
         }
     } catch(const KnownPrefillCancelled&) {
         for(std::size_t s=0;s<count;++s) {
-            if(resources[s].ple_lookup&&resources[s].ple_prefetch) cancel_ple_lookup_prefetch(*resources[s].ple_lookup,*resources[s].ple_prefetch);
+            if(resources[s].ple_embedding_lookup&&resources[s].ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources[s].ple_embedding_lookup,*resources[s].ple_prefetch);
             segments[s].session->health=SerialSessionHealth::poisoned;segments[s].session->arithmetic_lineage.tainted=true;
         }
         throw;
     } catch(...) {
         for(std::size_t s=0;s<count;++s) {
-            if(resources[s].ple_lookup&&resources[s].ple_prefetch) cancel_ple_lookup_prefetch(*resources[s].ple_lookup,*resources[s].ple_prefetch);
+            if(resources[s].ple_embedding_lookup&&resources[s].ple_prefetch) cancel_ple_embedding_lookup_prefetch(*resources[s].ple_embedding_lookup,*resources[s].ple_prefetch);
             auto& session=*segments[s].session;session.health=SerialSessionHealth::poisoned;session.arithmetic_lineage.tainted=true;
         }
         try {hooks.quiesce_or_fail_stop();} catch(...) {std::terminate();}throw;

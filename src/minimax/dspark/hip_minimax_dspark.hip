@@ -25,7 +25,7 @@ __device__ inline float wave_sum(float v) {
 
 // out[r][o] = W[o] . x[r], chunk-16 wave order; one wave per output, 8 outputs per block of 256.
 template <int R>
-__global__ void mxfp8_rows_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
+__global__ void quantize_rows_to_mxfp8_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
                                   float* out, std::uint32_t outputs, std::uint32_t width) {
     __shared__ float lut[256];
     lut[threadIdx.x] = lut_g[threadIdx.x];
@@ -51,7 +51,7 @@ __global__ void mxfp8_rows_kernel(const std::uint8_t* codes, const std::uint8_t*
 }
 
 // The same per-lane order with the activations staged in LDS tile by tile (1024 inputs = 64 chunks, two per lane): lane
-// l still takes the chunks l, l + 32, ... in ascending order, so the bits equal mxfp8_rows_kernel; the 8 waves of a
+// l still takes the chunks l, l + 32, ... in ascending order, so the bits equal quantize_rows_to_mxfp8_kernel; the 8 waves of a
 // block share each tile instead of every wave reading all R rows from L2. width must be a multiple of 1024. The tile is
 // stored transposed (element e of chunk c at e * 64 + c) so the 32 lanes of a read hit 32 consecutive banks.
 constexpr std::uint32_t kTile = 1024;
@@ -89,7 +89,7 @@ __global__ void mxfp8_rows_tiled_kernel(const std::uint8_t* codes, const std::ui
         for (int r = 0; r < R; ++r) out[static_cast<std::size_t>(r) * outputs + o] = acc[r];
 }
 // Tiled with the lane's weight slice prefetched into registers before the tile loop (CPL = chunks per lane = width/512):
-// the barrier per tile no longer serializes the weight stream. Same per-lane order and bits as mxfp8_rows_kernel.
+// the barrier per tile no longer serializes the weight stream. Same per-lane order and bits as quantize_rows_to_mxfp8_kernel.
 template <int R, int CPL>
 __global__ void mxfp8_rows_tiled_pf_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
                                            float* out, std::uint32_t outputs, std::uint32_t width) {
@@ -163,7 +163,7 @@ __global__ void bf16_rows_tiled_kernel(const std::uint16_t* bits, const float* x
 
 // Four outputs per wave (32 per block of 256): every activation element a lane loads is used for four weight rows, so
 // the f32 activation traffic per weight byte drops 4x (d4: the multi-row linears were bound by activation reads). Per
-// (row, output) the order is mxfp8_rows_kernel's (lane l: chunks l, l + 32, ... ascending, then the butterfly): same bits.
+// (row, output) the order is quantize_rows_to_mxfp8_kernel's (lane l: chunks l, l + 32, ... ascending, then the butterfly): same bits.
 constexpr std::uint32_t kOpw = 4;
 template <int R>
 __global__ void mxfp8_rows_multi_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const float* lut_g, const float* x,
@@ -244,7 +244,7 @@ __global__ void rms_norm_kernel(const float* x, const std::uint16_t* w, float* y
 
 // One wave per (row, head): Gemma norm over 128 (lane l holds l, l + 32, l + 64, l + 96) then NeoX RoPE on the pair
 // (l, l + 32), in place. Optional BF16 copy of the result.
-__global__ void head_norm_rope_kernel(float* x, std::uint32_t rows, std::uint32_t count, const std::uint16_t* w, const float* cos_t,
+__global__ void normalize_and_rotate_heads_kernel(float* x, std::uint32_t rows, std::uint32_t count, const std::uint16_t* w, const float* cos_t,
                                       const float* sin_t, std::uint64_t pos0, std::uint16_t* copy16) {
     const std::uint32_t lane = threadIdx.x & 31U, unit = blockIdx.x * 8U + (threadIdx.x >> 5U);
     const std::uint32_t row = unit / count;
@@ -799,7 +799,7 @@ void DeviceDrafter::mxfp8_linear(const Mxfp8Matrix& w, const float* x, std::size
     if (tiled)                                                                                                                   \
         hipLaunchKernelGGL(mxfp8_rows_tiled_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); \
     else                                                                                                                         \
-        hipLaunchKernelGGL(mxfp8_rows_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width)
+        hipLaunchKernelGGL(quantize_rows_to_mxfp8_kernel<R>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width)
     switch (rows) {
     case 1: STRIX_MMDS_MX(1); break;
     case 2: STRIX_MMDS_MX(2); break;
@@ -809,11 +809,11 @@ void DeviceDrafter::mxfp8_linear(const Mxfp8Matrix& w, const float* x, std::size
     case 6: STRIX_MMDS_MX(6); break;
     case 7: STRIX_MMDS_MX(7); break;
     case 8: STRIX_MMDS_MX(8); break;
-    case 32: hipLaunchKernelGGL(mxfp8_rows_kernel<32>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); break;
+    case 32: hipLaunchKernelGGL(quantize_rows_to_mxfp8_kernel<32>, grid, threads, 0, st, w.codes, w.scales, e4m3_lut_, x, out, w.outputs, w.width); break;
     default: throw std::invalid_argument("dspark: mxfp8_linear rows must be 1..8 or 32");
     }
 #undef STRIX_MMDS_MX
-    hip_ok(hipGetLastError(), "mxfp8_rows_kernel");
+    hip_ok(hipGetLastError(), "quantize_rows_to_mxfp8_kernel");
 }
 
 void DeviceDrafter::linear(std::uint32_t layer, std::uint32_t kind, const float* x, std::size_t rows, float* out,
@@ -896,12 +896,12 @@ void DeviceDrafter::rms_norm(const float* x, const std::uint16_t* weight, std::s
     hip_ok(hipGetLastError(), "rms_norm_kernel");
 }
 
-void DeviceDrafter::head_norm_rope(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
+void DeviceDrafter::normalize_and_rotate_heads(float* x, std::size_t rows, std::uint32_t count, const std::uint16_t* weight, std::uint64_t pos0,
                                    hipStream_t st) const {
     if (pos0 + rows > opt_.capacity) throw std::out_of_range("dspark: position beyond the RoPE table");
-    hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(rows * count, 8)), dim3(256), 0, st, x, static_cast<std::uint32_t>(rows),
+    hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(rows * count, 8)), dim3(256), 0, st, x, static_cast<std::uint32_t>(rows),
                        count, weight, rope_cos_, rope_sin_, pos0, nullptr);
-    hip_ok(hipGetLastError(), "head_norm_rope_kernel");
+    hip_ok(hipGetLastError(), "normalize_and_rotate_heads_kernel");
 }
 
 void DeviceDrafter::append(std::uint32_t slot, const float* taps_rows, std::size_t n, std::uint64_t pos0, hipStream_t st) {
@@ -952,7 +952,7 @@ void DeviceDrafter::append_now(std::uint32_t slot, const float* taps_rows, std::
         for (std::uint32_t L = 0; L < layers; ++L) {
             const LayerWeights& y = dev_.layer[L];
             linear_group(L, {lin_k, lin_v}, ctx_c_, m, {ctx_k_, ctx_v_}, st);
-            hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(m * kv_heads, 8)), dim3(256), 0, st, ctx_k_,
+            hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(m * kv_heads, 8)), dim3(256), 0, st, ctx_k_,
                                static_cast<std::uint32_t>(m), kv_heads, y.k_norm, rope_cos_, rope_sin_, p, kb16_);
             const std::size_t off = static_cast<std::size_t>(L) * window * kv_width;
             hipLaunchKernelGGL(ring_store_kernel, dim3(static_cast<unsigned>(m)), dim3(256), 0, st, kb16_, ctx_v_,
@@ -1006,8 +1006,8 @@ void DeviceDrafter::forward_blocks(std::span<const BlockInput> lanes, const std:
             auto* k16 = kb16_ + i * block * kv_width;
             auto* v16 = vb16_ + i * block * kv_width;
             auto* att = att_ + i * block * q_width;
-            head_norm_rope(q, block, heads, w.q_norm, position, st);
-            hipLaunchKernelGGL(head_norm_rope_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, k, block,
+            normalize_and_rotate_heads(q, block, heads, w.q_norm, position, st);
+            hipLaunchKernelGGL(normalize_and_rotate_heads_kernel, dim3(blocks_of(block * kv_heads, 8)), dim3(256), 0, st, k, block,
                                kv_heads, w.k_norm, rope_cos_, rope_sin_, position, k16);
             hipLaunchKernelGGL(to_bf16_kernel, dim3(blocks_of(block * kv_width, 256)), dim3(256), 0, st, v, v16,
                                static_cast<std::size_t>(block) * kv_width);
@@ -1074,7 +1074,7 @@ const float* DeviceDrafter::block_logits_row(std::size_t index, std::size_t row,
     return batch_logits_ + (index * block + row) * width;
 }
 
-void DeviceDrafter::markov_step(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out,
+void DeviceDrafter::apply_transition_bias(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, Candidate* out,
                                 hipStream_t st) {
     if (v1 <= v0 || v1 > vocab) throw std::invalid_argument("dspark: markov range");
     hip_ok(hipMemcpyAsync(prev_dev_, &prev, 4, hipMemcpyHostToDevice, st), "prev");
@@ -1093,8 +1093,8 @@ void DeviceDrafter::confidence(const std::array<std::uint32_t, block>& prev, flo
     hip_ok(hipStreamSynchronize(st), "confidence sync");
 }
 
-Candidate DeviceDrafter::markov_step_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
-    markov_step(prev, base, v0, v1, pick_, st);
+Candidate DeviceDrafter::apply_transition_bias_host(std::uint32_t prev, const float* base, std::uint32_t v0, std::uint32_t v1, hipStream_t st) {
+    apply_transition_bias(prev, base, v0, v1, pick_, st);
     Candidate c;
     hip_ok(hipMemcpy(&c, pick_, sizeof c, hipMemcpyDeviceToHost), "pick");
     return c;
@@ -1113,7 +1113,7 @@ Draft DeviceDrafter::sample(std::uint32_t anchor, const float* base, hipStream_t
     std::uint32_t t = anchor;
     for (std::uint32_t k = 0; k < block; ++k) {
         prev[k] = t;
-        markov_step(t, base + static_cast<std::size_t>(k) * vocab, 0, vocab, pick_, st);
+        apply_transition_bias(t, base + static_cast<std::size_t>(k) * vocab, 0, vocab, pick_, st);
         Candidate c;
         hip_ok(hipMemcpy(&c, pick_, sizeof c, hipMemcpyDeviceToHost), "pick");
         t = c.id;

@@ -1,6 +1,6 @@
 #include "strix/compiled_execution.hpp"
-#include "strix/qsa_selection_plan.hpp"
-#include "strix/q8_projection_organization.hpp"
+#include "strix/sparse_key_selection_plan.hpp"
+#include "strix/q8_weight_projection_organization.hpp"
 #include "strix/qsa_input_prefetch.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include <algorithm>
@@ -492,13 +492,13 @@ CompiledSerialExecution compile_serial_execution(
                 throw std::invalid_argument("bound GDN recurrent LDS layout marker is missing or ambiguous");
         }
         if (binding.op == SerialOp::gated_delta_net && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::gdn_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_input)
+            (binding.kernel_id->find(q8_weight_projection_organization::gdn_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_input)
             throw std::invalid_argument("bound GDN wave8 organization differs from request");
         if (binding.op == SerialOp::gated_delta_net && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::gdn_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_output)
+            (binding.kernel_id->find(q8_weight_projection_organization::gdn_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_gdn_output)
             throw std::invalid_argument("bound GDN output wave8 organization differs from request");
         if (binding.op == SerialOp::indexed_attention && binding.kernel_id &&
-            (binding.kernel_id->find(q8_projection_organization::qsa_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_qsa_output)
+            (binding.kernel_id->find(q8_weight_projection_organization::qsa_output_wave8_marker) != std::string::npos) != binding_request.wave8_q8_qsa_output)
             throw std::invalid_argument("bound QSA output wave8 organization differs from request");
         if (binding.op == SerialOp::indexed_attention && binding.kernel_id) {
             const auto expected = qsa_gqa_organization_marker(binding_request.qsa_gqa_heads_per_block);
@@ -517,17 +517,17 @@ CompiledSerialExecution compile_serial_execution(
             (binding.kernel_id->find(qsa_hierarchical_selection_marker) != std::string::npos) != binding_request.qsa_hierarchical_selection)
             throw std::invalid_argument("bound hierarchical QSA selection differs from request");
         if (binding.kernel_id) {
-            const auto first = binding.kernel_id->find(q8_projection_organization::dense_a8_marker);
+            const auto first = binding.kernel_id->find(q8_weight_projection_organization::dense_a8_marker);
             const bool dense_op = binding.op == SerialOp::gated_delta_net || binding.op == SerialOp::indexed_attention ||
                 binding.op == SerialOp::shared_expert;
             if ((first != std::string::npos) != (dense_op && binding_request.dense_a8) ||
                 (first != std::string::npos &&
-                 binding.kernel_id->find(q8_projection_organization::dense_a8_marker, first + 1U) != std::string::npos))
+                 binding.kernel_id->find(q8_weight_projection_organization::dense_a8_marker, first + 1U) != std::string::npos))
                 throw std::invalid_argument("bound dense A8 identity differs from request");
         }
         if (binding.op == SerialOp::lm_head && binding.kernel_id) {
-            const bool p1 = binding.kernel_id->find(q8_projection_organization::lm_prefetch_marker) != std::string::npos;
-            const bool p8 = binding.kernel_id->find(q8_projection_organization::lm_wave8_marker) != std::string::npos;
+            const bool p1 = binding.kernel_id->find(q8_weight_projection_organization::lm_prefetch_marker) != std::string::npos;
+            const bool p8 = binding.kernel_id->find(q8_weight_projection_organization::lm_wave8_marker) != std::string::npos;
             if ((p1 && p8) || (p1 || p8) != binding_request.prefetch_q8_lm_head || p8 != binding_request.wave8_q8_lm_head)
                 throw std::invalid_argument("bound LM prefetch organization differs from request");
         }

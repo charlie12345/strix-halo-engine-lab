@@ -1,4 +1,4 @@
-// HIP GDN head-dims trait (strix::HipGdnWindowDims, include/strix/hip_gdn_launcher.hpp): the prepared-window, prefill-row
+// HIP GDN head-dims trait (strix::HipGdnRowSpanDims, include/strix/hip_gdn_launcher.hpp): the prepared-window, prefill-row
 // and known-window kernels and the CORE16 dense output staging are instantiated from it. Pins (1) the Flash Next values
 // its compiled kernels consume (head dims 128/128, conv taps 4, dense value width 6144); (2) Qwen4-35B-A3B and
 // Qwen3.8-27B descriptors resolve to the same compiled instance (Q4 value width 4096 admitted); (3) other head dims or
@@ -15,7 +15,7 @@
 #include <type_traits>
 
 namespace {
-using Dims = strix::HipGdnWindowDims;
+using Dims = strix::HipGdnRowSpanDims;
 namespace f = strix::model_data::qwen3_8_flash_next::gdn;
 namespace q4 = strix::model_data::qwen4_35b_a3b::gdn;
 namespace q27 = strix::model_data::qwen3_8_27b::attention::gdn;

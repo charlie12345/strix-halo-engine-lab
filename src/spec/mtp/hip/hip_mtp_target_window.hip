@@ -183,7 +183,7 @@ void HipMtpTargetWindowCapture::use_device_greedy(const HipGreedyRowsReply* repl
 void HipMtpTargetWindowCapture::set_device_acceptance(DeviceAcceptance acceptance) {
     impl_->device_acceptance=std::move(acceptance);
 }
-void HipMtpTargetWindowCapture::enqueue_device_acceptance(const GdnWindowControl* control) {
+void HipMtpTargetWindowCapture::enqueue_device_acceptance(const GdnRowSpanControl* control) {
     auto& i=*impl_;
     if(i.device_acceptance) i.device_acceptance(i.device_greedy,control,i.scope.stream);
 }

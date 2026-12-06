@@ -4,6 +4,7 @@
 
 #include "strix/gguf_reader.hpp"
 #include "strix/gguf_writer.hpp"
+#include "strix/serve/startup_phases.hpp"
 #include "../../cuda/core/synthetic_weight_fill.cuh"
 
 #include <fstream>
@@ -363,6 +364,7 @@ CudaEngine::CudaEngine() : p_(new Impl) {}
 CudaEngine::~CudaEngine() = default;
 
 std::unique_ptr<CudaEngine> CudaEngine::from_gguf(const std::string& path, const EngineOptions& opt) {
+    const serve::StartupStage model_load{"model_load"};
     std::unique_ptr<CudaEngine> e(new CudaEngine);
     auto& P = *e->p_;
     CK(cudaGetDevice(&P.device));

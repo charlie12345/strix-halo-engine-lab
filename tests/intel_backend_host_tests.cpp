@@ -273,14 +273,14 @@ void reference_admission() {
     }
 
     std::array<std::uint8_t, 68> packed{};
-    require(intel::q8_matrix_bytes({packed.data(), 2, 32, 34}) == packed.size(), "packed rows");
+    require(intel::q8_weight_grid_bytes({packed.data(), 2, 32, 34}) == packed.size(), "packed rows");
     packed[1] = 0x3cU; // 1.0 half scale
     packed[2] = 0xfdU; // -3 signed code
     require(intel::dense::q8_row_dot<false>(packed.data(), 32, [](std::uint32_t, std::uint32_t lane) {
         return lane == 0U ? 2.0F : 0.0F;
     }) == -6.0F, "Q8-by-F32 dot");
     bool rejected = false;
-    try { (void)intel::q8_matrix_bytes({packed.data(), 2, 32, 35}); }
+    try { (void)intel::q8_weight_grid_bytes({packed.data(), 2, 32, 35}); }
     catch (const std::invalid_argument&) { rejected = true; }
     require(rejected, "wrong matrix pitch refused");
 

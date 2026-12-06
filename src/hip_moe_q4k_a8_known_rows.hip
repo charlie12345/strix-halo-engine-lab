@@ -717,7 +717,7 @@ using PrefillCsrPlan=::strix::moe_core::device_plan::PackedPlan<PrefillCsrPolicy
 // staging, chains and A8 down quantizer epilogue. Grid x = CSR batch (runs of one
 // expert are adjacent, so their weight slices hit L2), y = 32-output tile.
 template<unsigned G,bool Q5K,unsigned Chunk=max_hidden/256U>
-__global__ __launch_bounds__(256) void project_prefill(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(256) void project_quantized_prefill(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     const auto& csr=view.csr;
     if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
@@ -823,7 +823,7 @@ __global__ __launch_bounds__(256) void project_prefill(const unsigned char* gate
 // Q2_0 prefill (dot4 form): project_window_q20 / down_window_q20 arithmetic per (row, slot) over the
 // strided prefill rows; grid x = CSR batch, y = 32-output (gate/up) or 64-row (down) tile.
 template<unsigned G>
-__global__ __launch_bounds__(256) void project_prefill_q20(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(256) void project_quantized_prefill_q20(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     const auto& csr=view.csr;
     if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
@@ -1019,7 +1019,7 @@ __global__ __launch_bounds__(256) void project_window_iq(const unsigned char* ga
     project_iq_body<::strix::weight::hip::GsqSignedSource<T>,G,false>(gate,up,view,csr,blockIdx.y,blockIdx.x,hidden,outputs);
 }
 template<std::uint32_t T,unsigned G>
-__global__ __launch_bounds__(256) void project_prefill_iq(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(256) void project_quantized_prefill_iq(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     const auto& csr=view.csr;
     if((csr.summary[0]&~projection_nonfinite)||blockIdx.x>=csr.summary[2])return;
@@ -1272,7 +1272,7 @@ __device__ __forceinline__ void f16_pipeline(unsigned steps,const Fetch& fetch,c
 // so it keeps the HIP default bound (one 16-wave CTA per WGP at its register count).
 constexpr unsigned prefill_core2_project_min_waves(unsigned tune,unsigned core){return core==97U?1U:prefill_core2_min_waves(tune,core);}
 template<bool Q5K,unsigned Tune,unsigned Core=0U,bool HdrReuse=false,class Tile=F16TileX<Tune,Core>,bool Persistent=false>
-__global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tune,Core)) void project_prefill_f16x(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tune,Core)) void project_quantized_prefill_f16x(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs,const uint4* a16) {
     static_assert(!Persistent || (Core == 0U && f16_code_operand<Tile>));
     unsigned worker_batch = blockIdx.y;
@@ -1292,7 +1292,7 @@ __global__ __launch_bounds__((Tile::Threads),prefill_core2_project_min_waves(Tun
 // Clamp trait entry of the same body (clamped routed experts, e.g. limit 10): h = silu(min(g, L)) * clamp(u, -L, L), the
 // non-finite check on the raw g / u. Only the K-quant envelope of enqueue_prefill launches it (with the header reuse above).
 template<bool Q5K,unsigned Tune,class Tile=F16TileX<Tune,0U>>
-__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_prefill_f16x_clamped(
+__global__ __launch_bounds__((Tile::Threads),prefill_core2_min_waves(Tune,0U)) void project_quantized_prefill_f16x_clamped(
     const unsigned char* gate,const unsigned char* up,PrefillRows view,unsigned hidden,unsigned outputs,const uint4* a16,float swiglu_limit) {
     constexpr unsigned Core=0U;
 #define STRIX_F16X_BATCH_TILE const unsigned batch=blockIdx.y,tile=blockIdx.x;
@@ -1375,7 +1375,7 @@ __global__ __launch_bounds__(F16Tile<Tune>::Threads,prefill_core2_min_waves(Tune
 #include "moe_core/hip_moe_f16x_kquant_down.inc"
 // K-quant down trait entry of the same body (Type 12 = Q4_K, 14 = Q6_K; plain schedule, Core 0, no fused merge).
 // RoundDots (PrefillRows::rawdots_bf16): each raw slot dot is stored as ops::glu::epilogue<Round::bf16> of the same value.
-// A16 (DA16 image trait): A is staged as a copy of the batch's FP16 image (project_prefill_f16x_*da16 wrote it from the same
+// A16 (DA16 image trait): A is staged as a copy of the batch's FP16 image (project_quantized_prefill_f16x_*da16 wrote it from the same
 // FP32 h with the same scale and f16_from_f32), not converted per column tile: the same halves in LDS, the same bits.
 template<unsigned Type,unsigned Tune,bool RoundDots,bool A16=false,class Tile=F16Tile<Tune>,
          bool CompactDots=false,bool Persistent=false>
@@ -1496,7 +1496,7 @@ bool prefill_skew128_resources() {
     static const bool ok=[] {
         constexpr unsigned tune=kF16Skew128Tune;
         constexpr auto lds=strix::moe_core::GroupedF16Skew128::lds_bytes;
-        const bool gate=strix::core::hip_tile_resources<project_prefill_f16x<Q5K,tune>>("moe-skew128-gate-up",lds);
+        const bool gate=strix::core::hip_tile_resources<project_quantized_prefill_f16x<Q5K,tune>>("moe-skew128-gate-up",lds);
         const bool down=strix::core::hip_tile_resources<down_prefill_f16x<Q51,tune>>("moe-skew128-down",lds);
         return gate&&down;
     }();
@@ -2118,19 +2118,19 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
     const unsigned panel_batches=shape.experts+(assignments+Gate64::Batch-1U)/Gate64::Batch;
     if(!code_operand&&!w4a4_gate&&!tap&&panels::hip::requested()!=Width::legacy&&(!da16||panel_batches<=da16_counter_words())) {
         if(da16) {
-            if(clamp) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_clamped_da16<PanelTune,Gate64>,
-                project_prefill_f16x_clamped_da16<PanelTune,Gate128>>("gate_up_q4k_clamped_da16",shape.rows,shape.hidden,count);
-            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_da16_mg<true,PanelTune,Gate64>,
-                project_prefill_f16x_da16_mg<true,PanelTune,Gate128>>("gate_up_q5k_da16",shape.rows,shape.hidden,count);
-            else gate_panel=panels::hip::select<gate_class,project_prefill_f16x_da16_mg<false,PanelTune,Gate64>,
-                project_prefill_f16x_da16_mg<false,PanelTune,Gate128>>("gate_up_q4k_da16",shape.rows,shape.hidden,count);
+            if(clamp) gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x_clamped_da16<PanelTune,Gate64>,
+                project_quantized_prefill_f16x_clamped_da16<PanelTune,Gate128>>("gate_up_q4k_clamped_da16",shape.rows,shape.hidden,count);
+            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x_da16_mg<true,PanelTune,Gate64>,
+                project_quantized_prefill_f16x_da16_mg<true,PanelTune,Gate128>>("gate_up_q5k_da16",shape.rows,shape.hidden,count);
+            else gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x_da16_mg<false,PanelTune,Gate64>,
+                project_quantized_prefill_f16x_da16_mg<false,PanelTune,Gate128>>("gate_up_q4k_da16",shape.rows,shape.hidden,count);
         } else {
-            if(clamp) gate_panel=panels::hip::select<gate_class,project_prefill_f16x_clamped<false,PanelTune,Gate64>,
-                project_prefill_f16x_clamped<false,PanelTune,Gate128>>("gate_up_q4k_clamped",shape.rows,shape.hidden,count);
-            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_prefill_f16x<true,PanelTune,0U,true,Gate64>,
-                project_prefill_f16x<true,PanelTune,0U,true,Gate128>>("gate_up_q5k",shape.rows,shape.hidden,count);
-            else gate_panel=panels::hip::select<gate_class,project_prefill_f16x<false,PanelTune,0U,true,Gate64>,
-                project_prefill_f16x<false,PanelTune,0U,true,Gate128>>("gate_up_q4k",shape.rows,shape.hidden,count);
+            if(clamp) gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x_clamped<false,PanelTune,Gate64>,
+                project_quantized_prefill_f16x_clamped<false,PanelTune,Gate128>>("gate_up_q4k_clamped",shape.rows,shape.hidden,count);
+            else if(gate_q5k) gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x<true,PanelTune,0U,true,Gate64>,
+                project_quantized_prefill_f16x<true,PanelTune,0U,true,Gate128>>("gate_up_q5k",shape.rows,shape.hidden,count);
+            else gate_panel=panels::hip::select<gate_class,project_quantized_prefill_f16x<false,PanelTune,0U,true,Gate64>,
+                project_quantized_prefill_f16x<false,PanelTune,0U,true,Gate128>>("gate_up_q4k",shape.rows,shape.hidden,count);
         }
         down_panel=down_type==14U?select_down_store.template operator()<14U>():
             down_type==13U?select_down_store.template operator()<13U>():select_down_store.template operator()<12U>();
@@ -2171,16 +2171,16 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         const auto launch_gate_panel=[&]<class Panel>() {
             const dim3 grid(shape.rows/Panel::outputs,batches);
             if(da16&&clamp) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped_da16<PanelTune,Panel>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_clamped_da16<PanelTune,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,request.swiglu_limit);
             } else if(clamp) {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped<false,PanelTune,Panel>),
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_clamped<false,PanelTune,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,request.swiglu_limit);
             } else {
                 const auto launch=[&]<bool Q5K>() {
-                    if(da16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<Q5K,PanelTune,Panel>),
+                    if(da16) STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,PanelTune,Panel>),
                         grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
-                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<Q5K,PanelTune,0U,true,Panel>),
+                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<Q5K,PanelTune,0U,true,Panel>),
                         grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
                 };
                 if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
@@ -2221,7 +2221,7 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
             constexpr unsigned Waves=8U,Columns=8U*Waves;
             const dim3 grid(batches,shape.rows/Columns,cap/wmma_batch);
             const auto project=[&]<bool FloatDown>() {
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<false,Waves,true,FloatDown>),grid,dim3(32U*Waves),0,stream,
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<false,Waves,true,FloatDown>),grid,dim3(32U*Waves),0,stream,
                     gate,up,rows,shape.hidden,shape.rows,request.swiglu_limit);
             };
             if(down_a8)project.template operator()<false>();
@@ -2234,14 +2234,14 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
                 const unsigned workers = moe_prompt_pass::persistent_batch_workers(batches, column_tiles, code_processors);
                 const dim3 grid(column_tiles, workers);
                 if (workers < batches) {
-                    constexpr auto kernel = project_prefill_f16x<Q5K,CodeTune,0U,false,Panel,true>;
+                    constexpr auto kernel = project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel,true>;
                     prefill_resources<kernel,Panel::Threads>("gate_up_bf16_code_persistent",Routes);
                     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, kernel, grid, dim3(Panel::Threads), 0, stream,
                         gate,up,rows,shape.hidden,shape.rows,a16);
                     return;
                 }
-                prefill_resources<project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>,Panel::Threads>("gate_up_bf16_code",Routes);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<Q5K,CodeTune,0U,false,Panel>),
+                prefill_resources<project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel>,Panel::Threads>("gate_up_bf16_code",Routes);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x<Q5K,CodeTune,0U,false,Panel>),
                     grid,dim3(Panel::Threads),0,stream,gate,up,rows,shape.hidden,shape.rows,a16);
             };
             const auto launch_code=[&]<unsigned Routes>() {
@@ -2253,26 +2253,26 @@ static void enqueue_prefill_kquant(const Request& request,const PrefillRows& row
         else if(gate_panel==wide) launch_gate_panel.template operator()<Gate128>();
         else if(gate_panel==small) launch_gate_panel.template operator()<Gate64>();
         else if(da16&&clamp) {
-            prefill_resources<project_prefill_f16x_clamped_da16<Tune>,Threads>("gate_up_q4k_clamped_da16",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped_da16<Tune>),project_grid,dim3(Threads),0,stream,
+            prefill_resources<project_quantized_prefill_f16x_clamped_da16<Tune>,Threads>("gate_up_q4k_clamped_da16",Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_clamped_da16<Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,shape.hidden,shape.rows,a16,arrive,image,request.swiglu_limit);
         } else if(clamp) {
-            prefill_resources<project_prefill_f16x_clamped<false,Tune>,Threads>("gate_up_q4k_clamped",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_clamped<false,Tune>),project_grid,dim3(Threads),0,stream,
+            prefill_resources<project_quantized_prefill_f16x_clamped<false,Tune>,Threads>("gate_up_q4k_clamped",Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_clamped<false,Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,shape.hidden,shape.rows,a16,request.swiglu_limit);
         } else {
             // Q5K: the gate/up weight trait of the same body (qh fifth bit; header reuse covers the qh words).
             const auto launch=[&]<bool Q5K>() {
                 if(da16) {
-                    // project_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
-                    prefill_resources<project_prefill_f16x_da16_mg<Q5K,Tune>,Threads>(Q5K?"gate_up_q5k_da16":"gate_up_q4k_da16",Tune);
-                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<Q5K,Tune>),project_grid,dim3(Threads),0,stream,
+                    // project_quantized_prefill_f16x_da16_mg: the base body with the header reuse (= the plain envelope's) + the image.
+                    prefill_resources<project_quantized_prefill_f16x_da16_mg<Q5K,Tune>,Threads>(Q5K?"gate_up_q5k_da16":"gate_up_q4k_da16",Tune);
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<Q5K,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,shape.hidden,shape.rows,a16,arrive,image);
                     return;
                 }
                 // Header reuse (template flag HdrReuse): the same body and bytes as the clamped entry's.
-                prefill_resources<project_prefill_f16x<Q5K,Tune,0U,true>,Threads>(Q5K?"gate_up_q5k":"gate_up_q4k",Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<Q5K,Tune,0U,true>),project_grid,dim3(Threads),0,stream,
+                prefill_resources<project_quantized_prefill_f16x<Q5K,Tune,0U,true>,Threads>(Q5K?"gate_up_q5k":"gate_up_q4k",Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<Q5K,Tune,0U,true>),project_grid,dim3(Threads),0,stream,
                     gate,up,rows,shape.hidden,shape.rows,a16);
             };
             if(gate_q5k)launch.template operator()<true>();else launch.template operator()<false>();
@@ -2389,7 +2389,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         throw std::invalid_argument("A8 prefill geometry/format is invalid");
     (void)prefill_pool_owner().rows(count);
     // qpf2k/moe-mi ROUTE bits are gated on the production Q4_K/Q5_K prefill only: with a GSQ gate type they are refused
-    // (fail-closed) until that combination has its own gate. An explicit DA16 runs its GSQ form (project_prefill_f16g /
+    // (fail-closed) until that combination has its own gate. An explicit DA16 runs its GSQ form (project_quantized_prefill_f16g /
     // down_prefill_f16g DA16 trait, hip_moe_gsq_f16_prefill.inc: same halves, same bytes).
     // Defaulted (not explicitly set) ROUTE / DA16 are turned off for a GSQ gate type (STRIX_QPF2K_MOE_DEFAULTED, set by the
     // default-ON initialiser in hip_known_prefix_window.hip); explicit settings are still refused.
@@ -2522,8 +2522,8 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
             using Tile=F16Tile<Tune>;
             constexpr auto Type=moe_core::h32::gguf_type;
             constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
-            prefill_resources<project_prefill_f16g<Type,Tune>,Threads>("gate_up_h32",Tune);
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16g<Type,Tune>),
+            prefill_resources<project_quantized_prefill_f16g<Type,Tune>,Threads>("gate_up_h32",Tune);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16g<Type,Tune>),
                 dim3(request.shape.rows/Outs,batches),dim3(Threads),0,stream,gate,up,rows,request.shape.hidden,request.shape.rows,nullptr);
             hip_check(hipGetLastError(),"H32 IQ4_NL FP16 prefill gate/up");
             prefill_resources<down_prefill_f16g<Type,Tune>,Threads>("down_h32",Tune);
@@ -2561,8 +2561,8 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
             constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
             const uint4* a16=(Tune&16U)?f16_prefill_a16():nullptr;
             const auto gate_up_as=[&]<std::uint32_t G,bool DA16>() {
-                prefill_resources<project_prefill_f16g<G,Tune,DA16>,Threads>(DA16?"gate_up_gsq_da16":"gate_up_gsq",Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16g<G,Tune,DA16>),dim3(request.shape.rows/Outs,batches),dim3(Threads),0,
+                prefill_resources<project_quantized_prefill_f16g<G,Tune,DA16>,Threads>(DA16?"gate_up_gsq_da16":"gate_up_gsq",Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16g<G,Tune,DA16>),dim3(request.shape.rows/Outs,batches),dim3(Threads),0,
                     stream,gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
             };
             const auto gate_up=[&]<std::uint32_t G>() {
@@ -2614,9 +2614,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                 const dim3 threads(Tile::Threads), project_grid(request.shape.rows/(Tile::Columns/2U),batches),
                     down_grid(request.shape.hidden/Tile::Columns,batches);
                 const auto* a16=f16_prefill_a16();
-                if(q5k) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<true,t>),project_grid,threads,0,stream,
+                if(q5k) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x<true,t>),project_grid,threads,0,stream,
                     gate,up,rows,request.shape.hidden,request.shape.rows,a16);
-                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_prefill_f16x<false,t>),project_grid,threads,0,stream,
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(project_quantized_prefill_f16x<false,t>),project_grid,threads,0,stream,
                     gate,up,rows,request.shape.hidden,request.shape.rows,a16);
                 hip_check(hipGetLastError(),"FP16 prefill skew128 gate/up");
                 if(q51) STRIX_HIP_LAUNCH_GGL(Rdna3Layout,HIP_KERNEL_NAME(down_prefill_f16x<true,t>),down_grid,threads,0,stream,
@@ -2635,8 +2635,8 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                 // Redone tiles (bits 1, 2, 4): grid x = output tile (the tiles of a batch run together), y = batch.
                 using Tile=F16Tile<Tune>;
                 constexpr unsigned Threads=Tile::Threads,Outs=Tile::Columns/2U;
-                if(q5k)prefill_resources<project_prefill_f16x<true,Tune>,Threads>("gate_up_q5k",Tune);
-                else prefill_resources<project_prefill_f16x<false,Tune>,Threads>("gate_up_q4k",Tune);
+                if(q5k)prefill_resources<project_quantized_prefill_f16x<true,Tune>,Threads>("gate_up_q5k",Tune);
+                else prefill_resources<project_quantized_prefill_f16x<false,Tune>,Threads>("gate_up_q4k",Tune);
                 if(down_type==7U)prefill_resources<down_prefill_f16x<true,Tune>,Threads>("down_q51",Tune);
                 else prefill_resources<down_prefill_f16x<false,Tune>,Threads>("down_q80",Tune);
                 const uint4* a16=(Tune&16U)?f16_prefill_a16():nullptr;
@@ -2716,9 +2716,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                             else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(g3_down<false,BM,P,D>),grid,dim3(2U*BM),0,stream,down_weights,rows,request.shape.hidden,request.shape.rows,cap);
                         });};
                         if(core&16U) {
-                            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<true,Tune>),project_grid,dim3(Threads),0,stream,
+                            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<true,Tune>),project_grid,dim3(Threads),0,stream,
                                 gate,up,rows,request.shape.hidden,request.shape.rows,a16);
-                            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,Tune>),project_grid,dim3(Threads),0,stream,
+                            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<false,Tune>),project_grid,dim3(Threads),0,stream,
                                 gate,up,rows,request.shape.hidden,request.shape.rows,a16);
                         } else if(core&2U)gu.template operator()<128U>();
                         else gu.template operator()<256U>();
@@ -2738,24 +2738,24 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                         // Launch witness (engine gates): once per process and (tune, core).
                         static const bool witness=[]{std::fprintf(stderr,"qpf2k-moe core2 active tune=%u core=%u\n",Tune,Core);return true;}();
                         (void)witness;
-                        if(q5k)prefill_resources<project_prefill_f16x<true,Tune,Core>,F16TileX<Tune,Core>::Threads>("gate_up_q5k_core2",Tune+1000U*Core);
-                        else prefill_resources<project_prefill_f16x<false,Tune,Core>,F16TileX<Tune,Core>::Threads>("gate_up_q4k_core2",Tune+1000U*Core);
+                        if(q5k)prefill_resources<project_quantized_prefill_f16x<true,Tune,Core>,F16TileX<Tune,Core>::Threads>("gate_up_q5k_core2",Tune+1000U*Core);
+                        else prefill_resources<project_quantized_prefill_f16x<false,Tune,Core>,F16TileX<Tune,Core>::Threads>("gate_up_q4k_core2",Tune+1000U*Core);
                         if(down_type==7U)prefill_resources<down_prefill_f16x<true,Tune,Core>,Threads>("down_q51_core2",Tune+1000U*Core);
                         else prefill_resources<down_prefill_f16x<false,Tune,Core>,Threads>("down_q80_core2",Tune+1000U*Core);
                         using TX=F16TileX<Tune,Core>;
                         const dim3 pgrid(request.shape.rows/(TX::Columns/2U),batches);
-                        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<true,Tune,Core>),pgrid,dim3(TX::Threads),0,stream,
+                        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<true,Tune,Core>),pgrid,dim3(TX::Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16);
-                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,Tune,Core>),pgrid,dim3(TX::Threads),0,stream,
+                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<false,Tune,Core>),pgrid,dim3(TX::Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16);
                         if constexpr((Core&256U)!=0U&&(Core&64U)!=0U) {
                             // Split: the lone batches of the 256-row launch run as 128-row CTAs (same per-output chains).
                             constexpr unsigned CN=Core&~64U;
                             using TN=F16TileX<Tune,CN>;
                             const dim3 ngrid(request.shape.rows/(TN::Columns/2U),batches);
-                            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<true,Tune,CN>),ngrid,dim3(TN::Threads),0,stream,
+                            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<true,Tune,CN>),ngrid,dim3(TN::Threads),0,stream,
                                 gate,up,rows,request.shape.hidden,request.shape.rows,a16);
-                            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,Tune,CN>),ngrid,dim3(TN::Threads),0,stream,
+                            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<false,Tune,CN>),ngrid,dim3(TN::Threads),0,stream,
                                 gate,up,rows,request.shape.hidden,request.shape.rows,a16);
                         }
                         hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection (core2)");
@@ -2855,14 +2855,14 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                             prefill_hdr_reuse(q20||qpf2k::gsq_model));
                     } else if(prefill_hdr_reuse(q20||qpf2k::gsq_model)) {
                         static const bool hdr_witness=[]{std::fprintf(stderr,"qpf2k moe gate/up header reuse active\n");return true;}();(void)hdr_witness;
-                        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<true,Tune>),project_grid,dim3(Threads),0,stream,
+                        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<true,Tune>),project_grid,dim3(Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
-                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<false,Tune>),project_grid,dim3(Threads),0,stream,
+                        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),project_grid,dim3(Threads),0,stream,
                             gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
                     } else
-                    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16<true,Tune>),project_grid,dim3(Threads),0,stream,
+                    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16<true,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
-                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16<false,Tune>),project_grid,dim3(Threads),0,stream,
+                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16<false,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,arrive,image);
                     hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection (DA16)");
                     prefill_da16_mark(1U,stream);
@@ -2922,9 +2922,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                     request.shape.hidden/64U>=5U&&request.shape.rows/64U>=5U) {
                     prefill_small_flag()=true;
                     static const bool witness=[]{std::fprintf(stderr,"qpf2k-moe-mi small active\n");return true;}();(void)witness;
-                    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_small<true,Tune>),project_grid,dim3(Threads),0,stream,
+                    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_small<true,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,small);
-                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_small<false,Tune>),project_grid,dim3(Threads),0,stream,
+                    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_small<false,Tune>),project_grid,dim3(Threads),0,stream,
                         gate,up,rows,request.shape.hidden,request.shape.rows,a16,small);
                     hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection (SMALL)");
                     const dim3 down_grid(request.shape.hidden/Tile::Columns,batches);
@@ -2939,9 +2939,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                     if(direct)direct_project.template operator()<false>(nullptr,nullptr);
                 }
                 if(direct_b_ran()) {} else
-                if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<true,Tune>),project_grid,dim3(Threads),0,stream,
+                if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<true,Tune>),project_grid,dim3(Threads),0,stream,
                     gate,up,rows,request.shape.hidden,request.shape.rows,a16);
-                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x<false,Tune>),project_grid,dim3(Threads),0,stream,
+                else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x<false,Tune>),project_grid,dim3(Threads),0,stream,
                     gate,up,rows,request.shape.hidden,request.shape.rows,a16);
                 hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection");
                 const dim3 down_grid(request.shape.hidden/Tile::Columns,batches);
@@ -2952,14 +2952,14 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                 hip_check(hipGetLastError(),"FP16 prefill WMMA down");
             } else {
             constexpr unsigned Threads=256U,Outs=Threads/2U;
-            if(q5k)prefill_resources<project_prefill_f16<true,Tune>,Threads>("gate_up_q5k",Tune);
-            else prefill_resources<project_prefill_f16<false,Tune>,Threads>("gate_up_q4k",Tune);
+            if(q5k)prefill_resources<project_quantized_prefill_f16<true,Tune>,Threads>("gate_up_q5k",Tune);
+            else prefill_resources<project_quantized_prefill_f16<false,Tune>,Threads>("gate_up_q4k",Tune);
             if(down_type==7U)prefill_resources<down_prefill_f16<true,Tune>,Threads>("down_q51",Tune);
             else prefill_resources<down_prefill_f16<false,Tune>,Threads>("down_q80",Tune);
             const dim3 project_grid(request.shape.rows/Outs,batches);
-            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16<true,Tune>),project_grid,dim3(Threads),0,stream,
+            if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16<true,Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,request.shape.hidden,request.shape.rows);
-            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16<false,Tune>),project_grid,dim3(Threads),0,stream,
+            else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16<false,Tune>),project_grid,dim3(Threads),0,stream,
                 gate,up,rows,request.shape.hidden,request.shape.rows);
             hip_check(hipGetLastError(),"FP16 prefill WMMA gate/up projection");
             const dim3 down_grid(request.shape.hidden/Threads,batches);
@@ -2986,7 +2986,7 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         // 16 waves per CTA (measured best against 8; down also against 4).
         constexpr unsigned project_waves=16U,down_waves=16U;
         if(q20) {
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma_q20<project_waves>),dim3(batches,request.shape.rows/(8U*project_waves)),
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma_q20<project_waves>),dim3(batches,request.shape.rows/(8U*project_waves)),
                 dim3(32U*project_waves),0,stream,gate,up,rows,request.shape.hidden,request.shape.rows);
             hip_check(hipGetLastError(),"A8 prefill WMMA Q2_0 gate/up projection");
             STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_wmma_q20<down_waves>),dim3(batches,request.shape.hidden/(16U*down_waves)),
@@ -2995,9 +2995,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
             return;
         }
         const dim3 project_grid(batches,request.shape.rows/(8U*project_waves));
-        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<true,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
+        if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<true,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
             gate,up,rows,request.shape.hidden,request.shape.rows,0.0F);
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_wmma<false,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_wmma<false,project_waves>),project_grid,dim3(32U*project_waves),0,stream,
             gate,up,rows,request.shape.hidden,request.shape.rows,0.0F);
         hip_check(hipGetLastError(),"A8 prefill WMMA gate/up projection");
         const dim3 down_grid(batches,request.shape.hidden/(16U*down_waves));
@@ -3010,13 +3010,13 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
     }
     const dim3 project_grid(batches,request.shape.rows/32U);
     if(q20) {
-        const auto iq_project=[&]<std::uint32_t T>(){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_iq<T,4U>),project_grid,dim3(256),0,
+        const auto iq_project=[&]<std::uint32_t T>(){STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_iq<T,4U>),project_grid,dim3(256),0,
             stream,gate,up,rows,request.shape.hidden,request.shape.rows);};
         if(request.gate_type==gsq_a8::type_iq2_s)iq_project.template operator()<gsq_a8::type_iq2_s>();
         else if(request.gate_type==gsq_a8::type_iq3_xxs)iq_project.template operator()<gsq_a8::type_iq3_xxs>();
         else if(request.gate_type==gsq_a8::type_iq3_s)iq_project.template operator()<gsq_a8::type_iq3_s>();
         else if(request.gate_type==gsq_a8::type_iq4_xs)iq_project.template operator()<gsq_a8::type_iq4_xs>();
-        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_q20<4U>),project_grid,dim3(256),0,stream,gate,up,rows,
+        else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_q20<4U>),project_grid,dim3(256),0,stream,gate,up,rows,
             request.shape.hidden,request.shape.rows);
         hip_check(hipGetLastError(),"A8 prefill GSQ gate/up projection");
         if(down_type==gsq_a8::type_iq4_nl)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_iq<gsq_a8::type_iq4_nl,8U>),
@@ -3030,9 +3030,9 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         hip_check(hipGetLastError(),"A8 prefill Q2_0 integer down");
         return;
     }
-    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill<4U,true>),project_grid,dim3(256),0,stream,gate,up,rows,
+    if(q5k)STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill<4U,true>),project_grid,dim3(256),0,stream,gate,up,rows,
         request.shape.hidden,request.shape.rows);
-    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill<4U,false>),project_grid,dim3(256),0,stream,gate,up,rows,
+    else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill<4U,false>),project_grid,dim3(256),0,stream,gate,up,rows,
         request.shape.hidden,request.shape.rows);
     hip_check(hipGetLastError(),"A8 prefill gate/up projection");
     const dim3 down_grid(batches,request.shape.hidden/64U);
@@ -3253,10 +3253,10 @@ void prefill_project_test(const PrefillRows& rows,unsigned hidden,unsigned outpu
             using T=F16Tile<Tune>;
             static bool reported=false;
             if(!reported) {
-                prefill_resources_at(reinterpret_cast<const void*>(project_prefill_f16x_da16_mg<false,Tune>),"gate_up_q4k_da16_mg",Tune,T::Threads);
+                prefill_resources_at(reinterpret_cast<const void*>(project_quantized_prefill_f16x_da16_mg<false,Tune>),"gate_up_q4k_da16_mg",Tune,T::Threads);
                 reported=true;
             }
-            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16x_da16_mg<false,Tune>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_quantized_prefill_f16x_da16_mg<false,Tune>),dim3(outputs/(T::Columns/2U),batches),dim3(T::Threads),0,stream,
                 gate,up,rows,hidden,outputs,a16,arrive,image);
         }
         hip_check(hipGetLastError(),"gate/up fixture projection");

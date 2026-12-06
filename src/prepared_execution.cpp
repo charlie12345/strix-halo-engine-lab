@@ -73,8 +73,8 @@ struct PreparedEagerExecution::Impl {
         state_layout = *resources.session_state_layout;
         scratch_binding = *resources.scratch;
         state_binding = *resources.session_state_memory;
-        ple_backend_identity = resources.ple_lookup ? resources.ple_lookup->implementation_identity() : 0;
-        ple_contract_identity = resources.ple_hash_contract ? ple_hash_contract_identity(*resources.ple_hash_contract) : 0;
+        ple_backend_identity = resources.ple_embedding_lookup ? resources.ple_embedding_lookup->implementation_identity() : 0;
+        ple_contract_identity = resources.ple_history_hash_contract ? ple_history_hash_contract_identity(*resources.ple_history_hash_contract) : 0;
         order.reserve(compiled.execution.steps.size());
         for (const auto& step : compiled.execution.steps) {
             if (!ple_step && step.op == SerialOp::ple) ple_step = step.id;
@@ -122,13 +122,13 @@ struct PreparedEagerExecution::Impl {
         // every source field and allocation generation, even unhashed metadata.
         validate_execution_memory_binding(compiled.execution_identity, compiled.arena, *resources.scratch);
         validate_session_state_memory_binding(*resources.session_state_layout, *resources.session_state_memory);
-        if ((resources.ple_hash_contract || resources.ple_prefetch) && !resources.ple_lookup)
+        if ((resources.ple_history_hash_contract || resources.ple_prefetch) && !resources.ple_embedding_lookup)
             throw std::invalid_argument("PLE prefetch resources require lookup backend");
-        const auto backend = resources.ple_lookup ? resources.ple_lookup->implementation_identity() : 0;
-        const auto contract = resources.ple_hash_contract ? ple_hash_contract_identity(*resources.ple_hash_contract) : 0;
-        if (resources.ple_lookup && !backend)
+        const auto backend = resources.ple_embedding_lookup ? resources.ple_embedding_lookup->implementation_identity() : 0;
+        const auto contract = resources.ple_history_hash_contract ? ple_history_hash_contract_identity(*resources.ple_history_hash_contract) : 0;
+        if (resources.ple_embedding_lookup && !backend)
             throw std::invalid_argument("PLE lookup backend identity must be non-zero");
-        if (resources.ple_hash_contract && !contract)
+        if (resources.ple_history_hash_contract && !contract)
             throw std::invalid_argument("PLE hash contract identity must be non-zero");
         const auto& scratch = *resources.scratch;
         const auto& state = *resources.session_state_memory;

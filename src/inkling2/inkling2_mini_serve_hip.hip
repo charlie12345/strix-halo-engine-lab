@@ -19,11 +19,11 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
     if (expert_image) opt.expert_nvfp4_policy = *expert_image;
     const auto grouped = opt.hip_register_moe
         ? lowprec::hip_register_decode_capability(bound.visible.arch)
-        : lowprec::grouped_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(bound.visible.arch)));
+        : lowprec::expert_batch_decode_capability(lowprec::capabilities(lowprec::device_for_gfx(bound.visible.arch)));
     if (opt.hip_register_moe && !grouped.register_wmma)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE=wmma requires HIP gfx1151");
     const bool packed = mini_served_packed_decode(true, opt.served_cli_route,
-                                                  opt.packed_decode_flag, opt.grouped_decode_flag);
+                                                  opt.packed_decode_flag, opt.expert_batch_decode_flag);
     // Binding: the shared switch (explicit 1/wmma, or the FAST default through the resolver), as the command line.
     const auto decision = serve::resolve_hip_grouped_switch(opt.wide_grouped_moe,
         envcfg::text(serve::kHipWideGroupedSwitch.data()),
@@ -37,7 +37,7 @@ MiniServeCohort make_mini_hip_cohort(const MiniServeOptions& requested) {
     if (wide && !packed)
         throw std::invalid_argument("STRIX_INK_WIDE_GROUPED_MOE requires packed HIP decode");
     return make_mini_device_cohort(opt, bound, "HIP", 0U, lowprec::bind_hip_grouped_fp16(
-        wide ? grouped : lowprec::GroupedDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
+        wide ? grouped : lowprec::ExpertBatchDecodeCapability{}, opt.hip_moe_fp16, bound.visible.arch, std::cerr));
 }
 
 } // namespace strix::inkling2

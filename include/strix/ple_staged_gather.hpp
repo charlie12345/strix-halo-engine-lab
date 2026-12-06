@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -43,10 +43,10 @@ enum class ServeStageAction { keep, discard, consume };
 // calling. Only a successfully finished independent row-0 lookup may be omitted
 // from deferred. Rejection leaves the inline gather's work list untouched.
 [[nodiscard]] inline std::size_t accept_staged_gather(
-    std::span<const PleHashResult> hashes, std::uint32_t heads,
+    std::span<const PleHistoryHashResult> hashes, std::uint32_t heads,
     std::span<const std::uint32_t> staged_ids, bool first_row_consumed,
     std::vector<std::size_t>& deferred) {
-    if (hashes.empty() || !heads || heads > PleHashContract::maximum_heads ||
+    if (hashes.empty() || !heads || heads > PleHistoryHashContract::maximum_heads ||
         hashes.size() > staged_ids.size() / heads)
         return 0;
     const std::size_t first_deferred = first_row_consumed ? 1U : 0U;
@@ -64,7 +64,7 @@ enum class ServeStageAction { keep, discard, consume };
 }
 
 [[nodiscard]] inline std::size_t accept_serve_staged_gather(const StageSource& staged, const StageSource& needed,
-    std::span<const PleHashResult> hashes, std::uint32_t heads, std::span<const std::uint32_t> ids,
+    std::span<const PleHistoryHashResult> hashes, std::uint32_t heads, std::span<const std::uint32_t> ids,
     bool first_row_consumed, std::vector<std::size_t>& deferred) {
     if(!same_stage_source(staged,needed) || needed.rows!=hashes.size()) return 0;
     return accept_staged_gather(hashes,heads,ids,first_row_consumed,deferred);

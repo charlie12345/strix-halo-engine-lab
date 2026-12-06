@@ -1,6 +1,6 @@
 #include "cuda/models/minimax/mm_rtx_kernels.cuh"
 
-#include "cuda/core/route_project.cuh"
+#include "cuda/core/router_logit_projection.cuh"
 #include "cuda/core/route_select.cuh"
 
 #include <algorithm>

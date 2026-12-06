@@ -263,7 +263,7 @@ struct PackedDownCombineTail {
     moe_core::r1_tail::ConvResidualTail<kPackedConvTailTaps> tail;
 };
 
-struct GroupedProjection {
+struct BatchedExpertProjection {
     moe_core::grouped_microscaled::Args args;
     weight::microscaled::MatrixFormat format;
 };
@@ -369,7 +369,7 @@ struct ScreenedHeadPickRows {
 [[nodiscard]] KernelBinding bind(const PreparedFlashSplitBf16&);
 [[nodiscard]] KernelBinding bind(const PreparedFlashSplitHostBf16&);
 [[nodiscard]] KernelBinding bind(const moe_core::grouped_rows::GatherArgs&);
-[[nodiscard]] KernelBinding bind(const GroupedProjection&);
+[[nodiscard]] KernelBinding bind(const BatchedExpertProjection&);
 [[nodiscard]] KernelBinding bind(const GroupedActivation&);
 [[nodiscard]] KernelBinding bind(const moe_core::grouped_rows::CombineArgs&);
 

@@ -1,5 +1,5 @@
 // Compile as an sm_120a cubin against both the base and the candidate headers.
-#include "cuda/core/route_project.cuh"
+#include "cuda/core/router_logit_projection.cuh"
 #include "cuda/core/route_softmax.cuh"
 #include "moe_core/route_wave_kernel.hpp"
 

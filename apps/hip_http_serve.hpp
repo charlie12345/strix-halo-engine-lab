@@ -86,7 +86,7 @@ inline void bind_http_q8_decode_layout(serve::ApiConfig& config, const Options& 
     config.capabilities_extra = [capabilities = std::move(capabilities), layout,
         labeled = options.q8_planes4_tensors](serve::Json& out) {
         if (capabilities) capabilities(out);
-        out.set("q8_decode_layout", serve::Json(std::string(q8_projection_organization::decode_layout_name(layout))));
+        out.set("q8_decode_layout", serve::Json(std::string(q8_weight_projection_organization::decode_layout_name(layout))));
         out.set("q8_planes4_tensors", serve::Json(static_cast<std::uint64_t>(labeled)));
         out.set("q8_decode_layout_scope", serve::Json("model-load"));
     };
@@ -101,7 +101,7 @@ inline void bind_http_q8_decode_layout(serve::ApiConfig& config, const Options& 
             throw serve::RequestFieldError(std::string(field), "q8_decode_layout must be native or planes4");
         q8_decode::Layout requested;
         try {
-            requested = q8_projection_organization::resolve_decode_layout(value->as_string());
+            requested = q8_weight_projection_organization::resolve_decode_layout(value->as_string());
         } catch (const std::invalid_argument& error) {
             throw serve::RequestFieldError(std::string(field), error.what());
         }

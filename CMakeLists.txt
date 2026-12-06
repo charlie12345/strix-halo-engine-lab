@@ -390,7 +390,7 @@ add_library(strix_core STATIC
     src/spec/mtp/mtp_input_fusion.cpp
     src/spec/mtp/mtp_output_contract.cpp
     src/spec/mtp/mtp_attention_contract.cpp
-    src/qsa_selection_plan.cpp
+    src/sparse_key_selection_plan.cpp
     src/spec/mtp/qualified_mtp_draft_backend.cpp
     src/spec/mtp/qualified_mtp_forward_runtime.cpp
     src/model_manifest.cpp
@@ -435,7 +435,7 @@ add_library(strix_core STATIC
     src/platform_probe.cpp
     src/spec/lookup/prompt_lookup_draft.cpp
     src/projection_reduction.cpp
-    src/ple_lookup.cpp
+    src/ple_embedding_lookup.cpp
     src/ple_reclaim.cpp
     src/ple_rolling.cpp
     src/ple_workspace.cpp
@@ -900,12 +900,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-relative-bias-bound-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-relative-bias-bound-tests)
     add_test(NAME strix-relative-bias-bound-tests COMMAND strix-relative-bias-bound-tests)
-    # TURBO prefill attention port (attn_core/turbo_prefill_rel_attn.hpp): block plan, tier admission, host model.
-    add_executable(strix-turbo-prefill-rel-attn-tests tests/turbo_prefill_rel_attn_tests.cpp)
-    target_include_directories(strix-turbo-prefill-rel-attn-tests PRIVATE include src)
-    target_compile_features(strix-turbo-prefill-rel-attn-tests PRIVATE cxx_std_20)
-    strix_target_warnings(strix-turbo-prefill-rel-attn-tests)
-    add_test(NAME strix-turbo-prefill-rel-attn-tests COMMAND strix-turbo-prefill-rel-attn-tests)
+    # TURBO prefill attention port (attn_core/bf16_relative_bias_prefill.hpp): block plan, tier admission, host model.
+    add_executable(strix-bf16-relative-bias-prefill-tests tests/bf16_relative_bias_prefill_tests.cpp)
+    target_include_directories(strix-bf16-relative-bias-prefill-tests PRIVATE include src)
+    target_compile_features(strix-bf16-relative-bias-prefill-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-bf16-relative-bias-prefill-tests)
+    add_test(NAME strix-bf16-relative-bias-prefill-tests COMMAND strix-bf16-relative-bias-prefill-tests)
     add_executable(strix-attn-row-share-tests tests/attn_row_share_tests.cpp)
     target_include_directories(strix-attn-row-share-tests PRIVATE include)
     target_compile_features(strix-attn-row-share-tests PRIVATE cxx_std_20)
@@ -2629,16 +2629,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-recur-gdn-prologue-tests COMMAND strix-recur-gdn-prologue-tests)
     # Shared F9 gated delta window form: host emulation of its trees and deferred commit vs the serial reference.
-    add_executable(strix-recur-gdn-window-tests tests/recur_gdn_window_tests.cpp)
-    target_compile_features(strix-recur-gdn-window-tests PRIVATE cxx_std_20)
-    target_include_directories(strix-recur-gdn-window-tests PRIVATE include src)
-    strix_target_warnings(strix-recur-gdn-window-tests)
+    add_executable(strix-recur-gdn-row-span-tests tests/recur_gdn_row_span_tests.cpp)
+    target_compile_features(strix-recur-gdn-row-span-tests PRIVATE cxx_std_20)
+    target_include_directories(strix-recur-gdn-row-span-tests PRIVATE include src)
+    strix_target_warnings(strix-recur-gdn-row-span-tests)
     if(MSVC)
-        target_compile_options(strix-recur-gdn-window-tests PRIVATE /fp:strict)
+        target_compile_options(strix-recur-gdn-row-span-tests PRIVATE /fp:strict)
     else()
-        target_compile_options(strix-recur-gdn-window-tests PRIVATE -fno-fast-math -ffp-contract=off)
+        target_compile_options(strix-recur-gdn-row-span-tests PRIVATE -fno-fast-math -ffp-contract=off)
     endif()
-    add_test(NAME strix-recur-gdn-window-tests COMMAND strix-recur-gdn-window-tests)
+    add_test(NAME strix-recur-gdn-row-span-tests COMMAND strix-recur-gdn-row-span-tests)
     add_executable(strix-qwen-model-graph-tests tests/qwen_model_graph_tests.cpp)
     target_link_libraries(strix-qwen-model-graph-tests PRIVATE strix_qwen_model_description)
     strix_target_warnings(strix-qwen-model-graph-tests)
@@ -3688,10 +3688,10 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-q8-decode-layout-tests)
     add_test(NAME strix-q8-decode-layout-tests COMMAND strix-q8-decode-layout-tests)
     set_tests_properties(strix-q8-decode-layout-tests PROPERTIES LABELS "cpu")
-    add_executable(strix-q8-projection-organization-tests tests/q8_projection_organization_tests.cpp)
-    target_link_libraries(strix-q8-projection-organization-tests PRIVATE strix_core)
-    strix_target_warnings(strix-q8-projection-organization-tests)
-    add_test(NAME strix-q8-projection-organization-tests COMMAND strix-q8-projection-organization-tests)
+    add_executable(strix-q8-weight-projection-organization-tests tests/q8_weight_projection_organization_tests.cpp)
+    target_link_libraries(strix-q8-weight-projection-organization-tests PRIVATE strix_core)
+    strix_target_warnings(strix-q8-weight-projection-organization-tests)
+    add_test(NAME strix-q8-weight-projection-organization-tests COMMAND strix-q8-weight-projection-organization-tests)
     add_executable(strix-hc-projection-prefetch-tests tests/hc_projection_prefetch_tests.cpp)
     target_link_libraries(strix-hc-projection-prefetch-tests PRIVATE strix_core)
     strix_target_warnings(strix-hc-projection-prefetch-tests)
@@ -3701,10 +3701,10 @@ if(BUILD_TESTING)
     target_link_libraries(strix-model-dims-traits-host-tests PRIVATE strix_core)
     strix_target_warnings(strix-model-dims-traits-host-tests)
     add_test(NAME strix-model-dims-traits-host-tests COMMAND strix-model-dims-traits-host-tests)
-    add_executable(strix-q8-projection-options-tests tests/q8_projection_options_tests.cpp)
-    target_link_libraries(strix-q8-projection-options-tests PRIVATE strix_core)
-    strix_target_warnings(strix-q8-projection-options-tests)
-    add_test(NAME strix-q8-projection-options-tests COMMAND strix-q8-projection-options-tests)
+    add_executable(strix-q8-weight-projection-options-tests tests/q8_weight_projection_options_tests.cpp)
+    target_link_libraries(strix-q8-weight-projection-options-tests PRIVATE strix_core)
+    strix_target_warnings(strix-q8-weight-projection-options-tests)
+    add_test(NAME strix-q8-weight-projection-options-tests COMMAND strix-q8-weight-projection-options-tests)
     add_executable(strix-gdn-lm-wave8-diagnostic-contract-tests tests/gdn_lm_wave8_diagnostic_contract_tests.cpp)
     target_link_libraries(strix-gdn-lm-wave8-diagnostic-contract-tests PRIVATE strix_core)
     strix_target_warnings(strix-gdn-lm-wave8-diagnostic-contract-tests)
@@ -4261,10 +4261,10 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-sparse-lookup-executor-tests)
     add_test(NAME strix-sparse-lookup-executor-tests COMMAND strix-sparse-lookup-executor-tests)
 
-    add_executable(strix-ple-lookup-tests tests/ple_lookup_tests.cpp)
-    target_link_libraries(strix-ple-lookup-tests PRIVATE strix_core)
-    strix_target_warnings(strix-ple-lookup-tests)
-    add_test(NAME strix-ple-lookup-tests COMMAND strix-ple-lookup-tests)
+    add_executable(strix-ple-embedding-lookup-tests tests/ple_embedding_lookup_tests.cpp)
+    target_link_libraries(strix-ple-embedding-lookup-tests PRIVATE strix_core)
+    strix_target_warnings(strix-ple-embedding-lookup-tests)
+    add_test(NAME strix-ple-embedding-lookup-tests COMMAND strix-ple-embedding-lookup-tests)
 
     add_executable(strix-ple-direct-tests tests/ple_direct_tests.cpp)
     target_link_libraries(strix-ple-direct-tests PRIVATE strix_core)
@@ -4745,10 +4745,10 @@ if(BUILD_TESTING)
     strix_target_warnings(strix-qsa-committed-pool-tests)
     add_test(NAME strix-qsa-committed-pool-tests COMMAND strix-qsa-committed-pool-tests)
 
-    add_executable(strix-qsa-selection-plan-tests tests/qsa_selection_plan_tests.cpp)
-    target_link_libraries(strix-qsa-selection-plan-tests PRIVATE strix_core)
-    strix_target_warnings(strix-qsa-selection-plan-tests)
-    add_test(NAME strix-qsa-selection-plan-tests COMMAND strix-qsa-selection-plan-tests)
+    add_executable(strix-sparse-key-selection-plan-tests tests/sparse_key_selection_plan_tests.cpp)
+    target_link_libraries(strix-sparse-key-selection-plan-tests PRIVATE strix_core)
+    strix_target_warnings(strix-sparse-key-selection-plan-tests)
+    add_test(NAME strix-sparse-key-selection-plan-tests COMMAND strix-sparse-key-selection-plan-tests)
 
     add_executable(strix-compiled-mtp-draft-plan-tests tests/compiled_mtp_draft_plan_tests.cpp)
     target_link_libraries(strix-compiled-mtp-draft-plan-tests PRIVATE strix_core)
@@ -5218,15 +5218,15 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         strix_target_warnings(strix-hip-recur-gated-delta-rows-tests)
         add_test(NAME strix-hip-recur-gated-delta-rows-tests COMMAND strix-hip-recur-gated-delta-rows-tests)
         # F9 recur window form: consecutive deferred windows (alternating saved slots, cohort segments) against the serial form; GPU run lanes only.
-        add_executable(strix-hip-recur-gdn-window-tests tests/recur_gdn_window_hip_tests.hip)
-        set_target_properties(strix-hip-recur-gdn-window-tests PROPERTIES
+        add_executable(strix-hip-recur-gdn-row-span-tests tests/recur_gdn_row_span_hip_tests.hip)
+        set_target_properties(strix-hip-recur-gdn-row-span-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_include_directories(strix-hip-recur-gdn-window-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
-        target_compile_options(strix-hip-recur-gdn-window-tests PRIVATE
+        target_include_directories(strix-hip-recur-gdn-row-span-tests PRIVATE include src "${STRIX_HIP_INCLUDE_DIR}")
+        target_compile_options(strix-hip-recur-gdn-row-span-tests PRIVATE
             -O3 ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
-        target_link_libraries(strix-hip-recur-gdn-window-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
-        strix_target_warnings(strix-hip-recur-gdn-window-tests)
-        add_test(NAME strix-hip-recur-gdn-window-tests COMMAND strix-hip-recur-gdn-window-tests)
+        target_link_libraries(strix-hip-recur-gdn-row-span-tests PRIVATE "${STRIX_HIP_RUNTIME_LIBRARY}")
+        strix_target_warnings(strix-hip-recur-gdn-row-span-tests)
+        add_test(NAME strix-hip-recur-gdn-row-span-tests COMMAND strix-hip-recur-gdn-row-span-tests)
         # Shared Radix3 select device entry point (src/attn_core/select_radix3.hpp) vs the host rule, eager + graph forms,
         # blocks <= k and k == 0 boundaries with guarded outputs. Needs a gfx1151 device (exit 77 = no device).
         add_executable(strix-hip-select-radix3-tests tests/hip_select_radix3_tests.hip)
@@ -5850,7 +5850,7 @@ int main() { return 0; }"
         src/hip_qwen_rotary_table.hip
         src/hip_rotary_rows.hip
         src/hip_indexed_attention_launcher.hip
-        tools/bench/hip/hip_qsa_selection_diagnostic.hip
+        tools/bench/hip/hip_sparse_key_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp
         src/hip_direct_gpu_pool_allocator.cpp
@@ -5931,7 +5931,7 @@ int main() { return 0; }"
     target_link_libraries(strix_hip_runtime PUBLIC strix_q4k_a8_hip_probe)
     target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1
         STRIX_Q4K_A8_RUNTIME_DEFAULT=$<BOOL:${STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME}>)
-    set_source_files_properties(tools/bench/hip/hip_qsa_selection_diagnostic.hip
+    set_source_files_properties(tools/bench/hip/hip_sparse_key_selection_diagnostic.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math")
     set_source_files_properties(src/core/lowprec_hip/dense_trellis.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
@@ -5997,13 +5997,13 @@ int main() { return 0; }"
         set_target_properties(strix_mtp_projection_component_fixtures PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         strix_target_warnings(strix_mtp_projection_component_fixtures)
-        add_library(strix_qsa_selection_diagnostic INTERFACE)
-        target_link_libraries(strix_qsa_selection_diagnostic INTERFACE strix_hip_runtime)
-        add_executable(strix-hip-qsa-selection-diagnostic-tests tests/hip_qsa_selection_diagnostic_tests.hip)
-        target_link_libraries(strix-hip-qsa-selection-diagnostic-tests PRIVATE strix_qsa_selection_diagnostic)
-        set_target_properties(strix-hip-qsa-selection-diagnostic-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        strix_target_warnings(strix-hip-qsa-selection-diagnostic-tests)
-        add_test(NAME strix-hip-qsa-selection-diagnostic-tests COMMAND strix-hip-qsa-selection-diagnostic-tests)
+        add_library(strix_sparse_key_selection_diagnostic INTERFACE)
+        target_link_libraries(strix_sparse_key_selection_diagnostic INTERFACE strix_hip_runtime)
+        add_executable(strix-hip-sparse-key-selection-diagnostic-tests tests/hip_sparse_key_selection_diagnostic_tests.hip)
+        target_link_libraries(strix-hip-sparse-key-selection-diagnostic-tests PRIVATE strix_sparse_key_selection_diagnostic)
+        set_target_properties(strix-hip-sparse-key-selection-diagnostic-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        strix_target_warnings(strix-hip-sparse-key-selection-diagnostic-tests)
+        add_test(NAME strix-hip-sparse-key-selection-diagnostic-tests COMMAND strix-hip-sparse-key-selection-diagnostic-tests)
     endif()
     set_source_files_properties(src/hip_integer_projection.hip src/hip_integer_projection_runtime.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-ffp-contract=off")
@@ -6306,13 +6306,13 @@ int main() { return 0; }"
         add_test(NAME strix-hip-prepared-bf16-lanes-tests COMMAND strix-hip-prepared-bf16-lanes-tests)
         set_tests_properties(strix-hip-prepared-bf16-lanes-tests PROPERTIES SKIP_RETURN_CODE 77)
         # TURBO prefill attention port vs the incumbent prefill flash (bounded difference, same KV, failure 0).
-        add_executable(strix-hip-turbo-prefill-rel-attn-tests tests/hip_turbo_prefill_rel_attn_tests.hip)
-        set_target_properties(strix-hip-turbo-prefill-rel-attn-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_include_directories(strix-hip-turbo-prefill-rel-attn-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
-        target_compile_options(strix-hip-turbo-prefill-rel-attn-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
-        strix_target_warnings(strix-hip-turbo-prefill-rel-attn-tests)
-        add_test(NAME strix-hip-turbo-prefill-rel-attn-tests COMMAND strix-hip-turbo-prefill-rel-attn-tests)
-        set_tests_properties(strix-hip-turbo-prefill-rel-attn-tests PROPERTIES SKIP_RETURN_CODE 77)
+        add_executable(strix-hip-bf16-relative-bias-prefill-tests tests/hip_bf16_relative_bias_prefill_tests.hip)
+        set_target_properties(strix-hip-bf16-relative-bias-prefill-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-bf16-relative-bias-prefill-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+        target_compile_options(strix-hip-bf16-relative-bias-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
+        strix_target_warnings(strix-hip-bf16-relative-bias-prefill-tests)
+        add_test(NAME strix-hip-bf16-relative-bias-prefill-tests COMMAND strix-hip-bf16-relative-bias-prefill-tests)
+        set_tests_properties(strix-hip-bf16-relative-bias-prefill-tests PROPERTIES SKIP_RETURN_CODE 77)
         add_executable(strix-hip-serial-graph-tests tests/hip_serial_graph_tests.hip)
         set_target_properties(strix-hip-serial-graph-tests PROPERTIES
             HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
@@ -7116,11 +7116,11 @@ int main() { return 0; }"
         strix_target_warnings(strix-hip-shared-expert-prefetch-tests)
         add_test(NAME strix-hip-shared-expert-prefetch-tests COMMAND strix-hip-shared-expert-prefetch-tests)
 
-        add_executable(strix-hip-q8-projection-organization-tests tests/hip_q8_projection_organization_tests.hip)
-        set_target_properties(strix-hip-q8-projection-organization-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-        target_link_libraries(strix-hip-q8-projection-organization-tests PRIVATE strix_hip_runtime)
-        strix_target_warnings(strix-hip-q8-projection-organization-tests)
-        add_test(NAME strix-hip-q8-projection-organization-tests COMMAND strix-hip-q8-projection-organization-tests)
+        add_executable(strix-hip-q8-weight-projection-organization-tests tests/hip_q8_weight_projection_organization_tests.hip)
+        set_target_properties(strix-hip-q8-weight-projection-organization-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_link_libraries(strix-hip-q8-weight-projection-organization-tests PRIVATE strix_hip_runtime)
+        strix_target_warnings(strix-hip-q8-weight-projection-organization-tests)
+        add_test(NAME strix-hip-q8-weight-projection-organization-tests COMMAND strix-hip-q8-weight-projection-organization-tests)
         foreach(wave8_width IN ITEMS 128 288 480 640 2560)
             add_test(NAME strix-hip-gdn-wave8-q8-${wave8_width}-tests
                 COMMAND strix-hip-gdn-launcher-tests ${wave8_width} wave8)
@@ -7658,8 +7658,8 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-hc-projection-schedule-tests COMMAND strix-hc-projection-schedule-tests)
     set_tests_properties(strix-hc-projection-schedule-tests PROPERTIES LABELS cpu)
-    # Serial-lane route projection plan + both CUDA forms (src/cuda/core/route_project_serial.cuh) replayed on the host
-    # vs RouteLaneDot<RouteAccFma, 1> (include/strix/moe/route_project.hpp).
+    # Serial-lane route projection plan + both CUDA forms (src/cuda/core/router_logit_projection_serial.cuh) replayed on the host
+    # vs RouteLaneDot<RouteAccFma, 1> (include/strix/moe/router_logit_projection.hpp).
     add_executable(strix-route-serial-plan-tests tests/route_serial_plan_tests.cpp)
     target_include_directories(strix-route-serial-plan-tests PRIVATE include src)
     target_compile_features(strix-route-serial-plan-tests PRIVATE cxx_std_20)
@@ -9989,7 +9989,7 @@ if(BUILD_TESTING)
         target_compile_options(strix-route-policy-tests PRIVATE -ffp-contract=off)
     endif()
     add_test(NAME strix-route-policy-tests COMMAND strix-route-policy-tests)
-    # Shared route projection (include/strix/moe/route_project.hpp): unfused lane chain + per-row bias class against the
+    # Shared route projection (include/strix/moe/router_logit_projection.hpp): unfused lane chain + per-row bias class against the
     # DS41 host router and the scalar form of its HIP score kernels.
     add_executable(strix-route-lane-dot-test tests/moe_core/route_lane_dot_test.cpp)
     target_link_libraries(strix-route-lane-dot-test PRIVATE strix_ds41_formats)

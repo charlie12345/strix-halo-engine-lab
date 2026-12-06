@@ -135,7 +135,7 @@ void check_rows(std::mt19937& rng) {
             throw std::runtime_error("SP4 rows " + std::to_string(rows) + " differ from the full-tile reference");
         if (rows > 16U) {
             namespace tile_gemm = core::f16_tile_gemm;
-            tile_gemm::Q8ProjectionGroup<1U> group{};
+            tile_gemm::Q8WeightProjectionGroup<1U> group{};
             group.append({w.data, n, dy.data});
             const tile_gemm::small_m::OuterScales<1U> outer{{std::ldexp(1.0F, m.header.base)}};
             hip_check(tile_gemm::small_m::gemm_sp4(dx.data, rows, k, group, outer, nullptr, true), "SP4 M32");
@@ -234,7 +234,7 @@ void check_wide_head(std::mt19937& rng) {
     std::cout << "SP4 pitched softcap + rescore M1..64: byte identity PASS\n";
 }
 
-// Attention projections of one input as one grouped launch (core::enqueue_resident_q8_projections): q / k / v of
+// Attention projections of one input as one grouped launch (core::enqueue_resident_q8_weight_projections): q / k / v of
 // Inkling 2 Mini's widths (3072 / 1024 / 1024 outputs, K 2304), each with its own tensor base. Every row of every
 // projection equals the standalone SP4 entry bitwise, at the decode widths and past the 16-row block.
 void check_grouped(std::mt19937& rng) {
@@ -290,12 +290,12 @@ void check_grouped(std::mt19937& rng) {
             },
             [&](auto run) {
                 if (run.size() != outputs.size()) return hipErrorInvalidValue;
-                return core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, run, nullptr,
+                return core::enqueue_resident_q8_weight_projections<capacity>(dx.data, k, rows, run, nullptr,
                     core::LowBitArithmetic::f16_group_scale, false, split);
             },
             [](auto run) { return run.size() == 1U; },
             [&](auto run) {
-                return core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, run,
+                return core::resident_q8_weight_projections_admitted<capacity>(dx.data, k, rows, run,
                     core::LowBitArithmetic::f16_group_scale, split);
             }, true), "sp4 grouped across BF16");
         for (std::size_t p = 0; p < outputs.size(); ++p)
@@ -315,7 +315,7 @@ void check_grouped(std::mt19937& rng) {
         }
         // The fp32 sweep and the folded form have no SP4 route: the list is refused before anything is enqueued.
         for (const auto refused : {core::LowBitArithmetic::fp32_sweep, core::LowBitArithmetic::f16_folded_scale})
-            if (core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, list, refused))
+            if (core::resident_q8_weight_projections_admitted<capacity>(dx.data, k, rows, list, refused))
                 throw std::runtime_error("SP4 grouped list admitted without the group-scale form");
     }
     if (grouped_digest != single_digest) throw std::runtime_error("SP4 grouped digest differs from standalone");
@@ -369,7 +369,7 @@ void check_grouped(std::mt19937& rng) {
         Buffer<float> partials(partial_floats);
         const std::span<float> workspace(partials.data, partial_floats);
         for (const unsigned rows : {1U, 16U}) {
-            core::f16_tile_gemm::Q8ProjectionGroup<capacity> group{};
+            core::f16_tile_gemm::Q8WeightProjectionGroup<capacity> group{};
             small::OuterScales<capacity> outer{};
             small::MemberInputs<capacity> member_inputs{};
             for (std::size_t p = 0; p < outputs.size(); ++p) {
@@ -382,7 +382,7 @@ void check_grouped(std::mt19937& rng) {
                                        : small::gemm_sp4_split<4U>(nullptr, rows, k, group, outer, workspace, nullptr, member_inputs),
                           "sp4 member-input split");
                 for (std::size_t p = 0; p < outputs.size(); ++p) {
-                    core::f16_tile_gemm::Q8ProjectionGroup<capacity> one{};
+                    core::f16_tile_gemm::Q8WeightProjectionGroup<capacity> one{};
                     small::OuterScales<capacity> one_outer{{std::ldexp(1.0F, m[p].header.base)}};
                     one.append({w[p]->data, static_cast<unsigned>(outputs[p]), single[p]->data});
                     hip_check(slices == 2U ? small::gemm_sp4_split<2U>(inputs[p]->data, rows, k, one, one_outer, workspace, nullptr)
@@ -409,7 +409,7 @@ void check_grouped(std::mt19937& rng) {
         panels += core::sp4_projection_panels(tails[p]);
     }
     const auto arithmetic = core::LowBitArithmetic::f16_group_scale;
-    hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, 1U, projections, nullptr, arithmetic),
+    hip_check(core::enqueue_resident_q8_weight_projections<capacity>(dx.data, k, 1U, projections, nullptr, arithmetic),
               "SP4 singleton grouped tails");
     for (std::size_t p = 0U; p < tails.size(); ++p) {
         // A full tile always uses the four-wave schedule.
@@ -425,10 +425,10 @@ void check_grouped(std::mt19937& rng) {
 
     const auto count = core::sp4_split_k_partial_floats(rows, panels, 4U);
     Buffer<float> partials(count);
-    if (core::resident_q8_projections_admitted<capacity>(dx.data, k, rows, projections, arithmetic,
+    if (core::resident_q8_weight_projections_admitted<capacity>(dx.data, k, rows, projections, arithmetic,
                                                         {40U, {partials.data, count - 1U}}))
         throw std::runtime_error("SP4 split admitted undersized workspace");
-    hip_check(core::enqueue_resident_q8_projections<capacity>(dx.data, k, rows, projections, nullptr,
+    hip_check(core::enqueue_resident_q8_weight_projections<capacity>(dx.data, k, rows, projections, nullptr,
                 arithmetic, false, {40U, {partials.data, count}}), "SP4 split grouped tails");
     hip_check(hipDeviceSynchronize(), "SP4 split grouped sync");
     for (std::size_t p = 0U; p < tails.size(); ++p) {
@@ -620,7 +620,7 @@ void bench_projections(std::mt19937& rng, ProjectionBench mode) {
             hip_check(hipMemcpy(weights.data + image * bytes.size(), bytes.data(), bytes.size(), hipMemcpyHostToDevice),
                       "upload SP4 weight image");
         input.upload(x);
-        tile::Q8ProjectionGroup<capacity> group{};
+        tile::Q8WeightProjectionGroup<capacity> group{};
         group.append({weights.data, n, output.data});
         small::OuterScales<capacity> outer{};
         outer.value[0] = std::ldexp(1.0F, base);

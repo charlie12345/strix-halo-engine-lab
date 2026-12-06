@@ -56,20 +56,20 @@ struct Buffer {
     void poison(hipStream_t stream) const { check(hipMemsetAsync(reinterpret_cast<void*>(address), 0xa5, bytes, stream), "poison"); }
 };
 
-enum class Site { gdn_input, gdn_output, qsa_input, qsa_output, shared_gate_up, shared_down };
+enum class Site { gdn_input, gdn_output, qsa_input, qsa_output, shared_expert_gate_and_up, shared_down };
 constexpr std::array<Site, 6> sites{Site::gdn_input, Site::gdn_output, Site::qsa_input, Site::qsa_output,
-    Site::shared_gate_up, Site::shared_down};
+    Site::shared_expert_gate_and_up, Site::shared_down};
 const char* name(Site s) {
     switch (s) {
     case Site::gdn_input: return "GDN qkv+z (BF16->FP32)";
     case Site::gdn_output: return "GDN out (FP32->BF16)";
     case Site::qsa_input: return "QSA q (BF16->FP32)";
     case Site::qsa_output: return "QSA out (FP32->BF16)";
-    case Site::shared_gate_up: return "shared gate+up (BF16->FP32)";
+    case Site::shared_expert_gate_and_up: return "shared gate+up (BF16->FP32)";
     default: return "shared down (FP32->BF16, gated)";
     }
 }
-bool bf16_input(Site s) { return s == Site::gdn_input || s == Site::qsa_input || s == Site::shared_gate_up; }
+bool bf16_input(Site s) { return s == Site::gdn_input || s == Site::qsa_input || s == Site::shared_expert_gate_and_up; }
 // Model shapes (width, outputs); gate+up and qkv+z are each one launch of both matrices.
 std::pair<std::uint32_t, std::uint32_t> model_shape(Site s) {
     switch (s) {
@@ -77,7 +77,7 @@ std::pair<std::uint32_t, std::uint32_t> model_shape(Site s) {
     case Site::gdn_output: return {6144U, 2560U};
     case Site::qsa_input: return {2560U, 13952U};
     case Site::qsa_output: return {6144U, 2560U};
-    case Site::shared_gate_up: return {2560U, 1280U};
+    case Site::shared_expert_gate_and_up: return {2560U, 1280U};
     default: return {640U, 2560U};
     }
 }
@@ -163,12 +163,12 @@ struct Fixture {
                 mode == Mode::rows ? HipQsaRowsProbeMode::rows : mode == Mode::rows_a8 ? HipQsaRowsProbeMode::rows_a8 : HipQsaRowsProbeMode::row_loop,
                 x, {weights.address, weights.bytes}, y, width, outputs, stream);
         } else {
-            std::vector<HipSharedQ8ProjectionView> x, y, g;
+            std::vector<HipSharedQ8WeightProjectionView> x, y, g;
             for (unsigned r = 0; r < count; ++r) {
                 x.push_back({input[r]->address, input[r]->bytes}); y.push_back({output[r]->address, output[r]->bytes});
                 if (site == Site::shared_down) g.push_back({gate[r]->address, gate[r]->bytes});
             }
-            launch_hip_shared_rows_projection_probe(site == Site::shared_down ? HipSharedQ8ProjectionRole::down : HipSharedQ8ProjectionRole::gate_up,
+            launch_hip_shared_rows_projection_probe(site == Site::shared_down ? HipSharedQ8WeightProjectionRole::down : HipSharedQ8WeightProjectionRole::gate_up,
                 mode == Mode::rows ? HipSharedRowsProbeMode::rows : mode == Mode::rows_a8 ? HipSharedRowsProbeMode::rows_a8 :
                 mode == Mode::shared_a8_reference ? HipSharedRowsProbeMode::rows_a8_reference :
                 mode == Mode::shared_a8_narrow ? HipSharedRowsProbeMode::rows_a8_narrow : HipSharedRowsProbeMode::row_loop,

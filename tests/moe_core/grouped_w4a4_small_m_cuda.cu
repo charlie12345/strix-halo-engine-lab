@@ -1,6 +1,6 @@
 // Device fixture of the small-M grouped W4A4 expert tile (moeport B, wave4/merge/moeport-SPEC.md; sm_120a only).
 // Rows 1, 2, 4, 8, 16, 64, 512 tokens x TopK 8 over 16 experts, K 1152 and 2304, 256 outputs. Per row count: an expert-sorted
-// plan in the moe_align form (moe_core::expert_tile_plan::build_host, the shared host plan), the
+// plan in the expert_tile_assignment form (moe_core::expert_tile_plan::build_host, the shared host plan), the
 // token image quantised once, plan_descriptor + launch_small_m with the policy select_small_m_tile picks, FP32 and BF16
 // stores. Checks:
 // 1. bitwise against a host W4A4 reference with FP32 accumulation in m16n8k64 k order (each 64-input block's exact product

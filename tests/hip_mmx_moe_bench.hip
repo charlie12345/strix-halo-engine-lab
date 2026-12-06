@@ -187,7 +187,7 @@ public:
         p.suh = {h.suh.data(), h.suh.size() * 2};
         p.svh = {h.svh.data(), h.svh.size() * 2};
         strix_weights w = nullptr;
-        lib_ok(strix_weights_prepare_parts(ctx_, &p, &st_, &w), "prepare");
+        lib_ok(strix_stage_resident_weights_parts(ctx_, &p, &st_, &w), "prepare");
         owned_.push_back(w);
         return w;
     }
@@ -1848,7 +1848,7 @@ struct Bench {
         q.ws_bytes = opt::prefill_moe_workspace_bytes(view_prefill(q));
         hip_ok(hipMalloc(&q.ws, q.ws_bytes), "prefill ws");
     }
-    Prefill make_prefill_routes(unsigned T) {
+    Prefill make_prefill_expert_assignments(unsigned T) {
         Prefill q = make_prefill(T);
         if (o.routes.empty()) return q;
         if (route_file.empty()) {
@@ -2453,7 +2453,7 @@ struct Bench {
         for (unsigned T : ts) {
             const std::string cell = std::string(prefix) + " T" + std::to_string(T);
             if (!wanted(cell)) continue;
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             hipEvent_t e0, e1;
             hip_ok(hipEventCreate(&e0), "abba event");
             hip_ok(hipEventCreate(&e1), "abba event");
@@ -2530,7 +2530,7 @@ struct Bench {
             }
         };
         for (unsigned T : {1U, 17U, 100U, 1024U, 4096U}) {
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             run(q, "T" + std::to_string(T));
             free_prefill(q);
         }
@@ -2542,7 +2542,7 @@ struct Bench {
         for (unsigned T : {1024U, 4096U}) {
             const std::string cell = "pfg T" + std::to_string(T);
             if (!wanted(cell)) continue;
-            Prefill q = make_prefill_routes(T);
+            Prefill q = make_prefill_expert_assignments(T);
             const int saved = o.iters;
             o.iters = std::max(2, o.iters / 8);
             // Whole calls, A = per-pair gather, B = token-major gather (production v4 otherwise).
@@ -2604,7 +2604,7 @@ struct Bench {
                            mk(IR, H, bits, 9002 + bits * 3)});
         const auto saved_shared = L.shared;
         if (core8) {
-            Prefill real = make_prefill_routes(4096);
+            Prefill real = make_prefill_expert_assignments(4096);
             struct Free { Bench& b; Prefill& q; ~Free() { b.free_prefill(q); } } release{*this, real};
             const std::string name = o.routes.empty() ? "loaded weights/router routes T4096" : "loaded weights/file routes T4096";
             check_prefill_core8(real, name);
@@ -2654,7 +2654,7 @@ struct Bench {
     void bench_prefill_gufuse() {
         const std::string cell = "pfgufuse paired GEMM";
         if (!wanted(cell)) return;
-        Prefill q = make_prefill_routes(4096);
+        Prefill q = make_prefill_expert_assignments(4096);
         struct Restore {
             Bench& bench;
             Prefill& prefill;

@@ -12,7 +12,7 @@ a = p.parse_args()
 sass = (sys.stdin.read() if str(a.sass) == '-' else a.sass.read_text())
 if 'sm_120' not in sass:
     raise SystemExit('missing sm_120 code')
-SITES = ('hc_pre_kernel', 'hc_expand_kernel', 'hc_final_kernel', 'route_serial_staged',
+SITES = ('hc_pre_kernel', 'hc_residual_expand_kernel', 'hc_final_kernel', 'route_serial_staged',
          'route_serial_tiled', 'router_select', 'embed', 'norm')
 records = {}
 for section in re.split(r'Function\s*:\s*', sass)[1:]:
@@ -29,7 +29,7 @@ for section in re.split(r'Function\s*:\s*', sass)[1:]:
             raise SystemExit('HC/nonlinear/router site unexpectedly uses MMA: '+site)
         if site in ('route_serial_staged', 'route_serial_tiled', 'hc_pre_kernel', 'norm') and not counts['FFMA']:
             raise SystemExit('missing FP32 chain/tree: '+site)
-        if site in ('hc_expand_kernel', 'hc_final_kernel') and counts['FFMA']:
+        if site in ('hc_residual_expand_kernel', 'hc_final_kernel') and counts['FFMA']:
             raise SystemExit('HC residual order contracted: '+site)
         records[site] = dict(symbol=name, counts=counts)
 if set(records) != set(SITES):

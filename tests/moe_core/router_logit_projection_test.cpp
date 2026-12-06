@@ -37,7 +37,7 @@ void test_dot() {
 
 void test_scores() {
     const auto project = [](float value, float bias) {
-        return strix::moe::route_project_sigmoid_ref<Dot, Math>(std::array{value}, std::array{1.0F}, bias);
+        return strix::moe::router_logit_projection_sigmoid_ref<Dot, Math>(std::array{value}, std::array{1.0F}, bias);
     };
     const auto zero = project(0.0F, -0.75F);
     check_bits(zero.unbiased, 0.5F, "unbiased score at zero");

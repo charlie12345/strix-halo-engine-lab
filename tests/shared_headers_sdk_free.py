@@ -66,7 +66,7 @@ NATIVE_HEADERS = {
     "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prefill panels (kernel body included by HIP TUs).
     "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body.
     "src/core/hc_prompt_wmma.hpp",  # HIP launch of the HC prompt WMMA coefficient narrowing.
-    "src/attn_core/turbo_prefill_rel_attn.hpp",  # HIP body of the TURBO prefill attention.
+    "src/attn_core/bf16_relative_bias_prefill.hpp",  # HIP body of the TURBO prefill attention.
     "src/attn_core/split_kv_window_decode.hpp",  # HIP body of the TURBO split-KV window drafter attention.
     "src/attn_core/compressor_pool.hpp",
     "src/attn_core/dense_decode.hpp",
@@ -173,7 +173,7 @@ NATIVE_HEADERS = {
     "src/moe_core/expert_activation.hpp",
     "src/moe_core/expert_rows_plan.hpp",
     "src/moe_core/grouped_a8_f16.hpp",
-    "src/moe_core/microscaled_grouped_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
+    "src/moe_core/microscaled_expert_batch_decode.hpp",  # HIP/CUDA bodies and launches of the grouped decode.
     "src/moe_core/grouped_dispatch.hpp",
     "src/moe_core/grouped_integer_decode.hpp",
     "src/moe_core/grouped_integer_projection.hpp",  # HIP/CUDA launch of the grouped integer expert projections.
@@ -187,7 +187,7 @@ NATIVE_HEADERS = {
     "src/moe_core/route.hpp",
     "src/moe_core/route_prune.hpp",
     "src/moe_core/route_tap_hip.hpp",
-    "src/moe_core/route_project_kernel.hpp",  # HIP-only route projection body; the neutral route_project.hpp remains SDK-free.
+    "src/moe_core/router_logit_projection_kernel.hpp",  # HIP-only route projection body; the neutral router_logit_projection.hpp remains SDK-free.
     "src/moe_core/route_wave_kernel.hpp",
     "src/moe_core/route_wave_split.hpp",
     "src/moe_core/split_trellis_kernels.hpp",  # HIP split-K expert bodies shared from the DeepSeek K2 adapter.
@@ -220,6 +220,12 @@ NATIVE_HEADERS = {
     "src/core/wmma_tiled_panel_hip.hpp",
     "src/moe_core/slot_owner_join.hpp",  # HIP slot owner join of the split-weight pair pass.
     "src/xport/tp_rows_join_hip.hpp",
+    "include/strix/device/hip_completion_wait.hpp",  # HIP event/stream completion wait (cx-gpupoll).
+    "include/strix/spec/mtp/hip_mtp_target_window.hpp",  # HIP resident draft handoff event (cx-sw01).
+    "src/attn_core/select_mark_radix_hip.hpp",  # HIP radix selection body shared by the MSA kernels.
+    "src/moe_core/hip_h32.hpp",  # HIP H32 IQ4_NL expert lane exchange (cx-loom-h32).
+    "src/core/hc_prompt_wmma.hpp",  # HIP launch of the ragged FP32 HC dense WMMA projections (cx-pf-mmglm).
+    "src/core/packed_f16_prefill.hpp",  # HIP launch of the packed FP16 prompt weight staging (cx-pf-ink).
 }
 COMMENT_OR_LITERAL = re.compile(
     r"""(?P<comment>//[^\r\n]*|/\*[\s\S]*?\*/)|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"""

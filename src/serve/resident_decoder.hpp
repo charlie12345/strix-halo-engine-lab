@@ -26,7 +26,7 @@
 #include "core/resident_greedy.hpp"
 #include "core/cohort_greedy_prefix.hpp"
 #include "moe_core/grouped_w4a4.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/weight/levers.hpp"
 #include "serve/speculative_round.hpp"
@@ -1818,8 +1818,8 @@ public:
         return live_cohort_tiles_.verify_rows(live, chained ? std::min(offered, max_mixed_rows()) : offered, chained);
     }
 
-    void set_wide_grouped_decode(lowprec::GroupedDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
-        backend_.set_wide_grouped_decode(caps, kv_reserve_bytes, resident_device_budget_);
+    void set_wide_expert_batch_decode(lowprec::ExpertBatchDecodeCapability caps, std::uint64_t kv_reserve_bytes = 0U) {
+        backend_.set_wide_expert_batch_decode(caps, kv_reserve_bytes, resident_device_budget_);
     }
     [[nodiscard]] auto hip_moe_receipt() const { return backend_.hip_moe_receipt(); }
     // Profile tier of the shared expert GEMM table (TURBO column of the block-scaled decode image); set before the image.

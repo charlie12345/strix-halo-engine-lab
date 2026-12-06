@@ -77,7 +77,7 @@ STRIX_SCALAR_FLOAT_HD float e2m1(std::uint8_t c) {
     return u2f(f2u(e == 0U ? sub : normal) | (static_cast<std::uint32_t>(c & 8U) << 28U));
 }
 // 2 x E2M1 as an integer in [-12, 12] (the MXFP4 / index-key integer form).
-STRIX_SCALAR_FLOAT_HD int e2m1_doubled(std::uint8_t c) {
+STRIX_SCALAR_FLOAT_HD int fp4_e2m1_times_two(std::uint8_t c) {
     const unsigned m = c & 7U;
     const int v = m < 5U ? static_cast<int>(m) : m == 5U ? 6 : m == 6U ? 8 : 12;
     return (c & 8U) != 0U ? -v : v;

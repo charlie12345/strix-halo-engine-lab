@@ -115,7 +115,6 @@ STRIX_NVFP4_KV_INLINE float error(Pair x, std::uint8_t packed, float scale) {
 // scales are s6 = e4m3(min(amax * (1/6), 448)) and s4 = e4m3(min(amax * 0.25, 448)) (the four-over-six choice); the codes
 // are e2m1_rn_satfinite(x * (1 / s)) (0 when s == 0), one reciprocal per candidate instead of 16 divides. s4 is kept only
 // when its sum of absolute reconstruction errors is strictly smaller; the sums fold pairwise (i, i + 8), (i, i + 4), ... .
-// The same structure is used by vLLM's NVFP4 KV writer (Apache-2.0); this is an independent implementation.
 inline constexpr const char* kRecipIdentity = "kv-nvfp4-g16-paged16-mae-v2";
 
 STRIX_NVFP4_KV_INLINE float recip_error(const float* x, const std::uint8_t* codes, float scale) {

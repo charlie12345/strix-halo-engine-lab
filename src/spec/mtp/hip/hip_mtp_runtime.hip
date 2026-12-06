@@ -285,7 +285,7 @@ struct HipMtpRuntime::Impl {
         switch(call.step) {
         case MtpDraftPlanStep::input_fusion:launch_hip_mtp_embedding(c,current.seed_token_id,stream);launch_hip_mtp_input_fusion(fusion(),stream);break;
         case MtpDraftPlanStep::attention_hyper_mix:launch_hip_mtp_hyper_mix(c,MtpHyperRole::attention,stream);break;
-        case MtpDraftPlanStep::qsa_indexer:launch_hip_mtp_indexer(c,stream);break;
+        case MtpDraftPlanStep::sparse_index_projection:launch_hip_mtp_indexer(c,stream);break;
         case MtpDraftPlanStep::sparse_attention:launch_hip_mtp_sparse_attention(c,stream);break;
         case MtpDraftPlanStep::attention_combine:launch_hip_mtp_inject(c,MtpInjectRole::attention,stream);break;
         case MtpDraftPlanStep::mlp_hyper_mix:launch_hip_mtp_hyper_mix(c,MtpHyperRole::mlp,stream);break;

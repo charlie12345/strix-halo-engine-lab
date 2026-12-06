@@ -46,11 +46,11 @@ public:
     [[nodiscard]] static bool fits(std::size_t drafts, std::size_t stops) noexcept;
     // Called after the head's greedy reduction has been enqueued. The owner
     // keeps the mapped replies and deferred GDN control alive through collect.
-    void enqueue(const HipGreedyRowsReply*, const GdnWindowControl*, void* stream,
+    void enqueue(const HipGreedyRowsReply*, const GdnRowSpanControl*, void* stream,
         std::uint64_t position, std::uint32_t pending, std::span<const std::uint32_t> drafts,
         std::uint32_t rows, std::uint32_t budget, std::span<const std::uint32_t> stops, std::uint64_t epoch = 0);
     // Resident proposals use the target completion fence unless a continuation epoch is active.
-    void enqueue_resident(const HipGreedyRowsReply*,const GdnWindowControl*,void* stream,
+    void enqueue_resident(const HipGreedyRowsReply*,const GdnRowSpanControl*,void* stream,
         std::uint64_t position,std::uint32_t pending,const std::uint32_t* drafts,std::uint32_t draft_count,
         std::uint32_t rows,std::uint32_t budget,std::span<const std::uint32_t> stops, std::uint64_t epoch = 0);
     [[nodiscard]] const spec::DeviceWindowAcceptPlan& collect();
@@ -62,7 +62,7 @@ public:
     [[nodiscard]] const spec::MtpContinuationPacket& collect_packet();
 
 private:
-    void enqueue_impl(const HipGreedyRowsReply*,const GdnWindowControl*,void*,std::uint64_t,
+    void enqueue_impl(const HipGreedyRowsReply*,const GdnRowSpanControl*,void*,std::uint64_t,
         std::uint32_t,std::span<const std::uint32_t>,const std::uint32_t*,std::uint32_t,
         std::uint32_t,std::uint32_t,std::span<const std::uint32_t>,std::uint64_t epoch);
     struct Impl;

@@ -1,5 +1,5 @@
 #include "strix/moe_q4k_a8_contract.hpp"
-#include "moe_core/grouped_decode_plan.hpp"
+#include "moe_core/expert_batch_decode_plan.hpp"
 #include "strix/exec/cohort_limits.hpp"
 #include "strix/moe/expert_union.hpp"
 #if defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__)
@@ -375,7 +375,7 @@ void validate(const Request& request, const Bindings& b) {
 std::uint64_t compact_union_plan_bytes(unsigned rows, unsigned top_k, unsigned experts) noexcept {
     if (rows == 0U || rows > exec::kCohortTableMaxRows || top_k == 0U || top_k > c1_max_top_k ||
         experts == 0U || experts > max_experts) return 0U;
-    return moe_core::grouped_decode::compact_tile_bytes(rows, top_k, experts);
+    return moe_core::expert_batch_decode::compact_tile_bytes(rows, top_k, experts);
 }
 
 void validate_union(const Request& request, const Bindings& b, DeviceBytes plan, UnionPlanLayout layout) {

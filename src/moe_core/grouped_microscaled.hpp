@@ -13,7 +13,7 @@
 #include "moe_core/grouped_microscaled_rows.hpp"
 #include "core/work_submission.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 
 #include <type_traits>
 #include <utility>

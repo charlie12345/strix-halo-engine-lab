@@ -166,7 +166,7 @@
     ["include/strix/hip_q51_grouped_down_probe.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 3, "c896d37a3cd0347bc55283b0": 1}],
     ["include/strix/hip_qpersist_diagnostic.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 8, "9411803fe8775f2810c47951": 1}],
     ["include/strix/hip_qsa_gqa_reuse_diagnostic.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 2, "9411803fe8775f2810c47951": 1}],
-    ["include/strix/hip_qsa_selection_diagnostic.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 1, "9411803fe8775f2810c47951": 1}],
+    ["include/strix/hip_sparse_key_selection_diagnostic.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 1, "9411803fe8775f2810c47951": 1}],
     ["include/strix/hip_qwen_moe_prepared.hpp", "layering", {"471aa03371cf15720b6647ea": 1}],
     ["include/strix/hip_qwen_rotary_table.hpp", "layering", {"4cc6d945ac461cbe95b003d9": 1}],
     ["include/strix/hip_repacked_hyper_projection_tests.hpp", "layering", {"3dc8c71e9c43179610d1dab1": 1}],

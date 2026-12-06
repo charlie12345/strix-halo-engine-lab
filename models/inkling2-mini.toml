@@ -34,7 +34,7 @@ rank = 64
 softcap = 30.0
 
 [moe]
-grouped_decode_min_slots = 16
+expert_batch_decode_min_slots = 16
 # Physical row heights to evaluate in host route-trace replay.
 expert_tile_capacities = [16, 32, 48]
 mxfp8_first = 20

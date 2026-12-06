@@ -511,7 +511,7 @@ void bf16_reader_binding() {
     runtime.storage=RuntimeTensorStorage::file_mapped;
     runtime.address=reinterpret_cast<std::uintptr_t>(table.data()); runtime.bytes=table.size(); runtime.allocation_generation=23;
     const std::array<std::uint64_t,3> ids{12,13,12}; // straddling, repeated, order-sensitive
-    FileMappedPleLookupBackend reference, target;
+    FileMappedPleEmbeddingLookupBackend reference, target;
     std::vector<std::byte> warm(ids.size()*320U), leased(warm.size());
     reference.finish(reference.start({ids,320,&tensor,&runtime}),warm);
     Fake fake;
@@ -567,7 +567,7 @@ void accounting() {
         refuses([&] { (void)rolling_positions(nullptr,nullptr,text); });
     for (const auto* text : {"256","1024","65536"}) expect(rolling_positions(nullptr,nullptr,text) > 0, "valid H");
     ModelContract model;
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     Config c;
     // Model assets may pad the table beyond the minimum hash vocabulary.
     c.table_rows = 320001536; c.stored_row_bytes = 90;
@@ -682,7 +682,7 @@ struct PreflightMapping {
         return posix_fadvise(file->fd,static_cast<off_t>(offset),static_cast<off_t>(count),POSIX_FADV_DONTNEED);
     }
 };
-void verified_preflight_mapping(const PleHashContract& contract, std::span<const std::uint32_t> prompt) {
+void verified_preflight_mapping(const PleHistoryHashContract& contract, std::span<const std::uint32_t> prompt) {
     auto file = std::make_shared<Table>(28800138240ULL,true);
     auto mapping = std::make_shared<PreflightMapping>(); mapping->file = file;
     Config c;
@@ -826,7 +826,7 @@ void verified_credit() {
     c.drop_page_cache = [&](auto offset, auto bytes) { return posix_fadvise(file.fd,
         static_cast<off_t>(offset),static_cast<off_t>(bytes),POSIX_FADV_DONTNEED); };
     direct_config(c, file);
-    const auto contract = build_ple_hash_contract(ModelContract{});
+    const auto contract = build_ple_history_hash_contract(ModelContract{});
     const std::array<std::uint32_t,4> prompt{1,2,3,4};
     {
         auto overlap=c;
@@ -852,8 +852,8 @@ void verified_credit() {
     std::fflush(stderr);
     const auto saved_stderr = dup(fileno(stderr));
     expect(saved_stderr >= 0 && dup2(fileno(capture), fileno(stderr)) >= 0, "redirect stderr for stats parser");
-    std::array<PleHashResult, 4> hashes;
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1U> context{};
+    std::array<PleHistoryHashResult, 4> hashes;
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> context{};
     std::fill_n(context.begin(), contract.ngram_size - 1U, contract.eos_token_id);
     for (std::size_t i = 0; i < prompt.size(); ++i) {
         hashes[i] = hash_ple_token(contract, prompt[i], std::span<const std::uint32_t>(context.data(), contract.ngram_size - 1U));
@@ -910,7 +910,7 @@ void verified_credit() {
             suffix_turn->phase(false); suffix_turn->finish();
         } else {
             suffix->gather_range(2, 2, copy);
-            suffix->on_gather(2, std::span<const PleHashResult>(hashes).subspan(2), {});
+            suffix->on_gather(2, std::span<const PleHistoryHashResult>(hashes).subspan(2), {});
         }
         suffix->finish();
         expect(!suffix->stats().hash_mismatches && !suffix->stats().rows_outside_prompt,
@@ -1011,7 +1011,7 @@ void verified_credit() {
     std::array<std::uint32_t,2> eos{contract.eos_token_id,contract.eos_token_id};
     auto wrong = hash_ple_token(contract,prompt[0],eos);
     wrong.row_ids[0] ^= 1U;
-    refuses([&] { mismatch.on_gather(0,std::span<const PleHashResult>(&wrong,1),{}); });
+    refuses([&] { mismatch.on_gather(0,std::span<const PleHistoryHashResult>(&wrong,1),{}); });
     auto rejected = c;
     bool dropped = false;
     rejected.open_direct_read_only = {};
@@ -1033,7 +1033,7 @@ std::uint64_t digest(std::span<const std::byte> bytes) {
 void long_file() {
     auto model = ModelContract{};
     model.ngram_vocab_size_base = 4096;
-    const auto contract = build_ple_hash_contract(model);
+    const auto contract = build_ple_history_hash_contract(model);
     Table file(static_cast<std::size_t>(37 + contract.minimum_table_rows*90));
     Config c;
     c.mapping_base = reinterpret_cast<std::uintptr_t>(file.base); c.mapping_bytes = file.bytes;
@@ -1053,11 +1053,11 @@ void long_file() {
         tokens[i] = i % 251U == 0 ? contract.eos_token_id : random % 100000U;
     }
     const auto old = plan_prompt(c,contract,tokens);
-    std::array<std::uint32_t, PleHashContract::maximum_ngram - 1U> context{};
+    std::array<std::uint32_t, PleHistoryHashContract::maximum_ngram - 1U> context{};
     std::fill_n(context.begin(), contract.ngram_size - 1U, contract.eos_token_id);
     for (std::size_t first = 0; first < tokens.size();) {
         const auto n = std::min<std::size_t>((first / 2048U) % 2U ? 2048U : 8192U, tokens.size() - first);
-        std::vector<PleHashResult> hashes(n);
+        std::vector<PleHistoryHashResult> hashes(n);
         hash_ple_tokens(contract, std::span<const std::uint32_t>(tokens).subspan(first, n),
             std::span<const std::uint32_t>(context.data(), contract.ngram_size - 1U), hashes);
         for (std::size_t i = 0; i < n; ++i) {
@@ -1080,7 +1080,7 @@ void long_file() {
     binding.bytes = tensor.byte_size; binding.allocation_generation = 1;
     std::vector<std::uint64_t> reference(tokens.size()*contract.head_count);
     std::vector<std::byte> row_reference(c.table_rows*contract.row_bytes);
-    FileMappedPleLookupBackend backend;
+    FileMappedPleEmbeddingLookupBackend backend;
     std::vector<std::byte> gathered(contract.head_count*contract.row_bytes);
     const auto copy = [&](std::uint64_t p, bool compare) {
         std::vector<std::uint64_t> ids(old.rows.begin()+static_cast<std::ptrdiff_t>(p*contract.head_count),
@@ -1116,7 +1116,7 @@ void long_file() {
             std::vector<std::byte> staging(count * contract.head_count * contract.row_bytes);
             std::vector<std::future<void>> workers;
             for (unsigned worker = 0; worker < 8; ++worker) workers.push_back(std::async(std::launch::async, [&, worker] {
-                FileMappedPleLookupBackend helper;
+                FileMappedPleEmbeddingLookupBackend helper;
                 helper.bind_prompt_source(source.view, source.table, source.offset);
                 for (auto pos = begin + worker; pos < begin + count; pos += 8U) {
                     std::vector<std::uint64_t> ids(old.rows.begin() + static_cast<std::ptrdiff_t>(pos * contract.head_count),
@@ -1134,7 +1134,7 @@ void long_file() {
             }));
             for (auto& worker : workers) worker.get();
         });
-        std::vector<PleHashResult> receipt(n);
+        std::vector<PleHistoryHashResult> receipt(n);
         for (std::uint64_t i = 0; i < n; ++i) {
             receipt[i].row_count = contract.head_count;
             std::copy_n(old.rows.begin()+static_cast<std::ptrdiff_t>((first+i)*contract.head_count),
@@ -1182,7 +1182,7 @@ void long_file() {
             // turn binding; no process-global hook is installed for this test.
             std::vector<std::future<void>> workers;
             for (unsigned worker = 0; worker < 8; ++worker) workers.push_back(std::async(std::launch::async, [&, worker] {
-                FileMappedPleLookupBackend helper;
+                FileMappedPleEmbeddingLookupBackend helper;
                 helper.bind_residency(turn);
                 helper.bind_prompt_source(view,binding.address,c.table_offset);
                 std::vector<std::byte> local_gathered(gathered.size());

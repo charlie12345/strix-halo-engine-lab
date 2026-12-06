@@ -8,7 +8,7 @@
 #include "strix/ds41_fast_profile.hpp"
 #include "strix/ds41_prefill_precision.hpp"
 #include "strix/hip_ds41_prefill.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -282,10 +282,10 @@ __global__ __launch_bounds__(256) void route_count_kernel(const unsigned* ids, u
     const unsigned id = ids[s];
     if (id >= first && id < end) atomicAdd(counts + (id - first), 1U);
 }
-// One block, histogram split (PrefillRoutesBuffers::sparse_max > 0): sparse experts (1..sparse_max entries) first, in
+// One block, histogram split (PrefillExpertAssignmentsBuffers::sparse_max > 0): sparse experts (1..sparse_max entries) first, in
 // ascending expert, with batches of 8 in the sparse arrays; then the dense experts with batches of batch_rows.
 __global__ __launch_bounds__(1024) void route_scan_split_kernel(const unsigned* counts, unsigned experts, unsigned batch_rows,
-                                                                PrefillRoutesBuffers out) {
+                                                                PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned scan[4][1024];
     const unsigned e = threadIdx.x;
     const unsigned c = e < experts ? counts[e] : 0U;
@@ -329,7 +329,7 @@ __global__ __launch_bounds__(1024) void route_scan_split_kernel(const unsigned* 
 }
 // One block: begins (exclusive scan of the counts) and the batch descriptors in ascending expert.
 __global__ __launch_bounds__(1024) void route_scan_kernel(const unsigned* counts, unsigned experts, unsigned batch_rows,
-                                                          PrefillRoutesBuffers out) {
+                                                          PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned entries[1024], batches[1024];
     const unsigned e = threadIdx.x;
     const unsigned c = e < experts ? counts[e] : 0U, nb = (c + batch_rows - 1U) / batch_rows;
@@ -358,7 +358,7 @@ __global__ __launch_bounds__(1024) void route_scan_kernel(const unsigned* counts
 }
 // One block per expert: its slots in ascending order (ordered compaction over the id array).
 __global__ __launch_bounds__(256) void route_fill_kernel(const unsigned* ids, unsigned slots, unsigned top_k, unsigned first,
-                                                         PrefillRoutesBuffers out) {
+                                                         PrefillExpertAssignmentsBuffers out) {
     __shared__ unsigned wave_counts[8];
     const unsigned local = blockIdx.x, expert = first + local, wave = threadIdx.x / 32U, lane = threadIdx.x % 32U;
     unsigned at = out.begins[local];
@@ -381,7 +381,7 @@ __global__ __launch_bounds__(256) void route_fill_kernel(const unsigned* ids, un
 }
 // Per row: slots in ascending expert id and how many ids are below split.
 __global__ __launch_bounds__(256) void route_order_kernel(const unsigned* ids, unsigned rows, unsigned top_k, unsigned split,
-                                                          PrefillRoutesBuffers out) {
+                                                          PrefillExpertAssignmentsBuffers out) {
     const unsigned row = blockIdx.x * 256U + threadIdx.x;
     if (row >= rows) return;
     unsigned expert[16], slot[16], low = 0U;
@@ -546,7 +546,7 @@ void launch_split_down(const PrefillDownView& view, hipStream_t stream) {
     default: launch_split_down_form<Format, 4>(view, stream); break;
     }
 }
-void require_routes(const PrefillRoutesView& r) {
+void require_routes(const PrefillExpertAssignmentsView& r) {
     if (!r.begins || !r.entry_rows || !r.entry_slots || !r.batch_expert || !r.batch_begin || !r.batch_count || !r.batch_total ||
         r.max_batches == 0U || (r.batch_rows != 16U && r.batch_rows != 32U))
         throw std::invalid_argument("ds41 prefill routes view is inconsistent");
@@ -591,8 +591,8 @@ void launch_down(const PrefillDownView& view, hipStream_t stream) {
 
 } // namespace
 
-void enqueue_build_prefill_routes(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
-                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillRoutesBuffers& out, void* stream,
+void enqueue_build_prefill_expert_assignments(const std::uint32_t* ids, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+                                  std::uint32_t split, std::uint32_t batch_rows, const PrefillExpertAssignmentsBuffers& out, void* stream,
                                   std::uint32_t first, std::uint32_t end) {
     if (end == 0U) end = experts;
     if (first >= end || end > experts) throw std::invalid_argument("ds41 prefill route build: expert range");
@@ -616,9 +616,9 @@ void enqueue_build_prefill_routes(const std::uint32_t* ids, std::uint32_t rows, 
     check(hipGetLastError(), "route build launch");
 }
 
-PrefillRoutesView prefill_routes_view(const PrefillRoutesBuffers& b, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
+PrefillExpertAssignmentsView prefill_expert_assignments_view(const PrefillExpertAssignmentsBuffers& b, std::uint32_t rows, std::uint32_t top_k, std::uint32_t experts,
                                       std::uint32_t batch_rows) {
-    PrefillRoutesView v;
+    PrefillExpertAssignmentsView v;
     v.begins = b.begins; v.entry_rows = b.entry_rows; v.entry_slots = b.entry_slots; v.batch_expert = b.batch_expert;
     v.batch_begin = b.batch_begin; v.batch_count = b.batch_count; v.batch_total = b.batch_total;
     v.max_batches = prefill_max_batches(rows, top_k, experts, batch_rows);
@@ -972,7 +972,7 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
     // call would otherwise move small chunks onto the exact window kernels)
     const bool window = !fast_moe() && !fast_i4() && static_cast<double>(rows) * top_k_ <= window_mean_ * owned;
     const std::uint32_t batch_rows = window ? 8U : selected_batch_rows(rows);
-    enqueue_build_prefill_routes(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
+    enqueue_build_prefill_expert_assignments(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     if (window) {
         // Each batch (<= 8 entries of one expert) is one window block of the decode kernels.
         RoutesView gr;
@@ -994,7 +994,7 @@ void PrefillMoe::experts_rows(const PrefillMoeInputs& in, std::uint32_t row0, st
         enqueue_routes_product(w_.down_format, dn, stream);
         return;
     }
-    const auto view = prefill_routes_view(routes_, rows, top_k_, owned, batch_rows);
+    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
     PrefillGateUpView gu;
     gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view;
@@ -1017,7 +1017,7 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
     const auto* ids = in.ids + static_cast<std::uint64_t>(row0) * top_k_;
     routes_.sparse_max = window_mean_ > 0.0 && !fast_moe() ? static_cast<std::uint32_t>(window_mean_) : 0U;   // FAST MoE: no sparse split
     const unsigned batch_rows = selected_batch_rows(rows);
-    enqueue_build_prefill_routes(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
+    enqueue_build_prefill_expert_assignments(ids, rows, top_k_, experts_, split_, batch_rows, routes_, stream, first_, end_);
     const auto* codes = in.codes + static_cast<std::uint64_t>(row0) * w_.hidden;
     const auto* deltas = in.deltas + static_cast<std::uint64_t>(row0) * (w_.hidden / 32U);
     if (routes_.sparse_max > 0U) {
@@ -1037,7 +1037,7 @@ void PrefillMoe::enqueue_experts_split(const PrefillMoeInputs& in, std::uint32_t
         dn.width = w_.down_width; dn.outputs = w_.hidden; dn.routes = dr; dn.codes = down_codes(); dn.deltas = down_deltas(); dn.out = raw_;
         enqueue_routes_product(w_.down_format, dn, stream);
     }
-    const auto view = prefill_routes_view(routes_, rows, top_k_, owned, batch_rows);
+    const auto view = prefill_expert_assignments_view(routes_, rows, top_k_, owned, batch_rows);
     PrefillGateUpView gu;
     gu.gate = w_.gate; gu.up = w_.up; gu.expert_stride_bytes = w_.gate_row_bytes * w_.inter; gu.row_bytes = w_.gate_row_bytes;
     gu.hidden = w_.hidden; gu.inter = w_.inter; gu.routes = view; gu.codes = codes; gu.deltas = deltas;

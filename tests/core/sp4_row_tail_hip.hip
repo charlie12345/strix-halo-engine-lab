@@ -102,10 +102,10 @@ __global__ void apply_tail(Conv tail, const float* value, unsigned n) {
     tail.finish(staged, 0U, i, value[i]);
 }
 
-using RowsKernel = void (*)(const float*, unsigned, unsigned, std::size_t, core::f16_tile_gemm::Q8ProjectionGroup<1U>,
+using RowsKernel = void (*)(const float*, unsigned, unsigned, std::size_t, core::f16_tile_gemm::Q8WeightProjectionGroup<1U>,
                             small::OuterScales<1U>, small::SharedInput);
 std::vector<float> launch_rows(RowsKernel kernel, dim3 grid, unsigned threads, const float* x, unsigned k,
-                               const core::f16_tile_gemm::Q8ProjectionGroup<1U>& group, float outer, float* y,
+                               const core::f16_tile_gemm::Q8WeightProjectionGroup<1U>& group, float outer, float* y,
                                unsigned n) {
     check(hipMemset(y, 0xFF, n * sizeof(float)), "poison");
     kernel<<<grid, threads>>>(x, 1U, k, static_cast<std::size_t>(S::row_bytes(k)), group,
@@ -125,7 +125,7 @@ bool check_refill(unsigned n, unsigned k, std::mt19937& rng) {
     auto* dx = upload(x);
     float* dy{};
     check(hipMalloc(&dy, n * sizeof(float)), "allocate");
-    core::f16_tile_gemm::Q8ProjectionGroup<1U> group{};
+    core::f16_tile_gemm::Q8WeightProjectionGroup<1U> group{};
     group.append({dw, n, dy});
     const float outer = std::ldexp(1.0F, m.base);
     const dim3 panels(group.first_panel[1]), waves(group.first_panel[1] * small::kSp4WavesPerPanel);
@@ -198,7 +198,7 @@ bool check_tail(const TailCase& test, std::mt19937& rng) {
         return args;
     };
     const auto x_projection = [&](float* output) {
-        core::f16_tile_gemm::Q8ProjectionGroup<1U> group{};
+        core::f16_tile_gemm::Q8WeightProjectionGroup<1U> group{};
         group.append({dw, n, output});
         return group;
     };

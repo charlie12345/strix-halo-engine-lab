@@ -21,7 +21,7 @@ static_assert(!ple_resident_row_bytes(8U, 16U) && !ple_resident_row_bytes(7U, 64
 // Host emulation of graph_ple_gather_kernel<TableType> (src/hip_ple_launcher.hip) for one row set:
 // the same n-gram cut, mixing, head row and table addressing. Returns false where the kernel sets
 // its status (invalid input or a non-finite Q8_0 block scale).
-bool resident_gather(const PleHashContract& h, std::uint32_t type, std::span<const std::byte> table,
+bool resident_gather(const PleHistoryHashContract& h, std::uint32_t type, std::span<const std::byte> table,
     std::uint32_t token, std::uint64_t position, std::span<const std::uint32_t> previous,
     std::uint32_t vocabulary, std::span<std::uint16_t> gathered) {
     std::uint64_t values[8]{token};
@@ -53,20 +53,20 @@ bool resident_gather(const PleHashContract& h, std::uint32_t type, std::span<con
     return true;
 }
 
-std::vector<std::uint16_t> file_lookup(const PleHashContract& h, const PleHashResult& hash,
+std::vector<std::uint16_t> file_lookup(const PleHistoryHashContract& h, const PleHistoryHashResult& hash,
     const ManifestTensor& manifest, const RuntimeTensorBinding& mapping) {
     std::vector<std::uint16_t> out(static_cast<std::size_t>(h.head_count) * h.head_dim);
-    FileMappedPleLookupBackend backend;
-    const PleLookupRequest request{std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count),
+    FileMappedPleEmbeddingLookupBackend backend;
+    const PleEmbeddingLookupRequest request{std::span<const std::uint64_t>(hash.row_ids.data(), hash.row_count),
         h.row_bytes, &manifest, &mapping};
     backend.finish(backend.start(request), std::as_writable_bytes(std::span(out)));
     return out;
 }
 
 // The resident gather of a Q8_0 table gives the host file lookup's bits for the same token
-// history: hash rows (hash_ple_token) and decoded BF16 rows (FileMappedPleLookupBackend).
+// history: hash rows (hash_ple_token) and decoded BF16 rows (FileMappedPleEmbeddingLookupBackend).
 void resident_matches_file_lookup() {
-    PleHashContract h;
+    PleHistoryHashContract h;
     h.ngram_size = 3; h.heads_per_ngram = 2; h.head_count = 4; h.head_dim = 64; h.row_bytes = 128;
     h.eos_token_id = 1;
     h.multipliers[0] = 0x9e3779b1ULL; h.multipliers[1] = 0x85ebca77ULL; h.multipliers[2] = 0xc2b2ae3dULL;
@@ -123,7 +123,7 @@ void resident_matches_file_lookup() {
 
 int main() try {
     using namespace strix;
-    PleHashContract h;
+    PleHistoryHashContract h;
     h.ngram_size = 3; h.heads_per_ngram = 1; h.head_count = 2;
     h.head_dim = 16; h.row_bytes = 32; h.eos_token_id = 1;
     h.head_offsets[0] = 0; h.head_vocab_sizes[0] = 11;

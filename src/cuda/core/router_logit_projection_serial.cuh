@@ -1,7 +1,7 @@
 #pragma once
 
 // Shared CUDA bodies of the serial-lane route projection (plan and forms: src/moe_core/route_serial_plan.hpp; chain
-// contract: include/strix/moe/route_project.hpp, RouteLaneDot<Acc, 1>). One kernel family for every CUDA engine whose
+// contract: include/strix/moe/router_logit_projection.hpp, RouteLaneDot<Acc, 1>). One kernel family for every CUDA engine whose
 // router logit is that one-lane chain. The engine declares:
 //   Acc   the chain step (strix::moe::RouteAccFma / RouteAccMulAdd);
 //   W     the weight element: `type` (std::uint16_t or float) and `widen(type)`, an exact conversion to float;
@@ -11,7 +11,7 @@
 // Weights are [experts][Hidden] row-major, x is [rows][Hidden]. Callers compile with --fmad=false (the producers do).
 
 #include "moe_core/route_serial_plan.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

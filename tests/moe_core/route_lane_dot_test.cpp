@@ -1,9 +1,9 @@
-// Shared F3 route projection (include/strix/moe/route_project.hpp): the unfused lane chain RouteLaneDot<RouteAccMulAdd>
+// Shared F3 route projection (include/strix/moe/router_logit_projection.hpp): the unfused lane chain RouteLaneDot<RouteAccMulAdd>
 // with the per-row bias class reproduces the DS41 host router (ds41::reference_router: scores, ids and weight bits) on
 // synthetic rows with image-marked rows, and the scalar form of the DS41 HIP score kernels (lane l: elements l, l + 32,
 // ... ascending, acc = acc + w * x, butterfly 16 .. 1). RouteAccFma is a different class (one rounding per step).
 #include "strix/ds41_moe.hpp"
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 
 #include <array>
 #include <cstdint>
@@ -82,7 +82,7 @@ void ds41_case(std::uint32_t rows, std::uint32_t hidden, std::uint32_t experts, 
                              experts, top_k, 1U, 1U, true, false, 1e-20F, scale};
     std::vector<float> scores(static_cast<std::size_t>(rows) * experts), weights(static_cast<std::size_t>(rows) * top_k);
     std::vector<std::uint32_t> ids(static_cast<std::size_t>(rows) * top_k);
-    route_project_rows_ref<RouteLaneDot<RouteAccMulAdd>, Ds41Math>(policy, x, rows, hidden, w, bias, bias_image, image_rows,
+    router_logit_projection_rows_ref<RouteLaneDot<RouteAccMulAdd>, Ds41Math>(policy, x, rows, hidden, w, bias, bias_image, image_rows,
                                                                    scores, ids, weights);
     bool same_scores = true, same_ids = ids == ref.ids, same_weights = true, same_wave = true;
     for (std::size_t i = 0; i < scores.size(); ++i) same_scores = same_scores && bits(scores[i]) == bits(ref.scores[i]);

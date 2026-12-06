@@ -1,6 +1,6 @@
 // Tests of src/cuda/models/qwen/qwen_moe.cu (CUDA routed-MoE prefill, A8 profile) against a literal host transcription of the HIP
-// kernels: prefill_prologue/quantize_row (src/hip_moe_q4k_a8_probe.hip:41-73, 159-173), build_prefill_csr
-// (src/hip_moe_q4k_a8_known_rows.hip:403-452, the serial builder the parallel one reproduces), project_prefill_wmma with
+// kernels: prefill_prologue/quantize_row (src/hip_moe_q4k_a8_probe.hip:41-73, 159-173), assemble_prefill_row_offsets
+// (src/hip_moe_q4k_a8_known_rows.hip:403-452, the serial builder the parallel one reproduces), project_quantized_prefill_wmma with
 // gate_up_chains (:791-909), down_prefill_wmma with down_chains (:957-1032), known_moe_prefill_merge/commit_kernel
 // (src/hip_moe_experts_launcher.hip:2660-2708). Every buffer the pipeline may write is pre-filled with the same sentinel on
 // both sides and compared byte for byte in full (so stray writes are detected too).
@@ -186,7 +186,7 @@ static void ref_prologue(State& s, u32 clear_words) {
     }
 }
 
-// build_prefill_csr (serial, known_rows.hip:403-452) with cap 16, plus the CUDA port's 64-assignment tiles.
+// assemble_prefill_row_offsets (serial, known_rows.hip:403-452) with cap 16, plus the CUDA port's 64-assignment tiles.
 static void ref_csr(State& s) {
     auto& c = s.csr;
     const u32 rows = s.T, count = rows * mo::top_k;
@@ -269,7 +269,7 @@ static float ref_gate_up_value(const u8* wrow, bool q5k, const i8* codes, const 
     return s01 + s23;
 }
 
-// project_prefill_wmma per HIP batch (cap 16): gate/up of every assignment, then the job loop (one 32-output group).
+// project_quantized_prefill_wmma per HIP batch (cap 16): gate/up of every assignment, then the job loop (one 32-output group).
 static void ref_project(State& s, const HostWeights& w, const HostExp& hx) {
     auto& c = s.csr;
     if ((c.summary[0] & ~mo::projection_nonfinite) != 0) return;

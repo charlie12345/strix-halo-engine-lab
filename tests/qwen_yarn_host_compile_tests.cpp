@@ -41,7 +41,7 @@ ModelManifest canonical_manifest(const ModelContract& model) {
         manifest.tensors.push_back(std::move(t));
     };
     add({}, "token_embd", TensorRole::embedding, {2560,model.vocab_size});
-    const auto hash = build_ple_hash_contract(model);
+    const auto hash = build_ple_history_hash_contract(model);
     add({}, "per_layer_token_embd", TensorRole::ngram_table, {hash.head_dim,hash.minimum_table_rows},2U);
     for (unsigned l = 0; l < 48U; ++l) {
         if (l+1U==model.ple_layer_1based) {
@@ -449,8 +449,8 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 ple_rolling_prompt_supported(admitted.options), "262K import keeps rolling MTP admission");
             const auto config = prefill_reclaim_config(admitted.options, model, manifest, admitted.environment, memory.ple_reclaim_page);
             require(config && config->prompt_begin == 253952U, "estimator uses restored suffix boundary");
-            const auto plan = ple_reclaim::plan_prompt(*config, build_ple_hash_contract(model), admitted.options.tokens);
-            require(plan.rows.size() == 8192U * build_ple_hash_contract(model).head_count,
+            const auto plan = ple_reclaim::plan_prompt(*config, build_ple_history_hash_contract(model), admitted.options.tokens);
+            require(plan.rows.size() == 8192U * build_ple_history_hash_contract(model).head_count,
                 "262K import plans only 8192 suffix rows");
             auto fresh = admitted.options; fresh.rtx_state_import = false; fresh.rtx_state_import_file.clear();
             fresh.rtx_state_import_position = 0; fresh.tokens.resize(8192U);

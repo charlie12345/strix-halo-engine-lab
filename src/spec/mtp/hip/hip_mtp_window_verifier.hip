@@ -292,7 +292,7 @@ struct HipMtpWindowVerifier::Impl {
     // discard the whole tentative suffix and keep the exact previous frontier.
     std::uint32_t commit_window_prefix(Owner* owner,SerialSessionContext& session,const SerialSessionContext& previous,
                                        std::uint32_t rows,std::uint32_t n_keep,bool allow_empty=false,
-                                       const GdnWindowControl* planned=nullptr) {
+                                       const GdnRowSpanControl* planned=nullptr) {
         const auto committed=allow_empty?n_keep:std::max(1U,n_keep);
         owner->window->commit_prefix(committed,planned);last=owner;
         if(resources.qsa_committed_pool) resources.qsa_committed_pool->commit(false,previous.next_position+committed);

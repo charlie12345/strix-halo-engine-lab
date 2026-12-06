@@ -1,6 +1,6 @@
 // Proves that the unfused host route accumulator stays exact with fast contraction enabled.
 // GCC x86 additionally calls from a function compiled with the FMA target feature.
-#include "strix/moe/route_project.hpp"
+#include "strix/moe/router_logit_projection.hpp"
 #include <bit>
 #include <cstdint>
 #include <cstdio>

@@ -286,7 +286,7 @@ void CudaEngine::Impl::pf_chunk(Slot& sl, const std::uint32_t* tokens, std::uint
             cc::GdnChunkWork gw = sl.gdn_ws;
             gw.defer_norm = opt.prefill_norm_fold && projection_arith(w.out, rows) == PrefillArith::fast4 && gw.ws != nullptr &&
                             w.out.format == cc::WeightFormat::nvfp4 && cc::dense_big_norm_split4_fits(gd.v_width());
-            CK(cc::gdn_prefill_layer(gd, cl.layer, cl.state, cc::GdnWindow{sl.raw, sl.qkvc, sl.ar, sl.br}, sl.z, sl.gout, rows, c.rms_eps,
+            CK(cc::gdn_prefill_layer(gd, cl.layer, cl.state, cc::GdnRowSpan{sl.raw, sl.qkvc, sl.ar, sl.br}, sl.z, sl.gout, rows, c.rms_eps,
                                      sl.cpar, gw, sl.st));
             sl.gout_gain = gw.defer_norm ? cl.layer.norm_gain : nullptr;
             pf_gemm(sl, w.out, sl.gout, rows, sl.x, sl.x, cc::BigEpi::residual);

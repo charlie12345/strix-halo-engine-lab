@@ -10,7 +10,7 @@
 #include <cstddef>
 #include <string_view>
 
-namespace strix::moe_core::grouped_decode {
+namespace strix::moe_core::expert_batch_decode {
 
 // A long run of one expert is split to keep enough independent work on the grid.
 // Each projection can consume the shorter tail with a smaller register tile.
@@ -67,7 +67,7 @@ inline PackedRowsMode grouped_verify_mode() {
 
 inline PackedRowsMode packed_rows_mode() {
     static const auto mode = [] {
-        constexpr auto* key = "STRIX_MOE_GROUPED_DECODE";
+        constexpr auto* key = "STRIX_MOE_BATCH_DECODE";
         if (!selected()) return PackedRowsMode::off;
         return env_flag_default_off(key) ? PackedRowsMode::on : PackedRowsMode::automatic;
     }();
@@ -126,12 +126,12 @@ constexpr std::uint64_t compact_tile_bytes(unsigned rows, unsigned top_k, unsign
 }
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
-#define STRIX_GROUPED_DECODE_HD __host__ __device__
+#define STRIX_EXPERT_BATCH_DECODE_HD __host__ __device__
 #else
-#define STRIX_GROUPED_DECODE_HD
+#define STRIX_EXPERT_BATCH_DECODE_HD
 #endif
 
-STRIX_GROUPED_DECODE_HD inline bool valid_route_assignment(const unsigned* ids, unsigned assignment,
+STRIX_EXPERT_BATCH_DECODE_HD inline bool valid_route_assignment(const unsigned* ids, unsigned assignment,
                                                           unsigned top_k, unsigned first, unsigned end) {
     const unsigned expert = ids[assignment];
     if (expert < first || expert >= end) return false;
@@ -140,7 +140,7 @@ STRIX_GROUPED_DECODE_HD inline bool valid_route_assignment(const unsigned* ids, 
     return true;
 }
 
-#undef STRIX_GROUPED_DECODE_HD
+#undef STRIX_EXPERT_BATCH_DECODE_HD
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 inline CompactOutput compact_tile_output(unsigned* count, unsigned rows, unsigned top_k, unsigned experts,
@@ -316,4 +316,4 @@ __device__ inline MaskTile tile(const row_mask::Plan* plan, unsigned index) {
 
 #endif
 
-}  // namespace strix::moe_core::grouped_decode
+}  // namespace strix::moe_core::expert_batch_decode

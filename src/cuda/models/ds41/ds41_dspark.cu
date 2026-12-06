@@ -140,7 +140,7 @@ __global__ __launch_bounds__(256) void decode_keys_kernel(const std::uint8_t* ri
 constexpr unsigned mx_block = 17;
 constexpr unsigned max_entries = 8;  // entries of one expert per pass (window rows <= 8)
 // Four doubled E2M1 codes from the low nibbles of the four bytes of w (byte k -> int8 k): the magnitudes
-// {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the bytes with the sign bit negated (e2m1_doubled).
+// {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the bytes with the sign bit negated (fp4_e2m1_times_two).
 __device__ __forceinline__ int e2m1x4_lo(std::uint32_t w) {
     const std::uint32_t sel = (w & 7U) | ((w >> 4U) & 0x70U) | ((w >> 8U) & 0x700U) | ((w >> 12U) & 0x7000U);
     const std::uint32_t mag = __byte_perm(0x03020100U, 0x0C080604U, sel);
@@ -373,7 +373,7 @@ struct DeviceQ8 {
     DeviceBuffer<std::uint8_t> bytes;
     std::uint32_t width = 0, outputs = 0;
     DeviceQ8() = default;
-    explicit DeviceQ8(const Q8Matrix& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs) {}
+    explicit DeviceQ8(const Q8WeightGrid& m) : bytes(upload_span(m.bytes)), width(m.width), outputs(m.outputs) {}
     [[nodiscard]] Q8Weights view() const noexcept { return {bytes.get(), outputs, width}; }
 };
 struct DeviceStage {
@@ -401,7 +401,7 @@ struct CudaDrafter::Impl {
     Q8Tiled output_tiled{};                     // the head in the tiled layout (the target's, or the own copy tiled)
     Q8TiledBuffer output_tiled_own;
     DeviceBuffer<float> main_norm, final_norm, confidence;
-    DeviceBuffer<std::uint16_t> markov_embed, markov_head, token_embd_own;
+    DeviceBuffer<std::uint16_t> transition_token_embedding, markov_head, token_embd_own;
     const std::uint16_t* token_embd = nullptr;
     DeviceStage stage[stages];
     std::uint64_t next = 0, start = 0;  // ring positions [max(start, next - 128), next) hold appended rows
@@ -484,7 +484,7 @@ struct CudaDrafter::Impl {
         main_norm = upload_span(w.main_norm);
         final_norm = upload_span(w.final_norm);
         confidence = upload_span(w.confidence);
-        markov_embed = upload_span(w.markov_embed.bits);
+        transition_token_embedding = upload_span(w.transition_token_embedding.bits);
         markov_head = upload_span(w.markov_head.bits);
         if (opt.token_embd) {
             token_embd = opt.token_embd;
@@ -767,7 +767,7 @@ struct CudaDrafter::Impl {
             v.first = 0; v.count = extra_capacity; v.x = xa; v.out = logits_extra.get();
             enqueue_q8_0_a8(v, st);
         }
-        HeadView h{logits.get(), cc, 0U, logits_extra.get(), extra_capacity, params_dev.get(), 0U, extra_ids.get(), markov_embed.get(),
+        HeadView h{logits.get(), cc, 0U, logits_extra.get(), extra_capacity, params_dev.get(), 0U, extra_ids.get(), transition_token_embedding.get(),
                    markov_head.get(), tokens.get(), markov.get(), best_values.get(), best_ids.get()};
         for (std::uint32_t i = 0; i < rows; ++i) {
             markov_pass_kernel<<<markov_blocks, 256, 0, st>>>(h, i);

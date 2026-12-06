@@ -98,7 +98,7 @@ work as it stood on their date; documents marked **Superseded** name their repla
 - [Experimental exact grouped Q5_1 down probe](engine/kernels/q51-grouped-down-probe.md): Standalone exact grouped Q5_1 down probe: workgroup layout, shapes, host tests, build target. *Historical.*
 - [Opt-in exact grouped Q5_1 down runtime](engine/kernels/q51-grouped-down-runtime.md): Opt-in exact grouped Q5_1 down-projection runtime (--grouped-exact-q51-down): contract, identity, qualification status.
 - [Slot-parallel Q5_1 down projection](engine/kernels/q51-slot-parallel.md): Experimental slot-parallel Q5_1 down projection with ordered weighted merge.
-- [Experimental Q8 projection organizations](engine/kernels/q8-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
+- [Experimental Q8 projection organizations](engine/kernels/q8-weight-projection-organization.md): Experimental Q8 LM-head and GDN input projection organizations (prefetch, wave8).
 - [Selected-attention GQA reuse diagnostic](engine/kernels/qsa-gqa-reuse.md): QSA GQA reuse: 2/4 query heads per workgroup sharing KV (--qsa-gqa-heads-per-block).
 - [Hierarchical QSA selection diagnostic](engine/kernels/qsa-hierarchical-selection.md): Hierarchical QSA top-512 block selection (--qsa-hierarchical-selection) diagnostic and integration.
 - [Experimental staged router logits](engine/kernels/staged-router-logits.md): Experimental staged router logits organization (--staged-moe-router-logits).

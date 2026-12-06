@@ -3,7 +3,7 @@
 #include "qwen_yarn_owner_inventory.hpp"
 #include "qwen_mtp_owner_plan.hpp"
 #include "strix/spec/verify/compiled_speculative_verify.hpp"
-#include "strix/ple_lookup.hpp"
+#include "strix/ple_embedding_lookup.hpp"
 #include "strix/ple_paged.hpp"
 namespace strix::decode_cli {
 // Compile and size the admitted prompt before HIP setup or state mutation.
@@ -126,7 +126,7 @@ inline PrefillRequirements compile_prompt_requirements(const Options& options,
     if (registered_mtp) {
         registered.base_runtime=add(add(decode_scratch,decode_alignment-1U),
             add(state.host_total_bytes,state.device_total_bytes?add(state.device_total_bytes,state.device_alignment-1U):0U));
-        const auto ple_cache=PlannedPleLookupBackend::cache_reservation_bytes({options.ple_max_rows_per_io,
+        const auto ple_cache=PlannedPleEmbeddingLookupBackend::cache_reservation_bytes({options.ple_max_rows_per_io,
             options.ple_max_inflight_ios,options.ple_cpu_helper_threads,options.ple_cache_rows,options.ple_cache_budget_bytes,{}});
         registered.caller_live=add(add(state.host_total_bytes,state.host_alignment-1U),
             add(8U,add(ple_cache,add(plan.host_metadata_payload_bytes,map_bytes))));

@@ -13,11 +13,11 @@
 //          route sets, so consecutive launches read different experts.
 //   --check-tail-rows checks just 8 and 9 rows in all three banks, including non-finites in the last live row.
 //   --bench-verify-rows times 1 / 2 / 4 / 8 uniform rows without the digest suite.
-//   --bench-grouped-decode times compact NVFP4 and MXFP8 at 8 / 32 / 64 rows.
+//   --bench-expert-batch-decode times compact NVFP4 and MXFP8 at 8 / 32 / 64 rows.
 // Exit 0 only when every check passes.
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
-#include "moe_core/microscaled_grouped_decode.hpp"
+#include "moe_core/microscaled_expert_batch_decode.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -504,8 +504,8 @@ void bench(const Bank& bank, Buffers& b, std::mt19937& rng, const char* name, bo
 }
 
 template <MatrixFormat Format>
-void bench_grouped_decode(const Bank& bank, Buffers& b, const char* name) {
-    namespace grouped = strix::moe_core::grouped_decode;
+void bench_expert_batch_decode(const Bank& bank, Buffers& b, const char* name) {
+    namespace grouped = strix::moe_core::expert_batch_decode;
     constexpr unsigned repetitions = 4U;
     const auto plan_words = grouped::compact_tile_bytes(b.capacity, kTopK, kExperts) / sizeof(unsigned);
     const auto projection_words = std::size_t{b.capacity} * kTopK * kHidden / 2U;
@@ -513,7 +513,7 @@ void bench_grouped_decode(const Bank& bank, Buffers& b, const char* name) {
     float* projections = nullptr;
     CHECK_HIP(hipMalloc(&plan, plan_words * sizeof(unsigned)));
     CHECK_HIP(hipMalloc(&projections, projection_words * sizeof(float)));
-    const r1::GroupedDecodeWorkspace workspace{std::size_t{b.capacity} * kTopK * kFfn,
+    const r1::ExpertBatchDecodeWorkspace workspace{std::size_t{b.capacity} * kTopK * kFfn,
         {plan, plan_words}, {projections, projection_words}};
     hipEvent_t start{}, stop{};
     CHECK_HIP(hipEventCreate(&start));
@@ -530,7 +530,7 @@ void bench_grouped_decode(const Bank& bank, Buffers& b, const char* name) {
             }
             CHECK_HIP(hipMemcpy(b.ids, all.data(), all.size() * sizeof(unsigned), hipMemcpyHostToDevice));
             const auto launch = [&](unsigned set) {
-                const auto status = r1::try_launch_staged_grouped_decode<Format, kExperts, kTopK>(
+                const auto status = r1::try_launch_staged_expert_batch_decode<Format, kExperts, kTopK>(
                     b.args(bank.matrices, 0U, set), rows, workspace, nullptr);
                 CHECK_HIP(status.value_or(hipErrorInvalidValue));
             };
@@ -554,15 +554,15 @@ void bench_grouped_decode(const Bank& bank, Buffers& b, const char* name) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--bench-grouped-decode") == 0) {
+    if (argc > 1 && std::strcmp(argv[1], "--bench-expert-batch-decode") == 0) {
         Buffers b(64U);
         {
             const Bank nv(MatrixFormat::nvfp4);
-            bench_grouped_decode<MatrixFormat::nvfp4>(nv, b, "nvfp4");
+            bench_expert_batch_decode<MatrixFormat::nvfp4>(nv, b, "nvfp4");
         }
         {
             const Bank mx(MatrixFormat::mxfp8);
-            bench_grouped_decode<MatrixFormat::mxfp8>(mx, b, "mxfp8");
+            bench_expert_batch_decode<MatrixFormat::mxfp8>(mx, b, "mxfp8");
         }
         return 0;
     }

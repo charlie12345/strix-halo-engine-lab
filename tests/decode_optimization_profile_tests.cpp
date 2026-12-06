@@ -1051,7 +1051,7 @@ int main() {
     // Use the real production resolved validators, not a test copy of the
     // concurrency predicate. These callbacks are metadata-only on this path.
     validate_resolved_mtp_cli(concurrent);
-    validate_resolved_q8_projection_organization(concurrent);
+    validate_resolved_q8_weight_projection_organization(concurrent);
     validate_resolved_q51_slot_parallel_down(concurrent);
     validate_resolved_gdn_islands(concurrent);
     validate_resolved_gdn_recurrent_layout(concurrent);

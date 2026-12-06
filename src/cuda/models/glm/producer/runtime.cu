@@ -1,6 +1,6 @@
 // CUDA port of project-owned node mHC kernels; retain ascending chains and FP32 nonlinear arithmetic.
 // Shared CUDA bodies first: <windows.h> (below) defines `small`, a name the shared numeric headers use.
-#include "cuda/core/route_project_serial.cuh"
+#include "cuda/core/router_logit_projection_serial.cuh"
 #include "cuda/core/hc_serial_projection.cuh"
 #include "cuda/core/norms/bf16_halving.cuh"
 #include "ops/topk/key_rank.hpp"
@@ -88,7 +88,7 @@ __global__ void embed(const U16* e,const U32* ids,float* x,unsigned rows,unsigne
     unsigned r=j/(streams*4096),d=j%4096;x[j]=bf16_to_float(e[std::size_t(ids[r])*4096+d]);
 }
 __global__ void add(const float* a,const float* b,float* y,std::size_t n,unsigned* flag){auto j=std::size_t(blockIdx.x)*256+threadIdx.x;if(j<n){float v=a[j]+b[j];flag_if(flag,v);y[j]=v;}}
-// Router logits: the shared serial-lane route projection (src/cuda/core/route_project_serial.cuh, the one-lane
+// Router logits: the shared serial-lane route projection (src/cuda/core/router_logit_projection_serial.cuh, the one-lane
 // RouteLaneDot<RouteAccFma, 1>: each expert's ascending fmaf chain over the 4096 inputs from +0, FP16 weights
 // widened exactly; its plan stages one block row per token up to 4 rows and 64 x 64 tiles above). GLM's part is
 // this epilogue (nonfinite flag on the logit, sg = sigmoid(z), key = ordered(sg + bias)) and router_select, which
@@ -516,7 +516,7 @@ struct Runtime::Impl {
         else hc_pre_kernel<HcPlan><<<n,256,0,compute.s>>>(x,hc.fn,hc.base,hc.scale,F.as<float>(),mix.as<float>(),collapsed.as<float>());
         norm<<<n,256,0,compute.s>>>(collapsed.as<float>(),weight,normalized_out,n);
     }
-    void post(const float* x,const float* y,float* out,unsigned n){hc_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
+    void post(const float* x,const float* y,float* out,unsigned n){hc_residual_expand_kernel<HcPlan><<<dim3(16,n),256,0,compute.s>>>(x,mix.as<float>(),y,out,flag.as<unsigned>(),0);}
     void export_state(unsigned l,unsigned P,const StateSink& sink,strix::state::RawRows index_rows){
         ck(cudaStreamSynchronize(compute.s));unsigned bad=0;ck(cudaMemcpy(&bad,flag.p,4,cudaMemcpyDeviceToHost));need(!bad,"nonfinite prefix; abort handoff");
         auto release=Json::object();release.set("layer",int(l));release.set("state_ready_ms",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-request_start).count());releases.push(release);

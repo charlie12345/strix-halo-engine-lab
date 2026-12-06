@@ -32,7 +32,7 @@ inline unsigned grouped_gate_context(std::span<const session::HeadGateWindow> wi
 
 // The first lane supplies the scored rows. The other lanes teacher-force held-out
 // windows as well, so route replay includes the actual wide expert assignment mix.
-inline int capture_grouped_decode_gate(MiniResidentDecoder& decoder, std::span<const session::HeadGateWindow> windows,
+inline int capture_expert_batch_decode_gate(MiniResidentDecoder& decoder, std::span<const session::HeadGateWindow> windows,
     const std::filesystem::path& output, std::string_view arm, unsigned scored_rows, unsigned width) {
     const bool null = arm == "NULL" || arm == "NULLF";
     const bool replay = arm == "NULL" || arm == "CAND";
@@ -98,10 +98,10 @@ inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesyst
     const auto context = grouped_gate_context(windows);
     hipDeviceProp_t properties{};
     mini_gpu::check(hipGetDeviceProperties(&properties, mini_gpu::current_device()), "read HIP MoE device");
-    const auto caps = lowprec::grouped_decode_capability(
+    const auto caps = lowprec::expert_batch_decode_capability(
         lowprec::capabilities(lowprec::device_for_gfx(properties.gcnArchName)));
     if (caps.min_rows == 0U) throw std::invalid_argument("grouped MoE slot gate requires RDNA3 or RDNA3.5");
-    auto selected = fp16_trial || grouped_gate_candidate(arm) ? caps : lowprec::GroupedDecodeCapability{};
+    auto selected = fp16_trial || grouped_gate_candidate(arm) ? caps : lowprec::ExpertBatchDecodeCapability{};
     if (fp16_trial) {
         profile::Inputs input;
         input.profile = profile::Name::turbo;
@@ -118,11 +118,11 @@ inline int run_grouped_moe_slot_gate(const char* checkpoint, const std::filesyst
         weight::kBf16WeightStorage, 0U, false, width, 0U, nvfp4, false, false, {}, width, false, true);
     decoder.set_wide_served_rows(true);
     decoder.keep_prefill_grouped();
-    decoder.set_wide_grouped_decode(selected);
+    decoder.set_wide_expert_batch_decode(selected);
     std::cerr << "grouped MoE gate slots=" << slots << " rows=" << width
               << " arithmetic=" << (selected.uses_hip_fp16() ? lowprec::hip_grouped_fp16_identity(selected.hip_fp16)
                   : selected.min_rows == 0U ? "packed-r1" : selected.identity()) << '\n';
-    return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
+    return capture_expert_batch_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }
 
 inline int run_grouped_w6_gate(const char* checkpoint, const std::filesystem::path& manifest,
@@ -142,7 +142,7 @@ inline int run_grouped_w6_gate(const char* checkpoint, const std::filesystem::pa
         kv::Form::bf16, 0U, false, 0U, 0U, false, formats);
     decoder.set_wide_served_rows(true);
     decoder.keep_prefill_grouped();
-    return capture_grouped_decode_gate(decoder, windows, output, arm, scored_rows, width);
+    return capture_expert_batch_decode_gate(decoder, windows, output, arm, scored_rows, width);
 }
 #endif
 

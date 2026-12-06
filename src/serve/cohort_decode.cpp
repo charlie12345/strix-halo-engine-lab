@@ -1,4 +1,5 @@
 // Shared multi-request decoder (strix/serve/cohort_decode.hpp).
+#include "cycle_host_usage.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/device_allocation_error.hpp"
@@ -3696,6 +3697,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     double spec_ms = 0;
     std::size_t spec_lanes = 0;
     std::uint32_t spec_physical = 0;
+    const auto usage_begin = receipt_on ? sample_cycle_host_usage() : CycleHostUsage{};
     const auto decode_begin = stamp();
     const auto live_lanes = live();
     if (backend_.live_decode_weight_routes() && !plan.decode_lanes.empty()) {
@@ -4304,6 +4306,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     const auto write_receipt = [&](std::uint32_t lanes, std::uint32_t useful, double decision_ms, double commit_ms) {
         if (!receipt_on) return;
         const auto end = stamp();
+        const auto usage = cycle_host_usage_delta(usage_begin, sample_cycle_host_usage());
         receipt.lanes = lanes;
         receipt.set_rows(useful + (work.physical_rows > useful - spec_physical
             ? work.physical_rows - (useful - spec_physical) : 0U), useful);
@@ -4311,6 +4314,9 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         receipt.prompt_unit_ran = prompt_rows != 0U || rider_rows != 0U;
         receipt.total_ms = millis(end - decode_begin);
         receipt.host_ms = std::max(0.0, receipt.total_ms - receipt.draft_ms - receipt.verify_ms);
+        // The device's accept/repair phase is inside the verify wall interval.
+        // The remaining non-overlapping measured host intervals are subtracted here.
+        const double unaccounted_ms = receipt.host_ms - decision_ms - commit_ms - row_plan_ms;
         receipt.begin_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(decode_begin.time_since_epoch()).count();
         receipt.end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end.time_since_epoch()).count();
         if (run_window_.open()) {
@@ -4325,13 +4331,17 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         std::fprintf(stderr,
                      "%s admission_ms=%.6f prompt_ms=%.6f prompt_rows=%llu spec_ms=%.6f decision_ms=%.6f "
                      "commit_ms=%.6f row_plan_ms=%.6f queue_depth=%llu capacity_blocks=%llu physical_cap=%u graph_captures=%u "
-                     "graph_replays=%u eager_passes=%u pass_rows=%u h2d_bytes=%llu d2h_bytes=%llu d2d_bytes=%llu\n",
+                     "graph_replays=%u eager_passes=%u pass_rows=%u h2d_bytes=%llu d2h_bytes=%llu d2d_bytes=%llu "
+                     "unaccounted_ms=%.6f majflt=%lld minflt=%lld nivcsw=%lld "
+                     "process_page_faults=%lld thread_context_switches=%lld\n",
                      format_cycle_receipt(receipt, steps_).c_str(), admission_ms, prompt_ms,
                      static_cast<unsigned long long>(prompt_rows), spec_ms, decision_ms, commit_ms, row_plan_ms,
                      static_cast<unsigned long long>(external_queued + waiting_.size()),
                      static_cast<unsigned long long>(admission_blocked_ - blocked_before),
                      co_forward ? mixed_budget : backend_.rows_per_forward(), work.captures, work.replays, work.eager, work.max_pass_rows, static_cast<unsigned long long>(work.h2d_bytes),
-                     static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes));
+                     static_cast<unsigned long long>(work.d2h_bytes), static_cast<unsigned long long>(work.d2d_bytes),
+                     unaccounted_ms, usage.majflt, usage.minflt, usage.nivcsw,
+                     usage.process_page_faults, usage.thread_context_switches);
     };
     const auto trace_wide_turn = [&](std::size_t decode_lanes, unsigned rows, const char* result) {
         if (round.wide_verify.rows == 0U || decode_lanes < 2U || !speculative_replay_trace()) return;

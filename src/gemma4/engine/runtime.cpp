@@ -396,7 +396,7 @@ Runtime::Runtime(const Options& o) {
             if (tensor_record.shape.size() == 2) {
                 if (view.format != WeightFormat::q8_0)
                     throw std::invalid_argument("Intel reference requires a Q8_0 matrix: " + tensor_record.name);
-                (void)intel::q8_matrix_bytes({view.data, view.outputs, view.inputs, view.row_bytes});
+                (void)intel::q8_weight_grid_bytes({view.data, view.outputs, view.inputs, view.row_bytes});
             } else if (view.format != WeightFormat::f32 && view.format != WeightFormat::bf16) {
                 throw std::invalid_argument("Intel reference requires an F32 or BF16 vector: " + tensor_record.name);
             }

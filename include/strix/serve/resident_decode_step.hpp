@@ -2,7 +2,7 @@
 
 #include "strix/engine_profile.hpp"
 #include "strix/exec/cohort_programs.hpp"
-#include "strix/lowprec/grouped_decode.hpp"
+#include "strix/lowprec/expert_batch_decode.hpp"
 #include "strix/profile/tensor_weights.hpp"
 #include "strix/serve/resident_head_policy.hpp"
 #include "strix/serve/controller_fusion.hpp"
@@ -42,7 +42,7 @@ struct ResidentDecodeStepMembers {
     std::string_view expert_bank;
     ResidentCudaControllerBand controller;
     bool paged, host_tail, packed, block_scaled;
-    lowprec::GroupedDecodeCapability grouped_moe;
+    lowprec::ExpertBatchDecodeCapability grouped_moe;
     bool graphs, async, drafter;
     std::string_view block_scaled_body{};
 };
@@ -175,7 +175,7 @@ struct ResidentDecodeStepPlan {
             case lowprec::TensorWeight::e4m3_row: return "e4m3-row"sv;
             case lowprec::TensorWeight::w6_group32: return "w6-group32"sv;
             case lowprec::TensorWeight::w8_group32: return "w8-group32"sv;
-            default: break;
+            default: break;  // TensorWeight is the shared DecoderFormat key; other keys never reach a resident tensor.
             }
             return "unknown"sv;
         };

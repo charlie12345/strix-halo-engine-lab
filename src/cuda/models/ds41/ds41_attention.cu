@@ -394,7 +394,7 @@ __global__ __launch_bounds__(1024) void index_prep_kernel(IndexView v) {
 // computes d_h of the group's 32 positions (exact integer block dots by __dp4a, then the declared float terms) into a
 // shared [head][position] buffer; then lane t runs the declared head chain of position t.
 constexpr unsigned kScoreWarps = 4;
-// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (e2m1_doubled): the
+// Four E2M1 codes (the low 16 bits, code k at bits 4k) as four int8 of the doubled values (fp4_e2m1_times_two): the
 // magnitudes {0, 1, 2, 3, 4, 6, 8, 12} by one byte permute, then the signed bytes negated.
 __device__ __forceinline__ std::uint32_t e2m1x4_doubled(std::uint32_t c) {
     const std::uint32_t mag = __byte_perm(0x03020100U, 0x0C080604U, c & 0x7777U);

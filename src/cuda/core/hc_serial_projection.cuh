@@ -120,7 +120,7 @@ __global__ __launch_bounds__(256) void hc_pre_staged(const float* X, const float
 }
 
 template <class Plan>
-__global__ void hc_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
+__global__ void hc_residual_expand_kernel(const float* X, const float* mix, const float* y, float* Xo, unsigned* flag, unsigned flag_stride) {
     const unsigned r = blockIdx.y, d = blockIdx.x * 256 + threadIdx.x;
     if (d >= Plan::hidden) return;
     if (flag) flag += static_cast<std::size_t>(r) * flag_stride;  // stride 0: one flag for the call; 1: per-row flags (spec)

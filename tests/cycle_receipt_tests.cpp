@@ -1,6 +1,7 @@
 // Host tests of the serving cycle receipt and ledger (no device).
 #include "strix/serve/cycle_receipt.hpp"
 #include "strix/serve/json.hpp"
+#include "../src/serve/cycle_host_usage.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,9 @@
 
 #if defined(_MSC_VER)
 #include <crtdbg.h>
+#endif
+#if defined(_WIN32)
+#undef near
 #endif
 
 using namespace strix::serve;
@@ -24,6 +28,21 @@ void check(bool value, const char* label) {
     }
 }
 bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
+
+void host_usage_delta() {
+    const auto sample = cycle_host_usage_delta({10, 30, 2}, {13, 30, 9});
+    check(sample.majflt == 3 && sample.minflt == 0 && sample.nivcsw == 7, "thread counters are per cycle");
+    const auto missing = cycle_host_usage_delta({10, -1, 2}, {8, 30, -1});
+    check(missing.majflt == -1 && missing.minflt == -1 && missing.nivcsw == -1, "invalid samples are unavailable");
+#if defined(_WIN32)
+    const auto wrap = cycle_host_usage_delta({-1, -1, -1, 0xffffffff, 7}, {-1, -1, -1, 2, 9});
+    check(wrap.process_page_faults == 3 && wrap.thread_context_switches == 2, "Windows counter wrap");
+#elif defined(__linux__)
+    const auto live = sample_cycle_host_usage();
+    check(live.majflt >= 0 && live.minflt >= 0 && live.nivcsw >= 0, "RUSAGE_THREAD sample");
+#endif
+}
+
 const Json& at(const Json& j, const char* key) {
     const auto* value = j.find(key);
     if (!value) throw std::runtime_error(std::string("missing ") + key);
@@ -399,6 +418,7 @@ int main() {
     _CrtSetReportFile(_CRT_ERROR, _CRTDBG_FILE_STDERR);
 #endif
     try {
+        host_usage_delta();
         VerifyWallByRows verify;
         check(verify.json() == "{}", "disabled verification receipt has no samples");
         verify.observe(0, 2.0);

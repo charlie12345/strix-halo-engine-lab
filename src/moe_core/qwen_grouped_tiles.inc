@@ -48,7 +48,7 @@ template<unsigned Batch> struct F16Rows { unsigned row[Batch],slot[Batch]; int e
 // are gate outputs, 128..255 the same up outputs; wave w owns gate and up columns 16w.. of every
 // row, so one lane holds g and u of the same (row, output) for the fused SwiGLU.
 template<bool Q5K,unsigned Tune=0U>
-__global__ __launch_bounds__(256) void project_prefill_f16(const unsigned char* gate,const unsigned char* up,PrefillRows view,
+__global__ __launch_bounds__(256) void project_quantized_prefill_f16(const unsigned char* gate,const unsigned char* up,PrefillRows view,
     unsigned hidden,unsigned outputs) {
     constexpr unsigned Batch=64U,Columns=256U,Outputs=Columns/2U;
     const unsigned batch=blockIdx.y,tile=blockIdx.x;

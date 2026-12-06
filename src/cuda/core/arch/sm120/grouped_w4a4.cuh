@@ -494,8 +494,8 @@ __global__ void __launch_bounds__((transfer_threads<Outputs, Rows, Panels>), 1) 
 }
 
 
-// ---- Small-M expert-tile launch (moeport B; tile table and grid adapted from vLLM (Apache-2.0), Inkling2 sm_120 overlay
-// moe_sm120.py _expert_gemm). A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
+// ---- Small-M expert tile launch. See src/core/NOTICE.md for the tile table and grid attribution.
+// A TilePolicy (grouped_w4a4_layout.hpp) is a trait of `projection`: no second body.
 // Activate: the gate-up epilogue of the incumbent decode tile (SiLU*up softcapped, BF16 rows at tiles.rebase_to in sorted order).
 template <class Policy, bool Bf16Out = false, bool Activate = false, class ProjArgs = contract::Args>
 constexpr auto small_m_projection() {

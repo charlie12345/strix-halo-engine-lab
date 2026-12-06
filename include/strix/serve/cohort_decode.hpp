@@ -977,6 +977,12 @@ struct CohortConfig {
     // turns when its startup calibration can price the next decode deadline.
     bool rolling_prefill = false;
     std::optional<RollingPrefillCost> rolling_prefill_cost;
+    // Prompt groups beside decoding lanes (STRIX_SERVE_DECODING_GROUP_ROWS=<rows>, 0 = off: one slice per group; bound
+    // by the CUDA TURBO wide program, never under EXACT): while lanes decode, a separate prompt group may take the
+    // executor's group passes (PrefillGroupCapacity::passes x member rows, at most this many rows) and up to
+    // kBurstMaxMembers members, as the cold burst does, so waiting prompts prefill several per pass instead of one
+    // or two per decode round. Scheduling only: every member runs its solo route class (the group's R1 contract).
+    std::uint32_t decoding_group_rows = 0U;
     // Prefix sharing inside a burst (the engine's data; needs a shared KV home in prompt mode and the unbounded
     // prompt schedule; STRIX_SERVE_BURST_PREFIX_ROWS=0 is the off switch): a waiting request whose prompt shares at
     // least burst_prefix_rows rows (cut down to a multiple of burst_prefix_align, leaving each prompt its last token)

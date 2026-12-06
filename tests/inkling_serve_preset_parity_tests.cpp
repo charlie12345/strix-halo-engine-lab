@@ -56,6 +56,7 @@ profile::Lookup lookup_of(const Env& env) {
     // Each case is one process start: the CUDA TURBO program exports its fixed depth band, so drop a value a
     // previous case exported (an explicit value in `env` is still read through the lookup).
     unsetenv("STRIX_SERVE_FIXED_DEPTH");
+    unsetenv("STRIX_SERVE_DECODING_GROUP_ROWS");
     return [&env](const char* key) -> const char* {
         const auto it = env.find(key);
         return it == env.end() ? nullptr : it->second.c_str();
@@ -232,6 +233,9 @@ int main() {
                   "CUDA TURBO program binds the W8A8 row band");
             check(cuda_turbo ? (depth && std::string_view(depth) == "512") : (!depth || std::string_view(depth) != "512"),
                   "CUDA TURBO program binds the 512-row fixed depth band");
+            const char* group_rows = profile::environment(cuda_lookup, "STRIX_SERVE_DECODING_GROUP_ROWS");
+            check(cuda_turbo ? (group_rows && std::string_view(group_rows) == "8192") : group_rows == nullptr,
+                  "CUDA TURBO program binds the 8192-row decoding prompt groups");
             const char* hip_w8 = profile::environment(lookup, "STRIX_INK_TENSOR_W8A8");
             check(!hip_w8 || std::string_view(hip_w8) != "band", "HIP skips the CUDA W8A8 row band member");
         }
@@ -317,6 +321,8 @@ int main() {
                                           program &&
                                       (s.receipt.find("STRIX_CUDA_DECODE_LANE_ROWS8=1(bound)") != std::string::npos) ==
                                           program &&
+                                      (s.receipt.find("STRIX_SERVE_DECODING_GROUP_ROWS=8192(bound)") !=
+                                       std::string::npos) == program &&
                                       s.receipt.find("STRIX_SERVE_WIDE_MIXED_GRAPHS=1(bound)") != std::string::npos,
                                   "serve switches bound " + tag);
                             check(s.receipt.find("(absent)") == std::string::npos, "every member present " + tag);
@@ -427,6 +433,7 @@ int main() {
     check(server(Env{{"STRIX_SERVE_PRESET", "1"}}, std::nullopt, "cuda", profile::Name::fast).refused, "value 1 refused");
     // The serve-core members reach the process environment the serve core reads (both paths call the one binder).
     check(envcfg::lookup_unrecorded("STRIX_SERVE_FIXED_DEPTH") == nullptr &&
+              envcfg::lookup_unrecorded("STRIX_SERVE_DECODING_GROUP_ROWS") == nullptr &&
               envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS") != nullptr &&
               std::string_view(envcfg::lookup_unrecorded("STRIX_SERVE_WIDE_MIXED_GRAPHS")) == "1" &&
               envcfg::lookup_unrecorded("STRIX_MOE_EXPERT_GEMM") != nullptr &&

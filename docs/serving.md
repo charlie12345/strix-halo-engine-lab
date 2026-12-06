@@ -178,6 +178,15 @@ settle_rounds=3 band_rows=<rows>`; at close the same tag reports `rounds`, `chai
 and `stretches`. A miss rebuilds the drafter context of that round's lanes, so the chain pays on cohorts whose lanes
 stay together. CUDA only (HIP declines with `reason=backend`). Scheduling only: the verify rows run the same target program.
 
+## Prompt groups beside decoding lanes
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<rows>` (default 0 = off; the CUDA TURBO wide program binds 8192; EXACT never runs
+it) lets a separate prompt group formed while lanes decode take the executor's group passes (passes x member rows,
+at most `<rows>`) and up to 64 members, as the cold burst does. Without it, such a group holds one prompt slice
+(128 rows by default on CUDA), so a burst of short prompts prefills one or two per decode round. Startup prints
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: every member runs its solo
+route class, as in any prompt group.
+
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

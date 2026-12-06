@@ -56,11 +56,11 @@ __device__ __forceinline__ float4 load_x4(const float* x_rows, const std::uint16
         return *reinterpret_cast<const float4*>(x_rows + row * kNormalizedPitch + col);
     }
 }
-template <bool Compact = false>
-__global__ __launch_bounds__(256) void hc_norm_kernel(const std::uint16_t* __restrict__ input, const float* __restrict__ norm,
+template <bool Compact = false, class Stream = std::uint16_t>
+__global__ __launch_bounds__(256) void hc_norm_kernel(const Stream* __restrict__ input, const float* __restrict__ norm,
     float epsilon, float* __restrict__ normalized, am::Tables t) {
     const unsigned row = blockIdx.x, stream = blockIdx.y, lane = threadIdx.x;
-    const std::uint16_t* in = input + static_cast<std::size_t>(row) * kWide + stream * kHidden;
+    const Stream* in = input + static_cast<std::size_t>(row) * kWide + stream * kHidden;
     float* out = normalized + static_cast<std::size_t>(row) * kNormalizedPitch + stream * kHidden;
     __shared__ float reduction[256];
     __shared__ float inverse;
@@ -68,7 +68,7 @@ __global__ __launch_bounds__(256) void hc_norm_kernel(const std::uint16_t* __res
     float sum = 0.0F;
 #pragma unroll
     for (unsigned i = 0; i < kHidden / 256U; ++i) {  // features lane, lane + 256, ... ascending
-        values[i] = bf16_to_float(in[lane + 256U * i]);
+        values[i] = activation_value(in[lane + 256U * i]);
         sum = __fmaf_rn(values[i], values[i], sum);
     }
     reduction[lane] = sum;
@@ -296,10 +296,12 @@ constexpr unsigned kOutSigRows = kOutMixRows;
 // Batched (lever qwen_hc_output_batched_sigmoid, default on): the fused epilogue takes kOutSigRows rows x 4 streams per step and
 // computes their sigmoids with amd_sigmoid_batch (all table gathers issued before the first is consumed). Same values, same
 // mix order; only the memory schedule differs. Off: the per-element amd_sigmoid loop (kOutMixRows rows per step).
-template <bool Fused, bool Compact = false, bool Batched = false>
+template <bool Fused, bool Compact = false, bool Batched = false, bool RouterCopy = false>
 __global__ __launch_bounds__(128) void hc_output_kernel(const float* __restrict__ normalized, std::uint32_t rows,
     const std::uint32_t* __restrict__ up_codes, const float* __restrict__ up_scales, std::uint16_t* __restrict__ output,
-    float* __restrict__ gates, am::Tables t, const std::uint16_t* __restrict__ xin = nullptr, const float* __restrict__ xnorm = nullptr) {
+    float* __restrict__ gates, am::Tables t, const std::uint16_t* __restrict__ xin = nullptr, const float* __restrict__ xnorm = nullptr,
+    float* __restrict__ router_input = nullptr) {
+    static_assert(!RouterCopy || (Fused && !Compact && !Batched));
     __shared__ __align__(16) float lows[kRank][kOutLowPitch];
     const unsigned row0 = blockIdx.x * kOutRows, f = blockIdx.y * kOutThreads + threadIdx.x;
     {   // all staging loads in flight before the first store (the chains are not live yet, so the 80 registers are free)
@@ -438,7 +440,12 @@ __global__ __launch_bounds__(128) void hc_output_kernel(const float* __restrict_
                 float mixed = 0.0F;
 #pragma unroll
                 for (unsigned s = 0; s < kStreams; ++s) mixed = __fmaf_rn(n[i][s], sig[i][s], mixed);
-                if (row < rows) output[static_cast<std::size_t>(row) * kHidden + f] = float_to_bf16(__fmul_rn(mixed, 0.25F));
+                if (row < rows) {
+                    const std::size_t i = static_cast<std::size_t>(row) * kHidden + f;
+                    const float value = __fmul_rn(mixed, 0.25F);
+                    output[i] = float_to_bf16(value);
+                    if constexpr (RouterCopy) router_input[i] = value;
+                }
             }
         }
     }

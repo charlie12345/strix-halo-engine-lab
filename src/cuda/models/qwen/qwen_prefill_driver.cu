@@ -65,6 +65,7 @@
 #include <nvtx3/nvToolsExt.h>
 
 #include <algorithm>
+#include <type_traits>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -398,6 +399,8 @@ __global__ void copy_slot_kernel(std::uint16_t* const* src_slot, std::uint16_t* 
 struct BlockFields {
     cudaStream_t stream = nullptr;
     std::uint32_t cap = 0;                     // rows per block (padded capacity)
+    float* final_wide_f32 = nullptr;
+    float *wide_a_f32 = nullptr, *wide_b_f32 = nullptr, *router_f32 = nullptr;
     std::uint16_t* final_wide = nullptr;       // wide rows after the last layer of the last run_block
     std::uint32_t* ids = nullptr;
     std::uint16_t *emb = nullptr, *wide_a = nullptr, *wide_b = nullptr, *hidden = nullptr, *step_out = nullptr;
@@ -1217,6 +1220,12 @@ void Prefill::Impl::allocate_block(std::uint32_t rows, std::uint32_t qsa_chunk, 
     emb = dev_zero<std::uint16_t>(R * kHidden, "emb");
     wide_a = dev_zero<std::uint16_t>(R * kWide, "wide a");
     wide_b = dev_zero<std::uint16_t>(R * kWide, "wide b");
+    if (engine_set && cfg.decode_f32_residual) {
+        const auto decode_rows = std::min(cap, kMaxWindowRows);
+        wide_a_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kWide, "FP32 wide a");
+        wide_b_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kWide, "FP32 wide b");
+        router_f32 = dev_zero<float>(std::uint64_t{decode_rows} * kHidden, "FP32 router input");
+    }
     tap = dev_zero<std::uint16_t>(qmd::tap_rows(kMaxWindowRows, cap) * kWide, "tap");  // window rows, then the block's (block_tap)
     hidden = dev_zero<std::uint16_t>(R * kHidden, "hidden");
     step_out = dev_zero<std::uint16_t>(R * kHidden, "step out");
@@ -1558,7 +1567,8 @@ ResidencyPlan plan_residency(const Config& config) {
     s.sessions = 1;
     s.positions = config.max_positions;
     const std::uint32_t full_rows = round_up(*std::max_element(config.block_schedule.begin(), config.block_schedule.end()), 16U);
-    s.scratch = scratch_estimate(full_rows);
+    const auto residual_bytes = config.decode_f32_residual ? std::uint64_t{kMaxWindowRows} * (2U * kWide + kHidden) * sizeof(float) : 0U;
+    s.scratch = scratch_estimate(full_rows) + residual_bytes;
     r.block_rows = full_rows;
     s.position_scratch = [full_rows](std::uint32_t positions) {
         return qsa::workspace_bytes(std::min(full_rows, 1024U), positions) +
@@ -1580,7 +1590,7 @@ ResidencyPlan plan_residency(const Config& config) {
     r.decision = resolve(r.options);
     if (r.decision.mode == strix::residency::Mode::tiered) {
         // the tiered route runs blocks of the exchange's rows: its scratch is smaller, so the pool is re-sized with it
-        s.scratch = scratch_estimate(kTierRows);
+        s.scratch = scratch_estimate(kTierRows) + residual_bytes;
         s.position_scratch = [](std::uint32_t positions) {
             return qsa::workspace_bytes(kTierRows, positions) +
                 std::uint64_t{positions} * qsa::kRotaryPairs * sizeof(qsa::RopeTable);
@@ -1902,11 +1912,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         ck(cudaMemcpyAsync(ids + seg[i].offset, seg[i].tokens, std::uint64_t{seg[i].rows} * 4, cudaMemcpyHostToDevice, stream), "ids");
     nv.push("embed");
     hc::token_embedding(w.get("token_embd.weight"), ids, pad, emb, stream);
-    hc::hyper_expand(emb, pad, wide_a, stream);
+    const bool f32_residual = window && cfg.decode_f32_residual;
+    if (f32_residual) hc::hyper_expand(emb, pad, wide_a_f32, stream);
+    else hc::hyper_expand(emb, pad, wide_a, stream);
     nv.pop();
     std::uint16_t* wide = wide_a;
     std::uint16_t* wide_next = wide_b;
-    const auto mix = [&](const void* norm, const void* inject_w, const hc::HcPacked& packed) {
+    float* wide_f32 = wide_a_f32;
+    float* wide_next_f32 = wide_b_f32;
+    const auto mix = [&](const void* norm, const void* inject_w, const hc::HcPacked& packed, float* router_input = nullptr) {
         hc::HcMixArgs a;
         a.input = wide;
         a.norm = static_cast<const float*>(norm);
@@ -1919,12 +1933,18 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         a.mma = cfg.forms.hc_mma && !window;  // FAST form on run()'s prefill blocks only; verify/step windows stay exact
         a.inject_exp = hc_inject_exp;
         a.workspace_layout = hc::HcWorkspaceLayout::automatic;
-        hc::hc_mix(a, tables, stream);
+        if (f32_residual) hc::hc_mix_f32(a, wide_f32, router_input, tables, stream);
+        else hc::hc_mix(a, tables, stream);
         executed_forms.hc_mma |= a.mma;
     };
     const auto inject = [&](const std::uint16_t* value) {
-        hc::inject(wide, value, injection, pad, wide_next, stream);
-        std::swap(wide, wide_next);
+        if (f32_residual) {
+            hc::inject(wide_f32, value, injection, pad, wide_next_f32, stream);
+            std::swap(wide_f32, wide_next_f32);
+        } else {
+            hc::inject(wide, value, injection, pad, wide_next, stream);
+            std::swap(wide, wide_next);
+        }
     };
     for (std::uint32_t l = 0; l < kLayers; ++l) {
         if (l == 1) {
@@ -1955,21 +1975,26 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
             // the tail carries the session's PLE conv history: per session, on its rows
             for (std::uint32_t i = 0; i < count; ++i) {
                 const std::uint64_t off = seg[i].offset;
-                pm::PleTailArgs ta{};
-                ta.keys = ple_keys + off * pm::kExpanded; ta.key_stride = pm::kExpanded;
-                ta.values = ple_values + off * pm::kHidden; ta.value_stride = pm::kHidden;
-                ta.input = wide + off * kWide; ta.input_stride = kWide;
-                ta.output = wide + off * kWide; ta.output_stride = kWide;
-                ta.conv_state = seg[i].s->ple_conv;
-                if (table_mode) { ta.conv_state = nullptr; ta.conv_state_slot = &seg_table[i].ple_conv; }
-                ta.norm_key = static_cast<const float*>(w.get("blk.1.ple_norm_key.weight"));
-                ta.norm_query = static_cast<const float*>(w.get("blk.1.ple_norm_query.weight"));
-                ta.norm_conv = static_cast<const float*>(w.get("blk.1.ple_norm_conv.weight"));
-                ta.conv = static_cast<const float*>(w.get("blk.1.ple_conv1d.weight"));
-                ta.gates = ple_gates + off * 4;
-                ta.rows = seg[i].rows;
-                ta.epsilon = 1e-6F;
-                pm::launch_ple_tail(ta, tables, stream);
+                const auto tail = [&](auto* residual) {
+                    using Stream = std::remove_pointer_t<decltype(residual)>;
+                    pm::PleTailArgsT<Stream> ta{};
+                    ta.keys = ple_keys + off * pm::kExpanded; ta.key_stride = pm::kExpanded;
+                    ta.values = ple_values + off * pm::kHidden; ta.value_stride = pm::kHidden;
+                    ta.input = residual + off * kWide; ta.input_stride = kWide;
+                    ta.output = residual + off * kWide; ta.output_stride = kWide;
+                    ta.conv_state = seg[i].s->ple_conv;
+                    if (table_mode) { ta.conv_state = nullptr; ta.conv_state_slot = &seg_table[i].ple_conv; }
+                    ta.norm_key = static_cast<const float*>(w.get("blk.1.ple_norm_key.weight"));
+                    ta.norm_query = static_cast<const float*>(w.get("blk.1.ple_norm_query.weight"));
+                    ta.norm_conv = static_cast<const float*>(w.get("blk.1.ple_norm_conv.weight"));
+                    ta.conv = static_cast<const float*>(w.get("blk.1.ple_conv1d.weight"));
+                    ta.gates = ple_gates + off * 4;
+                    ta.rows = seg[i].rows;
+                    ta.epsilon = 1e-6F;
+                    pm::launch_ple_tail(ta, tables, stream);
+                };
+                if (f32_residual) tail(wide_f32);
+                else tail(wide);
             }
         }
         nv.push("hc");
@@ -2087,10 +2112,12 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         }
         nv.push("hc");
         inject(step_out);
-        mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l]);
+        mix(lw[l].p[k_hc_ffn_norm], lw[l].p[k_hc_ffn_inject], hc_ffn[l], f32_residual ? router_f32 : nullptr);
         nv.pop();
         nv.push("moe_route");
-        hc::route_logits(hidden, static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]), moe_rows, logits, stream);
+        const auto* router_weights = static_cast<const float*>(lw[l].p[k_ffn_gate_inp_weight]);
+        if (f32_residual) hc::route_logits(router_f32, router_weights, moe_rows, logits, stream);
+        else hc::route_logits(hidden, router_weights, moe_rows, logits, stream);
         hc::route_select(logits, moe_rows, kTopK, true, tables, routes, route_w, stream);
         strix::cuda::core::route_tap(l, moe_rows, kTopK, kExperts, routes, route_w, stream);  // inactive: one cached test
         nv.pop();
@@ -2184,11 +2211,15 @@ void Prefill::Impl::run_block(const Segment* seg, std::uint32_t count, std::uint
         hc::combine(shared_out, routed_out, pad, combined, stream);
         inject(combined);
         nv.pop();
-        if (l == kLayers - 1U)
-            ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * kWide * 2, cudaMemcpyDeviceToDevice, stream), "tap");
+        if (l == kLayers - 1U) {
+            if (f32_residual) hc::draft_tap(wide_f32, pad, tap, stream);
+            else ck(cudaMemcpyAsync(window ? tap : block_tap(), wide, std::uint64_t{pad} * kWide * 2,
+                                    cudaMemcpyDeviceToDevice, stream), "tap");
+        }
         if (after_layer) after_layer(l);
     }
     final_wide = wide;
+    final_wide_f32 = f32_residual ? wide_f32 : nullptr;
     ck(cudaGetLastError(), "block launches");
     if (trace_file) {
         ck(cudaStreamSynchronize(stream), "expert trace sync");
@@ -2680,7 +2711,8 @@ void Prefill::Impl::step_tail(std::uint32_t rows) {
     a.injection = injection;
     a.output = hidden;
     a.workspace_layout = hc::HcWorkspaceLayout::automatic;
-    hc::hc_mix(a, tables, stream);
+    if (final_wide_f32) hc::hc_mix_f32(a, final_wide_f32, nullptr, tables, stream);
+    else hc::hc_mix(a, tables, stream);
     const void* head = w.get("output.weight");
     static const bool head1 = strix::envcfg::flag("STRIX_QRTX_HEAD1", false);
     if (head1)  // reference seam: the one-row kernel per row
@@ -3497,6 +3529,9 @@ void Prefill::Impl::free_block(BlockFields& b) noexcept {
                    b.csr.slots, b.csr.batch_experts, b.csr.batch_begins, b.csr.tile_count, b.csr.tile_experts, b.csr.tile_begins, b.tap,
                    b.ple_ids, b.ple_rows, b.ple_keys, b.ple_values, b.ple_gates, b.ple_status, b.mtp_ws, b.mtp_next, b.mtp_status};
     for (void* d : dev) if (d) cudaFree(d);
+    if (b.wide_a_f32) cudaFree(b.wide_a_f32);
+    if (b.wide_b_f32) cudaFree(b.wide_b_f32);
+    if (b.router_f32) cudaFree(b.router_f32);
     void* host[] = {b.ple_ids_host, b.tok_pinned, b.next_pinned};
     for (void* h : host) if (h) cudaFreeHost(h);
     if (b.qws.pooled_keys || b.qws.block_scores || b.qws.selected || b.qws.scores) qsa::free_workspace(b.qws);

@@ -5,6 +5,7 @@
 #include "../../src/cuda/models/qwen/qwen_hc.cu"
 
 #include "strix/cuda/amd_math_tables.hpp"
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
@@ -102,6 +103,75 @@ std::vector<std::uint32_t> test_route_select(const std::vector<float>& logits, u
     return ids;
 }
 
+// All widths exercise the launchers used by the resident decode, including the padded 9..16-row regime.
+void test_fp32_residual(const am::Tables& tables) {
+    constexpr unsigned max_rows = 16U;
+    std::vector<std::uint16_t> embedding(max_rows * kHidden);
+    for (auto& value : embedding) value = bf16(nrm(0.5F));
+    std::vector<float> router_weights(std::size_t{kExperts} * kHidden);
+    for (auto& value : router_weights) value = nrm(0.03F);
+    std::vector<std::int8_t> down(kRank * kWide);
+    for (auto& code : down) code = static_cast<std::int8_t>(static_cast<int>(rng() % 255U) - 127);
+    std::vector<std::uint32_t> up(std::size_t{kRank / 4U} * kWide);
+    for (auto& code : up) code = static_cast<std::uint32_t>(rng());
+    HcPacked weights{dev(down), dev(std::vector<float>(kRank * (kWide / 32U), 0.0004F)),
+        dev(up), dev(std::vector<float>((kRank / 32U) * kWide, 0.0004F))};
+    auto* norm = dev(std::vector<float>(kWide, 1.0F));
+    auto* inject_weights = dev(std::vector<float>(kWide * kStreams, 0.0003F));
+    auto* input = dev(embedding);
+    auto* router = dev(router_weights);
+    auto* wide = dev(std::vector<float>(max_rows * kWide));
+    auto* next_wide = dev(std::vector<float>(max_rows * kWide));
+    auto* normalized = dev(std::vector<float>(max_rows * kNormalizedPitch));
+    auto* injection = dev(std::vector<float>(max_rows * kStreams));
+    auto* hidden = dev(std::vector<std::uint16_t>(max_rows * kHidden));
+    auto* router_input = dev(std::vector<float>(max_rows * kHidden));
+    auto* logits = dev(std::vector<float>(max_rows * kExperts));
+    auto* tap = dev(std::vector<std::uint16_t>(max_rows * kWide));
+    const auto run = [&](unsigned first, unsigned rows) {
+        HcMixArgs args;
+        args.norm = norm;
+        args.inject = inject_weights;
+        args.packed = weights;
+        args.rows = rows;
+        args.normalized = normalized + first * kNormalizedPitch;
+        args.injection = injection + first * kStreams;
+        args.output = hidden + first * kHidden;
+        auto* residual = wide + first * kWide;
+        auto* next = next_wide + first * kWide;
+        auto* raw = router_input + first * kHidden;
+        hyper_expand(input + first * kHidden, rows, residual, nullptr);
+        hc_mix_f32(args, residual, nullptr, tables, nullptr);
+        inject(residual, args.output, args.injection, rows, next, nullptr);
+        hc_mix_f32(args, next, raw, tables, nullptr);
+        route_logits(raw, router, rows, logits + first * kExperts, nullptr);
+        draft_tap(next, rows, tap + first * kWide, nullptr);
+    };
+    for (unsigned row = 0; row < max_rows; ++row) run(row, 1U);
+    const auto serial_residual = host(next_wide, max_rows * kWide);
+    const auto serial_router = host(router_input, max_rows * kHidden);
+    const auto serial_logits = host(logits, max_rows * kExperts);
+    const auto serial_tap = host(tap, max_rows * kWide);
+    const auto serial_hidden = host(hidden, max_rows * kHidden);
+    const auto has_fp32_bits = [](const auto& values) {
+        return std::any_of(values.begin(), values.end(), [](float v) { return (std::bit_cast<std::uint32_t>(v) & 0xffffU) != 0; });
+    };
+    verdict("wide residual and router retain FP32", 1U, has_fp32_bits(serial_residual) && has_fp32_bits(serial_router));
+    for (const unsigned rows : {2U, 4U, 8U, 9U, 16U}) {
+        run(0, rows);
+        const auto matches = [rows](const auto& expected, const auto* device, unsigned width) {
+            const auto result = host(device, rows * width);
+            return std::memcmp(result.data(), expected.data(), result.size() * sizeof(*device)) == 0;
+        };
+        verdict("FP32 residual, router, draft tap and hidden match serial", rows,
+            matches(serial_residual, next_wide, kWide) && matches(serial_router, router_input, kHidden) &&
+            matches(serial_logits, logits, kExperts) && matches(serial_tap, tap, kWide) && matches(serial_hidden, hidden, kHidden));
+    }
+    void* buffers[] = {weights.down_codes, weights.down_scales, weights.up_codes, weights.up_scales, norm, inject_weights,
+        input, router, wide, next_wide, normalized, injection, hidden, router_input, logits, tap};
+    for (void* buffer : buffers) CK(cudaFree(buffer));
+}
+
 void test_route_exact(const am::Tables& tables) {
     constexpr unsigned rows = 32U;
     constexpr float neg_inf = -std::numeric_limits<float>::infinity();
@@ -187,6 +257,13 @@ template <unsigned R> void test_all(const std::vector<float>& wv, const std::vec
 
 int main(int argc, char** argv) {
     using namespace strix::cuda::qwen_hc;
+    if (argc == 3 && std::string_view(argv[1]) == "--fp32-residual") {
+        auto tables = am::load_tables(argv[2]);
+        test_fp32_residual(tables);
+        am::free_tables(tables);
+        std::printf("FP32 residual PASS %d FAIL %d\n", g_pass, g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--route-exact") {
         auto tables = am::load_tables(argv[2]);
         test_route_exact(tables);

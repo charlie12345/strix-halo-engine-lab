@@ -1,5 +1,5 @@
 #include "strix/device/runtime.hpp"
-#include "strix/session/draft_verify_runner.hpp"
+#include "strix/spec/verify/draft_verify_runner.hpp"
 #include "../src/core/row_transforms.hpp"
 #include "../src/spec/verify/resident_block_pass.hpp"
 #include "../src/spec/dflash/dflash_rows.hpp"

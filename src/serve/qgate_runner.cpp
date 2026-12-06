@@ -3,7 +3,7 @@
 #include "core/sha256.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/moe/route_file.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 #include "strix/serve/bpe_tokenizer.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/serve/serial_generation_cli.hpp"

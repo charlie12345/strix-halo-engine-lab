@@ -7,7 +7,7 @@
 
 #include <array>
 
-#include "strix/ds41_msvc_builtins.hpp"  // GLM math uses GCC builtins; no-op outside MSVC
+#include "strix/msvc_math_builtins.hpp"  // GLM math uses GCC builtins; no-op outside MSVC
 #include "glm/common/glm_math.hpp"
 #include "strix/attn/group_pool.hpp"
 

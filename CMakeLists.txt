@@ -64,7 +64,8 @@ include(cmake/StrixCli.cmake)
 # also in the CUDA-only modes below that return() early.
 cmake_language(DEFER CALL include "${CMAKE_CURRENT_SOURCE_DIR}/packaging/StrixPackaging.cmake")
 
-option(STRIX_LEGACY_MAINS "Build legacy Gemma4 and MiniMax serve executables" ON)
+# OFF: strix-gemma4-serve and strix-minimax-serve stay buildable by name but leave the default build and the packages.
+option(STRIX_LEGACY_MAINS "Build legacy Gemma4 and MiniMax serve executables by default" OFF)
 
 # Sampling policy and reference are also used by the standalone CUDA backends.
 find_package(Threads REQUIRED)
@@ -112,13 +113,6 @@ if(STRIX_EXPORT_OFFLINE_TUNING_PROVENANCE)
 endif()
 
 option(STRIX_ENABLE_HIP_RUNTIME "Build optional HIP allocation/runtime support" OFF)
-option(STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT "Use non-temporal weight loads in routed Q2_K decode down projections" OFF)
-if(STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT)
-    if(NOT STRIX_ENABLE_HIP_RUNTIME)
-        message(FATAL_ERROR "MALL Q2_K down pilot requires HIP runtime support")
-    endif()
-    set_property(SOURCE src/hip_ds41_formats.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT=1)
-endif()
 option(STRIX_FAMILY_DEEPSEEK41 "Build the deepseek41 model family module" ON)
 option(STRIX_FAMILY_QWEN35 "Build the qwen35 (Qwen3.8-27B dense) model family module" ON)
 option(STRIX_FAMILY_QWEN35_HIP "Build the qwen35 dense (Qwen3.8-27B) HIP decode app" OFF)
@@ -148,13 +142,6 @@ endif()
 if(STRIX_ENABLE_CUDA_TRELLIS AND (NOT STRIX_ENABLE_CUDA_DS41 OR NOT STRIX_FAMILY_DEEPSEEK41))
     message(FATAL_ERROR "STRIX_ENABLE_CUDA_TRELLIS requires STRIX_ENABLE_CUDA_DS41 and STRIX_FAMILY_DEEPSEEK41")
 endif()
-option(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT "Use non-temporal Q8_0 weight loads in shared-expert dense-A8 decode down projections" OFF)
-if(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT)
-    if(NOT STRIX_ENABLE_HIP_RUNTIME)
-        message(FATAL_ERROR "MALL shared down pilot requires HIP runtime support")
-    endif()
-    set_property(SOURCE src/hip_shared_expert_launcher.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT=1)
-endif()
 option(STRIX_BACKEND_CPU "Build the CPU backend scaffold (src/cpu) and its host tests" OFF)
 option(STRIX_USE_OPENSSL_SHA256 "Use OpenSSL for full-file SHA-256 verification" OFF)
 option(STRIX_CHECK_KERNEL_SCRATCH "Fail the build when a kernel's private scratch/spills exceed tools/kernel_scratch_allowance.txt (known kernels: their record in tools/kernel_scratch_known.txt)" OFF)
@@ -183,9 +170,10 @@ if(STRIX_HIP_COMPACT_PREFILL_STORAGE)
 endif()
 option(STRIX_ENABLE_EXPERIMENTAL_DENSE_TRELLIS "Build the explicit experimental dense trellis pack route" OFF)
 option(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE "Build standalone experimental Q4K A8G32 HIP probe" OFF)
-# OFF by default: with the Qwen 3.5 family its known-rows prefill kernels exceed the scratch budget (CI kernel scratch
-# check). The README build line sets it ON for the Qwen default route; without it Qwen refuses the A8 profile by name.
-option(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME "Build opt-in native Q4K A8G32 gate/up integration" OFF)
+# Default of the run-time switch STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME (the A8 kernels are in every HIP runtime
+# build; their known-rows kernels are recorded in tools/kernel_scratch_known.txt). The README build line sets it ON for
+# the Qwen default route; with the switch off Qwen refuses the A8 profile by name.
+option(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME "Default of the run-time Q4K A8G32 gate/up selection" OFF)
 set(STRIX_HC_REPACKED_ADMITTED_SCHEDULES "" CACHE STRING
     "Externally admitted HC research schedules (canonical ascending comma-separated subset of 31,32,33)")
 # This only validates syntax, never compiler/ISA or numerical admission. The
@@ -2435,7 +2423,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     strix_target_warnings(strix-direct-gpu-observe-driver)
 endif()
 
-if(BUILD_TESTING OR STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE OR STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
+if(BUILD_TESTING OR STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_q4k_a8_contract STATIC src/moe_q4k_a8_contract.cpp src/moe_a8_down_contract.cpp)
     target_include_directories(strix_q4k_a8_contract PUBLIC include PRIVATE src)
     target_compile_features(strix_q4k_a8_contract PUBLIC cxx_std_20)
@@ -5567,103 +5555,103 @@ int main() { return 0; }"
         endforeach()
     endif()
 
-    if(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE OR STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
-        # Only these isolated arithmetic TUs receive the strict experimental flags.
-        add_library(strix_q4k_a8_hip_probe STATIC src/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
-        target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
-        target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
-        foreach(target strix_q4k_a8_hip_probe)
-            target_include_directories(${target} PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
-            set_target_properties(${target} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(${target} PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(${target})
-        endforeach()
-        if(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE)
-            add_library(strix_q4k_a8_dot4_compile_probe OBJECT lab/q4k_a8/dot4_compile_probe.hip)
-            target_include_directories(strix_q4k_a8_dot4_compile_probe PRIVATE include "${STRIX_HIP_INCLUDE_DIR}")
-            # This object is the native gfx1151 instruction probe.
-            set_target_properties(strix_q4k_a8_dot4_compile_probe PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES gfx1151)
-            target_compile_options(strix_q4k_a8_dot4_compile_probe PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix_q4k_a8_dot4_compile_probe)
-        endif()
-        if(BUILD_TESTING AND STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE)
-            add_executable(strix-hip-moe-a8-union-tests tests/hip_moe_a8_union_tests.hip)
-            target_link_libraries(strix-hip-moe-a8-union-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
-            set_target_properties(strix-hip-moe-a8-union-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            strix_target_warnings(strix-hip-moe-a8-union-tests)
-            add_test(NAME strix-hip-moe-a8-union-tests COMMAND strix-hip-moe-a8-union-tests)
-            add_executable(strix-hip-moe-a8-down-tests tests/hip_moe_a8_down_tests.hip)
-            target_link_libraries(strix-hip-moe-a8-down-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
-            set_target_properties(strix-hip-moe-a8-down-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-moe-a8-down-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-moe-a8-down-tests)
-            add_test(NAME strix-hip-moe-a8-down-tests COMMAND strix-hip-moe-a8-down-tests)
-            add_executable(strix-hip-moe-wmma-prefill-tests tests/hip_moe_wmma_prefill_tests.hip)
-            target_link_libraries(strix-hip-moe-wmma-prefill-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
-            set_target_properties(strix-hip-moe-wmma-prefill-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-moe-wmma-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-moe-wmma-prefill-tests)
-            add_executable(strix-hip-moe-f16x-kquant-prefill-tests tests/hip_moe_f16x_kquant_prefill_tests.hip)  # f16x K-quant envelope (Q4_K/Q6_K down, top-16, clamp)
-            target_link_libraries(strix-hip-moe-f16x-kquant-prefill-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
-            set_target_properties(strix-hip-moe-f16x-kquant-prefill-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-moe-f16x-kquant-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-moe-f16x-kquant-prefill-tests)
-            add_test(NAME strix-hip-moe-f16x-kquant-prefill-tests COMMAND strix-hip-moe-f16x-kquant-prefill-tests)
-            add_executable(strix-hip-route-prune-tests tests/hip_route_prune_tests.hip)  # shared RoutePrune policy + pruned CSR plan
-            target_link_libraries(strix-hip-route-prune-tests PRIVATE strix_core)
-            set_target_properties(strix-hip-route-prune-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-route-prune-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-route-prune-tests)
-            add_test(NAME strix-hip-route-prune-tests COMMAND strix-hip-route-prune-tests)
-            add_executable(strix-hip-exact-reduce-tests tests/hip_exact_reduce_tests.hip)  # core/ordered_reduce trees + CSR wave scan vs the LDS loops
-            target_link_libraries(strix-hip-exact-reduce-tests PRIVATE strix_core)
-            set_target_properties(strix-hip-exact-reduce-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-exact-reduce-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-exact-reduce-tests)
-            add_test(NAME strix-hip-exact-reduce-tests COMMAND strix-hip-exact-reduce-tests)
-            # Shared group-indexer device cores (pool, exact decode scan, AlwaysOwn select binding) vs the host oracle.
-            add_executable(strix-hip-group-pool-tests tests/hip_group_pool_tests.hip src/attn/group_indexer_ref.cpp)
-            set_target_properties(strix-hip-group-pool-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_include_directories(strix-hip-group-pool-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
-            target_compile_options(strix-hip-group-pool-tests PRIVATE -fno-fast-math -ffp-contract=off
-                "$<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee>")
-            strix_target_warnings(strix-hip-group-pool-tests)
-            add_test(NAME strix-hip-group-pool-tests COMMAND strix-hip-group-pool-tests)
-            # Shared Engram row kernel (DS41 decode, Hy4 head_rms_bf16) and MoE route / combine kernels (Hy4 preset / glm5) vs host oracles.
-            add_executable(strix-hip-hy4-routed-tests tests/hip_hy4_routed_tests.hip)
-            set_target_properties(strix-hip-hy4-routed-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_include_directories(strix-hip-hy4-routed-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
-            target_compile_options(strix-hip-hy4-routed-tests PRIVATE -fno-fast-math -ffp-contract=off
-                "$<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee>")
-            strix_target_warnings(strix-hip-hy4-routed-tests)
-            add_test(NAME strix-hip-hy4-routed-tests COMMAND strix-hip-hy4-routed-tests)
-            add_test(NAME strix-hip-moe-wmma-prefill-tests COMMAND strix-hip-moe-wmma-prefill-tests)
-            add_test(NAME strix-hip-moe-route-bf16-tests COMMAND strix-hip-moe-wmma-prefill-tests route-bf16)
-            add_test(NAME strix-hip-moe-prefill-pool16k-tests COMMAND strix-hip-moe-wmma-prefill-tests pool16k)
-            add_test(NAME strix-hip-moe-prepared-layout-tests COMMAND strix-hip-moe-wmma-prefill-tests prepared-layout)
-            add_test(NAME strix-hip-moe-direct-b-tests COMMAND strix-hip-moe-wmma-prefill-tests direct-b)
-            add_test(NAME strix-hip-moe-prefill-schedule-tests COMMAND strix-hip-moe-wmma-prefill-tests schedule)
-            add_test(NAME strix-hip-moe-prefill-gsq-tests COMMAND strix-hip-moe-wmma-prefill-tests gsq)
-            add_test(NAME strix-hip-moe-prefill-tile64-tests COMMAND strix-hip-moe-wmma-prefill-tests tile64)
-            add_executable(strix-hip-q4k-a8-probe-tests tests/hip_moe_q4k_a8_probe_tests.hip $<TARGET_OBJECTS:strix_q4k_a8_dot4_compile_probe>)
-            target_link_libraries(strix-hip-q4k-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_core)
-            set_target_properties(strix-hip-q4k-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-q4k-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-q4k-a8-probe-tests)
-            add_test(NAME strix-hip-q4k-a8-probe-tests COMMAND strix-hip-q4k-a8-probe-tests)
-            add_executable(strix-hip-q5k-a8-probe-tests tests/hip_moe_q5k_a8_probe_tests.hip)
-            target_link_libraries(strix-hip-q5k-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_core)
-            set_target_properties(strix-hip-q5k-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-q5k-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-q5k-a8-probe-tests)
-            add_test(NAME strix-hip-q5k-a8-probe-tests COMMAND strix-hip-q5k-a8-probe-tests)
-            add_executable(strix-hip-q20-a8-probe-tests tests/hip_moe_q20_a8_probe_tests.hip)
-            target_link_libraries(strix-hip-q20-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
-            set_target_properties(strix-hip-q20-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
-            target_compile_options(strix-hip-q20-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
-            strix_target_warnings(strix-hip-q20-a8-probe-tests)
-            add_test(NAME strix-hip-q20-a8-probe-tests COMMAND strix-hip-q20-a8-probe-tests)
-        endif()
+    # The A8 kernels are built into every HIP runtime build; STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME selects them at
+    # launch (strix/q4k_a8_runtime.hpp) and the CMake option of the same name is only its default.
+    # Only these isolated arithmetic TUs receive the strict experimental flags.
+    add_library(strix_q4k_a8_hip_probe STATIC tools/bench/hip/hip_moe_q4k_a8_probe.hip src/hip_moe_q4k_a8_known_rows.hip)
+    target_compile_definitions(strix_q4k_a8_hip_probe PUBLIC STRIX_DPP_REDUCE=$<BOOL:${STRIX_DPP_REDUCE}>)
+    target_link_libraries(strix_q4k_a8_hip_probe PUBLIC strix_q4k_a8_contract "${STRIX_HIP_RUNTIME_LIBRARY}")
+    foreach(target strix_q4k_a8_hip_probe)
+        target_include_directories(${target} PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
+        set_target_properties(${target} PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(${target} PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(${target})
+    endforeach()
+    if(STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE)
+        add_library(strix_q4k_a8_dot4_compile_probe OBJECT lab/q4k_a8/dot4_compile_probe.hip)
+        target_include_directories(strix_q4k_a8_dot4_compile_probe PRIVATE include "${STRIX_HIP_INCLUDE_DIR}")
+        # This object is the native gfx1151 instruction probe.
+        set_target_properties(strix_q4k_a8_dot4_compile_probe PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES gfx1151)
+        target_compile_options(strix_q4k_a8_dot4_compile_probe PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix_q4k_a8_dot4_compile_probe)
+    endif()
+    if(BUILD_TESTING AND STRIX_BUILD_EXPERIMENTAL_Q4K_A8_PROBE)
+        add_executable(strix-hip-moe-a8-union-tests tests/hip_moe_a8_union_tests.hip)
+        target_link_libraries(strix-hip-moe-a8-union-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
+        set_target_properties(strix-hip-moe-a8-union-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        strix_target_warnings(strix-hip-moe-a8-union-tests)
+        add_test(NAME strix-hip-moe-a8-union-tests COMMAND strix-hip-moe-a8-union-tests)
+        add_executable(strix-hip-moe-a8-down-tests tests/hip_moe_a8_down_tests.hip)
+        target_link_libraries(strix-hip-moe-a8-down-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
+        set_target_properties(strix-hip-moe-a8-down-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-moe-a8-down-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-moe-a8-down-tests)
+        add_test(NAME strix-hip-moe-a8-down-tests COMMAND strix-hip-moe-a8-down-tests)
+        add_executable(strix-hip-moe-wmma-prefill-tests tests/hip_moe_wmma_prefill_tests.hip)
+        target_link_libraries(strix-hip-moe-wmma-prefill-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
+        set_target_properties(strix-hip-moe-wmma-prefill-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-moe-wmma-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-moe-wmma-prefill-tests)
+        add_executable(strix-hip-moe-f16x-kquant-prefill-tests tests/hip_moe_f16x_kquant_prefill_tests.hip)  # f16x K-quant envelope (Q4_K/Q6_K down, top-16, clamp)
+        target_link_libraries(strix-hip-moe-f16x-kquant-prefill-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
+        set_target_properties(strix-hip-moe-f16x-kquant-prefill-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-moe-f16x-kquant-prefill-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-moe-f16x-kquant-prefill-tests)
+        add_test(NAME strix-hip-moe-f16x-kquant-prefill-tests COMMAND strix-hip-moe-f16x-kquant-prefill-tests)
+        add_executable(strix-hip-route-prune-tests tests/hip_route_prune_tests.hip)  # shared RoutePrune policy + pruned CSR plan
+        target_link_libraries(strix-hip-route-prune-tests PRIVATE strix_core)
+        set_target_properties(strix-hip-route-prune-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-route-prune-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-route-prune-tests)
+        add_test(NAME strix-hip-route-prune-tests COMMAND strix-hip-route-prune-tests)
+        add_executable(strix-hip-exact-reduce-tests tests/hip_exact_reduce_tests.hip)  # core/ordered_reduce trees + CSR wave scan vs the LDS loops
+        target_link_libraries(strix-hip-exact-reduce-tests PRIVATE strix_core)
+        set_target_properties(strix-hip-exact-reduce-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-exact-reduce-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-exact-reduce-tests)
+        add_test(NAME strix-hip-exact-reduce-tests COMMAND strix-hip-exact-reduce-tests)
+        # Shared group-indexer device cores (pool, exact decode scan, AlwaysOwn select binding) vs the host oracle.
+        add_executable(strix-hip-group-pool-tests tests/hip_group_pool_tests.hip src/attn/group_indexer_ref.cpp)
+        set_target_properties(strix-hip-group-pool-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-group-pool-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+        target_compile_options(strix-hip-group-pool-tests PRIVATE -fno-fast-math -ffp-contract=off
+            "$<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee>")
+        strix_target_warnings(strix-hip-group-pool-tests)
+        add_test(NAME strix-hip-group-pool-tests COMMAND strix-hip-group-pool-tests)
+        # Shared Engram row kernel (DS41 decode, Hy4 head_rms_bf16) and MoE route / combine kernels (Hy4 preset / glm5) vs host oracles.
+        add_executable(strix-hip-hy4-routed-tests tests/hip_hy4_routed_tests.hip)
+        set_target_properties(strix-hip-hy4-routed-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_include_directories(strix-hip-hy4-routed-tests PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+        target_compile_options(strix-hip-hy4-routed-tests PRIVATE -fno-fast-math -ffp-contract=off
+            "$<$<COMPILE_LANGUAGE:HIP>:${STRIX_HIP_WAVE32_FLAG};-fhip-fp32-correctly-rounded-divide-sqrt;-fdenormal-fp-math=ieee>")
+        strix_target_warnings(strix-hip-hy4-routed-tests)
+        add_test(NAME strix-hip-hy4-routed-tests COMMAND strix-hip-hy4-routed-tests)
+        add_test(NAME strix-hip-moe-wmma-prefill-tests COMMAND strix-hip-moe-wmma-prefill-tests)
+        add_test(NAME strix-hip-moe-route-bf16-tests COMMAND strix-hip-moe-wmma-prefill-tests route-bf16)
+        add_test(NAME strix-hip-moe-prefill-pool16k-tests COMMAND strix-hip-moe-wmma-prefill-tests pool16k)
+        add_test(NAME strix-hip-moe-prepared-layout-tests COMMAND strix-hip-moe-wmma-prefill-tests prepared-layout)
+        add_test(NAME strix-hip-moe-direct-b-tests COMMAND strix-hip-moe-wmma-prefill-tests direct-b)
+        add_test(NAME strix-hip-moe-prefill-schedule-tests COMMAND strix-hip-moe-wmma-prefill-tests schedule)
+        add_test(NAME strix-hip-moe-prefill-gsq-tests COMMAND strix-hip-moe-wmma-prefill-tests gsq)
+        add_test(NAME strix-hip-moe-prefill-tile64-tests COMMAND strix-hip-moe-wmma-prefill-tests tile64)
+        add_executable(strix-hip-q4k-a8-probe-tests tests/hip_moe_q4k_a8_probe_tests.hip $<TARGET_OBJECTS:strix_q4k_a8_dot4_compile_probe>)
+        target_link_libraries(strix-hip-q4k-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_core)
+        set_target_properties(strix-hip-q4k-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-q4k-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-q4k-a8-probe-tests)
+        add_test(NAME strix-hip-q4k-a8-probe-tests COMMAND strix-hip-q4k-a8-probe-tests)
+        add_executable(strix-hip-q5k-a8-probe-tests tests/hip_moe_q5k_a8_probe_tests.hip)
+        target_link_libraries(strix-hip-q5k-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_core)
+        set_target_properties(strix-hip-q5k-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-q5k-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-q5k-a8-probe-tests)
+        add_test(NAME strix-hip-q5k-a8-probe-tests COMMAND strix-hip-q5k-a8-probe-tests)
+        add_executable(strix-hip-q20-a8-probe-tests tests/hip_moe_q20_a8_probe_tests.hip)
+        target_link_libraries(strix-hip-q20-a8-probe-tests PRIVATE strix_q4k_a8_hip_probe strix_q4k_a8_contract strix_core strix_hip_runtime)
+        set_target_properties(strix-hip-q20-a8-probe-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
+        target_compile_options(strix-hip-q20-a8-probe-tests PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fhip-fp32-correctly-rounded-divide-sqrt -fdenormal-fp-math=ieee)
+        strix_target_warnings(strix-hip-q20-a8-probe-tests)
+        add_test(NAME strix-hip-q20-a8-probe-tests COMMAND strix-hip-q20-a8-probe-tests)
     endif()
 
     add_library(strix_hip_runtime STATIC
@@ -5709,7 +5697,7 @@ int main() { return 0; }"
         src/hip_hyper_mix_launcher.hip
         src/hip_qwen_rotary_table.hip
         src/hip_indexed_attention_launcher.hip
-        src/hip_qsa_selection_diagnostic.hip
+        tools/bench/hip/hip_qsa_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp
         src/hip_direct_gpu_pool_allocator.cpp
@@ -5787,11 +5775,10 @@ int main() { return 0; }"
         "${STRIX_HIP_RUNTIME_LIBRARY}"
         strix_tiled_core
     )
-    if(STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME)
-        target_link_libraries(strix_hip_runtime PUBLIC strix_q4k_a8_hip_probe)
-        target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1)
-    endif()
-    set_source_files_properties(src/hip_qsa_selection_diagnostic.hip
+    target_link_libraries(strix_hip_runtime PUBLIC strix_q4k_a8_hip_probe)
+    target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1
+        STRIX_Q4K_A8_RUNTIME_DEFAULT=$<BOOL:${STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME}>)
+    set_source_files_properties(tools/bench/hip/hip_qsa_selection_diagnostic.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math")
     set_source_files_properties(src/core/lowprec_hip/dense_trellis.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
@@ -6277,7 +6264,7 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-lane-chain-hyper-projection-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-lane-chain-hyper-projection-tests)
         add_test(NAME strix-hip-lane-chain-hyper-projection-tests COMMAND strix-hip-lane-chain-hyper-projection-tests)
-        add_library(strix_hc_repacked_diagnostic STATIC src/hip_hc_repacked_diagnostic.hip)
+        add_library(strix_hc_repacked_diagnostic STATIC tools/bench/hip/hip_hc_repacked_diagnostic.hip)
         target_include_directories(strix_hc_repacked_diagnostic PUBLIC include)
         set_target_properties(strix_hc_repacked_diagnostic PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix_hc_repacked_diagnostic PUBLIC strix_core "${STRIX_HIP_RUNTIME_LIBRARY}")
@@ -7670,7 +7657,9 @@ if(BUILD_TESTING AND NOT STRIX_CUDA_DS41_ONLY)
     add_test(NAME strix-deepseek41-serve-observe-tests COMMAND strix-deepseek41-serve-observe-tests)
 endif()
 if(STRIX_ENABLE_HIP_RUNTIME)
-    add_library(strix_ds41_hip STATIC src/hip_ds41_formats.hip src/hip_ds41_routes_fast.hip src/hip_ds41_expert_tp.hip)
+    # src/hip_ds41_formats_mall_q2_nt.hip: the non-temporal Q2_K instance selected at run time by STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT=1.
+    add_library(strix_ds41_hip STATIC src/hip_ds41_formats.hip src/hip_ds41_formats_mall_q2_nt.hip src/hip_ds41_routes_fast.hip
+        src/hip_ds41_expert_tp.hip)
     target_link_libraries(strix_ds41_hip PUBLIC strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_include_directories(strix_ds41_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
     if(BUILD_TESTING)
@@ -7718,37 +7707,51 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_test(NAME strix-hip-ds41-fast-dense-tests COMMAND strix-hip-ds41-fast-dense-tests --no-timing)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-fast-dense-tests)
     endif()
-    option(STRIX_DS41_PREFILL_FP16_LT "Build optional FP16 dense prefill backend" OFF)
-    if(STRIX_DS41_PREFILL_FP16_LT)
-        # Same toolkit as the HIP compiler: ROCM_PATH, then the compiler's ROCm root, then the system default.
+    # hipBLASLt availability is a build capability. The registered
+    # STRIX_DS41_PREFILL_FP16_DENSE runtime lever still defaults to off.
+    if(UNIX)
         find_library(STRIX_HIPBLASLT_LIBRARY NAMES hipblaslt
-            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" PATH_SUFFIXES lib lib64
-            PATHS /opt/rocm /opt/rocm/core-10.1 REQUIRED)
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES lib lib64)
+        find_path(STRIX_HIPBLASLT_INCLUDE_DIR NAMES hipblaslt/hipblaslt-ext.hpp
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" "${STRIX_HIP_INCLUDE_DIR}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES include)
+    endif()
+    if(UNIX AND STRIX_HIPBLASLT_LIBRARY AND EXISTS "${STRIX_HIPBLASLT_LIBRARY}" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt.h" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt-ext.hpp")
         target_sources(strix_ds41_layer_hip PRIVATE src/hip_ds41_dense_fp16.hip)
+        target_include_directories(strix_ds41_layer_hip SYSTEM PRIVATE "${STRIX_HIPBLASLT_INCLUDE_DIR}")
         target_link_libraries(strix_ds41_layer_hip PUBLIC "${STRIX_HIPBLASLT_LIBRARY}")
         get_filename_component(strix_hipblaslt_real "${STRIX_HIPBLASLT_LIBRARY}" REALPATH)
         get_filename_component(strix_hipblaslt_dir "${strix_hipblaslt_real}" DIRECTORY)
         target_link_options(strix_ds41_layer_hip INTERFACE "-Wl,-rpath,${strix_hipblaslt_dir}")
 
-        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_DS41_PREFILL_FP16_LT=1)
-        add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
-        target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
-        list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
-
+        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_HAS_DS41_PREFILL_FP16_LT=1)
+        if(BUILD_TESTING OR STRIX_DS41_PREFILL_FP16_LT)
+            add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
+            target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
+            list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
+        endif()
+    elseif(STRIX_DS41_PREFILL_FP16_LT)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 FP16 prefill backend requires the hipBLASLt library and headers")
     endif()
     # Trellis dense sites (ds41_trellis.hpp): device side on the external trellis library (C ABI 1, a static archive
     # checked by its SHA256). No default location: pass -DSTRIX_DS41_TRELLIS_LIBRARY=<archive> and
-    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. ON by default only where both are given and exist;
-    # OFF builds a stub that refuses STRIX_DS41_TRELLIS at load time, so every other build keeps working.
+    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. Link when both are available; pack selection is
+    # controlled at runtime by STRIX_DS41_TRELLIS and STRIX_DS41_TRELLIS_MIX.
     set(STRIX_DS41_TRELLIS_LIBRARY "" CACHE FILEPATH "Trellis library archive (with the dense-r1 and grouped GEMV APIs for the default dense_r1 adapter)")
     set(STRIX_DS41_TRELLIS_INCLUDE_DIR "" CACHE PATH "Directory with strix_trellis.h")
+    set(strix_ds41_trellis_available OFF)
     if(STRIX_DS41_TRELLIS_LIBRARY AND STRIX_DS41_TRELLIS_INCLUDE_DIR AND EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}"
        AND EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-        set(strix_ds41_trellis_default ON)
-    else()
-        set(strix_ds41_trellis_default OFF)
+        set(strix_ds41_trellis_available ON)
+    elseif(STRIX_DS41_TRELLIS)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 trellis backend requires STRIX_DS41_TRELLIS_LIBRARY (archive) and "
+                            "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
     endif()
-    option(STRIX_DS41_TRELLIS "Link the trellis library for the deepseek41 dense sites" ${strix_ds41_trellis_default})
     set(STRIX_DS41_TRELLIS_API "dense_r1" CACHE STRING "Trellis adapter: dense_r1 (qualified production identity), v12, tp03, splitk04")
     set_property(CACHE STRIX_DS41_TRELLIS_API PROPERTY STRINGS v12 tp03 splitk04 dense_r1)
     if(NOT STRIX_DS41_TRELLIS_API MATCHES "^(v12|tp03|splitk04|dense_r1)$")
@@ -7757,11 +7760,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
     add_library(strix_ds41_trellis_hip STATIC src/core/lowprec_hip/ds41_trellis.hip src/core/lowprec_hip/ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
     target_link_libraries(strix_ds41_trellis_hip PUBLIC strix_ds41_trellis strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_include_directories(strix_ds41_trellis_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
-    if(STRIX_DS41_TRELLIS)
-        if(NOT EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}" OR NOT EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-            message(FATAL_ERROR "STRIX_DS41_TRELLIS=ON needs STRIX_DS41_TRELLIS_LIBRARY (archive) and "
-                                "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
-        endif()
+    if(strix_ds41_trellis_available)
         if(NOT STRIX_DS41_TRELLIS_API STREQUAL "v12")
             target_compile_definitions(strix_ds41_trellis_hip PRIVATE STRIX_DS41_TRELLIS_PREPARED=1)
         endif()
@@ -7779,7 +7778,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix_ds41_trellis_hip PUBLIC "${STRIX_DS41_TRELLIS_LIBRARY}")
     endif()
     list(APPEND strix_ds41_hip_targets strix_ds41_trellis_hip)
-    if(BUILD_TESTING AND STRIX_DS41_TRELLIS)
+    if(BUILD_TESTING AND strix_ds41_trellis_available)
         # R-invariance of the library rows (GEMV R = 1..8, GEMM, the chunked linear) on real pack tensors; run explicitly on a GPU
         add_executable(strix-hip-ds41-trellis-tests tests/hip_ds41_trellis_tests.hip)
         target_link_libraries(strix-hip-ds41-trellis-tests PRIVATE strix_ds41_trellis_hip)
@@ -7890,8 +7889,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-ds41-rn-sel-bench tests/hip_ds41_rn_sel_bench.hip)
         target_link_libraries(strix-hip-ds41-rn-sel-bench PRIVATE strix_ds41_layer_hip)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-rn-sel-bench)
-        # Trellis attention projections bench (needs the trellis library, see STRIX_DS41_TRELLIS above).
-        if(STRIX_DS41_TRELLIS)
+        # Trellis attention projections bench needs the linked trellis library.
+        if(strix_ds41_trellis_available)
             add_executable(strix-hip-ds41-trellis-attn-bench tests/hip_ds41_trellis_attn_bench.hip)
             target_include_directories(strix-hip-ds41-trellis-attn-bench SYSTEM PRIVATE "${STRIX_DS41_TRELLIS_INCLUDE_DIR}")
             target_link_libraries(strix-hip-ds41-trellis-attn-bench PRIVATE strix_ds41_layer_hip "${STRIX_DS41_TRELLIS_LIBRARY}")
@@ -8908,14 +8907,17 @@ if(STRIX_FAMILY_MINIMAX)
                 set_target_properties(strix-hip-mmx-draft-bench PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
                 target_compile_options(strix-hip-mmx-draft-bench PRIVATE ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off)
             endif()
-            if(STRIX_LEGACY_MAINS)
-                add_executable(strix-minimax-serve apps/minimax_serve_main.cpp)
-                target_link_libraries(strix-minimax-serve PRIVATE strix_session_shell strix_minimax_session_service strix_cli
-                    strix_cli_inspection_bindings)
-                # Use the same installed or build-tree data as the shared launcher.
-                target_compile_definitions(strix-minimax-serve PRIVATE STRIX_MINIMAX_SERVE_SHIPPED_DATA=1)
-                target_compile_features(strix-minimax-serve PRIVATE cxx_std_20)
-                strix_target_warnings(strix-minimax-serve)
+            # Legacy serve main: in the default build only with STRIX_LEGACY_MAINS; otherwise built when named.
+            add_executable(strix-minimax-serve apps/minimax_serve_main.cpp)
+            target_link_libraries(strix-minimax-serve PRIVATE strix_session_shell strix_minimax_session_service strix_cli
+                strix_cli_inspection_bindings)
+            # Use the same installed or build-tree data as the shared launcher.
+            target_compile_definitions(strix-minimax-serve PRIVATE STRIX_MINIMAX_SERVE_SHIPPED_DATA=1)
+            target_compile_features(strix-minimax-serve PRIVATE cxx_std_20)
+            strix_target_warnings(strix-minimax-serve)
+            if(NOT STRIX_LEGACY_MAINS)
+                set_target_properties(strix-minimax-serve PROPERTIES EXCLUDE_FROM_ALL ON)
+            else()
                 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
                     add_test(NAME strix-minimax-prefill-order-startup
                         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/minimax_route_host/startup.py"

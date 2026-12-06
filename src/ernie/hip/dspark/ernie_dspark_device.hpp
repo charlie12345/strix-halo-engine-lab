@@ -22,7 +22,7 @@
 // classes bound to the drafter's tensors); no kernel body lives here. The embedding rows of the target live on rank 0: the
 // caller provides them (Embedder), the draft path asks for the anchor's row and reuses the constant noise row.
 #include "core/resident_greedy.hpp"
-#include "dspark_common/tap_mean_device.hpp"
+#include "../../../spec/dspark/device/tap_mean_device.hpp"
 #include "ernie/hip/attention_device.hpp"
 #include "ernie/hip/block_device.hpp"
 #include "ernie/hip/ffn_device.hpp"

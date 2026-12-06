@@ -1,11 +1,11 @@
 // Host invariants of the shared block-diffusion drafter (strix::spec::dflash).
-#include "strix/spec/dflash_drafter.hpp"
+#include "strix/spec/dflash/dflash_drafter.hpp"
 #include "strix/lowprec/q6p32.hpp"
 #include "strix/spec/dflash/linears.hpp"
 #include "strix/serve/json.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/token_sampling.hpp"
-#include "../src/spec/dflash_rows.hpp"
+#include "../src/spec/dflash/dflash_rows.hpp"
 #include "../src/spec/dflash/resident_plan.hpp"
 
 #include <algorithm>

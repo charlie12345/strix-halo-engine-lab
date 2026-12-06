@@ -5,10 +5,10 @@
 // STRIX_DS41_DSPARK_DUMP=<dir> writes the inputs and outputs of the real draft steps as raw files.
 
 #include "strix/gguf_reader.hpp"
-#include "strix/hip_ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/hip_ds41_dspark.hpp"
 #include "ds41_dspark_model.hpp"
 #include "strix/dist/communicator_hip.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 
 #include <hip/hip_runtime.h>
 

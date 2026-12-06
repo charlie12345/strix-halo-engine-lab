@@ -11,7 +11,7 @@
 #include "decode_timeline.hpp"
 #include "profile.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "schedule.hpp"
 #include "decode_command.hpp"
 #include "crash_report.hpp"

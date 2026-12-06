@@ -7,7 +7,7 @@
 #include "strix/levers.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/qpf2k_defaults.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_window_cohort.hpp"
 #ifdef STRIX_BUILD_GDN_LM_WAVE8_DIAGNOSTIC

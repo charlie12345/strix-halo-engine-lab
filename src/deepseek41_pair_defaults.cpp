@@ -10,7 +10,7 @@
 #include "strix/ds41_prefill.hpp"
 #include "strix/device/profiles.hpp"
 #include "strix/host_memory.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/serve/decode_route.hpp"
 #include "strix/serve/prefill_group.hpp"
 #include "strix/model_data/deepseek_v4_1_flash.hpp"

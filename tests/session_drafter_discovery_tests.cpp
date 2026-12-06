@@ -1,5 +1,5 @@
 // Order and size rules of the shared drafter discovery (include/strix/session/drafter_discovery.hpp).
-#include "strix/session/mtp_draft_discovery.hpp"
+#include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
 #include <array>
 #include <chrono>
 #include <fstream>

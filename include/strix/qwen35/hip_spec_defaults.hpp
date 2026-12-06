@@ -27,10 +27,10 @@
 #include "strix/qwen35/hip_dense_spec_costs.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 #include "strix/qwen35/iu4_draft_head.hpp"
-#include "strix/spec/probe_policy.hpp"
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/draft_rows.hpp"
-#include "strix/spec/mtp_chain.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/draft/draft_rows.hpp"
+#include "strix/spec/mtp/mtp_chain.hpp"
 
 namespace strix::qwen35 {
 

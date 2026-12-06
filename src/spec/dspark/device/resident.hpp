@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/markov_head_device.hpp"
+#include "markov_head_device.hpp"
 #include "core/resident_greedy.hpp"
 #include "ops/glu/swiglu_rows.hpp"
 #include "spec/draft/compact_picker_device.hpp"

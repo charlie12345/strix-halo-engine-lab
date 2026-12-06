@@ -7,7 +7,7 @@
 #include "strix/serve/serial_generation_cli.hpp"
 #include "strix/session/embed_rows.hpp"
 #include "strix/session/prompt_windows.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 #include "strix/token_sampling.hpp"
 
 #include <algorithm>

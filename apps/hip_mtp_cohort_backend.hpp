@@ -14,8 +14,8 @@
 #include "hip_mtp_decode_bridge.hpp"
 #include "strix/cohort_small_plan.hpp"
 #include "strix/cohort_step_plan.hpp"
-#include "strix/hip_mtp_greedy_runtime.hpp"
-#include "strix/hip_mtp_window_verifier.hpp"
+#include "strix/spec/mtp/hip_mtp_greedy_runtime.hpp"
+#include "strix/spec/mtp/hip_mtp_window_verifier.hpp"
 #include "strix/serve/packed_slot_cohort.hpp"
 
 #include <algorithm>

@@ -2,7 +2,7 @@
 #include "strix/gguf_reader.hpp"
 #include "strix/model_contract.hpp"
 #include "strix/model_runtime_binding.hpp"
-#include "strix/mtp_forward_semantics.hpp"
+#include "strix/spec/mtp/mtp_forward_semantics.hpp"
 #include <memory>
 #include <optional>
 #include <string>

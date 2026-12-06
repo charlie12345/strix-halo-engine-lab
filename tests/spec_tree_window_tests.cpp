@@ -18,8 +18,8 @@
 #include <stdexcept>
 #include <vector>
 
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/tree_window.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/verify/tree_window.hpp"
 #include "../src/attn_core/masks.hpp"
 
 namespace sp = strix::spec;

@@ -1,7 +1,7 @@
 #include <hip/hip_runtime.h>
 #include "device.hpp"
 #include "gemma4/model/model.hpp"
-#include "spec/dflash_f32_resident.hpp"
+#include "../../spec/dflash/dflash_f32_resident.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>

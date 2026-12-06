@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/ds41_rtx_drafter_select.hpp"
+#include "strix/deepseek41/dspark/ds41_rtx_drafter_select.hpp"
 #include "strix/token_sampling.hpp"
 // strix-cuda-ds41-replica --serve: the persistent worker's spool protocol (design notes) and the
 // runtime / load-time option split. Host-only; unit-tested by tests/ds41_replica_serve_test.cpp.

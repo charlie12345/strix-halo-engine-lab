@@ -8,7 +8,7 @@
 #include "strix/levers.hpp"
 #include "moe_core/route.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_route_launcher.hpp"
 #include "strix/known_window_cohort.hpp"

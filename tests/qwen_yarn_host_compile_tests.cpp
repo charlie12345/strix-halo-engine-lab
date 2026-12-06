@@ -1,6 +1,7 @@
 #include "../apps/qwen_prefill_plan.hpp"
 #include "../apps/ple_resident_fallback.hpp"
-#include "strix/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/mtp_forward_golden_file.hpp"
+#include "strix/spec/mtp/hip_mtp_forward_replay.hpp"
 #include "strix/ctx_exact_memory.hpp"
 #include "../apps/mtp_prompt_phase.hpp"
 #include "strix/launch_dispatch.hpp"

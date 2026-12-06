@@ -1,7 +1,7 @@
 // Host tests of the deferred prompt MTP rows policy (include/strix/spec/mtp_defer.hpp): a deferred call runs
 // before anything rewrites the block buffers it reads or reads the rows it writes, is dropped exactly when its session's
 // rows are replaced, freed or restarted, and windows never touch the block's tap rows.
-#include "strix/spec/mtp_defer.hpp"
+#include "strix/spec/mtp/mtp_defer.hpp"
 #include "strix/cuda/qwen_mtp_defer.hpp"  // forwarding header: must name the same functions
 
 #include <cstdio>

@@ -1,7 +1,7 @@
 // MTP draft head fixture: subset rows are bit-identical to the full Q8 head,
 // device argmax follows the full selector order, plus a per-draft micro-benchmark
 // (--bench) of the full head + host selector against the sync-free subset chain.
-#include "strix/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_lm_head_launcher.hpp"
 #include "strix/hip_setup_quiescence.hpp"

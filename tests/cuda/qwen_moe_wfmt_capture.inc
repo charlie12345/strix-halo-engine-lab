@@ -1,6 +1,6 @@
 // Included only in the diagnostic test executable. Observes production buffers;
 // it never reconstructs an intermediate or changes the production kernel.
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../src/cuda/weight/ggml_sources.cuh"
 #include <fstream>
 #include <iomanip>
 #include <sstream>

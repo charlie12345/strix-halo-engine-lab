@@ -1,4 +1,5 @@
 #include "strix/lowprec/capability.hpp"
+#include "strix/q4k_a8_runtime.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -23,10 +24,10 @@
 #include "strix/power/sampler.hpp"
 #include "strix/route_receipt.hpp"
 #include "strix/device_profile.hpp"
-#include "strix/mtp_cost_table_session.hpp"
-#include "strix/mtp_forward_payload.hpp"
+#include "strix/spec/mtp/mtp_cost_table_session.hpp"
+#include "strix/spec/mtp/mtp_forward_payload.hpp"
 #include "http_slot_capacity.hpp"
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "qwen_prefill_plan.hpp"
 #include "qwen_deploy_provider.hpp"
 #include "qwen_model_description_hook.hpp"
@@ -59,7 +60,7 @@
 #include "strix/hip_gdn_islands.hpp"
 #include "strix/hip_known_prefix_window.hpp"
 #include "strix/hip_known_prompt_backend.hpp"
-#include "strix/hip_prompt_lookup_runtime.hpp"
+#include "strix/qwen35/lookup/hip_prompt_lookup_runtime.hpp"
 #include "strix/hip_serving_greedy_backend.hpp"
 #include "strix/hip_serving_cohort.hpp"
 #include "strix/hip_serving_prefix_cache.hpp"
@@ -114,7 +115,7 @@
 #include "hip_mtp_decode_bridge.hpp"
 #include "hip_http_serve.hpp"
 #include "hip_prefix_state_cache.hpp"
-#include "strix/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
 #include "qwen_cache_family_contract.hpp"
 #include "hip_mtp_cohort_bridge.hpp"
 #include "hip_mtp_cohort_tiled.hpp"
@@ -1553,11 +1554,8 @@ static int run_decode_entry(
         ? strix::session_cached_file_hash(options.model_path, mapped.file_sha256())
         : strix::ModelContentIdentity{};
 
-#ifdef STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME
-    constexpr bool has_auto_a8_runtime = true;
-#else
-    constexpr bool has_auto_a8_runtime = false;
-#endif
+    // Built in every HIP runtime build; STRIX_ENABLE_EXPERIMENTAL_Q4K_A8_RUNTIME selects it (default: the build option).
+    const bool has_auto_a8_runtime = strix::q4k_a8_runtime_enabled();
     // A dense Q6P32 pack built from the validated checkpoint admits its emulated
     // derivative (the pinned file) under the validated content's profiles.
     auto admitted_content = strix::model_content_identity_hex(mapped.content_identity());

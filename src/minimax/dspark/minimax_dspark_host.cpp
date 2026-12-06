@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/window_rate.hpp"
 
 namespace strix::minimax::dspark {

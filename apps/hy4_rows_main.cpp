@@ -40,7 +40,7 @@
 #include "strix/spec/block_parallel.hpp"
 #include "strix/dist/open_transport.hpp"
 #include "strix/env_flags.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "strix/pair/layer_pipeline.hpp"
 #include "strix/pair/link_mux.hpp"
 #include "strix/pair/relayout.hpp"

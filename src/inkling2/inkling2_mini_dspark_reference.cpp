@@ -4,7 +4,7 @@
 #include "inkling2_mini_forward.hpp"
 #include "core/bf16_reference.hpp"
 #include "ops/glu/glu.hpp"
-#include "core/markov_head_reference.hpp"
+#include "../spec/dspark/markov_head_reference.hpp"
 #include "strix/serial_request.hpp"
 
 #include <utility>

@@ -16,7 +16,7 @@
 
 #include "strix/hip_ds41_formats.hpp"
 
-#include "../../dspark_common/markov_cand_kernels.hpp"
+#include "../../spec/dspark/device/markov_cand_kernels.hpp"
 
 #include <algorithm>
 #include <array>

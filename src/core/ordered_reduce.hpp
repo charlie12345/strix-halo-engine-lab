@@ -48,26 +48,27 @@ template <AddOrder O> __device__ __forceinline__ float add(float lower, float up
 // One level: own + other, in that operand order. The empty asm keeps the exchange a separate v_mov_dpp: folded into
 // v_add_f32_dpp the DPP operand must be src0, which computes other + own (same value for every non-NaN sum, but the
 // other operand's payload when both are NaN), measured on gfx1151.
-template <unsigned H, AddOrder O = AddOrder::lower_src0> __device__ __forceinline__ float level(float v) {
-    float other = ::strix::hip_wave32_dpp::down_tree32<H>(v);
+template <unsigned H, AddOrder O = AddOrder::lower_src0, class X = ::strix::hip_wave32_dpp::DefaultExchange> __device__ __forceinline__ float level(float v) {
+    float other = ::strix::hip_wave32_dpp::down_tree32<H, X>(v);
     asm volatile("" : "+v"(other));
     return add<O>(v, other);
 }
 
 // Levels 16..1 of the tree in wave 0: on entry lane l < 32 holds the level-32 sum s[l] + s[l + 32].
-template <AddOrder O = AddOrder::lower_src0> __device__ __forceinline__ float wave0_levels(float v) {
-    v = level<16U, O>(v);
-    v = level<8U, O>(v);
-    v = level<4U, O>(v);
-    v = level<2U, O>(v);
-    v = level<1U, O>(v);
+template <AddOrder O = AddOrder::lower_src0, class X = ::strix::hip_wave32_dpp::DefaultExchange>
+__device__ __forceinline__ float wave0_levels(float v) {
+    v = level<16U, O, X>(v);
+    v = level<8U, O, X>(v);
+    v = level<4U, O, X>(v);
+    v = level<2U, O, X>(v);
+    v = level<1U, O, X>(v);
     return v;
 }
 
 // N trees over L lanes that share each LDS level's barrier (blockDim.x == L, lane == threadIdx.x). v[i] holds the lane's
 // partial on entry; on return lane 0's v[i] equals s_i[0] of the LDS loop (other lanes: unspecified). Wave 0 reads s
 // last, so the caller must pass a barrier before any lane writes s again (the existing reuse barrier).
-template <unsigned L, unsigned N, AddOrder O = AddOrder::lower_src0>
+template <unsigned L, unsigned N, AddOrder O = AddOrder::lower_src0, class X = ::strix::hip_wave32_dpp::DefaultExchange>
 __device__ __forceinline__ void tree_to_lane0(float* const (&s)[N], float (&v)[N], unsigned lane) {
     static_assert(L >= 64U && L <= 1024U && (L & (L - 1U)) == 0U, "tree_to_lane0: L must be a power of two in 64..1024");
 #pragma unroll
@@ -83,21 +84,21 @@ __device__ __forceinline__ void tree_to_lane0(float* const (&s)[N], float (&v)[N
     }
     if (lane < 32U) {
 #pragma unroll
-        for (unsigned i = 0; i < N; ++i) v[i] = wave0_levels<O>(add<O>(s[i][lane], s[i][lane + 32U]));
+        for (unsigned i = 0; i < N; ++i) v[i] = wave0_levels<O, X>(add<O>(s[i][lane], s[i][lane + 32U]));
     }
 }
 
-template <unsigned L, AddOrder O = AddOrder::lower_src0>
+template <unsigned L, AddOrder O = AddOrder::lower_src0, class X = ::strix::hip_wave32_dpp::DefaultExchange>
 __device__ __forceinline__ float tree_to_lane0(float* s, float part, unsigned lane) {
     float* const a[1] = {s};
     float v[1] = {part};
-    tree_to_lane0<L, 1U, O>(a, v, lane);
+    tree_to_lane0<L, 1U, O, X>(a, v, lane);
     return v[0];
 }
 
 // The lds_tree contract: every lane gets s[0]; the final barrier lets the caller reuse s at once.
-template <unsigned L> __device__ __forceinline__ float tree_broadcast(float* s, float part, unsigned lane) {
-    const float v = tree_to_lane0<L>(s, part, lane);
+template <unsigned L, class X = ::strix::hip_wave32_dpp::DefaultExchange> __device__ __forceinline__ float tree_broadcast(float* s, float part, unsigned lane) {
+    const float v = tree_to_lane0<L, AddOrder::lower_src0, X>(s, part, lane);
     if (lane == 0U) s[0] = v;
     __syncthreads();
     const float r = s[0];
@@ -105,10 +106,12 @@ template <unsigned L> __device__ __forceinline__ float tree_broadcast(float* s, 
     return r;
 }
 
-// Inclusive unsigned scan over the 32 lanes of a fully active wave (lane = thread & 31).
+// Inclusive unsigned scan over the 32 lanes of a fully active wave (lane = thread & 31). X: the exchange policy
+// (strix/hip_wave32_dpp.hpp; default = the build's STRIX_DPP_REDUCE).
+template <class X = hip_wave32_dpp::DefaultExchange>
 __device__ __forceinline__ unsigned wave_inclusive_scan(unsigned x, unsigned lane) {
-#if STRIX_DPP_REDUCE && defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
-    if (__builtin_amdgcn_wavefrontsize() == 32) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx1151__)
+    if constexpr (X::dpp) if (__builtin_amdgcn_wavefrontsize() == 32) {
         // row_shr:D (0x110 + D): lane l reads l - D inside its 16-lane row; the first D lanes of a row read old = 0.
         x += static_cast<unsigned>(__builtin_amdgcn_update_dpp(0, static_cast<int>(x), 0x111, 0xf, 0xf, false));
         x += static_cast<unsigned>(__builtin_amdgcn_update_dpp(0, static_cast<int>(x), 0x112, 0xf, 0xf, false));

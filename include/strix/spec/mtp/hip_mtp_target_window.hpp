@@ -1,9 +1,9 @@
 #pragma once
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
-#include "strix/mtp_target_window_payload.hpp"
+#include "strix/spec/verify/mtp_target_window_payload.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/speculative_verify_runtime.hpp"
-#include "strix/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
 #include <functional>
 #include <optional>
 #include <memory>

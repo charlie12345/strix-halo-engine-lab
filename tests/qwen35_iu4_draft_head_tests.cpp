@@ -10,7 +10,7 @@
 #include <vector>
 
 #include "strix/qwen35/iu4_draft_head.hpp"
-#include "strix/spec/draft_rows.hpp"
+#include "strix/spec/draft/draft_rows.hpp"
 
 namespace {
 int failures = 0;

@@ -1,7 +1,7 @@
 // Block drafting (strix/spec/block_drafter.hpp) against a deterministic fake target and a fake chain drafter with a
 // controlled accuracy: whatever the sources / windows / accuracy, the emitted ids equal serial greedy decode and the
 // target's committed length equals prompt + emitted - 1 (the anchor is never committed). Costs are a virtual clock.
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <sstream>
 #include <algorithm>

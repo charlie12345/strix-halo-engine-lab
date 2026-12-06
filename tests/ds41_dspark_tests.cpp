@@ -2,10 +2,10 @@
 // the greedy verify protocol and a speculative decode simulation whose tokens must equal plain
 // greedy decoding for every window policy.
 
-#include "strix/ds41_dspark.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 #include "ds41_dspark_model.hpp"
-#include "strix/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
 #include "strix/session/stream_readback.hpp"
 
 #include <algorithm>

@@ -998,7 +998,7 @@ def cmd_build(args):
     run(['cmake', '-S', REPO, '-B', bd, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
          '-DCMAKE_HIP_ARCHITECTURES=gfx1151', f'-DCMAKE_HIP_COMPILER={hipc}', '-DSTRIX_ENABLE_HIP_RUNTIME=ON',
          f'-DSTRIX_USE_OPENSSL_SHA256={"ON" if openssl else "OFF"}', '-DSTRIX_FAMILY_DEEPSEEK41=ON',
-         '-DSTRIX_DS41_TRELLIS=ON', '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
+         '-DSTRIX_DS41_TRELLIS_API=dense_r1', f'-DSTRIX_DS41_TRELLIS_LIBRARY={lib}',
          f'-DSTRIX_DS41_TRELLIS_INCLUDE_DIR={trellis / "include"}', '-DBUILD_TESTING=OFF'], env=env, capture=True)
     run(['ninja', '-C', bd, '-j', jobs, *BINARIES], env=env)
     commit = out(['git', '-C', str(REPO), 'rev-parse', 'HEAD']) or 'unknown'

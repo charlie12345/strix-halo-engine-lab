@@ -1,11 +1,11 @@
 #include "strix/env_flags.hpp"
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_indexed_attention_launcher.hpp"
 #include "strix/spec/mtp/hip_mtp_head_spec.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
-#include "strix/mtp_target_window_policy.hpp"
+#include "strix/spec/verify/mtp_target_window_policy.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/deferred_moe_status.hpp"
@@ -20,9 +20,9 @@
 #include "strix/serial_request.hpp"
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/prompt_terminal_diagnostics.hpp"
-#include "strix/mtp_logits_dump.hpp"
+#include "strix/spec/mtp/mtp_logits_dump.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
 #include <algorithm>
 #include <optional>
 #include <stdexcept>

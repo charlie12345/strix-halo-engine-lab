@@ -25,8 +25,8 @@
 #include "strix/session/kv_form_matrix.hpp"
 #include "strix/session/embed_splice.hpp"
 #include "strix/session/kv_form_matrix.hpp"
-#include "strix/spec/drafter_source.hpp"
-#include "strix/spec/engine_target.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
+#include "strix/spec/verify/engine_target.hpp"
 
 #include <algorithm>
 #include <array>

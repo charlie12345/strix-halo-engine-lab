@@ -1,4 +1,4 @@
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/weight/prefill_allocation.hpp"
 #include "../src/core/dense_linear.hpp"
 // strix-cuda-qwen35-decode: qwen35 (bf16 / q8_0) on one CUDA device through strix::qwen35::CudaEngine. Exact greedy decode,
@@ -25,7 +25,7 @@
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/qwen35/cuda_spec.hpp"
-#include "strix/spec/declared_arms.hpp"
+#include "strix/spec/selector/declared_arms.hpp"
 #include "strix/qwen35/prefill_controls.hpp"
 #include "strix/profiles/qwen_dense_cuda.hpp"
 #include "strix/env_flags.hpp"

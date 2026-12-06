@@ -100,7 +100,7 @@ ranks: tokens, logits slices, attention states; prefill 32K / 400 rows logits + 
 | `STRIX_DS41_IDX_CAND_FILTER` | on (`=0` off) | candidate users read and select only candidate blocks (> 16K entries). 128K R1 -0.8 %, R6 -1.9 % |
 | `STRIX_DS41_ATTN_SEG_HPW` | on (`=0` off) | N8 segments share one heads-per-wave form (Hpw 4 instead of 1). With the above: N8 8K -1.1 %, 32K -1.4 %, 128K -3.3 % |
 
-Still off (measured slower or neutral): `STRIX_DS41_PREFILL_SLABS` (8K +0.76 %), `STRIX_DS41_R1FUSE_QNORM_A8`, CMake `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT`.
+Still off (measured slower or neutral): `STRIX_DS41_PREFILL_SLABS` (8K +0.76 %), `STRIX_DS41_R1FUSE_QNORM_A8`, `STRIX_EXPERIMENTAL_MALL_Q2_DOWN_NT`.
 With the trellis o_b site (below) the o_b product is the trellis plan, so the Q8 o_b ready epilogue does not run there;
 the MoE half-sum ready path does.
 The read-ahead skips trellis sites (their own pack) and runs only in the Q8 o_b exchange windows, so with the trellis
@@ -123,7 +123,7 @@ this publication merge does not establish a new device qualification.
 
 Approximate BF16 attention and FP16 dense prefill remain opt-in. Their projection, layer range, row threshold,
 A8, fast and split-workspace controls are part of the prefix-cache namespace, so incompatible states do not share
-cache entries. The optional FP16 dense backend requires CMake `STRIX_DS41_PREFILL_FP16_LT=ON`.
+cache entries. The optional FP16 dense route uses hipBLASLt when its library and headers were found at configure time.
 
 ## Default invocation = the measured production command (2026-10-26)
 
@@ -137,7 +137,7 @@ strix-deepseek41-serve MODEL.gguf --rank R --transport usb4auto      # rank / ba
 runs what the 2026-10-26 qualification measured, when the binaries were built with the trellis library:
 
 ```
-cmake ... -DSTRIX_DS41_TRELLIS=ON -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
+cmake ... -DSTRIX_DS41_TRELLIS_LIBRARY=<trellis archive> \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>    # STRIX_DS41_TRELLIS_API defaults to dense_r1
 ```
 

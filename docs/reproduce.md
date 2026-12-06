@@ -68,7 +68,7 @@ example filename.
 
 ```bash
 cmake -S . -B build \
-  -DSTRIX_FAMILY_DEEPSEEK41=ON -DSTRIX_DS41_TRELLIS=ON \
+  -DSTRIX_FAMILY_DEEPSEEK41=ON \
   -DSTRIX_DS41_TRELLIS_API=dense_r1 \
   -DSTRIX_DS41_TRELLIS_LIBRARY=TRELLIS/build-qualification-v03/libstrix_trellis.a \
   -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=TRELLIS/include

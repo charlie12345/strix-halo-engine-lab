@@ -24,7 +24,7 @@
 #include "core/null_ulp.hpp"
 #include <optional>
 #include "strix/ds41_engram.hpp"
-#include "strix/session/embed_splice_hip.hpp"
+#include "strix/session/embed_splice_device.hpp"
 #include "strix/ds41_expert_tp.hpp"
 #include "strix/hip_ds41_expert_tp.hpp"
 #include "strix/ds41_moe.hpp"
@@ -435,7 +435,7 @@ struct DevicePrefill::Impl {
     // q_b / o_a take the dense kernel only from this many rows per call (STRIX_DS41_PREFILL_DENSE_MIN_ROWS, default 256:
     // the selector's per-site forms start there; smaller chunks, cone tails and extends stay on the batch kernel)
     std::uint32_t dense_min_rows = ds41::dense_geometry::kPolicy.dense_min_rows;
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
     ds41::DenseFp16Cache dense_fp16;
 #endif
     // projection bit (PrefillOptions::fp16_projections) of a layer's call of `rows` rows on the FP16 backend
@@ -460,11 +460,11 @@ struct DevicePrefill::Impl {
     void fast(const ds41::Q8A8DensePrefillView* views, unsigned count, std::uint32_t rows, const std::uint16_t* a16, std::uint32_t a16_stride,
               const float* input_x, void* st, unsigned groups = 1) {
         (void)views, (void)count, (void)rows, (void)a16, (void)a16_stride, (void)input_x, (void)st, (void)groups;
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
         dense_fp16.enqueue_fast(views, count, rows, a16, a16_stride, input_x, st, groups, options.fp16_wsplit);
         fast_used = true;
 #else
-        throw std::runtime_error("FP16 dense prefill requires STRIX_DS41_PREFILL_FP16_LT");
+        throw std::runtime_error("FP16 dense prefill requires the hipBLASLt backend");
 #endif
     }
     bool bf16_at(std::uint32_t layer) const {
@@ -477,11 +477,11 @@ struct DevicePrefill::Impl {
     bool dense(const ds41::Q8A8DensePrefillView& v, const float* input_x, void* st, bool fp16) {
         (void)input_x;
         if (fp16) {
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
             dense_fp16.enqueue(v,input_x,st,options.fp16_keep_a8);
             return false;
 #else
-            throw std::runtime_error("FP16 dense prefill requires STRIX_DS41_PREFILL_FP16_LT");
+            throw std::runtime_error("FP16 dense prefill requires the hipBLASLt backend");
 #endif
         } else if ((dense_select && v.tall == 0U) || dense_exact) {
             auto w = v;
@@ -1194,7 +1194,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         m.quality_deltas=Dev<float>(std::size_t(nr)*H/32);
         m.quality_sums=Dev<std::int32_t>(std::size_t(nr)*H/32);
     }
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if(options.fp16_dense)throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     m.h = Dev<float>(H);
@@ -1607,7 +1607,7 @@ std::unique_ptr<PrefillTask> DevicePrefill::begin_from(std::span<const std::uint
 
 void DevicePrefill::set_precision_for_new_sequence(bool dense,bool attention) {
     if(impl_->task)throw std::logic_error("cannot change precision during a prefill task");
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if(dense)throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     impl_->options.fp16_dense=dense;impl_->options.bf16_attention=attention;impl_->broken=true;
@@ -1623,7 +1623,7 @@ void DevicePrefill::apply_levers() {
     auto& m = *impl_;
     PrefillOptions o = m.options;
     m.resolve_levers(o, m.requested);
-#ifndef STRIX_DS41_PREFILL_FP16_LT
+#ifndef STRIX_HAS_DS41_PREFILL_FP16_LT
     if (o.fp16_dense) throw std::invalid_argument("FP16 prefill backend not built");
 #endif
     if (o.fast_attention && o.fast_attention_flash) m.prepare_flash_mirrors();
@@ -4113,7 +4113,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
         m.group_used = 0;
         m.solo_discarded = false;
     }
-#ifdef STRIX_DS41_PREFILL_FP16_LT
+#ifdef STRIX_HAS_DS41_PREFILL_FP16_LT
     if (m.fast_used) {
         // FP16 output form: no value of this run may have left the FP16 range (checked after the timed run)
         m.fast_used = false;

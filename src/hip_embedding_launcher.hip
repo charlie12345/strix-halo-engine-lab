@@ -1,8 +1,8 @@
+#include "strix/spec/mtp/hip_mtp_prime_rows.hpp"
 #include "strix/weight/decoder_format.hpp"
-#include "strix/hip_mtp_prime_rows.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include <type_traits>
-#include "strix/hip_mtp_native_validation.hpp"
+#include "strix/spec/mtp/hip_mtp_native_validation.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/hip_embedding_launcher.hpp"
 #include "strix/hip_launch_context.hpp"

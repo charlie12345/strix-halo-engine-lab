@@ -5,7 +5,7 @@
 #include "core/hc_core.hpp"
 #include "core/hc_geometry.hpp"
 #include "glm/common/glm_math.hpp"
-#include "strix/ds41_dspark.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 

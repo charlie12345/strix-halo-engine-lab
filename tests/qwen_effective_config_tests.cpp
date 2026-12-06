@@ -5503,6 +5503,9 @@ int main(int argc, char** arguments) {
         expect(enabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "1" &&
             effective_config_json(enabled).find("\"compact_qsa_inputs_requested\":true") != std::string::npos,
             "explicit QSA input storage reaches the shared resolver and receipt");
+        expect(effective_config_json(enabled).find(std::string("\"compact_qsa_inputs_admission\":\"") +
+                (strix::kCompactPrefillStorage ? "admitted" : "refused_build") + '"') != std::string::npos,
+            "the receipt publishes the plan-time admission of the explicit request against this build");
         compact.environment["STRIX_QPF2K_DEFAULTS"] = "0";
         const auto disabled = resolve(compact, memory);
         expect(disabled.environment.at("STRIX_QPF2K_COMPACT_INPUTS") == "0" &&

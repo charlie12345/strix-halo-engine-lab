@@ -2790,7 +2790,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         config.environment.at("STRIX_QPF2K_COMPACT_IMAGES").c_str() : nullptr) ? "true" : "false");
     if (const auto it = config.environment.find("STRIX_QPF2K_COMPACT_INPUTS");
         it != config.environment.end() && compact_qsa_inputs_requested(it->second.c_str()))
-        out << ",\"compact_qsa_inputs_requested\":true";
+        out << ",\"compact_qsa_inputs_requested\":true,\"compact_qsa_inputs_admission\":\""
+            << compact_prefill_admission_name(compact_prefill_admission(true)) << '"';
     out << ",\"qwen_router_bf16\":{\"enabled\":" << (o.qwen_router_bf16 ? "true" : "false")
         << ",\"source\":\"" << (o.baseline || env_is(config.environment,"STRIX_BASELINE","1") ? "baseline" :
             config.environment.contains("STRIX_QWEN_ROUTER_BF16") ? "explicit" : "default")

@@ -3,6 +3,10 @@
 #include <bit>
 #include <cstdint>
 
+#if defined(__HIPCC__)
+#include <hip/hip_runtime.h>  // __forceinline__ for TUs that include this header first
+#endif
+
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define STRIX_ROUNDED_IMAGE_HD __host__ __device__ __forceinline__
 #else

@@ -12,8 +12,9 @@ template <unsigned Rows> struct QsaRowsInputViews {
     float* output[5][Rows];
     std::uint32_t count;
     unsigned compact_segments = 0;
+    template <bool Compact>
     __device__ __forceinline__ RoundedStageImage image(unsigned m, unsigned r) const {
-        return {output[m][r], compact_prefill_segment(compact_segments, m)};
+        return {output[m][r], Compact && compact_prefill_segment(compact_segments, m)};
     }
 };
 template <unsigned Rows>

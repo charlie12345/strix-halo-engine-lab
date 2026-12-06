@@ -866,7 +866,10 @@ and nonblocking. See the
 **Engine:** `qwen` (HIP). **Control:** `STRIX_QPF2K_COMPACT_INPUTS`. **Default:** `0` in every tier pending native checks.
 
 The BF16 kernel forms are built only with `-DSTRIX_HIP_COMPACT_PREFILL_STORAGE=ON`; a default build refuses
-`STRIX_QPF2K_COMPACT_INPUTS=1` when the launch is prepared, and its FP32 kernels keep their previous registers and scratch.
+`STRIX_QPF2K_COMPACT_INPUTS=1` at plan time (`compile_known_prefix_prefill`; the effective-config receipt publishes
+`compact_qsa_inputs_admission`: `admitted` or `refused_build`), and its FP32 kernels keep their previous registers and
+scratch. The row and tiled input projection sites carry the storage as a trait: their FP32 forms have no BF16 store in
+any build, and an ON build adds `QsaCompactInputSite<...>` instances (census rows of their own) next to them.
 
 Set `1` before startup to store the already BF16-rounded Q/gate, K and V in
 BF16 for eligible full-T score-ring workspaces. Readers widen the same bits.

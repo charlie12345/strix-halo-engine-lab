@@ -17,7 +17,8 @@
 // depth is uniform over the round, so the draft replays stay on (lane rung, depth) keys.
 // Scheduling only: greedy verify keeps the target's ids for every depth; an engine whose verify arithmetic
 // depends on the row count (TURBO width-dependent kinds) can change bits, so EXACT never runs it
-// (FixedServeDepth::applies excludes the EXACT schedule). Switch: STRIX_SERVE_TAIL_DEPTH=0 keeps K.
+// (FixedServeDepth::applies excludes the EXACT schedule). Rounds with a sampled lane keep K (the depth would change
+// how the sampler's draws are consumed). Switch: STRIX_SERVE_TAIL_DEPTH=0 keeps K.
 
 #include "strix/env_flags.hpp"
 #include "strix/serve/proposal_depth.hpp"
@@ -40,14 +41,18 @@ namespace strix::serve {
     return width > 1U && static_cast<std::uint64_t>(width) * (std::uint64_t{fixed_depth} + 1U) < physical;
 }
 
-// Live walls of clean fixed rounds by (width, verify pass rows): mean of the first samples, then an EMA.
+// Live walls of clean fixed rounds by (width, verify pass rows): mean of the first samples, then an EMA. Each
+// round also records which pass its raw rows ran as (the backend's padding, learned where no quote names it).
 class TailRoundPrices {
 public:
     static constexpr std::uint32_t min_samples = 2U;
     static constexpr double ema = 0.25;
 
-    void observe(std::uint32_t width, std::uint32_t rows, double ms) {
-        if (width < 2U || rows < width || !(ms > 0.0)) return;
+    void observe(std::uint32_t width, std::uint32_t raw, std::uint32_t rows, double ms) {
+        if (width < 2U || raw < width || rows < raw || !(ms > 0.0)) return;
+        auto pad = std::ranges::find_if(pads_, [&](const Pad& p) { return p.width == width && p.raw == raw; });
+        if (pad == pads_.end()) pads_.push_back({width, raw, rows});
+        else pad->rows = rows;
         auto it = std::ranges::find_if(entries_, [&](const Entry& e) { return e.width == width && e.rows == rows; });
         if (it == entries_.end()) {
             entries_.push_back({width, rows, ms, 1U});
@@ -56,6 +61,12 @@ public:
         ++it->samples;
         it->ms = it->samples <= 4U ? it->ms + (ms - it->ms) / static_cast<double>(it->samples)
                                    : it->ms + ema * (ms - it->ms);
+    }
+    // The pass `raw` rows ran as in this run, 0 when not seen.
+    [[nodiscard]] std::uint32_t padded(std::uint32_t width, std::uint32_t raw) const noexcept {
+        for (const auto& p : pads_)
+            if (p.width == width && p.raw == raw) return p.rows;
+        return 0U;
     }
     // The live wall of the shape, 0 while it has fewer than min_samples clean rounds.
     [[nodiscard]] double ms(std::uint32_t width, std::uint32_t rows) const noexcept {
@@ -70,7 +81,11 @@ private:
         double ms;
         std::uint32_t samples;
     };
+    struct Pad {
+        std::uint32_t width, raw, rows;
+    };
     std::vector<Entry> entries_;
+    std::vector<Pad> pads_;
 };
 
 // One startup round-work quote of the round's width: its verify pass rows and steady cycle wall.
@@ -87,12 +102,14 @@ struct TailRoundPricer {
     std::uint32_t width = 0;
 
     // The verify pass rows of `raw` rows: the smallest quoted pass that holds them (the backend's padding
-    // as measured at startup), else the raw rows.
+    // as measured at startup), else the pass those rows ran as in this run, else the raw rows.
     [[nodiscard]] std::uint32_t pass_rows(std::uint32_t raw) const noexcept {
         std::uint32_t best = 0U;
         for (const auto& q : quotes)
             if (q.rows >= raw && (best == 0U || q.rows < best)) best = q.rows;
-        return best != 0U ? best : raw;
+        if (best != 0U) return best;
+        const auto seen = live ? live->padded(width, raw) : 0U;
+        return seen != 0U ? seen : raw;
     }
     // The startup wall of a pass: the dearest quote of exactly those rows (it carries the most draft work).
     [[nodiscard]] double startup_ms(std::uint32_t rows) const noexcept {
@@ -126,7 +143,8 @@ struct TailRoundChoice {
     std::uint32_t rows = 0;    // verify pass rows of the chosen shape
     double tokens = 0.0;       // expected emitted tokens of the chosen shape
     double ms = 0.0;           // priced wall of the chosen shape
-    double incumbent_ms = 0.0; // priced wall of the fixed cap
+    double incumbent_ms = 0.0; // priced wall of the incumbent
+    std::uint32_t incumbent = 0; // the deepest admissible depth (the fixed cap within the lanes' rooms)
 };
 
 // Choose the round's uniform depth in [1, cap]. Rooms are each lane's structural limit (0: the lane drafts
@@ -160,13 +178,13 @@ struct TailRoundChoice {
         const double ms = price.ms(raw, scale);
         if (depth == deepest) {
             if (!(ms > 0.0)) return {};
-            best = {depth, price.pass_rows(raw), tokens, ms, ms};
+            best = {depth, price.pass_rows(raw), tokens, ms, ms, depth};
             best_rate = tokens / ms;
             continue;
         }
         if (ms > 0.0 && tokens / ms > best_rate) {
             best_rate = tokens / ms;
-            best = {depth, price.pass_rows(raw), tokens, ms, best.incumbent_ms};
+            best = {depth, price.pass_rows(raw), tokens, ms, best.incumbent_ms, best.incumbent};
         }
     }
     return best;

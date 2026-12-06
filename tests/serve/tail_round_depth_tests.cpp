@@ -48,11 +48,11 @@ int main() {
 
     // Live prices: a shape is priced only after min_samples clean rounds.
     TailRoundPrices live;
-    live.observe(2U, 16U, 80.0);
+    live.observe(2U, 16U, 16U, 80.0);
     require(live.ms(2U, 16U) == 0.0, "one sample is not a price");
-    live.observe(2U, 16U, 83.2);
+    live.observe(2U, 16U, 16U, 83.2);
     require(std::abs(live.ms(2U, 16U) - 81.6) < 1e-9, "two samples give their mean");
-    live.observe(1U, 8U, 50.0);
+    live.observe(1U, 8U, 8U, 50.0);
     require(live.ms(1U, 8U) == 0.0, "single-lane rounds are not tail prices");
 
     // Padding comes from the quoted pass rows; rows beyond the quotes stay raw.
@@ -60,6 +60,13 @@ int main() {
     require(quoted.pass_rows(6U) == 8U, "6 rows run as the quoted 8-row pass");
     require(quoted.pass_rows(10U) == 16U, "10 rows run as the quoted 16-row pass");
     require(quoted.pass_rows(20U) == 20U, "rows past the quotes stay raw");
+    // Without quotes the pass a raw shape ran as is learned from the live rounds.
+    {
+        TailRoundPrices padded;
+        padded.observe(3U, 14U, 16U, 70.0);
+        const TailRoundPricer learned{&padded, {}, 3U};
+        require(learned.pass_rows(14U) == 16U && learned.pass_rows(12U) == 12U, "padding learned from live rounds");
+    }
     require(std::abs(quoted.anchor() - 81.6 / 69.7) < 1e-9, "anchor from the widest pass that ran live");
 
     const std::array<std::uint32_t, 2> rooms{7U, 7U};
@@ -76,18 +83,19 @@ int main() {
         const std::array<ProposalDepthLane, 2> lanes{a.view(), b.view()};
         const auto choice = choose_tail_round_depth(rooms, lanes, 7U, quoted, 0.7, 4.0);
         require(choice.depth == 3U && choice.rows == 8U, "low acceptance drafts depth 3 in an 8-row pass");
+        require(choice.incumbent == 7U, "the fixed cap is the incumbent");
         require(choice.tokens / choice.ms > 0.0 && choice.incumbent_ms == 81.6, "incumbent priced live");
         // Once the 8-row shape ran live and stayed cheap, the choice holds on its live price.
         TailRoundPrices seen = live;
-        seen.observe(2U, 8U, 55.3);
-        seen.observe(2U, 8U, 55.3);
+        seen.observe(2U, 8U, 8U, 55.3);
+        seen.observe(2U, 8U, 8U, 55.3);
         const TailRoundPricer refined{&seen, kTwoLaneQuotes, 2U};
         const auto again = choose_tail_round_depth(rooms, lanes, 7U, refined, 0.7, 4.0);
         require(again.depth == 3U && std::abs(again.ms - 55.3) < 1e-9, "live 8-row price keeps depth 3");
         // A live 8-row wall as dear as the 16-row one returns to K.
         TailRoundPrices dear = live;
-        dear.observe(2U, 8U, 81.0);
-        dear.observe(2U, 8U, 81.0);
+        dear.observe(2U, 8U, 8U, 81.0);
+        dear.observe(2U, 8U, 8U, 81.0);
         const TailRoundPricer back{&dear, kTwoLaneQuotes, 2U};
         require(choose_tail_round_depth(rooms, lanes, 7U, back, 0.7, 4.0).depth == 7U, "a dear shallow pass keeps K");
     }
@@ -111,6 +119,9 @@ int main() {
         const std::array<std::uint32_t, 2> one{7U, 0U};
         const auto choice = choose_tail_round_depth(one, lanes, 7U, quoted, 0.7, 4.0);
         require(choice.depth >= 1U && choice.depth <= 7U, "one drafting lane still priced");
+        const std::array<std::uint32_t, 2> short_rooms{3U, 2U};
+        require(choose_tail_round_depth(short_rooms, lanes, 7U, quoted, 0.7, 4.0).incumbent == 3U,
+                "rooms below the cap set the incumbent");
     }
 
     // Run receipt: steady (peak cohort) and tail (smaller steps after it) are reported apart from the wall.

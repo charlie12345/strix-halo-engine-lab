@@ -1284,6 +1284,7 @@ void CohortDecoder::warm_speculative_replay() {
         scratch_config.wide_verify_calibration.reset();
         scratch_config.lane_speculation.startup_depth_calibration.reset();
         CohortDecoder trial(backend_, scratch_config);
+        trial.run_receipt_on_ = false;  // a startup trial is not a served burst
         CohortRequest request;
         request.id = 1U;
         request.prompt = startup_warmup_prompt(16U, vocabulary, 0U);
@@ -1593,6 +1594,7 @@ void CohortDecoder::calibrate_startup_rounds(bool work_pricing, std::optional<st
         auto quote_started = Clock::time_point{};
         bool cancel = false;
         CohortDecoder trial(backend_, scratch_config);
+        trial.run_receipt_on_ = false;  // a startup trial is not a served burst
         trial.step_scratch_->startup_trial = &probe;
         trial.step_scratch_->wide_verify = wide;
         trial.config_.lane_speculation.select_by_live = false;
@@ -1906,7 +1908,7 @@ void CohortDecoder::submit(CohortRequest request) {
     }
     w.request = std::move(request);
     waiting_.push_back(std::move(w));
-    if (cycle_receipt_enabled())
+    if (run_receipt_on_ && cycle_receipt_enabled())
         run_window_.request(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
 }
@@ -2769,6 +2771,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             run.steady_basis = "step_wall";
             const auto identity = "tail_rounds=" + std::to_string(tail_rounds_) +
                 " tail_trimmed=" + std::to_string(tail_trimmed_) + " digest_bound=0";
+            tail_rounds_ = tail_trimmed_ = 0U;
             std::fprintf(stderr, "%s\n", format_run_receipt(run, identity).c_str());
         } catch (...) {
         }
@@ -4930,18 +4933,19 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     }
     // Tail round of the fixed depth: the survivors draft the one depth with the best expected tokens per measured
     // round ms (tail_round_depth.hpp); the fixed cap stays the incumbent. Never EXACT (fixed_serve excludes it).
-    if (fixed_serve && !uniform && tail_round_depth_enabled() && tail_round(width, fixed_cap, physical)) {
+    if (fixed_serve && !uniform && tail_round_depth_enabled() && tail_round(width, fixed_cap, physical) &&
+        std::ranges::none_of(run, [](const Lane* lane) { return lane->sampler != nullptr; })) {
         round.tail_quotes.clear();
-        if (const auto band = round.startup_work_prices.find(width); band != round.startup_work_prices.end())
-            for (const auto& quote : band->second.drafts)
+        if (const auto quoted = round.startup_work_prices.find(width); quoted != round.startup_work_prices.end())
+            for (const auto& quote : quoted->second.drafts)
                 if (quote.verify_passes == 1U) round.tail_quotes.push_back({quote.verify_rows, quote.ms});
         round.tail_lanes.clear();
         for (const Lane* lane : run) round.tail_lanes.push_back({lane->tried, lane->kept, lane->last_draft_depth});
         const TailRoundPricer pricer{&round.tail_prices, round.tail_quotes, width};
         const auto tail = choose_tail_round_depth(rooms, round.tail_lanes, fixed_cap, pricer, config_.accept_prior,
                                                   config_.accept_weight);
-        ++tail_rounds_;
-        if (tail.depth != 0U && tail.depth < fixed_cap) {
+        if (tail.depth != 0U) ++tail_rounds_;
+        if (tail.depth != 0U && tail.depth < tail.incumbent) {
             for (auto& room : rooms) room = std::min(room, tail.depth);
             draft_cap = std::min(draft_cap, tail.depth);
             lane_cost_reason = "fixed-depth-tail";
@@ -6005,7 +6009,7 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
     // Live wall of a clean fixed round by (width, pass rows): the tail rule's measured price (steady rounds anchor it).
     if (fixed_serve && n > 1U && prompt_rows == 0U && riders.empty() && !captured && !captured_draft && !window_step &&
         work.passes == 1U && std::ranges::find(keep, 0U) == keep.end())
-        round.tail_prices.observe(width, work.physical_rows, decode_ms);
+        round.tail_prices.observe(width, total_rows - window_round_rows, work.physical_rows, decode_ms);
     // Served commit receipt: how the windows were committed (full / taped prefix / replayed prefix, resident tape
     // publications included) and the floor's decisions, every 64 batched steps of an engine that binds the floor and
     // once more at shutdown.

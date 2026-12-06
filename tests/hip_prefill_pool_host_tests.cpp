@@ -1,4 +1,6 @@
 #include "hip_prefill_pool.hpp"
+#include "serve/prefill_scratch_arena.hpp"
+#include "strix/device/completion_wait.hpp"
 #include <array>
 #include <iostream>
 #include <thread>
@@ -10,6 +12,64 @@ template<class F> void rejects(F f) {
     try { f(); } catch (const std::runtime_error&) { rejected = true; }
     expect(rejected, "expected capacity/device rejection");
 }
+struct FakeClock {
+    using time_point = std::chrono::time_point<FakeClock, std::chrono::microseconds>;
+    static inline unsigned reads = 0;
+    static time_point now() { return time_point{std::chrono::microseconds{reads++}}; }
+};
+
+void completion_policy() {
+    using strix::device::wait_for_completion;
+    using namespace std::chrono_literals;
+    enum Status { ready, pending, failure };
+    unsigned probes = 0, blocks = 0;
+    const auto block = [&] { ++blocks; return ready; };
+    const auto query = [&] { return ++probes == 2U ? ready : pending; };
+    expect(wait_for_completion<FakeClock>(0us, pending, query, block) == ready &&
+        probes == 0U && blocks == 1U && FakeClock::reads == 0U, "disabled polling changed the wait");
+    expect(wait_for_completion<FakeClock>(5us, pending, query, block) == ready &&
+        probes == 2U && blocks == 1U, "ready query still blocked");
+    const auto never = [&] { ++probes; return pending; };
+    FakeClock::reads = 0;
+    expect(wait_for_completion<FakeClock>(3us, pending, never, block) == ready &&
+        probes == 5U && blocks == 2U, "polling overran the budget or skipped its fallback");
+    expect(wait_for_completion<FakeClock>(5us, pending, [] { return failure; }, block) == failure &&
+        blocks == 2U, "query error was hidden by a blocking retry");
+    expect(wait_for_completion<FakeClock>(1us, pending, never, [] { return failure; }) == failure,
+        "blocking failure was hidden");
+}
+
+void elastic_arena() {
+    const auto allocations = prefill_mock::allocations.load();
+    const auto frees = prefill_mock::frees.load();
+    int stream{}, other_stream{};
+    std::shared_ptr<void> lease;
+    {
+        strix::serve::PrefillScratchArena arena;
+        expect(prefill_mock::allocations == allocations, "arena allocated before demand");
+        prefill_mock::capturing = true;
+        bool rejected = false;
+        try { (void)arena.reserve(&stream, 4096U); } catch (const std::logic_error&) { rejected = true; }
+        expect(rejected && prefill_mock::allocations == allocations, "arena allocated during capture");
+        prefill_mock::capturing = false;
+        prefill_mock::fail_alloc = true;
+        rejects([&] { (void)arena.reserve(&stream, 4096U); });
+        prefill_mock::fail_alloc = false;
+        lease = arena.reserve(&stream, 4096U);
+        expect(lease.get() == arena.reserve(&stream, 512U).get() &&
+            lease.get() == arena.reserve(&stream, 4096U).get(), "request replaced the arena");
+        expect(prefill_mock::allocations == allocations + 1U, "arena allocated a second time");
+        for (const auto& [target, bytes] : {std::pair{&stream, 8192U}, std::pair{&other_stream, 4096U}}) {
+            rejected = false;
+            try { (void)arena.reserve(target, bytes); } catch (const std::logic_error&) { rejected = true; }
+            expect(rejected, "arena accepted another stream or capacity");
+        }
+    }
+    expect(prefill_mock::frees == frees, "arena released a leased address");
+    lease.reset();
+    expect(prefill_mock::frees == frees + 1U, "arena leaked its drained slab");
+}
+
 void exercise(std::uint32_t maximum) {
     strix::HipPrefillPoolOwner owner;
     strix::HipPrefillPool image;
@@ -76,7 +136,9 @@ int main() try {
     copy_wide.setup(16384U, [&] { (void)image.get(copy_wide.rows(), "group", true); });
     expect(copy_wide.rows() == 16384U && image.generation() == 2U, "later group setup grows at setup");
     expect(image.get(16384U, "group") != previous, "growth replaces scratch only during setup");
-    std::cout << "prefill immutable pool host contracts PASS\n";
+    completion_policy();
+    elastic_arena();
+    std::cout << "prefill pool and completion wait host contracts PASS\n";
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n'; return 1;
 }

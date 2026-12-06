@@ -14,6 +14,8 @@
 #include "strix/hip_qwen_rotary_table.hpp"
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "hip_prefill_pool.hpp"
+#include "strix/device/hip_completion_wait.hpp"
+#include "serve/prefill_scratch_arena.hpp"
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
@@ -236,8 +238,11 @@ struct HipKnownPrefixWindow::Impl {
     q51_known_rows::Workspace routed_workspace;
     q51_known_rows::Workspace prefill_routed_workspace; // all T rows of a prefill step (STRIX_PREFILL_FULL_MOE)
     MoeExactSerialScratch exact_serial{};
-    // Segmented prefill blocks of fewer than T rows: the CSR of their full union per row count (allocated at admission).
+    // Partial-row CSR bindings, created at admission for each row count.
     std::map<std::uint32_t, q51_known_rows::Workspace> prefill_union_workspace;
+    serve::PrefillScratchArena prefill_csr_arena;
+    std::uint64_t prefill_csr_bytes = 0;
+    bool lazy_prefill_csr = false;
     std::uint32_t prefill_union_rows = 0; // rows of the last full prefill union (0: T)
     std::map<std::uint32_t, q51_known_rows::Workspace> cohort_union_workspace; // wide cohort unions per row count (on first use)
     q51_known_rows::Summary pending_union_summary;
@@ -436,7 +441,18 @@ struct HipKnownPrefixWindow::Impl {
         if (deferred_slots) (void)hipHostFree(deferred_slots);
         if (wide_union_host) (void)hipHostFree(wide_union_host);
     }
-    bool full_prefill_union() const noexcept {return prefill&&prefill_routed_workspace.owner;}
+    bool full_prefill_union() const noexcept { return prefill_csr_bytes != 0U; }
+
+    void prepare_prefill_union() {
+        if (!full_prefill_union() || prefill_routed_workspace.owner) return;
+        std::shared_ptr<void> owner;
+        guard.run([&] { owner = prefill_csr_arena.reserve(scope.stream, prefill_csr_bytes); });
+        const auto base = reinterpret_cast<std::uintptr_t>(owner.get());
+        if (base % 256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
+        status_disjoint(base, prefill_csr_bytes);
+        prefill_routed_workspace = {{execution_identity(), base, prefill_csr_bytes,
+            routed_workspace.memory.allocation_generation ^ (1ULL << 63U)}, std::move(owner)};
+    }
     // The CSR workspace of a wide cohort union of 9..32 rows enqueued on this owner's stream.
     const q51_known_rows::Workspace& cohort_union(std::uint32_t rows) {
         auto& slot = cohort_union_workspace[rows];
@@ -451,14 +467,23 @@ struct HipKnownPrefixWindow::Impl {
         slot = {{execution_identity(), base, bytes, routed_workspace.memory.allocation_generation ^ (static_cast<std::uint64_t>(rows) << 56U)}, owner};
         return slot;
     }
-    // The CSR workspace of a full prefill union of `rows` rows: the owner's own for T, else one per row count.
     const q51_known_rows::Workspace& prefill_union(std::uint32_t rows) {
-        if (!prefill || rows == prefill->logical_rows) return prefill_routed_workspace;
+        if (!prefill_routed_workspace.owner)
+            throw std::logic_error("known prefill CSR used before reservation");
+        if (rows == prefill->logical_rows) return prefill_routed_workspace;
         if (!rows || rows % 8U || rows > prefill->logical_rows)
             throw std::invalid_argument("known prefill union rows must be a multiple of 8 within T");
         auto& slot = prefill_union_workspace[rows];
         if (slot.owner) return slot;
         const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
+        if (lazy_prefill_csr) {
+            // Deferred summary copies precede the next block on scope.stream.
+            if (bytes > prefill_routed_workspace.memory.arena_bytes)
+                throw std::logic_error("prefill CSR exceeds its arena");
+            slot = prefill_routed_workspace;
+            slot.memory.arena_bytes = bytes;
+            return slot;
+        }
         void* memory = nullptr;
         guard.run([&] { hip_check(hipMalloc(&memory, bytes), "allocate known prefill segmented routed CSR"); });
         std::shared_ptr<void> owner(memory, [](void* p) { if (p) (void)hipFree(p); });
@@ -1296,15 +1321,11 @@ struct HipKnownPrefixWindow::Impl {
         static const bool moe=strix::envcfg::flag("STRIX_PREFILL_FULL_MOE", true);
         if(q51_known_rows::prefill_csr_enabled(moe,window.routed_expert_union_steps,
             config.a8_down_q51,config.a8_down_q80,prefill->logical_rows)) {
-            const auto bytes=q51_known_rows::prefill_csr_inventory(prefill->logical_rows,
-                u32(model.num_experts),u32(model.num_experts_per_token)).fixed;
-            void* memory=nullptr;
-            guard.run([&] { hip_check(hipMalloc(&memory,bytes),"allocate known prefill routed CSR"); });
-            std::shared_ptr<void> owner(memory,[](void* p){ if(p) (void)hipFree(p); });
-            const auto base=reinterpret_cast<std::uintptr_t>(memory);
-            if(base%256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
-            status_disjoint(base,bytes);
-            prefill_routed_workspace={{execution_identity(),base,bytes,routed_workspace.memory.allocation_generation^(1ULL<<63U)},owner};
+            prefill_csr_bytes = q51_known_rows::prefill_scratch_bytes(prefill->logical_rows,
+                u32(model.num_experts), u32(model.num_experts_per_token));
+            static const bool lazy = envcfg::flag("STRIX_HIP_PREFILL_CSR_ARENA", false, EnvFlagMatch::exact);
+            lazy_prefill_csr = lazy;
+            if (!lazy_prefill_csr) prepare_prefill_union();
             prefill_entries.push_back({KnownWindowR2Variant::routed_a8_union_rows8_v1,this,
                 [](std::span<const ExecutionDispatchContext> rows,void* object) {
                     auto& self=*static_cast<Impl*>(object);
@@ -1750,7 +1771,7 @@ struct HipKnownPrefixWindow::Impl {
     void finish_deferred_completion() {
         if (deferred_pending < 0) return;
         const auto slot = static_cast<unsigned>(deferred_pending);
-        hip_check(hipEventSynchronize(deferred_events[slot]), "complete deferred known prefill block");
+        hip_check(device::hip_wait_event(deferred_events[slot]), "complete deferred known prefill block");
         deferred_pending = -1; ++deferred_checked;
         guard.require_original();
         pending_union_summary = deferred_slots[slot].summary; completion_status = deferred_slots[slot].status;
@@ -1806,7 +1827,7 @@ struct HipKnownPrefixWindow::Impl {
             return;
         }
         enqueue_completion_reads(&pending_union_summary,&completion_status,prefill_rows_done);
-        hip_check(hipStreamSynchronize(scope.stream), "complete known-window native stream");
+        hip_check(device::hip_wait_stream(scope.stream), "complete known-window native stream");
         guard.require_original();
         // A deferred previous block of this owner: its event precedes this block, so it is complete; check it first.
         if (deferred_pending >= 0) {
@@ -1980,6 +2001,7 @@ struct HipKnownPrefixWindow::Impl {
             hooks.arena_index=&arena_index;
             hooks.preflight_only = true;
             if(static_only) {
+                prepare_prefill_union();
                 hooks.static_preflight_only=true;
                 hooks.static_preflight_memo=&static_preflight_memo;
                 (void)execute_known_prefix_prefill_eager(*prefill,serial,resources,scratch,session,{},
@@ -2671,6 +2693,7 @@ struct HipKnownPrefixWindow::Impl {
                 throw std::invalid_argument("known-window native owner cannot nest a HIP launch scope");
             validate_metadata();
             lap("metadata");
+            prepare_prefill_union();
             if(capture){
                 if(prefill || !batch)throw std::invalid_argument("MTP typed target capture supports closed windows only");
                 observed=&prepared_capture(capture);
@@ -2882,7 +2905,8 @@ struct HipKnownPrefixWindow::Impl {
             }
             if (total > prefill->logical_rows) throw std::invalid_argument("segmented prefill rows exceed this owner's T");
             validate_metadata();
-            // The full union's CSR for these rows is allocated before anything is enqueued.
+            // Reserve the CSR before launching any segment.
+            prepare_prefill_union();
             if (full_prefill_union()) (void)prefill_union(total);
             owned_eager_scope_admitted = true;
             const HipLaunchScope active(scope);
@@ -2952,8 +2976,10 @@ KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, s
 KnownWindowResult HipKnownPrefixWindow::execute(SerialSessionContext& session, std::span<const std::uint32_t> tokens) {
     return impl_->execute(session,tokens);
 }
-void HipKnownPrefixWindow::prepare_prefill_geometry(const SerialSessionContext& session) {
+bool HipKnownPrefixWindow::prepare_prefill_geometry(const SerialSessionContext& session) {
+    if (impl_->lazy_prefill_csr && !impl_->prefill_routed_workspace.owner) return false;
     impl_->preflight_admission(session, {}, true);
+    return true;
 }
 void HipKnownPrefixWindow::preflight_admission(const SerialSessionContext& session, std::span<const std::uint32_t> tokens) {
     impl_->preflight_admission(session, tokens);
@@ -3039,7 +3065,9 @@ void HipKnownPrefixWindow::reset_cancelled_prefill() {
     const auto clear=[&](const q51_known_rows::Workspace& w) {
         if(w.owner) hip_check(hipMemsetAsync(reinterpret_cast<void*>(w.memory.arena_base),0,static_cast<std::size_t>(w.memory.arena_bytes),s.scope.stream),"reset private prefill union");
     };
-    clear(s.prefill_routed_workspace);for(const auto& entry:s.prefill_union_workspace) clear(entry.second);
+    clear(s.prefill_routed_workspace);
+    if (!s.lazy_prefill_csr)
+        for (const auto& entry : s.prefill_union_workspace) clear(entry.second);
     hip_check(hipStreamSynchronize(s.scope.stream),"complete cancelled prefill reset");
     s.prefill_union_rows=0;s.last_union_observation.reset();s.pending_union_summary={};s.completion_status={};
 }

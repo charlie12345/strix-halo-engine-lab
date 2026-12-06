@@ -129,7 +129,7 @@
 {"include/strix/weight/shard_integrity.hpp", 0x1ebaf2502105baa6ULL},
 {"models/minimax-m3.1-flash.toml", 0x451edd18827962b1ULL},
 {"src/bp_codec.cpp", 0x852b966998dc0b58ULL},
-{"src/core/cycle_pack.hip", 0x3638b767c18f834cULL},
+{"src/core/cycle_pack.hip", 0x354effa92b344488ULL},
 {"src/core/embed_splice.hip", 0xb0c33481b5592cceULL},
 {"src/core/fma_rows_chunked.hpp", 0x7a92765c72dd3443ULL},
 {"src/core/fma_rows_chunked_view.hpp", 0xe1df83df5cb83b83ULL},

@@ -368,7 +368,7 @@ void glm() {
         bool refused = false;
         try { (void)rd::resolve(rd::scan(args), hc_wmma); }
         catch (const std::invalid_argument&) { refused = true; }
-        check(refused, "GLM mHC WMMA declines incompatible identities");
+        check(refused, "GLM mHC WMMA declines mismatched identities");
     }
     // The measured pair executions and each unmatched axis use the same product resolver: the TURBO literal rows
     // (8,108 / 31,258 tokens, capacity 36,864, 64 generated) and the FAST band rows (1,024..2,048 and 2,049..8,192 tokens, any capacity,

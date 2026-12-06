@@ -2,6 +2,8 @@
 #include "attn_core/dense_flash_keysplit.hpp"
 #include "strix/attn/decode_plan.hpp"
 #include "serve/resident_attention_layout.hpp"
+#include "strix/serve/resident_kv_format.hpp"
+#include "strix/session/kv_form_matrix.hpp"
 
 #include <algorithm>
 #include <array>
@@ -432,9 +434,87 @@ void step_split_startup_default() {
     static_assert(!strix::serve::resident_cuda_row_split_kv(Form::nvfp4_g16_paged, false, false));
 }
 
+// Paged FP8 KV in the decode row split (kv-e4m3-e8m0-g32-token-rows-v1). Shape: the row split reads exactly the paged
+// forms whose 8-column pieces decode into its BF16 tile (BF16, scaled FP8, paged16 NVFP4), one predicate for the
+// admission, the launch switch and the resident binder. Bytes: an Inkling CUDA row (8 KV heads x 128) is 1024 E4M3
+// codes + 32 E8M0 scales = 1056 bytes per plane (BF16 2048), 2112 per token for K and V (BF16 4096), so one KV byte
+// budget holds 4096 / 2112 = 1.94x the slots. Capabilities: the Inkling CUDA row lists fp8 with the scaled identity and
+// the KV word resolves to it in FAST and TURBO; the unit-scale variant stays linear only. Identity: the resident binder
+// takes the row split only under the resident decode step's attention member (no default moves), and the route identity is
+// the row split's; the KV form identity travels in the strix-kv receipt.
+void fp8_paged_row_split() {
+    namespace rows = strix::attn::kv_grouped_rows;
+    namespace forms = strix::session::kv_forms;
+    namespace kvp = strix::session::kv_precision;
+    using strix::kv::Form;
+    using strix::profile::Name;
+    using strix::serve::resident_cuda_row_split_kv;
+
+    // Shape.
+    static_assert(rows::row_split_paged_form(Form::bf16));
+    static_assert(rows::row_split_paged_form(Form::e4m3_e8m0_g32));
+    static_assert(rows::row_split_paged_form(Form::nvfp4_g16_paged));
+    static_assert(!rows::row_split_paged_form(Form::int8_token));
+    static_assert(!rows::row_split_paged_form(Form::int4_g16));
+    static_assert(!rows::row_split_paged_form(Form::nvfp4_g16_row));
+    for (const auto form : {Form::bf16, Form::e4m3_e8m0_g32, Form::nvfp4_g16_paged})
+        assert(rows::supported(form));
+    static_assert(rows::Row<Form::e4m3_e8m0_g32>::group == 32U && 128U % rows::Row<Form::e4m3_e8m0_g32>::group == 0U);
+    static_assert(rows::Row<Form::e4m3_e8m0_g32>::group % 8U == 0U, "an 8-column tile piece reads one scale");
+    static_assert(resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false, true));
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false));        // no explicit request
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, false, false, true));  // contiguous FP8: no lane reader
+    static_assert(!resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, true, true));    // host tail
+
+    // Bytes.
+    constexpr unsigned kv_heads = 8U, dim = 128U;
+    const rows::Row<Form::e4m3_e8m0_g32> fp8{kv_heads, dim};
+    const rows::Row<Form::bf16> bf16{kv_heads, dim};
+    assert(fp8.bytes() == 1056U && bf16.bytes() == 2048U);
+    assert(rows::stride(Form::e4m3_e8m0_g32, kv_heads * dim, dim) == fp8.bytes());
+    assert(strix::kv::bytes_per_token(Form::e4m3_e8m0_g32, {kv_heads, dim}) == 2112U);
+    assert(strix::kv::bytes_per_token(Form::bf16, {kv_heads, dim}) == 4096U);
+    static_assert(rows::page_rows_for(Form::e4m3_e8m0_g32) == rows::page_rows_for(Form::bf16));
+
+    // Capabilities.
+    const auto& cuda = forms::row(forms::Engine::inkling, forms::Backend::cuda);
+    const auto caps = forms::caps(cuda);
+    assert(caps.supports(kvp::Precision::fp8) && caps.supports(kvp::Precision::bf16) &&
+           caps.supports(kvp::Precision::nvfp4));
+    assert(cuda.fp8_form == std::string_view(rows::Fp8::identity));
+    kvp::Request request;
+    request.value = kvp::Precision::fp8;
+    request.spelling = "--kv";
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto paged = forms::resolve(forms::Engine::inkling, forms::Backend::cuda, tier, request, true);
+        assert(paged.precision == kvp::Precision::fp8 && paged.form == rows::Fp8::identity);
+        assert(strix::serve::resident_kv_writer(paged) == strix::kv::Writer::standard);
+        bool refused = false;
+        try {
+            static_cast<void>(forms::resolve_variant(forms::Engine::inkling, forms::Backend::cuda, tier, "fp8-e4m3", true));
+        } catch (const kvp::RequestError&) {
+            refused = true;
+        }
+        assert(refused);  // unit-scale E4M3 never reaches a page
+    }
+
+    // Identity.
+    const strix::profile::Lookup none = [](const char*) -> const char* { return nullptr; };
+    for (const auto tier : {Name::fast, Name::turbo}) {
+        const auto explicit_split = strix::serve::resolve_resident_cuda_decode_attention(
+            tier, resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false, true), none, true);
+        assert(explicit_split.row_split && explicit_split.identity() == strix::serve::kResidentRowSplitIdentity);
+        const auto incumbent = strix::serve::resolve_resident_cuda_decode_attention(
+            tier, resident_cuda_row_split_kv(Form::e4m3_e8m0_g32, true, false), none);
+        assert(!incumbent.row_split);
+    }
+    std::puts("paged FP8 row split: shape, bytes, capabilities and identity PASS");
+}
+
 }  // namespace
 
 int main() {
+    fp8_paged_row_split();
     step_split_startup_default();
     query_panels();
     sliding_split_rows();

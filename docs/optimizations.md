@@ -7725,6 +7725,12 @@ FAST C1 decode 94.9 -> 99.8 tok/s, +5.2 %, inside a 5.6 % run-to-run spread; TUR
 on contiguous BF16 KV (or an admitted paged form); `STRIX_SERVE_CUDA_STEP_ATTN_SPLIT=0` keeps the ordered layout. EXACT (and the quality alias)
 never runs it. Under the resident decode step an unsupported KV layout emits a decline and keeps the ordered
 four-row layout; otherwise an explicit `1` on paged or host-tail KV is ignored without a decline.
+Paged BF16 takes the split wherever the lever resolves. Paged NVFP4 (`kv-nvfp4-g16-paged16-*`) and paged FP8
+(`--kv fp8`, `kv-e4m3-e8m0-g32-token-rows-v1`: E4M3 codes with one E8M0 scale per 32 columns) take it only under the
+resident decode step's attention member (`STRIX_RESIDENT_DECODE_STEP=1`, FAST or TURBO), until their own gate v2 and timing rows exist. The tile loader decodes each
+8-column piece into the same BF16 tile (one form list, `attn::kv_grouped_rows::row_split_paged_form`), so for the same
+K/V values the output matches contiguous BF16 bit for bit (`strix-step-lanes-fixture --paged-c1` / `--paged-fp8-c1`).
+Contiguous FP8 and the unit-scale `fp8-e4m3` rows (linear only) keep the ordered layout.
 
 The resident decode step splits each attention row over 64-key blocks with a fixed row recipe
 (`contiguous-row-block64-split-bf16@2`), so the reduction order does not depend on the batch width.

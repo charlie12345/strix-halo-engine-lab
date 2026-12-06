@@ -189,6 +189,24 @@ inline constexpr bool supported(kv::Form form) {
            form == int4_g16 || form == nvfp4_g16_row || form == nvfp4_g16_paged;
 }
 
+// The paged forms the decode row split reads (attn::DecodeRowSplit tiles): its tile loader decodes every 8-column
+// piece of a paged K/V row into the same BF16 shared tile, so a form here adds only its row reader. FP8 is the scaled
+// E4M3 row (kv-e4m3-e8m0-g32-token-rows-v1: E8M0 scale per 32 columns, so a piece never straddles two scales); the
+// unit-scale E4M3 writer is linear only and never reaches a page. One switch for the predicate and the launch.
+template <class Run, class Status>
+constexpr Status dispatch_row_split_paged(kv::Form form, Run run, Status unsupported) {
+    switch (form) {
+        case kv::Form::bf16: return run.template operator()<kv::Form::bf16>();
+        case kv::Form::e4m3_e8m0_g32: return run.template operator()<kv::Form::e4m3_e8m0_g32>();
+        case kv::Form::nvfp4_g16_paged: return run.template operator()<kv::Form::nvfp4_g16_paged>();
+        default: return unsupported;
+    }
+}
+
+inline constexpr bool row_split_paged_form(kv::Form form) {
+    return dispatch_row_split_paged(form, [form]<kv::Form F>() { return F == form; }, false);
+}
+
 template <class Run, class Status>
 Status dispatch(kv::Form form, Run run, Status unsupported) {
     switch (form) {

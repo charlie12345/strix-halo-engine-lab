@@ -90,11 +90,14 @@ struct ResidentCudaDecodeAttention {
 // only the K/V tile loader reads pages (the same BF16 shared tile, so the same bits for the same K/V values;
 // step_lanes_fixture --paged-c1). Paged BF16 decode and verify therefore take it wherever the split lever resolves,
 // not only under the resident decode step: without it the paged step ran unsplit (one CTA per KV head scanning the
-// window). Paged NVFP4 keeps the decode-step candidate until its own paged == contiguous check exists.
+// window). Paged NVFP4 and paged FP8 (kv-e4m3-e8m0-g32-token-rows-v1: the row split reads its decoded BF16 tile) keep
+// the decode-step candidate (the resident step's attention member, STRIX_RESIDENT_DECODE_STEP=1) until their own paged gate v2 and timing rows exist; both KV
+// forms are themselves explicit FAST / TURBO values, so no default moves. Contiguous FP8 has no lane reader yet.
 [[nodiscard]] constexpr bool resident_cuda_row_split_kv(kv::Form form, bool paged, bool host_tail,
                                                          bool paged_candidate = false) noexcept {
     if (host_tail) return false;
-    return form == kv::Form::bf16 || (paged && paged_candidate && form == kv::Form::nvfp4_g16_paged);
+    return form == kv::Form::bf16 ||
+           (paged && paged_candidate && attn::kv_grouped_rows::row_split_paged_form(form));
 }
 
 inline ResidentCudaDecodeAttention resolve_resident_cuda_decode_attention(profile::Name tier, bool supports_row_split,

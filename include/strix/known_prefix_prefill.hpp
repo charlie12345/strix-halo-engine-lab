@@ -12,8 +12,6 @@ struct KnownPrefillBudgetExceeded : std::invalid_argument {
 };
 struct KnownPrefillRequest {
     std::uint32_t logical_rows=16;
-    // Build capability the plan admits BF16 workspace levers against (this binary's by default; host tests model both).
-    bool compact_prefill_storage_built=kCompactPrefillStorage;
     bool r2_shared_expert=false,r2_gdn=false,r2_gdn_f32_gates=false,routed_expert_union=false;
     KnownWindowOutputPolicy output_policy=KnownWindowOutputPolicy::all_rows;
     // Explicit declared storage limits, not inferred free/physical memory.
@@ -37,6 +35,9 @@ struct KnownPrefillRequest {
     // Owner may preserve the complete legacy stage-image ABI.
     bool compact_stage_images=true;
     bool exact_grouped_moe=false;
+    // Build capability the plan admits BF16 workspace levers against (this binary's by default; host tests model both).
+    // Last field: positional initializers in apps/ and tests/ keep their meaning.
+    bool compact_prefill_storage_built=kCompactPrefillStorage;
 };
 struct CompiledKnownPrefixPrefill {
     std::uint32_t logical_rows=0;

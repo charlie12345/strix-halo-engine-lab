@@ -122,9 +122,13 @@ void qualify_batched_iq4_lookup() {
     auto runtime = mapping(table);
     strix::FileMappedPleLookupBackend backend;
     const auto gather = [&](std::span<const std::uint64_t> order) {
+        // One lookup carries at most PleHashContract::maximum_heads rows (FileMappedPleLookupBackend::start).
         std::vector<std::byte> out(order.size() * contract.row_bytes);
-        const auto handle = backend.start({order, contract.row_bytes, &tensor, &runtime});
-        backend.finish(handle, out);
+        for (std::size_t at = 0; at < order.size(); at += strix::PleHashContract::maximum_heads) {
+            const auto count = std::min(strix::PleHashContract::maximum_heads, order.size() - at);
+            const auto handle = backend.start({order.subspan(at, count), contract.row_bytes, &tensor, &runtime});
+            backend.finish(handle, std::span(out).subspan(at * contract.row_bytes, count * contract.row_bytes));
+        }
         return out;
     };
     const auto incumbent = gather(rows);

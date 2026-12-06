@@ -5,6 +5,7 @@
 #include <cstring>
 using hipError_t = int;
 inline constexpr hipError_t hipSuccess = 0;
+inline constexpr hipError_t hipErrorOutOfMemory = 2;
 using hipStream_t = void*;
 enum hipStreamCaptureStatus { hipStreamCaptureStatusNone, hipStreamCaptureStatusActive };
 namespace prefill_mock {
@@ -21,9 +22,9 @@ inline hipError_t hipDeviceSynchronize() { return hipSuccess; }
 inline hipError_t hipGetDevice(int* device) { *device = prefill_mock::device; return hipSuccess; }
 inline const char* hipGetErrorString(hipError_t) { return "mock allocation error"; }
 inline hipError_t hipMalloc(void** ptr, std::size_t bytes) {
-    if (prefill_mock::fail_alloc) return 1;
+    if (prefill_mock::fail_alloc) return hipErrorOutOfMemory;
     *ptr = std::malloc(bytes);
-    if (!*ptr) return 1;
+    if (!*ptr) return hipErrorOutOfMemory;
     ++prefill_mock::allocations;
     return hipSuccess;
 }

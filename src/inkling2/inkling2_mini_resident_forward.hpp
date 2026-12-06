@@ -504,6 +504,7 @@ private:
                 const auto path = static_cast<unsigned>(MiniConvolutionStream::attention);
                 if (!attended && backend_.attention_window_tail_enabled(chunk_.rows)) {
                     // An add visit may also run the MoE-site readout and its norm in the tail launch (readout.done).
+                    const auto mlp_site = "attn_res.mlp_queries." + std::to_string(physical);
                     typename std::remove_cvref_t<decltype(backend_)>::WindowReadout readout{
                         blocks(), mlp_site, readout_[0], attention_input_[0]};
                     tailed = backend_.attention_window_tail(visit, chunk_, query, key, value, visit_state_,

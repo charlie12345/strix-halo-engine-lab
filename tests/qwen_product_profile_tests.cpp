@@ -15,7 +15,7 @@ namespace pr = strix::qwen::profile;
 namespace dc = strix::decode_cli;
 namespace {
 unsigned checks = 0;
-void check(bool ok, const char* message) {
+void check(bool ok, const std::string& message) {
     ++checks;
     if (!ok) throw std::runtime_error(message);
 }
@@ -169,8 +169,9 @@ void product() {
         check((exact_off ? lever.ready[1] && lever.value[1] == lever.builtin : !lever.ready[1]) && lever.runnable[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk" ||
                 lever.name == "moe_route_prune" || lever.name == "decode_q6p" || lever.name == "moe_decode_dot2" ||
                 lever.name == "decode_f32_residual" || lever.name == "qsa_decode_split_k" ||
-                lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || exact_off),
-            "FAST table lists runnable prefill and decode candidates");
+                lever.name == "q8_bf16" || lever.name == "moe_bf16_code" || lever.name == "hc_inject_norm" ||
+                lever.name == "hc_down_i8" || exact_off),
+            "FAST table lists runnable prefill and decode candidates: " + std::string(lever.name));
         check(!lever.provisional[0] && !lever.provisional[2] &&
             lever.provisional[1] == (lever.name == "qsa_budget" || lever.name == "moe_route_bf16" || lever.name == "gdn_fp16_chunk"),
             "fast QSA budget, MoE route storage and the GDN chunk route are provisional");

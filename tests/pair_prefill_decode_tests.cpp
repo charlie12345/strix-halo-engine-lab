@@ -72,7 +72,7 @@ constexpr std::array<state::Piece, 4> pieces{{
 constexpr state::Family whole{"synthetic", "N", pieces, 1};
 constexpr std::array<std::uint64_t, 3> windows{3, 6, 9};
 constexpr std::array<std::size_t, 2> early{0, 1};
-constexpr pd::Request request{42, {3, 6, 9}};
+constexpr pd::Request kRequest{42, {3, 6, 9}};
 
 unsigned char native_byte(std::size_t piece, std::uint32_t layer, std::uint64_t offset, std::uint64_t frontier) {
     const auto revision = piece < 2U ? 0U : frontier;
@@ -125,7 +125,7 @@ void loopback(Fault fault) {
     unsigned windows_run = 0, commits = 0;
     std::thread consumer([&] {
         try {
-            auto remote = request;
+            auto remote = kRequest;
             if (fault == Fault::request) ++remote.id;
             pd::receive(dest, decoder, remote, [&](const pd::Range& r, std::span<const std::byte> data) {
                 require(commits == 0, "restore after publication");
@@ -151,7 +151,7 @@ void loopback(Fault fault) {
     });
     try {
         std::uint64_t frontier = 0;
-        pd::send(source, producer, request, [&](std::uint64_t end) {
+        pd::send(source, producer, kRequest, [&](std::uint64_t end) {
             ++windows_run;
             frontier = end;
             if (end == windows[1] && fault == Fault::none) {

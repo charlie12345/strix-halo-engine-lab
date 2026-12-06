@@ -194,6 +194,33 @@ ModelManifest prompt_manifest(const ModelContract& c, std::uint64_t beta_rows_ov
     return b.m;
 }
 
+// prompt_manifest plus the typed HC chain (Q8_0 up/down, F32 inject per mixer, output_hc up/down): the HC prompt
+// family is admitted only on a file whose decode HC chain is typed (qwen_lever::capability hc-typed / hc-q8-output).
+ModelManifest prompt_manifest_hc(const ModelContract& c) {
+    Builder b;
+    b.m = prompt_manifest(c);
+    for (const auto& t : b.m.tensors) b.offset = std::max(b.offset, t.absolute_offset + (t.byte_size + 255U) / 256U * 256U);
+    const auto width = c.hidden_size * c.hc_count;
+    const auto mixer = [&](const std::string& stem, bool inject) {
+        b.q8m(stem + "up.weight", c.hc_lowrank, width);
+        b.q8m(stem + "down.weight", width, c.hc_lowrank);
+        if (inject) b.add(stem + "inject.weight", {width, c.hc_count}, 0U, width * c.hc_count * 4U);
+    };
+    for (std::uint32_t l = 0; l < c.hidden_layers; ++l) {
+        const auto first = b.m.tensors.size();
+        mixer("blk." + std::to_string(l) + ".hc_attn_", true);
+        mixer("blk." + std::to_string(l) + ".hc_ffn_", true);
+        for (auto i = first; i < b.m.tensors.size(); ++i) {
+            b.m.tensors[i].layer = l;
+            b.m.tensors[i].role = TensorRole::dense_projection;
+        }
+    }
+    mixer("output_hc_", false);
+    for (auto i = b.m.tensors.size() - 2U; i < b.m.tensors.size(); ++i) b.m.tensors[i].role = TensorRole::dense_projection;
+    b.m.layout_identity = model_manifest_layout_identity(b.m);
+    return b.m;
+}
+
 qwen_lever::Capability full_decode() {
     qwen_lever::Capability c;
     c.hyper_parallel = c.hyper_typed = c.hyper_q8_output = c.hyper_lane_chain = true;
@@ -578,7 +605,7 @@ int main() try {
             return r;
         };
         const gguf::FileInfo info;
-        const auto file = prompt_manifest(q4);
+        const auto file = prompt_manifest_hc(q4);  // HC fold / HC INT8 need the typed HC chain
         const PrefillCapabilities caps{true, true, true};
         constexpr std::uint32_t dense = strix::kFastPrefillCapGdn | strix::kFastPrefillCapQsa | strix::kFastPrefillCapShared;
         for (const std::string_view tier : {"exact", "fast", "turbo"}) {

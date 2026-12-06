@@ -134,7 +134,8 @@ void contract_tests(const std::string& source) {
     std::vector<std::string> leaves;
     const auto collect = [&](const auto& self, const md::Value::Table& table, const std::string& prefix) -> void {
         for (const auto& [key, value] : table) {
-            if (prefix.empty() && md::is_launch_metadata(key)) continue;
+            // [pair] is consumed through the generated state descriptors, not the tensor contract (read_contract skips it).
+            if (prefix.empty() && (md::is_launch_metadata(key) || key == "pair")) continue;
             const auto path = prefix + key;
             if (const auto* child = std::get_if<md::Value::Table>(&value.data)) self(self, *child, path + ".");
             else leaves.push_back(path);

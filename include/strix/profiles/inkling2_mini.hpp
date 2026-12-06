@@ -701,13 +701,17 @@ inline constexpr std::string_view kMiniServePresetKv = "nvfp4-recip";
 // body with per-row quantised activations (STRIX_INK_TENSOR_W8A8=band, cuda/core/lowprec/row_weight_mma.cuh). With
 // the wide set above (paged K/V on the row-split decode path, INT8 head, E4M3 attention, INT8 drafter, wide mixed
 // graphs) and the CUDA set below (block-scaled NVFP4 / MXFP8 experts with quantised activations), this is the whole
-// decode program; each member keeps its own tier column, identity and receipt. Members a backend skips stay unbound.
-inline constexpr std::array<profile::switch_set::Member, 5> kMiniServePresetTurboMembers{{
+// decode program; while lanes decode, waiting prompts prefill in groups that take the executor's group passes and
+// up to 64 members (STRIX_SERVE_DECODING_GROUP_ROWS=8192, the reference token budget, capped by the group capacity;
+// serve/cohort_decode.cpp; scheduling only: each member keeps its solo route class). Each member keeps its own tier
+// column, identity and receipt. Members a backend skips stay unbound.
+inline constexpr std::array<profile::switch_set::Member, 6> kMiniServePresetTurboMembers{{
     {"STRIX_INK_W6_TILED_ATTENTION", "1", "hip"},  // register-B runs on the tiled W6 attention images
     {"STRIX_INK_W6_REGISTER_B", "1", "hip"},       // HIP gfx1151 body only (profile/tensor_w6.hpp)
     {"STRIX_INK_TENSOR_W8A8", "band", "cuda"},     // row-band W8A8 tensor-core body for M > 16 (sm_120)
     {"STRIX_SERVE_FIXED_DEPTH", "512", "cuda"},    // fixed depth 7 for every live request up to 512 verify rows
     {"STRIX_CUDA_DECODE_LANE_ROWS8", "1", "cuda"}, // row split packs a request's verify rows: K/V read once per request
+    {"STRIX_SERVE_DECODING_GROUP_ROWS", "8192", "cuda"}, // prompt groups beside decode take the group passes
 }};
 inline constexpr profile::switch_set::Set kMiniServePresetTurbo{"STRIX_SERVE_PRESET", "wide", "serve-preset-turbo",
                                                                 kMiniServePresetTurboMembers};

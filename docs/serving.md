@@ -147,6 +147,7 @@ program binds its width limit with one value, e.g. `STRIX_SERVE_FIXED_DEPTH=512`
 batched round of up to 64 live lanes (64 x 8 rows) and keeps the price above it; `strix-fixed-depth-band/v1` then
 reports `band_rows=512 max_width=64 source=env-band`. Fixed rounds never consult the speculation floor guard.
 
+<<<<<<< HEAD
 ## Chained served round
 
 `STRIX_SERVE_ROUND_CHAIN=1` (default off, FAST/TURBO) lets a settled fixed-depth round of the served cohort run as one
@@ -160,6 +161,18 @@ settle_rounds=3 band_rows=<rows>`; at close the same tag reports `rounds`, `chai
 and `stretches`. A miss rebuilds the drafter context of that round's lanes, so the chain pays on cohorts whose lanes
 stay together. CUDA only (HIP declines with `reason=backend`). Scheduling only: the verify rows run the same target program.
 
+||||||| 11c56f4bac
+=======
+## Prompt groups beside decoding lanes
+
+`STRIX_SERVE_DECODING_GROUP_ROWS=<rows>` (default 0 = off; the CUDA TURBO wide program binds 8192; EXACT never runs
+it) lets a separate prompt group formed while lanes decode take the executor's group passes (passes x member rows,
+at most `<rows>`) and up to 64 members, as the cold burst does. Without it, such a group holds one prompt slice
+(128 rows by default on CUDA), so a burst of short prompts prefills one or two per decode round. Startup prints
+`strix-decoding-group/v1 rows=<n> reason=<bound|exact|rolling-prefill>`. Scheduling only: every member runs its solo
+route class, as in any prompt group.
+
+>>>>>>> refs/prr4/rtx3
 ## Further reading
 
 - [Serving over HTTP](engine/serving/serving.md): request contracts, batched decoding, default prompt prefill,

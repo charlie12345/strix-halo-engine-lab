@@ -953,6 +953,17 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool d
     } else config_.rolling_prefill = false;
     if (config_.rolling_prefill && config_.max_num_batched_tokens == 0U)
         config_.max_num_batched_tokens = 8192U;
+    {
+        // The serve program's data (STRIX_SERVE_DECODING_GROUP_ROWS, bound by the CUDA TURBO wide program); EXACT
+        // keeps one slice per group beside decoding lanes, and rolling prefill owns its own arena.
+        constexpr auto option = "STRIX_SERVE_DECODING_GROUP_ROWS";
+        const auto rows = envcfg::number<std::uint32_t>(option, config_.decoding_group_rows, 0U,
+                                                         std::numeric_limits<std::uint32_t>::max());
+        config_.decoding_group_rows = config_.exact_schedule || config_.rolling_prefill ? 0U : rows;
+        if (rows != 0U)
+            std::fprintf(stderr, "strix-decoding-group/v1 rows=%u reason=%s\n", config_.decoding_group_rows,
+                         config_.exact_schedule ? "exact" : config_.rolling_prefill ? "rolling-prefill" : "bound");
+    }
     mixed_prompt_admission_ = config_.unified_token_budget &&
         envcfg::flag("STRIX_SERVE_MIXED_PROMPT_ADMISSION", true, EnvFlagMatch::exact);
     config_.adaptive_prefill = config_.unified_token_budget && config_.adaptive_prefill &&
@@ -3272,17 +3283,25 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         const auto whole_piece = [&](Lane& lane) {
             return !phase_programs || !mixed_prompt_eligible(lane) || phase_piece(lane) == lane.prompt_left();
         };
-        const bool prefill_burst = !lane_decoding || burst_follow;
+        // Groups beside decoding lanes (CohortConfig::decoding_group_rows): the burst's passes and members while
+        // lanes decode, bounded by the program's row budget; unpriced steps only (no gap target).
+        const bool decoding_group = config_.decoding_group_rows != 0U && lane_decoding && !burst_follow && !rolling &&
+            !gap_bounded && gap_target == 0.0 && !startup_trial;
+        const bool prefill_burst = !lane_decoding || burst_follow || decoding_group;
         const bool wide = !rolling && capacity.passes > 1U && prefill_burst;
         const auto group_window = rolling ? (can_widen ? arena_rows : 0U)
             : burst_window && (!lane_decoding || (burst_follow && config_.burst_admission)) ? capacity.burst_rows : 0U;
         const auto unit = plan.prompt.front().rows ? plan.prompt.front().rows : units[0];
         const std::uint64_t head_rows = group_window != 0U ? group_window : burst_follow && wide ? full_slice : unit;
         // Beyond the one-pass window the legacy executor may offer several
-        // physical passes. Beside decode the ordinary group uses one slice.
+        // physical passes. Beside decode the ordinary group uses one slice; a decoding group
+        // (decoding_group_rows) takes the passes like a burst. A failed group fails all its members, as a
+        // multi-pass cold burst does (only the one-pass burst narrows and retries).
         const std::uint64_t passes = wide ? capacity.passes : 1U;
         const std::uint64_t wanted = group_window != 0U ? group_window : burst_follow && wide
-            ? std::uint64_t{full_slice} * passes : std::min<std::uint64_t>(units[0] * passes, gap_room);
+            ? std::uint64_t{full_slice} * passes : decoding_group
+            ? std::min<std::uint64_t>(units[0] * passes, config_.decoding_group_rows)
+            : std::min<std::uint64_t>(units[0] * passes, gap_room);
         const auto want = token_limited ? std::min<std::uint64_t>(wanted, prompt_room) : wanted;
         // One-pass burst: nothing decodes, so the group may fill one certified physical pass with every waiting prompt.
         const bool one_pass_burst = config_.burst_one_pass && !rolling && !lane_decoding && !std::exchange(burst_narrow_, false);
@@ -3348,11 +3367,18 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             }
             PrefillGroupPolicy policy =
                 one_pass_burst ? config_.prompt_group.widened_for_burst(capacity) : config_.prompt_group;
+            if (decoding_group && wide) {
+                if (!policy.explicit_members)
+                    policy.max_members = std::max(policy.max_members, static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(capacity.members, PrefillGroupPolicy::kBurstMaxMembers)));
+                policy.route_lookahead = std::max(policy.route_lookahead, PrefillGroupPolicy::kBurstRouteLookahead);
+            }
             const auto group_room = rolling && !rolling_wide ? std::min<std::uint64_t>(want, units[0]) : want;
             policy.max_rows = static_cast<std::uint32_t>(std::min<std::uint64_t>(policy.max_rows, group_room));
             constexpr std::uint32_t kPackingLookahead = 4U;
             if (const char* why = plan_prefill_group(candidates, policy, frozen ? frozen->prefill : PrefillGroupCost{},
-                    prefill_ms_left, capacity, group, rolling || one_pass_burst ? kPackingLookahead : 0U);
+                    prefill_ms_left, capacity, group,
+                    rolling || one_pass_burst || (decoding_group && wide) ? kPackingLookahead : 0U);
                 why != nullptr && candidates.size() > 1U && round.reported_group_refusals.emplace(why).second)
                 report_prefill_group_refusal(why, config_.prompt_group.requested_grouping());
             // A final member can lack company after packing a burst into physical

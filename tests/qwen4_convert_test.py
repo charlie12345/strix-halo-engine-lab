@@ -847,6 +847,17 @@ def test_q8hc_recipe(tmp):
     cv.convert(hf, out, "q8_0", mtp_out=legacy_mtp, mtp_only=True)
     assert Path(mtp).read_bytes() == Path(legacy_mtp).read_bytes()
 
+    # The legacy dense-BF16 mix is expressible while preserving its Q8 embedding, head and output mixer.
+    recipe_path = work / "mixed.json"
+    mixed = json.loads((recipes / "q8hc.json").read_text(encoding="utf-8"))
+    mixed["id"] = "qwen4-test-mixed-v1"
+    mixed["formats"].update(dense="BF16", hc_output="Q8_0", indexer="BF16", ple_proj="BF16")
+    recipe_path.write_text(json.dumps(mixed), encoding="utf-8")
+    cv.convert(hf, out, "bf16", recipe=cv.read_recipe(recipe_path))
+    cv.convert(hf, ref, "q4_k", ple_type="q8_0", dense_bf16=True,
+               raises=cv.parse_expert_raise("gate_up:q8_0,down:q8_0", 4))
+    assert Path(out).read_bytes() == Path(ref).read_bytes()
+
 
 def test_g5_recipe(tmp):
     work = Path(tmp)

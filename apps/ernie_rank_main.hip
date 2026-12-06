@@ -490,7 +490,7 @@ int tp_run(const pr::Settings& settings, const std::vector<Chat>& chats, unsigne
     if (witness && pair_rounds) throw std::invalid_argument("TP prefill witness requires greedy decode with --draft off");
     const auto t_load = clock_type::now();
     dev::TpRank device(rank, settings.model, settings.context, strix::pair::GatherFn{&late, &LateGather::fn}, stream,
-                       speculate, plan.wide_prefill, plan.split_head);
+                       speculate, plan.wide_prefill, plan.split_head, settings.prompt_e4m3_f16);
     dev::StepClock prefill_clock;
     const bool profile_prefill = strix::env_flag_default_off("STRIX_ERNIE_PAIR_PROFILE");
     if (profile_prefill) device.profile_prefill(&prefill_clock);
@@ -730,7 +730,6 @@ int run(int argc, char** argv) {
         const pr::RankOptions options{
             .layout = layout,
             .tensor_supported = !trace && settings.expert_pack.empty() && !settings.prefill_iu4 && !use_decoded_tile &&
-                                !settings.prompt_e4m3_f16 &&
                                 !settings.window_given && settings.window_costs.empty(),
             .wide_prefill = strix::envcfg::flag("STRIX_ERNIE_TP_PREFILL_WIDE", true),
             .channel = strix::envcfg::flag("STRIX_TP_CHANNEL", true),
@@ -739,6 +738,7 @@ int run(int argc, char** argv) {
                          (settings.draft_depth != 0U && pr::draft_mode(settings) != "off"),
             .split_head = strix::envcfg::flag("STRIX_ERNIE_TP_HEAD_SPLIT", true),
             .context = settings.context,
+            .prompt_program = pr::prompt_program(settings),
         };
         const char* tp_transport = layout == pr::RankLayout::tensor ? strix::envcfg::text("STRIX_TP_TRANSPORT") : nullptr;
         const auto t_link = clock_type::now();
@@ -748,8 +748,9 @@ int run(int argc, char** argv) {
         std::printf("rank%u pair layout=%s link_s=%.1f\n", rank, pr::rank_layout_name(plan.layout).data(),
                     ms_since(t_link) / 1000.0);
         if (plan.layout == pr::RankLayout::tensor) {
-            std::printf("rank%u pair arithmetic=checkpoint-order%s\n", rank,
-                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "");
+            std::printf("rank%u pair arithmetic=checkpoint-order%s%s\n", rank,
+                        settings.decoded_tile ? " decoded_tile=provisional-declined" : "",
+                        settings.prompt_e4m3_f16 ? " prompt=e4m3-prompt-f16-v1" : "");
             return tp_run(settings, chats, generate, plan, std::move(opened), sampling_policy);
         }
         link = std::move(opened.host);

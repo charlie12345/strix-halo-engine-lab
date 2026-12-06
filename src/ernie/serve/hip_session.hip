@@ -113,7 +113,8 @@ public:
           lanes_(options.slots), payload_(*link_), round_(options.slots, settings_.context),
           grouped_(options.pair_decode_batch), drafted_rounds_(options.lane_speculation) {
         if (drafted_rounds_) windows_.configure(options.slots, settings_.context, max_mixed_rows());
-        pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_);
+        pair::agree_cohort(*link_, 0U, options.slots, settings_.context, grouped_, drafted_rounds_,
+                           pair::prompt_program(settings_));
     }
     ~ResidentSlots() {
         if (!failed_) {
@@ -290,7 +291,7 @@ SessionAssets load_hip_service(const Options& options, const TokenSamplerOptions
                                         options.lane_speculation ? options.slots : 1U);
             auto link = ::strix::pair::open_link(1U, "ERNIE", options.pair.port);
             pair::agree_cohort(*link, 1U, options.slots, options.pair.context,
-                               options.pair_decode_batch, options.lane_speculation);
+                               options.pair_decode_batch, options.lane_speculation, pair::prompt_program(options.pair));
             std::printf("ernie rank 1 ready layers [%u, %u) device GiB=%.2f\n", rank.first(), rank.last(),
                         double(rank.weights().device_bytes()) / 1073741824.0);
             std::fflush(stdout);

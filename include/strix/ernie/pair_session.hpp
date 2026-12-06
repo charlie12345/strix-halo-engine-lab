@@ -273,6 +273,18 @@ using ::strix::pair::RankOptions;
 using ::strix::pair::rank_layout_name;
 using ::strix::pair::resolve_rank_layout;
 
+// The prompt program word of this rank (pair::prompt_program_word): the declared identity of the explicit E4M3
+// projection value when it is on, else 0 (the incumbent, also with decoded_tile, which TP declines on its own).
+// CLI ranks agree it in the layout hello, the HTTP layer pair in agree_cohort.
+[[nodiscard]] inline std::uint64_t prompt_program(const Settings& settings) {
+    if (!settings.prompt_e4m3_f16) return 0U;
+    const auto* entry = settings.product.find("prompt_e4m3_f16");
+    if (entry != nullptr && entry->lever != nullptr)
+        for (const auto& declared : entry->lever->identity)
+            if (declared.value == "1") return ::strix::pair::prompt_program_word(declared.identity);
+    throw std::logic_error("prompt_e4m3_f16 has no declared identity");
+}
+
 template <class Link>
 RankOptions agree_rank_layout(Link& link, unsigned rank, const RankOptions& options) {
     constexpr std::uint32_t kNativeRankProtocol = 0x45525031U;  // ERNIE rank startup v1
@@ -318,16 +330,19 @@ struct LeadResult {
 using ::strix::pair::layers::receive_value;
 using ::strix::pair::layers::send_value;
 
-// Both peers must allocate the same number of histories and enforce the same
-// context ceiling. Check the plan before either peer accepts a prompt.
+// Both peers must allocate the same number of histories, enforce the same
+// context ceiling and run the same prompt program (prompt_program; folded into
+// the protocol word, so a pair at the incumbent program sends the same bytes).
+// Check the plan before either peer accepts a prompt.
 template <class Link>
 void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t context,
-                  bool grouped = false, bool drafted_rounds = false) {
+                  bool grouped = false, bool drafted_rounds = false, std::uint64_t program = 0U) {
     constexpr auto packed_protocol = 0x34524345U;
     constexpr auto drafted_protocol = 0x35524345U;
     const auto protocol = drafted_rounds ? drafted_protocol + (grouped ? 0x01000000U : 0U)
                                          : grouped ? packed_protocol : kRequestProtocol;
-    const std::array local{protocol, slots, context};
+    const auto program_fold = static_cast<std::uint32_t>(program ^ (program >> 32U));
+    const std::array local{protocol ^ program_fold, slots, context};
     std::array<std::uint32_t, 3> peer{};
     if (rank == 0U) {
         send_value(link, local);
@@ -336,7 +351,7 @@ void agree_cohort(Link& link, unsigned rank, std::uint32_t slots, std::uint32_t 
         receive_value(link, peer);
         send_value(link, local);
     }
-    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, slots or context differ between ranks");
+    if (local != peer) throw std::runtime_error("ernie pair: serve protocol, prompt program, slots or context differ between ranks");
 }
 
 inline void check_window(std::uint32_t window) {

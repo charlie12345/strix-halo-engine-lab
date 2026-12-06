@@ -19,7 +19,9 @@ inline constexpr profile::Lever kProfileRows[] = {
      .env_flag_match = EnvFlagMatch::exact},
     {.name = "prompt_e4m3_f16", .env = "STRIX_ERNIE_PROMPT_E4M3_F16", .option = "--prompt-e4m3-f16",
      .value = {}, .builtin = "0", .kind = profile::Kind::bit_changing, .runnable = {false, true, false, true},
-     .target = "", .off = "0", .source = "Explicit E4M3 projection tiles; quality and timing pending",
+     .target = "", .off = "0",
+     .source = "Explicit E4M3 projection tiles (rank-local, layer cut and TP; both ranks agree its program word); "
+               "quality and timing pending",
      .omit_builtin_fingerprint = true, .identity = {{{"0", "v1"}, {"1", "e4m3-prompt-f16-v1"}}},
      .env_flag_match = EnvFlagMatch::exact, .omit_builtin_ladder = true},
     {.name = "expert_grouping", .env = "STRIX_ERNIE_EXPERT_GROUPING", .option = "--expert-grouping",

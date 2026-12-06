@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -9,7 +10,7 @@ namespace strix::cuda_core {
 
 // The fixed 32-lane reduction with 16 consecutive products per chunk and
 // separate FP32 multiply/add. Logical rows share weight reads only.
-enum class Chunk16Weight { f32, bf16, q8_0, q4_k, q6_k };
+using Chunk16Weight = ::strix::weight::DecoderFormat;
 struct Chunk16Matrix {
     const std::uint8_t* data;
     std::uint32_t inputs, outputs;

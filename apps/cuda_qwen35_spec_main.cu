@@ -23,8 +23,8 @@
 #include "strix/qwen35/cuda_spec.hpp"
 #include "strix/qwen35/prefill_controls.hpp"
 #include "strix/profiles/qwen_dense_cuda.hpp"
-#include "strix/spec/draft_rows.hpp"
-#include "strix/spec/probe_policy.hpp"
+#include "strix/spec/draft/draft_rows.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
 
 #include <memory>
 #include <optional>

@@ -5,7 +5,7 @@
 #include "strix/spec/block_parallel.hpp"
 #include "../src/inkling2/inkling2_mini_verify_cost.hpp"
 #include "strix/spec/draft/pick_confidence.hpp"
-#include "strix/spec/draft_reference.hpp"
+#include "strix/spec/draft/draft_reference.hpp"
 #include "strix/ernie/draft.hpp"
 #include "core/multimax_reference.hpp"
 

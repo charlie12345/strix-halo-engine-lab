@@ -1,7 +1,7 @@
 #pragma once
 
 #include "inkling2_mini_config.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <cstdint>
 #include <memory>

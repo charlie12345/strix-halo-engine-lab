@@ -2,7 +2,6 @@
 
 #include "strix/lowprec/capability.hpp"
 #include "strix/lowprec/contract.hpp"
-#include "strix/profile/all_on_tier.hpp"
 
 #include <cstdint>
 #include <span>
@@ -10,8 +9,6 @@
 #include <type_traits>
 
 namespace strix::lowprec {
-
-using Tier = profile::all_on::Tier;
 
 enum class Body : std::uint8_t { unavailable, native, reference, dequant_bf16 };
 

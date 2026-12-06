@@ -40,8 +40,12 @@ struct Channel {
 };
 class MemLink {
     std::shared_ptr<Channel> out_, in_;
+    bool verified_ = false;
 public:
-    MemLink(std::shared_ptr<Channel> out, std::shared_ptr<Channel> in) : out_(std::move(out)), in_(std::move(in)) {}
+    MemLink(std::shared_ptr<Channel> out, std::shared_ptr<Channel> in, bool verified = false)
+        : out_(std::move(out)), in_(std::move(in)), verified_(verified) {}
+    // An in-process link loses nothing; false (the default) keeps the acknowledged bulk framing of the other tests.
+    [[nodiscard]] bool verifies_delivery() const noexcept { return verified_; }
     void send(std::span<const std::byte> message) {
         {
             const std::lock_guard lock(out_->m);
@@ -85,6 +89,7 @@ struct LeadDevice {
     std::vector<unsigned> window_starts;
     std::vector<unsigned> rewinds;
     std::uint32_t grouped_calls = 0U;
+    std::uint32_t fail_group_call = 0U;  // > 0: that lead_group call throws (a stage-0 failure between two cohorts)
     void reset() { ++resets; }
     void select_slot(unsigned) {}
     void rewind(unsigned position) { rewinds.push_back(position); }
@@ -122,7 +127,7 @@ struct LeadDevice {
     }
     std::span<const float> lead_group(std::span<const strix::session::SlotBook::Group> plan,
                                       std::span<const std::uint32_t> ids) {
-        ++grouped_calls;
+        if (++grouped_calls == fail_group_call) throw std::runtime_error("injected stage-0 failure");
         seam.assign(ids.size() * pr::kFlatFloats, 0.0F);
         for (const auto& g : plan) {
             for (unsigned r = 0; r < g.rows; ++r) {
@@ -275,8 +280,8 @@ struct Pair {
     std::uint64_t served = 0;
     std::exception_ptr peer_error;
     explicit Pair(pr::FollowerDraft draft = {}, std::uint32_t period = 0U, std::uint32_t slots = 0U, bool grouped = false,
-                  std::vector<pr::FollowerDraft> slot_drafts = {})
-        : follow_device(period), thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts)] {
+                  std::vector<pr::FollowerDraft> slot_drafts = {}, bool verified = false)
+        : lead(a, b, verified), follower(b, a, verified), follow_device(period), thread([this, draft = std::move(draft), slots, grouped, each = std::move(slot_drafts)] {
               try {
                   if (slots) {
                       pr::agree_cohort(follower, 1U, slots, pr::kContextLimit, grouped, !each.empty());
@@ -411,6 +416,183 @@ void interleaved_cohort(bool overlap, bool grouped = false) {
         check(draft_committed == std::vector<std::pair<std::uint32_t, std::uint32_t>>{
                   {0U, 2U}, {2U, 1U}, {3U, 1U}, {4U, 1U}, {5U, 1U}},
               "grouped rounds advance the live model drafter only on its own lane");
+}
+
+// Two-cohort rotation of the packed decode round (pr::PairDecodeShapes, shared strix/pair/lane_overlap.hpp) over the
+// loopback pair: the follower is unchanged and serves the cohorts' commands in arrival order.
+struct CohortRig {
+    static constexpr std::uint32_t kLanes = 8U, kPeriod = 63U;
+    using Slot = pr::PairSlot<LeadDevice, MemLink>;
+    std::uint32_t kept = 0U;
+    Pair p;
+    strix::pair::layers::LayerDecodeRound layout{kLanes, pr::kContextLimit};
+    strix::pair::layers::CohortLayers payload;
+    std::array<pr::LeadRequest, kLanes> requests{};
+    std::array<std::optional<Slot>, kLanes> slots{};
+    std::array<std::uint32_t, kLanes> last{};
+
+    static pr::FollowerDraft draft(std::uint32_t& kept) {
+        pr::FollowerDraft d;
+        d.start = [](std::uint32_t rows) { return rows != 0U; };
+        d.keep = [&kept](std::uint32_t, std::uint32_t rows) { kept += rows; };
+        return d;
+    }
+    // scored: bit `lane` = the lane reads its final scores. Prompts of lane * 5 + 2 rows: unbalanced contexts.
+    explicit CohortRig(std::uint32_t scored, bool live_lane0 = false, bool one_way = true)
+        : p(draft(kept), kPeriod, kLanes, true, {}, one_way), payload(pr::layer_link(p.lead), one_way) {
+        pr::agree_cohort(p.lead, 0U, kLanes, pr::kContextLimit, true);
+        for (std::uint32_t lane = 0; lane < kLanes; ++lane) {
+            auto& request = requests[lane];
+            request.chat = lane;
+            request.max_tokens = 12U;
+            request.final_logits = ((scored >> lane) & 1U) != 0U;
+            slots[lane].emplace(p.lead_device, p.lead, request, live_lane0 && lane == 0U, lane);
+            const std::vector<std::uint32_t> prompt(lane * 5U + 2U, lane + 1U);
+            last[lane] = slots[lane]->prefill_slot_first(lane, prompt, true);
+        }
+    }
+    pr::DecodeShapeStep step(pr::PairDecodeShapes& shapes, std::vector<std::uint32_t> members,
+                             const std::string& what) {
+        std::vector<std::uint32_t> ids, top(members.size(), 0U);
+        for (const auto lane : members) ids.push_back(last[lane]);
+        const auto out = shapes.decode(p.lead_device, p.lead, payload, layout, members, ids, top,
+                                       [&](std::uint32_t lane) -> Slot& { return slots[lane].value(); },
+                                       [&](std::uint32_t lane) { p.lead_device.select_slot(lane); });
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            const auto lane = members[i];
+            check(top[i] == (last[lane] + 1U) % kPeriod, what + ": the packed round's id for every row");
+            if (requests[lane].final_logits) {
+                std::vector<float> logits(kVocab);
+                slots[lane]->read_slot_logits(0U, logits);
+                check(pr::first_argmax(logits) == top[i], what + ": a scored lane keeps its own logits");
+            }
+            last[lane] = top[i];
+        }
+        return out;
+    }
+    void close() {
+        for (std::uint32_t lane = 0; lane < kLanes; ++lane)
+            if (slots[lane]) slots[lane]->release_slot(lane);
+        p.finish(true);
+    }
+};
+
+void rotated_cohorts() {
+    using strix::pair::DecodeShape;
+    const std::vector<std::uint32_t> all{7, 3, 0, 1, 4, 6, 5, 2};
+    {  // forced rotation, greedy lanes: two packed rounds per step on both ranks, then early finishes
+        CohortRig rig(0U);
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+        for (int round = 0; round < 3; ++round) {
+            const auto s = rig.step(shapes, all, "rotated C8");
+            check(s.shape == DecodeShape::rotated && s.passes == 2U && s.max_pass_rows == 4U, "C8 runs as 4 + 4");
+        }
+        check(rig.p.lead_device.grouped_calls == 6U, "two packed rounds per step on the lead");
+        rig.slots[1]->release_slot(1U);  // early finishes (EOS / cancel) between steps
+        rig.slots[1].reset();
+        rig.slots[6]->release_slot(6U);
+        rig.slots[6].reset();
+        auto s = rig.step(shapes, {7, 3, 0, 4, 5, 2}, "rotated C6");
+        check(s.shape == DecodeShape::rotated && rig.p.lead_device.grouped_calls == 8U, "C6 after two finishes");
+        s = rig.step(shapes, {0, 4, 5}, "rotated C3");
+        check(s.shape == DecodeShape::rotated && s.max_pass_rows == 2U && rig.p.lead_device.grouped_calls == 9U,
+              "C3: one packed pair first, the lone lane's own decode last");
+        s = rig.step(shapes, {4, 5}, "rotated C2");
+        check(s.shape == DecodeShape::rotated && rig.p.lead_device.grouped_calls == 9U, "C2: two one-row cohorts");
+        rig.close();
+        check(rig.p.follow_device.grouped_calls == 9U, "the follower ran every packed round in arrival order");
+    }
+    {  // an acknowledged payload (the transport does not verify delivery) keeps the packed round
+        CohortRig rig(0U, false, false);
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+        const auto s = rig.step(shapes, all, "acked C8");
+        check(s.shape == DecodeShape::grouped && shapes.kept_grouped("acked-payload") == 1U,
+              "rotation needs one-way payload sends");
+        rig.close();
+    }
+    {  // grouped (the default) is the incumbent packed round: one pass, no timing, no refusal
+        CohortRig rig(0U);
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::grouped, true);
+        const auto s = rig.step(shapes, all, "grouped C8");
+        check(s.shape == DecodeShape::grouped && s.passes == 1U && !s.kept_grouped &&
+                  shapes.meter().first.samples() == 0U && rig.p.lead_device.grouped_calls == 1U,
+              "grouped mode = lead_group_decode");
+        rig.close();
+    }
+    {  // scores: the first cohort's reply must be ids only; the second may carry score frames
+        CohortRig rig(0x55U);  // even lanes scored
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+        auto s = rig.step(shapes, all, "scored C8");
+        check(s.shape == DecodeShape::grouped && shapes.kept_grouped("scored-reply") == 1U,
+              "scored lanes in both cohorts keep the packed round");
+        s = rig.step(shapes, {1, 3, 5, 7, 6}, "one scored lane");
+        check(s.shape == DecodeShape::rotated, "a greedy cohort goes first, the scored one last");
+        rig.close();
+    }
+    {  // a live drafter lane alone is not overlappable: it goes second; not invariant: never leaves the packed round
+        CohortRig rig(0U, true);
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+        auto s = rig.step(shapes, {0, 1}, "live C2");
+        check(s.shape == DecodeShape::rotated, "the live lane's own decode runs last");
+        pr::PairDecodeShapes strict(pr::DecodeShapeMode::rotated, false);
+        s = rig.step(strict, all, "not invariant");
+        check(s.shape == DecodeShape::grouped && strict.kept_grouped("rows-not-invariant") == 1U,
+              "without the row contract the step stays packed");
+        rig.close();
+        check(rig.kept != 0U, "the follower advanced the live lane's drafter");
+    }
+    {  // auto: unmeasured, then the fits (a flat clock: two passes cost more) keep grouped; seeded state-bound fits rotate
+        CohortRig rig(0U);
+        double now = 0.0;
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::automatic, true, [&now] { return now += 1.0; }, 8U, 3U);
+        for (int round = 0; round < 5; ++round) (void)rig.step(shapes, all, "auto C8");
+        check(shapes.kept_grouped("unmeasured") == 3U && shapes.kept_grouped("predicted-grouped") == 2U,
+              "auto waits for its own samples, then keeps grouped when two passes cost more");
+        pr::PairDecodeShapes seeded(pr::DecodeShapeMode::automatic, true, [&now] { return now += 1.0; }, 8U, 3U);
+        const strix::pair::StageDecodeCost stage{.fixed_ms = 0.1, .per_row_ms = 0.0, .per_state_ms = 1.0};
+        for (const std::size_t rows : {2U, 3U, 4U, 5U, 6U, 7U, 8U, 4U}) {
+            const double state = 20.0 * static_cast<double>(rows) + static_cast<double>(rows * rows);
+            seeded.meter().first.add(rows, state, stage.ms(rows, state));
+            seeded.meter().last.add(rows, state, stage.ms(rows, state));
+            seeded.meter().record(DecodeShape::grouped, 2.0 * stage.ms(rows, state), 2.0 * stage.ms(rows, state),
+                                  2.0 * stage.ms(rows, state));
+        }
+        const auto s = rig.step(seeded, all, "auto seeded");
+        check(s.shape == DecodeShape::rotated && seeded.meter().total(DecodeShape::rotated).rounds == 1U,
+              "state-bound measured stages rotate");
+        check(seeded.describe().find("rotated{rounds=1") != std::string::npos, "the receipt line names the rounds");
+        rig.close();
+    }
+    {  // failure between the two cohorts: the caller aborts the pair; a fresh pair retries the same requests
+        std::array<std::uint32_t, CohortRig::kLanes> before{};
+        {
+            CohortRig rig(0U);
+            before = rig.last;
+            rig.p.lead_device.fail_group_call = 2U;
+            pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+            bool threw = false;
+            try {
+                std::vector<std::uint32_t> ids, top(all.size());
+                for (const auto lane : all) ids.push_back(rig.last[lane]);
+                (void)shapes.decode(rig.p.lead_device, rig.p.lead, rig.payload, rig.layout, all, ids, top,
+                    [&](std::uint32_t lane) -> CohortRig::Slot& { return rig.slots[lane].value(); },
+                    [](std::uint32_t) {});
+            } catch (const std::runtime_error&) { threw = true; }
+            check(threw && rig.p.lead_device.grouped_calls == 2U, "the second cohort's stage-0 failure propagates");
+            rig.p.lead.abort({});  // the binder's abort: the follower leaves its loop
+        }
+        CohortRig retry(0U);
+        check(retry.last == before, "the retried pair starts from the same prompts");
+        pr::PairDecodeShapes shapes(pr::DecodeShapeMode::rotated, true);
+        const auto s = retry.step(shapes, all, "retry C8");
+        check(s.shape == DecodeShape::rotated, "the retry rotates");
+        bool refused = false;
+        try {
+            (void)retry.step(shapes, {2, 2, 3, 4}, "duplicate");
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused && retry.p.lead_device.grouped_calls == 2U, "a duplicate lane is refused before device work");
+        retry.close();
+    }
 }
 
 void round_offer_budget() {
@@ -1322,6 +1504,7 @@ int main() {
         interleaved_cohort(false);
         interleaved_cohort(true);
         interleaved_cohort(false, true);
+        rotated_cohorts();
         round_offer_budget();
         grouped_verify_identity();
         stop_context_cancel();

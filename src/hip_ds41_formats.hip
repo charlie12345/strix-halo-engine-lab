@@ -14,7 +14,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 #include "moe_core/compact_route_plan.hpp"
-#include "moe_core/route.hpp"
+#include "moe_core/route_block_scores.hpp"
 #include "moe_core/route_project_kernel.hpp"
 
 #include "strix/ds41_moe.hpp"
@@ -1342,51 +1342,6 @@ __global__ __launch_bounds__(32U * router_row_waves) void router_row_kernel(Rout
     else router_row_body(view.x, view.weight, view.scores, view.rows, view.hidden, view.experts);
 }
 
-// Top-k selection of one row per block: repeated arg-max of score + bias (larger value, then lower
-// id), then the normalized and scaled weights computed by one thread in selection order.
-struct BlockRoutePolicy {
-    static constexpr unsigned threads = 256, max_top_k = 16;
-    const RouterView& view;
-    const float* scores;
-    const float* biased;
-    std::uint32_t* ids;
-    float* weights;
-    __device__ unsigned get_experts() const { return view.experts; }
-    __device__ unsigned get_top_k() const { return view.top_k; }
-    __device__ float score(unsigned e) const { return scores[e]; }
-    __device__ void seed(unsigned t, unsigned k, const unsigned* chosen, float& value, unsigned& out_index) const {
-        float v = 0.0F;
-        unsigned index = view.experts;
-        for (unsigned e = t; e < view.experts; e += 256U) {
-            bool taken = false;
-            for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == e;
-            if (taken) continue;
-            if (index == view.experts || biased[e] > v) { v = biased[e]; index = e; }
-        }
-        value = v; out_index = index;
-    }
-    __device__ void write(unsigned r, unsigned k, unsigned id, float denominator) const {
-        const float s = scores[id];
-        ids[r * view.top_k + k] = id;
-        weights[r * view.top_k + k] = (view.top_k > 1U ? s / denominator : s) * view.route_scale;
-    }
-};
-
-__device__ __forceinline__ void router_select_body(const RouterView& view, const float* __restrict__ scores,
-                                                   const float* __restrict__ bias, std::uint32_t* __restrict__ ids,
-                                                   float* __restrict__ weights) {
-    __shared__ float biased[1024];
-    const unsigned r = blockIdx.x, t = threadIdx.x;
-    for (unsigned e = t; e < view.experts; e += 256U) biased[e] = scores[e] + bias[e];
-    __syncthreads();
-    strix::moe_core::route_block_topk(BlockRoutePolicy{view, scores, biased, ids, weights}, r, t);
-}
-__global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
-    const unsigned r = blockIdx.x;
-    router_select_body(view, view.scores + static_cast<unsigned long long>(r) * view.experts,
-                       strix::moe::route_row_bias(view.image_rows, r, view.bias_image, view.bias), view.ids, view.weights);
-}
-
 // ---- STRIX_DS41_ROUTER_FAST=1 (default off): wide scores, then a one-wave selection ----------------------------------
 // Scores (BF16 copy, hidden % 256 == 0): one wave per expert over every window row. The wave reads its weight row 512
 // contiguous bytes per 256-element chunk (lane l: elements 8 l .. 8 l + 7), router_fast_depth chunks in flight, passes
@@ -1395,13 +1350,10 @@ __global__ __launch_bounds__(256) void router_select_kernel(RouterView view) {
 // and router_score. The block stages the rows of x in LDS (whole rows when they fit, else router_fast_x / R elements).
 constexpr unsigned router_fast_depth = 4U, router_fast_x = 6144U;
 
-// The selection of router_select_body done by one wave, the same comparisons in the same tree: lane l stands for the
+// The block-tree selection done by one wave, the same comparisons in the same tree: lane l stands for the
 // block's threads l + 32 i (i = 0..7), virtual thread t scans experts t, t + 256, ... in that order, the reduction
 // pairs t with t + stride for strides 128, 64, 32 (inside the lane) and 16 .. 1 (across lanes), so the chosen ids are
 // the block's for every input (NaN included); the weight sum is taken in selection order as there.
-__device__ __forceinline__ bool router_better(float ov, unsigned oi, float bv, unsigned bi, unsigned experts) {
-    return oi != experts && (bi == experts || ov > bv || (ov == bv && oi < bi));
-}
 __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned lane) {
     const unsigned experts = view.experts, top_k = view.top_k;
     const float* scores = view.scores + static_cast<unsigned long long>(r) * experts;
@@ -1430,14 +1382,14 @@ __device__ void router_select_wave(const RouterView& view, unsigned r, unsigned 
         for (unsigned s = 4U; s; s /= 2U)  // strides 128, 64, 32
 #pragma unroll
             for (unsigned i = 0; i < s; ++i)
-                if (router_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
+                if (moe_core::route_block_better(v[i + s], index[i + s], v[i], index[i], experts)) { v[i] = v[i + s]; index[i] = index[i + s]; }
         float bv = v[0];
         unsigned bi = index[0];
 #pragma unroll
         for (unsigned d = 16U; d; d /= 2U) {  // strides 16 .. 1
             const float ov = __shfl(bv, static_cast<int>(lane + d), 32);
             const unsigned oi = static_cast<unsigned>(__shfl(static_cast<int>(bi), static_cast<int>(lane + d), 32));
-            if (lane < d && router_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
+            if (lane < d && moe_core::route_block_better(ov, oi, bv, bi, experts)) { bv = ov; bi = oi; }
         }
         const unsigned c = static_cast<unsigned>(__shfl(static_cast<int>(bi), 0, 32));
         if (lane == c % 32U) taken |= 1U << (c / 32U);
@@ -2225,7 +2177,7 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
         const bool compact = fast_routes && view.rows > 1U && routes->end - routes->first <= 256U && grouped::selected();
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_routes_kernel, dim3(1), dim3(256), 0, queue, view, *routes, fast_routes, compact);
     } else {
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, moe_core::route_block_scores_kernel<RouterView>, dim3(view.rows), dim3(256), 0, queue, view);
     }
     check(hipGetLastError(), "router launch");
 }

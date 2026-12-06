@@ -1,11 +1,11 @@
 #pragma once
 #include "strix/spec/verify/device_window_accept.hpp"
 #include <span>
-#include "strix/compiled_mtp_draft_plan.hpp"
+#include "strix/spec/mtp/compiled_mtp_draft_plan.hpp"
 #include "strix/hip_model_residency.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/indexed_attention_workspace.hpp"
-#include "strix/mtp_draft_state_memory.hpp"
+#include "strix/spec/mtp/mtp_draft_state_memory.hpp"
 #include "strix/spec/mtp/hip_mtp_input_fusion.hpp"
 #include <array>
 #include <memory>

@@ -22,7 +22,7 @@
 #include "strix/dispatch_fuse.hpp"
 #include "strix/qpf2k_defaults.hpp"
 #include "strix/prefill_identity.hpp"
-#include "strix/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
@@ -40,7 +40,7 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/prepared_tensor_views.hpp"
 #include "strix/known_window_cohort.hpp"
-#include "strix/hip_mtp_target_window.hpp"
+#include "strix/spec/mtp/hip_mtp_target_window.hpp"
 #include "strix/session/cycle_pack.hpp"
 #include "strix/host_phase_timing.hpp"
 

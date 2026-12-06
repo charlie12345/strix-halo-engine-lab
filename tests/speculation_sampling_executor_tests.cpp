@@ -1,4 +1,4 @@
-#include "strix/speculation_sampling_executor.hpp"
+#include "strix/spec/verify/speculation_sampling_executor.hpp"
 
 #include <iostream>
 #include <stdexcept>

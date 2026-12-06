@@ -138,16 +138,16 @@ void Engine::Impl::layers_forward_seqpar(std::span<const Row> rows, unsigned n_l
             LayerW& w = layers[li];
             cur_layer = li;
             if (pf_streams == 1) {
-                xfer::seqpar_single_layer(tiles, [&](xfer::SeqparStep step, unsigned i) {
+                pair::run_row_shard_layer(tiles, [&](pair::RowShardStep step, unsigned i) {
                     switch (step) {
-                    case xfer::SeqparStep::pre_attn: pre(i, w.hc_attn, w.in_norm); break;
-                    case xfer::SeqparStep::attn: consume_column(i, w, false); break;
-                    case xfer::SeqparStep::reduce_attn:
-                    case xfer::SeqparStep::reduce_ffn: start_rs(i); break;
-                    case xfer::SeqparStep::post_attn:
-                    case xfer::SeqparStep::post_ffn: post(i); break;
-                    case xfer::SeqparStep::pre_ffn: pre(i, w.hc_ffn, w.post_norm); break;
-                    case xfer::SeqparStep::ffn:
+                    case pair::RowShardStep::pre_attn: pre(i, w.hc_attn, w.in_norm); break;
+                    case pair::RowShardStep::attn: consume_column(i, w, false); break;
+                    case pair::RowShardStep::reduce_attn:
+                    case pair::RowShardStep::reduce_ffn: start_rs(i); break;
+                    case pair::RowShardStep::post_attn:
+                    case pair::RowShardStep::post_ffn: post(i); break;
+                    case pair::RowShardStep::pre_ffn: pre(i, w.hc_ffn, w.post_norm); break;
+                    case pair::RowShardStep::ffn:
                         // Both normalized halves must arrive before the one grouped call.
                         // Attention/dense call sizes and recurrence order stay legacy.
                         for (unsigned lane = 0; lane < tiles; ++lane)

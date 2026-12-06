@@ -2,7 +2,7 @@
 // the selection benchmark (selection fixtures, canonical top-C sets, pick ids and score bits).
 #include "markov_cand.hpp"
 
-#include "../../dspark_common/markov_cand_kernels.hpp"
+#include "../../spec/dspark/device/markov_cand_kernels.hpp"
 
 #include <algorithm>
 #include <cstdlib>

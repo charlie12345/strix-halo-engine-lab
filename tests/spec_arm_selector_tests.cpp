@@ -2,14 +2,14 @@
 // Policy tests drive end_pass with synthetic per-regime rates (the measured Hy4 one-node shapes: bundled head vs block
 // drafter on prose and code); the integration test runs BlockSpeculator over two chain drafters and checks the ids
 // equal the target's greedy stream and that the idle arm's chain followed every pass.
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/model_data/qwen3_8_27b.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
-#include "strix/spec/declared_arms.hpp"
-#include "strix/spec/cohort_arms.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/selector/declared_arms.hpp"
+#include "strix/spec/selector/cohort_arms.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <array>
 #include <cstdint>

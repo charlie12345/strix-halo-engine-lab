@@ -37,9 +37,9 @@
 #include "strix/pair/stage_map.hpp"
 #include "strix/profiles/hy4.hpp"
 #include "strix/spec/block_parallel.hpp"
-#include "strix/spec/drafter_source.hpp"
-#include "strix/spec/drafting.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
+#include "strix/spec/selector/drafting.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "xport/hip_pipe_staging.hpp"
 
 #include <hip/hip_runtime.h>

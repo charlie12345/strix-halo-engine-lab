@@ -7,7 +7,7 @@
 // discarded), and a cohort that drafts through it under the live-lane rule emits the ids of one-row decode.
 #include "strix/serve/fixed_kv_cohort.hpp"
 #include "strix/serve/phase_program_identity.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <algorithm>
 #include <array>

@@ -22,9 +22,9 @@
 #include <vector>
 
 #include "strix/cuda/qwen_moe.hpp"
+#include "../../src/cuda/weight/ggml_sources.cuh"
 #include "strix/iq4_nl.hpp"
 #include "strix/moe/h32.hpp"
-#include "strix/cuda/qwen_quant.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"

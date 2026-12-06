@@ -4,7 +4,7 @@
 #include "qwen_prompt_organization.hpp"
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/indexed_attention_state.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/ple_lookup.hpp"
 

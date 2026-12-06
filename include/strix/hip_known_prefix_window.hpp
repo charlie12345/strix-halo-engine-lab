@@ -2,7 +2,7 @@
 
 #include "strix/hip_launcher_catalog.hpp"
 #include "strix/hip_launch_context.hpp"
-#include "strix/speculative_verify_runtime.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/known_prefix_prefill.hpp"
 

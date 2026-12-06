@@ -2,8 +2,8 @@
 // Engine-bound shared runner; the adaptive arithmetic remains HIP-free in glm_spec_host.
 #include "glm/spec/glm_spec_host.hpp"
 #include "strix/glm/engine.hpp"
-#include "strix/spec/arm_selector.hpp"
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/selector/arm_selector.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include <array>
 #include <chrono>
 #include <functional>

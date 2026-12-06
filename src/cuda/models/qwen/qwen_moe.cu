@@ -27,7 +27,7 @@
 #include "../../core/moe_turbo_i8.cuh"
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_moe.hpp"
-#include "strix/cuda/qwen_quant.cuh"
+#include "../../weight/ggml_sources.cuh"
 #include "strix/cuda/qwen_route_bf16.hpp"
 #include "moe_core/expert_gemm_select.hpp"
 // Shared expert GEMM table (moe_core/expert_gemm_select.hpp): the Qwen4 CUDA MoE expert storage has no table row on any backend

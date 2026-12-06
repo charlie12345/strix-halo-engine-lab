@@ -1,9 +1,9 @@
 // Shared drafting layer (strix/spec/drafting.hpp): index source/continuation vs brute force (ring wrap included), the
 // copy cursor on a copy-with-one-edit stream, the arbiter's choices on synthetic acceptance/costs, and the stats line.
 // A simulated greedy target checks that whatever the arbiter picks, the emitted ids equal the serial ids.
-#include "strix/spec/drafting.hpp"
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/probe_policy.hpp"
+#include "strix/spec/selector/drafting.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/selector/probe_policy.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
 
 #include <algorithm>

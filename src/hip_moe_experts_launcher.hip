@@ -1,10 +1,12 @@
 #include "moe_core/hip_bf16_dot2.hpp"
 #include "moe_core/hip_h32.hpp"
+#include "strix/weight/decoder_format.hpp"
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "strix/numeric/bf16_bits.hpp"
 #include "core/gemv_tree.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 #include "core/row_layout.hpp"
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "strix/moe_route_bf16.hpp"
@@ -12,8 +14,8 @@
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/profile/decline.hpp"
 #include <iostream>
-#include "strix/hip_mtp_fast_draft.hpp"
-#include "strix/hip_mtp_projection.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_projection.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_moe_experts_launcher.hpp"
 #include "moe_core/route_validation.hpp"
@@ -107,21 +109,7 @@ static_assert(sizeof(Q51Block) == 24);
 static_assert(sizeof(Q4KBlock) == 144);
 static_assert(sizeof(Q5KBlock) == 176);
 
-enum class WeightKind {
-    f32,
-    f16,
-    bf16,
-    q8_0,
-    iq4_nl,
-    iq4_xs,
-    q5_1,
-    q4_k,
-    q5_k,
-#define STRIX_GGML_KIND_ENUM(kind, type) kind,
-    STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_ENUM)
-#undef STRIX_GGML_KIND_ENUM
-    h32_iq4_nl,
-};
+using WeightKind = ::strix::weight::DecoderFormat;
 
 struct TensorPair {
     const ManifestTensor* manifest = nullptr;
@@ -884,6 +872,7 @@ void launch_projection_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_PROJECT_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_PROJECT_CASE
     check_hip(
@@ -918,6 +907,7 @@ void launch_down_by_kind(
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_DOWN_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_DOWN_CASE
     check_hip(
@@ -1234,6 +1224,7 @@ void exact_grouped_project(WeightKind kind, ExactAddr<const In> input, std::uint
 #define STRIX_GGML_KIND_CASE(k, type) case WeightKind::k: STRIX_EXACT_CASE(k); break;
     STRIX_GGML_KINDS_GSQ(STRIX_GGML_KIND_CASE)
 #undef STRIX_GGML_KIND_CASE
+        default: break;
     }
 #undef STRIX_EXACT_CASE
     check_hip(hipGetLastError(), "exact grouped projection");
@@ -3056,7 +3047,7 @@ __global__ void known_moe_prefill_finish_kernel(KnownMoePrefillDevice view, std:
 // STRIX_QPF2K_MOE_MC: 0/unset base merge + commit, 1 merge+commit (decoder default), 2 also writes the accumulation.
 unsigned prefill_merge_commit(bool gsq) {
     static const unsigned mode = [] {
-        const char* v = std::getenv("STRIX_QPF2K_MOE_MC");
+        const char* v = ::strix::levers::raw("STRIX_QPF2K_MOE_MC");
         const unsigned m = v && (v[0] == '1' || v[0] == '2') && v[1] == '\0' ? static_cast<unsigned>(v[0] - '0') : 0U;
         return m;
     }();
@@ -3824,7 +3815,7 @@ bool moe_experts_known_window_rows_launch_combined(std::span<const ExecutionDisp
     const auto prepared=prepare_known_moe_rows(rows,config,workspace);
     const auto count=static_cast<std::uint32_t>(rows.size());
     const auto decline=[](const char* why) {
-        if (std::getenv("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window commit + combine fold declined: %s\n", why);
+        if (::strix::levers::raw("STRIX_WINDOW_FOLD_VERBOSE")) std::fprintf(stderr, "window commit + combine fold declined: %s\n", why);
         return false;
     };
     if (combine_shared.size()!=count || combine_routed.size()!=count || combine_output.size()!=count)

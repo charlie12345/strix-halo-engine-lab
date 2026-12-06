@@ -1,7 +1,7 @@
 #include "strix/cohort_step_plan.hpp"
-#include "strix/mtp_cohort_partition.hpp"
-#include "strix/mtp_window_controller.hpp"
-#include "strix/mtp_batch_window_controller.hpp"
+#include "strix/spec/mtp/mtp_cohort_partition.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
+#include "strix/spec/mtp/mtp_batch_window_controller.hpp"
 
 #include <algorithm>
 #include <array>

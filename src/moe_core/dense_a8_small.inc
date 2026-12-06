@@ -2,7 +2,7 @@
 // Q8_0 only. Keep GSQ and Q6P32 adapters outside this component.
 inline bool dense_a8_small_enabled() {
     static const bool enabled = [] {
-        const char* v = std::getenv("STRIX_DENSE_A8_WMMA_SMALL");
+        const char* v = ::strix::levers::raw("STRIX_DENSE_A8_WMMA_SMALL");
         return v && std::strcmp(v, "1") == 0;
     }();
     return enabled && !known_window_cohort_feature_off("densesmall"); // in-process A/B: STRIX_COHORT_AB_OFF=densesmall

@@ -340,6 +340,7 @@ cudaError_t dispatch(MultiArgs ma, const DenseWeight& a, const void* w1, const f
         case WeightFormat::q8_0: return by_rows<WeightFormat::q8_0, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
         case WeightFormat::f32: return by_rows<WeightFormat::f32, FUSED>(ma, 1, w1, x, resid, a.in, rows, s);
         case WeightFormat::nvfp4: break;  // handled by nvfp4_dense_rows before dispatch
+        default: break;
     }
     return cudaErrorInvalidValue;
 }

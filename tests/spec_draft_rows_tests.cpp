@@ -1,7 +1,7 @@
 // Draft-only head rows (strix/spec/draft_rows.hpp): core identity mapping, pack choice by prompt, context admission,
 // request reset, capacity, and the invariant the CUDA subset head relies on: the argmax over the compact rows, mapped back
 // to token ids, equals the full-head argmax whenever the full argmax is one of the rows (drafts only; the target verifies).
-#include "strix/spec/draft_rows.hpp"
+#include "strix/spec/draft/draft_rows.hpp"
 
 #include <cstdint>
 #include <cstdio>

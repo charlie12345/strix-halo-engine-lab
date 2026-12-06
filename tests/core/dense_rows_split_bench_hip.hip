@@ -12,7 +12,7 @@
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "core/dense_linear.hpp"
-#include "core/rows_plan.hpp"
+#include "strix/core/rows_plan.hpp"
 
 #include <hip/hip_runtime.h>
 

@@ -9,9 +9,9 @@
 #include "strix/cuda/core/decode_rows.hpp"
 #include "strix/cuda/qwen_cohort_plan.hpp"
 #include "strix/cuda/qwen_prefill.hpp"
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_selection_transaction.hpp"
-#include "strix/spec/greedy_prefix.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 
 #include <algorithm>
 #include <array>

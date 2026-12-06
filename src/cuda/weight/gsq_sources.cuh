@@ -1,7 +1,7 @@
 #pragma once
 #include "source.cuh"
+#include "ggml_sources.cuh"
 #include "strix/moe/h32.hpp"
-#include "strix/cuda/qwen_quant.cuh"
 #include "strix/weight/formats/ggml.hpp"
 #include "gsq_decode.cuh"
 

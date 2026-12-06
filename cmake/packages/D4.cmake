@@ -1,4 +1,4 @@
-add_library(strix_exec_catalog STATIC src/exec/catalog.cpp)
+add_library(strix_exec_catalog STATIC src/exec/catalog.cpp src/core/lowprec_capability.cpp)
 target_include_directories(strix_exec_catalog PUBLIC include)
 target_compile_features(strix_exec_catalog PUBLIC cxx_std_20)
 strix_target_warnings(strix_exec_catalog)

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/model_data/minimax_m3_1_flash.hpp"
-#include "strix/serve/lane_speculation.hpp"
+#include "strix/spec/lane/lane_speculation.hpp"
 
 namespace strix::minimax::serve {
 

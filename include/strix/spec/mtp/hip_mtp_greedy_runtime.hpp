@@ -1,10 +1,10 @@
 #pragma once
 #include "strix/spec/mtp/hip_mtp_runtime.hpp"
-#include "strix/mtp_selection_transaction.hpp"
-#include "strix/mtp_context_draft.hpp"
-#include "strix/mtp_ngram_draft.hpp"
-#include "strix/mtp_frame_draft.hpp"
-#include "strix/mtp_shared_execution_witness.hpp"
+#include "strix/spec/verify/mtp_selection_transaction.hpp"
+#include "strix/spec/lookup/mtp_context_draft.hpp"
+#include "strix/spec/lookup/mtp_ngram_draft.hpp"
+#include "strix/spec/lookup/mtp_frame_draft.hpp"
+#include "strix/spec/mtp/mtp_shared_execution_witness.hpp"
 #include "strix/spec/lookup/history_copy.hpp"
 namespace strix {
 class HipMtpWindowVerifier;

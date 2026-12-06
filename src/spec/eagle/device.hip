@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::eagle {
 namespace {
@@ -386,10 +387,10 @@ DeviceDrafter::DeviceDrafter(std::shared_ptr<const DeviceModel> model, bool shar
     d.m = d.model->impl_.get();
     d.c = d.m->c;
     const auto& c = d.c;
-    const auto* off = std::getenv("STRIX_G4_SHARED_WEIGHTS");
+    const auto* off = ::strix::levers::raw("STRIX_G4_SHARED_WEIGHTS");
     d.shared = shared && (!off || std::string_view(off) != "0");
-    const auto* oc = std::getenv("STRIX_G4_ONE_CHUNK_ATTN");
-    const auto* fusion = std::getenv("STRIX_G4_FUSION");
+    const auto* oc = ::strix::levers::raw("STRIX_G4_ONE_CHUNK_ATTN");
+    const auto* fusion = ::strix::levers::raw("STRIX_G4_FUSION");
     d.one_chunk = oc && std::string_view(oc) == "1" && (!fusion || std::string_view(fusion) != "0");
     auto floats = [](Buffer& b, std::size_t count) { b.resize(count * sizeof(float)); b.zero(); };
     const std::size_t H = c.hidden, kw = c.kv_width(), qw = c.q_width(), R = max_rows, T = c.tap_count();

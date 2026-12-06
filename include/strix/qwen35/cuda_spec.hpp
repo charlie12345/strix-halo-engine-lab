@@ -21,9 +21,9 @@
 #include <cuda_runtime.h>
 
 #include "strix/qwen35/cuda_engine.hpp"
-#include "strix/spec/block_drafter.hpp"
-#include "strix/spec/mtp_chain.hpp"
-#include "strix/spec/tree_window.hpp"
+#include "strix/spec/block/block_drafter.hpp"
+#include "strix/spec/mtp/mtp_chain.hpp"
+#include "strix/spec/verify/tree_window.hpp"
 
 namespace strix::qwen35 {
 

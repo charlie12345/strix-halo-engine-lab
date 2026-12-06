@@ -1,7 +1,7 @@
-#include "strix/deepseek41_dspark_target.hpp"
-#include "strix/ds41_dspark_driver.hpp"
-#include "strix/ds41_dspark_files.hpp"
-#include "strix/ds41_dspark_vocab.hpp"
+#include "strix/deepseek41/dspark/deepseek41_dspark_target.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_driver.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_files.hpp"
+#include "strix/deepseek41/dspark/ds41_dspark_vocab.hpp"
 
 #include <cstdlib>
 

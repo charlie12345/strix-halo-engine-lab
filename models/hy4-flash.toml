@@ -121,3 +121,7 @@ prefill_operands = [
   { id = "hy4-sm120-nvfp4-2048-8192", device = "sm_120", operand = "nvfp4", first = 2048, last = 8192 },
   { id = "hy4-gfx1151-iu4-2048-8192", device = "gfx1151", operand = "iu4", first = 2048, last = 8192 },
 ]
+
+# Executable decode spec (strix-model/v2 stage graph) that src/exec/lowering.cpp lowers onto the backend catalogue.
+[exec]
+spec = "spec/hy4-flash.toml"

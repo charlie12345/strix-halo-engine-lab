@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/spec/mtp/mtp_depth_window_controller.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/spec/verify/prefix_acceptance.hpp"
@@ -205,10 +206,10 @@ MtpDepthWindowController::AcceptanceStats MtpDepthWindowController::depth_accept
     return out;
 }
 bool mtp_depth_controller_enabled() noexcept {
-    const char* v=std::getenv("STRIX_MTP_CONTROLLER");return v && std::string_view(v)=="depth";
+    const char* v=::strix::levers::raw("STRIX_MTP_CONTROLLER");return v && std::string_view(v)=="depth";
 }
 const char* mtp_depth_domain() {
-    const char* v=std::getenv("STRIX_MTP_DOMAIN");
+    const char* v=::strix::levers::raw("STRIX_MTP_DOMAIN");
     if(!v || !*v)v=strix::envcfg::text("STRIX_SPEC_CONTENT");
     if(!v || !*v)return "general";
     const std::string_view d=v;
@@ -237,7 +238,7 @@ MtpDepthWindowController::Prior mtp_depth_domain_prior() {
     return out;
 }
 std::string mtp_depth_state_line(float cli_min_p) {
-    const char* v=std::getenv("STRIX_MTP_CONTROLLER");
+    const char* v=::strix::levers::raw("STRIX_MTP_CONTROLLER");
     std::string out="mtp-depth-controller=";
     if(mtp_depth_controller_enabled())
         out+="on (STRIX_MTP_CONTROLLER=depth) domain="+std::string(mtp_depth_domain())+" min_p="+std::to_string(mtp_depth_domain_min_probability(cli_min_p));

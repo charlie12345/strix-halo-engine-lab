@@ -38,7 +38,7 @@
 #include "strix/serve/device_decode_readback.hpp"
 #include <iostream>
 #include "strix/session/prefill_session.hpp"
-#include "strix/session/embed_splice_hip.hpp"
+#include "strix/session/embed_splice_device.hpp"
 
 #include "glm/engine/glm_fast_attn.hpp"
 #include "glm/engine/glm_fast_moe.hpp"

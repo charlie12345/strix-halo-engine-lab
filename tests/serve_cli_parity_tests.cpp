@@ -4,6 +4,7 @@
 // difference that no longer exists. `--print` prints both resolved configurations side by side (the report tools use it).
 #include "strix/serve_cli_parity.hpp"
 #include "strix/env_arms.hpp"
+#include "strix/levers.hpp"
 #include "strix/profile/drafter.hpp"
 #include "strix/qwen35/decode_attn_core.hpp"
 #include "strix/qwen35/hip_spec_defaults.hpp"
@@ -31,6 +32,7 @@
 #endif
 #if defined(STRIX_PARITY_GLM)
 #include "glm/load/glm_rank_defaults.hpp"
+#include "glm/prefill/glm_pf_wmma.hpp"
 #endif
 #if defined(STRIX_PARITY_MINIMAX)
 #include "minimax/engine/mm_defaults.hpp"
@@ -327,6 +329,17 @@ void glm() {
         check(cli.mtp_spec.value == expected && server.mtp_spec.value == expected &&
               cli.mtp.value == expected && server.mtp.value == expected && server.prefill == "gemv",
               "GLM complete/missing assets and opt-out select intended MTP/prefill route");
+        // Resolved LeverSet parity (strix/levers.hpp): what apply_env publishes for the CLI and for the server.
+        const auto lever_set = [](const rd::Effective& e) {
+            strix::levers::LeverSet set;
+            rd::apply_env(e, [&](const char* k, const char* v) { set.set_if_absent(k, v); });
+            return set;
+        };
+        const auto cli_set = lever_set(cli), server_set = lever_set(server);
+        const auto lever_diff = strix::levers::differences(cli_set, server_set);
+        check(lever_diff.empty() && !cli_set.entries.empty(),
+              std::string("GLM CLI and server publish the same LeverSet (") + profile + "): " +
+                  (lever_diff.empty() ? std::string("empty set") : lever_diff.front()));
         const std::string_view expected_wmma = "0";  // no device or prompt known
         for (const auto* lever : {"pf_wmma", "mla_wmma", "kda_wmma", "attn_wmma"}) {
             const auto* cli_cell = cli.product->find(lever);
@@ -439,8 +452,10 @@ void glm() {
               prose.env.at("STRIX_GLM_SPEC_XCH").value == "xfer" && prose.env.at("STRIX_SPEC_ARBITER").value == "1",
           "GLM FAST served prose uses exact prefill arithmetic and the adaptive R1b MTP decode plan");
     const auto verify_profile = [&](const char* profile, const rd::PrefillWork& work, const rd::EnvGet& env, bool on) {
+        namespace wmma = strix::glm::pf::wmma_x;
         const std::vector<std::string> args{"--world", "2", "--profile", profile};
-        const auto cli = rd::resolve(rd::scan(rd::serve_request_args(args, true)), env, complete, work);
+        const auto cli_args = rd::scan(rd::serve_request_args(args, true));
+        const auto cli = rd::resolve(cli_args, env, complete, work);
         const auto serve = rd::resolve_serve(args, true, env, complete, work);
         for (const auto* lever : {"pf_wmma", "mla_wmma", "kda_wmma", "attn_wmma"}) {
             const auto* a = cli.product->find(lever);
@@ -449,6 +464,29 @@ void glm() {
                   std::string("GLM measured/fallback arithmetic agrees (") + profile + " prompt " +
                       std::to_string(work.prompt) + ") for " + lever);
         }
+        const auto* cli_cell = cli.product->find("pf_wmma");
+        const auto* server_cell = serve.product->find("pf_wmma");
+        const bool cli_selected = cli_cell && cli_cell->value == "1";
+        const bool server_selected = server_cell && server_cell->value == "1";
+        const auto* key = "STRIX_GLM_PF_WMMA";
+        const auto process_value = [key]() -> std::optional<std::string> {
+            if (const char* value = strix::envcfg::lookup_unrecorded(key)) return std::string(value);
+            return std::nullopt;
+        };
+        const auto before = process_value();
+        bool cli_scoped = false;
+        {
+            const wmma::ProfileScope scope(cli_selected);
+            cli_scoped = wmma::profile_enabled();
+        }
+        const auto& server_levers = wmma::request_levers(server_selected);
+        {
+            const strix::levers::RequestScope scope(server_levers);
+            check(wmma::profile_enabled() == on && wmma::profile_enabled() == cli_scoped,
+                  "GLM prompt submission sees the same admitted WMMA value");
+            check(process_value() == before, "GLM prompt submission leaves the process environment alone");
+        }
+        check(strix::levers::request_raw(key) == nullptr, "GLM prompt scope restores the worker's request context");
         const auto printed = rd::print(cli);
         const bool fast_row = printed.find(" fast=1 applies x1.370 noise 0.100 (GLM pair 8K FAST bundle") != std::string::npos;
         check(fast_row == (on && work.prompt >= 2049 && work.prompt <= 8192),  // TURBO nests the FAST cell in the band

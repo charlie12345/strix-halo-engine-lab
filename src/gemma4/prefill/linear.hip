@@ -895,6 +895,7 @@ void linear(LinearView w, const float* x, unsigned rows, float* out, void* scrat
         G4_PF_FORMAT(q6_k);
 #undef G4_PF_FORMAT
         case WeightFormat::exl3_mul1: break; // returned above (EXL3 packs have their own route)
+        default: break;
     }
     checked();
 }

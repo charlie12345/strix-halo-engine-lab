@@ -2,7 +2,7 @@
 """Census and ratchet of STRIX_* environment switches.
 
 Every switch read from the environment is one of:
-  governed  read through include/strix/env_flags.hpp (envcfg::flag/integer/text/choice, env_flag_default_on/off,
+  governed  read through include/strix/levers.hpp (strix::levers::raw) or include/strix/env_flags.hpp (envcfg::flag/integer/text/choice, env_flag_default_on/off,
             env_bytes, env_choice, ...) or declared in a lever/profile table: validated, and listed by
             --print-effective-config;
   raw       read with getenv at its use site: unvalidated, unlisted, default known only to that line.
@@ -41,7 +41,7 @@ STRING = r'"(?:\\.|[^"\\\n])*"'
 # Consume the entire literal argument: a baselined prefix must not hide a new suffix.
 RAW = re.compile(r'\bgetenv\s*\(\s*((?:' + STRING + r'\s*)+)\)')
 GOVERNED = re.compile(
-    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+)\s*(?:<[^;{}()]*>\s*)?'
+    r'\b(envcfg\s*::\s*[a-z_]+|env_[a-z_0-9]+|levers\s*::\s*raw)\s*(?:<[^;{}()]*>\s*)?'
     r'\(\s*"(STRIX_[A-Z0-9_]+)"')
 TABLE = re.compile(r'\.env\s*=\s*"(STRIX_[A-Z0-9_]+)"')
 FLAG_DEFAULT = re.compile(
@@ -152,6 +152,7 @@ FIXTURES = [
     ('strix::env_number /* type */ < unsigned >\n ("STRIX_A", 0U);', set(), {"STRIX_A"}, []),
     ('// envcfg::flag("STRIX_A", true)\nint n = envcfg::integer("STRIX_B", 4);', set(), {"STRIX_B"}, []),
     ('{.name = "x", .env\n = "STRIX_A", .default_on = true}', set(), {"STRIX_A"}, []),
+    ('const char* v = ::strix::levers::raw("STRIX_A");', set(), {"STRIX_A"}, []),
     ('detail::env_reject("STRIX_A", value, "why");', set(), set(), []),
     ('auto a = getenv("STRIX_A"); bool b = envcfg::flag("STRIX_A", true);', {"STRIX_A"}, {"STRIX_A"},
      [("STRIX_A", "on")]),

@@ -1,8 +1,8 @@
 #pragma once
 
 // Prompt-lookup (n-gram) drafting for the gemma4 engine: the index is the engines' shared one (strix/lookup/index.hpp).
-#include "strix/lookup/index.hpp"
-#include "strix/spec/drafting.hpp"
+#include "strix/spec/lookup/index.hpp"
+#include "strix/spec/selector/drafting.hpp"
 #include "strix/model_data/nemotron_3_5_bolt_e4b.hpp"
 
 namespace strix::gemma4::engine::lookup {

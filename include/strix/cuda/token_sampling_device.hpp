@@ -1,5 +1,5 @@
 #pragma once
-#include "strix/session/linear_verify_step.hpp"
+#include "strix/spec/verify/linear_verify_step.hpp"
 #include "strix/token_sampling_device.hpp"
 
 #include <cstddef>

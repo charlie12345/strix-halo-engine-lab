@@ -1,7 +1,7 @@
 #include "strix/ple_reclaim.hpp"
 #include "../apps/ple_reclaim_mapping.hpp"
 #include "../apps/ple_resident_fallback.hpp"
-#include "strix/mtp_window_controller.hpp"
+#include "strix/spec/mtp/mtp_window_controller.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>

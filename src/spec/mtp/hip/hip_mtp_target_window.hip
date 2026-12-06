@@ -1,6 +1,6 @@
 #include "strix/hip_check.hpp"
 #include "strix/spec/mtp/hip_mtp_target_window.hpp"
-#include "strix/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
 #include "strix/hip_generation_output.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/hip_setup_quiescence.hpp"
@@ -9,8 +9,8 @@
 #include "strix/prompt_terminal_diagnostics.hpp"
 #include "strix/hip_token_sampling.hpp"
 #include "strix/model_content_hash.hpp"
-#include "strix/mtp_step_logits_digest.hpp"
-#include "strix/mtp_logits_dump.hpp"
+#include "strix/spec/mtp/mtp_step_logits_digest.hpp"
+#include "strix/spec/mtp/mtp_logits_dump.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>

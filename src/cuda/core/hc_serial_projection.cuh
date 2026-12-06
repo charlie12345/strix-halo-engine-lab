@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/hc_core.hpp"
+#include "norms/lds_tree.cuh"
 #include "trellis_math.cuh"
 
 #include <cuda_runtime.h>
@@ -17,19 +18,7 @@ struct PolynomialArithmetic {
     __host__ __device__ static float sigmoid(float x) { return 1.f / (1.f + exp(-x)); }
 };
 
-template <unsigned L>
-__device__ float lds_tree(float* s, float a) {
-    const unsigned l = threadIdx.x;
-    s[l] = a;
-    __syncthreads();
-    for (unsigned h = L / 2; h; h /= 2) {
-        if (l < h) s[l] += s[l + h];
-        __syncthreads();
-    }
-    const float sum = s[0];
-    __syncthreads();
-    return sum;
-}
+using row_math::lds_tree;
 
 __device__ inline float inv_sqrt(float x) { return 1.f / sqrtf(x); }
 

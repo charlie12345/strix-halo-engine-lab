@@ -1,9 +1,9 @@
 #pragma once
 
+#include "strix/spec/verify/compiled_speculative_verify.hpp"
+#include "strix/spec/verify/speculative_verify_runtime.hpp"
 #include "strix/compact_prefill_storage.hpp"
-#include "strix/compiled_speculative_verify.hpp"
 #include "strix/moe/exact_grouped_workspace.hpp"
-#include "strix/speculative_verify_runtime.hpp"
 #include <stdexcept>
 
 namespace strix {

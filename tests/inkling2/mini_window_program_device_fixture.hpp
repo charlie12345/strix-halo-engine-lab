@@ -21,7 +21,7 @@
 #include "inkling2/inkling2_mini_resident_model.hpp"
 #include "inkling2/inkling2_mini_draft_model.hpp"
 #include "strix/model_data/inkling2_mini.hpp"
-#include "strix/spec/drafter_source.hpp"
+#include "strix/spec/draft/drafter_source.hpp"
 #if defined(STRIX_INKLING2_STEP_PROGRAM)
 #include "inkling2/inkling2_mini_program_cuda.hpp"
 #endif

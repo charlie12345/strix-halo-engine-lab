@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/hip_model_residency.hpp"
-#include "strix/mtp_target_checkpoint_plan.hpp"
+#include "strix/spec/verify/mtp_target_checkpoint_plan.hpp"
 #include "strix/hip_runtime_allocator.hpp"
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/session_snapshot_transfer.hpp"

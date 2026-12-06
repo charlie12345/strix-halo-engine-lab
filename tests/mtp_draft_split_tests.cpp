@@ -1,5 +1,5 @@
 // strix::mtp::DraftSplit (include/strix/mtp_draft_split.hpp): first-segment choice of a split draft chain.
-#include "strix/mtp_draft_split.hpp"
+#include "strix/spec/mtp/mtp_draft_split.hpp"
 
 #include <algorithm>
 #include <cmath>

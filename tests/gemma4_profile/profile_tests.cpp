@@ -1,5 +1,5 @@
 #include "strix/profiles/gemma4.hpp"
-#include "gemma4/prefill/check_profile.hpp"
+#include "../../tools/bench/gemma4/prefill/check_profile.hpp"
 #include "gemma4/prefill/low_bit.hpp"
 #include "core/packed_f16_prefill.hpp"
 

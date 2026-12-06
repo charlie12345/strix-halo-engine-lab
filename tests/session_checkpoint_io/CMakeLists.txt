@@ -20,7 +20,7 @@ add_library(checkpoint_host STATIC
     "${REPO_ROOT}/src/minimax/model_description.cpp"
     "${REPO_ROOT}/src/model_description.cpp"
     "${REPO_ROOT}/src/serve/json.cpp"
-    "${REPO_ROOT}/src/prompt_terminal_diagnostics.cpp")
+    "${REPO_ROOT}/tools/bench/prompt_terminal_diagnostics.cpp")
 target_include_directories(checkpoint_host PUBLIC "${REPO_ROOT}/include" "${REPO_ROOT}/src")
 target_compile_features(checkpoint_host PUBLIC cxx_std_20)
 target_link_libraries(checkpoint_host PUBLIC Threads::Threads PRIVATE strix_cpu_isa)

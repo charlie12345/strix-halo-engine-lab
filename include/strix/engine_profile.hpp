@@ -2,6 +2,7 @@
 
 #include "strix/env_flags.hpp"
 #include "strix/fnv.hpp"
+#include "strix/levers.hpp"
 #include "strix/profile/decline.hpp"
 #include "strix/turbo.hpp"
 
@@ -2255,13 +2256,9 @@ inline std::vector<std::pair<std::string, std::string>> exports(const Resolution
 }
 
 using Export = std::function<bool(const char*, const char*)>;
-inline bool export_environment(const char* key, const char* value) {
-#ifdef _WIN32
-    return _putenv_s(key, value) == 0;
-#else
-    return ::setenv(key, value, 1) == 0;
-#endif
-}
+// Publishes the resolved value in the process LeverSet (strix/levers.hpp, read by strix::levers::raw) and, as the
+// compatibility shim for read sites not yet converted, exports it to the process environment.
+inline bool export_environment(const char* key, const char* value) { return ::strix::levers::publish_and_export(key, value); }
 // Exports the switches the profile sets (status set / unqualified / provisional, env levers only; CLI-only levers:
 // profile_args).
 // Call right after argument parsing, before anything reads (and caches) those switches. Default exports nothing.

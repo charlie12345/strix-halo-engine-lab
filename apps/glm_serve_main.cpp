@@ -589,7 +589,8 @@ struct EngineOps {
     std::uint32_t prefill_turbo(std::uint32_t slot, std::span<const std::uint32_t> tokens) {
         if (!turbo_prefill_pair)
             throw gs::ProtocolError("control channel: TURBO prefill without pair agreement");
-        const strix::glm::pf::wmma_x::ProfileScope scope(true);
+        const auto& levers = strix::glm::pf::wmma_x::request_levers(true);
+        const strix::levers::RequestScope scope(levers);
         return prefill_mtp(slot, tokens, 0, true);
     }
 
@@ -1460,7 +1461,7 @@ int main(int argc, char** argv) {
                         rtx_prefill.empty() && import_listen.empty() ? "exact" : "exact+FAST(glm-pf-rtx-native-v1, imported prompts)");
             return 0;
         }
-        rd::apply_env(eff, [](const char* k, const char* v) { (void)::setenv(k, v, 0); });
+        rd::apply_env(eff, strix::levers::publish_if_unset);
         // Drafter content identity (r94): read once here, named by the receipt and by the pair identity (print()).
         if (eff.mtp_spec.value == "1") eff.head.mtp_digest = rd::mtp_payload_digest(eff.head);
         std::fputs(rd::mtp_decode_line(eff).c_str(), stderr);

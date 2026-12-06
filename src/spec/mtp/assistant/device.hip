@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::eagle::mtp {
 namespace {
@@ -633,9 +634,9 @@ DeviceDrafter::DeviceDrafter(std::shared_ptr<const DeviceModel> model) : impl_(s
     d.c = d.m->c;
     const auto& c = d.c;
     require(c.centroids <= 4096 && c.candidates() % 8 == 0 && c.candidates() <= 65536, "head geometry");
-    const auto* env = std::getenv("STRIX_G4_MTP_GRAPHS");
+    const auto* env = ::strix::levers::raw("STRIX_G4_MTP_GRAPHS");
     d.use_graphs = !env || std::string_view(env) != "0";
-    const auto* kernels = std::getenv("STRIX_G4_MTP_KERNELS");
+    const auto* kernels = ::strix::levers::raw("STRIX_G4_MTP_KERNELS");
     d.legacy = kernels && std::string_view(kernels) == "legacy";
     require(d.legacy || (c.kv_heads && c.heads % c.kv_heads == 0 && c.heads / c.kv_heads <= max_group &&
                          c.sliding_dim % 32 == 0 && c.full_dim % 32 == 0 && c.sliding_dim <= max_dim && c.full_dim <= max_dim),

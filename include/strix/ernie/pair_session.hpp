@@ -23,7 +23,7 @@
 #include "strix/pair/rank_layout.hpp"
 #include "strix/pair/cohort_layers.hpp"
 #include "strix/pair/layer_pipeline.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/profiles/ernie.hpp"
 #include "strix/token_sampling.hpp"
 

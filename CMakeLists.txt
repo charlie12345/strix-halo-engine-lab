@@ -148,13 +148,6 @@ endif()
 if(STRIX_ENABLE_CUDA_TRELLIS AND (NOT STRIX_ENABLE_CUDA_DS41 OR NOT STRIX_FAMILY_DEEPSEEK41))
     message(FATAL_ERROR "STRIX_ENABLE_CUDA_TRELLIS requires STRIX_ENABLE_CUDA_DS41 and STRIX_FAMILY_DEEPSEEK41")
 endif()
-option(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT "Use non-temporal Q8_0 weight loads in shared-expert dense-A8 decode down projections" OFF)
-if(STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT)
-    if(NOT STRIX_ENABLE_HIP_RUNTIME)
-        message(FATAL_ERROR "MALL shared down pilot requires HIP runtime support")
-    endif()
-    set_property(SOURCE src/hip_shared_expert_launcher.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_EXPERIMENTAL_MALL_SHARED_DOWN_NT=1)
-endif()
 option(STRIX_BACKEND_CPU "Build the CPU backend scaffold (src/cpu) and its host tests" OFF)
 option(STRIX_USE_OPENSSL_SHA256 "Use OpenSSL for full-file SHA-256 verification" OFF)
 option(STRIX_CHECK_KERNEL_SCRATCH "Fail the build when a kernel's private scratch/spills exceed tools/kernel_scratch_allowance.txt (known kernels: their record in tools/kernel_scratch_known.txt)" OFF)
@@ -1788,6 +1781,12 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME strix-gemv-rows-lookahead-tests COMMAND strix-gemv-rows-lookahead-tests)
     set_tests_properties(strix-gemv-rows-lookahead-tests PROPERTIES LABELS "cpu")
+    add_executable(strix-gemv-rows-short-q8-tests tests/gemv_rows_short_q8_tests.cpp)
+    target_include_directories(strix-gemv-rows-short-q8-tests PRIVATE src include)
+    target_compile_features(strix-gemv-rows-short-q8-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-gemv-rows-short-q8-tests)
+    add_test(NAME strix-gemv-rows-short-q8-tests COMMAND strix-gemv-rows-short-q8-tests)
+    set_tests_properties(strix-gemv-rows-short-q8-tests PROPERTIES LABELS "cpu")
     add_executable(strix-lds-rows-tests tests/lds_rows_tests.cpp)
     target_include_directories(strix-lds-rows-tests PRIVATE src)
     target_compile_features(strix-lds-rows-tests PRIVATE cxx_std_20)
@@ -5782,7 +5781,7 @@ int main() { return 0; }"
         src/hip_hyper_mix_launcher.hip
         src/hip_qwen_rotary_table.hip
         src/hip_indexed_attention_launcher.hip
-        src/hip_qsa_selection_diagnostic.hip
+        tools/bench/hip/hip_qsa_selection_diagnostic.hip
         src/hip_serial_graph.hip
         src/hip_direct_transport_gpu_export.cpp
         src/hip_direct_gpu_pool_allocator.cpp
@@ -5793,7 +5792,7 @@ int main() { return 0; }"
         src/hip_generation_output.hip
         src/hip_moe_overlap_dispatcher.hip
         src/hip_shared_expert_launcher.hip
-        src/hip_dense_trellis.hip
+        src/core/lowprec_hip/dense_trellis.hip
     )
     # HIP backend core, model-agnostic: logprob partials of device rows (strix/logprob_partials.hpp); its own small
     # library so any engine binds it without the whole runtime (DS41 batch forward, the runtime's own users).
@@ -5864,9 +5863,9 @@ int main() { return 0; }"
         target_link_libraries(strix_hip_runtime PUBLIC strix_q4k_a8_hip_probe)
         target_compile_definitions(strix_hip_runtime PUBLIC STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME=1)
     endif()
-    set_source_files_properties(src/hip_qsa_selection_diagnostic.hip
+    set_source_files_properties(tools/bench/hip/hip_qsa_selection_diagnostic.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math")
-    set_source_files_properties(src/hip_dense_trellis.hip
+    set_source_files_properties(src/core/lowprec_hip/dense_trellis.hip
         PROPERTIES COMPILE_OPTIONS "${STRIX_HIP_WAVE32_FLAG};-fno-fast-math;-ffp-contract=off;-fdenormal-fp-math=ieee")
     # logprob partials: the nonfinite test and the contract's FP32 lane order hold as written
     set_source_files_properties(src/hip_logprob_partials.hip tests/hip_logprob_partials_tests.hip
@@ -6360,7 +6359,7 @@ int main() { return 0; }"
         target_link_libraries(strix-hip-lane-chain-hyper-projection-tests PRIVATE strix_hip_runtime)
         strix_target_warnings(strix-hip-lane-chain-hyper-projection-tests)
         add_test(NAME strix-hip-lane-chain-hyper-projection-tests COMMAND strix-hip-lane-chain-hyper-projection-tests)
-        add_library(strix_hc_repacked_diagnostic STATIC src/hip_hc_repacked_diagnostic.hip)
+        add_library(strix_hc_repacked_diagnostic STATIC tools/bench/hip/hip_hc_repacked_diagnostic.hip)
         target_include_directories(strix_hc_repacked_diagnostic PUBLIC include)
         set_target_properties(strix_hc_repacked_diagnostic PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix_hc_repacked_diagnostic PUBLIC strix_core "${STRIX_HIP_RUNTIME_LIBRARY}")
@@ -6580,6 +6579,11 @@ int main() { return 0; }"
             ${STRIX_HIP_WAVE32_FLAG} -fno-fast-math -ffp-contract=off -fdenormal-fp-math=ieee)
         strix_target_warnings(strix-hip-q8-rows-projection-tests)
         add_test(NAME strix-hip-q8-rows-projection-tests COMMAND strix-hip-q8-rows-projection-tests)
+        foreach(short_k IN ITEMS 0 1)
+            add_test(NAME strix-hip-shared-down-short-k-${short_k} COMMAND strix-hip-q8-rows-projection-tests)
+            set_tests_properties(strix-hip-shared-down-short-k-${short_k} PROPERTIES LABELS "gpu"
+                ENVIRONMENT "STRIX_SHARED_DOWN_SHORT_K_FIXTURE=1;STRIX_Q8_ROWS_SHORT_K=${short_k};STRIX_Q8_ROWS_BENCH=0")
+        endforeach()
         # The same byte gate with the stepped LDS windows forced for every window they can hold.
         add_test(NAME strix-hip-q8-rows-projection-stepped-tests COMMAND strix-hip-q8-rows-projection-tests)
         set_tests_properties(strix-hip-q8-rows-projection-stepped-tests PROPERTIES ENVIRONMENT "STRIX_Q8_ROWS_STEPPED=1")
@@ -7840,50 +7844,60 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_test(NAME strix-hip-ds41-fast-dense-tests COMMAND strix-hip-ds41-fast-dense-tests --no-timing)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-fast-dense-tests)
     endif()
-    option(STRIX_DS41_PREFILL_FP16_LT "Build optional FP16 dense prefill backend" OFF)
-    if(STRIX_DS41_PREFILL_FP16_LT)
-        # Same toolkit as the HIP compiler: ROCM_PATH, then the compiler's ROCm root, then the system default.
+    # hipBLASLt availability is a build capability. The registered
+    # STRIX_DS41_PREFILL_FP16_DENSE runtime lever still defaults to off.
+    if(UNIX)
         find_library(STRIX_HIPBLASLT_LIBRARY NAMES hipblaslt
-            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" PATH_SUFFIXES lib lib64
-            PATHS /opt/rocm /opt/rocm/core-10.1 REQUIRED)
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES lib lib64)
+        find_path(STRIX_HIPBLASLT_INCLUDE_DIR NAMES hipblaslt/hipblaslt-ext.hpp
+            HINTS "$ENV{ROCM_PATH}" "${CMAKE_HIP_COMPILER_ROCM_ROOT}" "${STRIX_HIP_INCLUDE_DIR}"
+            PATHS /opt/rocm /opt/rocm/core-10.1 PATH_SUFFIXES include)
+    endif()
+    if(UNIX AND STRIX_HIPBLASLT_LIBRARY AND EXISTS "${STRIX_HIPBLASLT_LIBRARY}" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt.h" AND
+       EXISTS "${STRIX_HIPBLASLT_INCLUDE_DIR}/hipblaslt/hipblaslt-ext.hpp")
         target_sources(strix_ds41_layer_hip PRIVATE src/hip_ds41_dense_fp16.hip)
+        target_include_directories(strix_ds41_layer_hip SYSTEM PRIVATE "${STRIX_HIPBLASLT_INCLUDE_DIR}")
         target_link_libraries(strix_ds41_layer_hip PUBLIC "${STRIX_HIPBLASLT_LIBRARY}")
         get_filename_component(strix_hipblaslt_real "${STRIX_HIPBLASLT_LIBRARY}" REALPATH)
         get_filename_component(strix_hipblaslt_dir "${strix_hipblaslt_real}" DIRECTORY)
         target_link_options(strix_ds41_layer_hip INTERFACE "-Wl,-rpath,${strix_hipblaslt_dir}")
 
-        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_DS41_PREFILL_FP16_LT=1)
-        add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
-        target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
-        list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
-
+        set_property(SOURCE src/hip_deepseek41_prefill.hip APPEND PROPERTY COMPILE_DEFINITIONS STRIX_HAS_DS41_PREFILL_FP16_LT=1)
+        if(BUILD_TESTING OR STRIX_DS41_PREFILL_FP16_LT)
+            add_executable(strix-hip-ds41-approx-prefill-tests tests/hip_ds41_approx_prefill_tests.hip)
+            target_link_libraries(strix-hip-ds41-approx-prefill-tests PRIVATE strix_ds41_layer_hip strix_ds41_attention_hip)
+            list(APPEND strix_ds41_hip_targets strix-hip-ds41-approx-prefill-tests)
+        endif()
+    elseif(STRIX_DS41_PREFILL_FP16_LT)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 FP16 prefill backend requires the hipBLASLt library and headers")
     endif()
     # Trellis dense sites (ds41_trellis.hpp): device side on the external trellis library (C ABI 1, a static archive
     # checked by its SHA256). No default location: pass -DSTRIX_DS41_TRELLIS_LIBRARY=<archive> and
-    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. ON by default only where both are given and exist;
-    # OFF builds a stub that refuses STRIX_DS41_TRELLIS at load time, so every other build keeps working.
+    # -DSTRIX_DS41_TRELLIS_INCLUDE_DIR=<dir with strix_trellis.h>. Link when both are available; pack selection is
+    # controlled at runtime by STRIX_DS41_TRELLIS and STRIX_DS41_TRELLIS_MIX.
     set(STRIX_DS41_TRELLIS_LIBRARY "" CACHE FILEPATH "Trellis library archive (with the dense-r1 and grouped GEMV APIs for the default dense_r1 adapter)")
     set(STRIX_DS41_TRELLIS_INCLUDE_DIR "" CACHE PATH "Directory with strix_trellis.h")
+    set(strix_ds41_trellis_available OFF)
     if(STRIX_DS41_TRELLIS_LIBRARY AND STRIX_DS41_TRELLIS_INCLUDE_DIR AND EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}"
        AND EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-        set(strix_ds41_trellis_default ON)
-    else()
-        set(strix_ds41_trellis_default OFF)
+        set(strix_ds41_trellis_available ON)
+    elseif(STRIX_DS41_TRELLIS)
+        # A legacy explicit ON still diagnoses a missing dependency.
+        message(FATAL_ERROR "The requested DS41 trellis backend requires STRIX_DS41_TRELLIS_LIBRARY (archive) and "
+                            "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
     endif()
-    option(STRIX_DS41_TRELLIS "Link the trellis library for the deepseek41 dense sites" ${strix_ds41_trellis_default})
     set(STRIX_DS41_TRELLIS_API "dense_r1" CACHE STRING "Trellis adapter: dense_r1 (qualified production identity), v12, tp03, splitk04")
     set_property(CACHE STRIX_DS41_TRELLIS_API PROPERTY STRINGS v12 tp03 splitk04 dense_r1)
     if(NOT STRIX_DS41_TRELLIS_API MATCHES "^(v12|tp03|splitk04|dense_r1)$")
         message(FATAL_ERROR "Unknown STRIX_DS41_TRELLIS_API=${STRIX_DS41_TRELLIS_API}")
     endif()
-    add_library(strix_ds41_trellis_hip STATIC src/hip_ds41_trellis.hip src/hip_ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
+    add_library(strix_ds41_trellis_hip STATIC src/core/lowprec_hip/ds41_trellis.hip src/core/lowprec_hip/ds41_trellis_group.hip src/hip_ds41_shexp_tp.hip)
     target_link_libraries(strix_ds41_trellis_hip PUBLIC strix_ds41_trellis strix_ds41_formats "${STRIX_HIP_RUNTIME_LIBRARY}")
     target_include_directories(strix_ds41_trellis_hip PUBLIC include "${STRIX_HIP_INCLUDE_DIR}" PRIVATE src)
-    if(STRIX_DS41_TRELLIS)
-        if(NOT EXISTS "${STRIX_DS41_TRELLIS_LIBRARY}" OR NOT EXISTS "${STRIX_DS41_TRELLIS_INCLUDE_DIR}/strix_trellis.h")
-            message(FATAL_ERROR "STRIX_DS41_TRELLIS=ON needs STRIX_DS41_TRELLIS_LIBRARY (archive) and "
-                                "STRIX_DS41_TRELLIS_INCLUDE_DIR (with strix_trellis.h)")
-        endif()
+    if(strix_ds41_trellis_available)
         if(NOT STRIX_DS41_TRELLIS_API STREQUAL "v12")
             target_compile_definitions(strix_ds41_trellis_hip PRIVATE STRIX_DS41_TRELLIS_PREPARED=1)
         endif()
@@ -7901,7 +7915,7 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         target_link_libraries(strix_ds41_trellis_hip PUBLIC "${STRIX_DS41_TRELLIS_LIBRARY}")
     endif()
     list(APPEND strix_ds41_hip_targets strix_ds41_trellis_hip)
-    if(BUILD_TESTING AND STRIX_DS41_TRELLIS)
+    if(BUILD_TESTING AND strix_ds41_trellis_available)
         # R-invariance of the library rows (GEMV R = 1..8, GEMM, the chunked linear) on real pack tensors; run explicitly on a GPU
         add_executable(strix-hip-ds41-trellis-tests tests/hip_ds41_trellis_tests.hip)
         target_link_libraries(strix-hip-ds41-trellis-tests PRIVATE strix_ds41_trellis_hip)
@@ -8006,8 +8020,8 @@ if(STRIX_ENABLE_HIP_RUNTIME)
         add_executable(strix-hip-ds41-rn-sel-bench tests/hip_ds41_rn_sel_bench.hip)
         target_link_libraries(strix-hip-ds41-rn-sel-bench PRIVATE strix_ds41_layer_hip)
         list(APPEND strix_ds41_hip_targets strix-hip-ds41-rn-sel-bench)
-        # Trellis attention projections bench (needs the trellis library, see STRIX_DS41_TRELLIS above).
-        if(STRIX_DS41_TRELLIS)
+        # Trellis attention projections bench needs the linked trellis library.
+        if(strix_ds41_trellis_available)
             add_executable(strix-hip-ds41-trellis-attn-bench tests/hip_ds41_trellis_attn_bench.hip)
             target_include_directories(strix-hip-ds41-trellis-attn-bench SYSTEM PRIVATE "${STRIX_DS41_TRELLIS_INCLUDE_DIR}")
             target_link_libraries(strix-hip-ds41-trellis-attn-bench PRIVATE strix_ds41_layer_hip "${STRIX_DS41_TRELLIS_LIBRARY}")
@@ -9543,11 +9557,31 @@ if(BUILD_TESTING)
     target_link_libraries(strix-pair-block-partials-tests PRIVATE Threads::Threads)
     strix_target_warnings(strix-pair-block-partials-tests)
     add_test(NAME strix-pair-block-partials-tests COMMAND strix-pair-block-partials-tests)
+    add_executable(strix-pair-row-split-tests tests/pair_row_split_tests.cpp)
+    target_include_directories(strix-pair-row-split-tests PRIVATE include)
+    target_compile_features(strix-pair-row-split-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-pair-row-split-tests PRIVATE Threads::Threads)
+    strix_target_warnings(strix-pair-row-split-tests)
+    add_test(NAME strix-pair-row-split-tests COMMAND strix-pair-row-split-tests)
+    add_executable(strix-pair-tensor-collectives-tests tests/pair_tensor_collectives_tests.cpp)
+    target_include_directories(strix-pair-tensor-collectives-tests PRIVATE include)
+    target_compile_features(strix-pair-tensor-collectives-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-pair-tensor-collectives-tests PRIVATE Threads::Threads strix_model_data)
+    strix_target_warnings(strix-pair-tensor-collectives-tests)
+    add_test(NAME strix-pair-tensor-collectives-tests COMMAND strix-pair-tensor-collectives-tests)
+    set_tests_properties(strix-pair-tensor-collectives-tests PROPERTIES LABELS "cpu;pair;exactness" TIMEOUT 20)
     add_executable(strix-qwen35-pair-plan-tests tests/qwen35_pair_plan_tests.cpp)
     target_include_directories(strix-qwen35-pair-plan-tests PRIVATE include)
     target_compile_features(strix-qwen35-pair-plan-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-qwen35-pair-plan-tests)
     add_test(NAME strix-qwen35-pair-plan-tests COMMAND strix-qwen35-pair-plan-tests)
+    # Resident pair forms (tp2-resident, layer-pair-serve) on the shared provider, Qwen4 described binding, loopback session.
+    add_executable(strix-resident-pair-tests tests/resident_pair_tests.cpp)
+    target_include_directories(strix-resident-pair-tests PRIVATE include)
+    target_compile_features(strix-resident-pair-tests PRIVATE cxx_std_20)
+    target_link_libraries(strix-resident-pair-tests PRIVATE strix_deploy Threads::Threads)
+    strix_target_warnings(strix-resident-pair-tests)
+    add_test(NAME strix-resident-pair-tests COMMAND strix-resident-pair-tests)
     # Hy4-flash placement on the shared planners (pair/placement_inputs.hpp + chain + column_split) over the pack table.
     add_executable(strix-hy4-placement-tests tests/hy4_placement_tests.cpp)
     target_include_directories(strix-hy4-placement-tests PRIVATE include)
@@ -9650,6 +9684,12 @@ if(BUILD_TESTING)
     target_compile_features(strix-pair-planner-tests PRIVATE cxx_std_20)
     strix_target_warnings(strix-pair-planner-tests)
     add_test(NAME strix-pair-planner-tests COMMAND strix-pair-planner-tests)
+    # Partition of one declared model over 2 .. N ranks per phase and regime (strix/pair/partition.hpp).
+    add_executable(strix-pair-partition-tests tests/pair_partition_tests.cpp)
+    target_include_directories(strix-pair-partition-tests PRIVATE include)
+    target_compile_features(strix-pair-partition-tests PRIVATE cxx_std_20)
+    strix_target_warnings(strix-pair-partition-tests)
+    add_test(NAME strix-pair-partition-tests COMMAND strix-pair-partition-tests)
     # Interleaved virtual stages of the layer pipeline (StageMap on two ranks): prefill + decode bitwise == one rank.
     add_executable(strix-pair-layer-stages-tests tests/pair_layer_stages_tests.cpp)
     target_include_directories(strix-pair-layer-stages-tests PRIVATE include)
@@ -9899,6 +9939,7 @@ include(cmake/packages/D3.cmake)
 include(cmake/packages/B3Segments.cmake)
 include(cmake/packages/B3.cmake)
 include(cmake/packages/D1.cmake)
+include(cmake/packages/TOMLEXEC.cmake)
 include(cmake/packages/D3o.cmake)
 include(cmake/packages/K3c.cmake)
 include(cmake/packages/R1Tail.cmake)

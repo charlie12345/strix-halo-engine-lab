@@ -1,7 +1,7 @@
 #pragma once
 
 #include "strix/exec/descriptor.hpp"
-#include "strix/spec/block_drafter.hpp"
+#include "strix/spec/block/block_drafter.hpp"
 
 #include <cstddef>
 #include <type_traits>

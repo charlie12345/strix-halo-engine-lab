@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/weight/formats/ieee_half.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 #include "strix/weight/formats/sp_storage.hpp"
@@ -20,7 +21,7 @@
 
 namespace strix::weight::microscaled {
 
-enum class MatrixFormat { nvfp4, mxfp8, sp3, affine4 };
+using MatrixFormat = ::strix::weight::DecoderFormat;
 enum class RowOrder { contiguous, interleaved_halves };
 
 STRIX_MICROSCALED_HD constexpr std::size_t physical_row(RowOrder order, std::size_t rows, std::size_t logical_row) {

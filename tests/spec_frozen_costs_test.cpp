@@ -4,9 +4,9 @@
 //      builds needs), while it still measures warm per-depth chain walls for the next run.
 //   3. Cost-table round trip: verify + draft entries price a run (table_prices_run) only when every window is priced.
 #include "strix/serial_request.hpp"
-#include "strix/spec/greedy_continuation.hpp"
-#include "strix/spec/row_rule.hpp"
-#include "strix/spec/verify_cost_table.hpp"
+#include "strix/spec/verify/greedy_continuation.hpp"
+#include "strix/spec/verify/row_rule.hpp"
+#include "strix/spec/cost/verify_cost_table.hpp"
 
 #include <cmath>
 #include <cstdint>

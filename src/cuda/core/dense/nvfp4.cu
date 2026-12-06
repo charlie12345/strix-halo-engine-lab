@@ -2,7 +2,7 @@
 // Native FP4 conversion and decode require an architecture-specific image.
 #include "strix/cuda_core/nvfp4.hpp"
 #include "rows_fp4.cuh"
-#include "../../../core/rows_plan.hpp"
+#include "strix/core/rows_plan.hpp"
 #include "core/dense_row_plan.hpp"
 #include "strix/cuda_core/dense.hpp"
 #include "strix/weight/formats/scalar_float.hpp"

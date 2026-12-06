@@ -1,6 +1,6 @@
 #pragma once
 
-#include "strix/speculation_rng.hpp"
+#include "strix/spec/verify/speculation_rng.hpp"
 
 #include <cstdint>
 #include <functional>

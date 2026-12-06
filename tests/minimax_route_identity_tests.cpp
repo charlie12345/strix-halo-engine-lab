@@ -64,6 +64,8 @@ struct ScopeRule { const char* dir; const char* prefix; bool recursive; const ch
 constexpr ScopeRule scope_rules[] = {
     {"tests/minimax/dspark", "", true, "MiniMax DSpark qualification"},
     {"tools/minimax/dspark/ref", "", true, "MiniMax DSpark reference tools"},
+    {"tools/bench/minimax", "", true, "MiniMax HIP qualification and shared identity fixtures"},
+    {"tools/bench/cuda/minimax", "", true, "MiniMax CUDA qualification and benchmarks"},
     {"src/minimax", "", true, "strix_minimax_{engine,assets,defaults,session,serve,pfx,dspark,moe_opt_hip,model_description}"},
     {"src/moe_core", "", true, "shared MoE device core included by the MiniMax engine kernels"},
     {"src/cuda/models/minimax", "", true, "MiniMax RTX prefill (CUDA backend, was src/minimax/rtxpf/cuda)"},

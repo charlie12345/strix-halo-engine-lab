@@ -138,7 +138,7 @@ running on either node.
 
 Checks out the [strix-trellis](https://github.com/hyukudan/strix-trellis) library at a pinned commit, builds it for
 `gfx1151` with the dense R1 TP API, then configures and builds the engine with the production DeepSeek options
-(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, the library and its
+(`STRIX_FAMILY_DEEPSEEK41=ON`, `STRIX_DS41_TRELLIS_API=dense_r1`, the library and its
 headers; OpenSSL hashing when the headers are present). The targets are `strix-deepseek41-serve`,
 `strix-deepseek41-rank`, `strix-tokenize`, `strix-ds41-prepare-load` and `strix-dist-host-exchange-bench`.
 It writes `BUILD_DIR/ds41-pair-build.json` with the engine and library commits and every binary's SHA-256.

@@ -2,6 +2,7 @@
 // Host-only TP2 token ownership and wire offsets. Odd chunks use the legacy path:
 // Channel exchanges equal byte counts in each direction.
 #include "glm_traits.hpp"
+#include "strix/glm/pair_collectives.hpp"
 #include "strix/session/prefill_session.hpp"
 #include <stdexcept>
 #include <algorithm>
@@ -33,16 +34,8 @@ inline std::size_t seqpar_workspace_bytes(unsigned rows, unsigned depth, std::si
     if (stride > (max-side)/(2U*depth)) throw std::overflow_error("glm seqpar workspace overflow");
     return 2U*depth*stride + side;
 }
-struct SeqparRows {
-    unsigned first, count;
-    [[nodiscard]] constexpr std::size_t elements(unsigned width = 4096) const {
-        return std::size_t{first} * width;
-    }
-    [[nodiscard]] constexpr std::size_t bytes(std::size_t row_bytes = kRowF32) const {
-        return std::size_t{count} * row_bytes;
-    }
-};
-[[nodiscard]] constexpr bool seqpar_admits(unsigned rows) { return rows >= 2 && rows % 2 == 0; }
+using SeqparRows = pair::ShardRows<kTensorCollectives.width>;
+[[nodiscard]] constexpr bool seqpar_admits(unsigned rows) { return pair::shardable_rows(rows); }
 // Rows of the next prefill piece: with sequence-parallel prefill on, every multi-row piece is even (an odd piece
 // gives its last row to the next piece), so an odd prompt keeps seqpar for all but a final 1-row piece.
 [[nodiscard]] constexpr unsigned seqpar_piece_rows(unsigned remaining, unsigned max_rows, bool seqpar_on) {
@@ -82,29 +75,21 @@ struct GroupPieces {
     return g;
 }
 [[nodiscard]] constexpr SeqparRows seqpar_rows(unsigned rows, unsigned rank) {
-    if (!seqpar_admits(rows) || rank > 1) throw std::invalid_argument("glm seqpar: even rows >= 2 and rank 0/1 required");
-    return {rank * (rows / 2), rows / 2};
+    return pair::row_shard_owner(SeqparRows{0, rows}, rank);
 }
 [[nodiscard]] constexpr unsigned seqpar_last_source(unsigned rows, unsigned rank) {
     const auto own = seqpar_rows(rows, rank);
     return rank == 0 ? own.first : own.first + own.count - 1U;
 }
 
-// Keep the pipeline's column calls at R/2 rows. Each call owns a contiguous
-// quarter on each rank, so its RS need not wait for the other column call.
-// Odd half sizes keep the original SP schedule, without changing admission.
 [[nodiscard]] constexpr unsigned seqpar_tiles(unsigned rows, unsigned pipeline) {
-    return pipeline == 2 && rows >= 4 && rows % 4 == 0 ? 2U : 1U;
+    return pair::row_shard_tiles(rows, pipeline);
 }
 [[nodiscard]] constexpr SeqparRows seqpar_tile(unsigned rows, unsigned pipeline, unsigned tile) {
-    if (!seqpar_admits(rows) || tile >= seqpar_tiles(rows, pipeline))
-        throw std::invalid_argument("glm seqpar: invalid tile");
-    const unsigned count = rows / seqpar_tiles(rows, pipeline);
-    return {tile * count, count};
+    return pair::row_shard_tile<kTensorCollectives.width>(rows, pipeline, tile);
 }
 [[nodiscard]] constexpr SeqparRows seqpar_owner(SeqparRows tile, unsigned rank) {
-    const auto own = seqpar_rows(tile.count, rank);
-    return {tile.first + own.first, own.count};
+    return pair::row_shard_owner(tile, rank);
 }
 
 // Scheduling only: ownership, wire tiles and numerical contracts are unchanged.
@@ -117,32 +102,6 @@ struct GroupPieces {
 [[nodiscard]] constexpr SeqparRows seqpar_moe_piece(unsigned rows, unsigned first) {
     if (first >= rows) throw std::invalid_argument("glm seqpar: invalid MoE piece");
     return {first, rows - first < 8192U ? rows - first : 8192U};
-}
-
-enum class SeqparStep { pre_attn, attn, reduce_attn, post_attn, pre_ffn, ffn, reduce_ffn, post_ffn };
-// One compute queue, independent DMA queue. Publish attention A's RS before
-// computing B; publish AG A before RS B, as in the legacy wire protocol. The
-// grouped FFN consumes BOTH gathers, then publishes each half's RS separately.
-// Keep this host-only schedule executable by the ownership/lifetime tests.
-template<class Emit> void seqpar_single_layer(unsigned tiles, Emit&& emit) {
-    if (tiles != 1 && tiles != 2) throw std::invalid_argument("glm seqpar: invalid tile count");
-    emit(SeqparStep::pre_attn, 0);
-    if (tiles == 2) emit(SeqparStep::pre_attn, 1);
-    emit(SeqparStep::attn, 0);
-    emit(SeqparStep::reduce_attn, 0);
-    if (tiles == 2) emit(SeqparStep::attn, 1);
-    emit(SeqparStep::post_attn, 0);
-    emit(SeqparStep::pre_ffn, 0);
-    if (tiles == 2) {
-        emit(SeqparStep::reduce_attn, 1);
-        emit(SeqparStep::post_attn, 1);
-        emit(SeqparStep::pre_ffn, 1);
-    }
-    emit(SeqparStep::ffn, 0);
-    emit(SeqparStep::reduce_ffn, 0);
-    if (tiles == 2) emit(SeqparStep::reduce_ffn, 1);
-    emit(SeqparStep::post_ffn, 0);
-    if (tiles == 2) emit(SeqparStep::post_ffn, 1);
 }
 
 // A separate plan prevents an AR peer from silently interpreting an SP phase.

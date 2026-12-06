@@ -1,7 +1,7 @@
 #include "strix/exec/profiler.hpp"
 
 #include "executor_cuda.hpp"
-#include "cuda/core/dispatch_probes.cuh"
+#include "../../tools/bench/cuda/core/dispatch_probes.cuh"
 #include "strix/device/cuda_enumerator.hpp"
 #include "strix/device/runtime.hpp"
 #include "strix/fnv.hpp"

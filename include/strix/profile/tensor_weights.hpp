@@ -13,7 +13,10 @@
 namespace strix::profile {
 
 struct TensorWeights {
-    lowprec::TensorWeight head{}, qkvr{}, wo{}, drafter{};
+    lowprec::TensorWeight head = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight qkvr = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight wo = lowprec::TensorWeight::bf16;
+    lowprec::TensorWeight drafter = lowprec::TensorWeight::bf16;
     bool activation8{};
     bool w8a8_band{};  // CUDA TURBO: rows above the W8A16 band of the 8-bit images run the row-band W8A8 body
     bool cuda_head_activation8{};

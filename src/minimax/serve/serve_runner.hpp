@@ -8,7 +8,7 @@
 #include "minimax/session/runtime.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/pair/lockstep.hpp"
-#include "strix/spec/pair_round.hpp"
+#include "strix/spec/verify/pair_round.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include <algorithm>
 #include <cstdlib>

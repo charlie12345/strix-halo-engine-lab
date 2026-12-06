@@ -11,7 +11,7 @@
 //   w * raw, high likewise for ids >= split; each step is one FP32 product then one FP32 add.
 
 #include "strix/ds41_formats.hpp"
-#include "strix/ds41_msvc_builtins.hpp"
+#include "strix/msvc_math_builtins.hpp"
 #include "strix/moe/activation_policy.hpp"
 #include "strix/moe/declared_exp.hpp"
 #include "strix/numeric/declared.hpp"

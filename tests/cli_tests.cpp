@@ -3,7 +3,7 @@
 #include "strix/deploy/route.hpp"
 #include "strix/serve/json.hpp"
 #include "../src/cli/detail.hpp"
-#include "strix/session/speculation_default.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
 #include "strix/turbo.hpp"
 #include "../src/hy4/hy4_speculation.hpp"
 
@@ -812,6 +812,25 @@ void qwen4_cuda_route(const fs::path& data) {
     require(stem("qwen3.8-flash-next") == "strix-cuda-qwen-serve", "Flash Next CUDA serve keeps the default build");
 }
 
+void qwen4_hip_route_parity(const fs::path& data) {
+    const auto description = strix::model_description::load((data / "models/qwen4-35b-a3b.toml").string());
+    const auto registry = strix::model_registry::load((data / "models/registry.toml").string());
+    const auto matrix = strix::support::load(data / "support/matrix.toml");
+    Probes probes;
+    probes.nodes_open = true;
+    const auto launch = [&](std::string verb) {
+        const auto request = parse({std::move(verb), "qwen4-35b-a3b", "--backend", "hip", "--profile", "exact",
+                                    "--asset", "MODEL.gguf", "--", "--context", "4096", "--kv", "bf16"});
+        return resolve(request, registry, matrix, probes, "test bin", [](const auto&) { return true; }, &description);
+    };
+    const auto run = launch("run");
+    auto serve = launch("serve");
+    require(run.executable == serve.executable && run.native_resolution && serve.native_resolution,
+            "Qwen4 EXACT uses the same native HIP resolver in CLI and server");
+    require(std::erase(serve.args, "--http-serve") == 1U && serve.args == run.args,
+            "Qwen4 EXACT shares the model, profile and lever arguments with each server worker");
+}
+
 // strix run inkling2-mini reaches the native HIP CLI in every tier with the tier word and the caller's arguments.
 void inkling_launcher_routes_native_cli(const fs::path& data) {
     for (const std::string tier : {"exact", "fast", "turbo"}) {
@@ -908,6 +927,7 @@ int main() {
         hy4_launcher_resolves_documented_drafter(STRIX_CLI_BUILD_DATA);
         inkling_launcher_routes_native_cli(STRIX_CLI_BUILD_DATA);
         qwen4_cuda_route(STRIX_CLI_BUILD_DATA);
+        qwen4_hip_route_parity(STRIX_CLI_BUILD_DATA);
         registry_root_fallback();
         readme_commands_resolve(STRIX_CLI_README, STRIX_CLI_BUILD_DATA);
         return 0;

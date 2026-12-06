@@ -1,6 +1,7 @@
 #include "cuda/core/compressed_index_attention.cuh"
 #include "cuda/models/glm/indexed_mtp_bind.hpp"
 #include "cuda/core/few_row_schedule.hpp"
+#include "cuda/core/norms/bf16_halving.cuh"
 #include "cuda/core/route_project_serial.cuh"
 #include "cuda/core/paired_half_dot.hpp"
 #include "moe_core/expert_gemm_select.hpp"
@@ -57,12 +58,8 @@ __device__ U16 tobf(float f){return __bfloat16_as_ushort(__float2bfloat16_rn(f))
 __device__ U32 ordered(float f){U32 b=__float_as_uint(f);if((b&0x7fffffff)==0)b=0;return b&0x80000000?~b:b|0x80000000;}
 __device__ void finite(float f,unsigned* flag){if(!isfinite(f))atomicOr(flag,1u);}
 __global__ void rms(const float* x,const U16* w,float* y,unsigned width,bool mimic=false) {
-    __shared__ float sums[256];unsigned r=blockIdx.x,l=threadIdx.x;float sum=0;
-    for(unsigned j=l;j<width;j+=256)sum=__fmaf_rn(x[std::size_t(r)*width+j],x[std::size_t(r)*width+j],sum);
-    sums[l]=sum;__syncthreads();for(unsigned k=128;k;k/=2){if(l<k)sums[l]+=sums[l+k];__syncthreads();}
-    float arg=sums[0]/width+1.e-5f;
-    float scale=1.f/(mimic?float(__dsqrt_rn(double(arg))):sqrtf(arg));
-    for(unsigned j=l;j<width;j+=256)y[std::size_t(r)*width+j]=x[std::size_t(r)*width+j]*scale*bf(w[j]);
+    __shared__ float sums[256];
+    row_math::rms_bf16_halving_row<false>(x, w, y, width, 1.e-5F, mimic, sums);
 }
 #include "cuda/core/compressed_index_state.inl"
 // Bounded [64,capacity/4] folded scores only, never [C,C].

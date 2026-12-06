@@ -1,3 +1,4 @@
+#include "strix/levers.hpp"
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
 #include <algorithm>
 #include <cstdlib>
@@ -35,8 +36,8 @@ std::string HipMtpDraftHead::resolve_vocabulary_spec(const std::string& spec,std
     // core32k, so no row repeats the core; zh holds 32k rows), and a prompt without a pack gets core64k (the rows a
     // pack would have used go to English/code). The language is still chosen with the pack-<lang>16k.bin files.
     // STRIX_MTP_DRAFT_CORE=48k|64k|... forces the core (core<N>.bin, a prefix of the same ranking) in both cases.
-    static const bool policy2=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_VOCAB");return v && std::string_view(v)=="2";}();
-    static const std::string forced=[]{const char* v=std::getenv("STRIX_MTP_DRAFT_CORE");return std::string(v && *v?v:"");}();
+    static const bool policy2=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_VOCAB");return v && std::string_view(v)=="2";}();
+    static const std::string forced=[]{const char* v=::strix::levers::raw("STRIX_MTP_DRAFT_CORE");return std::string(v && *v?v:"");}();
     require(forced.find('/')==std::string::npos,"STRIX_MTP_DRAFT_CORE names a core size, not a path");
     const auto core_file=[&](const std::string& size) {
         const auto path=dir+"/core"+size+".bin";

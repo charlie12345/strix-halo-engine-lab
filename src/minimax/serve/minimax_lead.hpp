@@ -14,7 +14,7 @@
 #include "minimax/dspark/minimax_dspark.hpp"
 #include "minimax/dspark/minimax_auto.hpp"
 #include "minimax/serve/minimax_speculation.hpp"
-#include "strix/lookup/index.hpp"
+#include "strix/spec/lookup/index.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>

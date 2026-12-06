@@ -15,6 +15,7 @@
 
 #include "strix/lever_cache.hpp"
 
+#include "moe_core/route_block_scores.hpp"
 #include "moe_core/grouped_integer_decode.hpp"
 #include "moe_core/grouped_a8_f16.hpp"
 #include "moe_core/class_tree.hpp"
@@ -267,54 +268,6 @@ __global__ __launch_bounds__(prouter2_threads) void prefill_router_scores_v2_ker
         const unsigned r = i / prouter2_experts, e = i % prouter2_experts, row = row0 + r, expert = expert0 + e;
         if (row < view.rows && expert < view.experts)
             view.scores[static_cast<unsigned long long>(row) * view.experts + expert] = router_score(logits[r][e]);
-    }
-}
-
-// Top-k of one row per block, as the decode router's selection: repeated arg-max of score + bias
-// (larger value, then lower id), weights from the unbiased scores in selection order.
-__global__ __launch_bounds__(256) void prefill_router_select_kernel(RouterView view) {
-    __shared__ float biased[1024];
-    __shared__ float best_value[256];
-    __shared__ unsigned best_index[256];
-    __shared__ unsigned chosen[16];
-    const unsigned r = blockIdx.x, t = threadIdx.x;
-    const float* scores = view.scores + static_cast<unsigned long long>(r) * view.experts;
-    const float* bias = strix::moe::route_row_bias(view.image_rows, r, view.bias_image, view.bias);
-    for (unsigned e = t; e < view.experts; e += 256U) biased[e] = scores[e] + bias[e];
-    __syncthreads();
-    for (unsigned k = 0; k < view.top_k; ++k) {
-        float v = 0.0F;
-        unsigned index = view.experts;
-        for (unsigned e = t; e < view.experts; e += 256U) {
-            bool taken = false;
-            for (unsigned j = 0; j < k; ++j) taken = taken || chosen[j] == e;
-            if (taken) continue;
-            if (index == view.experts || biased[e] > v) { v = biased[e]; index = e; }
-        }
-        best_value[t] = v; best_index[t] = index;
-        __syncthreads();
-        for (unsigned stride = 128U; stride; stride /= 2U) {
-            if (t < stride) {
-                const float ov = best_value[t + stride];
-                const unsigned oi = best_index[t + stride];
-                const bool better = oi != view.experts &&
-                    (best_index[t] == view.experts || ov > best_value[t] || (ov == best_value[t] && oi < best_index[t]));
-                if (better) { best_value[t] = ov; best_index[t] = oi; }
-            }
-            __syncthreads();
-        }
-        if (t == 0U) chosen[k] = best_index[0];
-        __syncthreads();
-    }
-    if (t == 0U) {
-        float sum = 0.0F;
-        for (unsigned k = 0; k < view.top_k; ++k) sum = sum + scores[chosen[k]];
-        const float denominator = sum + 1e-20F;
-        for (unsigned k = 0; k < view.top_k; ++k) {
-            const float s = scores[chosen[k]];
-            view.ids[r * view.top_k + k] = chosen[k];
-            view.weights[r * view.top_k + k] = (view.top_k > 1U ? s / denominator : s) * view.route_scale;
-        }
     }
 }
 
@@ -694,7 +647,7 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_scores_kernel, dim3((view.rows + prouter_rows - 1U) / prouter_rows,
                            (view.experts + prouter_experts - 1U) / prouter_experts), dim3(prouter_threads), 0, queue, v);
     }
-    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, prefill_router_select_kernel, dim3(view.rows), dim3(256), 0, queue, view);
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, moe_core::route_block_scores_kernel<RouterView>, dim3(view.rows), dim3(256), 0, queue, view);
     check(hipGetLastError(), "prefill router launch");
 }
 

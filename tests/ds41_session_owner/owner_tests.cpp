@@ -1,5 +1,5 @@
 // Native ABI doubles in this translation unit are host control evidence only.
-#include "strix/deepseek41_batch_dspark.hpp"
+#include "strix/deepseek41/dspark/deepseek41_batch_dspark.hpp"
 #include "strix/deepseek41_prefill.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
 #include "strix/deepseek41_session_cache.hpp"

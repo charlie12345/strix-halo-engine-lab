@@ -9,10 +9,10 @@
 #include "strix/env_flags.hpp"
 #include "strix/profile/all_on_engaged.hpp"
 #include "strix/lever.hpp"
-#include "strix/mtp_draft_profiles.hpp"
-#include "strix/session/drafter_discovery.hpp"
-#include "strix/session/speculation_default.hpp"
-#include "strix/session/mtp_draft_discovery.hpp"
+#include "strix/qwen35/mtp/mtp_draft_profiles.hpp"
+#include "strix/spec/draft/drafter_discovery.hpp"
+#include "strix/spec/draft/speculation_default.hpp"
+#include "strix/qwen35/mtp/mtp_draft_discovery.hpp"
 
 #include <algorithm>
 #include <cstdint>

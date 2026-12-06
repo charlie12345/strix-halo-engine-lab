@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/weight/decoder_format.hpp"
 #include "strix/exec/compiler.hpp"
 
 #include <array>
@@ -12,7 +13,7 @@ class CudaProgramRecipe;
 
 namespace strix::exec::cuda_step_rows {
 
-enum class Format : std::uint8_t { bf16, q8, f32, unsupported };
+using Format = ::strix::weight::DecoderFormat;
 
 struct Matrix {
     const void* data;

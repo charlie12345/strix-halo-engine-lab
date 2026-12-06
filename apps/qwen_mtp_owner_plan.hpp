@@ -1,11 +1,11 @@
 #pragma once
 #include "qwen_effective_config.hpp"
-#include "strix/hip_mtp_fast_draft.hpp"
+#include "strix/spec/mtp/hip_mtp_fast_draft.hpp"
 #include "strix/gguf_reader.hpp"
 #include "strix/q51_known_rows.hpp"
-#include "strix/mtp_payload_geometry.hpp"
-#include "strix/hip_mtp_draft_head.hpp"
-#include "strix/mtp_target_checkpoint_plan.hpp"
+#include "strix/spec/mtp/mtp_payload_geometry.hpp"
+#include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/verify/mtp_target_checkpoint_plan.hpp"
 namespace strix::decode_cli {
 // Setup, calibration, prompt, decode, and drain. Unspecified owners live in all phases.
 inline constexpr unsigned mtp_setup=1U,mtp_calibration=2U,mtp_prompt=4U,mtp_decode=8U,mtp_drain=16U,mtp_all=31U;

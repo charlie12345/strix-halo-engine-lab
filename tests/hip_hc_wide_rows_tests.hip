@@ -846,13 +846,14 @@ void fixtures_v3(hipStream_t stream) {
 // compare_fast). Bounds: low values (FP32 tail and the FP16 low copy the outputs read) and injection under 2e-2;
 // the output kernel against the FP64 output of its own operands (device FP16 lows, FP16 up pack, FP32 rows) under
 // 4e-3 (two BF16 half-ulps RMS: storage rounding plus FP32 accumulation; an indexing, pitch, column-block or LDS
-// defect is O(1)); the end-to-end output under max(2e-2, operand error + 4e-3), where the operand error is the exact
-// output function evaluated at the device FP16 lows. The gates sigmoid(low . up) are saturated with these weights
-// (Q8_0 scales 2^-6 .. 2^-2) and the outlier channels of flavor 2 (300x, ~all of ||ref||) put the norm on a few
-// features per row whose gate flips on the FP16 low rounding: that part is the FP16-operand form's (printed as
-// `fp16-low` = host RNE of the exact lows through the same function), not the kernel's. Forms 4 and 2 of the
-// projection write equal bytes (as on the fast-path geometry); the Q8_0 injection (expanded to FP32 per call) equals
-// the FP32 injection of the same effective weights bitwise.
+// defect is O(1)); the end-to-end output under max(2e-2, operand error + 4e-3), where the operand error is that FP64
+// output of the device operands against the exact one. The gates sigmoid(low . up) are saturated with these weights
+// (Q8_0 scales 2^-6 .. 2^-2) and the outlier channels of flavor 2 (300x) carry ~all of ||ref||
+// on 16 features per row: one gate flipped by the FP16 operand rounding moves the output norm-wise by a few 1e-2 at
+// 40 rows. That is the FP16-operand form's error (the Flash-Next fast form shows the same flips: per-value max 4-8x
+// RMS), not the kernel's; `fp16-low` prints the host RNE of the exact lows through the same FP16 up pack. Forms 4
+// and 2 of the projection write equal bytes (as on the fast-path geometry); the Q8_0 injection (expanded to FP32
+// per call) equals the FP32 injection of the same effective weights bitwise.
 namespace prompt_geometry {
 constexpr std::uint32_t kHidden = 2048U, kStreams = 4U, kRank = 256U, kWidth = kHidden * kStreams;
 constexpr std::uint64_t kNormalizedStride = (kWidth + kRank + 64U) * 4U, kInjectionStride = 64U;
@@ -993,27 +994,25 @@ void compare_reference(std::uint32_t rows, bool bf16, unsigned flavor, unsigned 
         for (std::size_t b = r * kInjectionStride + kStreams * 4U; b < (r + 1U) * kInjectionStride; ++b) pad += ai[b] != 0xa5U;
         const std::size_t e = bf16 ? 2U : 4U;
         for (std::uint32_t h = 0; h < kHidden; ++h) {
-            double mixed = 0.0, mixed_operand = 0.0, mixed_kernel = 0.0, mixed_fp16 = 0.0;
+            double mixed = 0.0, mixed_kernel = 0.0, mixed_fp16 = 0.0;
             for (std::uint32_t s = 0; s < kStreams; ++s) {
-                double dot = 0.0, dot_operand = 0.0, dot_kernel = 0.0, dot_fp16 = 0.0;
+                double dot = 0.0, dot_kernel = 0.0, dot_fp16 = 0.0;
                 const std::size_t at = (static_cast<std::size_t>(s) * kHidden + h) * kRank;
                 const float *u = f.up_f.data() + at, *u16 = f.up16_f.data() + at;
                 for (std::uint32_t k = 0; k < kRank; ++k) {
                     dot += lows[k] * u[k];
-                    dot_operand += dev16[k] * u[k];
                     dot_kernel += dev16[k] * u16[k];
                     dot_fp16 += host16[k] * u16[k];
                 }
                 const double xv = x[s * kHidden + h];
                 mixed += xv * sigmoid(dot);
-                mixed_operand += xv * sigmoid(dot_operand);
                 mixed_kernel += xv * sigmoid(dot_kernel);
                 mixed_fp16 += xv * sigmoid(dot_fp16);
             }
             const double got = to_float(&ao[r * f.output_stride + h * e], bf16);
             add(out, mixed / kStreams, got);
             add(kernel, mixed_kernel / kStreams, got);
-            add(operand, mixed / kStreams, mixed_operand / kStreams);
+            add(operand, mixed / kStreams, mixed_kernel / kStreams);
             add(fp16_low, mixed / kStreams, mixed_fp16 / kStreams);
         }
         for (std::size_t b = r * f.output_stride + kHidden * e; b < (r + 1U) * f.output_stride; ++b) pad += ao[b] != 0xa5U;

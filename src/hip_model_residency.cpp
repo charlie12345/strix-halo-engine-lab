@@ -237,6 +237,7 @@ void check_hip(
 // Keep each upload bounded and end every slab on a planes4 group boundary.
 constexpr std::uint32_t kQ8Planes4UploadRows = 64U;
 static_assert(kQ8Planes4UploadRows % q8_decode::Matrix::tile_rows == 0U);
+constexpr auto kQ8Planes4Alignment = q8_decode::Matrix::codes_per_block;
 
 q8_decode::Matrix planes4_matrix(const ManifestTensor& tensor) {
     if (tensor.ggml_type != 8U || tensor.dimensions.size() != 2U ||
@@ -501,8 +502,6 @@ HipModelResidencyReservation plan_hip_model_residency_reservation(const MappedMo
             result.registered_alias_bytes = checked_add(result.registered_alias_bytes, range.end - range.begin);
         else result.copied_reserved_bytes = checked_add(result.copied_reserved_bytes, range.end - range.begin);
     }
-    // Registration aliases the source mapping; only a real copy adds backing.
-    result.retained_reserved_bytes = checked_add(result.mapped_reserved_bytes, result.copied_reserved_bytes);
     result.setup_staging_reserved_bytes = expert_staging_capacity(selective, policy.copy_tier);
     for (const auto& tensor : manifest.tensors) {
         if (tensor.ggml_type == gguf::type_strix_q8_0_planes4)
@@ -513,7 +512,17 @@ HipModelResidencyReservation plan_hip_model_residency_reservation(const MappedMo
         const auto matrix = planes4_matrix(tensor);
         result.setup_staging_reserved_bytes = std::max(result.setup_staging_reserved_bytes,
             checked_add(planes4_slab_bytes(matrix), matrix.staging_bytes()));
+        if (policy.keep_q8_planes4)
+            result.q8_planes4_reserved_bytes = checked_add(result.q8_planes4_reserved_bytes,
+                align_up(matrix.bytes(), kQ8Planes4Alignment));
     }
+    if (policy.keep_q8_planes4 && !result.q8_planes4_reserved_bytes)
+        throw std::invalid_argument("Q8 planes4 residency requires a labeled tensor");
+    if (result.q8_planes4_reserved_bytes > std::numeric_limits<std::size_t>::max())
+        throw std::overflow_error("Q8 planes4 bank exceeds the allocation size type");
+    result.copied_reserved_bytes = checked_add(result.copied_reserved_bytes, result.q8_planes4_reserved_bytes);
+    // Registration aliases the source mapping; only a real copy adds backing.
+    result.retained_reserved_bytes = checked_add(result.mapped_reserved_bytes, result.copied_reserved_bytes);
     // Driver-internal memory and physical-page residency remain unobserved.
     result.setup_peak_reserved_bytes = checked_add(result.retained_reserved_bytes, result.setup_staging_reserved_bytes);
     if (policy.reservation_limits.retained_bytes && result.retained_reserved_bytes > *policy.reservation_limits.retained_bytes)
@@ -669,7 +678,8 @@ UmaOwnerInventory HipModelResidency::owner_inventory(std::shared_ptr<const HipMo
         if (!range.allocation_identity || !covers_device_range(range.device_base, range.bytes))
             throw std::invalid_argument("HIP residency copy lacks its actual owned backing lease");
         views.push_back({next_uma_owner_view_identity(), {0x484950434f505931ULL, range.allocation_identity, generation_},
-            UmaBackingKind::allocated_storage, "weights.copy", range.bytes, 0, range.bytes, pin,
+            UmaBackingKind::allocated_storage,
+            range.file_offset == UINT64_MAX ? "weights.q8-planes4" : "weights.copy", range.bytes, 0, range.bytes, pin,
             UmaAddressSpace::device, range.device_base});
     }
     if (copy_arena_base_) {
@@ -1084,8 +1094,7 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
 
         try {
             startup::Phase copy_marker(register_source ? "resident_copy_registered" : "resident_copy_direct");
-            result.copied_ranges_.reserve(
-                ranges.size());
+            result.copied_ranges_.reserve(ranges.size() + (policy.keep_q8_planes4 ? 1U : 0U));
 
             for (const auto range : ranges) {
                 const auto bytes =
@@ -1204,6 +1213,34 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
                         found->file_offset);
                 runtime.allocation_generation =
                     generation;
+            }
+            if (const auto bytes = reservation.q8_planes4_reserved_bytes) {
+                const auto allocation_identity = residency_identity();
+                void* bank = nullptr;
+                check_hip(hipMalloc(&bank, static_cast<std::size_t>(bytes)), "hipMalloc(Q8 planes4 bank)");
+                const auto base = reinterpret_cast<std::uintptr_t>(bank);
+                // This copy has no source-file range. The primary file-offset
+                // lookup above is complete before the bank is published.
+                result.copied_ranges_.push_back({UINT64_MAX, base, bytes, allocation_identity});
+                result.copied_bytes_ = checked_add(result.copied_bytes_, bytes);
+                setup_guard.run([&] {
+                    std::uint64_t cursor = 0;
+                    for (std::size_t index = 0; index < manifest.tensors.size(); ++index) {
+                        const auto& tensor = manifest.tensors[index];
+                        if (tensor.source_q8_layout != q8_decode::Layout::planes4) continue;
+                        const auto extent = align_up(tensor.byte_size, kQ8Planes4Alignment);
+                        if (extent > bytes - cursor)
+                            throw std::logic_error("Q8 planes4 bank exceeds its reservation");
+                        const auto address = base + static_cast<std::uintptr_t>(cursor);
+                        check_hip(hipMemcpy(reinterpret_cast<void*>(address),
+                            reinterpret_cast<const void*>(mapped.base_address() + tensor.absolute_offset),
+                            static_cast<std::size_t>(tensor.byte_size), hipMemcpyHostToDevice),
+                            "hipMemcpy(Q8 planes4 bank)");
+                        result.binding_.tensors[index].q8_planes4_address = address;
+                        cursor += extent;
+                    }
+                    if (cursor != bytes) throw std::logic_error("Q8 planes4 bank reservation differs from upload");
+                });
             }
         } catch (...) {
             result.release();

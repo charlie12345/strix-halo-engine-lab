@@ -10,6 +10,7 @@
 //   using Input, Output; static constexpr std::uint32_t threads;
 //   float activation(const Input* input, std::uint32_t feature)
 //   float weight(const void* weights, std::uint32_t width, std::uint32_t row, std::uint32_t feature)
+//   A layout with a short final row group may also take the output width before row.
 //   Output finish(float sum)
 // Kernels with another prologue (route lookup, address resolution) or a read-modify-write epilogue
 // include the textual body gemv_tree.inc in their own body with their operand macros.
@@ -33,7 +34,13 @@ __global__ void rows_kernel(const typename Binding::Input* input, const void* we
 #define GEMV_TREE_SCRATCH scratch
 #define GEMV_TREE_WIDTH input_width
 #define GEMV_TREE_ACTIVATION(f) Binding::activation(input, f)
-#define GEMV_TREE_WEIGHT(f) Binding::weight(weights, input_width, out, f)
+    const auto weight_at = [&](std::uint32_t feature) {
+        if constexpr (requires { Binding::weight(weights, input_width, output_width, out, feature); })
+            return Binding::weight(weights, input_width, output_width, out, feature);
+        else
+            return Binding::weight(weights, input_width, out, feature);
+    };
+#define GEMV_TREE_WEIGHT(f) weight_at(f)
 #include "gemv_tree.inc"
 
     if (threadIdx.x == 0) {

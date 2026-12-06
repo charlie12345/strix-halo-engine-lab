@@ -38,6 +38,9 @@ struct RuntimeTensorBinding {
     std::uint64_t bytes = 0;
     std::uint64_t allocation_generation = 0;
     std::uint32_t owner_node = 0;
+    // Optional resident view of the same matrix and extent, valid for the
+    // lifetime of this binding's allocation generation.
+    std::uintptr_t q8_planes4_address = 0;
 };
 
 struct ModelRuntimeBinding {

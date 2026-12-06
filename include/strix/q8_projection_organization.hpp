@@ -15,6 +15,17 @@ inline q8_decode::Layout resolve_decode_layout(std::string_view value) {
     throw std::invalid_argument("Q8 decode layout must be native or planes4");
 }
 
+inline constexpr std::string_view decode_layout_name(q8_decode::Layout layout) noexcept {
+    return layout == q8_decode::Layout::planes4 ? "planes4" : "native";
+}
+
+inline void validate_decode_layout(q8_decode::Layout layout, std::size_t labeled_tensors, bool resident_copy) {
+    if (layout == q8_decode::Layout::planes4 && !labeled_tensors)
+        throw std::invalid_argument("--q8-decode-layout planes4 requires a GGUF with Q8 planes4 tensors");
+    if (labeled_tensors && !resident_copy)
+        throw std::invalid_argument("Q8 planes4 requires --residency copy");
+}
+
 inline constexpr std::string_view gdn_wave8_marker = ".wave8-input-v1";
 inline constexpr std::string_view lm_prefetch_marker = ".prefetch8-load-v1";
 inline constexpr std::string_view lm_wave8_marker = ".prefetch8-wave8-v1";

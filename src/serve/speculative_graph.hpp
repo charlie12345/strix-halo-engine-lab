@@ -50,8 +50,9 @@ public:
     void reserve(bool timing = false) {
         if (event_) return;
 #if defined(__HIPCC__)
-        device::native::check(hipEventCreateWithFlags(&event_, timing ? 0U : hipEventDisableTiming | hipEventReleaseToSystem),
-                              "allocate speculative reply event");
+        const unsigned flags = timing ? 0U : hipEventDisableTiming | hipEventReleaseToSystem;
+        device::native::check(hipEventCreateWithFlags(&event_, flags), "allocate speculative reply event");
+        visibility_ = device::hip_event_visibility(flags);
 #else
         device::native::check(cudaEventCreateWithFlags(&event_, timing ? 0U : cudaEventDisableTiming | cudaEventBlockingSync),
                               "allocate speculative reply event");
@@ -108,7 +109,7 @@ public:
     void wait() const {
         const CohortHostTimingScope::ReplyWait timing;
 #if defined(__HIPCC__)
-        device::native::check(device::hip_wait_event(event_), "receive speculative reply");
+        device::native::check(device::hip_wait_event(event_, visibility_), "receive speculative reply");
 #else
         device::native::check(cudaEventSynchronize(event_), "receive speculative reply");
 #endif
@@ -127,6 +128,7 @@ public:
 private:
 #if defined(__HIPCC__)
     hipEvent_t event_{};
+    device::CompletionVisibility visibility_ = device::CompletionVisibility::native;
 #else
     cudaEvent_t event_{};
 #endif

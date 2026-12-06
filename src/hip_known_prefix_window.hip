@@ -455,8 +455,9 @@ struct HipKnownPrefixWindow::Impl {
         const auto base = reinterpret_cast<std::uintptr_t>(owner.get());
         if (base % 256U) throw std::runtime_error("known prefill routed CSR allocation is not 256-byte aligned");
         status_disjoint(base, prefill_csr_bytes);
-        prefill_routed_workspace = {{execution_identity(), base, prefill_csr_bytes,
-            routed_workspace.memory.allocation_generation ^ (1ULL << 63U)}, std::move(owner)};
+        const auto full = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+            prefill->logical_rows, prefill->logical_rows, prefill_csr_bytes);
+        prefill_routed_workspace = {{execution_identity(), full.base, full.bytes, full.generation}, std::move(owner)};
     }
     // The CSR workspace of a wide cohort union of 9..32 rows enqueued on this owner's stream.
     const q51_known_rows::Workspace& cohort_union(std::uint32_t rows) {
@@ -483,10 +484,10 @@ struct HipKnownPrefixWindow::Impl {
         const auto bytes = q51_known_rows::prefill_scratch_bytes(rows, u32(model.num_experts), u32(model.num_experts_per_token));
         if (lazy_prefill_csr) {
             // Deferred summary copies precede the next block on scope.stream.
-            if (bytes > prefill_routed_workspace.memory.arena_bytes)
-                throw std::logic_error("prefill CSR exceeds its arena");
-            slot = prefill_routed_workspace;
-            slot.memory.arena_bytes = bytes;
+            // The view shares the slab but keeps the identity of an eager slot of these rows.
+            const auto view = prefill_csr_arena.view(routed_workspace.memory.allocation_generation,
+                rows, prefill->logical_rows, bytes);
+            slot = {{execution_identity(), view.base, view.bytes, view.generation}, prefill_routed_workspace.owner};
             return slot;
         }
         void* memory = nullptr;
@@ -495,8 +496,8 @@ struct HipKnownPrefixWindow::Impl {
         const auto base = reinterpret_cast<std::uintptr_t>(memory);
         if (base % 256U) throw std::runtime_error("known prefill segmented routed CSR allocation is not 256-byte aligned");
         status_disjoint(base, bytes);
-        slot = {{execution_identity(), base, bytes,
-            routed_workspace.memory.allocation_generation ^ (1ULL << 63U) ^ (static_cast<std::uint64_t>(rows) << 40U)}, owner};
+        slot = {{execution_identity(), base, bytes, serve::prefill_csr_generation(
+            routed_workspace.memory.allocation_generation, rows, prefill->logical_rows)}, owner};
         return slot;
     }
     std::uint64_t execution_identity() const noexcept {return prefill?prefill->prefill_execution_identity:window.window_execution_identity;}
@@ -1768,6 +1769,8 @@ struct HipKnownPrefixWindow::Impl {
     q51_known_rows::Summary* wide_union_host = nullptr;
     // STRIX_SERVE_CYCLE_PACK: the lead owner's per-cycle completion pack (created on first packed cycle).
     std::unique_ptr<session::CyclePack> cycle_pack;
+    // Default release scope: a polled deferred block still takes the native wait.
+    static constexpr unsigned deferred_event_flags = hipEventDisableTiming;
     std::array<hipEvent_t, 2> deferred_events{};
     int deferred_pending = -1;
     unsigned deferred_next = 0;
@@ -1812,7 +1815,7 @@ struct HipKnownPrefixWindow::Impl {
     void finish_deferred_completion() {
         if (deferred_pending < 0) return;
         const auto slot = static_cast<unsigned>(deferred_pending);
-        hip_check(device::hip_wait_event(deferred_events[slot]), "complete deferred known prefill block");
+        hip_check(device::hip_wait_event(deferred_events[slot], device::hip_event_visibility(deferred_event_flags)), "complete deferred known prefill block");
         deferred_pending = -1; ++deferred_checked;
         guard.require_original();
         pending_union_summary = deferred_slots[slot].summary; completion_status = deferred_slots[slot].status;
@@ -1856,7 +1859,7 @@ struct HipKnownPrefixWindow::Impl {
                 void* p=nullptr;
                 hip_check(hipHostMalloc(&p,2U*sizeof(DeferredCompletion),hipHostMallocDefault),"allocate deferred known prefill slots");
                 deferred_slots=static_cast<DeferredCompletion*>(p);
-                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,hipEventDisableTiming),"create deferred known prefill event");
+                for(auto& e:deferred_events) hip_check(hipEventCreateWithFlags(&e,deferred_event_flags),"create deferred known prefill event");
             }
             // The previous deferred block's checks first (its event precedes this block on the stream).
             finish_deferred_completion();

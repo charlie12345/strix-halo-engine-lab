@@ -1,11 +1,13 @@
 #pragma once
 
 #include "strix/engine_profile.hpp"
+#include "strix/dist/mesh.hpp"
 #include "strix/model_description.hpp"
 #include "strix/serve/json.hpp"
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -23,7 +25,7 @@
 //   order = ["short", "long"]    # regime evaluation order; required when there is more than one regime
 //
 //   [multi_device.forms.replica]    ranks (minimum devices), objective
-//   [multi_device.forms.layers]     ranks, axis, cut, components, window_rows, state, wire
+//   [multi_device.forms.layers]     ranks, axis, cut or cuts, components, window_rows, state, wire
 //   [multi_device.forms.tensor]     ranks, stages, components, expert_partition, expert_shares, wire,
 //                                   rows_per_message, draft_placement, draft_rank
 //   [multi_device.forms.hybrid_ep_tp] same fields as tensor, expert_partition = "expert_ids"
@@ -37,9 +39,10 @@
 // declared are unavailable. The wire `reference` keeps every site's native exact contract (BF16 joins stay BF16, FP32
 // partials stay FP32); narrower wires (fp16, fp8-*) are FAST / TURBO data and never resolve under EXACT. A regime
 // whose `enabled = false` is kept as data (awaiting its receipt) and never selected.
+namespace strix::device { struct Topology; }
 namespace strix::profile::multi_device {
 
-enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp };
+enum class Form { single, replica, layers, tensor, speculation, hybrid_ep_tp, rotated, grouped, rows };
 enum class Phase { request, prefill, decode };
 
 [[nodiscard]] std::string_view form_name(Form) noexcept;
@@ -55,6 +58,7 @@ struct FormSpec {
     std::uint32_t draft_rank = 0;
     std::string draft_placement = "none";
     std::map<std::string, serve::Json, std::less<>> fields;   // every validated key, for the effective config
+    std::vector<std::uint32_t> cuts;       // explicit layer boundaries for N stages
 };
 
 struct Regime {
@@ -68,6 +72,7 @@ struct Regime {
     std::string lever;                    // nonempty: requires a matching measured band for this regime
     bool enabled = true;
     bool measured = false;
+    std::optional<std::uint32_t> ranks;    // receipt world, or the available world for an unmeasured regime
 };
 
 struct LegacySwitch {
@@ -93,6 +98,7 @@ struct BandReceipt {
     std::uint64_t min_prompt_rows = 0, max_prompt_rows = 0;
     std::uint64_t min_decode_tokens = 0, max_decode_tokens = 0;
     double speedup = 0, single_speedup = 0, noise = 0;
+    std::uint32_t ranks = 2;
 };
 [[nodiscard]] BandReceipt load_band_receipt(const std::string& path);
 
@@ -111,7 +117,13 @@ struct Query {
     Execution execution;
     bool rank_executor = false;   // native binding executes both layer and tensor pair forms
     std::optional<Form> placement;              // explicit --placement: wins or refuses, never silently replaced
+    std::shared_ptr<const device::Topology> topology;
+    std::string asset;                        // checkpoint for the N-rank cost model
 };
+
+// Common launch input for CLI and server. An N-node topology supplies the world when --device-count is omitted.
+void configure_topology(Query&, std::string_view path, std::optional<std::uint32_t> devices = {},
+                        std::string_view rank = {}, std::span<const std::string> arguments = {});
 
 struct LegacyOverride {
     std::string env, value, key;
@@ -125,6 +137,8 @@ struct Decision {
     std::string reason;
     std::string ladder_reference;
     std::vector<LegacyOverride> legacy;
+    serve::Json partitions;                    // predictions by phase and concurrency, absent on the legacy route
+    std::vector<std::uint32_t> cuts;
     [[nodiscard]] serve::Json json(const Policy&, const Query&) const;
 };
 
@@ -150,6 +164,7 @@ void admit(const Decision&, Executor);
 
 // One call for every launcher: parse + select + legacy report.
 [[nodiscard]] Decision resolve(const model_description::ModelDescription&, const Query&, const Lookup& env = {});
+[[nodiscard]] Decision resolve(const model_description::ModelDescription&, const Policy&, const Query&, const Lookup& env = {});
 
 // Pair startup agreement. Each rank resolves its placement from its own inputs (receipt, flags), so a stale or missing
 // receipt on one rank would start the two ranks on different forms. Before the first collective of the chosen form the
@@ -170,6 +185,9 @@ static_assert(sizeof(PlacementVote) == 16U);
 [[nodiscard]] constexpr PlacementVote placement_vote(Form form, std::string_view ladder_reference) noexcept {
     return {kPlacementVoteMagic, static_cast<std::uint32_t>(form), placement_reference_hash(ladder_reference)};
 }
+// N-rank vote includes the chosen layout, so equal forms with different stage boundaries cannot agree.
+[[nodiscard]] PlacementVote placement_vote(const Decision&);
+void agree_placement(const PlacementVote&, std::uint32_t rank, std::uint32_t world, const dist::PeerExchange&);
 // exchange(out, in) sends this rank's 16 bytes and receives the peer's (dist::Transport::exchange on the host link).
 // Throws std::runtime_error naming both decisions when the peer's vote differs or is not a vote.
 template<class Exchange>
@@ -180,7 +198,7 @@ void agree_placement(const PlacementVote& mine, Exchange&& exchange) {
         throw std::runtime_error("pair placement agreement: the peer sent no placement vote (different build or route)");
     if (peer.form == mine.form && peer.reference == mine.reference) return;
     const auto name = [](std::uint32_t f) {
-        return f <= static_cast<std::uint32_t>(Form::hybrid_ep_tp) ? std::string(form_name(static_cast<Form>(f)))
+        return f <= static_cast<std::uint32_t>(Form::rows) ? std::string(form_name(static_cast<Form>(f)))
                                                                   : "form#" + std::to_string(f);
     };
     throw std::runtime_error("pair placement agreement: this rank decided " + name(mine.form) + " (reference fnv " +

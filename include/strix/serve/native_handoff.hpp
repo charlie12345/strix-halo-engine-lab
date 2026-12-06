@@ -26,6 +26,9 @@ namespace strix::serve {
     native.port = request.port;
     native.print_effective_config = request.print;
     native.device_count = request.placement.devices;
+    native.topology = request.topology;
+    native.placement_prompt_rows = request.placement.prompt_rows;
+    if (request.placement.devices > 2) native.concurrency = static_cast<std::uint32_t>(request.placement.ready_requests);
     native.prefix_intermediate_limit = request.prefix_intermediate_limit;
     if (request.placement.placement)
         native.placement = std::string(profile::multi_device::form_name(*request.placement.placement));

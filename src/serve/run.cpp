@@ -83,6 +83,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         HttpServerConfig config;
         ServeShell::NativeRequest request;
         bool list = false, inspect = false, family_inspect = false;
+        std::optional<std::uint32_t> device_count;
         const auto value = [&](int& i) {
             if (++i >= argc) throw std::invalid_argument("missing option value");
             return std::string(argv[i]);
@@ -93,7 +94,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             if (arg == "--help" || arg == "-h") {
                 out << "strix-serve --model FAMILY|ID|NAME [--profile exact|fast|quality|turbo] [--loop off|N|auto] [--loop-exit off|on] [--asset PATH]\n"
                     "  --backend hip|cuda --native-profile --print-effective-config [-- ENGINE_ARGS]\n"
-                    "  --device-count N --concurrency N --placement single|replica|layers|tensor|speculation\n"
+                    "  --topology FILE --rank R --device-count N --concurrency N --placement FORM --placement-prompt-rows N\n"
                     "  --prefix-cache-intermediate-limit N\n"
                     "  --registry-root DIR --registry PATH --description PATH\n"
                     "  --list-models --inspect --family-inspect --bind ADDRESS --port N\n"
@@ -141,13 +142,21 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (request.backend != "hip" && request.backend != "cuda")
                     throw std::invalid_argument("--backend requires hip or cuda");
             }
-            else if (arg == "--device-count") {
+            else if (arg == "--topology") {
+                if (!request.topology.empty()) throw std::invalid_argument("duplicate --topology");
+                request.topology = value(i);
+            } else if (arg == "--rank") {
+                if (!request.rank.empty()) throw std::invalid_argument("duplicate --rank");
+                request.rank = value(i);
+                family_args.insert(family_args.end(), {"--rank", request.rank});
+            } else if (arg == "--device-count") {
                 const auto number = value(i);
                 unsigned devices = 0;
                 const auto parsed = std::from_chars(number.data(), number.data() + number.size(), devices);
                 if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || devices < 1 || devices > 64)
                     throw std::invalid_argument("--device-count requires an integer in 1..64");
                 request.placement.devices = devices;
+                device_count = devices;
             } else if (arg == "--concurrency") {  // requests expected in flight (default 1): the model's regimes may pick replicas
                 const auto number = value(i);
                 std::uint64_t ready = 0;
@@ -155,6 +164,14 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
                 if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || ready < 1 || ready > 4096)
                     throw std::invalid_argument("--concurrency requires an integer in 1..4096");
                 request.placement.ready_requests = ready;
+            } else if (arg == "--placement-prompt-rows") {
+                if (request.placement.prompt_rows) throw std::invalid_argument("duplicate --placement-prompt-rows");
+                const auto number = value(i);
+                std::uint32_t rows = 0;
+                const auto parsed = std::from_chars(number.data(), number.data() + number.size(), rows);
+                if (parsed.ec != std::errc{} || parsed.ptr != number.data() + number.size() || rows == 0 || rows == UINT32_MAX)
+                    throw std::invalid_argument("--placement-prompt-rows requires a positive row count below UINT32_MAX");
+                request.placement.prompt_rows = rows;
             } else if (arg == "--placement") {
                 const auto form = value(i);
                 request.placement.placement = profile::multi_device::parse_form(form);
@@ -226,6 +243,12 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             selection.arguments = std::move(local.args);
             if (request.backend.empty()) request.backend = std::move(local.backend);
         }
+        profile::multi_device::configure_topology(request.placement, request.topology, device_count, request.rank, selection.arguments);
+        request.placement.asset = request.asset;
+        const bool n_rank_inspection = request.placement.devices > 2;
+        if (n_rank_inspection && request.placement.asset.empty() && !selection.arguments.empty() &&
+            !std::string_view(selection.arguments.front()).starts_with('-'))
+            request.placement.asset = selection.arguments.front();
         const std::string_view backend = request.backend.empty() ? "hip" : std::string_view(request.backend);
         const bool start_service = !request.print && !family_inspect;
         if (start_service) {
@@ -255,7 +278,7 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
         // --loop / STRIX_LOOP: the decision shared with the strix launcher.
         const auto loop = profile::loop::launch(&selection.description, request.tier, request.loop, request.loop_exit);
         if (!request.print) profile::loop::admit(loop);
-        if (request.print && request.asset.empty() && selection.arguments.empty()) {
+        if (request.print && (n_rank_inspection || (request.asset.empty() && selection.arguments.empty()))) {
             if (request.native_profile) throw std::invalid_argument("--native-profile inspection requires an engine asset");
             auto effective = profile::resolve_model_preset(selection.description, request.tier, backend, request.placement).config;
             if (loop.reported()) effective.set("loop", loop.json());
@@ -280,6 +303,8 @@ int run(int argc, char** argv, const ServiceFactories& factories, std::ostream& 
             return 3;
         }
         if (external_cuda) throw std::invalid_argument("no CUDA launcher in this build");
+        if (!request.topology.empty() && !request.print)
+            selection.arguments.insert(selection.arguments.end(), {"--topology", request.topology});
         std::optional<profile::PresetScope> scope;
         if (placement_requested && !preset_requested)
             profile::multi_device::admit(placement_for(backend), profile::multi_device::Executor::engine);

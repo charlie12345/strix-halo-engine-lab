@@ -35,6 +35,7 @@ inline bool agree_glm_pair(dist::Transport& transport, const engine::Options& op
         std::string route = eff.identity.value + '|' + eff.prefill + '|' + eff.mtp.value + '|' + eff.mtp_spec.value +
             '|' + eff.spec.value + '|' + eff.decode_xch.value + '|' + eff.xch + '|' + eff.head.mtp_digest;
         for (const auto& item : env_items()) route += '|' + eff.env.at(item.env).value;
+        if (eff.prefill_hc_wmma) { route += '|'; route += kHcWmmaIdentity; }
         hello.route = strix::glm::record_route_levers(serving ? "http" : "cli", opt.rank, eff.prefill_requested.value,
                                                      eff.prefill, eff.identity.value, opt.max_rows);
         std::uint64_t config = 14695981039346656037ULL;

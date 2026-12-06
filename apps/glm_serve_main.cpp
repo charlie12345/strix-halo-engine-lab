@@ -1521,6 +1521,9 @@ int main(int argc, char** argv) {
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
         }
         opt.host_budget = prefix_cache_bytes;  // the prefix snapshots are this process's RSS: not a watchdog breach
+        opt.prefill_hc_wmma = eff.prefill_hc_wmma;
+        if (opt.prefill_hc_wmma)
+            std::printf("rank %u configured prefill mHC projection %s\n", opt.rank, rd::kHcWmmaIdentity.data());
         opt.prefill_iu4 = rd::prefill_iu4(eff, rd::process_env());
         if (opt.prefill_iu4 && prefill_mode != "gemv")
             throw std::invalid_argument("STRIX_GLM_PF_IU4=1 requires --prefill gemv with STRIX_GLM_PF_WMMA=1");

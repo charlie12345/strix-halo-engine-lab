@@ -1,6 +1,7 @@
 // Row-band W8A8 tensor-core body (cuda/core/lowprec/row_weight_mma.cuh) on sm_120: the per-row activation quantiser
 // feeding it is checked byte for byte against the host rule, the band output against an FP64 host reference of the
-// same quantised operands (|y - ref| <= 2^-7 |ref| + 2^-16 sum |terms|), and every band height, PDL setting and
+// same quantised operands (INT8: FP32 epilogue rounding only; e4m3: 2^-7 (|ref| + sum |terms|), the tensor-core
+// chain adds below FP32 width), and every band height, PDL setting and
 // epilogue bitwise against the 32 x 32 staged W8A8 tile. Skips (77) without an sm_120 device.
 #include "core/row_weight_activations.hpp"
 #include "cuda/core/lowprec/row_weight.cuh"
@@ -129,6 +130,7 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
         return out;
     };
 
+    double worst = 0.0;
     // units 0: the widest band of the row count; 1 << 30: always the 32-row band; 188: a full RTX PRO 6000 grid.
     for (const unsigned rows : {17U, 33U, 64U, 65U, 129U, 300U, 512U}) {
         const auto args = args_for(rows);
@@ -162,14 +164,24 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                             }
                             const double scale = double{scales[r]} * double{pack.scales[c]};
                             const double ref = dot * scale;
-                            const double tolerance = std::ldexp(std::fabs(ref), -7) + std::ldexp(magnitude * scale, -16);
-                            require(std::fabs(double{actual[cell]} - ref) <= tolerance,
-                                    where + ": host reference of the quantised operands");
+                            // INT8 sums exactly in INT32, so only the FP32 scale epilogue rounds. The e4m3 m16n8k32
+                            // chain does not round like an FP32 sum: its products are aligned and added at the tensor
+                            // core's internal width, below FP32. That bound catches a wrong fragment layout or operand
+                            // type (error ~ sum |terms| / sqrt(K) or worse), and the bitwise check against the staged
+                            // tile above pins the bits. The worst ratio is printed as the receipt.
+                            const double error = std::fabs(double{actual[cell]} - ref);
+                            const double sum = magnitude * scale;
+                            if (sum > 0.0) worst = std::fmax(worst, error / sum);
+                            const double tolerance = int8 ? std::ldexp(std::fabs(ref), -20) + std::ldexp(sum, -24)
+                                                          : std::ldexp(std::fabs(ref), -7) + std::ldexp(sum, -7);
+                            require(error <= tolerance, where + ": host reference of the quantised operands (error " +
+                                    std::to_string(error) + ", sum |terms| " + std::to_string(sum) + ")");
                         }
                 }
             }
         }
     }
+    std::cout << name << ": worst |y - ref| / sum |terms| = " << worst << '\n';
     gpu::RowWeightBandLaunch band;
     check(gpu::prepare_row_weight_band(weights, k, 0U, false, band));
     auto misaligned = args_for(33U);

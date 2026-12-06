@@ -213,6 +213,21 @@ function(strix_session_link_services)
             target_compile_definitions(session_registry_tests PRIVATE STRIX_EXPECT_GEMMA4_SERVICE=1)
         endif()
     endif()
+    # Native-loop families: the app main is a library entry (strix::serve::native_entry_factory); strix-serve and the
+    # family binary run the same serve lifecycle.
+    foreach(_row "strix_ds41_serve_entry;deepseek41;strix::deepseek41;DS41" "strix_glm5_serve_entry;glm5;strix::glm::serve;GLM5")
+        list(GET _row 0 _lib)
+        list(GET _row 1 _key)
+        list(GET _row 2 _ns)
+        list(GET _row 3 _tag)
+        if(TARGET ${_lib} AND TARGET strix_session_shell)
+            strix_serve_register_engine(${_key} ${_ns})
+            target_link_libraries(strix_session_shell PRIVATE ${_lib})
+            if(TARGET session_registry_tests)
+                target_compile_definitions(session_registry_tests PRIVATE STRIX_EXPECT_${_tag}_SERVICE=1)
+            endif()
+        endif()
+    endforeach()
     # Explicit native operator target only: no accelerator language is enabled
     # here, no GPU test enters CTest, and ordinary/legacy construction stays OFF.
     if(BUILD_TESTING AND TARGET strix_minimax_engine AND TARGET strix_minimax_session_service)
@@ -227,7 +242,8 @@ function(strix_session_link_services)
     # consumer; these targets were declared before the HIP target list.
     if(STRIX_ENABLE_HIP_RUNTIME AND DEFINED STRIX_HIP_ARCHS
        AND (TARGET strix_gemma4_session_service OR TARGET strix_minimax_session_service
-            OR TARGET strix-hip-decode-token OR TARGET strix_hy4_hip))
+            OR TARGET strix-hip-decode-token OR TARGET strix_hy4_hip
+            OR TARGET strix_ds41_serve_entry OR TARGET strix_glm5_serve_entry))
         foreach(_t strix_session_shell strix-serve strix-skeleton-serve skeleton_engine_tests
                 session_runtime_tests session_http_replay_tests session_registry_tests session_turn_cache_tests
                 minimax_service_tests minimax_service_compat minimax-native-paired-state

@@ -1,4 +1,6 @@
 #include "strix/serve/run.hpp"
+#include "strix/serve/native_control_owner.hpp"
+#include "strix/serve/native_loop_service.hpp"
 #include "session_replay/legacy_reference.hpp"
 
 #include <filesystem>
@@ -47,6 +49,53 @@ int main(int argc, char** argv) {
         CHECK(argc == 2);
         const std::string root = argv[1];
         sv::ServiceFactories production;sv::install_service_factories(production);
+        {
+            // Native-loop family through the shell: the family entry receives its program name and family arguments,
+            // builds its request owner on the shared native control owner and serves exactly once through the scope.
+            struct Seen { std::vector<std::string> argv; unsigned served = 0, shutdown = 0, stopped = 0, entries = 0; } seen;
+            int mode = 0;  // 0 serve once, 1 return without serving (follower / check-only), 2 serve twice
+            sv::ServiceFactories natives;
+            natives.install("deepseek41", sv::native_entry_factory("strix-family-serve",
+                [&](int argc, char** argv, const sv::ServiceFactory::ServeScoped* scoped) {
+                    ++seen.entries;
+                    seen.argv.assign(argv, argv + argc);
+                    CHECK(argv[argc] == nullptr);
+                    if (mode == 1) return 0;
+                    CHECK(scoped != nullptr);
+                    sv::GenerationQueue queue;
+                    sv::SessionHooks hooks;
+                    hooks.control_turn = [](sv::SessionRuntime&) {};
+                    hooks.native_drained = [] { return true; };
+                    sv::NativeControlOwner owner(queue, 4096, 2, {"FAMILY", true, true}, std::move(hooks));
+                    CHECK(owner.engine().caps().owner_control && owner.engine().caps().max_batch == 2);
+                    CHECK(owner.engine().caps().embed_rows && owner.engine().caps().temperature);
+                    sv::NativeLoopService::Bindings b;
+                    b.handle = [](const sv::HttpRequest&, sv::HttpResponseWriter& w) { w.send(200, "text/plain", "native", {}); };
+                    b.configure = [](sv::HttpServerConfig& c) { c.max_connections = 7; };
+                    b.shutdown = [&] { ++seen.shutdown; };
+                    b.stopped = [&] { ++seen.stopped; };
+                    sv::NativeLoopService service(owner.runtime(), std::move(b));
+                    sv::serve_native_loop({}, service, scoped);
+                    if (mode == 2) sv::serve_native_loop({}, service, scoped);
+                    return 0;
+                }, {}, strix::SampledAcceptance::coupled));
+            sv::ServeShell shell;
+            shell.serve = [&](const sv::HttpServerConfig& c, sv::HttpHandler, sv::SessionRuntime&) {
+                CHECK(c.max_connections == 7);
+                ++seen.served;
+            };
+            const std::vector<std::string> args{"serve","--registry-root",root,"--model","deepseek41","--","--rank","0"};
+            const auto served = invoke(args, natives, shell);
+            CHECK(served.code == 0);
+            CHECK(seen.entries == 1 && seen.served == 1 && seen.shutdown == 1 && seen.stopped == 1);
+            CHECK(seen.argv == std::vector<std::string>({"strix-family-serve", "--rank", "0"}));
+            mode = 1; seen = {};
+            CHECK(invoke(args, natives, shell).code == 0);
+            CHECK(seen.entries == 1 && seen.served == 0);
+            mode = 2; seen = {};
+            CHECK(invoke(args, natives, shell).code != 0);
+            CHECK(seen.served == 1);
+        }
         {
             namespace profile = strix::profile;
             std::string expected_native_tier = "turbo";
@@ -146,6 +195,19 @@ int main(int argc, char** argv) {
 #else
         CHECK(!production.find("minimax"));
         CHECK(invoke({"serve","--registry-root",root,"--model","minimax"},production).code==3);
+#endif
+        // Native-loop families (DS41 pair, GLM pair): the family binary's entry is the shell's engine row.
+#ifdef STRIX_EXPECT_DS41_SERVICE
+        CHECK(production.find("deepseek41"));
+        CHECK(invoke({"serve","--registry-root",root,"--model","deepseek41","--inspect"},production).out.find("built")!=std::string::npos);
+#else
+        CHECK(!production.find("deepseek41"));
+#endif
+#ifdef STRIX_EXPECT_GLM5_SERVICE
+        CHECK(production.find("glm5"));
+        CHECK(invoke({"serve","--registry-root",root,"--model","glm5","--inspect"},production).out.find("built")!=std::string::npos);
+#else
+        CHECK(!production.find("glm5"));
 #endif
         {
             Counts follower_counts;bool fail=false;

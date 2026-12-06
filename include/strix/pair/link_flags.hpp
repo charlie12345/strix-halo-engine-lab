@@ -1,5 +1,5 @@
 #pragma once
-// Pair-route command line shared by every engine's two-node route (Qwen, Gemma 4): --rank 0|1, --peer HOST and
+// Rank-route command line: --rank R, --peer HOST and
 // --transport usb4auto|usb4gpu|tcp are removed from argv and exported as <PREFIX>_RANK, <PREFIX>_PEER and
 // <PREFIX>_TRANSPORT, so an engine's option parser never sees them and a re-exec'd child inherits them.
 // Node topology (strix-topology-v1, device/topology.hpp): --topology FILE and --node ID (or STRIX_TOPOLOGY /
@@ -8,7 +8,10 @@
 // is the one that ran before: same exports, same error strings.
 #include "strix/device/link_class.hpp"
 #include "strix/device/process_topology.hpp"
+#include <algorithm>
+#include <charconv>
 #include <cstdlib>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -23,10 +26,24 @@ inline void set_env(const std::string& key, const char* value) {
 #endif
 }
 
-// Raw pair flags ("" = not given on the command line).
+struct PeerFlags {
+    std::uint32_t rank;
+    std::string peer, transport;
+};
+
+// Raw flags ("" = not given on the command line), plus the resolved neighbors in rank order.
 struct PairFlags {
     std::string rank, peer, transport;
+    std::vector<PeerFlags> neighbors{};
 };
+
+[[nodiscard]] inline std::optional<int> parse_rank(std::string_view word) {
+    if (word.empty() || (word.size() > 1 && word.front() == '0')) return {};
+    int rank = -1;
+    const auto parsed = std::from_chars(word.data(), word.data() + word.size(), rank);
+    if (parsed.ec != std::errc{} || parsed.ptr != word.data() + word.size() || word.front() == '-') return {};
+    return rank;
+}
 
 // The transport a declared link class implies for the pair route: "" keeps the family default (usb4 classes: the
 // family's usb4auto / usb4gpu choice; unknown class: as legacy), "tcp" for Ethernet classes. A class with no pair
@@ -38,22 +55,31 @@ struct PairFlags {
                                 ", which has no pair transport between nodes: pass --transport");
 }
 
-// Fills what the flags leave open from a resolved topology. The pair route is a two-party pipe: a topology of N != 2
-// ranks is refused here (the N-stage pipeline is QUEUE-topology item 4). Given flags always win (operator override);
-// a given --rank was already checked against the declaration by resolve_topology.
+// Fills what the flags leave open from a resolved topology. A transport override applies to every link.
+// A host override is unambiguous only for a rank with one neighbor. Parallel links use the first declaration,
+// as in the two-rank route.
 [[nodiscard]] inline PairFlags resolve_pair_flags(PairFlags given, const device::Topology& topology) {
-    if (topology.size() != 2)
-        throw std::invalid_argument("pair prefill: the pair route has two ranks; topology " + topology.source + " declares " +
+    if (topology.size() < 2)
+        throw std::invalid_argument("pair prefill: the route needs at least two ranks; topology " + topology.source + " declares " +
                                     std::to_string(topology.size()));
     const auto local = topology.local_rank;
     if (given.rank.empty()) given.rank = std::to_string(local);
-    // The peer is the node joined to this one by a declared link (N-form: the one link of a two-rank topology).
+    given.neighbors.clear();
+    std::vector<bool> seen(topology.size());
     for (const auto& link : topology.links) {
         if (link.a != local && link.b != local) continue;
         const auto& peer = topology.nodes.at(link.a == local ? link.b : link.a);
-        if (given.peer.empty()) given.peer = peer.host;
-        if (given.transport.empty()) given.transport = pair_transport_for_class(link.link_class, link.name);
-        break;
+        if (seen[peer.rank]) continue;
+        seen[peer.rank] = true;
+        given.neighbors.push_back({peer.rank, given.peer.empty() ? peer.host : given.peer,
+            given.transport.empty() ? pair_transport_for_class(link.link_class, link.name) : given.transport});
+    }
+    std::ranges::sort(given.neighbors, {}, &PeerFlags::rank);
+    if (given.neighbors.size() > 1 && !given.peer.empty())
+        throw std::invalid_argument("pair prefill: --peer requires one neighbor; declare each host in --topology");
+    if (topology.size() == 2 && !given.neighbors.empty()) {
+        given.peer = given.neighbors.front().peer;
+        given.transport = given.neighbors.front().transport;
     }
     return given;
 }
@@ -73,8 +99,8 @@ inline std::vector<char*> strip_flags(int& argc, char**& argv, std::string_view 
             if (++index == argc) throw std::invalid_argument("pair prefill pair flag requires a value");
             const char* value = argv[index];
             if (argument == "--rank") {
-                if (rank_seen || (std::string_view(value) != "0" && std::string_view(value) != "1"))
-                    throw std::invalid_argument("pair prefill requires one --rank 0|1");
+                if (rank_seen || !parse_rank(value))
+                    throw std::invalid_argument("pair prefill requires one --rank (0|1 without --topology)");
                 rank_seen = true;
                 given.rank = value;
             } else if (argument == "--peer") given.peer = value, peer_seen = true;
@@ -84,14 +110,33 @@ inline std::vector<char*> strip_flags(int& argc, char**& argv, std::string_view 
         } else kept.push_back(argv[index]);
     }
     device::keep_topology_command_line(topology_cli);
-    if (device::topology_declared() || !device::kept_topology_command_line().node.empty()) {
-        const auto& topology = device::process_topology(rank_seen ? std::stoi(given.rank) : -1, given.transport);
+    const bool declared = device::topology_declared();
+    if (!declared && rank_seen && *parse_rank(given.rank) > 1)
+        throw std::invalid_argument("pair prefill requires one --rank 0|1");
+    bool multi = false;
+    if (declared || !device::kept_topology_command_line().node.empty()) {
+        const auto& topology = device::process_topology(rank_seen ? *parse_rank(given.rank) : -1, given.transport);
         given = resolve_pair_flags(std::move(given), topology);
         rank_seen = true;
+        multi = topology.size() > 2;
+        if (multi) {
+            std::string ranks;
+            for (const auto& neighbor : given.neighbors) {
+                const auto rank = std::to_string(neighbor.rank);
+                if (!ranks.empty()) ranks += ',';
+                ranks += rank;
+                set_env(base + "_PEER_" + rank, neighbor.peer.c_str());
+                set_env(base + "_TRANSPORT_" + rank, neighbor.transport.c_str());
+            }
+            set_env(base + "_PEERS", ranks.c_str());
+            set_env(base + "_WORLD", std::to_string(topology.size()).c_str());
+        }
     }
     if (!given.rank.empty()) set_env(base + "_RANK", given.rank.c_str());
-    if (peer_seen || !given.peer.empty()) set_env(base + "_PEER", given.peer.c_str());
-    if (transport_seen || !given.transport.empty()) set_env(base + "_TRANSPORT", given.transport.c_str());
+    if (!multi) {
+        if (peer_seen || !given.peer.empty()) set_env(base + "_PEER", given.peer.c_str());
+        if (transport_seen || !given.transport.empty()) set_env(base + "_TRANSPORT", given.transport.c_str());
+    }
     if (!rank_seen && require_rank) {
         const char* inherited = std::getenv((base + "_RANK").c_str());
         if (!inherited || (std::string_view(inherited) != "0" && std::string_view(inherited) != "1"))
@@ -104,8 +149,12 @@ inline std::vector<char*> strip_flags(int& argc, char**& argv, std::string_view 
 }
 inline unsigned env_rank(std::string_view prefix) {
     const char* value = std::getenv((std::string(prefix) + "_RANK").c_str());
-    if (!value || (std::string_view(value) != "0" && std::string_view(value) != "1"))
-        throw std::invalid_argument("pair prefill requires --rank 0|1");
-    return value[0] == '0' ? 0U : 1U;
+    const auto rank = value ? parse_rank(value) : std::nullopt;
+    const auto* topology = device::resolved_process_topology();
+    const auto world = topology && topology->size() > 2 ? topology->size() : 2U;
+    if (!rank || static_cast<unsigned>(*rank) >= world)
+        throw std::invalid_argument(world == 2 ? "pair prefill requires --rank 0|1" :
+                                              "pair prefill: --rank outside the declared topology");
+    return static_cast<unsigned>(*rank);
 }
 } // namespace strix::pair

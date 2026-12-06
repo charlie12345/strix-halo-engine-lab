@@ -14,6 +14,7 @@
 // Lossy relative to EXACT (BF16 Q and P, different summation order): TURBO only, switch STRIX_HIP_TURBO_PREFILL_ATTN
 // (default off). admit_tier refuses the switch outside --profile turbo.
 
+#include "attn_core/kv_head_group.hpp"
 #include "strix/env_flags.hpp"
 
 #include <atomic>
@@ -37,29 +38,61 @@ inline std::atomic<bool>& admitted_flag() {
     static std::atomic<bool> flag{false};
     return flag;
 }
+inline std::atomic<bool>& kv_group_flag() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
 
-// Called by the profile resolver once the tier is known (CLI, server and gate share it).
+// Called by the profile resolver once the tier is known (CLI, server and gate share it). The KV-group switch is a
+// placement of the TURBO kernel (bit-identical to per-head dispatch), so it is admitted only together with it: an
+// inert KV-group request is refused instead of silently ignored.
 inline bool admit_tier(bool turbo_profile) {
     const bool on = requested();
+    const bool grouped = envcfg::flag(kKvGroupSwitch, false, EnvFlagMatch::exact);
     if (on && !turbo_profile) throw std::invalid_argument(std::string(kSwitch) + "=1 requires --profile turbo");
+    if (grouped && !on)
+        throw std::invalid_argument(std::string(kKvGroupSwitch) + "=1 requires " + kSwitch + "=1 and --profile turbo");
     admitted_flag().store(on, std::memory_order_relaxed);
+    kv_group_flag().store(grouped, std::memory_order_relaxed);
     return on;
 }
 
 inline bool enabled() { return admitted_flag().load(std::memory_order_relaxed); }
+inline bool kv_group_requested() { return kv_group_flag().load(std::memory_order_relaxed); }
+
+// The geometry the launch binds: query heads per KV head and head dim come from the adapter's prefill policy.
+struct KvGroupPlacement {
+    unsigned per_kv = 1U;
+    unsigned dim = 0U;
+    bool requested = false;
+    bool gfx1151 = false;
+    bool instantiated = false;  // a grouped kernel exists for this (dim, per_kv)
+    // The query heads one block runs: per_kv when the grouped kernel applies, else 1 (per-head dispatch).
+    [[nodiscard]] constexpr unsigned group() const {
+        return instantiated ? relative_prefill_kv_group(requested, gfx1151, dim, per_kv) : 1U;
+    }
+};
+
+// The receipt line of one placement (no trailing newline). Off keeps the incumbent text; on names the effective
+// group derived from the geometry, or the per-head decline with the geometry that caused it.
+inline std::string receipt_line(const KvGroupPlacement& p) {
+    const std::string base = "attention route: turbo prefill (" + std::string(kSwitch) +
+                             "=1, 64-row BF16 tiles, bias image)";
+    if (!p.requested) return base;
+    const std::string geometry = std::to_string(p.per_kv) + " query heads per KV head, head dim " +
+                                 std::to_string(p.dim);
+    const unsigned g = p.group();
+    if (g > 1U)
+        return "attention route: turbo prefill, KV group " + std::to_string(g) + " (" + geometry + ", " +
+               kKvGroupSwitch + "=1)";
+    return base + ", KV group 1: " + kKvGroupSwitch + "=1 declined (" + geometry +
+           (p.gfx1151 ? ", gfx1151" : ", not gfx1151") + "; per-head dispatch)";
+}
 
 // One receipt line the first time the path binds a prefill launch (CLI, server and tests share it).
-inline void receipt_once(unsigned group) {
-    static std::atomic<bool> grouped_printed{false};
-    if (group > 1U) {
-        if (!grouped_printed.exchange(true, std::memory_order_relaxed))
-            std::fputs("attention route: turbo prefill, KV group 3 (STRIX_HIP_TURBO_PREFILL_KV_GROUP=1)\n", stderr);
-        return;
-    }
+inline void receipt_once(const KvGroupPlacement& p) {
     static std::atomic<bool> printed{false};
-    if (!printed.exchange(true, std::memory_order_relaxed))
-        std::fputs("attention route: turbo prefill (STRIX_HIP_TURBO_PREFILL_ATTN=1, 64-row BF16 tiles, bias image)\n",
-                   stderr);
+    if (!printed.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "%s\n", receipt_line(p).c_str());
 }
 
 // First key block of the masked near loop for the tile whose first query position is `first_pos`. Full attention
@@ -84,7 +117,6 @@ constexpr unsigned end_block(unsigned key_end) { return (key_end + kBlockN - 1U)
 #include "strix/hip/legacy_intrinsics.hpp"
 #include "strix/hip/legacy_launch.hpp"
 #include "attn_core/cache_rows.hpp"
-#include "attn_core/kv_head_group.hpp"
 #include "attn_core/paged_prepared_kv.hpp"
 #include "attn_core/prepared_bf16_attention.hpp"
 #include "attn_core/prepared_gqa_attention.hpp"
@@ -332,15 +364,12 @@ hipError_t append_turbo_prefill(unsigned kv_heads, unsigned window, unsigned rel
     }
     const Args args{rows.queries, rows.output, relative_extent ? rows.relative_logits : nullptr, rows.sinks,
                     failure, rows.count, heads, relative_extent, rows.first_position, window, Policy::kScaleLog2};
-    unsigned placement = 1U;
-    if constexpr (dim == 128U && group == 3U) {
-        static const bool requested = envcfg::flag(kKvGroupSwitch, false, EnvFlagMatch::exact);
-        if (requested) {
-            const auto target = hip::arch::target_from_name(hip::arch::detail::current_device_caps().arch);
-            placement = relative_prefill_kv_group(requested, target == hip::arch::Target::Gfx1151, dim, group);
-        }
-    }
-    receipt_once(placement);
+    KvGroupPlacement geometry{group, dim, kv_group_requested(), false, dim == 128U && group == 3U};
+    if (geometry.requested)
+        geometry.gfx1151 = hip::arch::target_from_name(hip::arch::detail::current_device_caps().arch) ==
+                           hip::arch::Target::Gfx1151;
+    const unsigned placement = geometry.group();
+    receipt_once(geometry);
     const dim3 grid{heads / placement, (rows.count + kBlockQ - 1U) / kBlockQ, 1U};
     const auto launch = [&]<class Kv>(const Kv& kv) {
         if constexpr (dim == 128U && group == 3U) {

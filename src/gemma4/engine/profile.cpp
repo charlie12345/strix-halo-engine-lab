@@ -67,6 +67,8 @@ constexpr Lever low_bit_prefill{
     .identity = {{{"off", "v1"}, {"0", "v1"}, {"q8_a8", prefill::low_bit_identity(prefill::LowBit::q8_a8)},
                   {"iu4a4", prefill::low_bit_identity(prefill::LowBit::iu4a4)}}}};
 
+// App::engine is the resolution of both the one-prompt CLI and strix-gemma4-serve (prepare_serve -> parse_options),
+// so the HTTP entry admits and refuses this arm exactly as the CLI does (shared_api_tests packed_ple_serve_parity).
 constexpr Lever packed_ple_prefill{
     .name = packed_ple_lever, .env = packed_ple_switch, .builtin = "0",
     .kind = Kind::bit_changing, .apps = engine, .off = "0",

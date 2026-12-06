@@ -379,6 +379,49 @@ void serve_options() {
     }
     bool too_many=false;try{(void)prepare({"m","--slots","9"});}catch(const std::invalid_argument&){too_many=true;}CHECK(too_many);
 }
+// Packed PLE prefill (STRIX_G4_PREFILL_PACKED_PLE) has no server-only form: strix-gemma4-serve resolves it through
+// prepare_serve -> parse_options with App::engine, the resolution the one-prompt CLI uses, and its Runtime builds the
+// same DeviceBackend/DevicePrefill arm for prefill_rows and prefill_rows_batch. parse_options exports the profile's
+// switches into this process (profile::apply), so each resolution scrubs them before the next one.
+void packed_ple_serve_parity() {
+    namespace pr=strix::gemma4::profile;
+    const auto scrub=[](const pr::Resolution& r) {
+        for(const auto& entry:r.entries)
+            if((entry.status==pr::Status::set || entry.status==pr::Status::unqualified) && !entry.lever->env.empty() &&
+               !entry.lever->asset && entry.lever->off.empty())  // exactly what profile::apply exported
+                environment(std::string(entry.lever->env).c_str(),"");
+    };
+    const auto cli=[&](const char* tier) {
+        std::vector<std::string> words{"strix-gemma4-decode","m","--profile",tier};
+        std::vector<char*> argv;for(auto& w:words)argv.push_back(w.data());
+        auto o=e::parse_options(int(argv.size()),argv.data());scrub(o.profile);return o;
+    };
+    const auto serve=[&](const char* tier) {
+        std::vector<std::string> words{"strix-serve","m","--profile",tier,"--help"};
+        std::vector<char*> argv;for(auto& w:words)argv.push_back(w.data());
+        auto prepared=e::prepare_serve(int(argv.size()),argv.data());scrub(prepared.options.profile);return prepared;
+    };
+    const auto refuses=[](auto&& f) {
+        try{(void)f();}catch(const std::invalid_argument& error){
+            return std::string(error.what()).find(pr::packed_ple_switch)!=std::string::npos;
+        }
+        return false;
+    };
+    environment(pr::packed_ple_switch,"1");
+    CHECK(refuses([&]{return cli("exact");}) && refuses([&]{return serve("exact");}));
+    for(const char* value:{"","0","1"}) {
+        environment(pr::packed_ple_switch,value);
+        for(const char* tier:{"fast","turbo"}) {
+            const auto c=cli(tier);const auto h=serve(tier);
+            const auto* x=c.profile.find(pr::packed_ple_lever);const auto* y=h.options.profile.find(pr::packed_ple_lever);
+            CHECK(bool(x)==bool(y) && (!x || (x->value==y->value && x->status==y->status)));
+            CHECK(c.profile.active(pr::packed_ple_lever)==(std::string_view(value)=="1"));
+            CHECK(h.options.profile.active(pr::packed_ple_lever)==(std::string_view(value)=="1"));
+            CHECK(c.backend==h.options.backend);
+        }
+    }
+    environment(pr::packed_ple_switch,"");
+}
 int main(int argc,char** argv) {
     try {
         CHECK(argc==2);environment("STRIX_G4_SERVE_SLOTS","1");environment("STRIX_G4_SERVE_BATCH","1");environment("STRIX_G4_SERVE_PREFIX","0");
@@ -390,6 +433,7 @@ int main(int argc,char** argv) {
         two_turns(m,rope,tok);refusals(m,rope,tok);mismatches(m,rope,tok);retention(m,rope,tok);
         failures(m,rope,tok);stops_and_capacity(m,rope,tok);disconnects(m,rope,tok);
         thinking(m,rope,tokenizer(std::filesystem::absolute(argv[1]),true));
+        packed_ple_serve_parity();
         std::cout<<"shared ApiService real Gemma4 adopter PASS\n";return 0;
     }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

@@ -2,6 +2,9 @@
 // threaded two-stage pair over one-message channels that must return the serial loop's ids without deadlock.
 #include "strix/pair/lane_overlap.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -115,6 +118,174 @@ std::vector<std::vector<std::uint64_t>> run_pair(std::size_t lanes, std::size_t 
     if (!error.empty()) throw std::runtime_error(error);
     return ids;
 }
+
+// ---- cross-step cohort rotation ----
+template <class T>
+class Queue {
+public:
+    explicit Queue(std::size_t capacity) : capacity_(capacity) {}
+    void send(T m) {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return queue_.size() < capacity_; });
+        queue_.push_back(std::move(m));
+        cv_.notify_all();
+    }
+    T receive() {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [&] { return !queue_.empty(); });
+        T m = std::move(queue_.front());
+        queue_.pop_front();
+        cv_.notify_all();
+        return m;
+    }
+private:
+    std::size_t capacity_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<T> queue_;
+};
+
+struct CohortMessage {
+    char op;  // 'v' batched pass (seam rows), 'c' commit, 'r' reply (one per cohort), 'x' end
+    std::uint32_t cohort;
+    std::vector<std::uint32_t> lanes;
+    std::vector<std::uint64_t> values;
+};
+
+// Per-lane serial reference: the same lane functions as rotate_pair, one lane at a time.
+std::vector<std::uint64_t> serial_lane(std::size_t steps) {
+    std::uint64_t lead = 11U, history = 7U, token = 1U;
+    std::vector<std::uint64_t> ids;
+    for (std::size_t s = 0; s < steps; ++s) {
+        lead = mix(lead, token);
+        history = mix(history, lead);
+        token = history % 1000U;
+        ids.push_back(token);
+    }
+    return ids;
+}
+
+// Lead runs rotate_decode_cohorts; the follower serves one batched pass per cohort message in arrival order and
+// refuses a pass on a lane whose previous row is not committed (one step in flight per request). Cohort c runs
+// rounds[c] rounds. Channels of capacity 1: a blocked lead send waits only for the follower's one reply message.
+std::vector<std::vector<std::uint64_t>> rotate_pair(const strix::pair::DecodeCohorts& cohorts,
+                                                    std::array<std::size_t, 2> rounds, std::size_t lanes,
+                                                    strix::pair::RotationStats* stats) {
+    Queue<CohortMessage> down(1), up(1);
+    std::string follower_error;
+    std::thread follower([&] {
+        try {
+            std::vector<std::uint64_t> history(lanes, 7U), last(lanes, 0U);
+            std::vector<bool> staged(lanes, false);
+            for (;;) {
+                auto m = down.receive();
+                if (m.op == 'x') return;
+                if (m.op == 'v') {
+                    CohortMessage reply{'r', m.cohort, m.lanes, {}};
+                    for (std::size_t i = 0; i < m.lanes.size(); ++i) {
+                        const auto lane = m.lanes[i];
+                        if (staged.at(lane)) throw std::runtime_error("pass on a lane with an uncommitted row");
+                        staged[lane] = true;
+                        last[lane] = mix(history[lane], m.values[i]);
+                        reply.values.push_back(last[lane] % 1000U);
+                    }
+                    up.send(std::move(reply));
+                } else {
+                    for (const auto lane : m.lanes) {
+                        if (!staged.at(lane)) throw std::runtime_error("commit without a staged row");
+                        staged[lane] = false;
+                        history[lane] = last[lane];
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            follower_error = e.what();
+        }
+    });
+    std::vector<std::uint64_t> lead(lanes, 11U), token(lanes, 1U);
+    std::vector<std::vector<std::uint64_t>> ids(lanes);
+    std::array<std::size_t, 2> issued{};
+    std::string error;
+    try {
+        *stats = strix::pair::rotate_decode_cohorts(
+            [&](std::size_t c) {
+                if (issued[c] == rounds[c] || cohorts[c].empty()) return false;
+                ++issued[c];
+                CohortMessage m{'v', static_cast<std::uint32_t>(c), cohorts[c], {}};
+                for (const auto lane : cohorts[c]) {
+                    lead[lane] = mix(lead[lane], token[lane]);
+                    m.values.push_back(lead[lane]);
+                }
+                down.send(std::move(m));
+                return true;
+            },
+            [&](std::size_t c) {
+                const auto r = up.receive();
+                if (r.cohort != c || r.lanes != cohorts[c]) throw std::runtime_error("reply out of issue order");
+                for (std::size_t i = 0; i < r.lanes.size(); ++i) {
+                    token[r.lanes[i]] = r.values[i];
+                    ids[r.lanes[i]].push_back(r.values[i]);
+                }
+                down.send({'c', static_cast<std::uint32_t>(c), cohorts[c], {}});
+            });
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    down.send({'x', 0U, {}, {}});
+    follower.join();
+    if (!error.empty()) throw std::runtime_error(error);
+    if (!follower_error.empty()) throw std::runtime_error(follower_error);
+    return ids;
+}
+
+// Event simulation: the lead host occupies stage 0 for p.first per issue; the last stage serves passes in arrival
+// order for p.last each; finish(c) blocks the host until cohort c's reply. Returns the host time after each finish.
+struct Sim {
+    double host = 0.0, last_stage = 0.0;
+    std::vector<double> done;  // per in-flight entry, FIFO
+};
+
+bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); }
+
+double simulated_rotation_period(const strix::pair::detail::PassTimes& a, const strix::pair::detail::PassTimes& b) {
+    const std::array<strix::pair::detail::PassTimes, 2> p{a, b};
+    Sim sim;
+    std::array<std::size_t, 2> issued{};
+    std::vector<double> finishes;
+    constexpr std::size_t rounds = 400;
+    (void)strix::pair::rotate_decode_cohorts(
+        [&](std::size_t c) {
+            if (issued[c] == rounds) return false;
+            ++issued[c];
+            sim.host += p[c].first;
+            sim.last_stage = std::max(sim.last_stage, sim.host) + p[c].last;
+            sim.done.push_back(sim.last_stage);
+            return true;
+        },
+        [&](std::size_t c) {
+            sim.host = std::max(sim.host, sim.done.front());
+            sim.done.erase(sim.done.begin());
+            if (c == 0U) finishes.push_back(sim.host);
+        });
+    return (finishes[rounds - 1U] - finishes[rounds / 2U - 1U]) / static_cast<double>(rounds / 2U);
+}
+
+double simulated_lanes_step(const std::vector<strix::pair::detail::PassTimes>& lanes) {
+    Sim sim;
+    (void)strix::pair::overlap_two_stage_lanes(
+        lanes.size(),
+        [&](std::size_t i) {
+            sim.host += lanes[i].first;
+            sim.last_stage = std::max(sim.last_stage, sim.host) + lanes[i].last;
+            sim.done.push_back(sim.last_stage);
+        },
+        [&](std::size_t) {
+            sim.host = std::max(sim.host, sim.done.front());
+            sim.done.erase(sim.done.begin());
+        },
+        [](std::size_t) { return true; });
+    return sim.host;
+}
 }  // namespace
 
 int main() try {
@@ -151,6 +322,92 @@ int main() try {
             require(run_pair(lanes, 40, true, mixed, 1) == serial, "mixed lanes: ids == serial ids");
             require(run_pair(lanes, 40, true, all, 4) == serial, "overlapped ids == serial ids (capacity 4)");
         }
+    }
+    {  // cohort split: balanced state cost, wire order kept, deterministic, bad input refused
+        using strix::pair::DecodeRow;
+        const std::vector<DecodeRow> uniform{{3, 1.0}, {5, 1.0}, {8, 1.0}, {9, 1.0}, {12, 1.0}};
+        const auto u = strix::pair::split_decode_cohorts(uniform);
+        require(u[0] == std::vector<std::uint32_t>{3, 8, 12} && u[1] == std::vector<std::uint32_t>{5, 9},
+                "uniform rows alternate, each cohort in wire order");
+        const std::vector<DecodeRow> skew{{0, 100.0}, {1, 10.0}, {2, 30.0}, {3, 60.0}, {4, 1.0}};
+        const auto s = strix::pair::split_decode_cohorts(skew);
+        require(s[0] == std::vector<std::uint32_t>{0, 4} && s[1] == std::vector<std::uint32_t>{1, 2, 3},
+                "skewed rows: 101 vs 100 state cost");
+        require(strix::pair::split_decode_cohorts(skew) == s, "split is deterministic");
+        require(strix::pair::split_decode_cohorts(std::span<const DecodeRow>{})[0].empty(), "no rows, empty cohorts");
+        bool threw = false;
+        try { (void)strix::pair::split_decode_cohorts(std::vector<DecodeRow>{{1, 1.0}, {1, 2.0}}); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "duplicate lane refused");
+        threw = false;
+        try { (void)strix::pair::split_decode_cohorts(std::vector<DecodeRow>{{1, -1.0}}); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "negative state cost refused");
+    }
+    {  // rotation order: issue 0, 1, then finish oldest and re-issue it; a cohort that runs out leaves
+        std::vector<Event> events;
+        std::array<std::size_t, 2> left{3, 1};
+        const auto st = strix::pair::rotate_decode_cohorts(
+            [&](std::size_t c) {
+                if (left[c] == 0U) return false;
+                --left[c];
+                events.push_back({'i', c});
+                return true;
+            },
+            [&](std::size_t c) { events.push_back({'f', c}); });
+        const std::vector<Event> want{{'i', 0}, {'i', 1}, {'f', 0}, {'i', 0}, {'f', 1}, {'f', 0}, {'i', 0}, {'f', 0}};
+        require(events == want, "rotation order");
+        require(st.issued == 4U && st.finished == 4U && st.rounds[0] == 3U && st.rounds[1] == 1U, "rotation counts");
+        require(st.overlapped == 2U, "two finishes overlapped the other cohort");
+    }
+    {  // threaded rotation: ids == per-lane serial ids, no deadlock over capacity-1 channels
+        const std::vector<strix::pair::DecodeRow> rows{{0, 4.0}, {1, 1.0}, {2, 2.0}, {3, 3.0}, {4, 1.0}};
+        const auto cohorts = strix::pair::split_decode_cohorts(rows);
+        for (const auto rounds : {std::array<std::size_t, 2>{30, 30}, std::array<std::size_t, 2>{30, 7},
+                                  std::array<std::size_t, 2>{0, 12}}) {
+            strix::pair::RotationStats st;
+            const auto ids = rotate_pair(cohorts, rounds, rows.size(), &st);
+            for (std::size_t c = 0; c < 2; ++c)
+                for (const auto lane : cohorts[c])
+                    require(ids[lane] == serial_lane(rounds[c]), "rotated ids == per-lane serial ids");
+            require(st.rounds == rounds, "every cohort ran its rounds");
+        }
+    }
+    {  // closed forms == event simulation of the drivers
+        using P = strix::pair::detail::PassTimes;
+        for (const auto& [a, b] : std::vector<std::pair<P, P>>{{{3.0, 3.0}, {3.0, 3.0}}, {{5.0, 2.0}, {4.0, 1.5}},
+                                                              {{1.0, 6.0}, {2.0, 5.0}}, {{7.0, 1.0}, {0.5, 0.5}}})
+            require(near(simulated_rotation_period(a, b), strix::pair::rotated_round_ms(a, b)),
+                    "rotated_round_ms == simulated steady period");
+        const std::vector<P> lanes{{2.0, 3.0}, {1.0, 4.0}, {3.0, 1.0}, {2.5, 2.5}, {0.5, 6.0}};
+        require(near(simulated_lanes_step(lanes), strix::pair::lanes_step_ms(lanes)), "lanes_step_ms == simulation");
+    }
+    {  // shape choice from measured costs
+        strix::pair::DecodeShapeInputs in;
+        in.link = {.latency_us = 34.0, .us_per_byte = 1.0 / 3500.0, .tail_us = 0.0};
+        in.seam_row_bytes = 25616U;
+        in.reply_row_bytes = 4U;
+        in.rows_invariant = true;
+        const std::vector<strix::pair::DecodeRow> rows{{0, 32768.0}, {1, 32768.0}, {2, 32768.0}, {3, 32768.0}};
+        in.rows = rows;
+        // weight-bound: rows nearly free -> grouped (rotation reads the weights twice per round; within one exchange)
+        in.first = {.fixed_ms = 20.0, .per_row_ms = 0.001, .per_state_ms = 0.0};
+        in.last = in.first;
+        auto c = strix::pair::choose_decode_shape(in);
+        require(c.shape == strix::pair::DecodeShape::grouped, "weight-bound -> grouped");
+        require(c.grouped_ms - c.rotated_ms < in.link.latency_ms() && c.lanes_ms > 2.0 * c.grouped_ms,
+                "weight-bound predictions");
+        // long contexts: state work dominates -> rotated
+        in.first.per_state_ms = in.last.per_state_ms = 20.0 / 32768.0;
+        c = strix::pair::choose_decode_shape(in);
+        require(c.shape == strix::pair::DecodeShape::rotated, "state-bound -> rotated");
+        require(c.rotated_ms < 0.8 * c.grouped_ms, "state-bound rotation saves the idle stage");
+        // not row-invariant: never rotated (EXACT)
+        in.rows_invariant = false;
+        c = strix::pair::choose_decode_shape(in);
+        require(c.shape != strix::pair::DecodeShape::rotated && std::isinf(c.rotated_ms), "no rotation without invariance");
+        bool threw = false;
+        in.link = {};
+        try { (void)strix::pair::choose_decode_shape(in); } catch (const std::invalid_argument&) { threw = true; }
+        require(threw, "unmeasured link refused");
     }
     std::puts("pair lane overlap tests PASS");
     return 0;

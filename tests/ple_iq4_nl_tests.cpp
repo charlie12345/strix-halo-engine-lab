@@ -1,4 +1,5 @@
 #include "strix/ple_lookup.hpp"
+#include "strix/ple_paged.hpp"
 
 #include <array>
 #include <bit>
@@ -11,6 +12,13 @@
 #include <span>
 #include <stdexcept>
 #include <vector>
+
+#if defined(__linux__)
+#include "strix/mapped_model_file.hpp"
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+#endif
 
 namespace {
 int failures = 0;
@@ -53,6 +61,7 @@ strix::ManifestTensor manifest(std::uint64_t width, std::uint64_t rows, std::uin
     strix::ManifestTensor result;
     result.name = "per_layer_token_embd.weight";
     result.role = strix::TensorRole::ngram_table;
+    result.residency = strix::ResidencyPolicy::file_backed_candidate;
     result.ggml_type = 20;
     result.dimensions = {width, rows};
     result.byte_size = bytes;
@@ -70,9 +79,62 @@ template<class Exception, class Action> bool rejects(Action action) {
     try { action(); } catch (const Exception&) { return true; }
     return false;
 }
+
+#if defined(__linux__)
+void paged_file_fixture() {
+    const auto page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
+    constexpr std::size_t offset = 32U, row_bytes = 128U;
+    struct FixtureFile {
+        std::filesystem::path path;
+        ~FixtureFile() { std::error_code error; std::filesystem::remove(path, error); }
+    } fixture{"ple-paged-rows-" + std::to_string(::getpid()) + ".bin"};
+    std::vector<std::byte> bytes(static_cast<std::size_t>(3U * page) + offset);
+    for (std::size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<std::byte>((i / row_bytes + i) % 251U);
+    {
+        std::ofstream out(fixture.path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!out) throw std::runtime_error("cannot write paged PLE file fixture");
+    }
+
+    strix::AllocationGenerationSource generations;
+    const auto file = strix::MappedModelFile::open_read_only(fixture.path, "ple-paged-fixture", generations);
+    auto tensor = manifest(row_bytes / 2U, 3U * page / row_bytes, 3U * page);
+    tensor.ggml_type = 30;
+    tensor.absolute_offset = offset;
+    const strix::RuntimeTensorBinding binding{0, strix::RuntimeTensorStorage::file_mapped,
+        file.base_address() + offset, tensor.byte_size, file.allocation_generation(), 0};
+    const auto identity = file.file_backing_identity();
+    const strix::ple_reclaim::RegisteredBacking alias{"fixture-alias", 0, page, identity[0], identity[1], page};
+    expect(rejects<strix::ple_reclaim::DiscardSafetyError>([&] {
+        (void)strix::prepare_paged_ple_table(file, tensor, binding, std::span(&alias, 1U));
+    }), "paged PLE excludes registered file aliases before page advice");
+    expect(strix::prepare_paged_ple_table(file, tensor, binding, {}) == 2U * page,
+        "paging advises only complete table pages");
+    // The first row straddles the boundary between the untouched and advised pages.
+    const std::array<std::uint64_t, 4> ids{page / row_bytes - 1U, tensor.dimensions[1] - 1U, 0, page / row_bytes - 1U};
+    const strix::PleLookupRequest request{ids, row_bytes, &tensor, &binding};
+    strix::FileMappedPleLookupBackend paged(true);
+    std::array<std::byte, ids.size() * row_bytes> output{};
+    paged.finish(paged.start(request), output);
+    bool equal = true;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto expected = std::span(bytes).subspan(offset + ids[i] * row_bytes, row_bytes);
+        equal = equal && std::memcmp(output.data() + i * row_bytes, expected.data(), row_bytes) == 0;
+    }
+    expect(equal, "paged BF16 reads a mapped file byte for byte including duplicate and cross-page rows");
+}
+#endif
 }
 
 int main() {
+#if defined(__linux__)
+    paged_file_fixture();
+#endif
+    expect(!strix::ple_paged_from(nullptr) && !strix::ple_paged_from("0") && strix::ple_paged_from("1"),
+        "paging is opt-in and accepts both explicit values");
+    expect(rejects<std::invalid_argument>([] { (void)strix::ple_paged_from("1x"); }),
+        "invalid paging control fails closed");
     {
         // Distinct rows and blocks ensure storage addressing uses 24-byte blocks,
         // while the destination continues to use the BF16 activation stride.
@@ -94,7 +156,7 @@ int main() {
         auto tensor = manifest(64, 3, table.size());
         tensor.ggml_type = 7;
         auto runtime = mapping(table);
-        strix::FileMappedPleLookupBackend backend;
+        strix::FileMappedPleLookupBackend backend(false);
         const std::array<std::uint64_t, 3> ids{2, 0, 2};
         const strix::PleLookupRequest request{ids, 128, &tensor, &runtime};
         std::array<std::uint16_t, 193> output{};
@@ -110,6 +172,13 @@ int main() {
                 equal = equal && output[i * 64U + e] == reference_bf16(value);
             }
         expect(equal && output.back() == 0xffffU, "Q5_1 row addressing, duplicate gathers and BF16 rounding");
+        strix::FileMappedPleLookupBackend paged(true);
+        std::array<std::uint16_t, 193> paged_output{};
+        paged_output.back() = 0xffffU;
+        const auto abandoned = paged.start(request);
+        paged.cancel(abandoned);
+        paged.finish(paged.start(request), std::as_writable_bytes(std::span(paged_output)));
+        expect(paged_output == output, "paged Q5_1 reproduces every reference byte after cancelling an in-flight lookup");
         tensor.dimensions[0] = 63U;
         expect(rejects<std::invalid_argument>([&] { (void)backend.start(request); }), "Q5_1 rejects partial blocks");
         tensor.dimensions[0] = 64U;
@@ -119,6 +188,11 @@ int main() {
             backend.finish(invalid_handle, std::as_writable_bytes(std::span(output)));
         }), "Q5_1 rejects a nonfinite minimum");
         backend.cancel(invalid_handle);
+        const auto paged_invalid = paged.start(request);
+        expect(rejects<std::invalid_argument>([&] {
+            paged.finish(paged_invalid, std::as_writable_bytes(std::span(paged_output)));
+        }), "paged Q5_1 still rejects corrupt quantized payloads");
+        paged.cancel(paged_invalid);
     }
     {
         // Every finite binary16 scale, every codebook entry and both nibble
@@ -187,6 +261,14 @@ int main() {
         expect(equal, "five-block rows use compressed stride, order and duplicate row IDs");
         expect(guarded.front() == std::byte{0x5a} && guarded.back() == std::byte{0x5a},
                "unaligned byte destination has intact guard bytes");
+        strix::FileMappedPleLookupBackend paged(true), overlapping(true);
+        std::vector<std::byte> paged_output(guarded.size(), std::byte{0x5a}), overlapping_output(paged_output);
+        const auto paged_handle = paged.start(request);
+        const auto other_handle = overlapping.start(request);
+        overlapping.finish(other_handle, std::span(overlapping_output).subspan(1, destination.size()));
+        paged.finish(paged_handle, std::span(paged_output).subspan(1, destination.size()));
+        expect(paged_output == guarded && overlapping_output == guarded,
+               "concurrent paged IQ4_NL lookups preserve order, row bytes and staging guards");
         auto invalid = tensor;
         request.table_manifest = &invalid;
         invalid.dimensions[0] = 159; request.row_bytes = 318;

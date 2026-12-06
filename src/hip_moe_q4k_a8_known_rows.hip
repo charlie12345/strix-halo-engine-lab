@@ -2953,13 +2953,18 @@ bool kquant_prompt_supported(const KQuantPromptRows& p) noexcept {
 bool kquant_prompt_ready(const KQuantPromptRows& p) noexcept {
     const auto& s=kquant_prompt_scratch();
     return kquant_prompt_supported(p)&&s.base&&s.hidden==p.hidden&&s.intermediate==p.intermediate&&s.experts==p.experts&&
-        s.top_k==p.top_k&&std::min(p.rows,kquant_prompt_chunk_rows+15U)<=s.rows;
+        s.top_k==p.top_k&&moe_prompt_pass::reserved_rows(p.rows,kquant_prompt_pass_rows())<=s.rows;
+}
+unsigned kquant_prompt_pass_rows() {
+    static const unsigned rows=moe_prompt_pass::rows_for_choice(static_cast<unsigned>(
+        envcfg::choice("STRIX_MOE_PROMPT_PASS_ROWS",{"2048","4096","8192"},static_cast<int>(moe_prompt_pass::kDefaultChoice))));
+    return rows;
 }
 void reserve_kquant_prompt(unsigned rows,unsigned hidden,unsigned intermediate,unsigned experts,unsigned top_k) {
     if(!kquant_f16_geometry_supported({hidden,intermediate,experts,top_k})||rows<16U)
         throw std::invalid_argument("K-quant prompt rows: geometry outside the envelope contract");
-    // One chunk: at most kquant_prompt_chunk_rows rows plus 16 rows of slack for a joined tail.
-    const unsigned chunk=std::min(kquant_prompt_chunk_rows+16U,(rows+7U)/8U*8U);
+    // One pass: at most kquant_prompt_pass_rows() rows plus 16 rows of slack for a joined tail.
+    const unsigned chunk=moe_prompt_pass::reserved_rows(rows,kquant_prompt_pass_rows());
     const auto layout=kquant_prompt_layout(chunk,hidden,intermediate,experts,top_k);
     auto& s=kquant_prompt_scratch();
     if(layout.bytes>s.bytes) {
@@ -2986,9 +2991,8 @@ void enqueue_kquant_prompt(const KQuantPromptRows& p,hipStream_t stream) {
     rq.gate_type=p.gate_type;
     rq.up_type=p.up_type;
     for(unsigned r0=0;r0<p.rows;) {
-        // Chunks of kquant_prompt_chunk_rows rows; a remainder under 16 rows joins this chunk (16 rows of slack).
-        const unsigned left=p.rows-r0;
-        const unsigned n=left<=kquant_prompt_chunk_rows+15U?left:kquant_prompt_chunk_rows;
+        // Passes of kquant_prompt_pass_rows() rows; a remainder under 16 rows joins this pass (16 rows of slack).
+        const unsigned n=moe_prompt_pass::next_pass(p.rows-r0,kquant_prompt_pass_rows());
         if(n>s.rows)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved rows");
         const auto l=kquant_prompt_layout(n,p.hidden,p.intermediate,p.experts,p.top_k);
         if(l.bytes>s.bytes)throw std::invalid_argument("K-quant prompt rows: chunk exceeds the reserved scratch");

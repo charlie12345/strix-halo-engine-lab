@@ -8,6 +8,7 @@
 #include "core/pointwise.hpp"
 #include <limits>
 #endif
+#include "strix/attn/group_indexer.hpp"
 #include "strix/weight/formats/scalar_float.hpp"
 
 #include <algorithm>
@@ -494,6 +495,20 @@ inline pointwise::Status launch_prefill_store(const ShortConvolution& plan, cons
     detail::commit_prefill<RoundOutput><<<config.channel_blocks, LaunchPlan::threads, 0, stream>>>(plan, args);
     return pointwise::last_error();
 }
+
+// Store trait of a residual add: the convolved value meets `residual` at its store (operand order and rounding of the
+// separate add launch; the sum may exactly alias the residual).
+template <bool ConvolutionFirst, bool RoundSum>
+struct ResidualStore {
+    const float* residual;
+
+    __device__ void operator()(float* output, std::size_t index, float value) const {
+        const float carry = residual[index];
+        const auto sum = ConvolutionFirst ? ordered_fp::add(value, carry) : ordered_fp::add(carry, value);
+        if constexpr (RoundSum) output[index] = attn::group_indexer::bf16_round(sum);
+        else output[index] = sum;
+    }
+};
 
 // Store trait of a taped window: the input row element goes to the tape (the bytes the separate tape copy stores),
 // then `store` consumes the convolved value. A null tape stores nothing extra.

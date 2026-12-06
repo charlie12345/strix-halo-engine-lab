@@ -781,17 +781,9 @@ inline constexpr bool kPreparedGqaPostConvolutionRound = true;
 #if defined(__HIPCC__) || defined(__CUDACC__)
 namespace detail {
 
+// The residual add of a post convolution store (one definition: core::causal_conv::ResidualStore).
 template <bool ConvolutionFirst, bool RoundSum>
-struct PostConvolutionResidual {
-    const float* residual;
-
-    __device__ void operator()(float* output, std::size_t index, float value) const {
-        const float carry = residual[index];
-        const auto sum = ConvolutionFirst ? __fadd_rn(value, carry) : __fadd_rn(carry, value);
-        if constexpr (RoundSum) output[index] = attn::group_indexer::bf16_round(sum);
-        else output[index] = sum;
-    }
-};
+using PostConvolutionResidual = core::causal_conv::ResidualStore<ConvolutionFirst, RoundSum>;
 
 }  // namespace detail
 

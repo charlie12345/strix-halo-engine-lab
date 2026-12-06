@@ -1,5 +1,6 @@
 // Shared CUDA core: FP32 kernels of the vision tower (see vision_tower.hpp).
 #include "vision_tower.hpp"
+#include "../norms/row_math.cuh"
 
 #include <cmath>
 #include <cstdint>
@@ -98,9 +99,8 @@ __global__ __launch_bounds__(256) void rope_kernel(float* qkv, const float* cs, 
     const std::size_t r = t / 2U;
     float* v = qkv + r * 3U * heads * d + static_cast<std::size_t>(part) * heads * d + static_cast<std::size_t>(h) * d;
     const unsigned a = adjacent ? 2U * p : p, b = adjacent ? 2U * p + 1U : p + half;
-    const float c = cs[r * half + p], s = sn[r * half + p], va = v[a], vb = v[b];
-    v[a] = va * c - vb * s;
-    v[b] = vb * c + va * s;
+    const float c = cs[r * half + p], s = sn[r * half + p];
+    cuda::core::row_math::rotate_pair(v[a], v[b], c, s);
 }
 
 // One warp per query row and head; keys and values staged 32 at a time; online softmax in FP32.

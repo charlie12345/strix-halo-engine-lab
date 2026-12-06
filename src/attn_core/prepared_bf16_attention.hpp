@@ -1045,12 +1045,15 @@ hipError_t append_prepared_paged_lanes(unsigned kv_heads, unsigned window, unsig
 // known positions may pass their live split ceiling. Each lane still derives
 // its own partition and ascending merge order from the device position.
 // The caller admits the per-slot geometry and all concurrent K/V writes.
+// kv_stored: a producer on the same stream already published every lane's BF16 K/V rows with the bits of the
+// store below (the prologue lane append, enqueue_prepared_gqa_prologue with a bound cache), so no launch stores
+// them again: the paged visit_store signal for contiguous lanes. Paged lanes keep their own store.
 template <class Policy, class Lanes = PreparedBf16StepLanes>
 hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, unsigned relative_extent,
                                           const PreparedGqaAttentionRows& image, Lanes lanes,
                                           const std::uint16_t* zero_padding, unsigned* failure, hipStream_t stream,
                                           std::span<float> workspace, unsigned eager_splits = 0U,
-                                          attn::HipDecodeWmma wmma = {}) {
+                                          attn::HipDecodeWmma wmma = {}, bool kv_stored = false) {
     using Shape = typename Policy::Shape;
     constexpr unsigned dim = Shape::dim;
     const unsigned heads = kv_heads * Shape::group;
@@ -1079,6 +1082,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
                                      : step_lanes_per_launch(image.count, splits, workspace.size(), heads, dim, packed_wmma);
     if (per_launch == 0U) return hipErrorInvalidValue;
     constexpr bool paged = std::is_same_v<Lanes, PreparedPagedStepLanes>;
+    if (paged && kv_stored) return hipErrorInvalidValue;
     const auto enqueue_paged = [&](unsigned begin, unsigned count) {
         if constexpr (paged) {
             const paged_kv::Append store{{}, image.keys, image.values, 0U, count, kv_heads, dim,
@@ -1119,6 +1123,7 @@ hipError_t append_prepared_bf16_step_lanes(unsigned kv_heads, unsigned window, u
             if constexpr (paged) {
                 return visit_store ? hipSuccess : enqueue_paged(begin, count);
             } else {
+                if (kv_stored) return hipSuccess;
                 constexpr unsigned kBlock = 128U;
                 cache_rows::store_lanes_kernel<kBlock><<<dim3(count, 2U), dim3(kBlock), 0, stream>>>(
                     image.keys + row * width, image.values + row * width, width, PreparedBf16StepStores{lanes, width}, failure);

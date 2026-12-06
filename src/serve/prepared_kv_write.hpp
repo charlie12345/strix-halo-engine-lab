@@ -144,6 +144,53 @@ template <class VisitCache>
         {}, {state::kNoLanePlane, 0U}, cache.slots, cache.wrapped, nullptr};
 }
 
+// HIP lane append: the multi-row prologue of a folding backend stores the BF16 K/V rows of replayed step lanes
+// (encode + finite flag of cache_rows::store_lanes_kernel, same plane, position, ring and writes() rule), and the
+// step-lane attention then skips its store launch (one launch per visit less). Opt-in until the same-build device
+// check shows equal ids at C1 and C8: STRIX_SERVE_PREPARED_GQA_HIP_LANE_APPEND=1 enables (exact match), anything else
+// keeps the attention-stage store. Only with the prologue itself on.
+inline constexpr bool kPreparedGqaHipLaneAppendDefault = false;
+
+[[nodiscard]] inline bool prepared_gqa_hip_lane_append_resolve(const char* raw) {
+    return envcfg::parse_flag(raw, kPreparedGqaHipLaneAppendDefault, EnvFlagMatch::exact);
+}
+
+inline bool prepared_gqa_hip_lane_append_enabled() {
+    static const bool enabled = [] {
+        constexpr const char* name = "STRIX_SERVE_PREPARED_GQA_HIP_LANE_APPEND";
+        const char* raw = envcfg::lookup_unrecorded(name);
+        const bool on = prepared_gqa_hip_lane_append_resolve(raw);
+        envcfg::record(name, raw, on ? "1" : "0");
+        std::fprintf(stderr, "strix-gqa-lane-append/v1 state=%s source=%s class=exact\n", on ? "on" : "off",
+                     raw && *raw ? "env" : "default");
+        return on;
+    }();
+    return enabled;
+}
+
+// The incumbent stores a launch chunk of lanes, then attends it; the prologue stores every lane of the visit before
+// the first attention launch. Both give the same visible rows when no store of a later row of a window can overwrite
+// a ring slot that an earlier query of the same window still reads: a linear cache, or a ring that holds the window
+// plus every row of the pass (`rows` bounds the rows of one window: lane positions are on the device).
+[[nodiscard]] constexpr bool prepared_gqa_lane_store_admits(unsigned slots, bool wrapped, unsigned window,
+                                                            unsigned rows) {
+    if (slots == 0U || rows == 0U) return false;
+    if (!wrapped) return true;
+    return window != 0U && rows <= slots && window - 1U <= slots - rows;
+}
+
+// The HIP binding: contiguous BF16 lane planes only (paged and packed visits keep their own visit store), distinct key
+// and value planes, the visit's failure flag (the store_lanes flag rule), and the ring admission above.
+template <class VisitCache>
+[[nodiscard]] PreparedGqaCacheLanes bind_prepared_gqa_hip_cache_lanes(const VisitCache& cache,
+    const serve::ResidentCohortLanes& replay, unsigned rows, unsigned window, unsigned* failure, bool enabled) {
+    if (!enabled || cache.host_keys || cache.pages || cache.form != kv::Form::bf16 || !cache.keys || !cache.values ||
+        cache.keys == cache.values || !failure || !prepared_gqa_lane_store_admits(cache.slots, cache.wrapped, window, rows))
+        return {};
+    return {replay.plane(serve::kResidentLaneKeys, cache.keys), replay.plane(serve::kResidentLaneValues, cache.values),
+        {}, {state::kNoLanePlane, 0U}, cache.slots, cache.wrapped, failure};
+}
+
 // Owned by the caller of prepare and consumed by the corresponding append on
 // the same stream. A declined producer leaves the regular KV store in place.
 struct PreparedKvWrite {

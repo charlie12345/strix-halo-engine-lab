@@ -176,10 +176,29 @@ __device__ __forceinline__ PrologueWindow prologue_lane_window(const PreparedGqa
             true};
 }
 
-template <class Shape, bool Full, bool Check, bool Lanes>
+// The lane append of a prologue row (Store): the steps of cache_rows::store_lanes_kernel for this head's channels of
+// packed row `index` (skip a lane that does not write, the lane's own BF16 plane at its position and ring, encode,
+// the finite flag), so the cache holds the bits the step-lane attention's store would write.
+template <class Shape>
+__device__ __forceinline__ void store_lane_head(const PreparedGqaStepLanes& step, const PreparedGqaCacheLanes& cache,
+                                                const float* out, unsigned head, unsigned lane, unsigned index,
+                                                bool key) {
+    if (lane >= Shape::kHeadWidth || !state::lane_writes(step.lanes, index)) return;
+    auto* const base = state::lane_plane<std::uint16_t>(step.lanes, key ? cache.keys : cache.values, index);
+    const attn::cache_rows::Rows layout{Shape::kKvWidth, cache.wrapped ? cache.slots : 0U};
+    const auto channel = std::size_t{head} * Shape::kHeadWidth + lane;
+    const float x = out[channel];
+    const auto encoded = attn::cache_rows::encode(x);
+    base[attn::cache_rows::row_offset(layout, state::lane_position(step.lanes, index)) + channel] = encoded;
+    if (cache.failure && !(attn::cache_rows::finite(x) && attn::cache_rows::finite(encoded)))
+        atomicOr(cache.failure, 1U);
+}
+
+template <class Shape, bool Full, bool Check, bool Lanes, bool Store = false>
 __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared_gqa_prologue_kernel(
     const PreparedGqaGlueArgs args, const PrologueBatch batch, const PreparedGqaStepLanes step,
-    const unsigned first_row, const bool wide) {
+    const unsigned first_row, const bool wide, const PreparedGqaCacheLanes cache) {
+    static_assert(!Store || Lanes, "the prologue stores step lanes only");
     using Plan = PreparedGqaGluePlan<Shape>;
     static_assert(kClipLanes<Shape::kHeadWidth> == Plan::kThreads && kClipLanes<Shape::kRelativeWidth> == 32U);
     static_assert(rms_waves(Shape::kHeadWidth) <= 4U);
@@ -256,6 +275,11 @@ __global__ __launch_bounds__(PreparedGqaGluePlan<Shape>::kThreads) void prepared
                     out, Shape::kHeadWidth, nullptr, typename ops::norm::Bf16OrderedOperandsTraits::ScaleFormat{},
                     Shape::kHeadWidth, args.value_rms_epsilon, out, Shape::kHeadWidth, head, lane);
         }
+        if constexpr (Store) {
+            // A key channel is clipped by its own lane; the value norm wrote the head from its first wave.
+            if (!key) __syncthreads();
+            store_lane_head<Shape>(step, cache, out, head, lane, window.first_row + j, key);
+        }
     }
     if (local == 0U && window.writes && lane < Shape::kHeadWidth)
         core::causal_conv::detail::commit_channel<true>(conv_plan, conv, channel);
@@ -319,13 +343,19 @@ hipError_t enqueue_prepared_gqa_glue(const PreparedGqaGlueArgs& args, hipStream_
 // The multi-row prologue (glue_detail::prepared_gqa_prologue_kernel) over `rows` rows of host windows (`groups`,
 // in row order) or of device lanes (`lanes`). The caller's convolutions fold their rounds (RoundInput, rounded value
 // store, rounded tapes); histories and tapes come from the groups or lanes, args' own history fields are unused.
-// The KV cache append stays with the attention stage.
+// The KV cache append stays with the attention stage, except for device lanes with a bound `cache`
+// (bind_prepared_gqa_hip_cache_lanes): then this launch also stores their BF16 K/V rows and the caller tells the
+// step-lane attention that the store is published.
 template <class Shape>
 hipError_t enqueue_prepared_gqa_prologue(const PreparedGqaGlueArgs& args, unsigned rows,
                                          std::span<const PreparedGqaGroup> groups, const PreparedGqaStepLanes* lanes,
-                                         hipStream_t stream) {
+                                         hipStream_t stream, const PreparedGqaCacheLanes* cache = nullptr) {
     using namespace glue_detail;
     using Plan = PreparedGqaGluePlan<Shape>;
+    if (cache && (!lanes || cache->slots == 0U || cache->pages || cache->form != kv::Form::bf16 || !cache->failure ||
+                  cache->keys.state == state::kNoLanePlane || cache->values.state == state::kNoLanePlane ||
+                  (cache->keys.state == cache->values.state && cache->keys.offset == cache->values.offset)))
+        return hipErrorInvalidValue;
     if (rows == 0U || rows > 65535U || (lanes && lanes->lanes.lanes != rows) || (!lanes && groups.empty()) ||
         !args.query || !args.key || !args.value || !args.raw_keys || !args.raw_values || !args.key_convolution ||
         !args.value_convolution || !args.relative_features || !args.sinks || !args.query_gain ||
@@ -346,9 +376,17 @@ hipError_t enqueue_prepared_gqa_prologue(const PreparedGqaGlueArgs& args, unsign
     const auto launch = [&]<bool Lanes>(const PrologueBatch& batch, unsigned first, unsigned count) {
         const dim3 grid(Plan::kBlocks, count);
         const auto step = lanes ? *lanes : PreparedGqaStepLanes{};
+        const auto store = cache ? *cache : PreparedGqaCacheLanes{};
         const auto submit = [&]<bool Full, bool Check> {
+            if constexpr (Lanes) {
+                if (cache) {
+                    prepared_gqa_prologue_kernel<Shape, Full, Check, true, true>
+                        <<<grid, Plan::kThreads, 0, stream>>>(args, batch, step, first, wide, store);
+                    return;
+                }
+            }
             prepared_gqa_prologue_kernel<Shape, Full, Check, Lanes>
-                <<<grid, Plan::kThreads, 0, stream>>>(args, batch, step, first, wide);
+                <<<grid, Plan::kThreads, 0, stream>>>(args, batch, step, first, wide, store);
         };
         if (args.full) {
             if (args.failure) submit.template operator()<true, true>();

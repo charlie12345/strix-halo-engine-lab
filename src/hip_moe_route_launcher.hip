@@ -1451,17 +1451,17 @@ void launch_typed(
     const auto weight_bytes = static_cast<std::uint64_t>(config.top_k) * sizeof(float);
     const auto* original = reinterpret_cast<const void*>(weight.address);
     const auto* selected = half ? static_cast<const void*>(bf16->base) : original;
-    const auto pack = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U &&
+    // The gate row is its own pointer; the coefficients stay the selected storage.
+    const float* gate_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U &&
         context.request_concurrency == 1U && !staged && context.shared_gate &&
-        weights.bytes == weight_bytes + sizeof(float) ? find_hip_shared_router_gate(original, selected) : std::nullopt;
-    auto* gate = pack ? reinterpret_cast<float*>(weights.address + weight_bytes) : nullptr;
-    const auto* coefficients = pack ? pack->coefficients : selected;
+        weights.bytes == weight_bytes + sizeof(float) ? find_hip_shared_router_gate(original, config.hidden_size) : nullptr;
+    auto* gate = gate_row ? reinterpret_cast<float*>(weights.address + weight_bytes) : nullptr;
     // One decode row: preserve its staged form and selected coefficient storage.
     const bool one_row = WeightKind == RouterWeightKind::f32 && context.logical_rows == 1U && !staged &&
         launch_staged_router_one_row<Activation>(reinterpret_cast<const void*>(hidden.address),
-            half ? nullptr : static_cast<const float*>(coefficients), half ? coefficients : nullptr,
+            half ? nullptr : static_cast<const float*>(selected), half ? selected : nullptr,
             config.hidden_size, config.expert_count, reinterpret_cast<float*>(workspace.address), hip_execution_stream(),
-            pack ? pack->shared_gate : nullptr, gate);
+            gate_row, gate);
     if (one_row) {
     } else if (staged) {
         // The pair_logits geometry of this width (eligibility matched its hidden size and expert count).

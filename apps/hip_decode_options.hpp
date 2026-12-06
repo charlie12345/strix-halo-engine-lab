@@ -411,6 +411,7 @@ struct Options {
     // resolution (resolve_capability_profile): the kFastPrefillCap* families whose kernels admit the contract geometry
     // run the FP16 WMMA prompt arithmetic. TURBO takes it by default; FAST only on the explicit 1; never EXACT/quality.
     std::optional<bool> capability_prompt_f16_request;
+    bool capability_prompt_q8_bf16_request = false;
     std::uint32_t capability_prompt_f16 = 0;
     std::string capability_prompt_f16_receipt;
     bool capability_wave8_lm_head = false;
@@ -1020,7 +1021,7 @@ inline strix::NumericalProfilePair numerical_profile_pair(const Options& options
         (strix::numerical_profile_fast_prefill(prefill) ? (options.prefill_fast_components.value_or(strix::kFastPrefillAll) |
             (options.prefill_moe_route_bf16 ? strix::kFastPrefillMoeRouteBF16 : 0U)) : 0U) |
         (options.prompt_moe_wmma ? strix::kFastPrefillMoeKQuant : 0U) |
-        (options.capability_prompt_f16 & strix::kFastPrefillCapF16)};
+        (options.capability_prompt_f16 & strix::kFastPrefillCapWmma)};
 }
 
 // A split pair is admitted only where the code runs it: the tiled known-prefix prefill
@@ -4387,6 +4388,8 @@ inline Options parse_options(
         strix::envcfg::flag("STRIX_QWEN_PROMPT_MOE_WMMA", false, strix::EnvFlagMatch::exact);
     options.capability_prompt_f16_request =
         qwen_lever::parse_prompt_f16_switch(strix::envcfg::text("STRIX_QWEN_CAPABILITY_PROMPT_F16"));
+    options.capability_prompt_q8_bf16_request =
+        strix::envcfg::flag("STRIX_PREFILL_Q8_BF16", false, strix::EnvFlagMatch::exact);
     // EXACT stays exact by construction: the explicit A8 set under --profile exact/quality is refused here, once.
     qwen_lever::check_switch_tier(options.lever_capability, lever_tier(options.product_profile.profile));
     return options;
@@ -4483,16 +4486,27 @@ inline OptimizationProfileResolution resolve_capability_profile(
         // FP16 WMMA prompt arithmetic of the dense (and HC) families on this route: TURBO default, FAST explicit opt-in.
         options.capability_prompt_f16 = 0;
         options.capability_prompt_f16_receipt.clear();
-        if (qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) && options.prompt_rows_admitted) {
+        const bool q8_bf16 = options.capability_prompt_q8_bf16_request &&
+            qwen_lever::prompt_f16(options.capability_prompt_f16_request.value_or(true), tier) &&
+            !options.prefill_exact_fp16 &&
+            !strix::envcfg::flag("STRIX_PREFILL_EXACT_FP16", false, strix::EnvFlagMatch::exact);
+        if ((qwen_lever::prompt_f16(options.capability_prompt_f16_request, tier) || q8_bf16) && options.prompt_rows_admitted) {
             const auto f16 = qwen_lever::prompt_f16_families(model, prompt, cap);
             options.capability_prompt_f16 = f16.families;
             options.capability_prompt_f16_receipt = std::string("prompt_f16=") +
-                (options.capability_prompt_f16_request ? "explicit" : "turbo") + f16.receipt;
+                (options.capability_prompt_f16_request || q8_bf16 ? "explicit" : "turbo") + f16.receipt;
         } else if (options.capability_prompt_f16_request == false && tier == qwen_lever::Tier::turbo)
             options.capability_prompt_f16_receipt = "prompt_f16=off-explicit";
         else if (options.capability_prompt_f16_request == true)
             options.capability_prompt_f16_receipt = options.prompt_rows_admitted ? "prompt_f16=declined-tier" :
                 "prompt_f16=declined-prompt-rows";
+        if (q8_bf16 && options.capability_prompt_f16 != 0U) {
+            options.capability_prompt_f16 |= strix::kFastPrefillCapQ8Bf16;
+            options.capability_prompt_f16_receipt += " q8_operand=bf16-code-k32-v1";
+        } else if (options.capability_prompt_q8_bf16_request) {
+            if (!options.capability_prompt_f16_receipt.empty()) options.capability_prompt_f16_receipt += " ";
+            options.capability_prompt_f16_receipt += "q8_operand=declined";
+        }
         if (!options.capability_prompt_f16_receipt.empty())
             result.prompt_capability_receipt += " " + options.capability_prompt_f16_receipt;
     }

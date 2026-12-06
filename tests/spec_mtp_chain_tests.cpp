@@ -581,6 +581,7 @@ void resident_window_schedule() {
     ++changed.allocation_generation; rejects_replay();
     ++changed.bindings[2]; rejects_replay();
     ++changed.pending; rejects_replay();
+    ++changed.continuation_epoch; rejects_replay();
 
     const std::array<std::uint32_t,3> proposals{2U,3U,4U};
     const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};

@@ -91,7 +91,7 @@ struct HipMtpGreedyRuntime::Impl {
     bool group_by_depth=false;
     // The drafts of the cycle in progress (between begin_cycle_draft and finish_cycle).
     std::vector<std::uint32_t> candidates;
-    HipMtpDeviceSeed next_device_seed;
+    HipMtpDeviceSeed next_device_seed, previous_feedback;
     std::vector<float> probabilities,runner_ups;
     // A draft chain between draft_begin and draft_end (begin_cycle_draft runs all phases in order).
     struct DraftState {
@@ -286,7 +286,13 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         std::min(limit,budget-1),std::min<std::uint64_t>(remaining-1,i.target->retained_rows()-3)));
     i.candidates.clear();i.probabilities.clear();i.external_first=SIZE_MAX;
     const auto pending=initial.predicted_token();
-    if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {i.mtp->settle_deferred();return depth;}
+    if(std::find(eos.begin(),eos.end(),pending)!=eos.end()) {
+        try {
+            i.mtp->settle_deferred();
+            std::exchange(i.next_device_seed,{}).collect_feedback();
+            return depth;
+        } catch(...) {fail_cycle();throw;}
+    }
     i.busy=true;
     try {
         require(!depth_policy.fixed() || !draft_batch_verify(),
@@ -295,8 +301,9 @@ std::uint32_t HipMtpGreedyRuntime::draft_begin(const HipMtpTargetHiddenTicket& i
         validate_draft_proposal_state(i.draft,*i.session);
         i.cycled=true;
         auto seed=std::exchange(i.next_device_seed,{});
-        if(seed.position!=i.session->next_position || seed.token!=pending) seed.input.reset();
-        i.mtp->begin_cycle(pending,initial,std::move(seed.input));
+        if(seed.feedback) i.previous_feedback=seed;
+        if(seed.position!=i.session->next_position || seed.token!=pending) seed={};
+        i.mtp->begin_cycle(pending,initial,std::move(seed));
         begin_draft_proposal(i.draft,*i.session);
         host_phase_mark("1 begin cycle");
         // Persisted window costs: resolved before the first draft decision of the cycle (sampled sessions stay cold).
@@ -558,7 +565,8 @@ DirectLaunchDispatcher& HipMtpGreedyRuntime::target_dispatcher() const noexcept 
 void HipMtpGreedyRuntime::fail_cycle() noexcept {
     auto& i=*impl_;
     if(i.cohort_external && i.window){i.window->clear_external_rows();i.cohort_external=false;}
-    i.mtp->cancel();i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);
+    i.mtp->cancel();i.next_device_seed={};i.previous_feedback={};
+    i.failed=true;i.busy=false;poison_draft_proposal_state(i.draft);
 }
 namespace {
 // STRIX_MTP_DRAFT_LOG=1: the cycle's outcome after its draft lines (source position, window rows, drafts, accepted, emitted ids).
@@ -581,6 +589,9 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
     out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
     try {
         host_phase_mark("8 verify tail");
+        // The current target window has already queued its own acceptance.
+        // Consume last cycle's feedback before delivering the current result.
+        std::exchange(i.previous_feedback,{}).collect_feedback();
         // The request ends here. Its model owner committed a safe prefix or
         // restored its checkpoint; admission resets both target and predictor.
         // There is no next pending output to reconcile on a selection failure.
@@ -623,13 +634,28 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::finish_cycle(const HipMtpTargetHidd
         host_phase_mark("9 cycle bookkeeping");
         i.mtp->set_reconciliation_rows(replay,out.final_target);
         i.next_device_seed=std::move(verified.device_seed);
+        if(i.next_device_seed.packet) {
+            const auto context=std::min(i.resources.session_state_layout->context_tokens,
+                i.mtp->resources().model().effective_max_positions());
+            if(out.eos || out.terminal_budget || i.session->next_position>=context ||
+                out.final_target.source_position()>=i.mtp->resources().context_capacity()) {
+                std::exchange(i.next_device_seed,{}).collect_feedback();
+            } else if(verified.target_completion) {
+                auto& target=*verified.target_completion;
+                require(target.event && target.handle.valid() && target.position==initial.committed_session().next_position &&
+                    target.handle.chunk_begin()==target.position,"MTP continuation target completion has a different frontier");
+                // The promoted tickets in replay/checkpoint pin the completed rows.
+                i.next_device_seed.target_event=std::move(target.event);
+            }
+        }
         i.mtp->defer_next_reconcile_completion(!verified.discarded_slot &&
-            (((i.next_device_seed.input || mtp_device_handoff()) && !out.eos && !out.terminal_budget) || i.pack_reconcile));
+            (((i.next_device_seed.input || i.next_device_seed.packet || mtp_device_handoff()) && !out.eos && !out.terminal_budget) || i.pack_reconcile));
         i.pack_reconcile=false;
         i.backend->reconcile_after_target(i.draft,*i.session,out.emitted_tokens);
         i.mtp->defer_next_reconcile_completion(false);
         reconcile_draft_proposal_state(i.draft,*i.session);
         host_phase_mark("a reconcile");
+        if(i.next_device_seed.packet) host_phase_mark("a MTP epoch catch-up queued");
         if(verified.selection_receipt) {
             require(verified.selection_receipt->size()==out.emitted_tokens.size(),"MTP reconciled receipt length differs");
             out.selection_receipt=std::move(verified.selection_receipt);
@@ -781,6 +807,7 @@ HipMtpGreedyCycleResult HipMtpGreedyRuntime::cycle(const HipMtpTargetHiddenTicke
     out.proposed_candidates=static_cast<std::uint32_t>(i.candidates.size());
     auto pending=initial.predicted_token();
     try {
+        std::exchange(i.previous_feedback,{}).collect_feedback();
         if(transaction)transaction->reset();
         const auto& candidates=i.candidates;
         for(std::size_t index=0;;++index) {
@@ -1531,6 +1558,7 @@ std::vector<HipMtpServeLever> hip_mtp_serve_levers() {
         spec::cohort_round_draft_batch();
     return {
         {"mtp_device_accept","STRIX_MTP_DEVICE_ACCEPT",hip_mtp_device_accept_enabled(),hip_mtp_device_accept_enabled()?"1":"0"},
+        {"mtp_continuation",std::string(hip_mtp_continuation_lever.env),hip_mtp_continuation_enabled(),hip_mtp_continuation_enabled()?"1":"0"},
         {"mtp_resident_window",spec::mtp_resident_window_env,spec::mtp_resident_window_enabled(),
             spec::mtp_resident_window_enabled()?"1":"0"},
         {"mtp_window_graph",spec::mtp_window_graph_env,spec::mtp_window_graph_enabled(),

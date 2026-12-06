@@ -49,6 +49,7 @@ struct MtpWindowGraphKey {
     std::uint64_t allocation_generation = 0;
     std::array<std::uintptr_t, 5> bindings{};
     std::uint32_t pending = 0;
+    std::uint64_t continuation_epoch = 0;
     friend bool operator==(const MtpWindowGraphKey&, const MtpWindowGraphKey&) = default;
 };
 

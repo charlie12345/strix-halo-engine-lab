@@ -4,6 +4,7 @@
 #include <utility>
 #include <optional>
 #include "strix/spec/mtp/hip_mtp_draft_head.hpp"
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include "strix/spec/mtp/hip_mtp_resources.hpp"
 #include "strix/spec/mtp/hip_mtp_target_hidden.hpp"
 #include "strix/mtp_shared_execution_witness.hpp"
@@ -195,7 +196,7 @@ public:
 private:
     friend class HipMtpGreedyRuntime;
     void begin_cycle(std::uint32_t actual_pending_token,const HipMtpTargetHiddenTicket&,
-        std::shared_ptr<const std::uint32_t> device_seed);
+        HipMtpDeviceSeed device_seed);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

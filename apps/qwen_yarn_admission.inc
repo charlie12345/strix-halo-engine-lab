@@ -67,6 +67,7 @@ inline constexpr std::array yarn_environment_rules{
     YarnEnvironmentRule{"STRIX_MTP_WINDOW_GRAPH", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_RESIDENT_WINDOW", YarnEnvironmentClass::nonrotary, "0|1"},
     YarnEnvironmentRule{"STRIX_MTP_DEVICE_ACCEPT", YarnEnvironmentClass::nonrotary, "0|1"},
+    YarnEnvironmentRule{"STRIX_MTP_CONTINUATION", YarnEnvironmentClass::nonrotary, "0|1"},
     // Serving prompt-group size by load (STRIX_PROMPT_BATCH_AUTO) and sampled MTP acceptance (STRIX_MTP_SAMPLED_ACCEPT): both are inert on this route.
     // yarn_route_refusal refuses HTTP serving and MTP sampling before either reader runs, so the variables choose nothing and the composition profile
     // can export them (the sampled reader accepts rejection or coupled, src/token_sampling.cpp:68).
@@ -343,6 +344,8 @@ inline std::string yarn_environment_refusal(const Environment& environment, unsi
 inline std::string yarn_mtp_environment_refusal(const Options& o, const Environment& environment) {
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_HANDOFF", "1"))
         return "YaRN MTP with STRIX_MTP_DEVICE_HANDOFF=1 is not audited (the rotary reader ticket must outlive the deferred completion); set it to 0";
+    if (o.mtp.enabled && env_is(environment, "STRIX_MTP_CONTINUATION", "1"))
+        return "YaRN MTP with STRIX_MTP_CONTINUATION=1 requires qualification of deferred rotary readers; set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_RESIDENT_WINDOW", "1"))
         return "YaRN MTP with STRIX_MTP_RESIDENT_WINDOW=1 is not audited; set it to 0";
     if (o.mtp.enabled && env_is(environment, "STRIX_MTP_DEVICE_ACCEPT", "1"))

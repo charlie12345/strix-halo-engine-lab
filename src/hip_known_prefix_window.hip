@@ -3294,6 +3294,9 @@ bool HipKnownPrefixWindow::defers_state() const noexcept {
 bool HipKnownPrefixWindow::supports_empty_slot_commit() const noexcept {
     return impl_->supports_empty_slot_commit();
 }
+GdnWindowControl HipKnownPrefixWindow::deferred_gdn_control() const noexcept {
+    return impl_->gdn_deferred ? *impl_->gdn_control() : GdnWindowControl{};
+}
 void HipKnownPrefixWindow::commit_prefix(std::uint32_t n_keep,const GdnWindowControl* planned) {
     impl_->commit_prefix(n_keep,planned);
 }

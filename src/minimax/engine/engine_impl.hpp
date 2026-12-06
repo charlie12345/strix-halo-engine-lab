@@ -111,11 +111,8 @@ namespace mx = strix::minimax::xfer;
 namespace rtxpf = strix::minimax::rtxpf;
 using Clock = std::chrono::steady_clock;
 
-constexpr unsigned kWorld = 2;
-constexpr unsigned kQLocal = kQ / kWorld, kKVLocal = kKV / kWorld, kIdxLocal = kIdxQ / kWorld;
-static_assert(kv::pieces[kv::key].layers == kLayers && kv::rows[kv::key].width == kKVLocal &&
-              kv::rows[kv::value].width == kKVLocal && kv::rows[kv::index_key].width == msa::kIdxDim);
-constexpr unsigned kDenseLocal = kDense / kWorld, kExpertLocal = strix::plan::uniform_rank_cut(kExpertI, kWorld);
+static_assert(kv::pieces[kv::key].layers == kLayers && kv::rows[kv::key].width == kKV / pair::state::decl::minimax.world &&
+              kv::rows[kv::value].width == kv::rows[kv::key].width && kv::rows[kv::index_key].width == msa::kIdxDim);
 constexpr std::size_t kGatherRows = 256;  // G4's head gather chunk
 constexpr std::uint32_t kMaxStepRows = 8;
 constexpr std::size_t kControlBytes = std::size_t{64} << 10;
@@ -577,6 +574,7 @@ using namespace engine_detail;
 
 struct Engine::Impl {
     Options opt;
+    const unsigned kQLocal, kKVLocal, kIdxLocal, kDenseLocal, kExpertLocal;
     dist::Communicator& comm;
     PackReader pack;
     Lib lib;
@@ -1403,7 +1401,7 @@ struct Engine::Impl {
 
     void upload_step_tables(std::size_t tiles);
 
-    std::vector<std::uint32_t> step(std::span<const Row> rows);
+    std::vector<std::uint32_t> step(std::span<const Row> rows, const pair::TpBinding* stage = nullptr, std::span<float> seam = {});
 
     void set_trace(bool on) {
         if (on && tev.empty()) {

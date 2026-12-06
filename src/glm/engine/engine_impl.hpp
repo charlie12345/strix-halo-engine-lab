@@ -685,14 +685,14 @@ struct Engine::Impl {
 
     bool layers_forward(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp = nullptr,
                         unsigned l0 = 0, unsigned l1 = ~0U, DecodeInputs* pinned = nullptr, bool pair_head = false,
-                        const Exchange::MergeCtl* verify_control = nullptr);
+                        const Exchange::MergeCtl* verify_control = nullptr, bool grouped = false);
 
     void enqueue_layer_body(std::span<const Row> rows, unsigned n_layers, ForwardKind kind, const SpecRows* sp,
                             unsigned l0, unsigned l1, bool seqpar, bool exchange_selected);
 
     void enqueue_head(unsigned rows, unsigned* flags, unsigned flag_stride, bool draft = false);
 
-    std::vector<std::uint32_t> step(std::span<const Row> rows);
+    std::vector<std::uint32_t> step(std::span<const Row> rows, const pair::TpBinding* stage = nullptr, std::span<float> seam = {});
 
     // Per-layer residuals of row 0 (identity comparisons, one load): out[t][l][4][4096] after every layer l < n_layers.
     std::vector<float>* layer_dump = nullptr;
@@ -785,11 +785,14 @@ struct Engine::Impl {
     // Device regions of one slot's snapshot, in serialization order (frontier caps the DSA prefix).
     template <typename F>
     void for_each_state_region(std::uint32_t slot, std::uint64_t frontier, F&& f,
-                               strix::state::RawRows index_rows = strix::state::RawRows::full) const {
+                               strix::state::RawRows index_rows = strix::state::RawRows::full,
+                               unsigned first_layer = 0, unsigned end_layer = ~0U) const {
         if (index_rows != strix::state::RawRows::full && kv_shard)
             throw std::invalid_argument("state layout: the DSA index tail form needs the unsharded DSA (a kv-sharded slot "
                                         "serializes its owned prefix, kvshard::owned_prefix)");
-        for (const LayerW& w : layers) {
+        const auto limit = std::min<std::size_t>(end_layer, layers.size());
+        for (std::size_t layer = first_layer; layer < limit; ++layer) {
+            const LayerW& w = layers[layer];
             if (w.kda) {
                 const std::size_t s = static_cast<std::size_t>(kda_heads) * kKdaDim * kKdaDim, c = 3ULL * kda_heads * kKdaDim * 3;
                 f(w.kst.S + slot * s, s * 4);
@@ -809,22 +812,24 @@ struct Engine::Impl {
     }
 
     std::size_t state_payload_bytes(std::uint32_t slot, std::uint64_t frontier,
-                                    strix::state::RawRows index_rows = strix::state::RawRows::full) const {
+                                    strix::state::RawRows index_rows = strix::state::RawRows::full,
+                                    unsigned first_layer = 0, unsigned end_layer = ~0U) const {
         std::size_t total = 0;
-        for_each_state_region(slot, frontier, [&](const void*, std::size_t bytes) { total += bytes; }, index_rows);
+        for_each_state_region(slot, frontier, [&](const void*, std::size_t bytes) { total += bytes; }, index_rows, first_layer, end_layer);
         return total;
     }
 
     // One sized buffer, copies queued on the engine stream (ordered after its pending work), one sync.
-    std::vector<std::uint8_t> state_bytes(std::uint32_t slot, std::uint64_t frontier = ~std::uint64_t{0}) {
+    std::vector<std::uint8_t> state_bytes(std::uint32_t slot, std::uint64_t frontier = ~std::uint64_t{0},
+                                          unsigned first_layer = 0, unsigned end_layer = ~0U) {
         const std::size_t key_bytes = kv_shard ? sizeof(kvshard::SnapshotKey) : 0;
-        const std::size_t payload = state_payload_bytes(slot, frontier);
+        const std::size_t payload = state_payload_bytes(slot, frontier, strix::state::RawRows::full, first_layer, end_layer);
         std::vector<std::uint8_t> out(key_bytes + payload);
         std::size_t o = key_bytes;
         for_each_state_region(slot, frontier, [&](const void* p, std::size_t bytes) {
             if (bytes) hip_ok(hipMemcpyAsync(out.data() + o, p, bytes, hipMemcpyDeviceToHost, stream), "state");
             o += bytes;
-        });
+        }, strix::state::RawRows::full, first_layer, end_layer);
         hip_ok(hipStreamSynchronize(stream), "state sync");
         if (kv_shard) {
             const auto key = kvshard::snapshot_key(opt.capacity, opt.rank, std::min(opt.capacity, frontier), payload);

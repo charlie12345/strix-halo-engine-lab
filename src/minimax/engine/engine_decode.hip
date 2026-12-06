@@ -1,4 +1,5 @@
 #include "engine_impl.hpp"
+#include "strix/pair/tp_binding.hpp"
 
 namespace strix::minimax::engine {
 
@@ -914,10 +915,15 @@ void Engine::Impl::upload_step_tables(std::size_t tiles) {
     hip_ok(hipEventRecord(tab_free, nullptr), "cache table event");
 }
 
-std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
+std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows, const pair::TpBinding* stage, std::span<float> seam) {
     if (parked.open && !child_bank) throw std::logic_error("step: parked bank must remain frozen");
     const std::size_t n = rows.size();
     if (n == 0 || n > opt.step_rows) throw std::invalid_argument("step: target row capacity");
+    if (stage) {
+        pair::check_tp_stage(*stage, opt.rank, opt.world, kLayers, n, kHidden, seam.size());
+        no_task("grouped step");
+        if (tracing() || taps_on) throw std::invalid_argument("grouped step needs tracing and draft taps off");
+    }
     if (n > kMaxStepRows && (!linears_opt || !moe_opt || strix::moe_core::route_tap_active()))
         throw std::invalid_argument("MiniMax wide step requires the packed decode bodies");
     std::vector<std::uint32_t> toks(n);
@@ -944,7 +950,7 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         }
     } tile_owner{*this};
     update_step_tables(rows);
-    const bool ahead = n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
+    const bool ahead = !stage && n <= kMaxStepRows && use_xfer() && xf->options().run_ahead_jobs != 0U && moe_opt && !pf_active &&
                        !profiling && !tracing() && !mom_on && !strix::moe_core::route_tap_active();
     auto enqueue_embed = [&] { embed_rows(toks.data(), n, ahead); };
     auto enqueue_layers = [&] { layers_forward(n, rows, 0, 0, kLayers); };
@@ -954,7 +960,23 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
         mx::argmax_exchange(*xf, logits, static_cast<unsigned>(n), static_cast<unsigned>(vn), static_cast<unsigned>(vn),
                             opt.rank == 0 ? 0U : static_cast<std::uint32_t>(kVocabPad), calls, out_ids_d);
     };
-    if (ahead) {
+    if (stage) {
+        if (stage->layer_begin == 0U) {
+            enqueue_embed();
+        } else {
+            hip_ok(hipMemcpy(h, seam.data(), seam.size_bytes(), hipMemcpyHostToDevice), "grouped residual in");
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, rmsnorm_gemma_kernel, dim3(static_cast<unsigned>(n)), dim3(256), 0,
+                                 nullptr, h, layers[stage->layer_begin - 1U].w_next, hn, kHidden);
+        }
+        layers_range(n, rows, 0, 0, stage->layer_begin, stage->layer_end);
+        if (!stage->head) {
+            hip_ok(hipMemcpy(seam.data(), h, seam.size_bytes(), hipMemcpyDeviceToHost), "grouped residual out");
+            if (use_xfer()) xf->drain();
+            ++calls;
+            ++prof.calls;
+            return {};
+        }
+    } else if (ahead) {
         // Retire host staging before handing the launch array to its worker.
         hip_ok(hipEventSynchronize(tok_free), "token staging free");
         const bool first = !run_ahead;
@@ -984,6 +1006,10 @@ std::vector<std::uint32_t> Engine::Impl::step(std::span<const Row> rows) {
     ++calls;
     ++prof.calls;
     return out;
+}
+
+std::vector<std::uint32_t> Engine::step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam) {
+    return impl_->step(rows, &stage, seam);
 }
 
 std::vector<float> Engine::Impl::gate_residual(std::span<const std::uint32_t> toks, unsigned n_layers) {

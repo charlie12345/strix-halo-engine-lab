@@ -490,7 +490,10 @@ Engine::Impl::Impl(Options o, dist::Communicator* c) : opt(std::move(o)), comm(c
     if (seqpar_policy == "auto" && !seqpar_eligible && opt.world == 2)
         std::fprintf(stderr, "glm prefill seqpar auto declined: %s; legacy path\n",
                      kv_shard || kv_shard_auto ? "kv-shard policy" : opt.external_exchange ? "external exchange" : "no TP2 communicator");
-    if (opt.world != 1 && opt.world != 2) throw std::invalid_argument("world must be 1 or 2");
+    if (opt.world != 1 && opt.world != reference_world) throw std::invalid_argument("world must be 1 or the reference TP width");
+    if (opt.rank >= opt.world || (opt.world == reference_world && comm &&
+                                  (comm->group().world != opt.world || comm->group().rank != opt.rank)))
+        throw std::invalid_argument("GLM needs a matching TP rank and communicator");
     // STRIX_GLM_LOAD_TEST=1: one rank's slice loaded without a peer (load timing only; any forward throws).
     load_test = opt.world == 2 && comm == nullptr && std::getenv("STRIX_GLM_LOAD_TEST") != nullptr &&
                 std::string(std::getenv("STRIX_GLM_LOAD_TEST")) == "1";
@@ -1798,6 +1801,12 @@ void Engine::restore_trunk_logits() {
 }
 std::vector<std::uint8_t> Engine::state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const {
     return impl_->state_bytes(slot, frontier);
+}
+std::vector<std::uint8_t> Engine::state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                    unsigned first_layer, unsigned end_layer) const {
+    if (slot >= impl_->opt.slots || first_layer >= end_layer || end_layer > impl_->opt.layers || impl_->kv_shard)
+        throw std::invalid_argument("state_bytes_layers: slot, layer range or KV layout");
+    return impl_->state_bytes(slot, frontier, first_layer, end_layer);
 }
 void Engine::restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier) {
     impl_->restore_state(slot, bytes, frontier);

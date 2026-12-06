@@ -7,6 +7,8 @@
 #include "../src/model_graph/deepseek41_adapter.hpp"
 #include "strix/deepseek41_device_forward.hpp"
 #include "strix/deepseek41_pair_defaults.hpp"
+#include "strix/ds41_dense_geometry.hpp"
+#include "strix/pair/tp_binding.hpp"
 #include "strix/ds41_engram_tp.hpp"
 #include "strix/deepseek41_session_cache.hpp"
 #include "strix/ds41_pipeline_dspark.hpp"
@@ -32,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <iostream>
@@ -128,6 +131,8 @@ struct Args {
     bool session_validate_only = false;
     bool session_hash_only = false;
     std::uint32_t first_layer = 0;
+    std::uint32_t tp_world = strix::ds41::dense_geometry::kTpWorld;
+    std::uint32_t tp_grouped_cut = 0;
     bool stage_once = false;
     unsigned stage_sessions = 0;   // --stage-sessions N: exit after N sessions (0: serve until killed; --stage-once = 1)
     unsigned stage_timeout = 600;  // seconds a TAIL waits inside a session for the FRONT's next request
@@ -1604,10 +1609,11 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     const auto t0 = std::chrono::steady_clock::now();
     // no transport: one node alone (world 1; with --stream-experts the experts are read from the file per layer)
     const bool single = transport == nullptr;
+    const auto world = single ? 1U : a.tp_world;
     std::unique_ptr<strix::dist::Communicator> comm_owner;
     // max message 1 MB: a verify window's STEP frame or its rows' logits slices (<= 1 MB control chunks) in one exchange
     if (!single)
-        comm_owner = std::make_unique<strix::dist::Communicator>(strix::dist::Group{rank, 2U, 1U, 0x64733431ULL}, std::move(transport),
+        comm_owner = std::make_unique<strix::dist::Communicator>(strix::dist::Group{rank, world, 1U, 0x64733431ULL}, std::move(transport),
                                                                  std::move(direct), std::size_t{1} << 20U);
     if (comm_owner) {  // both ranks must run the same product profile
         auto& comm = *comm_owner;
@@ -1620,7 +1626,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     o.layers = a.layers;
     o.max_positions = a.max_positions;
     o.rank = rank;
-    o.world = single ? 1U : 2U;
+    o.world = world;
     o.communicator = comm_owner.get();
     o.stream_experts = a.stream_experts;
     o.op_hashes = a.op_hashes;
@@ -1661,17 +1667,17 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
     }
     strix::deepseek41::DeviceForward fwd(a.model, o);
     if (a.role == "pipeline-record") {
-        record_front(a, fwd, rank, single ? 1U : 2U, print);
+        record_front(a, fwd, rank, world, print);
         return;
     }
     if (a.role == "pipeline-stage") {
         if (print)
-            std::printf("rank %u of %u (%s): pipeline TAIL, layers [%u, %u) + head, device weights %.2f GiB loaded in %.1f s\n", rank, single ? 1U : 2U,
+            std::printf("rank %u of %u (%s): pipeline TAIL, layers [%u, %u) + head, device weights %.2f GiB loaded in %.1f s\n", rank, world,
                         single ? (a.stream_experts ? "one node, experts streamed from the file" : "one node") : comm_owner->transport_name().c_str(),
                         a.first_layer, a.layers, static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds());
         kPeerChunk = a.stage_peer_chunk;
         kComm = comm_owner.get();
-        if (rank == 0U) serve_stage(a, fwd, single ? 1U : 2U, comm_owner.get());
+        if (rank == 0U) serve_stage(a, fwd, world, comm_owner.get());
         else follow_stage(a, fwd, comm_owner.get());
         return;
     }
@@ -1689,7 +1695,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                     static_cast<unsigned long long>(state.digest()), path.c_str());
     };
     if (print)
-        std::printf("rank %u of %u (%s): layers [0, %u), device weights %.2f GiB loaded in %.1f s\n", rank, single ? 1U : 2U,
+        std::printf("rank %u of %u (%s): layers [0, %u), device weights %.2f GiB loaded in %.1f s\n", rank, world,
                     single ? (a.stream_experts ? "one node, experts streamed from the file" : "one node") : comm_owner->transport_name().c_str(), a.layers,
                     static_cast<double>(fwd.weight_bytes()) / 1073741824.0, fwd.load_seconds());
     if (print && !fwd.overlay_description().empty()) std::printf("weights overlay: %s\n", fwd.overlay_description().c_str());
@@ -1799,7 +1805,7 @@ void run_rank(const Args& a, std::uint32_t rank, std::unique_ptr<strix::dist::Tr
                aba_routes = a.aba_flags.find("routes") != std::string::npos, aba_cfast = a.aba_flags.find("cfast") != std::string::npos,
                aba_swz = a.aba_flags.find("swz") != std::string::npos, aba_erows = a.aba_flags.find("erows") != std::string::npos;
     const int erows_start = strix::ds41::moe_kernel_tuning().rows;  // STRIX_DS41_EXPERT_ROWS as started
-    const auto slice = strix::ds41::vocab_slice(129280U, single ? 1U : 2U, single ? 0U : rank);
+    const auto slice = strix::ds41::vocab_slice(129280U, world, single ? 0U : rank);
     std::vector<float> slice_host(slice.count);
     for (std::uint32_t arm = 0; arm < arms; ++arm) {
     if (a.aba != 0U) {
@@ -2123,6 +2129,12 @@ int main(int argc, char** argv) try {
         else if (s == "--print-plan") a.print_plan = true;
         else if (s == "--role") a.role = next();
         else if (s == "--first-layer") a.first_layer = static_cast<std::uint32_t>(std::stoul(next()));
+        else if (s == "--tp-grouped-cut") {
+            const auto cut = std::stoul(next());
+            if (cut == 0 || cut >= std::numeric_limits<std::uint32_t>::max())
+                throw std::invalid_argument("--tp-grouped-cut needs a positive layer index");
+            a.tp_grouped_cut = static_cast<std::uint32_t>(cut);
+        }
         else if (s == "--stage-listen") a.stage_listen = next();
         else if (s == "--stage-token-file") a.stage_token_file = next();
         else if (s == "--stage-once") a.stage_once = true;
@@ -2183,6 +2195,18 @@ int main(int argc, char** argv) try {
         else if (s == "--op-timing-out") a.op_timing_out = next();
         else if (a.model.empty()) a.model = s;
         else throw std::invalid_argument("unknown argument " + s);
+    }
+    if (a.tp_grouped_cut != 0U) {
+        if (a.first_layer != 0U || a.transport == "single" || a.transport == "emulate")
+            throw std::invalid_argument("--tp-grouped-cut needs a pair link and supplies --first-layer");
+        const auto plan = strix::pair::tp_cut(a.tp_grouped_cut, a.layers, a.tp_world);
+        const auto binding = strix::pair::bind_tp(plan, a.rank, a.layers, a.tp_world);
+        if (a.role != (binding.head ? "pipeline-stage" : "pipeline-record"))
+            throw std::invalid_argument("--tp-grouped-cut needs pipeline-record on the front or pipeline-stage on the tail");
+        a.rank = binding.rank;
+        a.tp_world = binding.world;
+        a.first_layer = binding.layer_begin;
+        a.layers = binding.layer_end;
     }
     if (a.describe) {
         if (a.model.empty()) throw std::invalid_argument("usage: strix-deepseek41-rank MODEL.gguf --describe-json");

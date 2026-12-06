@@ -15,6 +15,7 @@
 // calls; the engine owns weights and state, seams own only their scratch.
 #include "glm/spec/glm_spec_merge.hpp"
 #include "strix/session/embed_splice.hpp"
+#include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/pair/producer_publish.hpp"
 #include "strix/block_summary_state.hpp"
 #include "strix/weight/resident_slices.hpp"
@@ -35,6 +36,7 @@
 namespace strix::dist {
 class Communicator;
 }
+namespace strix::pair { struct TpBinding; }
 
 namespace strix::serve {
 class DecodeOverlap;
@@ -364,9 +366,11 @@ inline const char* identity_mode_name(IdentityMode mode) {
 }
 inline constexpr unsigned kPrefillIu4Layer = 44U;
 
+inline constexpr auto reference_world = static_cast<std::uint32_t>(model_data::glm_5_3_flash::pair::world);
+
 struct Options {
     std::string model_dir;
-    std::uint32_t rank = 0, world = 2;   // world 1 = one node (all heads / full I / full vocab)
+    std::uint32_t rank = 0, world = reference_world;   // group-local; world 1 holds the full tensors
     std::uint32_t slots = 1;
     std::uint64_t capacity = 8192;       // positions per slot (multiple of 4)
     bool auto_rows = false;             // recheck admission after communication growth, before weights
@@ -448,6 +452,9 @@ public:
     // One target forward within the loaded workspace; returns each row's merged greedy token.
     [[nodiscard]] std::uint32_t max_step_rows() const;
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    // The front pair writes its FP32 HC streams to seam; the tail pair reads
+    // the same streams and returns the head's decisions. See pair::bind_tp.
+    std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     void with_decode_overlap(::strix::serve::DecodeOverlap& overlap, const std::function<void()>& forward);
     // Reset a slot (sequence start): token caches emptied, KDA / conv state zeroed.
     void reset(std::uint32_t slot);
@@ -594,6 +601,9 @@ public:
     // closed below it (positions written by rejected verify rows beyond the frontier are excluded); KDA S / conv in full
     // (call flush first).
     std::vector<std::uint8_t> state_bytes_upto(std::uint32_t slot, std::uint64_t frontier) const;
+    // Same per-layer bytes for the half-open target range of a grouped stage.
+    std::vector<std::uint8_t> state_bytes_layers(std::uint32_t slot, std::uint64_t frontier,
+                                                unsigned first_layer, unsigned end_layer) const;
     // Inverse of state_bytes_upto (same capacity / layers / mtp): reset(slot), then every segment written back, so the
     // slot continues at `frontier` as if it had run there (G4 runs across turns; gate SR). Throws on a size mismatch.
     void restore_state(std::uint32_t slot, std::span<const std::uint8_t> bytes, std::uint64_t frontier);

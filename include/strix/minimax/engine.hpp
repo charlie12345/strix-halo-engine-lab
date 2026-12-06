@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace strix::xport { template<class Traits> class Channel; }
+namespace strix::pair { struct TpBinding; }
 namespace strix::minimax::xfer {
 struct MinimaxTraits;
 using Exchanger = strix::xport::Channel<MinimaxTraits>;
@@ -46,6 +47,7 @@ struct Options {
     // 0 = STRIX_MM_PF_GROUP. Bit-neutral: chunk bits do not depend on the unit (strix/pair/prefill_group.hpp).
     std::uint32_t unit_chunks = 0;
     std::uint32_t step_rows = 8;    // serving target rows, within max_rows
+    std::uint32_t world = pair::state::decl::minimax.world;
 };
 
 struct LoadReport {
@@ -108,6 +110,9 @@ public:
     // One decode step of up to 8 rows; rows of one slot must have consecutive ascending positions (a verify window:
     // each row sees the rows before it, exactly as if they had been decoded one by one). Returns each row's greedy token.
     std::vector<std::uint32_t> step(std::span<const Row> rows);
+    // Both ranks call this with a binding from pair::bind_tp. The front pair
+    // writes the FP32 residual to seam; the tail pair reads it and runs the head.
+    std::vector<std::uint32_t> step_group(std::span<const Row> rows, const pair::TpBinding& stage, std::span<float> seam);
     // Resumable prefill (serve scheduler, qualification notes): prefill()'s chunks / groups paused between two layers.
     // begin opens it (one active plus one explicitly parked parent); resume runs at most `layers` (>= 1) more layers and returns true with *next = the
     // greedy token once complete. The slot's caches and the token are bit-identical to prefill() (the same kernel calls,
@@ -193,6 +198,8 @@ public:
     // (rank r = KV heads 2r, 2r + 1; the index key is replicated). n * 60 * 1280 bytes. No exchange.
     static constexpr std::size_t kStateRowBytes = kv::pieces[kv::key].layers * kv::layer_row_bytes;
     void export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const;
+    void export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n,
+                            unsigned first_layer, unsigned end_layer, void* host) const;
     void import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host);
     // One layer's block of that blob (K [n][256], V [n][256], index key [n][128]): n * 1280 bytes.
     void import_layer(std::uint32_t slot, unsigned layer, std::uint64_t pos0, std::uint64_t n, const void* host);

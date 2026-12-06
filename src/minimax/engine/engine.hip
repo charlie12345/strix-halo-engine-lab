@@ -93,7 +93,15 @@ void Engine::Impl::xb_warm_o(unsigned layer) {
     ++xb_warm_o_count;
 }
 
-Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c), pack(opt.model_dir), lib(pack) {
+Engine::Impl::Impl(Options o, dist::Communicator& c)
+    : opt([&] {
+          if (o.world != pair::state::decl::minimax.world || o.rank >= o.world ||
+              c.group().rank != o.rank || c.group().world != o.world)
+              throw std::invalid_argument("MiniMax needs a matching reference TP group");
+          return std::move(o);
+      }()),
+      kQLocal(kQ / opt.world), kKVLocal(kKV / opt.world), kIdxLocal(kIdxQ / opt.world), kDenseLocal(kDense / opt.world),
+      kExpertLocal(strix::plan::uniform_rank_cut(kExpertI, opt.world)), comm(c), pack(opt.model_dir), lib(pack) {
     // Defaults-on resolver first (mm_defaults.hpp): every default-ON item's value (or its off value under
     // STRIX_MM_BASELINE=1) is in the environment before any switch below is read. The apps call it at start-up.
     defaults::apply();
@@ -105,7 +113,6 @@ Engine::Impl::Impl(Options o, dist::Communicator& c) : opt(std::move(o)), comm(c
     // Exported defaults are noted so later reads record them as default (receipt "set" = user values only).
     for (const auto& [sw, dv] : {std::pair{"STRIX_MMX_LINEAR_V", "4"}, std::pair{"STRIX_MMX_MOE_WIDE", "2"}})
         if (std::getenv(sw) == nullptr && ::setenv(sw, dv, 0) == 0) strix::envcfg::note_default_export(sw, dv);
-    if (opt.rank >= kWorld) throw std::invalid_argument("rank must be 0 or 1");
     if (opt.max_rows < kMaxStepRows) throw std::invalid_argument("max_rows < 8");
     if (opt.step_rows < kMaxStepRows || opt.step_rows > std::min(opt.max_rows, exec::kCohortTableMaxRows))
         throw std::invalid_argument("MiniMax step rows exceed the resident workspace");
@@ -821,7 +828,7 @@ void Engine::Impl::load_sp4_decode() {
     namespace w = strix::weight;
     const auto want = sa::parse_request(defaults::prefill_policy(strix::envcfg::text).decode_sp4);
     if (!want.any()) return;
-    const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, kWorld};
+    const sa::Dims d{kHidden, kQ, kKV, kVocab, kVocabPad, kLayers, opt.world};
     const char* pe = strix::envcfg::text("STRIX_MM_SP4_PACK");
     const std::string path = pe != nullptr && *pe != '\0' ? std::string(pe) : opt.model_dir + "/minimax-attn-head.sp4t.pack";
     const char* pin_env = strix::envcfg::text("STRIX_MM_SP4_PACK_ID");
@@ -1121,6 +1128,11 @@ std::uint32_t Engine::max_step_rows() const { return impl_->opt.step_rows; }
 void Engine::copy_slot(std::uint32_t dst, std::uint32_t src, std::uint64_t positions) { impl_->copy_slot(dst, src, positions); }
 void Engine::export_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, void* host) const {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(host), true);
+}
+void Engine::export_rows_layers(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n,
+                                unsigned first_layer, unsigned end_layer, void* host) const {
+    if (first_layer >= end_layer || end_layer > kLayers) throw std::invalid_argument("export_rows_layers: layer range");
+    impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(host), true, first_layer, end_layer);
 }
 void Engine::import_rows(std::uint32_t slot, std::uint64_t pos0, std::uint64_t n, const void* host) {
     impl_->state_rows(slot, pos0, n, static_cast<std::uint8_t*>(const_cast<void*>(host)), false);

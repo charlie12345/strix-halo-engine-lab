@@ -4,6 +4,7 @@
 #include "strix/spec/verify/resident_block_policy.hpp"
 #include "strix/token_sampling.hpp"
 #include "strix/token_sampling_device.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -143,14 +144,14 @@ void check_resident_default_policy() {
     constexpr TokenSamplingPolicy policy{.temperature = 0.6F};
     constexpr TokenSamplerOptions options;
     const TokenSampler sampler(policy, options);
-    const char* mode = std::getenv("STRIX_RESIDENT_DRAFT_VERIFY");
+    const char* mode = ::strix::levers::raw("STRIX_RESIDENT_DRAFT_VERIFY");
     const bool automatic = !mode || !*mode;
     const bool forced = mode && std::string_view(mode) == "1";
     expect(spec::resident_block_pass_requested(nullptr, true) == forced,
            "greedy resident verification requires the explicit override");
     expect(!spec::served_block_verify_enabled(false), "automatic drafter keeps its incumbent source selector");
     const bool named = spec::served_block_verify_enabled(true);
-    const char* named_mode = std::getenv("STRIX_SERVE_BLOCK_VERIFY");
+    const char* named_mode = ::strix::levers::raw("STRIX_SERVE_BLOCK_VERIFY");
     expect(named == ((automatic || forced) && (envcfg::parse_flag(named_mode, true, EnvFlagMatch::exact))),
            "a named block uses resident verification by default with an A/B override");
     expect(spec::served_block_verify_rows(0U, true, true, false) ==

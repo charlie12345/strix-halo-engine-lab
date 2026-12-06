@@ -24,6 +24,7 @@
 #include "glm/prefill/glm_prefill.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -1148,7 +1149,7 @@ void test_hc_mixnorm(std::mt19937& g) {
             hok(hipDeviceSynchronize(), "mixnorm setup");  // poison memsets run on the null stream; s is non-blocking
             P::hc_norm_factor_rows(dX, rr, R, s);
             for (unsigned mode = 0; mode < 3; ++mode) {  // isolated tail, full v2, already-normalized v2
-                if (const char* v = std::getenv("STRIX_GLM_PF_HC"); mode == 2 && v && std::string(v) == "1") continue;
+                if (const char* v = ::strix::levers::raw("STRIX_GLM_PF_HC"); mode == 2 && v && std::string(v) == "1") continue;
                 float *ma[2], *mb[2], *ya[2], *yb[2];
                 unsigned *fla[2], *flb[2];
                 std::vector<unsigned> flags(R + guard, 0xA5A5A5A5U);
@@ -1829,7 +1830,7 @@ void test_hc_expand_norm(std::mt19937& g) {
 void bench_hc_seam(std::mt19937& g) {
     constexpr unsigned n = kHc * kHidden;
     unsigned R = 4096;
-    if (const char* e = std::getenv("STRIX_GLM_PF_HCBENCH_ROWS")) R = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_PF_HCBENCH_ROWS")) R = static_cast<unsigned>(std::strtoul(e, nullptr, 10));
     const std::size_t nf = static_cast<std::size_t>(R) * n, nx = static_cast<std::size_t>(R) * kHidden;
     float *dX = up(rnd(nf, g, 1.0F)), *dY = up(rnd(nx, g, 1.0F));
     const auto Q1 = rnd(nx, g, 1.0F);
@@ -1906,7 +1907,7 @@ int main(int argc, char** argv) {
     }
     const bool want_timing = !(argc > 2 && std::string(argv[2]) == "--no-timing");
     std::mt19937 g(20261025);
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr) {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr) {
         const std::string mode(only);
         if (mode == "hcexpand-config") {
             try { std::printf("hc-expand-bw=%d\n", P::hc_expand_bw_enabled() ? 1 : 0); }
@@ -1925,31 +1926,31 @@ int main(int argc, char** argv) {
             return failures ? 1 : 0;
         }
     }
-    const char* dense_bench = std::getenv("STRIX_GLM_PF_DENSE_BENCH");
+    const char* dense_bench = ::strix::levers::raw("STRIX_GLM_PF_DENSE_BENCH");
     const bool bench_dense = want_timing && dense_bench != nullptr && std::string(dense_bench) == "1";
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "dense") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "dense") {
         test_dense_rows_v2(g, bench_dense);  // fixture-free; CASES_DIR may be a placeholder
         test_dense_rows_v3(g, bench_dense);
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mixnorm") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mixnorm") {
         test_hc_mixnorm(g);  // fixture-free; bitwise except stress-2 NaN payloads
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcfuse") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcfuse") {
         test_hc_expand_norm(g);  // fixture-free
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcbench") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hcbench") {
         test_hc_expand_norm(g);  // the bitwise gate first (all stress inputs, hoist 0 / 1 / 2)
         if (failures == 0) bench_hc_seam(g);
         std::printf("checks: %d failures: %d\n", checks, failures);
         return failures ? 1 : 0;
     }
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mla") {
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "mla") {
         g_only_mla = true;
         test_dsa(argv[1], g);
         std::printf("checks: %d failures: %d\n", checks, failures);
@@ -1962,7 +1963,7 @@ int main(int argc, char** argv) {
     test_hc_rows_v2(argv[1], g);
     test_hc_mixnorm(g);
     test_hc_expand_norm(g);
-    if (const char* only = std::getenv("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;
+    if (const char* only = ::strix::levers::raw("STRIX_GLM_PF_TEST_ONLY"); only != nullptr && std::string(only) == "hc") g_only_hc = true;
     if (!g_only_hc) {
         test_kda(argv[1], g);
         test_dsa(argv[1], g);

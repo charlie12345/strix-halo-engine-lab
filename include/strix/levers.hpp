@@ -7,8 +7,7 @@
 // Outside a request, launchers read the environment first and then the process LeverSet.
 // A request scope supplies the values already admitted for its submission. Startup-only settings stay in
 // the process layers.
-// Compatibility shim: until every read site is converted, publishing also exports the value to the process
-// environment (export_environment), so unconverted getenv sites read identical values.
+// Startup compatibility exports remain visible to the environment and child processes.
 //
 // Header-only, host-only, no device types.
 
@@ -112,7 +111,6 @@ struct LeverSet {
 }
 
 namespace detail {
-inline thread_local const LeverSet* request = nullptr;
 inline std::atomic<bool> has_process_values{false};
 
 struct Store {
@@ -143,21 +141,35 @@ inline void record(std::string_view name, std::string_view value, Source source,
 // any pointer returned for a request value is valid only for that lifetime.
 class RequestScope {
 public:
-    explicit RequestScope(const LeverSet& set) noexcept : previous_(detail::request) {
-        detail::request = &set;
-    }
-    RequestScope(const LeverSet&&) = delete;
+    enum class Layer { prompt, startup };
+
+    explicit RequestScope(const LeverSet& set, Layer layer = Layer::prompt) noexcept
+        : set_(set), layer_(layer), previous_(current_) { current_ = this; }
+    RequestScope(const LeverSet&&, Layer = Layer::prompt) = delete;
     RequestScope(const RequestScope&) = delete;
     RequestScope& operator=(const RequestScope&) = delete;
-    ~RequestScope() { detail::request = previous_; }
+    ~RequestScope() { current_ = previous_; }
 
 private:
-    const LeverSet* previous_;
+    friend const char* request_raw(std::string_view) noexcept;
+    friend const char* raw(const char*) noexcept;
+    static const char* lookup(std::string_view name, bool prompt_only) noexcept {
+        for (auto scope = current_; scope; scope = scope->previous_) {
+            if (prompt_only && scope->layer_ != Layer::prompt) continue;
+            if (const auto* entry = scope->set_.get(name)) return entry->value.c_str();
+        }
+        return nullptr;
+    }
+
+    inline static thread_local const RequestScope* current_ = nullptr;
+    const LeverSet& set_;
+    Layer layer_;
+    const RequestScope* previous_;
 };
 
+// A prompt admission may choose an identity independently of its startup value.
 [[nodiscard]] inline const char* request_raw(std::string_view name) noexcept {
-    const auto* entry = detail::request ? detail::request->get(name) : nullptr;
-    return entry ? entry->value.c_str() : nullptr;
+    return RequestScope::lookup(name, true);
 }
 
 // Records one resolved value in the process LeverSet (no environment change).
@@ -172,7 +184,7 @@ inline void publish(std::string_view name, std::string_view value, Source source
     return s.set;
 }
 
-// Compatibility shim: the environment export unconverted getenv sites still need.
+// Compatibility shim for startup exports and environment-based tools.
 inline bool export_environment(const char* key, const char* value) {
 #ifdef _WIN32
     return _putenv_s(key, value) == 0;
@@ -194,10 +206,8 @@ inline void publish_if_unset(const char* key, const char* value) {
     (void)export_environment(key, value);
 }
 
-// The accessor launchers use instead of getenv(name): nullptr when unset. Request values override the process
-// layers for converted readers. Use envcfg helpers for recorded, validated process reads.
-[[nodiscard]] inline const char* raw(const char* name) noexcept {
-    if (const char* value = request_raw(name)) return value;
+// Startup-only reads and pointers retained beyond a request use the process layers.
+[[nodiscard]] inline const char* process_raw(const char* name) noexcept {
     if (const char* env = envcfg::lookup_unrecorded(name)) return env;
     if (!detail::has_process_values.load(std::memory_order_acquire)) return nullptr;
     auto& s = detail::store();
@@ -205,6 +215,35 @@ inline void publish_if_unset(const char* key, const char* value) {
     const auto it = s.strings.find(name);
     if (it == s.strings.end() || it->second.empty() || !it->second.back()) return nullptr;
     return it->second.back()->c_str();
+}
+
+// Capture the registered values selected at startup (including explicit environment overrides).
+// Names without a startup value retain the process fallback and the read-site default.
+[[nodiscard]] inline LeverSet capture_process() {
+    LeverSet set;
+    const auto recorded = published();
+    for (const auto& descriptor : registry()) {
+        const char* name = descriptor.name.data();
+        if (const char* value = process_raw(name)) {
+            const auto* entry = recorded.get(descriptor.name);
+            set.entries.push_back({std::string(descriptor.name), value,
+                                   entry && entry->value == value ? entry->source : Source::environment});
+        }
+    }
+    // A caller can publish a computed name that the literal census cannot see.
+    for (const auto& entry : recorded.entries) {
+        if (find(entry.name)) continue;
+        if (const char* value = process_raw(entry.name.c_str()))
+            set.set(entry.name, value, entry.value == value ? entry.source : Source::environment);
+    }
+    return set;
+}
+
+// The accessor launchers use instead of getenv(name): nullptr when unset.
+// Use envcfg helpers for recorded, validated process reads.
+[[nodiscard]] inline const char* raw(const char* name) noexcept {
+    if (const char* value = RequestScope::lookup(name, false)) return value;
+    return process_raw(name);
 }
 
 }  // namespace strix::levers

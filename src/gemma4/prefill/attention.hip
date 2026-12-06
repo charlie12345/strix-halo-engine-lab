@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::prefill {
 namespace {
@@ -414,18 +415,18 @@ __global__ __launch_bounds__(256) void flash_split(const float* q, const gpu::Kv
 } // namespace
 // Diagnostic: V operand prefetch group of the split kernel (identical bits).
 unsigned attention_group() {
-    static const unsigned group = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_GROUP"); return p ? unsigned(std::atoi(p)) : 2U; }();
+    static const unsigned group = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_GROUP"); return p ? unsigned(std::atoi(p)) : 2U; }();
     return group;
 }
 // Waves per head doubled by default (D256: 2, D512: 4; identical bits):
 // fewer accumulators per wave, twice the occupancy. STRIX_G4_PREFILL_ATTN_WIDE=0
 // restores one/two waves per head.
 bool attention_wide() {
-    static const bool wide = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_WIDE"); return !p || std::string_view(p) != "0"; }();
+    static const bool wide = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_WIDE"); return !p || std::string_view(p) != "0"; }();
     return wide;
 }
 bool attention_split_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_ATTN_SPLIT"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_ATTN_SPLIT"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 constexpr unsigned kAbsSegTiles = max_positions / 16U / 8U; // 512 tiles = 8192 keys
@@ -526,7 +527,7 @@ void attention_flash(const float* q, const gpu::KvRead* reads, unsigned rows, un
     // split keeps >= 32 key tiles. STRIX_G4_PREFILL_FLASH_SPLITS=n forces n (1 = off).
     unsigned splits = 1;
     if (workspace && context) {
-        static const unsigned forced = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_FLASH_SPLITS"); return p ? unsigned(std::atoi(p)) : 0U; }();
+        static const unsigned forced = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_FLASH_SPLITS"); return p ? unsigned(std::atoi(p)) : 0U; }();
         const unsigned groups = (rows + 15U) / 16U * (heads / group), tiles = context / 16U;
         splits = forced ? forced : std::max(1U, std::min({8U, (160U + groups - 1U) / groups, tiles / 32U}));
         while (splits > 1 && attn_core::dense::workspace_floats(rows, heads, dim, splits) * sizeof(float) > workspace_bytes) --splits;

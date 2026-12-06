@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include "strix/levers.hpp"
 
 namespace strix::ds41::prepared {
 // Default-discovered adapter; legacy loading remains the authority and overwrites the complete tensor
@@ -17,7 +18,7 @@ public:
     HipLoader(const std::filesystem::path& model, const std::filesystem::path& overlay,
               const deepseek41::TargetModel& target, unsigned rank, unsigned world, bool tp,
               const std::filesystem::path* trellis = nullptr, const std::string* sites = nullptr) : rank_(rank) {
-        const char* directory = std::getenv("STRIX_DS41_PREPARED_LOAD");
+        const char* directory = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
         if ((directory && std::strcmp(directory, "0") == 0) || world != 2) return;
         const bool automatic = !directory || !*directory;
         try {
@@ -94,7 +95,7 @@ private:
 // Per-tensor digest is SHA256(concatenated ASCII chunk SHA256s); never timed as a load benchmark.
 template<class Weights>
 void device_hashes(const Weights& weights, unsigned rank, hipStream_t stream) {
-    const char* flag = std::getenv("STRIX_DS41_WEIGHT_HASHES");
+    const char* flag = ::strix::levers::raw("STRIX_DS41_WEIGHT_HASHES");
     if (!flag || *flag != '1') return;
     if (hipStreamSynchronize(stream) != hipSuccess) throw std::runtime_error("weight hash stream drain failed");
     std::vector<std::uint8_t> host(staging_slots * chunk_bytes);

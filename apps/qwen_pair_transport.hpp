@@ -2,6 +2,7 @@
 #include "strix/qwen_prefill_pair.hpp"
 #include "../src/xport/pair_device_link.hpp"
 #include <cstdlib>
+#include "strix/levers.hpp"
 
 namespace strix::qwen_pp {
 // Qwen's pair link: the shared pair::DeviceLink (control on the host transport, seam pieces one way on the device
@@ -17,10 +18,10 @@ private:
         dist::OpenTransportOptions options;
         options.usb.rank = rank;
         options.spellings = {"usb4auto", "usb4gpu", "usb4-auto", false, false, false};
-        const char* value = std::getenv("STRIX_QWEN_PF_PIPE_TRANSPORT");
+        const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_TRANSPORT");
         std::string spec = value ? value : "usb4gpu";
         if (spec == "tcp") {
-            const char* peer = std::getenv("STRIX_QWEN_PF_PIPE_PEER");
+            const char* peer = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PEER");
             if (rank == 1U && !peer) throw std::invalid_argument("pair prefill TCP rank 1 requires --peer HOST (port 29872)");
             spec = rank == 0U ? "tcp-listen:29872" : "tcp-connect:" + std::string(peer) + ":29872";
             options.spellings.tcp = true;

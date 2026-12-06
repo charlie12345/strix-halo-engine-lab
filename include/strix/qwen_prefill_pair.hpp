@@ -15,14 +15,15 @@
 #include <thread>
 #include <chrono>
 #include <cstdio>
+#include "strix/levers.hpp"
 
 namespace strix::qwen_pp {
 inline bool pipe_enabled() {
-    const char* value = std::getenv("STRIX_QWEN_PF_PIPE");
+    const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE");
     return value && std::string_view(value) == "1";
 }
 inline bool pipe_profile_enabled() {
-    const char* value = std::getenv("STRIX_QWEN_PF_PIPE_PROFILE");
+    const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_PROFILE");
     return value && std::string_view(value) == "1";
 }
 // The pipe, staging contract and CRC are the shared two-stage seam (strix/pair/pipe.hpp); Qwen adds

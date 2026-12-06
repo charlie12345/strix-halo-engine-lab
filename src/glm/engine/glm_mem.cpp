@@ -3,6 +3,7 @@
 #include "strix/deploy/device.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/host_memory.hpp"
+#include "strix/levers.hpp"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -53,7 +54,7 @@ std::string fmt(const char* f, ...) {
 
 Probe::Probe(Paths p) : p_(std::move(p)), t0_(now_s()) {
     if (p_.drm_device.empty()) {
-        const char* device = std::getenv("STRIX_GLM_DRM_DEVICE");
+        const char* device = ::strix::levers::raw("STRIX_GLM_DRM_DEVICE");
         p_.drm_device = device && *device ? device : strix::deploy::first_drm_device();
     }
 }
@@ -231,12 +232,12 @@ Watchdog Watchdog::from_env(std::uint64_t host_budget) {
     // The default RSS limit covers the engine alone; budgeted caller memory must not read as a leak.
     w.max_rss = host_budget > std::numeric_limits<std::uint64_t>::max() - w.max_rss
                     ? std::numeric_limits<std::uint64_t>::max() : w.max_rss + host_budget;
-    if (const char* e = std::getenv("STRIX_GLM_WATCHDOG"); e != nullptr && std::string(e) == "0") w.enabled = false;
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_WATCHDOG"); e != nullptr && std::string(e) == "0") w.enabled = false;
     w.min_ram_headroom = env_gib("STRIX_GLM_WD_MIN_FREE_GIB", w.min_ram_headroom);
     w.max_swap_growth = env_gib("STRIX_GLM_WD_SWAP_GIB", w.max_swap_growth);
     w.max_rss = env_gib("STRIX_GLM_WD_RSS_GIB", w.max_rss);
     w.max_gtt_used = env_gib("STRIX_GLM_WD_GTT_GIB", w.max_gtt_used);
-    if (const char* e = std::getenv("STRIX_GLM_WD_PSI_FULL"); e != nullptr && *e) w.max_psi_full10 = std::strtod(e, nullptr);
+    if (const char* e = ::strix::levers::raw("STRIX_GLM_WD_PSI_FULL"); e != nullptr && *e) w.max_psi_full10 = std::strtod(e, nullptr);
     return w;
 }
 

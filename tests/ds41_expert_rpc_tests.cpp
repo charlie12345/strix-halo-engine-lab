@@ -7,6 +7,7 @@
 #include "strix/ds41_formats.hpp"
 #include "strix/ds41_moe.hpp"
 #include "strix/gguf_reader.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -540,8 +541,8 @@ int main() {
         test_plan_cases();
         test_split_combine(rng);
         test_loopback(rng);
-        if (const char* path = std::getenv("STRIX_DS41_EXPERTS_GGUF")) {
-            const char* layer = std::getenv("STRIX_DS41_LAYER");
+        if (const char* path = ::strix::levers::raw("STRIX_DS41_EXPERTS_GGUF")) {
+            const char* layer = ::strix::levers::raw("STRIX_DS41_LAYER");
             test_host_backend(path, layer ? static_cast<std::uint32_t>(std::atoi(layer)) : 20U, rng);
         }
     } catch (const std::exception& e) {

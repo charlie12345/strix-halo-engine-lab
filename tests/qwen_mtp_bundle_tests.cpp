@@ -1,5 +1,6 @@
 #include "../apps/qwen_effective_config.hpp"
 #include <iostream>
+#include "strix/levers.hpp"
 
 using namespace strix;
 using namespace strix::decode_cli;
@@ -499,7 +500,7 @@ int main(int argc,char** argv) try {
         const std::runtime_error error(failure);
         const auto status=retry_mtp_bundle_setup(state,error,[&] {
             ++attempts;
-            require(std::string(std::getenv("STRIX_PREFILL_PIPE"))=="0" && !std::getenv("STRIX_QSA_SCORE_RING_ROWS"),"retry restores requested environment");
+            require(std::string(::strix::levers::raw("STRIX_PREFILL_PIPE"))=="0" && !::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS"),"retry restores requested environment");
             require(qpf2k::defaulted_items==previous_defaulted,"retry restores default provenance");
             require(!parse(identity_base).mtp.enabled,"bundle failure retries serial even with adjacent bundle");
             const auto serial_config=resolve_identity(parse(identity_base));

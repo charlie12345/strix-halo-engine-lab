@@ -19,6 +19,7 @@
 #include "strix/env_arms.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -609,7 +610,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (kArms > 2) {  // the other STRIX_ATTN_FLASH_PF loop (pipelined loads vs single stage) on arm 23: bitwise
-                const char* had = std::getenv("STRIX_ATTN_FLASH_PF");
+                const char* had = ::strix::levers::raw("STRIX_ATTN_FLASH_PF");
                 const std::optional<std::string> keep = had ? std::optional<std::string>(had) : std::nullopt;
                 const bool pf = strix::attn_core::sparse::flash_pf_enabled();
                 hipEvent_t ev0, ev1;

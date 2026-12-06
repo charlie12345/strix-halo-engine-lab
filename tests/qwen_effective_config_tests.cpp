@@ -41,6 +41,7 @@
 #include <chrono>
 #include <optional>
 #include <tuple>
+#include "strix/levers.hpp"
 
 // Host inspection exercises the app binding. Opening a live link here is a failure.
 namespace strix::dist {
@@ -571,7 +572,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
             expect(!make_http_mtp_sampler(greedy_job,error,server) && error.empty(),
                 "Qwen sampler binding: temperature 0 builds no sampler (greedy reference)");
         }
-        const auto* previous=std::getenv("STRIX_MTP_SAMPLED_ACCEPT");
+        const auto* previous=::strix::levers::raw("STRIX_MTP_SAMPLED_ACCEPT");
         const auto saved=previous?std::optional<std::string>(previous):std::nullopt;
         setenv("STRIX_MTP_SAMPLED_ACCEPT","rejection",1);
         expect(parse(sampled).mtp.sampler_options.acceptance==SampledAcceptance::rejection,
@@ -683,7 +684,7 @@ void serve_prefill_admission_tests(const ModelContract& model, const ModelManife
         };
         // Opt-in strict audit keeps unresolved output differences visible instead of blessing broad allowances.
         const auto report=sp::compare(view(cli),view(served),allowed,
-            std::getenv("STRIX_TEST_SERVE_OUTPUT_PARITY") != nullptr);
+            ::strix::levers::raw("STRIX_TEST_SERVE_OUTPUT_PARITY") != nullptr);
         if(!report.ok()) std::cerr<<sp::text("qwen",report);
         expect(report.ok(),"qwen: projected CLI/server route fields and environment match within the listed allowances");
     }
@@ -3856,7 +3857,7 @@ void prefill_identity_plumbing_tests() {
         return resolve_effective_config({std::move(parsed), std::move(env)},
             ModelContract::qwen38_flash_next(), {}, {}, "", {}, {});
     };
-    const char* old_env = std::getenv("STRIX_PREFILL_HC_OUTPUT_WMMA");
+    const char* old_env = ::strix::levers::raw("STRIX_PREFILL_HC_OUTPUT_WMMA");
     const std::optional<std::string> saved_env = old_env ? std::optional<std::string>(old_env) : std::nullopt;
     const auto set_option_env = [](const char* value) {
 #ifdef _WIN32
@@ -5114,7 +5115,7 @@ int main(int argc, char** arguments) {
         auto no_cache=http; no_cache.environment["STRIX_PREFIX_CACHE"]="0";
         expect(resolve(no_cache,memory).options.prefix_cache_block_rows==0,"disabled cache gets no checkpoint default");
         auto cli=fast.options; cli.http_serve=false;
-        const char* prior_small=std::getenv("STRIX_BATCH_PROMPT_SMALL");
+        const char* prior_small=::strix::levers::raw("STRIX_BATCH_PROMPT_SMALL");
         const auto saved=prior_small ? std::optional<std::string>(prior_small) : std::nullopt;
         unsetenv("STRIX_BATCH_PROMPT_SMALL");
         expect(!batch_prompt_small(fast.options) && !batch_prompt_small(cli),"SMALL is opt-in for HTTP and CLI");
@@ -5194,7 +5195,7 @@ int main(int argc, char** arguments) {
             launch.environment=requested_prefill_environment();
             const auto report=serve::parse_json(effective_config_json(resolve(launch,memory)));
             const auto* policy=report.find("gdn_core_launch");
-            const bool present=std::getenv("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
+            const bool present=::strix::levers::raw("STRIX_QPF2K_GDN_COOP_LAUNCH")!=nullptr;
             expect(policy && (present ? policy->find("requested")->as_string()==value : policy->find("requested")->is_null()) &&
                 policy->find("effective")->as_string()==(value && value[0]=='1'?"cooperative":"plain") &&
                 policy->find("read_once_per_process")->as_bool(),

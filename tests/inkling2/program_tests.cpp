@@ -12,6 +12,7 @@
 #include "strix/exec/dry_capture.hpp"
 #include "../graph/capture_packet.hpp"
 #include "core/residual_image_pool.hpp"
+#include "strix/levers.hpp"
 
 #include <array>
 #include <bit>
@@ -243,7 +244,7 @@ namespace grouped_view = strix::moe_core::grouped_microscaled;
 // arm is the ctest inkling2_program_host_narrow (default, no env); inkling2_program_host pins 0 (incumbent trace). With
 // CUDA bindings the ON arm needs an sm_120 device (the catalog queries the opt-in budget).
 tall::NarrowMode fixture_narrow() {
-    static const tall::NarrowMode mode = [] { return tall::narrow_mode_from(std::getenv("STRIX_MOE_CUDA_NARROW")); }();
+    static const tall::NarrowMode mode = [] { return tall::narrow_mode_from(::strix::levers::raw("STRIX_MOE_CUDA_NARROW")); }();
     return mode;
 }
 constexpr std::size_t kSm120OptinShared = 101376U;  // cudaDevAttrMaxSharedMemoryPerBlockOptin on sm_120

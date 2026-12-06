@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <utility>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix {
 namespace {
@@ -58,11 +59,11 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const qpf2k::ModelScope defaults_scope(serial_resources.model_manifest ? qpf2k::has_gsq_gate(*serial_resources.model_manifest) : qpf2k::gsq_model);
     // STRIX_PREFILL_TIMING=1: host milliseconds of each phase of every block on stderr.
     std::uint32_t pp_layers = 0;
-    static const char* const pp_env = std::getenv("STRIX_QWEN_PF_LAYER_RANGE"); // R2-13: read once
+    static const char* const pp_env = ::strix::levers::process_raw("STRIX_QWEN_PF_LAYER_RANGE"); // R2-13: read once
     if (pp_env || qwen_pp::pipe_step.active) for (const auto& pp_source : serial.execution.steps)
         if (pp_source.layer) pp_layers = std::max(pp_layers, *pp_source.layer + 1U);
     const auto pp_range = qwen_pp::step_or_process_range(pp_env, pp_layers); // PR-3: the step's range when a step runs
-    const char* pp_test_env = std::getenv("STRIX_QWEN_PF_SPLIT_TEST");
+    const char* pp_test_env = ::strix::levers::raw("STRIX_QWEN_PF_SPLIT_TEST");
     const bool pp_test = pp_test_env && std::string_view(pp_test_env) == "1";
     if (pp_test && (!pp_range.enabled || pp_range.begin != 0 || pp_range.end != 24 || pp_layers != 48))
         throw std::invalid_argument("layer-split split test requires layer range 0:24 on the 48-layer model");
@@ -100,7 +101,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // Every row context binds these model objects: the launch's tensor lookups skip re-validating
     // the whole binding (about 1000 lookups per row, 61 % of the host time of a 4K prompt).
     // STRIX_PREFILL_PIPE bit 8: the scope opens (validating the pair) before the resource check, which then skips it.
-    static const bool early_scope=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
+    static const bool early_scope=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&8UL)!=0UL;}();
     std::optional<ValidatedModelBindingScope> binding_scope;
     if(early_scope&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&!serial_resources.distributed_stage&&serial_resources.model_manifest&&serial_resources.model_weights)
         binding_scope.emplace(*serial_resources.model_manifest,*serial_resources.model_weights);
@@ -111,7 +112,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // Likewise each row's arena plan is indexed once instead of searched linearly per buffer.
     // STRIX_PREFILL_PIPE bit 128: the owner's persistent uniform index of its row views answers them instead
     // (no per-block indexing of every row view and no teardown of those indices at the end of the block).
-    static const bool persistent_views=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL;}();
+    static const bool persistent_views=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL;}();
     std::optional<ArenaLookupScope> arena_lookup;
     if(persistent_views&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&hooks.arena_index&&!hooks.arena_index->empty()) arena_lookup.emplace(*hooks.arena_index);
     else arena_lookup.emplace();
@@ -219,13 +220,13 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     const bool headless=hooks.skip_head;
     // A headless block skips its head. STRIX_PREFILL_PIPE bit 4: it also skips the final hyper mix before it, whose
     // rows only the head reads (the MTP tap is the last MLP injection; no state is written after it).
-    static const bool skip_final_mix=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
+    static const bool skip_final_mix=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&4UL)!=0UL;}();
     std::size_t headless_from=steps-1U-(skip_final_mix&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&steps>=2U&&serial.execution.steps[steps-2U].op==SerialOp::final_hyper_mix&&
         serial.execution.steps[steps-2U].writes_state==PersistentState::none?1U:0U);
     // STRIX_PREFILL_PIPE bit 64: with no step observer, a headless block stops after its last persistent-state write
     // (the last layer's KV/recurrent update): the rest of that layer, the final mix and the head feed nothing the
     // session keeps, and the next block starts from its own embeddings.
-    static const bool skip_tail=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&64UL)!=0UL;}();
+    static const bool skip_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&64UL)!=0UL;}();
     if(skip_tail&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&headless&&!hooks.after_step) {
         std::size_t last_write=0;
         for(std::size_t i=0;i<steps;++i) if(serial.execution.steps[i].writes_state!=PersistentState::none) last_write=i;
@@ -252,12 +253,12 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
     // final mix only (the one step the product route can cone).
     const bool final_cone=strix::qpf2k::long_context_item_enabled("STRIX_PREFILL_FINAL_CONE");
     // "2" (opt-in): every trailing stateless unobserved step, not only the final mix.
-    static const bool cone_tail=[]{const char* v=std::getenv("STRIX_PREFILL_FINAL_CONE");return v&&v[0]=='2'&&!v[1];}();
+    static const bool cone_tail=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE");return v&&v[0]=='2'&&!v[1];}();
     std::size_t cone_from=steps;std::uint32_t cone_first=0;
     if(final_cone&&!headless&&!result.logit_row_indices.empty()&&steps>=2U&&!hooks.preflight_only&&!current_execution_telemetry()) {
         // The coned steps keep their full-T entry (its arithmetic can differ from the 8-row tile's) on the last
         // STRIX_PREFILL_FINAL_CONE_ROWS rows (default 128, whole tiles), or from the first logit row's tile if earlier.
-        static const std::uint32_t cone_rows=[]{const char* v=std::getenv("STRIX_PREFILL_FINAL_CONE_ROWS");
+        static const std::uint32_t cone_rows=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_FINAL_CONE_ROWS");
             const auto n=v?std::strtoul(v,nullptr,10):128UL;return static_cast<std::uint32_t>(n<8UL?8UL:(n>65536UL?65536UL:(n+7UL)/8UL*8UL));}();
         cone_first=rows%8U==0U&&rows>cone_rows?
             std::min(*std::min_element(result.logit_row_indices.begin(),result.logit_row_indices.end())/8U*8U,rows-cone_rows):0U;
@@ -514,7 +515,7 @@ KnownWindowResult execute_known_prefix_prefill_eager(const CompiledKnownPrefixPr
             // at one pitch; otherwise (or with telemetry) row by row below. Position readers and the head stay per row.
             // Any other step: the schedule hook only orders it after work it detached (never enqueues it).
             if(hooks.prefill_step&&hooks.prefill_step(step,{})) throw std::logic_error("known prefill schedule hook took a row step");
-            static const bool rows_loops=[]{const char* v=std::getenv("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
+            static const bool rows_loops=[]{const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");return v&&(std::strtoul(v,nullptr,0)&16UL)!=0UL;}();
             if(rows_loops&&!coned&&!strix::qpf2k::suppressed(strix::qpf2k::Item::pipe)&&mode==KnownWindowStepMode::r1_row_loop&&rows>1U&&step+1U!=steps&&!launch.steps[step].runtime_step&&
                 !reads_position(source.reads_state)&&source.op!=SerialOp::ple&&!current_execution_telemetry())
                 if(const auto batched=rows_launch_for(launch.steps[step].function)) {

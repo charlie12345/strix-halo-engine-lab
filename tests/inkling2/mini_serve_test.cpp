@@ -14,6 +14,7 @@
 #include "strix/serve/replica_router.hpp"
 #include "strix/serve/resident_dense_policy.hpp"
 #include "strix/serve/speculation_grant.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1791,7 +1792,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         // The served route lever (the builtin of every profile column): every server runs the command line's route unless
         // STRIX_INK_SERVED_CLI_ROUTE=0.
         const bool hip_backend = std::string_view(backend) == "hip";
-        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
         const bool explicit_off = route_env != nullptr && std::string_view(route_env) == "0";
         const bool route = cli_route || !explicit_off;
         require(options.served_route_requested == route && options.served_cli_route == route,
@@ -1972,7 +1973,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
         const bool hip = std::string_view(backend) == "hip";
         // FAST binds the SP4 attention + head instance (sp4t-attn, the one-lane compact leg, 175..32,832 positions) on the served
         // request route at any slot count: one slot, explicit slots above one, or the automatic slot target.
-        const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+        const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
         const bool route_on = cli_route || route_env == nullptr || std::string_view(route_env) != "0";
         const bool cohort_route = route_on && (shape.slots.value_or(0U) > 1U || (!shape.prefill_rows && !shape.slots)) &&
                                   (!shape.context || *shape.context >= 175U);
@@ -2148,7 +2149,7 @@ void wiring(const char* root, const char* backend, bool qualify_q8, bool sample_
             // The served route lever: absent without a request (the held-back route), else requested / admitted /
             // qualification of the admitted route. Every backend requests the column (on unless an explicit 0).
             const auto* route = effective.find("served_route");
-            const char* route_env = std::getenv("STRIX_INK_SERVED_CLI_ROUTE");
+            const char* route_env = ::strix::levers::raw("STRIX_INK_SERVED_CLI_ROUTE");
             const bool explicit_off = route_env != nullptr && std::string_view(route_env) == "0";
             const bool admitted = cli_route || !explicit_off;
             const bool route_ok =

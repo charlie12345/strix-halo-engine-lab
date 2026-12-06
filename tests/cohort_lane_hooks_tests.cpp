@@ -8,6 +8,7 @@
 #include "strix/serve/async_decode.hpp"
 #include "strix/serve/cohort_decode.hpp"
 #include "strix/spec/lane/lane_speculation.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -825,7 +826,7 @@ void test_chain_plain_floor_serving() {
 // The cohort's scalar route asks the lane drafters' plain_floor_holds(position): a closed floor
 // hands the lane to ordinary decode only until the recheck span has passed, then speculation reopens.
 void test_chain_plain_floor_recheck_serving() {
-    const char* saved = std::getenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR");
+    const char* saved = ::strix::levers::raw("STRIX_SERVE_CHAIN_PLAIN_FLOOR");
     const std::string restore = saved ? saved : "";
     ::setenv("STRIX_SERVE_CHAIN_PLAIN_FLOOR", "1", 1);
     constexpr std::array<double, 8> prices{25.0, 34.0, 42.0, 50.0, 64.0, 72.0, 80.0, 109.0};

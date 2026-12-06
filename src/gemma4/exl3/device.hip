@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::exl3 {
 namespace {
@@ -505,7 +506,7 @@ bool coop_hash16() {
 // bound at 4), 4 elsewhere (5/6-bit cores measured slower at 8). Same bytes.
 unsigned coop_depth_forced() {
     static const unsigned depth = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_COOP_DEPTH");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_COOP_DEPTH");
         if (!p) return 0U;
         if (std::string_view(p) == "4") return 4U;
         if (std::string_view(p) == "1") return 1U;
@@ -783,7 +784,7 @@ bool input_preload() {
 // at most two rows keep the register footprint spill-free; otherwise half tiles.
 unsigned lane_groups(LinearView w, unsigned rows) {
     static const unsigned forced = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_LANE_GROUPS");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_LANE_GROUPS");
         return p && std::string_view(p) == "4" ? 4U : p && std::string_view(p) == "8" ? 8U : 0U;
     }();
     if (forced) return forced;
@@ -817,11 +818,11 @@ template <unsigned Rows> void launch_core_route(LinearView w, const _Float16* x,
 }
 template <unsigned Rows> void launch_core(LinearView w, const _Float16* x, float* out, unsigned* failure, hipStream_t q) {
     static const bool tiled = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_OUTPUT_TILE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_OUTPUT_TILE");
         return !p || std::string_view(p) != "0";
     }();
     static const bool cached = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_COLUMN_CACHE");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_COLUMN_CACHE");
         return !p || std::string_view(p) != "0";
     }();
     if (cached) {

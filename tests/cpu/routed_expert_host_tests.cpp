@@ -17,6 +17,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 #include "cpu/core/routed_expert.hpp"
 #include "strix/env_flags.hpp"
@@ -402,7 +403,7 @@ int main() {
     Rng rng(0x5eedULL);
     std::string dir;
     bool synthetic = false;
-    if (const char* e = std::getenv("STRIX_EXP_TABLES")) dir = e;
+    if (const char* e = ::strix::levers::raw("STRIX_EXP_TABLES")) dir = e;
     else {
         dir = (std::filesystem::temp_directory_path() / "strix_expert_test_tables").string();
         write_tables(dir, rng);

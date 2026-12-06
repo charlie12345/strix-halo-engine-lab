@@ -4,6 +4,7 @@
 #include "gemma4/kernels/capture_guard.hpp"
 #include "../gemma4_dflash/fixture.hpp"
 #include "../gemma4_session/sampling_oracle.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -502,7 +503,7 @@ void prefill_batch_tests() {
         CHECK((backend.batch_calls > 0) == (batched > 0));
         return backend.batch_calls;
     };
-    const auto* off = std::getenv("STRIX_G4_PREFILL_BATCH");
+    const auto* off = ::strix::levers::raw("STRIX_G4_PREFILL_BATCH");
     const bool batching = !off || std::string(off) != "0";  // off: the same outputs, one call per stream
     CHECK((run(8,true,1) > 0) == batching); CHECK(!batching || backend.batch_width >= 2);
     CHECK((run(8,true,0) > 0) == batching);

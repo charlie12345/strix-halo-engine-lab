@@ -9,6 +9,7 @@
 #include <span>
 #include <string_view>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace strix::moe_q4k_a8 {
 inline constexpr std::uint32_t max_hidden = 2560, max_rows = 640, max_experts = 512, max_top_k = 10;
@@ -59,7 +60,7 @@ inline constexpr std::string_view q20_numerical_identity =
     "strix-moe-q20-a8g32-probe-v1:f32-div-rne:g32-sym127-zero1-finite-noflush:"
     "dot-s8xu2-i32:delta*(d*(I-S)):lanes8-groups-mod8-ascending:tree-xor1-xor2-xor4:writer-c0:wave32:proj-nonfinite=propagate-unqualified";
 [[nodiscard]] inline bool q20_a8_enabled() {  // STRIX_GSQ_Q20_A8=1
-    const char* value = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* value = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     return value != nullptr && value[0] == '1' && value[1] == 0;
 }
 // GSQ-RCO routed experts in the fast prefill profile (fast-prefill-f16wmma-v1, "moe" component): every GSQ gate/up type
@@ -67,7 +68,7 @@ inline constexpr std::string_view q20_numerical_identity =
 // STRIX_GSQ_PREFILL_F16=0, which keeps the A8 forms (iu8 WMMA == dot4 bytes for Q2_0, dot4 for the IQ types). The choice
 // changes the prefill bytes, so it is part of the prefill arithmetic identity (gsq_fast_prefill_moe_name / _identity).
 [[nodiscard]] inline bool gsq_prefill_f16_enabled() {
-    const char* value = std::getenv("STRIX_GSQ_PREFILL_F16");
+    const char* value = ::strix::levers::raw("STRIX_GSQ_PREFILL_F16");
     return value == nullptr || value[0] != '0';
 }
 [[nodiscard]] inline std::string_view gsq_fast_prefill_moe_name() {

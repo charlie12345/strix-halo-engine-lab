@@ -10,6 +10,7 @@
 #include "strix/model_data/glm_5_3_flash.hpp"
 #include "strix/serve/forward_graphs.hpp"
 #include "glm/kernels/glm_tree.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1142,7 +1143,7 @@ std::atomic<unsigned> g_dense_tile{16};
 bool dense_lane_forced() {
     int v = g_dense_schedule.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char* e = std::getenv("STRIX_GLM_ATTN_SCHED");
+        const char* e = ::strix::levers::raw("STRIX_GLM_ATTN_SCHED");
         int want = (e && std::string(e) == "lane") ? 1 : 0;
         g_dense_schedule.compare_exchange_strong(v, want);
         v = g_dense_schedule.load(std::memory_order_relaxed);
@@ -1159,7 +1160,7 @@ std::atomic<int> g_scores_schedule{-1};  // -1: not read yet; 0 staged; 1 lane; 
 bool scores_staged(unsigned max_tokens, unsigned rows) {
     int v = g_scores_schedule.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char* e = std::getenv("STRIX_GLM_ATTN_SCORES");
+        const char* e = ::strix::levers::raw("STRIX_GLM_ATTN_SCORES");
         int want = 2;
         if (e && std::string(e) == "staged") want = 0;
         if (e && std::string(e) == "lane") want = 1;
@@ -1258,7 +1259,7 @@ std::atomic<int> g_mla_pv_variant{-1};
 unsigned mla_pv_variant() {
     int v = g_mla_pv_variant.load(std::memory_order_relaxed);
     if (v < 0) {
-        const char* e = std::getenv("STRIX_GLM_MLA_PV");
+        const char* e = ::strix::levers::raw("STRIX_GLM_MLA_PV");
         int want = 0;
         if (e != nullptr) {
             const std::string es(e);
@@ -1287,13 +1288,13 @@ bool kda_lanes_valid(unsigned q) {
     return false;
 }
 bool kda_tree() {
-    static const bool on = [] { const char* e = std::getenv("STRIX_GLM_KDA_TREE"); return !(e != nullptr && e[0] == '0'); }();
+    static const bool on = [] { const char* e = ::strix::levers::raw("STRIX_GLM_KDA_TREE"); return !(e != nullptr && e[0] == '0'); }();
     return on;
 }
 unsigned kda_lanes() {
     unsigned v = g_kda_lanes.load(std::memory_order_relaxed);
     if (v == 0) {
-        const char* e = std::getenv("STRIX_GLM_KDA_LANES");
+        const char* e = ::strix::levers::raw("STRIX_GLM_KDA_LANES");
         unsigned want = 1U;  // auto (attention measurement): 2 at one row / kSeq, 4s (68) at 2..8 independent rows
         if (e != nullptr && *e != '\0') {
             const std::string es(e);  // Unrecognized names keep the default (2).
@@ -1440,7 +1441,7 @@ std::atomic<unsigned> g_indexer_score_rows{0};
 unsigned indexer_score_rows() {
     unsigned v = g_indexer_score_rows.load(std::memory_order_relaxed);
     if (v == 0) {
-        const char* e = std::getenv("STRIX_GLM_IDX_RG");
+        const char* e = ::strix::levers::raw("STRIX_GLM_IDX_RG");
         unsigned want = ::strix::attn::group_scan::kAuto;
         if (e != nullptr) {
             const std::string es(e);

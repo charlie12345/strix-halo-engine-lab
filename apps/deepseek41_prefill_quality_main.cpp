@@ -21,6 +21,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 
 namespace {
 using strix::deepseek41::PrefillOptions;
@@ -162,9 +163,9 @@ int main(int argc,char** argv) try {
     if(budget && budget<60)throw std::runtime_error("budget must be >=60 seconds");
     unsigned rank=static_cast<unsigned>(std::stoul(argv[4]));
     if(rank>1)throw std::runtime_error("rank");
-    const char* te=std::getenv("STRIX_QUALITY_TRACE");const bool trace=te && std::string(te)=="1";
+    const char* te=::strix::levers::raw("STRIX_QUALITY_TRACE");const bool trace=te && std::string(te)=="1";
     // STRIX_QUALITY_DUMP: unset/1 every arm, 0 exact only, 2 exact and the non-null arms (no n_* noise samples)
-    const char* de=std::getenv("STRIX_QUALITY_DUMP");const bool dump_all=!(de && (std::string(de)=="0"||std::string(de)=="2"));
+    const char* de=::strix::levers::raw("STRIX_QUALITY_DUMP");const bool dump_all=!(de && (std::string(de)=="0"||std::string(de)=="2"));
     const bool dump_candidates=de && std::string(de)=="2";
     strix::dist::Usb4AutoOptions u;u.rank=rank;u.timeout=std::chrono::seconds(20);
     auto transport=strix::dist::usb4_host_auto(u,nullptr);

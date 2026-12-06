@@ -14,6 +14,7 @@
 #include "serve/resident_dense_rows.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -702,10 +703,10 @@ void bench_ab_ksweep(hipStream_t stream) {
     }
 }
 void bench_ab(hipStream_t stream) {
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
-    if (std::getenv("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '5') { bench_ab_ksweep(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '4') { bench_ab_fp16a(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '2') { bench_ab_raster(stream); return; }
+    if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")[0] == '3') { bench_ab_inline(stream); return; }
     Buffer flush(256U << 20U);
     const unsigned reps = 16U;  // even: balanced AB / BA order
     // 1. Complete linears (convert + projection) of the FP16-scratch sites, forms 3 and 4.
@@ -744,14 +745,14 @@ void bench_ab(hipStream_t stream) {
 }
 void bench(hipStream_t stream) {
     Buffer flush(256U << 20U);
-    const char* only = std::getenv("STRIX_QPF2K_DENSE_BENCH_SHAPE");
+    const char* only = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_SHAPE");
     for (const auto& shape : shapes()) {
         if (std::string(shape.name).rfind("tail", 0) == 0) continue;
         if (only && std::string(shape.name).find(only) == std::string::npos) continue;
         // STRIX_QPF2K_DENSE_BENCH_ROWS=8192: that row count only; a comma list (e.g. 512,1024,1536) benches those
         // counts (short calls such as the tail chunk of a 17.7K prompt also take the tiled form from min_rows 512).
         std::vector<std::uint32_t> row_list{2048U, 4096U, 8192U};
-        if (const char* only_rows = std::getenv("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
+        if (const char* only_rows = ::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH_ROWS")) {
             row_list.clear();
             for (const char* s = only_rows; *s;) {
                 char* end = nullptr;
@@ -903,7 +904,7 @@ void fixed_bf16_rows_concurrent(hipStream_t serial) {
     fixed_trace::bf16_fixed_trace_receipt(std::cerr);  // allocates before any capture when the trace is set
     struct Shape { unsigned K, N, pitch; };
     std::vector<Shape> shapes{{2304U, 2304U, 0U}, {2304U, 512U, 0U}, {4096U, 2304U, 4096U + 64U}};
-    if (const char* raw = std::getenv("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
+    if (const char* raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_SHAPES"); raw && *raw) {
         shapes.clear();
         const std::string text(raw);
         for (std::size_t at = 0; at < text.size();) {
@@ -915,7 +916,7 @@ void fixed_bf16_rows_concurrent(hipStream_t serial) {
             at = end + 1U;
         }
     }
-    const char* reps_raw = std::getenv("STRIX_FIXED_REPLAY_REPS");
+    const char* reps_raw = ::strix::levers::raw("STRIX_FIXED_REPLAY_REPS");
     const unsigned reps = reps_raw ? static_cast<unsigned>(std::strtoul(reps_raw, nullptr, 10)) : 20U;
     std::array<hipStream_t, kStreams> streams{};
     hipStream_t noise = nullptr;
@@ -1084,11 +1085,11 @@ void bench_fixed_bf16_rows(hipStream_t stream) {
 int main() try {
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
-    if (std::getenv("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
-    else if (std::getenv("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
-    else if (std::getenv("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
-    else if (std::getenv("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
-    else if (std::getenv("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
+    if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_ROWS")) fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_CONCURRENT")) fixed_bf16_rows_concurrent(stream);
+    else if (::strix::levers::raw("STRIX_TEST_BF16_FIXED_BENCH")) bench_fixed_bf16_rows(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_AB")) bench_ab(stream);
+    else if (::strix::levers::raw("STRIX_QPF2K_DENSE_BENCH")) bench(stream);
     else gates(stream);
     check(hipStreamDestroy(stream), "destroy stream");
     return 0;

@@ -13,6 +13,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include "moe_core/compact_route_plan.hpp"
 #include "moe_core/route.hpp"
 #include "moe_core/route_project_kernel.hpp"
@@ -2198,7 +2199,7 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
     // STRIX_DS41_ROUTER_FAST=1 (default off; RouterView::fast for tests): the one-wave selection, fused in the scores
     // kernel's last block when RouterView::tickets is set, after the row-wave scores (1) or the wide ones (4 / 8 / 16).
     // Same bits.
-    static strix::lever_cache<unsigned> fast_env{[] { const char* e = std::getenv("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
+    static strix::lever_cache<unsigned> fast_env{[] { const char* e = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST"); return e && *e == '1' ? 1U : 0U; }};
     const unsigned fast = view.fast ? view.fast : fast_env.get();
     if (fast == 1U && view.hidden % (32U * router_row_ahead) == 0U) {
         launch_router_row_select(view, queue);
@@ -2232,7 +2233,7 @@ static void enqueue_router_impl(const RouterView& view, void* stream, const Buil
 void enqueue_router(const RouterView& view, void* stream) { enqueue_router_impl(view, stream, nullptr); }
 bool enqueue_router_routes(const RouterView& view, const BuildRoutesView& routes, void* stream) {
     // Fast router modes already fuse selection into a producer. Preserve those launch contracts.
-    const char* fast = std::getenv("STRIX_DS41_ROUTER_FAST");
+    const char* fast = ::strix::levers::raw("STRIX_DS41_ROUTER_FAST");
     if (view.fast || (fast && fast[0] == '1') || !view.rows || view.rows > product_max_rows ||
         view.rows != routes.rows || view.top_k != routes.top_k || view.ids != routes.ids ||
         view.rows * view.top_k > 64U) return false;

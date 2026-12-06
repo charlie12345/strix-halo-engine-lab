@@ -35,7 +35,7 @@ private:
 // STRIX_GLM_PF_WMMA=1 selects this identity for the exact prefill X3 calls (dense and MoE); unset or 0 = exact.
 // Part of the TP2 startup agreement (rank_defaults::kPfWmmaConfig): both ranks must resolve the same value.
 inline bool configured() {
-    const char* p = std::getenv("STRIX_GLM_PF_WMMA");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_WMMA");
     return p && std::strcmp(p, "1") == 0;
 }
 inline bool enabled() { return profile_enabled() || configured(); }
@@ -48,7 +48,7 @@ namespace strix::glm::pf::kda_wmma {
 // switch unset) never takes it. Part of the TP2 startup agreement (rank_defaults::kPfKdaWmmaConfig).
 inline bool enabled() {
     if (wmma_x::profile_enabled()) return true;
-    const char* p = std::getenv("STRIX_GLM_PF_KDA_WMMA");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_KDA_WMMA");
     if (p == nullptr || *p == '\0') return wmma_x::enabled();
     if (std::strcmp(p, "0") == 0) return false;
     if (std::strcmp(p, "1") == 0) return true;

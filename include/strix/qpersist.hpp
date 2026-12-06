@@ -2,6 +2,7 @@
 
 #include "strix/dispatch_fuse.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 
@@ -30,7 +31,7 @@ inline bool qpersist_qsa_tail_enabled() noexcept {
 // (explicit), 0 = incumbent kernels; variants STRIX_QPERSIST_DRAFT_ATTN_SCORE / _TAIL. The value is
 // resolved (and rejected if unknown) by the launcher; this returns the raw setting, read once.
 inline const char* qpersist_draft_attention_setting() noexcept {
-    static const char* const value = std::getenv("STRIX_QPERSIST_DRAFT_ATTN");
+    static const char* const value = ::strix::levers::process_raw("STRIX_QPERSIST_DRAFT_ATTN");
     return value;
 }
 inline bool qpersist_mtp_cache_enabled() noexcept {

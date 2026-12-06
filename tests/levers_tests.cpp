@@ -93,6 +93,19 @@ int main() {
         check(lv::raw(key) && std::strcmp(lv::raw(key), "9") == 0, "nested scope restores its caller");
     }
     check(lv::request_raw(key) == nullptr && std::strcmp(lv::raw(key), "5") == 0, "scope restores the process view");
+    const char* startup_key = "STRIX_BASELINE";
+    lv::publish(startup_key, "0");
+    const auto startup = lv::capture_process();
+    const auto* startup_entry = startup.get(startup_key);
+    check(startup_entry && startup_entry->value == lv::process_raw(startup_key), "snapshot keeps the process value");
+    if (startup_entry) {
+        const lv::RequestScope base(startup, lv::RequestScope::Layer::startup);
+        const lv::RequestScope overlay(request);
+        check(lv::request_raw(startup_key) == nullptr && lv::raw(startup_key) == startup_entry->value,
+              "prompt overlay inherits startup values without marking them prompt-specific");
+        check(std::strcmp(lv::raw(key), "9") == 0 && std::strcmp(lv::process_raw(key), "5") == 0,
+              "process-only reads ignore a prompt override");
+    }
     // Scoped legacy arms can erase an earlier export. Only a value published directly supplies a fallback.
     unset(key);
     check(lv::raw(key) == nullptr, "unset of a compatibility export stays unset");

@@ -1524,7 +1524,7 @@ inline unsigned narrow_fp32_min_width() { static const unsigned w = strix::env_n
 // the projection kernel (no quantizer launch; measured faster in 8-row MTP windows even at one
 // block per CU). STRIX_DENSE_A8_STAGE=0 never stages, =1 stages only up to kDenseA8StageBytes.
 inline unsigned dense_a8_stage_mode() {
-    static const unsigned mode = [] { const char* v = std::getenv("STRIX_DENSE_A8_STAGE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
+    static const unsigned mode = [] { const char* v = ::strix::levers::raw("STRIX_DENSE_A8_STAGE"); return v ? static_cast<unsigned>(std::atoi(v)) : 2U; }();
     return mode;
 }
 constexpr std::uint64_t kDenseA8StageBytes = 24U * 1024U;
@@ -1537,7 +1537,7 @@ constexpr std::uint64_t kDenseA8StageBytes = 24U * 1024U;
 // chain runs over the superchunk in ascending order; R1 and 2..8-row windows give a row the same bits.
 // Dense A8 admits Q8_0 and, with STRIX_GSQ_Q20_A8=1 (GSQ-RCO files), the GSQ dense types.
 inline bool gsq_dense_enabled() {
-    static const bool on = [] { const char* v = std::getenv("STRIX_GSQ_Q20_A8"); return v && v[0] == '1' && !v[1]; }();
+    static const bool on = [] { const char* v = ::strix::levers::raw("STRIX_GSQ_Q20_A8"); return v && v[0] == '1' && !v[1]; }();
     return on;
 }
 inline bool dense_a8_type(std::uint32_t type) { return type == 8U || (gsq_dense_enabled() && gsq_a8::dense_type(type)); }

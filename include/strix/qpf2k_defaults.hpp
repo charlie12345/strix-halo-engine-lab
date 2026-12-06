@@ -3,6 +3,7 @@
 #include "strix/engine_profile.hpp"
 #include "strix/gsq_a8_groups.hpp"
 #include "strix/model_manifest.hpp"
+#include "strix/levers.hpp"
 
 #include "strix/profile/all_on_engaged.hpp"
 
@@ -92,7 +93,7 @@ inline bool cli_sched_defers(bool prefix_cache) noexcept {
 inline const char* long_context_item_suppression(const char* name, bool gsq = gsq_model) noexcept {
     if (baseline) return "baseline";
     if (gsq) return "gsq";
-    if (const char* d = std::getenv("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
+    if (const char* d = ::strix::levers::raw("STRIX_QPF2K_DEFAULTS"); d && d[0] == '0') return "STRIX_QPF2K_DEFAULTS=0";
     if (const char* v = std::getenv(name); v && v[0] == '0') return "explicit-off";
     return nullptr;
 }

@@ -7,6 +7,7 @@
 #include "strix/mtp_payload_geometry.hpp"
 #include "strix/q51_known_rows.hpp"
 #include "strix/ple_lookup.hpp"
+#include "strix/levers.hpp"
 
 namespace strix::decode_cli {
 // Tap bytes of one tiled MTP prompt: T rows per buffer plus the held row. The prompt allocates two buffers only
@@ -17,7 +18,7 @@ inline std::uint64_t http_mtp_prompt_tap_bytes(std::uint64_t rows, std::uint64_t
     return prefill_checked_mul(prefill_checked_add(prefill_checked_mul(buffers,rows),1U),width);
 }
 inline bool http_mtp_prompt_tap_double(bool gsq) {
-    const char* pipe=std::getenv("STRIX_PREFILL_PIPE");
+    const char* pipe=::strix::levers::raw("STRIX_PREFILL_PIPE");
     return pipe && (std::strtoul(pipe,nullptr,0)&1U) && !qpf2k::suppressed(qpf2k::Item::pipe,gsq);
 }
 // Geometry bounds for owners built by the MTP bridge/window factory. The primary

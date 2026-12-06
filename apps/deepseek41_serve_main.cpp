@@ -114,6 +114,7 @@
 #include "strix/deepseek41_serve_control.hpp"
 #include "strix/pair/handshake_hip.hpp"
 #include "strix/deepseek41_batch_dspark.hpp"
+#include "strix/levers.hpp"
 
 #include "ds41_hetero_stage.hpp"
 #include "strix/deepseek41_batch_forward.hpp"
@@ -272,7 +273,7 @@ struct Args : strix::deepseek41::ServeCachePolicy {
 
 // Fill only compatible implicit settings, then apply order-independent OFF vetoes.
 void apply_cache_profile(Args& a) {
-    const char* dir = std::getenv("STRIX_DS41_PREFIX_DIR");
+    const char* dir = ::strix::levers::raw("STRIX_DS41_PREFIX_DIR");
     const char* home = std::getenv("HOME");
     // DAYAUDIT 1: no stored state under a prefill whose continuation differs from its cold run (same rule, both ranks:
     // the FAST levers are agreed by the pair); the session cache resumes through the same import + extend
@@ -442,7 +443,7 @@ void log_dspark_memory(std::uint32_t rank, const strix::ds41::dspark::Weights& w
 // output head (BatchSpecOptions::coop; exact, the same draft). STRIX_DS41_DSPARK_COOP=0: by its owner rank alone.
 // Both ranks must agree: the hello compares it.
 bool dspark_coop_on() {
-    const char* env = std::getenv("STRIX_DS41_DSPARK_COOP");
+    const char* env = ::strix::levers::raw("STRIX_DS41_DSPARK_COOP");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -567,7 +568,7 @@ struct PrefillOutcome {
 // STRIX_DS41_SERVE_PREFILL_LOG=1 (both ranks): the prefill lines carry state_fnv and the group position.
 bool prefill_log_enabled() {
     static const bool on = [] {
-        const char* v = std::getenv("STRIX_DS41_SERVE_PREFILL_LOG");
+        const char* v = ::strix::levers::raw("STRIX_DS41_SERVE_PREFILL_LOG");
         return v != nullptr && std::string(v) == "1";
     }();
     return on;
@@ -1281,7 +1282,7 @@ private:
     std::unique_ptr<strix::deepseek41::PrefixHostLease> host_lease_;
     std::uint64_t host_budget_mb_ = 0, capture_checks_ = 0, capture_bypasses_ = 0, capture_peak_ = 0;
     std::uint64_t state_bytes_per_token_ = 0;  // exported attention state per position, token id included (admit())
-    const bool diagnostics_ = std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1";
+    const bool diagnostics_ = ::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1";
     std::array<std::uint64_t, 4> exports_{};
     std::uint64_t export_bytes_ = 0, row_layers_ = 0, planned_splits_ = 0;
     std::unique_ptr<strix::deepseek41::DevicePrefill> prefill_;
@@ -1392,7 +1393,7 @@ void transfer_frame(BatchForward& fwd, std::span<const std::byte> out, std::vect
 // loses cold C8 TTFT (+26 %); together, never slower in qualification (measured cohort:
 // first request TTFT -19 %, prefix hit +3.7 % tok/s, held-out C1 +4.8 %). Off: the previous behaviour.
 bool serve_warm_on() {
-    const char* env = std::getenv("STRIX_DS41_SERVE_WARM");
+    const char* env = ::strix::levers::raw("STRIX_DS41_SERVE_WARM");
     return env == nullptr || std::strcmp(env, "0") != 0;
 }
 constexpr std::uint32_t kWarmPrefillRows = 64;
@@ -1418,7 +1419,7 @@ void warm_up(const Args& a, BatchForward& fwd, SlotPrefill* prefill, const strix
     std::uint32_t rows = on && stage == nullptr ? std::min(fwd.row_limit(), seg * a.slots) : 0U;
     // the dummy slots must fit the KV pool (a small --pool-positions can hold real requests but not lead + seg per slot):
     // the default warm-up is skipped then (same decision on both ranks: same arguments); STRIX_DS41_SERVE_WARM=1 throws below
-    if (rows != 0U && std::getenv("STRIX_DS41_SERVE_WARM") == nullptr) {
+    if (rows != 0U && ::strix::levers::raw("STRIX_DS41_SERVE_WARM") == nullptr) {
         const std::uint32_t need = (rows + seg - 1U) / seg;
         bool fits = true;
         std::uint32_t held = 0;
@@ -2529,7 +2530,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
             pc.set("hit_tokens", serve::Json(cs.hit_tokens));
             pc.set("inserts", serve::Json(cs.inserts));
             pc.set("evicted_snapshots", serve::Json(cs.evicted_snapshots));
-            pc.set("diagnostics", serve::Json(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(std::getenv("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1"));
+            pc.set("diagnostics", serve::Json(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS") && std::string_view(::strix::levers::raw("STRIX_DS41_PREFIX_DIAGNOSTICS")) == "1"));
             pc.set("export_bytes", serve::Json(cs.export_bytes));
             pc.set("export_inrun", serve::Json(cs.export_inrun));
             pc.set("export_run", serve::Json(cs.export_run));
@@ -3369,7 +3370,7 @@ void lead(const Args& initial, BatchForward& fwd, strix::dist::Communicator& com
     double step_ema = 0.0;  // seconds per step (recent), for the deferred admission's W
     Clock::time_point decode_gap_from = Clock::now();  // throughput policy: when the decoding requests last advanced
     // STRIX_DS41_SERVE_STEP_TRACE=1: one stderr line per decode step, device prefill and held step (ms since start)
-    const bool step_trace = std::getenv("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(std::getenv("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
+    const bool step_trace = ::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE") != nullptr && std::string(::strix::levers::raw("STRIX_DS41_SERVE_STEP_TRACE")) == "1";
     const auto trace_t0 = Clock::now();
     const auto trace_ms = [&](Clock::time_point t) { return std::chrono::duration<double, std::milli>(t - trace_t0).count(); };
     bool worked = false;  // a step or a prefill since the last quiesce (GPU-direct: a receive may be posted early)
@@ -4894,7 +4895,7 @@ int main(int argc, char** argv) try {
         "the DeepSeek pair verifier");
     const std::vector<std::string> user_args(argv + 1, argv + argc);
     const bool session_explicit = strix::deepseek41::pair_defaults::serve_sessions_requested(
-        user_args, std::getenv("STRIX_SESSION_CACHE"));
+        user_args, ::strix::levers::raw("STRIX_SESSION_CACHE"));
     const bool route_explicit = std::ranges::find(user_args, "--serve-route") != user_args.end();
     const bool pair_import_commit = strix::envcfg::flag("STRIX_HANDOFF_PAIR_COMMIT", true);
     for (int i = 1; i < argc; ++i)

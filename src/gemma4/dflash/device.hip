@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 // Gemma / Nemotron adapter of the shared declared-FP32 block drafter (spec/dflash_f32_resident.hpp): the g4-dflash-v1.1
 // policy (plan, declared exp / SiLU / tanh, GQA group, attention scale) and the target's strict g4-v1 primitives.
@@ -135,7 +136,7 @@ DeviceDrafter::DeviceDrafter(std::shared_ptr<const DraftModel> model, bool share
     auto& d = *impl_; d.model = std::move(model);
     const auto& m = *d.model->impl_;
     d.s = m.s; d.embedding_rows = m.embedding.outputs;
-    const auto* off = std::getenv("STRIX_G4_SHARED_WEIGHTS");
+    const auto* off = ::strix::levers::raw("STRIX_G4_SHARED_WEIGHTS");
     Ops ops;
     ops.embedding = m.embedding; ops.rope = m.rope.as<float>();
     ops.shared = shared && (!off || std::string_view(off) != "0");

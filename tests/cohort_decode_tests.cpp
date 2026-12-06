@@ -11,6 +11,7 @@
 #include "strix/spec/round_frontier.hpp"
 #include "strix/spec/round_receipt.hpp"
 #include "strix/token_sampling_device.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1507,7 +1508,7 @@ private:
 class RollingPrefillTestOverride {
 public:
     explicit RollingPrefillTestOverride(const char* setting) {
-        if (const char* prior = std::getenv("STRIX_SERVE_ROLLING_PREFILL")) previous_ = prior;
+        if (const char* prior = ::strix::levers::raw("STRIX_SERVE_ROLLING_PREFILL")) previous_ = prior;
         set(setting);
     }
     ~RollingPrefillTestOverride() { set(previous_ ? previous_->c_str() : nullptr); }

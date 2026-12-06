@@ -11,6 +11,7 @@
 #include "strix/cuda/qwen_turbo.hpp"
 #include "qwen_decode_test_plan.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <array>
 #include <chrono>
@@ -70,14 +71,14 @@ int main(int argc_all, char** argv_all) {
     }
     qp::Config c;
     strix::cuda::qwen_turbo::apply(resolved, c);
-    c.model_gguf = std::getenv("STRIX_QWEN_GGUF") ? std::getenv("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
-    if (const char* s = std::getenv("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
+    c.model_gguf = ::strix::levers::raw("STRIX_QWEN_GGUF") ? ::strix::levers::raw("STRIX_QWEN_GGUF") : "Qwen3.8-Flash-Next-UD-Q4_K_XL-merged.gguf";
+    if (const char* s = ::strix::levers::raw("STRIX_QWEN_MTP")) c.mtp_sidecar_gguf = s;
     c.tables_dir = argv[1];
     c.rope_table = argv[2];
     c.max_positions = static_cast<std::uint32_t>(std::atoi(argv[3]));
     c.release_by_layer = false;
     c.decode = true;
-    if (const char* v = std::getenv("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
+    if (const char* v = ::strix::levers::raw("STRIX_QWEN_DRAFT_VOCAB")) c.draft_vocab = v;
     const auto prompt_all = tokens_of(argv[4]);
     const auto n = static_cast<std::uint64_t>(std::atoll(argv[5]));
     const auto g = static_cast<std::uint32_t>(std::atoi(argv[6]));
@@ -118,7 +119,7 @@ int main(int argc_all, char** argv_all) {
                 static_cast<unsigned long long>(n - 1), static_cast<unsigned long long>(n - 1 + g));
     std::printf("serial %u tokens %.3f s (%.1f tok/s, gate build: per-row head + host argmax)\n", g, serial_s, g / serial_s);
     int bad = 0;
-    if (const char* e = std::getenv("STRIX_QRTX_EXPECT_CHAIN")) {  // a chain validated earlier (e.g. by the reference kernels)
+    if (const char* e = ::strix::levers::raw("STRIX_QRTX_EXPECT_CHAIN")) {  // a chain validated earlier (e.g. by the reference kernels)
         const bool ok = hex(chain) == e;
         std::printf("CHAIN %s: expected %s\n", ok ? "PASS" : "FAIL", e);
         bad += !ok;
@@ -187,7 +188,7 @@ int main(int argc_all, char** argv_all) {
     }
     // spec invariance: MTP draft chain + verify window + commit(accepted); tokens and logits rows == serial (MTP off)
     if (!c.mtp_sidecar_gguf.empty()) {
-        const float min_p = std::getenv("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(std::getenv("STRIX_QWEN_MIN_P"))) : 0.7F;
+        const float min_p = ::strix::levers::raw("STRIX_QWEN_MIN_P") ? static_cast<float>(std::atof(::strix::levers::raw("STRIX_QWEN_MIN_P"))) : 0.7F;
         for (const std::uint32_t depth : {7U, 3U}) {
             std::vector<std::uint32_t> pre(seq.begin(), seq.begin() + static_cast<std::ptrdiff_t>(n));
             p.run(pre, n - 1, drop);

@@ -2,6 +2,7 @@
 // line and the server (bind_mini_turbo_wide_preset, through the dispatcher): CLI = server parity, explicit switches win, every member on one
 // receipt line, refusal outside the preset backend or under another explicit tier, process-environment export.
 #include "inkling2/inkling2_mini_serve_preset.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -189,10 +190,10 @@ int main() {
         prof::Lookup process;
         const auto binding = mini::bind_mini_turbo_wide_preset("hip", tier, false, false, &log, process);
         check(binding.active() && tier == prof::Name::turbo, "process binder active");
-        const char* w6 = std::getenv("STRIX_DRAFT_W6");
+        const char* w6 = ::strix::levers::raw("STRIX_DRAFT_W6");
         check(w6 && std::string_view(w6) == "1", "process environment carries the preset value");
 #if !defined(_WIN32)
-        const char* replay = std::getenv("STRIX_DECODE_STEP_REPLAY");
+        const char* replay = ::strix::levers::raw("STRIX_DECODE_STEP_REPLAY");
         check(replay && std::string_view(replay) == "0", "process explicit value survives");
 #endif
     }

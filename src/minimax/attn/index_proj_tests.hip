@@ -8,6 +8,7 @@
 //   -Isrc -Iinclude --hip-link src/minimax/attn/index_proj.hip src/minimax/attn/index_proj_tests.hip -o index-proj-tests
 #include "index_proj.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -666,7 +667,7 @@ int main() {
         return 1;
     }
     std::printf("strix-mmattn-index-proj-tests: all passed\n");
-    if (const char* b = std::getenv("STRIX_MMATTN_BENCH"); b != nullptr && (std::strcmp(b, "1") == 0 || std::strcmp(b, "slab") == 0))
+    if (const char* b = ::strix::levers::raw("STRIX_MMATTN_BENCH"); b != nullptr && (std::strcmp(b, "1") == 0 || std::strcmp(b, "slab") == 0))
         bench(rng, std::strcmp(b, "slab") == 0);
     else if (b != nullptr && std::strcmp(b, "wmma") == 0)
         bench_wmma(rng);

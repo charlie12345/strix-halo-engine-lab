@@ -19,6 +19,7 @@
 #include "strix/prefill_identity.hpp"
 #include "strix/hip_mtp_target_window.hpp"
 #include "strix/hip_ple_launcher.hpp"
+#include "strix/levers.hpp"
 #if defined(STRIX_HAS_EXPERIMENTAL_Q4K_A8_RUNTIME)
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #endif
@@ -97,11 +98,11 @@ namespace {
 // kernels; the host waits for each step's copies before writing. The values themselves are unchanged.
 // R2-13: startup constants read once (were scanned per prefill block / window).
 const char* qrtx_step_dump_path() {
-    static const char* const path=std::getenv("STRIX_QRTX_STEP_DUMP");
+    static const char* const path=::strix::levers::process_raw("STRIX_QRTX_STEP_DUMP");
     return path && *path ? path : nullptr;
 }
 const char* qwen_pf_layer_range_text() {
-    static const char* const text=std::getenv("STRIX_QWEN_PF_LAYER_RANGE");
+    static const char* const text=::strix::levers::process_raw("STRIX_QWEN_PF_LAYER_RANGE");
     return text;
 }
 strix::HipKnownPrefixWindow::PrefillStepObserver qrtx_step_dump_observer(strix::HipKnownPrefixWindow::PrefillStepObserver inner,
@@ -405,7 +406,7 @@ struct HipKnownPrefixWindow::Impl {
             arena_index=ArenaLookupIndex(plans);
         } else {
             // STRIX_PREFILL_PIPE bit 128: one persistent index for every row view of the T arena.
-            const char* v=std::getenv("STRIX_PREFILL_PIPE");
+            const char* v=::strix::levers::raw("STRIX_PREFILL_PIPE");
             if(!qpf2k::suppressed(qpf2k::Item::pipe)&&v&&(std::strtoul(v,nullptr,0)&128UL)!=0UL) arena_index=ArenaLookupIndex::uniform_views(prefill->arena.row_view);
         }
         setup_r2();
@@ -534,7 +535,7 @@ struct HipKnownPrefixWindow::Impl {
         // STRIX_QPF2K_SIDE_CUS=N (tiled prefill owners, 1 <= N < CU count): the side stream's queue may only use the last N
         // compute units, so the detached shared expert does not take the whole device from the routed kernels beside it
         // (placement only: same kernels, launches and bits).
-        const unsigned side_cus = [] { const char* e = std::getenv("STRIX_QPF2K_SIDE_CUS"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
+        const unsigned side_cus = [] { const char* e = ::strix::levers::raw("STRIX_QPF2K_SIDE_CUS"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
         int cus = 0, device = 0;
         if (prefill && side_cus) {
             hip_check(hipGetDevice(&device), "known prefill device");
@@ -597,7 +598,7 @@ struct HipKnownPrefixWindow::Impl {
     // with its workspace rows in an owner-held compact buffer; the MoE combine waits for it. Same kernels, launches
     // and per-row arithmetic; only the stream and the workspace address differ.
     unsigned prefill_schedule() const {
-        static const unsigned v = [] { const char* e = std::getenv("STRIX_QPF2K_SCHED"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
+        static const unsigned v = [] { const char* e = ::strix::levers::raw("STRIX_QPF2K_SCHED"); return e ? static_cast<unsigned>(std::strtoul(e, nullptr, 0)) : 0U; }();
         return qpf2k::suppressed(qpf2k::Item::sched, scope.gsq_model) ? 0U : v;
     }
     bool prefill_schedule_step(std::size_t i, std::span<const ExecutionDispatchContext> rows) {
@@ -673,7 +674,7 @@ struct HipKnownPrefixWindow::Impl {
     // routed down + merge instead of the WMMA-bound gate/up. Only the enqueue time differs from bit 1.
     bool late_fork_enabled() const { return (prefill_schedule() & 64U) != 0U; }
     static unsigned late_fork_stage() {
-        static const unsigned v = [] { const char* e = std::getenv("STRIX_QPF2K_SIDE_FORK");
+        static const unsigned v = [] { const char* e = ::strix::levers::raw("STRIX_QPF2K_SIDE_FORK");
             const auto n = e ? std::strtoul(e, nullptr, 0) : 2UL; return n >= 1UL && n <= 3UL ? static_cast<unsigned>(n) : 2U; }();
         return v;
     }
@@ -1390,7 +1391,7 @@ struct HipKnownPrefixWindow::Impl {
         qsa_config.qsa_fast_prefill=(config.fast_prefill_components & kFastPrefillQsa) != 0U;
         if(!prefill) {
             qsa_config.committed_pool=resources.qsa_committed_pool;
-            const char* pool=std::getenv("STRIX_QKERN_QSA_PERSISTENT");
+            const char* pool=::strix::levers::raw("STRIX_QKERN_QSA_PERSISTENT");
             if(!qsa_config.committed_pool && pool && pool[0]=='1') qsa_config.window_pool=make_hip_qsa_window_pool();
         }
         if(prefill && prefill->external_qsa_score_bytes) {
@@ -1634,7 +1635,7 @@ struct HipKnownPrefixWindow::Impl {
         head_config.prefetch_q8_wave=config.prefetch_q8_lm_head; head_config.wave8_q8_wave=config.wave8_q8_lm_head;
         // STRIX_LM_HEAD_ROWS_LEAN=1|2: lean rows head (1 or 2 logits per wave) with the greedy
         // partials fused (STRIX_LM_HEAD_ROWS_GREEDY=0 keeps the separate greedy pass).
-        static const std::uint32_t lean=[]{const char* v=std::getenv("STRIX_LM_HEAD_ROWS_LEAN");
+        static const std::uint32_t lean=[]{const char* v=::strix::levers::raw("STRIX_LM_HEAD_ROWS_LEAN");
             return v&&(v[0]=='1'||v[0]=='2')?static_cast<std::uint32_t>(v[0]-'0'):0U;}();
         head_config.rows_lean=qpf2k::suppressed(qpf2k::Item::rows_lean)?0U:lean;
         const auto variant=window.logical_rows==2U?KnownWindowR2Variant::lm_head_q8_prefetch8_rows2_v1:
@@ -2026,7 +2027,7 @@ struct HipKnownPrefixWindow::Impl {
     }
     // STRIX_COHORT_SHARED_ELEMENTWISE=0: the inject and MoE-combine rows of a chunk run per session again.
     static bool cohort_shared_elementwise_enabled() {
-        static const bool on = [] { const char* v = std::getenv("STRIX_COHORT_SHARED_ELEMENTWISE"); return !v || v[0] != '0'; }();
+        static const bool on = [] { const char* v = ::strix::levers::raw("STRIX_COHORT_SHARED_ELEMENTWISE"); return !v || v[0] != '0'; }();
         return on;
     }
     static bool cohort_shared_expert_enabled() {
@@ -2073,7 +2074,7 @@ struct HipKnownPrefixWindow::Impl {
             "shared"};
         static const std::uint32_t listed = [] {
             if (cohort_step_rows() == 16U) return ~0U;
-            const char* v = std::getenv("STRIX_COHORT_WIDE");
+            const char* v = ::strix::levers::raw("STRIX_COHORT_WIDE");
             const std::string_view list(v ? v : "");
             if (list == "all") return ~0U;
             std::uint32_t mask = 0;
@@ -2433,10 +2434,10 @@ struct HipKnownPrefixWindow::Impl {
             const auto steps = lead.serial.execution.steps.size();
             // STRIX_COHORT_WIDE_LOG=1: per call (first 4, then every 256th) the steps run wide, shared per chunk
             // and per member, with the mode of every step that ran per member in some chunk.
-            static const bool wide_log = std::getenv("STRIX_COHORT_WIDE_LOG") != nullptr;
+            static const bool wide_log = ::strix::levers::raw("STRIX_COHORT_WIDE_LOG") != nullptr;
             static std::atomic<std::uint64_t> wide_calls{0};
             const auto call = wide_log ? wide_calls.fetch_add(1U) : 0U;
-            const bool log_call = wide_log && (std::getenv("STRIX_COHORT_WIDE_LOG")[0]=='2' || call < 4U || call % 256U == 0U);
+            const bool log_call = wide_log && (::strix::levers::raw("STRIX_COHORT_WIDE_LOG")[0]=='2' || call < 4U || call % 256U == 0U);
             const auto observe=[](CohortMember& m,std::size_t step) {
                 if(m.impl->window_observer) m.impl->window_observer(step,[&](std::uint32_t row) {
                     const auto rows=m.run->step_rows(step);
@@ -2820,7 +2821,7 @@ struct HipKnownPrefixWindow::Impl {
     // for the rows of every segment. Each of them computes a row from that row's input and the weights only.
     static bool segment_family_shared(std::string_view family) {
         static const std::string list = [] {
-            const char* v = std::getenv("STRIX_PROMPT_BATCH_SHARED");
+            const char* v = ::strix::levers::raw("STRIX_PROMPT_BATCH_SHARED");
             return std::string(v ? v : "hc,router,moe,elementwise");
         }();
         if (list == "all") return true;
@@ -2906,7 +2907,7 @@ struct HipKnownPrefixWindow::Impl {
             hooks.rows_binding_cache = &rows_binding_cache;
             hooks.arena_index = &arena_index;
             KnownPrefillSegmentHooks segment_hooks;
-            const char* stage_env=std::getenv("STRIX_PLE_STAGE_SERVE");
+            const char* stage_env=::strix::levers::raw("STRIX_PLE_STAGE_SERVE");
             segment_hooks.stage_ple = stage_ple && !(stage_env && stage_env[0]=='0');
             segment_hooks.shared = [this](std::size_t i) { return segment_shared_step(i); };
             if (std::any_of(requests.begin(), requests.end(), [](const auto& r) { return static_cast<bool>(r.observer); }))
@@ -3096,7 +3097,7 @@ std::vector<HipMtpTargetWindowExecution> HipKnownPrefixWindow::execute_mtp_cohor
                     std::get<2>(key) ? 1 : 0, static_cast<unsigned long long>(value.first), value.second / static_cast<double>(value.first));
         }
     };
-    static const bool timed = std::getenv("STRIX_COHORT_WIDE_LOG") != nullptr;
+    static const bool timed = ::strix::levers::raw("STRIX_COHORT_WIDE_LOG") != nullptr;
     const auto start = std::chrono::steady_clock::now();
     auto out = Impl::execute_cohort_chunks(impls, chunk_members, owned);
     if (timed) {

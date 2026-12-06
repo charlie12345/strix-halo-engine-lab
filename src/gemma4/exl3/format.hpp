@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::exl3 {
 inline constexpr char identity[] = "g4-exl3-v1";
@@ -43,7 +44,7 @@ inline constexpr char identity_v3[] = "g4-exl3-v3";
 // count: STRIX_G4_EXL3_IDENTITY=v1 keeps an M5 pack on v1 at eight slots.
 [[nodiscard]] inline unsigned forced_version() {
     static const unsigned forced = [] {
-        const auto* p = std::getenv("STRIX_G4_EXL3_IDENTITY");
+        const auto* p = ::strix::levers::raw("STRIX_G4_EXL3_IDENTITY");
         if (!p || std::string_view(p) == "auto") return 0U;
         if (std::string_view(p) == "v1") return 1U;
         if (std::string_view(p) == "v2") return 2U;

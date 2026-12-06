@@ -13,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include "strix/levers.hpp"
 
 namespace strix::glm::pf::exact {
 namespace {
@@ -279,7 +280,7 @@ std::size_t workspace_bytes(unsigned rows, unsigned input) {
     return align256(std::size_t{rows} * input * 2U);
 }
 unsigned tile_rows() {
-    const char* p = std::getenv("STRIX_GLM_PF_EXACT_TM");
+    const char* p = ::strix::levers::raw("STRIX_GLM_PF_EXACT_TM");
     // default 16 (measurement: TM16 1.8-2.1x vs strix_gemv 8-row blocks, ~200 GB/s weight stream; TM32/64 slower)
     if (!p || std::strcmp(p, "16") == 0) return 16;
     if (std::strcmp(p, "32") == 0) return 32;

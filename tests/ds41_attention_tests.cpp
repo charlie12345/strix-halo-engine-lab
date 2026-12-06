@@ -4,6 +4,7 @@
 #include "strix/ds41_attention.hpp"
 #include "strix/deepseek41_model.hpp"
 #include "strix/ds41_formats.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -288,7 +289,7 @@ int main() {
         codecs();
         select_against_sort();
         caches_and_attention();
-        if (const char* dir = std::getenv("STRIX_DS41_ATTN_CASE")) official_case(dir);
+        if (const char* dir = ::strix::levers::raw("STRIX_DS41_ATTN_CASE")) official_case(dir);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

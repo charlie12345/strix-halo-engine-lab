@@ -1,4 +1,5 @@
 #include "glm_model_description.hpp"
+#include "strix/levers.hpp"
 
 #include "../rtxpf/import/glm_dims.hpp"
 #include "glm_rank_plan_graph.hpp"
@@ -235,7 +236,7 @@ bool description_check_enabled() {
     std::free(value);
     return !off;
 #else
-    const char* value = std::getenv("STRIX_GLM_MODEL_DESCRIPTION_CHECK");
+    const char* value = ::strix::levers::raw("STRIX_GLM_MODEL_DESCRIPTION_CHECK");
     return value == nullptr || std::string_view(value) != "0";
 #endif
 }
@@ -344,7 +345,7 @@ std::string print_model_graph(const std::string& directory) {
     check_directory(directory, false);
     const std::filesystem::path root(directory);
     // The description may live in the repository instead of next to the weights: STRIX_GLM_MODEL_DESCRIPTION names it.
-    const char* described = std::getenv("STRIX_GLM_MODEL_DESCRIPTION");
+    const char* described = ::strix::levers::raw("STRIX_GLM_MODEL_DESCRIPTION");
     const auto description = described && *described ? std::filesystem::path(described) : root / "glm-5.3-flash.toml";
     const auto graph = build_model_graph(model_description::load(description.string()));
     const auto index = serve::parse_json_unique(read(root / "model.safetensors.index.json"));

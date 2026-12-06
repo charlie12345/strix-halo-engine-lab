@@ -14,6 +14,7 @@
 #include "attn_core/index_score_wmma.hpp"
 #include "attn_core/sparse_flash_keysplit.hpp"
 #include "attn_core/sparse_flash_rowgroup.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -2179,7 +2180,7 @@ using strix::hip_check;
 
 namespace {
 unsigned g_index_grid_cap = [] {
-    const char* e = std::getenv("STRIX_MMATTN_INDEX_GRID");
+    const char* e = ::strix::levers::raw("STRIX_MMATTN_INDEX_GRID");
     const long x = e != nullptr ? std::strtol(e, nullptr, 10) : 0;
     return x > 0 ? static_cast<unsigned>(x) : 160U;
 }();

@@ -3,6 +3,7 @@
 #include "strix/hip_setup_quiescence.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/registered_backing_lifetime.hpp"
+#include "strix/levers.hpp"
 #if defined(STRIX_BUILD_MODEL_RESIDENCY_DIAGNOSTIC)
 #include "strix/hip_model_residency_diagnostic.hpp"
 #endif
@@ -71,7 +72,7 @@ bool inject(model_residency_diagnostic::Fault fault, std::uint64_t occurrence) {
 // coarse-grained was measured slower on the decode window (44.3 vs 45.0 tok/s).
 // STRIX_WEIGHTS_COARSE_GRAINED=1 selects it for experiments.
 unsigned model_register_flags() {
-    static const unsigned flags = std::getenv("STRIX_WEIGHTS_COARSE_GRAINED") ?
+    static const unsigned flags = ::strix::levers::raw("STRIX_WEIGHTS_COARSE_GRAINED") ?
         hipHostRegisterMapped | hipExtHostRegisterCoarseGrained : hipHostRegisterMapped;
     return flags;
 }
@@ -326,7 +327,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> prefault_spans(const std::v
 // stall. The temporary source registrations of a resident copy use the same pieces.
 std::uint64_t registration_piece_bytes() {
     static const std::uint64_t chunk = [] {
-        const char* v = std::getenv("STRIX_MODEL_REGISTER_CHUNK_BYTES");
+        const char* v = ::strix::levers::raw("STRIX_MODEL_REGISTER_CHUNK_BYTES");
         return v ? std::strtoull(v, nullptr, 10) : 268435456ULL;
     }();
     return chunk;
@@ -760,7 +761,7 @@ HipModelResidency HipModelResidency::create_impl(const MappedModelFile& mapped,
         // revalidated; under startup memory pressure that restore can stall indefinitely. Needs RLIMIT_MEMLOCK >=
         // the registered bytes. Automatic failures warn as before; explicit =1 must succeed.
         // Off: STRIX_MODEL_REGISTER_MLOCK=0.
-        RegisteredPageLockPolicy lock(std::getenv("STRIX_MODEL_REGISTER_MLOCK"));
+        RegisteredPageLockPolicy lock(::strix::levers::raw("STRIX_MODEL_REGISTER_MLOCK"));
         if (lock.enabled) {
             std::uint64_t planned = 0;
             for (const auto range : ranges) planned = checked_add(planned, range.end - range.begin);

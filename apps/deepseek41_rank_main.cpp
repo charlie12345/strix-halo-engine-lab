@@ -20,6 +20,7 @@
 #include "strix/ds41_exact_flags.hpp"
 #include "strix/hip_ds41_attention.hpp"
 #include "strix/hip_ds41_formats.hpp"
+#include "strix/levers.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -2194,7 +2195,7 @@ int main(int argc, char** argv) try {
         (void)rank_session_compat(a, a.rank);
         return 0;  // CPU only: before transport, DeviceForward and drafter construction.
     }
-    const char* const print_plan_env = std::getenv("STRIX_PRINT_EXEC_PLAN");
+    const char* const print_plan_env = ::strix::levers::raw("STRIX_PRINT_EXEC_PLAN");
     if (a.print_plan || (print_plan_env != nullptr && std::strcmp(print_plan_env, "1") == 0)) {
         if (a.model.empty()) throw std::invalid_argument("--print-plan requires MODEL.gguf");
         if (a.transport == "single") throw std::invalid_argument("common plan inspection requires a TP2 rank view");

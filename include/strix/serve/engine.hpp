@@ -26,6 +26,10 @@ namespace strix::session {
 class EmbedTable;
 }
 
+namespace strix::levers {
+struct LeverSet;
+}
+
 namespace strix::serve {
 
 class ConstraintProgram;
@@ -229,6 +233,9 @@ struct GenerationJob {
     std::shared_ptr<const session::EmbedTable> embeds = {};
     // Diagnostic only: record committed publish groups without requesting scores or changing decode.
     bool trace_emissions = false;
+    // Installed by the owner queue at admission. All lanes on this loaded engine
+    // share its resolved startup values. Prompt-specific decisions are scoped at submission.
+    std::shared_ptr<const levers::LeverSet> levers = {};
 };
 
 struct TokenEmission {
@@ -422,6 +429,8 @@ public:
     struct Work { unsigned take_locks = 0, cancel_visits = 0, selection_visits = 0, lookahead_locks = 0, lookahead_visits = 0; };
     mutable Work work;
     explicit GenerationQueue(std::size_t max_queued = 64) : max_queued_(max_queued) {}
+    // Lazily capture after engine initialization, before request admission or execution.
+    [[nodiscard]] const std::shared_ptr<const levers::LeverSet>& request_levers() const;
     // Install before starting the owner. HTTP wakeups share the existing idle wait.
     void set_idle_control(std::function<void()> control) { idle_control_ = std::move(control); }
     void wake_control();
@@ -522,6 +531,8 @@ private:
     mutable std::condition_variable ready_;  // mutable: wait_work_until is const
     std::deque<Entry> entries_;
     std::size_t max_queued_;
+    mutable std::once_flag request_levers_once_;
+    mutable std::shared_ptr<const levers::LeverSet> request_levers_;
     bool stopping_ = false;
     bool draining_ = false;
     std::uint64_t external_running_ = 0;

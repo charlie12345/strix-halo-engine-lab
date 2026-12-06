@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/lowprec_resident_projection.hpp"
+#include "strix/levers.hpp"
 
 #include "core/resident_greedy.hpp"
 #include "serve/resident_head.hpp"
@@ -81,7 +82,7 @@ inline void tensor_projection_fixture(lowprec::TensorWeight format, device::nati
     // W6 output has a fixed split; for FP8 the planner gives nine tiles four-way K.
     if (local_split) device.units = 8U;
     // Test arm of the TURBO register-B W6 kernel (bound through the profile lever in the engine).
-    const char* register_b_env = std::getenv("STRIX_W6_REGISTER_B");
+    const char* register_b_env = ::strix::levers::raw("STRIX_W6_REGISTER_B");
     const bool register_b = register_b_env != nullptr && std::string_view(register_b_env) == "1" &&
         format == lp::TensorWeight::w6_group32 && schedule == lp::TensorSchedule::w6_tiled_attention;
     auto image = rp::Image::load(format, device, slice, n, k, stream, activation8, schedule,

@@ -38,7 +38,7 @@ constexpr unsigned kC = 32U, kD = 128U, kSQ = 136U, kST = 40U, kMaxGroup = 4U;
 constexpr float kGateFloor = -110.0F;
 // Startup-cached; the fixture and engine use the same specialization selector. Rev 2 stays unchanged.
 inline unsigned revision() {
-    static const unsigned value = [] { const char* v = std::getenv("STRIX_QPF2K_GDN_FP16_CHUNK");
+    static const unsigned value = [] { const char* v = ::strix::levers::raw("STRIX_QPF2K_GDN_FP16_CHUNK");
         return v && v[0] == '3' && v[1] == '\0' ? 3U : 2U; }();
     return value;
 }

@@ -9,6 +9,7 @@
 #include "strix/serve/engine.hpp"
 #include "strix/serve/http_server.hpp"
 #include "strix/serve/json.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -103,7 +104,7 @@ public:
         o.max_positions = a.max_positions;
         o.head = false;
         // the requantization overlay of the device forward's STRIX_DS41_OVERLAY (the TAIL's weights must be the same)
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) o.weights_overlay = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) o.weights_overlay = e;
         fwd_ = std::make_unique<ds::HostForward>(a.model, o);
         if (!fwd_->overlay_description().empty()) std::printf("FRONT host overlay: %s\n", fwd_->overlay_description().c_str());
     }

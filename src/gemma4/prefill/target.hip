@@ -20,6 +20,7 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+#include "strix/levers.hpp"
 
 namespace strix::gemma4::gpu {
 struct FlashPrefillPack {
@@ -39,15 +40,15 @@ namespace {
 // with the context grows by doubling, so a pass issues no null-stream work, synchronous copy or frequent
 // reallocation beside another thread's decode pass. Off: the previous synchronous buffer calls.
 bool queue_io_enabled() {
-    const auto* p = std::getenv("STRIX_G4_PREFILL_QUEUE_IO");
+    const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QUEUE_IO");
     return !p || std::string_view(p) != "0";
 }
 bool pack_reuse_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_PACK_REUSE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 bool qkv_share_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_QKV_SHARE"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 using gpu::Buffer;
@@ -575,7 +576,7 @@ DevicePrefill::DevicePrefill(HostWeights weights, RopeTables t, Residency reside
     b.last_row.resize(std::size_t(c.hidden) * sizeof(float));
     // Engine-visible selector until the profile row lands: the LinearPolicy
     // spec of the WMMA linears (e.g. 'ple_model=fp16;.*=hilo').
-    if (const auto* p = std::getenv("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
+    if (const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_LINEAR_POLICY"); p && *p && linears == Linears::wmma)
         set_linear_policy(LinearPolicy::parse(p));
 }
 DevicePrefill::~DevicePrefill() = default;
@@ -645,7 +646,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
     if ((stage_a || stage_b) && (parts.size() != 1 || all_logits || (stage_a && logits) || ps.cut == 0 || ps.cut >= c.layers))
         throw std::invalid_argument("pair prefill runs one stream per pass, stage A without logits, 0 < cut < layers");
     const unsigned first_layer = stage_b ? ps.cut : 0, end_layer = stage_a ? ps.cut : c.layers;
-    static const bool pair_breakdown = [] { const auto* v = std::getenv("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
+    static const bool pair_breakdown = [] { const auto* v = ::strix::levers::raw("STRIX_G4_PAIR_BREAKDOWN"); return v && std::string_view(v) == "1"; }();
     if ((stage_a || stage_b) && pair_breakdown && !impl_->profile) set_profile(true);
     const double waited_before = ps.wait_ms;
     // PINNED_TAPS: unconsumed taps are never copied; consumed taps and hidden
@@ -1142,7 +1143,7 @@ std::vector<ChunkResult> DevicePrefill::pass(std::span<const PrefillSegment> seg
 }
 namespace {
 bool defer_head_enabled() {
-    static const bool enabled = [] { const auto* p = std::getenv("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
+    static const bool enabled = [] { const auto* p = ::strix::levers::raw("STRIX_G4_PREFILL_DEFER_HEAD"); return !p || std::string_view(p) != "0"; }();
     return enabled;
 }
 } // namespace

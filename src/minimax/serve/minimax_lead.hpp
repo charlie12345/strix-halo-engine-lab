@@ -32,6 +32,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include "strix/levers.hpp"
 namespace strix::minimax::serve::lead {
 namespace mm = strix::minimax::engine;
 namespace sv = strix::serve;
@@ -203,11 +204,11 @@ public:
             conversation_ = sh_.conversation;
         } else if (sh_.conversation) throw std::invalid_argument("MiniMax conversation mode needs prefix reuse");
         lock_ = strix::pair::Lockstep(static_cast<std::uint32_t>(eng_.rank()), run.control_round);
-        const char* v = std::getenv("STRIX_MM_SERVE_TIMELINE");
+        const char* v = ::strix::levers::raw("STRIX_MM_SERVE_TIMELINE");
         timeline_on_ = v != nullptr && std::strcmp(v, "1") == 0;
         if (timeline_on_) timeline_origin_ = Time::now();
         // STRIX_MM_LOOKUP_TOKENS (index capacity)
-        if (const char* t = std::getenv("STRIX_MM_LOOKUP_TOKENS"); t != nullptr && *t)
+        if (const char* t = ::strix::levers::raw("STRIX_MM_LOOKUP_TOKENS"); t != nullptr && *t)
             lookup_tokens_ = static_cast<std::uint32_t>(std::clamp(std::atoll(t), 1024LL, 1LL << 20));
     }
 

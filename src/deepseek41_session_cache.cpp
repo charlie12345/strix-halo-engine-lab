@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
+#include "strix/levers.hpp"
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -405,8 +406,8 @@ SessionCompat session_compat(std::map<std::string, std::string> effective, const
         const bool numerical_asset = name == "STRIX_DS41_NATIVE_FP8" || name == "STRIX_DS41_OVERLAY" ||
             (name == "STRIX_DS41_PREPARED_LOAD" && value != "0") || name == "STRIX_DS41_EP_MAP" ||
             (name == "STRIX_DS41_TRELLIS_MIX" && value.find('=') == std::string::npos) ||
-            (name == "STRIX_DS41_FP16_CACHE" && std::getenv("STRIX_DS41_FP16_CACHE_READONLY") &&
-             std::string_view(std::getenv("STRIX_DS41_FP16_CACHE_READONLY")) == "1");
+            (name == "STRIX_DS41_FP16_CACHE" && ::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY") &&
+             std::string_view(::strix::levers::raw("STRIX_DS41_FP16_CACHE_READONLY")) == "1");
         if (numerical_asset && !value.empty())
             all_assets["env:" + name] = value;
     }

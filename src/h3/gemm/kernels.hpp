@@ -15,6 +15,7 @@
 //   seg[n / seg_cols] + row * ld + n % seg_cols (plain row-major = 1 segment; q | k | v into three buffers = 3).
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <cstdint>
 #include <atomic>
@@ -411,7 +412,7 @@ inline std::uint32_t swiglu_source_row(std::uint32_t p, std::uint32_t n) {
 // otherwise (K 7168: fast 0.88-0.93x). STRIX_H3_GEMM_QUANT_FAST=0/1 forces one variant for every K.
 constexpr int kQuantVariantAuto = -1;
 inline std::atomic<int>& quantizer_variant_slot() {
-    static std::atomic<int> v{[] { const char* e = std::getenv("STRIX_H3_GEMM_QUANT_FAST"); return e && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : kQuantVariantAuto; }()};
+    static std::atomic<int> v{[] { const char* e = ::strix::levers::raw("STRIX_H3_GEMM_QUANT_FAST"); return e && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : kQuantVariantAuto; }()};
     return v;
 }
 inline int quantizer_variant(std::uint32_t k) {

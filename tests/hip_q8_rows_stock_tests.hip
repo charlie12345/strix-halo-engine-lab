@@ -10,6 +10,7 @@
 #include "hip_q8_rows_sites.hpp"
 #include "core/iu4_onfly.hpp"
 #include "strix/q6p_registry.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -284,7 +285,7 @@ std::size_t iu4_case(hipStream_t s, std::uint32_t w, std::uint32_t o) {
 int main() try {
     hipStream_t s = nullptr;
     check(hipStreamCreateWithFlags(&s, hipStreamNonBlocking), "stream");
-    const char* vopd = std::getenv("STRIX_Q8_ROWS_VOPD");
+    const char* vopd = ::strix::levers::raw("STRIX_Q8_ROWS_VOPD");
     // Verify-window projection shapes (FP32 inputs 3072 / 1024 / 1536 / 8192 wide) and edge shapes: narrow outputs, a
     // partial last 256-column chunk, widths under the VOPD threshold.
     constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 12> shapes{{{3072U, 1024U}, {1024U, 2048U}, {3072U, 1536U},
@@ -306,7 +307,7 @@ int main() try {
     std::cout << "q8_rows stock sites IU4 copies (G16/G48/G32): dispatched, double reference, LinearRowsF32<2..8> equal "
                  "LinearF32 per row bitwise, Q8_0 bits back when suspended/unregistered: "
               << iu4_shapes.size() << " shapes, " << iu4_words << " words\n";
-    if (std::getenv("STRIX_Q8_ROWS_BENCH")) {
+    if (::strix::levers::raw("STRIX_Q8_ROWS_BENCH")) {
         Buffer flush(256ULL << 20U);
         check(hipMemset(flush.p, 1, flush.bytes), "flush init");
         constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 8> bench{{{3072U, 8192U}, {1024U, 8192U}, {8192U, 3072U},

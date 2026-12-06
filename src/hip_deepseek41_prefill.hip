@@ -39,6 +39,7 @@
 #include "strix/hip_ds41_rn_table.hpp"
 
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include "strix/lever_cache.hpp"
 
 #include <algorithm>
@@ -314,7 +315,7 @@ bool prefill_o_a8_fused() {
 // STRIX_DS41_PREFILL_O_B_ONE (read per call; default on, =0 off): o_b's two K-halves (h0, then + h1) in one dense call
 // (k_parts 2: one launch, h0 kept in registers), the bits of the two calls
 bool prefill_o_b_one() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_B_ONE");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_B_ONE");
     return !(v && v[0] == '0');
 }
 // Routed-MoE and window schedule (bitwise; read per call, defaults from the shared resolver deepseek41_pair_defaults):
@@ -346,7 +347,7 @@ std::uint32_t prefill_decoder_replay_rows() { return strix::envcfg::number<std::
 bool prefill_decoder_replay_oracle() { return strix::envcfg::flag("STRIX_DS41_DECODER_REPLAY_ORACLE", false, strix::EnvFlagMatch::exact); }
 unsigned prefill_window_drain() { return strix::envcfg::number<unsigned>("STRIX_DS41_PREFILL_WINDOW_DRAIN", 1U, 0U, 3U); }
 bool prefill_o_low_a8_fused() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_O_LOW_A8_FUSED");
     return !(v && v[0] == '0');
 }
 // STRIX_DS41_PREFILL_HC_FUSE (read per call; default on, =0 off): the attention's hc expansion also computes the ffn
@@ -354,7 +355,7 @@ bool prefill_o_low_a8_fused() {
 // round trip), and the ffn site reads the MoE canonical rank sum's three terms in place (no stored y); same kernels'
 // arithmetic, same bits
 bool prefill_hc_fuse() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_HC_FUSE");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_HC_FUSE");
     return !(v && v[0] == '0');
 }
 // STRIX_DS41_PREFILL_HC_COLLAPSE (read per call; default on with HC_FUSE, =0 off): that fused expansion also writes the
@@ -784,47 +785,47 @@ struct DevicePrefill::Impl {
     // Not here (they size buffers or select what is loaded; reload): EXPERT_TP, WINDOW, SLABS, OVERLAY, STAGED_HALF, MEM_GUARD.
     void resolve_levers(PrefillOptions& opts, const PrefillOptions& req) {
         DevicePrefill::resolve_option_levers(opts, req);  // the PrefillOptions part (header: shared with the serve)
-        const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_PERSIST");
+        const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_PERSIST");
         moe_persist = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_ASYNC_GATHER");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_ASYNC_GATHER");
         async_gather = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_PACK");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_PACK");
         pack = !(v != nullptr && v[0] == '0');
-        v = std::getenv("STRIX_DS41_PREFILL_JOINT");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT");
         moe_joint = v != nullptr && v[0] == '1';
-        v = std::getenv("STRIX_DS41_PREFILL_OVERLAP");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_OVERLAP");
         overlap = !(v != nullptr && v[0] == '0');
         split_min_rows = req.split_min_rows;
-        if (v = std::getenv("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_SPLIT_MIN_ROWS"); v != nullptr && *v != 0)
             split_min_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         joint_max_rows = req.joint_max_rows;
-        if (v = std::getenv("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_JOINT_MAX_ROWS"); v != nullptr && *v != 0)
             joint_max_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
         dense_q_a = true, dense_kv = true, dense_q_b = false, dense_o_a = false;  // the member defaults
         dense_min_rows = ds41::dense_geometry::kPolicy.dense_min_rows;
-        if (v = std::getenv("STRIX_DS41_PREFILL_DENSE_SITES"); v != nullptr) {
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_DENSE_SITES"); v != nullptr) {
             const std::string list = std::string(",") + v + ",";
             dense_q_a = list.find(",q_a,") != std::string::npos;
             dense_kv = list.find(",kv,") != std::string::npos;
             dense_q_b = list.find(",q_b,") != std::string::npos;
             dense_o_a = list.find(",o_a,") != std::string::npos;
         }
-        if (v = std::getenv("STRIX_DS41_PREFILL_DENSE_MIN_ROWS"); v != nullptr && *v != 0) dense_min_rows = static_cast<std::uint32_t>(std::stoul(v));
+        if (v = ::strix::levers::raw("STRIX_DS41_PREFILL_DENSE_MIN_ROWS"); v != nullptr && *v != 0) dense_min_rows = static_cast<std::uint32_t>(std::stoul(v));
         env_dense_q_b = dense_q_b;
         env_dense_o_a = dense_o_a;
         // the exact dense selector is the default (bitwise EQUAL, 2K -5.5 % / 8K -5.1 % TTFT);
         // STRIX_DS41_DENSE_SELECT=0 = the loaded configuration above (STRIX_DS41_DENSE_TALL / PREFILL_DENSE_SITES)
         dense_select = false;
-        if (v = std::getenv("STRIX_DS41_DENSE_SELECT"); !(v != nullptr && v[0] == '0' && v[1] == 0)) {
+        if (v = ::strix::levers::raw("STRIX_DS41_DENSE_SELECT"); !(v != nullptr && v[0] == '0' && v[1] == 0)) {
             dense_select = true;
             dense_q_b = true;
             dense_o_a = true;
         }
         // row_split exchanges only: STAGED_GATHER (also needs staged_half, which the constructor decides) and EARLY_QB
-        v = std::getenv("STRIX_DS41_PREFILL_STAGED_GATHER");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_GATHER");
         staged_gather_allowed = !(v != nullptr && v[0] == '0');
         staged_gather = staged_half && staged_gather_allowed;
-        v = std::getenv("STRIX_DS41_PREFILL_EARLY_QB");
+        v = ::strix::levers::raw("STRIX_DS41_PREFILL_EARLY_QB");
         early_q_b = !(opts.row_split && v != nullptr && v[0] == '0');
     }
     // The same tables for rows at arbitrary positions (a group pass: every member's rows from position 0); the next
@@ -863,15 +864,15 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // on, ds41-expert-tp2-i1152-v1, the decode's bits.
     PrefillOptions options = requested;
     // (the variable applies to two-rank prefills only: a world-1 prefill holds every expert whole, the expert-parallel form)
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_EXPERT_TP"); v != nullptr && *v != 0 && options.world == 2U) options.expert_tp = v[0] == '1';
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_EXPERT_TP"); v != nullptr && *v != 0 && options.world == 2U) options.expert_tp = v[0] == '1';
     // STRIX_DS41_PREFILL_WINDOW=W: rows per attention call and row-split unit (same bits for any W)
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"); v != nullptr && *v != 0)
         options.window_rows = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
     // An explicit WINDOW takes precedence. Selection happens before any scratch allocation
     // or row-owner map is built, and stays fixed for this DevicePrefill's lifetime.
     const bool large_slabs = ds41::prefill_tuning::enabled("STRIX_DS41_PREFILL_SLABS");
     if (large_slabs && options.window_rows == PrefillOptions{}.window_rows &&
-        (std::getenv("STRIX_DS41_PREFILL_WINDOW") == nullptr || !*std::getenv("STRIX_DS41_PREFILL_WINDOW"))) {
+        (::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW") == nullptr || !*::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW"))) {
         const auto rows = options.max_rows != 0U ? options.max_rows : options.max_positions;
         options.window_rows = ds41::prefill_tuning::attention_rows(rows, options.chunk_rows, ds41::attn::kHeads,
                                                                  options.max_positions, options.attention_lanes);
@@ -896,7 +897,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     {
         auto path = options.weights_overlay;
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); path.empty() && e != nullptr && *e != 0) path = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); path.empty() && e != nullptr && *e != 0) path = e;
         if (!path.empty()) m.overlay = std::make_unique<ds41::WeightOverlay>(path, m.model.manifest);
     }
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
@@ -924,7 +925,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
     // STRIX_DS41_PREFILL_MEM_GUARD_GIB=G (default off): before loading anything, the bytes this prefill would load (the
     // weights not found in shared_weights, the streamed-expert slots) must fit in MemAvailable minus G GiB, else throw
     // (a harness that failed to share the weights fails here instead of exhausting the node's memory).
-    if (const char* g = std::getenv("STRIX_DS41_PREFILL_MEM_GUARD_GIB"); g != nullptr && *g != 0) {
+    if (const char* g = ::strix::levers::raw("STRIX_DS41_PREFILL_MEM_GUARD_GIB"); g != nullptr && *g != 0) {
         std::uint64_t need = 0, shared = 0;
         for (const auto& n : names) {
             std::uint64_t bytes = m.tensors.at(n)->byte_size;
@@ -1151,7 +1152,7 @@ DevicePrefill::DevicePrefill(const std::filesystem::path& gguf, const PrefillOpt
         const std::size_t half_rows = options.row_split ? std::max(split_rows, std::min<std::size_t>(T, m.split_min_rows)) : T;
         if (options.row_split) {
             bool want = true;
-            if (const char* v = std::getenv("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
+            if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGED_HALF"); v != nullptr && v[0] == '0') want = false;
             const std::size_t bytes = split_rows * H * 4U;
             auto* comm = options.communicator;
             if (want && comm->send_staging(std::min(bytes, comm->max_bytes())) != nullptr) {
@@ -2117,7 +2118,7 @@ PrefillResult DevicePrefill::run_from(std::span<const std::uint32_t> tokens, std
     }
     // Draft structural paths remain opt-in until the paired device gates pass.
     const auto structure_enabled = [](const char* name) {
-        const char* baseline = std::getenv("STRIX_DS41_BASELINE");
+        const char* baseline = ::strix::levers::raw("STRIX_DS41_BASELINE");
         const char* value = std::getenv(name);
         return !(baseline && std::strcmp(baseline, "1") == 0) && value && std::strcmp(value, "1") == 0;
     };

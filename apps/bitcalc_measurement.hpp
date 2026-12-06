@@ -2,6 +2,7 @@
 
 #include "strix/serial_request.hpp"
 #include "strix/model_content_hash.hpp"
+#include "strix/levers.hpp"
 
 #include <bit>
 #include <charconv>
@@ -50,7 +51,7 @@ inline std::vector<BitcalcCase> read_bitcalc_cases(const std::string& path) {
 
 class BitcalcMeasurement {
 public:
-    BitcalcMeasurement() : BitcalcMeasurement(std::getenv("STRIX_BITCALC_LOGITS_OUT"), std::getenv("STRIX_BITCALC_FORCE_TOKENS")) {}
+    BitcalcMeasurement() : BitcalcMeasurement(::strix::levers::raw("STRIX_BITCALC_LOGITS_OUT"), ::strix::levers::raw("STRIX_BITCALC_FORCE_TOKENS")) {}
     // Explicit paths (one case of a STRIX_BITCALC_CASES list); nullptr = that half is off.
     BitcalcMeasurement(const char* out, const char* force) {
         enabled_ = out || force;

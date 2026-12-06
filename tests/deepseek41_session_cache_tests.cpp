@@ -20,6 +20,7 @@
 #include <chrono>
 #include <iterator>
 #include <thread>
+#include "strix/levers.hpp"
 
 using namespace strix::deepseek41;
 using Sessions = PrefixCache::Sessions;
@@ -343,7 +344,7 @@ void loader_retarget([[maybe_unused]] const std::filesystem::path& dir) {
     require(diagnostic == "model files changed during startup", "automatic startup diagnostic");
     // The identity overload cannot hash the current path for an earlier loader,
     // even when the persistent cache is disabled.
-    const char* setting = std::getenv("STRIX_HASH_CACHE");
+    const char* setting = ::strix::levers::raw("STRIX_HASH_CACHE");
     const bool had_setting = setting != nullptr;
     const std::string saved = setting ? setting : "";
     setenv("STRIX_HASH_CACHE", "0", 1);
@@ -429,7 +430,7 @@ void full_hash(const std::filesystem::path &dir) {
     };
     // The prepared-loader OFF sentinel is not an asset named "0".
     {
-        const char* prior = std::getenv("STRIX_DS41_PREPARED_LOAD");
+        const char* prior = ::strix::levers::raw("STRIX_DS41_PREPARED_LOAD");
         const bool present = prior != nullptr;
         const std::string saved = prior ? prior : "";
         environment("STRIX_DS41_PREPARED_LOAD", "0");
@@ -504,7 +505,7 @@ void full_hash(const std::filesystem::path &dir) {
     const auto before_alias = alias_key(); mutate(dir / "outside.bin");
     require(alias_key() != before_alias, "directory symlink resolved");
 #endif
-    const char* native_prior = std::getenv("STRIX_DS41_NATIVE_FP8");
+    const char* native_prior = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8");
     const bool native_present = native_prior != nullptr;
     const std::string native_saved = native_prior ? native_prior : "";
     environment("STRIX_DS41_NATIVE_FP8", pack.string().c_str());

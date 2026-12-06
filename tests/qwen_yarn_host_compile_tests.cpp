@@ -6,6 +6,7 @@
 #include "strix/launch_dispatch.hpp"
 #include "strix/model_content_hash.hpp"
 #include "strix/qwen_yarn_table.hpp"
+#include "strix/levers.hpp"
 
 #include <fstream>
 #include <cstdio>
@@ -472,7 +473,7 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 fit.environment["STRIX_PLE_ROLLING_CAP_BYTES"]="33554432";
                 fit.environment["STRIX_PREFILL_PIPE"]="0";
                 fit.environment["STRIX_QSA_SCORE_RING_ROWS"]="64";
-                const auto* prior_ring=std::getenv("STRIX_QSA_SCORE_RING_ROWS");
+                const auto* prior_ring=::strix::levers::raw("STRIX_QSA_SCORE_RING_ROWS");
                 const auto saved_ring=prior_ring?std::optional<std::string>{prior_ring}:std::nullopt;
                 ::setenv("STRIX_QSA_SCORE_RING_ROWS","64",1);
                 const auto residual=resolve(fit,memory);
@@ -530,7 +531,7 @@ void mtp_receipt_admission(const ModelManifest& original) {
                 candidate.environment["STRIX_QSA_SCORE_RING_ROWS"]="256";
                 candidate.environment["STRIX_MTP_DRAFT_Q4_ALL"]="1";
                 candidate.environment.erase("STRIX_PREFILL_PIPE");
-                const auto* pipe=std::getenv("STRIX_PREFILL_PIPE");
+                const auto* pipe=::strix::levers::raw("STRIX_PREFILL_PIPE");
                 const auto saved_pipe=pipe?std::optional<std::string>{pipe}:std::nullopt;
                 ::unsetenv("STRIX_PREFILL_PIPE");::setenv("STRIX_QSA_SCORE_RING_ROWS","256",1);
                 auto candidate_memory=memory;

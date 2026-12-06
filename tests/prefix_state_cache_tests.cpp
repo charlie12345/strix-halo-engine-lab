@@ -4,6 +4,7 @@
 #include "strix/arithmetic_lineage.hpp"
 #include "strix/unbuffered_file.hpp"
 #include "state_file_fixtures.inc"
+#include "strix/levers.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -204,7 +205,7 @@ std::vector<char> prefix_file_bytes(const std::filesystem::path& p) {
 // Unbuffered segment/checkpoint files: byte-identical to the buffered writer, restorable by
 // either reader (old files keep working), multi-chunk payloads with unaligned tails.
 void prefix_unbuffered_io_tests(const std::filesystem::path& root) {
-    const char* previous = std::getenv("STRIX_SESSION_DIRECT_IO");
+    const char* previous = ::strix::levers::raw("STRIX_SESSION_DIRECT_IO");
     const std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
     const auto id = identity_of("unbuffered identity");
     std::vector<std::uint32_t> tokens;
@@ -262,7 +263,7 @@ void prefix_unbuffered_io_tests(const std::filesystem::path& root) {
 // Prefix files written before unbuffered I/O restore in both read modes, and today's writer
 // (either mode) produces exactly those files.
 void old_format_prefix_tests(const std::filesystem::path& root) {
-    const char* previous = std::getenv("STRIX_SESSION_DIRECT_IO");
+    const char* previous = ::strix::levers::raw("STRIX_SESSION_DIRECT_IO");
     const std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
     const auto id = identity_of("fixture prefix identity");
     const std::uint32_t rows = 4;

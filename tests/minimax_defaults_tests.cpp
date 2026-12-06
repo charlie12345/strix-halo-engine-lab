@@ -9,6 +9,7 @@
 #include "strix/dist/transport_spec.hpp"
 #include "strix/minimax/model_assets.hpp"
 #include "strix/minimax/session_startup.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -691,7 +692,7 @@ void test_apply() {
             []() -> std::unique_ptr<int> { throw std::runtime_error("must not initialize"); },
             [&](const std::string& line) { log = line; });
         check(!runtime && log == "session cache: off (baseline)", "--baseline continues ordinary serving");
-        const char* order = std::getenv("STRIX_MMX_PF_ORDER");
+        const char* order = ::strix::levers::raw("STRIX_MMX_PF_ORDER");
         check(order != nullptr && std::strcmp(order, "invariant") == 0, "explicit invariant order survives baseline startup");
     }
     (void)::unsetenv(md::kBaselineEnv);

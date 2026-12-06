@@ -12,6 +12,7 @@
 #include "strix/mtp_context_draft.hpp"
 #include "strix/mtp_selection_transaction.hpp"
 #include "strix/spec/greedy_prefix.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -101,7 +102,7 @@ using SampleRow = std::uint32_t (*)(strix::TokenSampler&, std::span<const float>
 
 inline std::uint32_t window_rows_default() {
     static const std::uint32_t rows = [] {
-        const char* v = std::getenv("STRIX_QRTX_WINDOW_ROWS");
+        const char* v = ::strix::levers::raw("STRIX_QRTX_WINDOW_ROWS");
         // default 16 with the backend's 9..16-row decode forms (core::decode_rows_max() 16), else 8: above 8 rows the
         // marginal rule (wide_measured) widens on the live acceptance; STRIX_QRTX_WINDOW_ROWS=8 keeps 8-row windows
         // (request field "window_rows" per request)

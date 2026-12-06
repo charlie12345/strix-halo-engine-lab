@@ -12,6 +12,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include "strix/lever_cache.hpp"
 
@@ -449,7 +450,7 @@ StageLayout stage_layout(unsigned width, unsigned batch_rows) {
 // STRIX_DS41_PREFILL_STAGE=1 keeps 16-row batches on the stage kernels (comparison only).
 bool stage_forced() {
     static strix::lever_cache<bool> forced{[] {
-        const char* v = std::getenv("STRIX_DS41_PREFILL_STAGE");
+        const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_STAGE");
         return v != nullptr && std::strcmp(v, "1") == 0;
     }};
     return forced.get();
@@ -469,26 +470,26 @@ int prefill_form() {
 // v2_fma | v2_part (v2_decode measured slower than the lean decoder: opt-in only; v2_part is always added). STRIX_DS41_PREFILL_MOE_BAND: blocks in bands of N batches (0 or 1: batch-fastest order as before), default 4.
 unsigned prefill_v2() {
     if (prefill_form() != 7) return 0U;
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_V2");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2");
     if (v && std::strcmp(v, "0") == 0) return 0U;
-    const char* m = std::getenv("STRIX_DS41_PREFILL_MOE_V2_MASK");
+    const char* m = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_MASK");
     unsigned mask = v2_on | (m && *m ? static_cast<unsigned>(std::strtoul(m, nullptr, 0)) & (v2_decode | v2_fma | v2_part | v2_pin | v2_signs | v2_signs16 | v2_pipe) : v2_fma | v2_part);
     // STRIX_DS41_PREFILL_MOE_V2_SIGNS (=1 / =16, read per call; opt-in): v2_signs / v2_signs16, the IQ2_XXS gate/up sign
     // masks from an LDS table (8- / 16-byte entries). Same bits; measured slower (8K gate/up +7 % / +13 %): -19 % VALU but
     // 5x the LDS wait cycles (random-index table reads).
     if (!(m && *m)) {
-        const char* sg = std::getenv("STRIX_DS41_PREFILL_MOE_V2_SIGNS");
+        const char* sg = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_SIGNS");
         if (sg && std::strcmp(sg, "1") == 0) mask |= v2_signs;
         if (sg && std::strcmp(sg, "16") == 0) mask |= v2_signs16;
         // STRIX_DS41_PREFILL_MOE_V2_PIPE=1 (opt-in): v2_pipe, the IQ2_XXS decode's LDS reads one group ahead (same bits;
         // measured +10 % at 8K)
-        const char* pp = std::getenv("STRIX_DS41_PREFILL_MOE_V2_PIPE");
+        const char* pp = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_PIPE");
         if (pp && std::strcmp(pp, "1") == 0) mask |= v2_pipe;
     }
     // STRIX_DS41_PREFILL_MOE_V2_PIN (=1 on, read per call; opt-in): v2_pin, the WMMAs on bank-pinned registers. Measured
     // (rank bench, same bits): routed gate/up and down neutral (+-1 %), the Q8_0 shared expert 3-14 % slower.
     if (!(m && *m)) {
-        const char* pin = std::getenv("STRIX_DS41_PREFILL_MOE_V2_PIN");
+        const char* pin = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_PIN");
         if (pin && std::strcmp(pin, "1") == 0) mask |= v2_pin;
     }
     // Only implemented combinations: the sign-table and pipelined decoders exist in the pinned form (they imply v2_pin),
@@ -500,17 +501,17 @@ unsigned prefill_v2() {
 // STRIX_DS41_PREFILL_MOE_V2_Q8 (read per call; default on, =0 off; needs v2): the Q8_0 split kernels (the shared expert's
 // gate/up and down) on split_gate_up_v2_kernel / split_down_v2_kernel with direct per-lane weight reads; the same bits.
 bool prefill_v2_q8() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_V2_Q8");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_V2_Q8");
     return !(v && std::strcmp(v, "0") == 0);
 }
 unsigned prefill_band() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_BAND");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_BAND");
     return v && *v ? static_cast<unsigned>(std::strtoul(v, nullptr, 10)) : 4U;
 }
 // STRIX_DS41_PREFILL_MOE_R2=1 (opt-in, read per call; needs v2): 32-row batches, IQ2_XXS gate/up on r2_gate_up_kernel and
 // Q2_K down on split_down_v2_kernel in 16-row halves; the same bits.
 bool prefill_r2() {
-    const char* v = std::getenv("STRIX_DS41_PREFILL_MOE_R2");
+    const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2");
     return v && std::strcmp(v, "1") == 0 && (prefill_v2() & v2_on) != 0U && !stage_forced();
 }
 template <WeightFormat Format, unsigned L>
@@ -684,7 +685,7 @@ void enqueue_prefill_router(const RouterView& view, void* stream) {
     v.wide_stage = wide && view.wide_stage && view.hidden % 4U == 0U && reinterpret_cast<std::uintptr_t>(view.x) % 16U == 0U &&
                    reinterpret_cast<std::uintptr_t>(view.weight) % 16U == 0U;
     // STRIX_DS41_PREFILL_ROUTER_V2 (read per call; default on, =0 off): the v2 scores kernel, the same bits
-    const char* v2_env = std::getenv("STRIX_DS41_PREFILL_ROUTER_V2");
+    const char* v2_env = ::strix::levers::raw("STRIX_DS41_PREFILL_ROUTER_V2");
     const bool v2 = !(v2_env && v2_env[0] == '0') && v.wide_stage; // 16-byte staging admitted (alignment, hidden % 4)
     if (v2) {
         // experts fastest: the blocks of one row tile run together and share its activations in the L2
@@ -833,7 +834,7 @@ void enqueue_prefill_gate_up(WeightFormat format, const PrefillGateUpView& view,
     if (view.routes.batch_rows == 32U && format == WeightFormat::iq2_xxs && view.hidden % (split_chunk_groups * 32U) == 0U && prefill_r2()) {
         // STRIX_DS41_PREFILL_MOE_R2_GU=w: w2_gate_up_kernel (one pass, 32 waves) instead of r2_gate_up_kernel (same bits;
         // measured +30 % at 8K vs v2: one 32-wave workgroup per WGP, 192 VGPR with spills)
-        if (const char* gu = std::getenv("STRIX_DS41_PREFILL_MOE_R2_GU"); gu && std::strcmp(gu, "w") == 0) {
+        if (const char* gu = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2_GU"); gu && std::strcmp(gu, "w") == 0) {
             const unsigned m = prefill_v2();
             const dim3 grid(view.routes.max_batches, view.inter / 32U);
             if ((m & (v2_pin | v2_signs)) == (v2_pin | v2_signs))
@@ -889,7 +890,7 @@ void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void
     if (fast_moe() && format == WeightFormat::q2_k && view.width % 256U == 0U && view.outputs % 256U == 0U &&
         view.routes.batch_rows <= relaxed_rows) {
         // STRIX_DS41_FAST_MOE_DOWN_ROWS (read per call; default 32, =64 the previous row groups): the same bits either way
-        const char* rows_env = std::getenv("STRIX_DS41_FAST_MOE_DOWN_ROWS");
+        const char* rows_env = ::strix::levers::raw("STRIX_DS41_FAST_MOE_DOWN_ROWS");
         const bool rows32 = !(rows_env && std::strcmp(rows_env, "64") == 0) && view.routes.batch_rows <= 32U;
         const bool swap = fast_moe_order() && view.routes.max_batches <= 65535U;  // grid y limit
         const dim3 grid = swap ? dim3(view.outputs / 256U, view.routes.max_batches) : dim3(view.routes.max_batches, view.outputs / 256U);
@@ -908,7 +909,7 @@ void enqueue_prefill_down(WeightFormat format, const PrefillDownView& view, void
     }
     if (view.routes.batch_rows == 32U && format == WeightFormat::q2_k && view.width % 256U == 0U && prefill_r2()) {
         // STRIX_DS41_PREFILL_MOE_R2_DOWN=0: the v2 down kernel in 16-row halves instead of r2_down_kernel
-        const char* rd = std::getenv("STRIX_DS41_PREFILL_MOE_R2_DOWN");
+        const char* rd = ::strix::levers::raw("STRIX_DS41_PREFILL_MOE_R2_DOWN");
         if (rd && std::strcmp(rd, "0") == 0) launch_split_down<WeightFormat::q2_k>(view, queue);
         else STRIX_HIP_LAUNCH_GGL(Rdna3Layout, r2_down_kernel, dim3(view.routes.max_batches, view.outputs / 64U), dim3(split_threads), r2d_lds, queue, view,
                                 prefill_band());
@@ -958,8 +959,8 @@ PrefillMoe::PrefillMoe(const PrefillMoeWeights& weights, std::uint32_t top_k, st
         throw std::invalid_argument("ds41 prefill MoE configuration is inconsistent");
     if (w_.down_width == 0U) w_.down_width = w_.inter;
     const std::uint64_t owned = end_ - first_;
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
-    if (const char* v = std::getenv("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_WINDOW_MEAN"); v && *v) window_mean_ = std::strtod(v, nullptr);
+    if (const char* v = ::strix::levers::raw("STRIX_DS41_PREFILL_SELECT"); v && *v) select_hist_ = std::strcmp(v, "mean") != 0;
     const auto layout = prefill_moe_layout(chunk_rows, top_k, static_cast<std::uint32_t>(owned), w_.hidden, w_.inter, w_.down_width);
     const bool pad = w_.down_width != w_.inter;
     scratch_bytes_ = layout.bytes;

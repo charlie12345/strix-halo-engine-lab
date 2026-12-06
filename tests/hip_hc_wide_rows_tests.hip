@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include "strix/levers.hpp"
 
 namespace {
 void check(hipError_t e, const char* text) {
@@ -505,7 +506,7 @@ void compare_lowband(std::uint32_t rows, bool bf16, unsigned flavor, hipStream_t
 
 void bench(hipStream_t stream) {
     // STRIX_HC_WIDE_BENCH_ROWS: bench row count (default 2048; the engine's tiled prefill blocks are 8192 rows).
-    const std::uint32_t n = [] { const char* v = std::getenv("STRIX_HC_WIDE_BENCH_ROWS"); return v ? static_cast<std::uint32_t>(std::atoi(v)) : 2048U; }();
+    const std::uint32_t n = [] { const char* v = ::strix::levers::raw("STRIX_HC_WIDE_BENCH_ROWS"); return v ? static_cast<std::uint32_t>(std::atoi(v)) : 2048U; }();
     Fixture f(n, true, 0U, 99U);
     const auto c = config(true);
     hipEvent_t a, b;
@@ -538,7 +539,7 @@ void bench(hipStream_t stream) {
     const double flop = 2.0 * n * 10240.0 * 324.0, flop_out = 2.0 * n * 10240.0 * 320.0;
     // STRIX_HC_WIDE_BENCH_LOWBAND=1: the engine's HC transaction (pack + qpf2k projection 4 -> output v3 band 16) with
     // STRIX_QPF2K_HC_LOWBAND mode 0 vs modes 1 / 3: A/A, then three A B B A rounds per mode (median of 20 launches each).
-    if (std::getenv("STRIX_HC_WIDE_BENCH_LOWBAND")) {
+    if (::strix::levers::raw("STRIX_HC_WIDE_BENCH_LOWBAND")) {
         const auto arm = [&](unsigned mode) { return time(4U, 7U, 16U, false, mode); };
         static_cast<void>(arm(0U));
         const float aa0 = arm(0U), aa1 = arm(0U);
@@ -565,7 +566,7 @@ void bench(hipStream_t stream) {
             }
         const float diagnostic = time(255U, 7U, 0U, true);
         std::cout << "bench v3 band 0 rows " << n << " low-rank stride 0 diagnostic (outputs discarded): " << diagnostic << " us\n";
-        if (std::getenv("STRIX_HC_WIDE_BENCH_V3_BAND_ONLY")) return;
+        if (::strix::levers::raw("STRIX_HC_WIDE_BENCH_V3_BAND_ONLY")) return;
         for (unsigned i = 0; i < 7U; ++i) {
             const unsigned form = i % 2U ? 7U : 1U;
             const float us = time(255U, form);
@@ -575,7 +576,7 @@ void bench(hipStream_t stream) {
             const float us = time(255U, form), a2 = time(255U, 1U);
             std::cout << "bench v3 rows " << n << " output " << form << ": " << us << " us (" << flop_out / us / 1e6 << " TFLOPS) | output 1 after: " << a2 << " us\n";
         }
-        if (std::getenv("STRIX_HC_WIDE_BENCH_V3_ONLY")) return;
+        if (::strix::levers::raw("STRIX_HC_WIDE_BENCH_V3_ONLY")) return;
     }
     for (unsigned projection = 0; projection <= 1U; ++projection) {
         const float us = time(projection, 255U);
@@ -607,7 +608,7 @@ void bench(hipStream_t stream) {
         const float us2 = time(255U, 1U);
         std::cout << "bench rows " << n << " output 1 (again): " << us2 << " us\n";
     }
-    if (std::getenv("STRIX_HC_WIDE_BENCH_INJECT")) {
+    if (::strix::levers::raw("STRIX_HC_WIDE_BENCH_INJECT")) {
         // Folded inject (+ combine) + norm kernel at n rows, in place (timing only).
         hipEvent_t a2, b2;
         check(hipEventCreate(&a2), "event");
@@ -756,7 +757,7 @@ void fixtures_out16(hipStream_t stream) {
 void bench_out16(hipStream_t stream) {
     constexpr unsigned rows = 8192U;
     const unsigned n = [] {
-        const char* v = std::getenv("STRIX_HC_OUT16_BENCH_N");
+        const char* v = ::strix::levers::raw("STRIX_HC_OUT16_BENCH_N");
         const int value = v ? std::atoi(v) : 31;
         if (value < 3 || value > 10000) throw std::invalid_argument("OUT16 bench N must be 3..10000");
         return static_cast<unsigned>(value);
@@ -860,7 +861,7 @@ int main(int argc, char** argv) try {
     }
     if (site > 2U || (output != 7U && output != 14U) || (trace && timing))
         throw std::invalid_argument("HC recompute requires --site 0|1|2, --output 7|14 and one execution mode");
-    const char* configured_rows = std::getenv("STRIX_HC_WIDE_BENCH_ROWS");
+    const char* configured_rows = ::strix::levers::raw("STRIX_HC_WIDE_BENCH_ROWS");
     const auto pool_rows = configured_rows ? static_cast<std::uint32_t>(std::stoul(configured_rows)) : 8192U;
     strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
     hipStream_t stream = nullptr;
@@ -887,27 +888,27 @@ int main(int argc, char** argv) try {
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
-    if (std::getenv("STRIX_HC_OUT16_FIXTURES_ONLY")) {
+    if (::strix::levers::raw("STRIX_HC_OUT16_FIXTURES_ONLY")) {
         fixtures_out16(stream);
-        if (std::getenv("STRIX_HC_WIDE_BENCH")) bench_out16(stream);
+        if (::strix::levers::raw("STRIX_HC_WIDE_BENCH")) bench_out16(stream);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
     // STRIX_HC_WIDE_LOWBAND_FIXTURES_ONLY=1: only the STRIX_QPF2K_HC_LOWBAND fixtures (then the bench if requested).
-    if (std::getenv("STRIX_HC_WIDE_LOWBAND_FIXTURES_ONLY")) {
+    if (::strix::levers::raw("STRIX_HC_WIDE_LOWBAND_FIXTURES_ONLY")) {
         fixtures_lowband(stream);
-        if (std::getenv("STRIX_HC_WIDE_BENCH")) bench(stream);
+        if (::strix::levers::raw("STRIX_HC_WIDE_BENCH")) bench(stream);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
     // STRIX_HC_WIDE_V3_FIXTURES_ONLY=1: only the output v3 fixtures (then the bench if requested).
-    if (std::getenv("STRIX_HC_WIDE_V3_FIXTURES_ONLY")) {
+    if (::strix::levers::raw("STRIX_HC_WIDE_V3_FIXTURES_ONLY")) {
         fixtures_v3(stream);
-        if (std::getenv("STRIX_HC_WIDE_BENCH")) bench(stream);
+        if (::strix::levers::raw("STRIX_HC_WIDE_BENCH")) bench(stream);
         check(hipStreamDestroy(stream), "stream");
         return 0;
     }
-    if (!std::getenv("STRIX_HC_WIDE_BENCH_ONLY")) {
+    if (!::strix::levers::raw("STRIX_HC_WIDE_BENCH_ONLY")) {
         for (const bool bf16 : {true, false})
             for (const std::uint32_t rows : {8U, 40U, 264U})
                 for (unsigned flavor = 0; flavor < 3U; ++flavor) {
@@ -965,7 +966,7 @@ int main(int argc, char** argv) try {
         fixtures_lowband(stream);
         std::cout << "qpf2k HC kernels == reference forms: ok\n";
     }
-    if (!std::getenv("STRIX_HC_WIDE_BENCH_ONLY")) {
+    if (!::strix::levers::raw("STRIX_HC_WIDE_BENCH_ONLY")) {
         // Flavor 1 has FP16-overflowing effective weights (scale 65504); the fast kernels run on flavors 0 and 2.
         for (const bool bf16 : {true, false})
             for (const std::uint32_t rows : {8U, 40U, 264U, 2048U})
@@ -977,7 +978,7 @@ int main(int argc, char** argv) try {
         compare_fast(8192U, true, 0U, stream, 1U);
         std::cout << "FP16-input HC projection == FP32-input form: ok\n";
     }
-    if (std::getenv("STRIX_HC_WIDE_BENCH") || std::getenv("STRIX_HC_WIDE_BENCH_ONLY")) bench(stream);
+    if (::strix::levers::raw("STRIX_HC_WIDE_BENCH") || ::strix::levers::raw("STRIX_HC_WIDE_BENCH_ONLY")) bench(stream);
     check(hipStreamDestroy(stream), "stream");
     return 0;
 } catch (const std::exception& e) {

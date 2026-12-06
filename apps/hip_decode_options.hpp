@@ -10,6 +10,7 @@
 #include "strix/qwen/cache_admission.hpp"
 #include "strix/profiles/qwen.hpp"
 #include "strix/profile/promotion_scope.hpp"
+#include "strix/levers.hpp"
 
 #include "qwen_prefill_options.hpp"
 #include "strix/decode_execution_options.hpp"
@@ -707,7 +708,7 @@ inline bool cache_mtp_contract_qualified(const Options& o) {
         m.golden_dump.empty() && m.draft_profile.empty() && m.draft_vocab.starts_with("auto:") &&
         m.draft_vocab.size()>5 && m.sidecar_residency=="register" &&
         !o.rtx_state_import && o.rtx_state_import_decode_threads==4 &&
-        !std::getenv("STRIX_RTX_EXPORT_STATE");
+        !::strix::levers::raw("STRIX_RTX_EXPORT_STATE");
 }
 
 // One T4096 tile is the measured boundary for resident PLE on the native MTP CLI.
@@ -1263,7 +1264,7 @@ inline void validate_resolved_teacher_forced_score(const Options& options, std::
         !o.session_management_requested && o.prefix_cache_dir.empty() && o.prefix_cache_then_prompts.empty() &&
         o.serving_prefix_files.empty() && !o.rtx_state_import && !o.prefix_cache_roundtrip &&
         o.mtp.sample_repeats==1U && (o.http_batch ? o.rotary.mode()!=RotaryMode::yarn : qualified_rotary);
-    const char* explicit_on=std::getenv("STRIX_QSA_MTP_POOL");
+    const char* explicit_on=::strix::levers::raw("STRIX_QSA_MTP_POOL");
     if (!qualified_cli && !qualified_http && !o.qsa_mtp_pool_explicit_opt_in &&
         !(explicit_on && std::string_view(explicit_on)=="1"))
         return "unqualified-route-requires-STRIX_QSA_MTP_POOL=1";
@@ -1451,7 +1452,7 @@ inline void validate_http_serve(const Options& o, bool defer_prefill = false) {
     if (o.mtp.sampler_options.acceptance == SampledAcceptance::rejection)
         throw std::invalid_argument("STRIX_MTP_SAMPLED_ACCEPT=rejection is refused with --http-serve: the server decides "
             "drafted rows by coupled acceptance so that a seed gives one token stream");
-    const char* pair = std::getenv("STRIX_QWEN_PF_PIPE");
+    const char* pair = ::strix::levers::raw("STRIX_QWEN_PF_PIPE");
     if ((pair && std::string_view(pair) == "1") ||
         (o.deployment_spec && deploy::staged_topology(o.deployment_spec->topology)))
         throw std::invalid_argument("Qwen pipeline is a CLI prefill/handoff route; HTTP pipeline is unavailable");
@@ -1512,14 +1513,14 @@ inline void apply_default_known_prefill_tail_rows(Options& options, const char* 
     // T = 8192). The ladder (T blocks, then the largest tail that fits, then < 16 serial rows; with bit 4 balanced blocks
     // and no tails) is the same on the pf cursor and the tiled MTP prompt. Not with anything that can start the prompt
     // elsewhere or run other prompts (serving, cohorts, prefix caches / imports, wide copy cycles, lookup).
-    if (const char* v = (schedule ? schedule : std::getenv("STRIX_QPF2K_SCHED")); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 8UL) != 0UL &&
+    if (const char* v = (schedule ? schedule : ::strix::levers::raw("STRIX_QPF2K_SCHED")); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 8UL) != 0UL &&
         !options.tokens.empty() && !options.session_options_requested && options.session_save.empty() && options.session_load.empty() &&
         options.session_then_prompt.empty() && options.session_logits.empty() && !options.session_live_control &&
         !options.session_validate_only && !options.session_first_generate &&
         !options.http_serve && options.mtp.cohort.empty() && options.serving_prefix_files.empty() &&
         options.mtp.copy_wide_rows.empty() && !options.prefix_cache_roundtrip && !options.prefix_cache_host_bytes &&
         options.prefix_cache_dir.empty() && !options.prefix_cache_block_rows && options.prefix_cache_then_prompts.empty() &&
-        !options.rtx_state_import && !options.prompt_lookup && !std::getenv("STRIX_RTX_EXPORT_STATE") && !std::getenv("STRIX_MTP_TILED_START") && !std::getenv("STRIX_MTP_WIDE_COST")) {
+        !options.rtx_state_import && !options.prompt_lookup && !::strix::levers::raw("STRIX_RTX_EXPORT_STATE") && !::strix::levers::raw("STRIX_MTP_TILED_START") && !::strix::levers::raw("STRIX_MTP_WIDE_COST")) {
         // Balanced blocks (bit 16) and merged tails (bit 4) apply only where both drivers apply them: terminal-row
         // output, no all-rows heads (the defaults path already excludes teacher forcing and state-only).
         const auto bits = std::strtoul(v, nullptr, 0);
@@ -1603,7 +1604,7 @@ inline void validate_known_prefill_options(const Options& options) {
         throw std::invalid_argument("tiled state-only prefill cannot generate without a terminal output frontier");
     // STRIX_QPF2K_SCHED bits 4/16 (merged / balanced blocks) are bitwise only where a dense row's form does not depend on its
     // launch's row count: the dense8 component picks G64 or dense A8 by launch size (hip_dense_f16_wmma.hpp launch_prefill).
-    if (const char* v = std::getenv("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
+    if (const char* v = ::strix::levers::raw("STRIX_QPF2K_SCHED"); !strix::qpf2k::suppressed(strix::qpf2k::Item::sched) && v && (std::strtoul(v, nullptr, 0) & 20UL) != 0UL &&
         (numerical_profile_pair(options).fast_components & strix::kFastPrefillDense8) != 0U)
         throw std::invalid_argument("STRIX_QPF2K_SCHED bits 4/16 (merged / balanced prefill blocks) exclude the dense8 prefill component");
     if (!options.known_prefix_tail_rows.empty() && (options.known_prefix_tail_rows.front() >= options.known_prefix_prefill_rows ||
@@ -2139,7 +2140,7 @@ inline std::uint64_t ordinary_http_batch_slots(const Options& options) {
 // STRIX_BATCH_PROMPT_SMALL=1 opts in (HTTP batch runners and CLI cohorts). Default off: under several queued long
 // prompts tail-size units delayed first tokens (TTFT p50 +37 % at 4, +60 % at 8 concurrent 8.5K prompts).
 inline bool batch_prompt_small(const Options&) {
-    const char* value = std::getenv("STRIX_BATCH_PROMPT_SMALL");
+    const char* value = ::strix::levers::raw("STRIX_BATCH_PROMPT_SMALL");
     return value && value[0] == '1';
 }
 // Cache controls own storage policy, never numerical routing or tail selection.
@@ -2150,7 +2151,7 @@ inline unsigned prefix_batch_cert_execution_mode(const Options& o) {
 // Match the upstream tiled route, including plain CLI, and final-only diagnostics.
 inline bool cache_startup_observer_required(const Options& o, bool import_export, bool prompt_digest) {
     return cache_observer_required(o.known_prefix_prefill_rows && o.known_prefix_window,
-        import_export, prompt_digest || std::getenv("STRIX_FINAL_STATE_DIGEST"));
+        import_export, prompt_digest || ::strix::levers::raw("STRIX_FINAL_STATE_DIGEST"));
 }
 inline bool automatic_cache_work(const Options& o) {
     const auto& a=*o.cache_activation;
@@ -2438,9 +2439,9 @@ inline Options parse_options(
     }
     if (argc>=2 && bundle_path.empty()) {
         std::string bundle;
-        const char* inherited_yarn=std::getenv("STRIX_QWEN_ROPE_YARN");
+        const char* inherited_yarn=::strix::levers::raw("STRIX_QWEN_ROPE_YARN");
         bool explicit_mtp=false, yarn=inherited_yarn && std::string_view(inherited_yarn)!="off";
-        const char* inherited_baseline=std::getenv("STRIX_BASELINE");
+        const char* inherited_baseline=::strix::levers::raw("STRIX_BASELINE");
         bool baseline=inherited_baseline && std::string_view(inherited_baseline)=="1";
         std::vector<std::string> expanded;
         // The plain production command: MODEL, prompt tokens, a generation budget and nothing that owns a route.
@@ -2502,7 +2503,7 @@ inline Options parse_options(
         }
         yarn &= !baseline;
         if (!bundle.empty() && explicit_mtp) throw std::invalid_argument("explicit MTP flags and bundle are mutually exclusive");
-        const char* env=std::getenv("STRIX_QWEN_YARN_MTP");
+        const char* env=::strix::levers::raw("STRIX_QWEN_YARN_MTP");
         // Shared default resolution; this engine declares an exact, faster path that needs a drafter bundle.
         constexpr strix::session::SpeculationCapability capability{"qwen",true,true,true,true};
         strix::session::SpeculationRequest speculation;
@@ -2642,16 +2643,16 @@ inline Options parse_options(
     }
 
     Options options;
-    if (const char* value = std::getenv("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
-    if (const char* value = std::getenv("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
+    if (const char* value = ::strix::levers::raw("STRIX_PRINT_MODEL_GRAPH")) options.print_model_graph = std::string_view(value) == "1";
+    if (const char* value = ::strix::levers::raw("STRIX_PRINT_EXEC_PLAN")) options.print_plan = std::string_view(value) == "1";
     if (bundle_path!="serial-retry") options.mtp_bundle_path=std::move(bundle_path);
     if (!options.mtp_bundle_path.empty()) options.yarn_decode_source=options.mtp_bundle_path;
-    else if (yarn_bundle_serial_retry || (std::getenv("STRIX_QWEN_YARN_MTP") &&
-        std::string_view(std::getenv("STRIX_QWEN_YARN_MTP"))=="0")) options.yarn_decode_source="env";
+    else if (yarn_bundle_serial_retry || (::strix::levers::raw("STRIX_QWEN_YARN_MTP") &&
+        std::string_view(::strix::levers::raw("STRIX_QWEN_YARN_MTP"))=="0")) options.yarn_decode_source="env";
     std::optional<std::string> yarn_env, yarn_cli;
-    if (const char* value = std::getenv("STRIX_QWEN_ROPE_YARN"))
+    if (const char* value = ::strix::levers::raw("STRIX_QWEN_ROPE_YARN"))
         yarn_env = value;
-    if (const char* value = std::getenv("STRIX_BASELINE")) options.baseline = std::string_view(value) == "1";
+    if (const char* value = ::strix::levers::raw("STRIX_BASELINE")) options.baseline = std::string_view(value) == "1";
     options.model_path =
         argv[1];
     std::set<std::string_view> execution_option_names;
@@ -4469,7 +4470,7 @@ inline OptimizationProfileResolution resolve_optimization_profile(
         return fallback("explicit-replay-reference");
     // STRIX_GSQ_Q20_A8=1: the operator admits a GSQ-RCO file (or a GSQ/production composite) to the same
     // bundle; its non-Q8 tensors run the GSQ kernels (own numerical identities and CPU oracles).
-    const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     // Every other described Qwen contract takes the capability path BY DEFAULT: the tier's lever set (qwen_lever::tier_mode:
     // EXACT/quality -> exact set, FAST -> exact set until the contract holds a gate v2 PASS, TURBO -> + A8 routed set).
     // STRIX_QWEN_LEVER_CAPABILITY=0 is the off switch, exact|fast an explicit set. The qualified Flash Next content
@@ -4587,7 +4588,7 @@ inline void apply_numerical_profile(
         throw std::invalid_argument("unknown numerical profile");
     const auto canonical = ModelContract::qwen38_flash_next();
     // STRIX_GSQ_Q20_A8=1 admits GSQ-RCO content to the same profile (as in resolve_optimization_profile).
-    const char* gsq_admit = std::getenv("STRIX_GSQ_Q20_A8");
+    const char* gsq_admit = ::strix::levers::raw("STRIX_GSQ_Q20_A8");
     const bool gsq_content = gsq_admit && std::string_view(gsq_admit) == "1";
     if (!has_q4k_a8_runtime)
         throw std::invalid_argument("numerical profile requires the Q4K A8 runtime: this build lacks it, configure with "

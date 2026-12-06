@@ -6,6 +6,7 @@
 #include "glm/kernels/glm_tree.hpp"
 #include "strix/attn/group_pool.hpp"
 #include "strix/env_flags.hpp"
+#include "strix/levers.hpp"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -44,7 +45,7 @@ template <unsigned L> __device__ __forceinline__ float lds_tree(float* s, float 
 // Process-wide switch read once. The rank app's resolver sets 2 by default (item spec-kda-tree-2); unset = tree 1.
 bool kda_tree2() {
     static const bool enabled = [] {
-        const char* e = std::getenv("STRIX_GLM_SPEC_KDA_TREE");
+        const char* e = ::strix::levers::raw("STRIX_GLM_SPEC_KDA_TREE");
         return e && std::string(e) == "2";
     }();
     return enabled;

@@ -12,9 +12,9 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
        !resources.model_weights || !tiled.block_owner ||
        tiled.block_owner->output_policy()==KnownWindowOutputPolicy::state_only)
         throw std::invalid_argument("pair handoff MTP requires fresh tiled prefill without prefix/session restore");
-    const char* tiled_start=std::getenv("STRIX_MTP_TILED_START");
+    const char* tiled_start=::strix::levers::raw("STRIX_MTP_TILED_START");
     if(tiled_start && tiled_start[0]=='0') throw std::invalid_argument("pair handoff MTP requires tiled start");
-    const unsigned rank=std::getenv("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
+    const unsigned rank=::strix::levers::raw("STRIX_QWEN_PF_PIPE_RANK")[0]=='0'?0U:1U;
     qwen_pp::LegalCuts legal{};
     for(std::uint32_t layer=1;layer<geometry.layers;++layer) {
         const auto first=std::find_if(compiled.execution.steps.begin(),compiled.execution.steps.end(),
@@ -25,8 +25,8 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     }
     const auto legal_half=qwen_pp::legal_cuts(compiled.execution.steps,SerialOp::mlp_hyper_mix,SerialOp::mlp_inject,false,
         geometry.layers);
-    const char* cut_env=std::getenv("STRIX_QWEN_PF_PIPE_CUT");
-    const char* costs_env=std::getenv("STRIX_QWEN_PF_PIPE_COSTS");
+    const char* cut_env=::strix::levers::raw("STRIX_QWEN_PF_PIPE_CUT");
+    const char* costs_env=::strix::levers::raw("STRIX_QWEN_PF_PIPE_COSTS");
     qwen_pp::CutPrediction prediction;
     if(costs_env) {
         const auto costs=qwen_pp::load_costs(costs_env,tokens.size(),geometry.layers);
@@ -42,7 +42,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
     // partial-T numerical route for rows that single-node MTP runs serially.
     auto route_plan=tiled.numerical_plan;
     route_plan.rows=tiled.rows;
-    route_plan.schedule=qwen_bridge_plan_schedule(std::getenv("STRIX_QPF2K_SCHED"));
+    route_plan.schedule=qwen_bridge_plan_schedule(::strix::levers::raw("STRIX_QPF2K_SCHED"));
     route_plan.suppressed=qpf2k::suppressed(qpf2k::Item::sched,tiled.blocks->gsq_model());
     route_plan.tiled_start=true;
     route_plan.ladder=tiled.ladder_tail_rows;
@@ -89,7 +89,7 @@ inline HipMtpTargetHiddenTicket run_pair_tiled_mtp_prompt(std::span<const std::u
 #endif
         }
     };
-    const char* previous_range=std::getenv("STRIX_QWEN_PF_LAYER_RANGE");
+    const char* previous_range=::strix::levers::raw("STRIX_QWEN_PF_LAYER_RANGE");
     RestoreRange restore{previous_range?previous_range:"",previous_range!=nullptr};
 #ifdef _WIN32
     if(_putenv_s("STRIX_QWEN_PF_LAYER_RANGE",range.c_str())!=0)

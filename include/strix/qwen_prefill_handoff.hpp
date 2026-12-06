@@ -3,10 +3,11 @@
 #include "strix/pair/state_staging.hpp"
 #include <limits>
 #include <future>
+#include "strix/levers.hpp"
 
 namespace strix::qwen_pp {
 inline bool decode_enabled() {
-    const char* value = std::getenv("STRIX_QWEN_PF_PIPE_DECODE");
+    const char* value = ::strix::levers::raw("STRIX_QWEN_PF_PIPE_DECODE");
     return value && std::string_view(value) == "1";
 }
 // pair handoff v1: ordered, bounded pieces. All header words are compared before any

@@ -10,6 +10,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 #include "../../moe_core/route.hpp"
 #include "../../core/hc_core.hpp"
 #include "../../ops/norm/norm_presets.hpp"  // shared norm row (wave-chunk order)
@@ -788,7 +789,7 @@ struct DeviceDrafter::Impl {
             const char* v = std::getenv(name);
             return !(v && v[0] == '0');
         };
-        if (const char* v = std::getenv("STRIX_DS41_DSPARK_WIDE_ROWS")) wide_rows = static_cast<unsigned>(v[0] - '0');
+        if (const char* v = ::strix::levers::raw("STRIX_DS41_DSPARK_WIDE_ROWS")) wide_rows = static_cast<unsigned>(v[0] - '0');
         gpu_routes = flag("STRIX_DS41_DSPARK_GPU_ROUTES");
         if (mcfg.cand) cand_init();
         check(hipDeviceSynchronize(), "upload");
@@ -1147,7 +1148,7 @@ void DeviceDrafter::set_rank(std::uint32_t rank, std::uint32_t world, RankExchan
 Vocab DeviceDrafter::vocabulary() const { return Vocab{impl_->core, impl_->extra_host}; }
 DeviceDrafter::MarkovConfig DeviceDrafter::markov_config() {
     MarkovConfig c;
-    const char* m = std::getenv("STRIX_DS41_DSPARK_MARKOV");
+    const char* m = ::strix::levers::raw("STRIX_DS41_DSPARK_MARKOV");
     const std::string mode = m != nullptr && *m != '\0' ? m : "cand";
     if (mode != "full" && mode != "cand") throw std::invalid_argument("STRIX_DS41_DSPARK_MARKOV must be full or cand");
     c.cand = mode == "cand";

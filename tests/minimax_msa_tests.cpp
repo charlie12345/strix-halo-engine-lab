@@ -4,6 +4,7 @@
 #include "strix/minimax/pair_state.hpp"
 #include "strix/minimax_msa.hpp"
 #include "strix/minimax_moe.hpp"
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -341,7 +342,7 @@ int main() {
     test_norm_rope();
     test_selection();
     test_attention();
-    if (const char* dir = std::getenv("STRIX_MINIMAX_MSA_CASE")) test_real_case(dir);
+    if (const char* dir = ::strix::levers::raw("STRIX_MINIMAX_MSA_CASE")) test_real_case(dir);
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

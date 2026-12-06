@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "strix/levers.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -103,8 +104,8 @@ struct Config {
     bool enabled=true,disk=true;std::uint64_t ram=UINT64_MAX,disk_bytes=0,max_parked=8;
     bool explicit_opt_in=false;
     bool disk_explicit=false;fs::path dir;std::string reason;
-    Config(){if(auto v=std::getenv("STRIX_SESSION_CACHE"))enabled=std::string(v)!="0";
-        if(auto v=std::getenv("STRIX_SESSION_DISK"))disk=std::string(v)!="0";}
+    Config(){if(auto v=::strix::levers::raw("STRIX_SESSION_CACHE"))enabled=std::string(v)!="0";
+        if(auto v=::strix::levers::raw("STRIX_SESSION_DISK"))disk=std::string(v)!="0";}
     void off(const std::string& why){enabled=false;reason=why;}
     void resolve_ram(){if(ram==UINT64_MAX)ram=std::min(8*GiB,host_memory(false)/10);}
     void resolve_directory(){if(dir.empty())dir=default_directory();}

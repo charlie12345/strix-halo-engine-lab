@@ -32,6 +32,7 @@
 #include "core/hip_range_weight_loader.hpp"
 #include "core/tp_join_sum.hpp"
 #include <hip/hip_runtime.h>
+#include "strix/levers.hpp"
 
 #include <algorithm>
 #include <array>
@@ -188,7 +189,7 @@ __global__ void touch_spans_kernel(TouchSpans s, std::uint32_t* __restrict__ nev
 // product (every output's product and add unchanged, so the same bits). 1 / unset: one product, one exchange.
 std::uint32_t ob_split(std::uint32_t hidden) {
     static const std::uint32_t k = [] {
-        const char* v = std::getenv("STRIX_DS41_OB_SPLIT");
+        const char* v = ::strix::levers::raw("STRIX_DS41_OB_SPLIT");
         return v && *v ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)) : 1U;
     }();
     if (k <= 1U) return 1U;
@@ -457,9 +458,9 @@ namespace {
 // the exact storage forms STRIX_DS41_ROUTER_BF16 / STRIX_DS41_F16_AS_F8 (0 off, 1 on; unset: the caller's option).
 DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     if (o.weights_overlay.empty())
-        if (const char* e = std::getenv("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_OVERLAY"); e != nullptr && *e != 0) {
             o.weights_overlay = e;
-            if (const char* c = std::getenv("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
+            if (const char* c = ::strix::levers::raw("STRIX_DS41_CB4"); c != nullptr && *c == '1') o.cb4_overlay = true;
         }
     const auto flag = [](const char* name, bool& value) {
         if (const char* v = std::getenv(name); v != nullptr && (*v == '0' || *v == '1')) value = *v == '1';
@@ -469,13 +470,13 @@ DeviceForwardOptions with_env_overlay(DeviceForwardOptions o) {
     flag("STRIX_DS41_F16_AS_F8", o.f16_as_f8);
     // native FP8 dense weights (default off): STRIX_DS41_NATIVE_FP8=DIR of the original checkpoint, STRIX_DS41_NATIVE_FP8_SITES=classes
     if (o.native_fp8.empty())
-        if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
-    if (const char* e = std::getenv("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
+        if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8"); e != nullptr && *e != 0) o.native_fp8 = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_NATIVE_FP8_SITES"); e != nullptr && *e != 0) o.native_fp8_sites = e;
     // trellis dense sites (default off): STRIX_DS41_TRELLIS=pack dir or STRIX_DS41_TRELLIS_MIX=class=dir,... (mixed K
     // per class, ds41_trellis.hpp), STRIX_DS41_TRELLIS_SITES=classes
     if (o.trellis.empty())
         if (const auto spec = ds41::trellis_env_spec(); !spec.empty()) o.trellis = spec;
-    if (const char* e = std::getenv("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
+    if (const char* e = ::strix::levers::raw("STRIX_DS41_TRELLIS_SITES"); e != nullptr && *e != 0) o.trellis_sites = e;
     flag("STRIX_DS41_SHEXP_TP", o.trellis_shexp_tp);
     return o;
 }
@@ -511,7 +512,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     for (const auto& t : m.model.manifest.tensors) m.tensors.emplace(t.name, &t);
     check(hipStreamCreateWithFlags(&m.stream, hipStreamNonBlocking), "stream");
     if (options.world == 2U) {  // default 2 MB per row (=0 off)
-        const char* pf = std::getenv("STRIX_DS41_DECODE_PREFETCH");
+        const char* pf = ::strix::levers::raw("STRIX_DS41_DECODE_PREFETCH");
         m.prefetch_bytes = strix::ds41::prefetch_bytes(pf, strix::ds41::PrefetchPath::decode);
         if (m.prefetch_bytes) {
             int least = 0, greatest = 0;
@@ -972,7 +973,7 @@ DeviceForward::DeviceForward(const std::filesystem::path& gguf, const DeviceForw
     // two ranks: the split shared expert is opt-in (options.split_shared or STRIX_DS41_SPLIT_SHARED=1). P10 measured it
     // equal to the overlapped form at R1 and 6-7 ms slower per verify window at R >= 2 (its extra exchanges).
     m.split_shared = m.distributed() && (options.split_shared || [] {
-        const char* v = std::getenv("STRIX_DS41_SPLIT_SHARED");
+        const char* v = ::strix::levers::raw("STRIX_DS41_SPLIT_SHARED");
         return v && *v == '1';
     }());
     // P13 defaults (after P12): HC_SITE, QA_KV, ENGRAM_ASYNC and COMPRESS_RING on, =0 turns each off.

@@ -8,6 +8,8 @@
 #include <span>
 #include <vector>
 
+#include "strix/qsa_shape.hpp"
+
 namespace strix {
 inline constexpr std::string_view qsa_hierarchical_selection_marker = ".hierarchical-top512-v1";
 inline constexpr std::uint64_t qsa_hierarchical_selection_max_visible = 131072;
@@ -27,7 +29,7 @@ struct QsaHierarchicalSelectionLayout {
     std::uint64_t maximum_visible);
 struct QsaHierarchicalSelectionStats {
     std::atomic<std::uint64_t> submissions{0};
-    std::array<std::atomic<std::uint64_t>, 48> layer_submissions{};
+    std::array<std::atomic<std::uint64_t>, qsa_shape::kMaxLayers> layer_submissions{};  // per-layer slots: deepest QSA model
 };
 
 

@@ -1510,8 +1510,26 @@ static int run_decode_entry(
                                                    : "undeclared (" + pack.reason + ")") << "\n";
     } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
                pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (UD+5): the same receipt line, so a run on lossy bits is always labelled.
+        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
+    }
+    if (!options.turbo_profile_model.empty()) {
+        // The turbo preset's model file (models/<model>.toml [presets.turbo.hip] model_file / model_pack): the file
+        // that is loaded must hold the declared pack, by the shared admission (types), never by a file hash.
+        if (options.turbo_profile_model_pack.empty())
+            throw std::invalid_argument("--turbo-profile-model requires --turbo-profile-model-pack");
+        const bool applied = options.turbo_profile_model_note.empty();
+        std::cerr << "turbo profile model: " << options.turbo_profile_model << " pack "
+                  << options.turbo_profile_model_pack << " "
+                  << (applied ? "loaded " + options.model_path
+                              : options.turbo_profile_model_note + " (given model kept)") << "\n";
+        if (applied) {
+            const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
+            if (pack.pack == nullptr || pack.pack->id != options.turbo_profile_model_pack)
+                throw std::invalid_argument("turbo profile model " + options.model_path + " is not pack " +
+                                            options.turbo_profile_model_pack + " (" +
+                                            (pack.pack ? std::string(pack.pack->id) : pack.reason) + ")");
+        }
     }
     strix::qwen_description::refuse_unless_described(model, info);
     std::shared_ptr<const strix::weight::Source> weight_source;
@@ -2267,7 +2285,9 @@ static int run_decode_entry(
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
     if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
@@ -2275,8 +2295,9 @@ static int run_decode_entry(
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
     catalog_config.hc_q8_injection = options.hc_q8_injection;
-    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
+    catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
@@ -2849,7 +2870,7 @@ static int run_decode_entry(
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
     if (!options.dense_trellis_pack_path.empty()) {
         dense_trellis_pack = strix::load_hip_dense_trellis_pack(options.dense_trellis_pack_path, mapped, manifest,
-            model_residency.binding(), generations);
+            model_residency.binding(), model, generations);
         dense_trellis_configuration_receipt = "  \"dense_trellis_pack_sha256\":\"" + dense_trellis_pack->sha256 + "\",\n" +
             "  \"dense_trellis_recipe\":\"fp32-transform-fma-split4-v1\",\n" +
             "  \"dense_trellis_scope\":\"decode-r1-r2-r4-r8\",\n" +
@@ -3841,7 +3862,9 @@ static int run_decode_entry(
                  options.known_window_router_rows || options.known_prefix_full_rows,
                  options.known_window_router_rows || options.known_prefix_full_rows,
                  options.known_prefix_full_rows, options.known_prefix_full_rows, options.known_prefix_full_rows,
-                 options.teacher_forced_score, strix::decode_cli::compact_prompt_memory(options), true}));
+                 options.teacher_forced_score && !options.teacher_prompt_route,
+                 strix::decode_cli::compact_prompt_memory(options), true, 0U,
+                 true, options.prompt_grouped_moe}));
             // --mtp-copy-wide-rows N[,M]: each listed size's tail owner also verifies wide copy cycles, so it computes
             // every row's head (all-rows policy; its prompt blocks that need no logits still run without heads).
             for (const auto tail_rows : options.known_prefix_tail_rows) {
@@ -3855,7 +3878,8 @@ static int run_decode_entry(
                      options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
                      true, true, true, true, true,
                      // and its multi-row head (eight-row packs, the one-row head's leaf and reduction tree per row)
-                     wide_tail, strix::decode_cli::compact_prompt_memory(options), true})));
+                     wide_tail, strix::decode_cli::compact_prompt_memory(options), true, 0U,
+                     true, options.prompt_grouped_moe})));
             }
             if (compiled_prefill)
                 for (const auto wide_rows : options.mtp.copy_wide_rows)
@@ -3864,7 +3888,7 @@ static int run_decode_entry(
                         {wide_rows, true, true, true, options.known_prefix_expert_union,
                          strix::KnownWindowOutputPolicy::all_rows,
                          options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
-                         true, true, true, true, true, true})));
+                         true, true, true, true, true, true, true, false, 0U, true, options.prompt_grouped_moe})));
             known_prefix_plan = known_prefill_plan->tile8; // selection ledger, never a relabelled T forward
         } else {
             const bool full = options.known_prefix_full_rows;
@@ -3945,6 +3969,9 @@ static int run_decode_entry(
                 growth = add(growth, add(tail->arena.physical.total_bytes, add(8U, union_bytes)));
                 growth = add(growth, tail->host_metadata_payload_bytes);
                 growth = add(growth, tail->qsa_score_ring_workspace_bytes);
+                if (options.teacher_prompt_route)
+                    known_prefill_runtime_payload = add(known_prefill_runtime_payload,
+                        multiply(multiply(tail->logical_rows, model.vocab_size), sizeof(float)));
             }
             for (const auto& wide : known_wide_plans) { // same for each decode-profile wide owner (split profile)
                 growth = add(growth, add(wide->arena.physical.total_bytes, add(8U, union_bytes)));
@@ -4148,7 +4175,7 @@ static int run_decode_entry(
                 compiled_prefill ? *compiled_prefill : compiled, manifest, tensor_access,
                 {static_cast<std::uint32_t>(group_rows), true, true, true, options.known_prefix_expert_union,
                  options.known_prefix_output_policy, options.known_prefill_workspace_budget, options.known_prefill_metadata_budget / 2U,
-                 true, true, true, true, true, false, false}));
+                 true, true, true, true, true, false, false, false, 0U, true, options.prompt_grouped_moe}));
             struct GroupRetained { std::shared_ptr<const void> original, ple, source, plan; };
             const auto retained = std::make_shared<GroupRetained>(GroupRetained{experiment_owner, prefill_ple_owner, retained_ple_source,
                 known_group_plan});
@@ -5823,9 +5850,14 @@ static int run_decode_entry(
                 if (!known_prefill_plan || !known_prefix_backend || !requested_logprobs ||
                     known_prefill_plan->output_policy != strix::KnownWindowOutputPolicy::all_rows)
                     throw std::logic_error("teacher-forced score reached a known-prefix route other than the tiled all-rows prefill");
-                known_prefix_backend->set_all_rows_sink([target = requested_logprobs.get()](std::span<const std::uint32_t> tokens,
-                    std::uint64_t position, std::span<const float> logits) { target->record_block(tokens, position, logits); },
-                    [target = requested_logprobs.get()] { target->drain_block_spool(); });
+                const auto attach_sink = [target = requested_logprobs.get()](strix::HipKnownPromptBackend& owner) {
+                    owner.set_all_rows_sink([target](std::span<const std::uint32_t> tokens, std::uint64_t position,
+                        std::span<const float> logits) { target->record_block(tokens, position, logits); },
+                        [target] { target->drain_block_spool(); });
+                };
+                attach_sink(*known_prefix_backend);
+                if (options.teacher_prompt_route)
+                    for (auto& tail : known_tail_backends) attach_sink(*tail);
             }
             if (options.prompt_lookup)
                 lookup_runtime = std::make_unique<strix::HipPromptLookupRuntime>(compiled, model, catalog_config,
@@ -6328,6 +6360,7 @@ static int run_decode_entry(
             paired.output_policy = options.known_prefix_output_policy;
             // Teacher-forced: no headless block, and the serial suffix rows are scored like serial rows.
             paired.all_row_heads = options.teacher_forced_score;
+            paired.score_prompt_schedule = options.teacher_prompt_route;
             paired.schedule_extensions = true;
             // A prefix-state cache with a defaulted schedule drops bit 2 (deferred blocks are no save/resume points).
             paired.schedule_defer = strix::qpf2k::cli_sched_defers(static_cast<bool>(prefix_state));
@@ -6859,6 +6892,14 @@ static int run_decode_entry(
             // tiled one) the decode profile's; both identities are in this receipt.
             const auto pair = strix::decode_cli::numerical_profile_pair(options);
             const auto tiled_rows = requested_logprobs->tiled_rows();
+            if (options.teacher_prompt_route) {
+                const auto tier = options.product_profile.profile;
+                std::cerr << "strix-teacher-prompt/v1 {\"tile\":" << options.known_prefix_prefill_rows
+                    << ",\"tiled_rows\":" << tiled_rows << ",\"input_rows\":" << options.tokens.size()
+                    << ",\"tier\":\"" << (tier == strix::profile::Name::standard ? "exact" : strix::profile::name(tier))
+                    << "\",\"grouped_moe\":" << (options.known_prefix_expert_union ? "true" : "false")
+                    << ",\"moe_wmma\":" << (options.prompt_moe_wmma ? "true" : "false") << "}\n";
+            }
             std::cout << "  \"teacher_forced_route\":\"" << (known_prefill_plan ? "tiled-known-prefix-prefill" : "serial-eager") << "\",\n"
                 << "  \"teacher_forced_tiled_input_rows\":" << tiled_rows << ",\n"
                 << "  \"teacher_forced_serial_input_rows\":" << options.tokens.size() - tiled_rows << ",\n"
@@ -6903,8 +6944,11 @@ static int run_decode_entry(
                 std::cout << "  \"known_prefix_tiled_prefill\":true,\n"
                     << "  \"known_prefix_tiled_prefill_qualification\":\"not_assessed\",\n"
                     << "  \"known_prefix_source_ledger_scope\":\"closed-eight-row-selection-not-per-T-execution\",\n"
-                    << "  \"known_prefix_prefill_workspace_reserved_bytes\":" << known_prefill_plan->arena.physical.total_bytes << ",\n"
-                    << "  \"qsa_score_ring_rows\":" << known_prefill_plan->qsa_score_ring_rows << ",\n"
+                    << "  \"known_prefix_prefill_workspace_reserved_bytes\":" << known_prefill_plan->arena.physical.total_bytes << ",\n";
+                if (known_prefill_plan->exact_grouped_moe.chunk_rows)
+                    std::cout << "  \"exact_grouped_moe_chunk_rows\":" << known_prefill_plan->exact_grouped_moe.chunk_rows << ",\n"
+                              << "  \"exact_grouped_moe_scratch_bytes\":" << known_prefill_plan->exact_grouped_moe.bytes << ",\n";
+                std::cout << "  \"qsa_score_ring_rows\":" << known_prefill_plan->qsa_score_ring_rows << ",\n"
                     << "  \"qsa_score_ring_workspace_bytes\":" << known_prefill_plan->qsa_score_ring_workspace_bytes << ",\n"
                     << "  \"known_prefix_prefill_metadata_payload_copies\":2,\n"
                     << "  \"known_prefix_prefill_metadata_payload_bytes\":" << known_prefill_plan->host_metadata_payload_bytes * 2U << ",\n"

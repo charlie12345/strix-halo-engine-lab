@@ -3,6 +3,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strix {
@@ -99,8 +100,12 @@ public:
     // Device views for tests: compact logits [rows] and real ids [rows] (null in full mode).
     [[nodiscard]] const float* logits() const noexcept;
     [[nodiscard]] const std::uint32_t* ids() const noexcept;
-    // Little-endian uint32 token ids; ids >= vocabulary are rejected.
+    // A comma-separated list of little-endian uint32 token-id files and id ranges, their union in list order (first
+    // occurrence kept); ids >= vocabulary are rejected. A range entry is "prefix:N" (ids [0,N): the frequent BPE ids)
+    // or "controls:A-B" (ids [A,B): a tokenizer's added/control ids; "controls:A" runs to the vocabulary).
     [[nodiscard]] static std::vector<std::uint32_t> read_token_file(const std::string& path,std::uint32_t vocabulary);
+    // An id-range entry of the list above (not a file).
+    [[nodiscard]] static bool is_vocabulary_range(std::string_view entry) noexcept;
     // "auto:DIR": DIR/core32k.bin plus the DIR/pack-<lang>16k.bin holding the most prompt tokens, when that is
     // at least 2 tokens and 5 % of the prompt (otherwise the core alone). Any other spec is returned unchanged.
     // `chosen` receives a short description of the selection. STRIX_MTP_DRAFT_VOCAB=2 uses pack2-<lang>.bin for the

@@ -18,7 +18,7 @@ template <unsigned Rows, unsigned RowsPerWave, class Key, bool Maxima, class Vie
 __device__ __forceinline__ void block_score_pooled_rows_body(const Views& views, const Key* pooled_keys,
     std::uint32_t scored_blocks, std::uint32_t head_dim, float* maxima) {
 #pragma clang fp contract(off)
-    constexpr unsigned Heads = 4U, Dim = 128U; // head_dim == Dim (checked by the caller)
+    constexpr unsigned Heads = qsa_shape::kIndexHeads, Dim = qsa_shape::kIndexHeadDim; // head_dim == Dim (checked by the caller)
     const auto lane = threadIdx.x % 32U;
     const auto wave = blockIdx.x * 8U + threadIdx.x / 32U;
     const auto chunks = (scored_blocks + 31U) / 32U;

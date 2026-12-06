@@ -34,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <chrono>
@@ -392,7 +393,26 @@ struct Fixture {
         return result;
     }
 };
+// First differing byte of each row view, so a failure names the stage (GDN temporaries: qkv, z, beta, gate, core).
+void report_difference(const char* name, const std::vector<unsigned char>& left, const std::vector<unsigned char>& right,
+    unsigned row) {
+    if (left == right) return;
+    std::size_t at = 0;
+    while (at < left.size() && at < right.size() && left[at] == right[at]) ++at;
+    std::uint32_t a = 0, b = 0;
+    const auto word = at / 4U * 4U;
+    if (word + 4U <= left.size() && word + 4U <= right.size()) {
+        std::memcpy(&a, left.data() + word, 4U); std::memcpy(&b, right.data() + word, 4U);
+    }
+    std::fprintf(stderr, "differ %s row %u byte %zu of %zu: %08x vs %08x\n", name, row, at, left.size(), a, b);
+}
 void same(const Result& left, const Result& right) {
+    for (unsigned row = 0; row < 2U; ++row) {
+        report_difference("output", left.output[row], right.output[row], row);
+        report_difference("temporary", left.temporary[row], right.temporary[row], row);
+    }
+    report_difference("matrix", left.matrix, right.matrix, 0U);
+    report_difference("convolution", left.convolution, right.convolution, 0U);
     require(left.output == right.output, "R2 output rows differ bitwise from two selected serial calls");
     require(left.temporary == right.temporary, "R2 complete row temporaries differ bitwise from selected serial calls");
     require(left.matrix == right.matrix, "R2 complete recurrent matrix differs from serial after two rows");
@@ -1604,8 +1624,15 @@ struct HyperFixture {
     std::string selected_id;
     ExecutionLauncher selected;
     bool final_mix;
+    // HC geometry of the contract: hidden, streams, low rank, flattened width.
+    std::uint32_t hidden = 0, streams = 0, rank = 0, width = 0;
 
-    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false) : final_mix(op == SerialOp::final_hyper_mix) {
+    // contract: the flash-next default, or another described HC geometry (Qwen4: 2048 x 4, rank 256).
+    HyperFixture(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false,
+        const ModelContract& contract = ModelContract::qwen38_flash_next()) :
+        model(contract), final_mix(op == SerialOp::final_hyper_mix) {
+        hidden = static_cast<std::uint32_t>(model.hidden_size); streams = static_cast<std::uint32_t>(model.hc_count);
+        rank = static_cast<std::uint32_t>(model.hc_lowrank); width = hidden * streams;
         const auto found = std::find_if(execution.steps.begin(), execution.steps.end(),
             [&](const auto& value) { return value.op == op && (final_mix || value.layer == 0U); });
         require(found != execution.steps.end(), "canonical HC mixer missing");
@@ -1619,10 +1646,10 @@ struct HyperFixture {
             serial.allocations.push_back({use, step.id, step.id, offset, bytes});
             serial.total_bytes = offset + bytes;
         };
-        allocation(step_io.reads[0], 10240U * 2U);
-        allocation(step_io.writes[0], 2560U * 2U);
-        if (!final_mix) allocation(step_io.writes[1], 4U * 4U);
-        allocation(step_io.temporaries[0], (10240U + 320U) * 4U);
+        allocation(step_io.reads[0], std::uint64_t{width} * 2U);
+        allocation(step_io.writes[0], std::uint64_t{hidden} * 2U);
+        if (!final_mix) allocation(step_io.writes[1], std::uint64_t{streams} * 4U);
+        allocation(step_io.temporaries[0], (std::uint64_t{width} + rank) * 4U);
         serial.total_bytes = (serial.total_bytes + 255U) / 256U * 256U;
         serial.naive_nonaliased_bytes = serial.total_bytes;
         window = build_known_window_arena(serial, 256U, count);
@@ -1630,11 +1657,11 @@ struct HyperFixture {
         memory = {0x4b4e4f574e484301ULL, scratch.address, scratch.bytes, 19U};
         manifest.architecture = "qwen4_exp";
         const auto salt = static_cast<unsigned>(op) * 7U;
-        add("hc_norm.weight", 0U, {10240}, f32(10240U, 1.0F, 0.04F));
-        add("hc_down.weight", 8U, {10240, 320}, q8(10240, 320, 11U + salt));
-        add("hc_up.weight", 8U, {320, 10240}, q8(320, 10240, 5U + salt));
-        if (!final_mix && q8_inject) add("hc_inject.weight", 8U, {10240, 4}, q8(10240, 4, 3U + salt));
-        else if (!final_mix) add("hc_inject.weight", 0U, {10240, 4}, f32(40960U, 0.0004F, 0.0002F));
+        add("hc_norm.weight", 0U, {width}, f32(width, 1.0F, 0.04F));
+        add("hc_down.weight", 8U, {width, rank}, q8(width, rank, 11U + salt));
+        add("hc_up.weight", 8U, {rank, width}, q8(rank, width, 5U + salt));
+        if (!final_mix && q8_inject) add("hc_inject.weight", 8U, {width, streams}, q8(width, streams, 3U + salt));
+        else if (!final_mix) add("hc_inject.weight", 0U, {width, streams}, f32(std::size_t{width} * streams, 0.0004F, 0.0002F));
         for (std::uint32_t slot = 0; slot < weights.size(); ++slot) access.accesses.push_back({step.id, step.op, slot, {slot}});
         manifest.layout_identity = model_manifest_layout_identity(manifest);
         runtime.manifest_layout_identity = manifest.layout_identity;
@@ -1642,7 +1669,7 @@ struct HyperFixture {
         access.manifest_layout_identity = manifest.layout_identity;
         access.plan_identity = 0x4b4e4f574e484302ULL;
         resources = {&memory, &manifest, &runtime, &access};
-        config.hidden_size = 2560U; config.hc_count = 4U; config.lowrank = 320U;
+        config.hidden_size = hidden; config.hc_count = streams; config.lowrank = rank;
         config.rms_epsilon = model.rms_norm_epsilon;
         config.parallel = config.staged_projections = config.fused_injection = config.typed_projection = true;
         config.prefetch_rows = config.prefetch_q8_output = true;
@@ -1685,7 +1712,7 @@ struct HyperFixture {
         constexpr std::array<std::uint16_t, 10> edge{0, 0x8000, 1, 0x8001, 0x007f, 0x807f, 0x0080, 0x4f00, 0xcf00, 0x3f80};
         for (std::uint32_t r = 0; r < rows.size(); ++r) {
             const auto source = flavor == 3U ? 0U : r;
-            std::vector<std::uint16_t> values(10240U);
+            std::vector<std::uint16_t> values(width);
             for (std::size_t i = 0; i < values.size(); ++i) {
                 if (flavor == 1U) values[i] = edge[(i * 3U + source) % edge.size()];
                 else if (flavor == 2U) values[i] = bf16((i % 2U ? -1.0F : 1.0F) * std::ldexp(1.0F, static_cast<int>((i + source * 5U) % 41U) - 20));
@@ -1729,12 +1756,16 @@ struct HyperFixture {
     }
 };
 
-void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false) {
-    HyperFixture f(op, splitk, lane, count, q8_inject);
+void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count, bool q8_inject = false,
+    const ModelContract& contract = ModelContract::qwen38_flash_next()) {
+    HyperFixture f(op, splitk, lane, count, q8_inject, contract);
+    const auto rank = f.rank, width = f.width;
+    // The split-K Q6P32 down copy is bound at the fast (flash-next) geometry only; other widths keep the Q8_0 down.
+    const bool fast = width == 10240U && rank == 320U;
     // Q6P32 copies of the (six-bit) down and up tensors.
-    std::vector<unsigned char> q6_down(q6p::q6p32_bytes(320U, 10240U)), q6_up(q6p::q6p32_bytes(10240U, 320U));
-    require(q6p::to_q6p32(f.weights[1].original.data(), 320U, 10240U, q6_down.data()) &&
-        q6p::to_q6p32(f.weights[2].original.data(), 10240U, 320U, q6_up.data()), "HC fixture weights are not six-bit");
+    std::vector<unsigned char> q6_down(q6p::q6p32_bytes(rank, width)), q6_up(q6p::q6p32_bytes(width, rank));
+    require(q6p::to_q6p32(f.weights[1].original.data(), rank, width, q6_down.data()) &&
+        q6p::to_q6p32(f.weights[2].original.data(), width, rank, q6_up.data()), "HC fixture weights are not six-bit");
     const auto q6_down_device = f.owner.allocate(q6_down.size()), q6_up_device = f.owner.allocate(q6_up.size());
     write(q6_down_device, q6_down); write(q6_up_device, q6_up);
     for (unsigned flavor = 0; flavor < 4U; ++flavor) {
@@ -1744,15 +1775,16 @@ void family_hyper_rows(SerialOp op, bool splitk, bool lane, std::uint32_t count,
         require(candidate == serial, "HC rows output/injection/workspace differ bitwise from ascending R1 calls");
         require(f.run(true) == candidate, "HC rows are not deterministic across repeats");
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights[1].device.address),
-            {reinterpret_cast<const unsigned char*>(q6_down_device.address), 320U, 10240U, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6_down_device.address), rank, width, q6p::Kind::q6p32});
         q6p::register_tensor(reinterpret_cast<const void*>(f.weights[2].device.address),
-            {reinterpret_cast<const unsigned char*>(q6_up_device.address), 10240U, 320U, q6p::Kind::q6p32});
+            {reinterpret_cast<const unsigned char*>(q6_up_device.address), width, rank, q6p::Kind::q6p32});
         const auto hits = q6p::hits();
         const auto q6 = f.run(true);
         const auto used = q6p::hits() - hits;
         q6p::clear();
         require(q6 == candidate, "Q6P32 HC rows differ from the Q8_0 rows");
-        require(used == (splitk ? 1U : 0U) + (lane ? 1U : 0U), "Q6P32 HC rows did not read the registered copies");
+        require(used == (splitk && fast && !q8_inject ? 1U : 0U) + (lane ? 1U : 0U),
+            "Q6P32 HC rows did not read the registered copies");
         if (flavor == 0U) {
             for (std::uint32_t r = 0; r < count; ++r) {
                 const auto bytes = f.output(candidate, r);
@@ -1797,6 +1829,21 @@ std::uint32_t family_hyper_rows_q8_inject() {
     for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix})
         for (bool lane : {false, true}) for (std::uint32_t rows : {2U, 4U, 8U}) {
             family_hyper_rows(op, false, lane, rows, true); ++cases;
+        }
+    return cases;
+}
+
+// Split-K geometry trait (HcSplitGeometries beyond the fast width): the Qwen4 HC geometry (2048 x 4 streams, rank
+// 256, width 8192 = 16 tiles of 512) with its F32 and Q8_0 injections. Serial rows = the R1 launcher of the same
+// config: split-K rows bitwise the R1 split-K chains (FAST identity, eager FP32), and without split-K the typed rows
+// bitwise the R1 typed / lane-chain projection (EXACT).
+std::uint32_t family_hyper_rows_split_geometry() {
+    std::uint32_t cases = 0;
+    const auto qwen4 = ModelContract::qwen4_35b_a3b();
+    for (auto op : {SerialOp::attn_hyper_mix, SerialOp::mlp_hyper_mix, SerialOp::final_hyper_mix})
+        for (bool splitk : {false, true}) for (bool q8_inject : {false, true}) for (std::uint32_t rows : {2U, 8U}) {
+            if (op == SerialOp::final_hyper_mix && q8_inject) continue;
+            family_hyper_rows(op, splitk, true, rows, q8_inject, qwen4); ++cases;
         }
     return cases;
 }
@@ -2976,6 +3023,7 @@ int main(int argc, char** argv) try {
                 family_hyper_rows(op, splitk, lane, rows); ++cases;
             }
         cases += family_hyper_rows_q8_inject();
+        cases += family_hyper_rows_split_geometry();
         const auto persistent = hip_hyper_mix_testing_persistent_launches();
         std::cout << "known-window HC rows bit-exact cases passed: " << cases << ", persistent launches " << persistent << '\n';
         const auto on = [](const char* name) { const char* v = std::getenv(name); return v && std::string_view(v) == "1"; };
@@ -3039,6 +3087,7 @@ int main(int argc, char** argv) try {
             family_hyper_rows(op, splitk, lane, rows); ++hc_cases;
         }
     hc_cases += family_hyper_rows_q8_inject();
+    hc_cases += family_hyper_rows_split_geometry();
     std::cout << "known-window HC rows bit-exact cases passed: " << hc_cases << '\n';
     if (std::getenv("STRIX_HC_ROWS_BENCH"))
         for (bool cold : {false, true}) for (bool splitk : {false, true}) for (bool lane : {false, true})

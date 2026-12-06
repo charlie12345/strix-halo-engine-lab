@@ -15,9 +15,11 @@ struct WorkspaceShape {
         return activations * sizeof(std::uint16_t) + (partials + a8_scales) * sizeof(float) + a8_codes;
     }
 
-    [[nodiscard]] constexpr unsigned chunk_rows(TensorActivation format, unsigned width) const noexcept {
+    // limit 0: the format's shared chunk (tensor_projection_chunk_rows); an image passes its own BF16 chunk.
+    [[nodiscard]] constexpr unsigned chunk_rows(TensorActivation format, unsigned width,
+                                                unsigned limit = 0U) const noexcept {
         if (width == 0U) return 0U;
-        const auto limit = tensor_projection_chunk_rows(format);
+        if (limit == 0U) limit = tensor_projection_chunk_rows(format);
         if (format == TensorActivation::bf16)
             return static_cast<unsigned>(std::min<std::size_t>(limit, activations / width));
         return static_cast<unsigned>(std::min({std::size_t{limit}, a8_codes / width, a8_scales}));

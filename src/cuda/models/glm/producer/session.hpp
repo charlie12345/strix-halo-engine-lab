@@ -23,6 +23,8 @@ namespace pair_state = ::strix::pair::state;
 inline constexpr auto& state_pieces = pair_state::decl::glm_pieces;
 inline constexpr unsigned vocab_size = ::strix::model::narrow<unsigned>(model_data::dims::vocab);
 inline constexpr unsigned hidden_size = ::strix::model::narrow<unsigned>(model_data::dims::hidden);
+// Routes per row of the routed MoE (trellis Call::top_k): the descriptor's moe.top_k.
+inline constexpr unsigned moe_top_k = ::strix::model::narrow<unsigned>(model_data::moe::top_k);
 inline constexpr unsigned kda_block = 32;
 inline constexpr unsigned kda_layer_count = state_pieces[0].layers;
 inline constexpr unsigned dsa_layer_count = state_pieces[2].layers;

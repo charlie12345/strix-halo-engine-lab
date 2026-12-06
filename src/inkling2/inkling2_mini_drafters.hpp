@@ -4,6 +4,7 @@
 
 #include "strix/model_data/inkling2_mini.hpp"
 #include "strix/spec/chain_arm.hpp"
+#include "strix/spec/draft/adaptive_draft.hpp"
 #include "strix/spec/dflash_drafter.hpp"
 #include "inkling2_mini_dspark_taps.hpp"
 #include "inkling2_mini_weight_options.hpp"
@@ -49,6 +50,13 @@ namespace strix::inkling2 {
     }
 }
 
+[[nodiscard]] inline spec::AdaptiveDraftPolicy mini_adaptive_draft(profile::Name tier) {
+    namespace data = model_data::inkling2_mini::drafter::policy::adaptive;
+    const auto* setting = envcfg::text(spec::kAdaptiveDraftControl);
+    return spec::resolve_adaptive_draft(setting ? setting : "", profile::includes_fast(tier),
+        data::block_rows, data::sidecar_from, mini_depth_by_live(tier).rows);
+}
+
 [[nodiscard]] inline std::vector<spec::ChainArm> mini_draft_arms(spec::ChainDrafter* sidecar,
     spec::ChainDrafter* block, bool block_wins_ties, bool hip) {
     const auto order = mini_arm_order(hip);
@@ -58,6 +66,9 @@ namespace strix::inkling2 {
         block && order.block_first ? order.sidecar_probe_max_tokens : std::numeric_limits<double>::infinity()});
     if (block && !order.block_first) arms.push_back({block, "dflash2", 0.0, block_wins_ties});
     if (!arms.empty() && model_data::inkling2_mini::drafter::policy::lookup) arms.push_back({nullptr, "lookup"});
+    for (auto& arm : arms) {
+        if (arm.chain) arm.kind = arm.chain == block ? spec::DraftArmKind::block : spec::DraftArmKind::sidecar;
+    }
     return arms;
 }
 

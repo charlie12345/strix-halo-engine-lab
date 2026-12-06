@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import pathlib
+import shlex
 import struct
 import sys
 import tempfile
@@ -289,7 +290,35 @@ def test_ple_arms():
             raise AssertionError("PLE arms without a pack must be refused")
 
 
+def test_engine_prompt_commands():
+    with tempfile.TemporaryDirectory() as t:
+        d = pathlib.Path(t)
+        make_manifest(d, cases=1)
+        base = ["engine", "--bin", "decoder", "--model", "pack.gguf", "--manifest", str(d / "windows.tsv"),
+                "--out", str(d / "out"), "--head-rows", "32", "--context", "8192"]
+        for extra in ([], ["--prompt-route"], ["--native-reference", "--null", "2:7"]):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                check(gc.main(base + extra) == 0, "engine commands generated")
+            commands = [shlex.split(line) for line in out.getvalue().splitlines()]
+            mode = "--teacher-forced-score=prompt" if extra else "--teacher-forced-score"
+            check(all(mode in cmd and cmd[cmd.index("--context") + 1] == "8192" for cmd in commands),
+                  "engine commands keep the explicit capture mode and server context")
+            if "--native-reference" in extra:
+                check([cmd[cmd.index("--profile") + 1] for cmd in commands] == ["exact"] * 3 + ["fast"] * 2,
+                      "native reference arms precede FAST replay and free controls")
+                check([cmd[3] for cmd in commands] ==
+                      ["STRIX_MOE_ROUTE_NULL=", "STRIX_MOE_ROUTE_NULL=2:7", "STRIX_MOE_ROUTE_NULL=2:7",
+                       "STRIX_MOE_ROUTE_NULL=", "STRIX_MOE_ROUTE_NULL="],
+                      "only the two native null arms nudge routes")
+                ref = str(d / "out/routes/w00.REF.rte")
+                check(commands[0][2] == "STRIX_MOE_ROUTES_OUT=" + ref and
+                      all(commands[i][1] == "STRIX_MOE_ROUTES_IN=" + ref for i in (1, 3)),
+                      "null replay and candidate replay use the native reference recording")
+
+
 def main():
+    test_engine_prompt_commands()
     test_null_formula()
     test_null_bf16()
     test_three_nulls()

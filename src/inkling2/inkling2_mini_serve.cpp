@@ -352,6 +352,7 @@ serve::CohortConfig scheduling(const MiniServeOptions& opt, const MiniServeCohor
                                                          backend.max_window(0U), full_round_depth, &depth_by_live);
     spec::bind_served_chain_arm_pricing(config.lane_speculation.arm_selector,
         hip && windows && profile::includes_fast(opt.tier), kMiniProbeDrafts);
+    config.lane_speculation.adaptive_draft = device.adaptive_draft;
     config.lane_speculation.batch_verify = mixed_rounds;
     // TURBO nests FAST: without the depth prices and the startup calibration the lane selector loses its priced plain
     // arm and steady probes (spec::LaneSpeculator::build_arms), so TURBO C1 drafted below FAST on the same target.
@@ -599,8 +600,8 @@ void install_mini_service(serve::ServiceFactories& factories, MiniServeBackends 
                 out << " physical_rows_offer " << capacity.rows << " cuda_slot_cap " << capacity.slots
                     << " wide_moe_requested " << (opt.cuda_fixed_grouped_moe ? lowprec::kCudaFixedGroupedBf16DecodeIdentity
                                                   : opt.wide_grouped_moe ? std::string_view("on") : std::string_view("off"));
-            if (opt.hip_moe_fp16)
-                out << " hip_moe_requested " << lowprec::kHipGroupedFp16DecodeIdentity;
+            if (opt.hip_moe_fp16 != lowprec::HipGroupedFp16::off)
+                out << " hip_moe_requested " << lowprec::hip_grouped_fp16_identity(opt.hip_moe_fp16);
             if (opt.hip_register_moe)
                 out << " wide_moe_requested " << lowprec::kHipGroupedBf16DecodeIdentity << " wide_moe_schedule_requested histogram";
             const auto extent = mini_serve_weight_extent(opt, capacity.slots);

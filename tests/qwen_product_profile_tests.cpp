@@ -3,6 +3,7 @@
 #include <array>
 #include <iostream>
 #include <map>
+#include <memory>
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
@@ -56,9 +57,12 @@ void product() {
     for (const auto tier : {pr::Name::standard, pr::Name::fast, pr::Name::turbo, pr::Name::quality}) {
         for (const char* value : {"0", "1"}) {
             const Env env{{"STRIX_QSA_DECODE_SPLIT_K", value}};
-            dc::Options cli{};
+            // Heap copies: GCC 15 -Wmaybe-uninitialized misreads the by-value copy of the large Options aggregate.
+            const auto cli_owner = std::make_unique<dc::Options>();
+            auto& cli = *cli_owner;
             cli.product_profile = pr::resolve(tier, {{}, lookup(env), false});
-            auto http = cli;
+            const auto http_owner = std::make_unique<dc::Options>(cli);
+            auto& http = *http_owner;
             http.http_serve = http.http_batch_explicit = true;
             std::string cli_error, http_error;
             dc::resolve_qsa_decode_split_k(cli, true, false, cli_error);
@@ -73,7 +77,8 @@ void product() {
                 check(!http.qsa_decode_split_k && !http_error.empty(), "QSA split-K refuses the speculative route");
             }
         }
-        dc::Options off{};
+        const auto off_owner = std::make_unique<dc::Options>();
+        auto& off = *off_owner;
         off.product_profile = pr::resolve(tier, inputs);
         std::string error;
         dc::resolve_qsa_decode_split_k(off, true, false, error);

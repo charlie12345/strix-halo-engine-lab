@@ -48,6 +48,10 @@ struct WideHyperRowsTestViews {
 void enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& config, const WideHyperRowsTestViews& views,
     unsigned projection_kernel, unsigned output_kernel, hipStream_t stream);
 // The transposed low table the last lane-chain-output test call used (320 x 8192 FP32 values, layout per that call).
+// The fixture supplies its own prepared operand storage and guard rows.
+void enqueue_wide_hyper_down_i8_test(const HipHyperMixLauncherConfig& config, const WideHyperRowsTestViews& views,
+    const float* input, const float* norm, std::int8_t* codes, float* deltas, std::int8_t* bank_codes,
+    float* bank_scales, hipStream_t stream);
 const float* wide_hyper_rows_test_low_t();
 // The FP16 low copy (low16, 8192 x 320 halves) the WMMA projections write.
 const void* wide_hyper_rows_test_low16();

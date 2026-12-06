@@ -4,6 +4,8 @@
 // and input flavors. STRIX_HC_WIDE_BENCH=1 adds per-kernel timings at 2048 rows. --prompt-geometry runs only the
 // WMMA forms on the prompt-only geometry (hidden 2048, 4 streams, rank 256) against a host FP64 reference.
 #include "strix/hip_hc_wide_rows_tests.hpp"
+#include "strix/numeric/f16_bits.hpp"
+#include "core/hc_prefill_down.hpp"
 #include "strix/prefill_identity.hpp"
 #include "strix/env_flags.hpp"
 #include <hip/hip_runtime.h>
@@ -131,6 +133,84 @@ strix::HipHyperMixLauncherConfig config(bool bf16) {
     c.parallel = true; c.splitk_projection = true; c.lane_chain_output = true;
     c.activation = bf16 ? strix::HipActivationStorage::bf16 : strix::HipActivationStorage::fp32;
     return c;
+}
+
+void check_down_i8(unsigned rows, hipStream_t stream) {
+    namespace hc = strix::core::hc;
+    constexpr unsigned stages = kWidth / 32U;
+    Fixture f(rows, true, 4U, 5823U);
+    f.reset(0xa5U);
+    std::vector<float> raw(std::uint64_t{rows} * kWidth);
+    for (unsigned r = 0; r < rows; ++r)
+        std::memcpy(raw.data() + std::uint64_t{r} * kWidth, f.normalized_host.data() + r * kNormalizedStride,
+            kWidth * sizeof(float));
+    // Include a zero group and a group too small to scale, across a row tail.
+    std::fill_n(raw.end() - kWidth, 32, 0.0F);
+    std::fill_n(raw.end() - kWidth + 32, 32, 0x1p-130F);
+    Buffer input(raw.size() * sizeof(float)), norm(kWidth * sizeof(float));
+    Buffer codes((std::uint64_t{rows} + 1U) * kWidth), deltas((std::uint64_t{rows} + 1U) * stages * sizeof(float));
+    Buffer bank_codes(kRank * kWidth), bank_scales(kRank * stages * sizeof(float));
+    input.upload(raw);
+    norm.upload(std::vector<float>(kWidth, 1.0F));
+    check(hipMemset(codes.p, 0xa5, codes.n), "poison HC INT8 codes");
+    check(hipMemset(deltas.p, 0xa5, deltas.n), "poison HC INT8 deltas");
+    check(hipDeviceSynchronize(), "HC INT8 fixture setup");
+    strix::testing::enqueue_wide_hyper_down_i8_test(config(true), f.views(), static_cast<const float*>(input.p),
+        static_cast<const float*>(norm.p), static_cast<std::int8_t*>(codes.p), static_cast<float*>(deltas.p),
+        static_cast<std::int8_t*>(bank_codes.p), static_cast<float*>(bank_scales.p), stream);
+    check(hipStreamSynchronize(stream), "HC INT8 fixture execution");
+    const auto norm_bytes = f.normalized.download(), d = deltas.download(), q = codes.download();
+    const auto w = f.down.download(), packed = bank_codes.download(), scales = bank_scales.download();
+    const auto float_at = [](const auto& bytes, std::uint64_t at) {
+        float value;
+        std::memcpy(&value, bytes.data() + at, sizeof(value));
+        return value;
+    };
+    unsigned mismatches = 0;
+    for (unsigned r : {0U, 15U, 16U, rows - 1U}) {
+        const auto row = r * kNormalizedStride;
+        for (unsigned stage = 0; stage < stages; ++stage) {
+            float max_value = 0.0F;
+            for (unsigned k = 0; k < 32U; ++k)
+                max_value = std::max(max_value, std::fabs(float_at(norm_bytes, row + (stage * 32U + k) * sizeof(float))));
+            const float scale = hc::down_i8_scale(max_value);
+            const auto block = std::uint64_t{r} * stages + stage;
+            mismatches += float_at(d, block * sizeof(float)) != scale;
+            for (unsigned k = 0; k < 32U; ++k) {
+                const float val = float_at(norm_bytes, row + (stage * 32U + k) * sizeof(float));
+                mismatches += q[block * 32U + k] != static_cast<std::uint8_t>(hc::down_i8_code(std::nearbyint(val / scale)));
+            }
+        }
+        for (unsigned col : {0U, 15U, 16U, kRank - 1U}) {
+            float acc = 0.0F;
+            for (unsigned stage = 0; stage < stages; ++stage) {
+                const auto block = std::uint64_t{col} * stages + stage;
+                const auto bank = std::uint64_t{stage} * kRank + col;
+                const auto bits = static_cast<std::uint16_t>(w[34U * block] | (w[34U * block + 1U] << 8U));
+                const float scale = strix::numeric::f16_bits::f16_bits_to_f32(bits);
+                mismatches += float_at(scales, bank * sizeof(float)) != scale;
+                int dot = 0;
+                for (unsigned k = 0; k < 32U; ++k) {
+                    const auto weight = w[34U * block + 2U + k];
+                    mismatches += packed[32U * bank + k] != weight;
+                    dot += std::bit_cast<std::int8_t>(q[std::uint64_t{r} * kWidth + stage * 32U + k]) *
+                        std::bit_cast<std::int8_t>(weight);
+                }
+                acc = std::fma(float_at(d, (std::uint64_t{r} * stages + stage) * sizeof(float)) * scale,
+                    static_cast<float>(dot), acc);
+            }
+            const float x = acc / kStreams;
+            const float ref = x / (1.0F + std::exp(-x));
+            const float got = float_at(norm_bytes, row + (kWidth + col) * sizeof(float));
+            mismatches += !(std::fabs(got - ref) <= 2e-6F * (1.0F + std::fabs(ref)));
+        }
+        for (std::uint64_t at = row + (kWidth + kRank) * sizeof(float); at < row + kNormalizedStride; ++at)
+            mismatches += norm_bytes[at] != 0xa5U;
+    }
+    for (std::size_t i = std::size_t{rows} * kWidth; i < q.size(); ++i) mismatches += q[i] != 0xa5U;
+    for (std::size_t i = std::size_t{rows} * stages * sizeof(float); i < d.size(); ++i) mismatches += d[i] != 0xa5U;
+    if (mismatches) throw std::runtime_error("HC down INT8 oracle mismatch count " + std::to_string(mismatches));
+    std::cout << "HC down INT8 oracle passed rows=" << rows << '\n';
 }
 
 void compare(std::uint32_t rows, bool bf16, unsigned flavor, unsigned projection, unsigned output, hipStream_t stream,
@@ -1114,7 +1194,7 @@ void fixtures(hipStream_t stream) {
 
 int main(int argc, char** argv) try {
     bool recompute = false, timing = false, trace = false, arm = false, reuse = false, prompt_geometry_only = false, time_out16_only = false;
-    bool q8_operand = false;
+    bool q8_operand = false, down_i8 = false;
     unsigned site = 1U, output = 14U;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1123,6 +1203,7 @@ int main(int argc, char** argv) try {
         else if (arg == "--inverse-reuse-trace") { recompute = true; reuse = true; trace = true; }
         else if (arg == "--recompute-norm") recompute = true;
         else if (arg == "--q8-operand") q8_operand = true;
+        else if (arg == "--down-i8") down_i8 = true;
         else if (arg == "--prompt-geometry") prompt_geometry_only = true;
         else if (arg == "--time-out16") time_out16_only = true;
         else if (arg == "--time") { recompute = true; timing = true; }
@@ -1139,9 +1220,15 @@ int main(int argc, char** argv) try {
         throw std::invalid_argument("HC recompute requires --site 0|1|2, --output 7|14 and one execution mode");
     const char* configured_rows = std::getenv("STRIX_HC_WIDE_BENCH_ROWS");
     const auto pool_rows = configured_rows ? static_cast<std::uint32_t>(std::stoul(configured_rows)) : 8192U;
-    strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
+    if (down_i8) strix::reserve_hyper_mix_prefill_pools(2056U, false);
+    else strix::reserve_hyper_mix_prefill_pools(std::max(recompute ? 16384U : 8224U, pool_rows));
     hipStream_t stream = nullptr;
     check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "stream");
+    if (down_i8) {
+        for (unsigned rows : {136U, 2056U}) check_down_i8(rows, stream);
+        check(hipStreamDestroy(stream), "stream");
+        return 0;
+    }
     if (q8_operand) {
         for (const bool bf16 : {true, false})
             for (const bool candidate : {false, true})

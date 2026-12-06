@@ -35,6 +35,8 @@
 #include "strix/distributed_stage_resources.hpp"
 #include "strix/lane_chain_hyper_output.hpp"
 #include "core/hc_geometry.hpp"
+#include "core/hc_prefill_down.hpp"
+#include "core/lowprec_hip/iu8_wmma.hpp"
 #include "hip_hc_geometries.hpp"
 #include "core/hc_lane_chain.hpp"
 #include "strix/model/bind.hpp"
@@ -59,6 +61,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -72,6 +75,19 @@
 #include <vector>
 
 namespace strix {
+
+class HipHcDownBank {
+public:
+    struct Entry {
+        std::uintptr_t source;
+        std::uint64_t generation;
+        const std::int8_t* codes;
+        const float* scales;
+    };
+    std::shared_ptr<void> allocation;
+    std::vector<Entry> tensors;
+};
+
 namespace {
 
 constexpr std::uint32_t kThreads = 256;
@@ -1779,6 +1795,7 @@ struct HyperTileRows : HyperRows {
 };
 // Priming tiles retain the incumbent eight-row bodies; only the last tile may be partial.
 struct HyperPrimeTileRows : HyperRows {std::uint32_t count;};
+struct HyperTileI8Rows : HyperTileRows { std::int8_t* codes; float* deltas; };
 static_assert(sizeof(HyperPrimeTileRows)==360U);
 template<class Rows> __device__ __forceinline__ unsigned hyper_tile_count(const Rows& rows,unsigned count) {
     if constexpr (std::is_same_v<Rows,HyperPrimeTileRows>) {
@@ -1833,9 +1850,33 @@ __global__ void rows_prepare_hyper_norm_kernel(Rows rows, const void* norm, std:
         if (lane == 0) recompute_inverse[(blockIdx.z * kWindowRows + blockIdx.y) * 4U + stream] = inverse;
         return;
     }
-    for (std::uint32_t feature = lane; feature < hidden; feature += kThreads)
-        normalized[base + feature] = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, base + feature)),
-            load_norm_weight(norm, norm_type, stream * hidden + feature));
+    if constexpr (std::is_same_v<Rows, HyperTileI8Rows>) {
+        const std::uint64_t row = blockIdx.z * kWindowRows + blockIdx.y;
+        // Four streams are part of the compiled HC WMMA descriptor. For every
+        // admitted hidden width a wave stays inside one K32 group, even at the tail.
+        const std::uint64_t width = std::uint64_t{gridDim.x} * hidden;
+        auto* row_codes = rows.codes + row * width;
+        auto* row_deltas = rows.deltas + row * (width / 32U);
+        for (std::uint32_t feature = lane; feature < hidden; feature += kThreads) {
+            const auto offset = base + feature;
+            const float value = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, offset)),
+                load_norm_weight(norm, norm_type, offset));
+            normalized[offset] = value;
+            float amax = __builtin_isfinite(value) ? fabsf(value) : 0.0F;
+            unsigned bad = !__builtin_isfinite(value);
+            for (unsigned distance = 16U; distance; distance /= 2U) {
+                amax = fmaxf(amax, __shfl_xor(amax, static_cast<int>(distance), 32));
+                bad |= __shfl_xor(bad, static_cast<int>(distance), 32);
+            }
+            const float delta = ::strix::core::hc::down_i8_scale(amax);
+            row_codes[offset] = bad ? std::int8_t{0} : ::strix::core::hc::down_i8_code(rintf(__fdiv_rn(value, delta)));
+            if ((lane & 31U) == 0U) row_deltas[offset / 32U] = bad ? __uint_as_float(0x7fc00000U) : delta;
+        }
+    } else {
+        for (std::uint32_t feature = lane; feature < hidden; feature += kThreads)
+            normalized[base + feature] = qpf2k_mul(qpf2k_scale<Storage>(inverse, load_activation(input, base + feature)),
+                load_norm_weight(norm, norm_type, stream * hidden + feature));
+    }
 }
 
 // Window rows: the inject step (and, with Combine, the MoE combine before it) folded into the HC
@@ -5453,7 +5494,9 @@ template <bool Recompute, class G = HcwGeometry>
 void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* down, const void* inject, const void* up,
     const HipHyperMixLauncherConfig& config, unsigned projection_kernel, unsigned output_kernel, hipStream_t stream,
     WideHyperLowState& low_state, const std::uint64_t* low_generation,
-    unsigned output3_band = UINT32_MAX, bool output3_zero_low_rank_stride = false, unsigned low_band = UINT32_MAX) {
+    unsigned output3_band, bool output3_zero_low_rank_stride, unsigned low_band,
+    ::strix::core::hc::DownPrefillPlan down_i8, const HipHcDownBank::Entry* bank,
+    const std::int8_t* codes, const float* deltas) {
     using H = HcwShape<G>;
     constexpr bool kFastPath = std::is_same_v<G, HcwGeometry>;
     static_assert(kFastPath || !Recompute, "the recompute route is compiled for the fast-path geometry only");
@@ -5567,7 +5610,20 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
         if (projection_kernel == 2U) {
             const dim3 pack_grid((H::rank * H::stages + 255U) / 256U);
             const dim3 grid(H::proj_col_blocks, (wide.count + kHcwProjRows - 1U) / kHcwProjRows);
-            if (q8_bf16) {
+            if (down_i8) {
+                const dim3 i8_grid(H::proj_col_blocks + (inject ? H::streams : 0U), down_i8.blocks);
+                const auto launch = [&]<unsigned Rows>() {
+                    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_projection_i8_kernel<G, Rows>),
+                        i8_grid, dim3(128U), 0, stream, wide, codes, deltas, bank->codes, bank->scales,
+                        static_cast<const float*>(inject), scratch.low16);
+                };
+                if (down_i8.tile_rows == 16U) launch.template operator()<16U>();
+                else launch.template operator()<32U>();
+                static std::atomic<unsigned> witnessed{0U};
+                if (!(witnessed.fetch_or(down_i8.tile_rows) & down_i8.tile_rows))
+                    std::fprintf(stderr, "hc-down-q8-a8-k32-v1 active rows=%u tile=%u last=%u\n",
+                        wide.count, down_i8.tile_rows, down_i8.last_rows);
+            } else if (q8_bf16) {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(hcw_pack_down_kernel<G, Q8OperandForm::Bf16CodeScaleK32>),
                     pack_grid, dim3(256U), 0, stream, static_cast<const unsigned char*>(down), scratch.down, scratch.overflow);
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_projection_q8_bf16_kernel<G>,
@@ -5916,7 +5972,8 @@ void launch_wide_hyper_kernels_impl(const HyperWideRows& wide_in, const void* do
 void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, const void* inject, const void* up,
     const HipHyperMixLauncherConfig& config, unsigned projection, unsigned output, hipStream_t stream,
     unsigned band = UINT32_MAX, bool zero_stride = false, unsigned low_band = UINT32_MAX,
-    std::uint64_t* low_generation = nullptr) {
+    std::uint64_t* low_generation = nullptr, ::strix::core::hc::DownPrefillPlan down_i8 = {},
+    const HipHcDownBank::Entry* bank = nullptr, const std::int8_t* codes = nullptr, const float* deltas = nullptr) {
     // Shared across both template instantiations. Serialize host submissions so a
     // receipt cannot be checked concurrently with a scratch producer's launch.
     static std::mutex low_mutex;
@@ -5933,11 +5990,11 @@ void launch_wide_hyper_kernels(const HyperWideRows& wide, const void* down, cons
                 throw std::invalid_argument("HC recompute rows require the fast-path HC geometry");
             qpf2k_hc_recompute_witness();
             launch_wide_hyper_kernels_impl<true>(wide, down, inject, up, config, projection, output, stream,
-                low_state, low_generation, band, zero_stride, low_band);
+                low_state, low_generation, band, zero_stride, low_band, {}, nullptr, nullptr, nullptr);
         } else if (!::strix::core::hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank,
                        [&]<class G>() {
                            launch_wide_hyper_kernels_impl<false, G>(wide, down, inject, up, config, projection, output, stream,
-                               low_state, low_generation, band, zero_stride, low_band);
+                               low_state, low_generation, band, zero_stride, low_band, down_i8, bank, codes, deltas);
                        }))
             throw std::invalid_argument("HC wide rows: the HC geometry has no compiled WMMA trait");
     } catch (...) {
@@ -6069,6 +6126,8 @@ bool hcw_normfree_rows(const PreparedHyperRows& prepared, const HyperTileRows& t
     return true;
 }
 
+HipPrefillPool& hcw_down_i8_pool() { static HipPrefillPool pool; return pool; }
+
 // norm_launched (STRIX_QPF2K_HC folds): the normalized rows were already written by the folded inject + norm kernel;
 // everything else (projection, output, statistics) runs as with norm.
 void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRows& tile_rows, const HyperWideRows& wide,
@@ -6090,6 +6149,29 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     static const bool normfree_env = strix::envcfg::flag("STRIX_HCW_NORMFREE", false);
     const bool normfree = norm && !norm_launched && !norm16 && normfree_env && allow_normfree && hcw_normfree_rows(prepared, tile_rows, wide, config, rows);
     if (norm_launched && norm16) throw std::logic_error("qpf2k HC fold with STRIX_HCW_NORM16");
+    const HipHcDownBank::Entry* bank = nullptr;
+    if (config.prefill_down_i8) {
+        const auto& tensors = config.prefill_down_i8->tensors;
+        const auto entry = std::find_if(tensors.begin(), tensors.end(), [&](const auto& candidate) {
+            return candidate.source == p.down_runtime->address && candidate.generation == p.down_runtime->allocation_generation;
+        });
+        if (entry != tensors.end()) bank = &*entry;
+    }
+    const unsigned output = config.fast_prefill_wmma ? fast_output_kernel() : wide_output_kernel();
+    const bool output_wmma = bank && (output == 2U || (output == 1U && qpf2k_hc_out16()));
+    const auto down_i8 = ::strix::core::hc::select_down_prefill(wide.count, config.fast_prefill_wmma,
+        bank != nullptr, bank && norm && !norm_launched && !norm16 && !normfree && !rows.recompute_inverse &&
+            !qpf2k_hc_check() && !strix::envcfg::flag("STRIX_HCW_NORMFREE_CHECK", false) &&
+            !strix::envcfg::flag("STRIX_HC_WIDE_CHECK", false), output_wmma);
+    std::int8_t* codes = nullptr;
+    float* deltas = nullptr;
+    if (down_i8) {
+        const auto width = std::uint64_t{config.hidden_size} * config.hc_count;
+        const auto code_bytes = wide.count * width;
+        codes = static_cast<std::int8_t*>(hcw_down_i8_pool().get(code_bytes + code_bytes / 32U * sizeof(float),
+            "HC down A8 input"));
+        deltas = reinterpret_cast<float*>(codes + code_bytes);
+    }
     const auto invoke = [&]<typename Storage>() {
         if (norm_launched) {
         } else if (normfree) {
@@ -6102,6 +6184,13 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
                 dim3(kThreads), 0, hip_execution_stream(), tile_rows, reinterpret_cast<const void*>(p.norm_runtime->address),
                 p.norm_manifest->ggml_type, config.hidden_size, config.rms_epsilon, hcw_normalized16_scratch(wide.count));
             check_hip(hipGetLastError(), "prefill HC wide rows FP16 normalization launch");
+        } else if (down_i8) {
+            const HyperTileI8Rows operands{tile_rows, codes, deltas};
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperTileI8Rows>),
+                dim3(config.hc_count, kWindowRows, tiles), dim3(kThreads), 0, hip_execution_stream(), operands,
+                reinterpret_cast<const void*>(p.norm_runtime->address), p.norm_manifest->ggml_type,
+                config.hidden_size, config.rms_epsilon, nullptr);
+            check_hip(hipGetLastError(), "prefill HC wide rows INT8 normalization launch");
         } else if (norm) {
             const auto launch = [&]<bool Recompute>() {
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<Storage, HyperTileRows, Recompute>), dim3(config.hc_count, kWindowRows, tiles),
@@ -6119,7 +6208,7 @@ void launch_wide_hyper_rows(const PreparedHyperRows& prepared, const HyperTileRo
     // Fast prefill profile: the FP16 WMMA kernels (2, 2).
     launch_wide_hyper_kernels(rows, reinterpret_cast<const void*>(p.down_runtime->address), inject,
         reinterpret_cast<const void*>(p.up_runtime->address), config, config.fast_prefill_wmma ? 2U : wide_projection_kernel(),
-        config.fast_prefill_wmma ? fast_output_kernel() : wide_output_kernel(), hip_execution_stream());
+        output, hip_execution_stream(), UINT32_MAX, false, UINT32_MAX, nullptr, down_i8, bank, codes, deltas);
     if (norm && config.arithmetic_stats) {
         config.arithmetic_stats->materialized_norm_submissions.fetch_add(tiles, std::memory_order_relaxed);
         config.arithmetic_stats->splitk_f32_submissions.fetch_add(tiles, std::memory_order_relaxed);
@@ -6154,6 +6243,93 @@ void reserve_hyper_mix_prefill_pools(std::uint32_t rows, bool q8_injection) {
     // also after another owner has set the row pools.
     if (q8_injection) (void)hcw_injection_scratch(true);
 }
+
+std::shared_ptr<const HipHcDownBank> prepare_hyper_mix_down_i8(const ExecutionRuntimeResources& resources,
+    const HipHyperMixLauncherConfig& config, std::uint32_t rows) {
+    namespace hc = ::strix::core::hc;
+    if (rows < hc::down_i8_min_rows || !resources.model_weights || !resources.tensor_access ||
+        !resources.model_manifest || !hip::arch::detail::current_device_caps().rdna3_refusal.empty()) return {};
+    const unsigned output = fast_output_kernel();
+    if (output != 2U && !(output == 1U && qpf2k_hc_out16())) return {};
+    const int device = hip_prefill_device();
+    struct Cached {
+        const ModelRuntimeBinding* weights;
+        int device;
+        std::weak_ptr<const HipHcDownBank> bank;
+    };
+    static std::mutex mutex;
+    static std::vector<Cached> cache;
+    const std::lock_guard lock(mutex);
+    // Every live window retains the original model binding through actual_owner.
+    std::erase_if(cache, [](const auto& entry) { return entry.bank.expired(); });
+    const auto hit = std::find_if(cache.begin(), cache.end(), [&](const auto& entry) {
+        return entry.device == device && entry.weights == resources.model_weights;
+    });
+    auto ready = hit == cache.end() ? std::shared_ptr<const HipHcDownBank>{} : hit->bank.lock();
+    const auto stream = hip_execution_stream();
+    hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank, [&]<class G>() {
+        using Layout = hc::DownI8Layout<G>;
+        const auto reserve_activations = [&] {
+            if (hcw_down_i8_pool().get(Layout::activation_bytes(rows), "HC down A8 input", true, false, true)) return true;
+            std::fprintf(stderr, "hc-down-q8-a8-k32-v1 scratch declined: out of memory\n");
+            return false;
+        };
+        if (ready) {
+            if (!reserve_activations()) ready.reset();
+            return;
+        }
+        std::set<std::uint32_t> seen;
+        std::vector<const RuntimeTensorBinding*> sources;
+        for (const auto& access : resources.tensor_access->accesses) {
+            if ((access.op != SerialOp::attn_hyper_mix && access.op != SerialOp::mlp_hyper_mix &&
+                 access.op != SerialOp::final_hyper_mix) || access.binding_slot != 1U || access.tensor_indices.size() != 1U)
+                continue;
+            const auto index = access.tensor_indices.front();
+            if (!seen.insert(index).second) continue;
+            const auto& source = resources.model_manifest->tensors.at(index);
+            const auto* binding = find_runtime_tensor_binding(*resources.model_weights, index);
+            if (source.ggml_type == 8U && source.dimensions.size() == 2U && source.dimensions[0] == G::width &&
+                source.dimensions[1] == G::rank && source.byte_size == Layout::blocks * 34U && binding &&
+                binding->bytes >= source.byte_size && binding->address && binding->allocation_generation &&
+                runtime_tensor_gpu_visible(binding->storage)) sources.push_back(binding);
+        }
+        if (sources.empty()) return;
+        const auto start = std::chrono::steady_clock::now();
+        auto bank = std::make_shared<HipHcDownBank>();
+        bank->tensors.reserve(sources.size());
+        void* allocation = nullptr;
+        const auto bytes = Layout::bank_bytes * sources.size();
+        const auto status = hipMalloc(&allocation, bytes);
+        if (status == hipErrorOutOfMemory) {
+            std::fprintf(stderr, "hc-down-q8-a8-k32-v1 bank declined: allocation of %llu bytes failed\n",
+                static_cast<unsigned long long>(bytes));
+            return;
+        }
+        check_hip(status, "allocate HC down Q8 bank");
+        bank->allocation = std::shared_ptr<void>(allocation, [](void* memory) { (void)hipFree(memory); });
+        if (!reserve_activations()) return;
+        auto* next = static_cast<std::int8_t*>(allocation);
+        for (const auto* binding : sources) {
+            auto* scales = reinterpret_cast<float*>(next + Layout::code_bytes);
+            const auto* raw = reinterpret_cast<const unsigned char*>(binding->address);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_i8_kernel<G>,
+                dim3(static_cast<unsigned>((Layout::blocks + 255U) / 256U)), dim3(256U), 0, stream, raw, next, scales);
+            check_hip(hipGetLastError(), "pack HC down Q8 bank");
+            bank->tensors.push_back({binding->address, binding->allocation_generation, next, scales});
+            next += Layout::bank_bytes;
+        }
+        // Publish only after all packs finish. Other request owners can use this
+        // image immediately on their own streams, including captured work.
+        check_hip(hipStreamSynchronize(stream), "finish HC down Q8 bank");
+        const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::fprintf(stderr, "hc-down-q8-a8-k32-v1 bank tensors=%zu bytes=%llu setup_ms=%.3f\n",
+            sources.size(), static_cast<unsigned long long>(bytes), ms);
+        ready = std::move(bank);
+        cache.push_back({resources.model_weights, device, ready});
+    });
+    return ready;
+}
+
 
 void hyper_mix_known_prefill_rows_preflight(std::span<const ExecutionDispatchContext> rows,
     const HipHyperMixLauncherConfig& config) {
@@ -6478,6 +6654,43 @@ void testing::enqueue_wide_hyper_rows_test(const HipHyperMixLauncherConfig& conf
         config.hc_count, std::uint64_t{config.hidden_size} * config.hc_count, stream) : views.inject;
     launch_wide_hyper_kernels(wide, views.down, inject, views.up, config, projection_kernel, output_kernel, stream,
         views.output3_band, views.output3_zero_low_rank_stride, views.low_band, views.low_generation);
+}
+
+void testing::enqueue_wide_hyper_down_i8_test(const HipHyperMixLauncherConfig& config, const WideHyperRowsTestViews& views,
+    const float* input, const float* norm, std::int8_t* codes, float* deltas, std::int8_t* bank_codes,
+    float* bank_scales, hipStream_t stream) {
+    namespace hc = ::strix::core::hc;
+    const auto plan = hc::select_down_prefill(views.rows, true, true, true, true);
+    if (!plan || !hc::with_geometry(HcPromptGeometries{}, config.hidden_size, config.hc_count, config.lowrank,
+        [&]<class G>() {
+            using Layout = hc::DownI8Layout<G>;
+            const auto* raw = static_cast<const unsigned char*>(views.down);
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, hcw_pack_down_i8_kernel<G>,
+                dim3(static_cast<unsigned>((Layout::blocks + 255U) / 256U)), dim3(256U), 0, stream, raw, bank_codes, bank_scales);
+            check_hip(hipGetLastError(), "HC down INT8 fixture pack");
+            HyperTileI8Rows operands{};
+            operands.codes = codes;
+            operands.deltas = deltas;
+            operands.tile_input = kWindowRows * G::width * sizeof(float);
+            operands.tile_normalized = kWindowRows * views.normalized_stride;
+            for (unsigned r = 0; r < kWindowRows; ++r) {
+                operands.input[r] = input + r * G::width;
+                operands.normalized[r] = reinterpret_cast<float*>(reinterpret_cast<std::uintptr_t>(views.normalized) +
+                    r * views.normalized_stride);
+            }
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(rows_prepare_hyper_norm_kernel<float, HyperTileI8Rows>),
+                dim3(G::streams, kWindowRows, views.rows / kWindowRows), dim3(kThreads), 0, stream, operands,
+                norm, 0U, G::hidden, config.rms_epsilon, nullptr);
+            check_hip(hipGetLastError(), "HC down INT8 fixture norm");
+            HyperWideRows wide{};
+            wide.normalized = views.normalized; wide.normalized_stride = views.normalized_stride;
+            wide.injection = views.injection; wide.injection_stride = views.injection_stride;
+            wide.output = views.output; wide.output_stride = views.output_stride;
+            wide.count = views.rows;
+            const HipHcDownBank::Entry bank{0, 0, bank_codes, bank_scales};
+            launch_wide_hyper_kernels(wide, views.down, views.inject, views.up, config, 2U, 2U, stream,
+                UINT32_MAX, false, UINT32_MAX, nullptr, plan, &bank, codes, deltas);
+        })) throw std::invalid_argument("HC down INT8 fixture shape");
 }
 
 const float* testing::wide_hyper_rows_test_low_t() { return wide2_low_scratch(); }

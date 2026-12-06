@@ -6208,8 +6208,10 @@ int main() { return 0; }"
         add_executable(strix-hip-hc-wide-rows-tests tests/hip_hc_wide_rows_tests.hip)
         set_target_properties(strix-hip-hc-wide-rows-tests PROPERTIES HIP_STANDARD 20 HIP_STANDARD_REQUIRED ON HIP_ARCHITECTURES "${STRIX_HIP_ARCHS}")
         target_link_libraries(strix-hip-hc-wide-rows-tests PRIVATE strix_hip_runtime)
+        target_include_directories(strix-hip-hc-wide-rows-tests PRIVATE src)
         strix_target_warnings(strix-hip-hc-wide-rows-tests)
         add_test(NAME strix-hip-hc-wide-rows-tests COMMAND strix-hip-hc-wide-rows-tests)
+        add_test(NAME strix-hip-hc-down-i8-tests COMMAND strix-hip-hc-wide-rows-tests --down-i8)
         add_test(NAME strix-hip-hc-recompute-norm-tests COMMAND strix-hip-hc-wide-rows-tests --recompute-norm)
         set_tests_properties(strix-hip-hc-recompute-norm-tests PROPERTIES
             ENVIRONMENT "STRIX_QPF2K_HC_CHECK=0;STRIX_QPF2K_HC_UPCOPY=0;STRIX_HC_WIDE2_OUTPUT_ROWS=32")

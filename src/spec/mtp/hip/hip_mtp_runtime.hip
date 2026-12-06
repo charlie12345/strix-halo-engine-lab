@@ -438,13 +438,13 @@ struct HipMtpRuntime::Impl {
     // Each draft completes before the next when min_probability > 0 or keep_drafting is set.
     // The draft chain in phases (chain() runs them in order; a cohort interleaves the phases of several
     // sessions, each on its own stream): begin, then per step launch and decide, then finish.
-    struct ChainState {
-        std::uint32_t requested=0,depth=0,k=0;float min_probability=0.0F;
+    // requested, depth, k, stop and policy: spec::MtpDraftChainSteps (include/strix/spec/mtp/mtp_depth_policy.hpp).
+    struct ChainState : spec::MtpDraftChainSteps {
+        float min_probability=0.0F;
         std::function<bool(std::span<const float>)> keep;
-        spec::MtpDepthPolicy policy;
         std::span<const std::uint32_t> lookup_prefix;
         spec::MtpConfidenceDepth confidence_depth;
-        bool device_draft=false,stop=false;
+        bool device_draft=false;
         // The confidence cut runs in the draft head (arm_cut): no host wait per step, one read at chain_finish.
         bool device_cut=false;
         spec::MtpDraftCut cut{};
@@ -584,9 +584,10 @@ struct HipMtpRuntime::Impl {
     // After step k: the minimum-probability / keep test (waits for the step when one applies); false stops.
     bool chain_after_step() {
         try {
-            const auto k=cs.k++;
-            if(k<cs.lookup_prefix.size()) return true;
+            const auto k=cs.k;
+            if(k<cs.lookup_prefix.size()) {++cs.k;return true;}
             if(cs.device_cut) {
+                ++cs.k;
                 // A cut published by the head stops further launches; launched steps past it exit on the device
                 // word. With steps 0..k launched, the host waits for step k - ahead (a head step) or a cut before
                 // launching step k + 1, while steps up to k stay queued. chain_finish folds the final depth in.
@@ -601,21 +602,23 @@ struct HipMtpRuntime::Impl {
             if(cs.confidence_depth.enabled()) {
                 draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 if(!cs.confidence_depth.accepts(draft->probability(k))) {
-                    cs.depth=k;cs.stop=true;return false;
+                    ++cs.k;cs.depth=k;cs.stop=true;return false;
                 }
             }
-            if(cs.policy.needs_step_reply(k+1U,cs.requested,cs.min_probability>0.0F || bool(cs.keep))) {
+            // The wait placement is spec::mtp_draft_chain_after_step's (driven by the host fixture too).
+            return spec::mtp_draft_chain_after_step(cs,cs.min_probability>0.0F || bool(cs.keep),[&](std::uint32_t k) {
                 if(!sampler || cs.device_draft) draft->wait_step(k,batch_stream?static_cast<void*>(batch_stream):owner->stream());
                 host_phase_mark("2w draft step wait");
                 if(ple_window_warm::enabled()) ple_window_warm::draft(k,draft->step_token(k)); // verify row k + 1
-                if(cs.min_probability>0.0F && draft->probability(k)<cs.min_probability) {cs.depth=k+1U;cs.stop=true;return false;}
+            },[&](std::uint32_t k) {
+                if(cs.min_probability>0.0F && draft->probability(k)<cs.min_probability) return false;
                 if(cs.keep) {
                     probabilities.resize(k+1U);runner_ups.resize(k+1U);
                     for(std::uint32_t j=0;j<=k;++j) {probabilities[j]=draft->probability(j);runner_ups[j]=draft->runner_up_probability(j);}
-                    if(!cs.keep(probabilities)) {cs.depth=k+1U;cs.stop=true;return false;}
+                    if(!cs.keep(probabilities)) return false;
                 }
-            }
-            return cs.k<cs.requested;
+                return true;
+            });
         } catch(...) {failure();throw;}
     }
     HipMtpWindowGraph fixed_graph;

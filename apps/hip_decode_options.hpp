@@ -1986,7 +1986,10 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
     const bool tiled=mtp_tiled_prompt(o) || http_prefill_pending(o) ||
         (!resolved && o.mtp_native_bundle && !o.known_prefix_window); // the automatic prompt route tiles it
     if(!m.enabled){if(m.supplied)throw std::invalid_argument("MTP parameters require --mtp");return;}
-    (void)spec::configured_mtp_depth_policy();
+    // A fixed depth refuses the draft readback diagnostics here (CLI and HTTP startup) for every run whose
+    // cycles can be greedy; a sampled CLI run keeps the adaptive chain, so its diagnostics stay admitted.
+    if(o.http_serve || !mtp_sampling(o.mtp)) spec::validate_configured_mtp_depth_policy();
+    else (void)spec::configured_mtp_depth_policy();
     (void)spec::mtp_resident_window_enabled();
     (void)spec::mtp_window_graph_enabled();
     if(o.execution.mode!=DecodeExecutionMode::eager || o.execution.integer_head!=DecodeIntegerHead::none ||

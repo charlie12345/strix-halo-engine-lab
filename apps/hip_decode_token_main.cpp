@@ -2666,7 +2666,8 @@ static int run_decode_entry(
     const auto wave_fallback_steps = compiled.execution.moe_route_steps - wave_eligible_steps;
     const std::string wave_router_mode_receipt =
         "  \"staged_moe_router_logits\": " + std::string(options.staged_moe_router_logits ? "true" : "false") + ",\n" +
-        "  \"staged_moe_router_logits_admission\": \"runtime-F32-H2560-E512-weight16B-otherwise-original-logits\",\n" +
+        "  \"staged_moe_router_logits_admission\": \"" +
+            strix::staged_router_logits_admission(strix::staged_router_opt_in().pair_logits) + "\",\n" +
         "  \"staged_moe_router_logits_qualification\": \"experimental-not-assessed\",\n" +
         "  \"wave_moe_router_topk\": " + std::string(options.wave_moe_router_topk ? "true" : "false") + ",\n" +
         "  \"wave_moe_router_topk_eligible_steps\": " + std::to_string(wave_eligible_steps) + ",\n" +

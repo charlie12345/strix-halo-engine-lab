@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strix/env_flags.hpp"
 #include "strix/model/bind.hpp"
 #include "strix/model_data/qwen3_8_flash_next.hpp"
 #include "strix/model_data/qwen4_35b_a3b.hpp"
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace strix {
 
@@ -40,16 +42,32 @@ inline constexpr std::uint32_t staged_router_f32_ggml_type = 0U;  // the bound w
 // (Steps = hidden / staged_router_chunk, any expert count), one_row_opt_out: that admission is withdrawn by
 // STRIX_ROUTER_STAGED_STEPS16=0; rows: the 2/4/8-row window forms and the MTP router forms on Steps. A form a geometry
 // does not admit is declined (the caller keeps its generic form); admitting one instantiates new kernels, which needs
-// their ISA readout and a GPU correctness cell.
+// their ISA readout and a GPU correctness cell. pair_logits_opt_in / rows_opt_in: that form is instantiated for the
+// geometry but admitted only under its explicit runtime lever (StagedRouterOptIn, default off), so the default plan of
+// every geometry stays the incumbent one.
 struct StagedRouterGeometry {
     RouterGeometry geometry;
     bool pair_logits = false, one_row = false, one_row_opt_out = false, rows = false;
+    bool pair_logits_opt_in = false, rows_opt_in = false;
     [[nodiscard]] constexpr std::uint32_t steps() const noexcept { return geometry.hidden / staged_router_chunk; }
 };
+// Qwen4-35B-A3B (H2048 E256): pair-logits <2048, 256> and the window / MTP rows forms on Steps 16 are opt-in
+// (STRIX_ROUTER_STAGED_PAIR_OPTIN=1, STRIX_ROUTER_STAGED_ROWS_OPTIN=1); both keep the ascending fused chain of the
+// parallel / lanes forms, and stay opt-in until their gfx1151 ISA readout and device identity cells are recorded.
 inline constexpr StagedRouterGeometry staged_router_geometries[] = {
     {router_geometry::qwen3_8_flash_next, true, true, false, true},
-    {router_geometry::qwen4_35b_a3b, false, true, true, false},
+    {router_geometry::qwen4_35b_a3b, true, true, true, true, true, true},
 };
+// Runtime admission of the opt-in staged forms: one explicit lever per form, both off by default. The launcher
+// (decode, window and MTP routes) and the decode receipt read the same values, so CLI and server resolve them alike.
+struct StagedRouterOptIn {
+    bool pair_logits = false, rows = false;
+};
+inline StagedRouterOptIn staged_router_opt_in() {
+    static const StagedRouterOptIn levers{envcfg::flag("STRIX_ROUTER_STAGED_PAIR_OPTIN", false),
+        envcfg::flag("STRIX_ROUTER_STAGED_ROWS_OPTIN", false)};
+    return levers;
+}
 namespace detail {
 constexpr bool staged_router_geometry_instantiable(const StagedRouterGeometry& g) {
     return g.geometry.hidden != 0U && g.geometry.hidden % staged_router_chunk == 0U && g.geometry.experts != 0U &&
@@ -79,19 +97,25 @@ constexpr bool staged_router_aligned(std::uintptr_t address) noexcept {
 }
 
 // This is a dispatch eligibility predicate, not numerical qualification.
+// admit_opt_in: StagedRouterOptIn::pair_logits (also admits the pair_logits_opt_in geometries).
+inline constexpr bool staged_router_pair_admitted(const StagedRouterGeometry& g, bool admit_opt_in) noexcept {
+    return g.pair_logits && (!g.pair_logits_opt_in || admit_opt_in);
+}
 inline constexpr bool staged_router_logits_eligible(std::uint64_t hidden, std::uint64_t experts,
-    std::uint32_t ggml_type, std::uintptr_t weight_address) noexcept {
+    std::uint32_t ggml_type, std::uintptr_t weight_address, bool admit_opt_in = false) noexcept {
     if (ggml_type != staged_router_f32_ggml_type || !staged_router_aligned(weight_address)) return false;
     for (const auto& g : staged_router_geometries)
-        if (g.pair_logits && g.geometry.hidden == hidden && g.geometry.experts == experts) return true;
+        if (staged_router_pair_admitted(g, admit_opt_in) && g.geometry.hidden == hidden && g.geometry.experts == experts)
+            return true;
     return false;
 }
 // LDS demand of the pair-logits form: one activation row and staged_router_pair_experts coefficient rows of floats. A
 // geometry outside its admission keeps the largest admitted demand (the declared resource of the staged variant).
-inline constexpr std::uint32_t staged_router_logits_lds_bytes(std::uint64_t hidden, std::uint64_t experts) noexcept {
+inline constexpr std::uint32_t staged_router_logits_lds_bytes(std::uint64_t hidden, std::uint64_t experts,
+    bool admit_opt_in = false) noexcept {
     std::uint32_t largest = 0U;
     for (const auto& g : staged_router_geometries) {
-        if (!g.pair_logits) continue;
+        if (!staged_router_pair_admitted(g, admit_opt_in)) continue;
         const auto bytes = (1U + staged_router_pair_experts) * g.geometry.hidden * static_cast<std::uint32_t>(sizeof(float));
         if (g.geometry.hidden == hidden && g.geometry.experts == experts) return bytes;
         largest = bytes > largest ? bytes : largest;
@@ -120,11 +144,25 @@ inline constexpr std::uint32_t staged_router_one_row_steps(std::uint64_t hidden,
     return 0U;
 }
 // Steps of the 2/4/8-row window and MTP staged router forms: a rows geometry of this hidden width, else 0 (the caller
-// keeps its lanes / parallel form).
-inline constexpr std::uint32_t staged_router_rows_steps(std::uint64_t hidden) noexcept {
+// keeps its lanes / parallel form). admit_opt_in: StagedRouterOptIn::rows (also admits the rows_opt_in geometries).
+inline constexpr std::uint32_t staged_router_rows_steps(std::uint64_t hidden, bool admit_opt_in = false) noexcept {
     for (const auto& g : staged_router_geometries)
-        if (g.rows && g.geometry.hidden == hidden) return g.steps();
+        if (g.rows && (!g.rows_opt_in || admit_opt_in) && g.geometry.hidden == hidden) return g.steps();
     return 0U;
+}
+// Decode receipt value of the staged pair-logits admission: the bound format, every admitted geometry (H<hidden>-E<experts>,
+// joined by '+'), the weight alignment and the fallback. Without the opt-in lever it reads exactly as the receipt of the
+// incumbent mode ("runtime-F32-H2560-E512-weight16B-otherwise-original-logits").
+inline std::string staged_router_logits_admission(bool admit_opt_in) {
+    std::string out = "runtime-F32-";
+    bool first = true;
+    for (const auto& g : staged_router_geometries) {
+        if (!staged_router_pair_admitted(g, admit_opt_in)) continue;
+        if (!first) out += '+';
+        out += "H" + std::to_string(g.geometry.hidden) + "-E" + std::to_string(g.geometry.experts);
+        first = false;
+    }
+    return out + "-weight16B-otherwise-original-logits";
 }
 
 inline void validate_wave_router_selection_contract(

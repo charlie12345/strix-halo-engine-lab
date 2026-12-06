@@ -261,16 +261,31 @@ STRIX_GROUPED_ROWS_HD constexpr unsigned pretile_fp16_k16(unsigned step) {
     return 2U * (step % 2U) + step / 2U;
 }
 
-// FP16 bits of a normal E4M3 code (exponent field 1..15, not NaN): E4M3 has exponent bias 7 and FP16 bias 15, so the
-// code bits shifted into place (byte << 7) plus 8 in the FP16 exponent field (0x2000) are the exact FP16 value.
-// Subnormal codes and NaN take the decoded path. (A rebias of 7 halves every block scale.)
+// Normal E4M3 codes have three fraction bits and exponent bias 7.
 STRIX_GROUPED_ROWS_HD constexpr std::uint16_t fp16_bits_of_normal_e4m3(unsigned byte) {
-    return static_cast<std::uint16_t>((byte << 7U) + 0x2000U);
+    constexpr unsigned f16_fraction_bits = 10U, e4m3_fraction_bits = 3U;
+    constexpr unsigned f16_bias = 15U, e4m3_bias = 7U;
+    return static_cast<std::uint16_t>((byte << (f16_fraction_bits - e4m3_fraction_bits)) +
+                                      ((f16_bias - e4m3_bias) << f16_fraction_bits));
 }
 static_assert(fp16_bits_of_normal_e4m3(0x38U) == 0x3C00U);  // 1.0
 static_assert(fp16_bits_of_normal_e4m3(0x08U) == 0x2400U);  // 2^-6, smallest normal
 static_assert(fp16_bits_of_normal_e4m3(0x7EU) == 0x5F00U);  // 448, largest finite
 static_assert(fp16_bits_of_normal_e4m3(0x4BU) == 0x4580U);  // 2^2 x 1.375 = 5.5
+
+// The FP16 pretile uses the raw block scale. The matrix's FP32 outer scale
+// is applied after accumulation. Keep the full code-domain contract callable on host.
+STRIX_GROUPED_ROWS_HD inline std::uint16_t fp16_nvfp4_scale_bits(std::uint8_t code) {
+    if (code >= 0x08U && code <= 0x7eU) return fp16_bits_of_normal_e4m3(code);
+    const float scale = packed::PackedOperand<packed::MatrixFormat::nvfp4>::decode_scale(code);
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_bit_cast(std::uint16_t, static_cast<_Float16>(scale));
+#else
+    std::uint16_t bits = 0x7e00U;  // Invalid unsigned E4M3 scale, quiet NaN.
+    (void)weight::ieee_half::encode_finite(scale, bits);
+    return bits;
+#endif
+}
 
 struct Args {
     const TileRows* tiles{};

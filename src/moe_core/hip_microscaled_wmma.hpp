@@ -153,12 +153,8 @@ __device__ __forceinline__ core::microscaled_pretile::Nvfp4::Tile16 word_fragmen
 }
 
 __device__ __forceinline__ gemm::Frag fp16_weight_fragment(const core::microscaled_pretile::Nvfp4::Tile16& tile) {
-    const unsigned byte = tile.scale_code;
-    const auto scale_bits = byte >= 8U && byte < 127U
-        ? fp16_bits_of_normal_e4m3(byte)
-        : ops::to_f16(core::microscaled_pretile::Nvfp4::decode_scale(tile.scale_code));
     using Half2 = _Float16 __attribute__((ext_vector_type(2)));
-    const auto scale = __builtin_bit_cast(_Float16, scale_bits);
+    const auto scale = __builtin_bit_cast(_Float16, fp16_nvfp4_scale_bits(tile.scale_code));
     std::uint32_t codes[2], words[8];
     __builtin_memcpy(codes, tile.codes, sizeof(codes));
     core::microscaled_f16::e2m1_pairs(codes[0], words);

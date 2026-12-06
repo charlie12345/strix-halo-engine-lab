@@ -406,6 +406,19 @@ std::uint8_t* mx_scales(std::uint8_t* image, std::size_t rows, unsigned width) {
     return image + small::align256(rows * width);
 }
 
+// The split MXFP8 gate-up stores the down projection's activation image itself (SwiGLU, then the per-32 UE8M0 quantizer from
+// registers) when its tile owns whole MX blocks (64 outputs: grouped_mxfp8_layout.hpp gate_quantize_tile) and the
+// configuration's activation is the softcapped SwiGLU. small_m_gate and small_m_down share this rule: the gate stores the
+// image, the down skips quantize_rows. Same codes and scales as the activation launch + quantize_rows, in the same sorted-row
+// image. STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1 enables this epilogue for a same-build A/B.
+bool mx_gate_quantizes(const SmallMArgs& a, unsigned plan_tile) {
+    static const bool enabled = ::strix::env_flag_default_off(kMxfp8GateQuantizeEnv);
+    return enabled && a.mxfp8 && mx8::gate_quantize_tile(mx8::select_small_m_tile(plan_tile, a.hidden)) &&
+           a.intermediate % mx8::kBlock == 0U &&
+           ::strix::moe_core::expert_activation::fits_form(::strix::moe_core::expert_activation::Form::softcapped_swiglu,
+                                                           a.gate_cap, a.up_cap);
+}
+
 cudaError_t prepare_small_m(const SmallMArgs& a, const SmallMView& v, unsigned arrival_count, cudaStream_t stream) {
     const auto& p = v.l.plan;
     const unsigned padded = p.rows, max_ctas = p.max_ctas, tile = p.tile;
@@ -467,6 +480,17 @@ cudaError_t small_m_gate(const SmallMArgs& a, bool* fused, cudaStream_t stream) 
     if (a.mxfp8) {
         const mx8::Args gate{v.plan, v.mx_gate, v.token_image, mx_scales(v.token_image, a.rows, a.hidden), v.token_of,
                              nullptr, v.fp32, gate_width, a.hidden, gate_width};
+        if (mx_gate_quantizes(a, tile)) {
+            // Rows of the image = sorted rows (padded plan rows), as quantize_rows over the BF16 activation rows writes them.
+            const mx8::FusedGateArgs quantized{gate, {v.image, mx_scales(v.image, p.rows, a.intermediate), a.failure,
+                                                      a.gate_cap, a.up_cap}};
+            *fused = true;
+            return with_policy(sm120::select_small_m_tile(tile, a.hidden), [&]<class P>() {
+                if constexpr (P::kBN == mx8::kGateQuantizeOutputs)
+                    return mx8::launch_small_m<P>(quantized, max_ctas, tile, stream);
+                else return cudaErrorInvalidValue;
+            });
+        }
         return with_policy(sm120::select_small_m_tile(tile, a.hidden), [&]<class P>() {
             return mx8::launch_small_m<P>(gate, max_ctas, tile, stream);
         });
@@ -499,10 +523,14 @@ cudaError_t small_m_down(const SmallMArgs& a, cudaStream_t stream) {
     const unsigned padded = p.rows, max_ctas = p.max_ctas, tile = p.tile;
     const auto selected = sm120::select_small_m_tile(tile, a.intermediate);
     if (a.mxfp8) {
-        auto status = mx8::quantize(mx8::QuantizeArgs<std::uint16_t>{v.bf16, a.intermediate, nullptr, padded, a.intermediate,
-                                                                     v.image, mx_scales(v.image, padded, a.intermediate)},
-                                    stream);
-        if (status != cudaSuccess) return status;
+        // The gate-up already stored the image (mx_gate_quantizes): no quantizer launch.
+        if (!mx_gate_quantizes(a, tile)) {
+            const auto status = mx8::quantize(
+                mx8::QuantizeArgs<std::uint16_t>{v.bf16, a.intermediate, nullptr, padded, a.intermediate, v.image,
+                                                 mx_scales(v.image, padded, a.intermediate)},
+                stream);
+            if (status != cudaSuccess) return status;
+        }
         const mx8::Args down{v.plan, v.mx_down, v.image, mx_scales(v.image, padded, a.intermediate), nullptr, nullptr,
                              v.fp32, a.hidden, a.intermediate, a.hidden};
         return with_policy(selected, [&]<class P>() { return mx8::launch_small_m<P>(down, max_ctas, tile, stream); });

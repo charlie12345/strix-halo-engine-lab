@@ -117,6 +117,20 @@ STRIX_GMX8_HD unsigned live_blocks(unsigned warp, unsigned rows) {
     return n < fragments ? n : fragments;
 }
 
+// Quantizing gate-up epilogue (grouped_mxfp8.cuh store_quantized_gate). A 64-output gate-up tile x loads weight rows
+// expert_small_m::paired_gate_channel: fragments mt 0-1 hold gate channels [32 x, 32 x + 32), mt 2-3 the paired up channels,
+// so the tile owns one whole 32-channel MX block of every activation row it computes. For row parity z, value (mt, half) of
+// lane (g = lane / 4, t = lane % 4) is accumulator z + 2 half (output g + 8 half, row 2 t + z) = channel 16 mt + 8 half + g of
+// the block. The eight lanes of one t (lane xor 4 / 8 / 16) hold the 32 channels of one (row, block); lane t (g 0) stores the
+// scale. A narrower tile (32 outputs) does not own a block: the split activation and row quantizer stay in place there.
+inline constexpr unsigned kGateQuantizeOutputs = 2U * kBlock;
+STRIX_GMX8_HD constexpr bool gate_quantize_tile(SmallMTile tile) { return tile.outputs == kGateQuantizeOutputs; }
+STRIX_GMX8_HD constexpr unsigned gate_quantize_accumulator(unsigned z, unsigned half) { return z + 2U * half; }
+STRIX_GMX8_HD constexpr unsigned gate_quantize_channel(unsigned mt, unsigned half, unsigned lane) {
+    return 16U * mt + 8U * half + lane / 4U;
+}
+STRIX_GMX8_HD constexpr bool gate_quantize_scale_lane(unsigned lane) { return lane < 4U; }
+
 // Activation quantiser rule (reference _mxfp8_block): per 32-input block, raw = amax * (1 / 448) (one FP32 RN product), UE8M0
 // exponent = raw rounded UP to a power of two (exponent bits of raw + 0x7fffff), 0 if raw <= 2^-127, at most 254, 255 if raw is
 // NaN; code = E4M3 RN satfinite of x * inverse, inverse = 2^(127 - e) exactly (e 0: 2^127, e 254: 2^-127, e 255: 0).

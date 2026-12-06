@@ -329,6 +329,9 @@ if(BUILD_TESTING)
         if(MSVC)
             target_compile_options(strix-cuda-grouped-w4a4-small-m-test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/EHsc,/Zc:preprocessor,/utf-8>)
         endif()
+        add_test(NAME strix-cuda-mxfp8-gate-quantize-test COMMAND strix-cuda-grouped-w4a4-small-m-test --fused-only)
+        set_tests_properties(strix-cuda-mxfp8-gate-quantize-test PROPERTIES LABELS "gpu;cuda;moe;exactness"
+            ENVIRONMENT "STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
         # Device vs host expert tile plan (moeport D): build kernel bytes == expert_tile_plan::build_host. Skip = 77.
         add_executable(strix-cuda-expert-tile-plan-test ${_cc_root}/tests/moe_core/expert_tile_plan_cuda.cu)
         target_include_directories(strix-cuda-expert-tile-plan-test PRIVATE ${_cc_root}/src ${_cc_root}/include)

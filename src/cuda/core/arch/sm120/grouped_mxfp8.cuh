@@ -128,8 +128,9 @@ __global__ void __launch_bounds__(256) quantize_rows(const QuantizeArgs<T> a, bo
 }
 
 // Each group of eight lanes with the same lane % 4 owns 32 channels of
-// one row. Reduce within that group using the standalone MXFP8 quantizer's
-// exponent and NaN rules, and write codes and the scale directly from registers.
+// one row (grouped_mxfp8_layout.hpp gate_quantize_*). Reduce within that group using the standalone MXFP8 quantizer's
+// exponent and NaN rules, and write codes and the scale directly from registers. Used by the split small-M gate-up
+// (small_m_gate, a 64-output tile) and the fused body alike: the codes and scales equal activation + quantize_rows.
 template <class P, unsigned Fragments>
 __device__ __forceinline__ void store_quantized_gate(const FusedGateArgs& a,
                                                     const float (&acc)[4][Fragments][4],
@@ -151,7 +152,7 @@ __device__ __forceinline__ void store_quantized_gate(const FusedGateArgs& a,
             for (unsigned mt = 0U; mt < 2U; ++mt) {
 #pragma unroll
                 for (unsigned half = 0U; half < 2U; ++half) {
-                    const unsigned j = z + 2U * half;
+                    const unsigned j = gate_quantize_accumulator(z, half);
                     const auto bits = act::activate_bf16(activation, __fmul_rn(acc[mt][nt][j], outer),
                                                         __fmul_rn(acc[mt + 2U][nt][j], outer));
                     const float value = __uint_as_float(static_cast<unsigned>(bits) << 16U);
@@ -170,13 +171,15 @@ __device__ __forceinline__ void store_quantized_gate(const FusedGateArgs& a,
             const auto scale = act_block_exponent(nan ? __int_as_float(0x7fc00000) : amax);
             const float inverse = act_block_inverse(scale);
             const std::size_t assignment = first + row;
-            auto* dst = a.tail.codes + assignment * width + first_col + lane / 4U;
+            auto* dst = a.tail.codes + assignment * width + first_col;
 #pragma unroll
             for (unsigned mt = 0U; mt < 2U; ++mt) {
-                dst[16U * mt] = detail::e4m3_rn_satfinite(__fmul_rn(values[mt][0], inverse));
-                dst[16U * mt + 8U] = detail::e4m3_rn_satfinite(__fmul_rn(values[mt][1], inverse));
+#pragma unroll
+                for (unsigned half = 0U; half < 2U; ++half)
+                    dst[gate_quantize_channel(mt, half, lane)] =
+                        detail::e4m3_rn_satfinite(__fmul_rn(values[mt][half], inverse));
             }
-            if (lane < 4U) a.tail.scales[assignment * (width / kBlock) + first_col / kBlock] = scale;
+            if (gate_quantize_scale_lane(lane)) a.tail.scales[assignment * (width / kBlock) + first_col / kBlock] = scale;
         }
     }
 }
@@ -194,7 +197,7 @@ __global__ void __launch_bounds__(Policy<P>::kThreads, 1) projection(const ProjA
 
     constexpr bool gate = std::is_same_v<ProjArgs, FusedGateArgs>;
     if constexpr (gate) {
-        static_assert(Q::kBN == 64U);
+        static_assert(Q::kBN == kGateQuantizeOutputs);
         if (a.tail.failure && *a.tail.failure != 0U) return;
     } else if constexpr (std::is_same_v<ProjArgs, FusedDownArgs>) {
         if (a.tail.combine.failure && *a.tail.combine.failure != 0U) return;

@@ -282,6 +282,25 @@ public:
 #endif
     }
 
+    [[nodiscard]] bool band_bound() const noexcept {
+#if defined(__HIPCC__)
+        return false;
+#else
+        return static_cast<bool>(band_launch_);
+#endif
+    }
+
+    // A workspace whose images all bind the row band plans its 8-bit codes for the full shared chunk
+    // (tensor_w8a8_workspace_rows), so a wide call is one chunk. The BF16 image and the split partials keep the rows
+    // include_workspace planned: the band reads neither, and the narrow bodies of a band image run at most
+    // kTensorW8A16MaxRows rows of a chunk (chunk_rows).
+    void include_band_workspace(WorkspaceShape& shape) const {
+        if (!band_bound()) return;
+        const auto rows = tensor_w8a8_workspace_rows(true, 0U);
+        shape.a8_codes = std::max(shape.a8_codes, std::size_t{rows} * inputs_);
+        shape.a8_scales = std::max<std::size_t>(shape.a8_scales, rows);
+    }
+
     [[nodiscard]] bool fused_w8a16() const noexcept {
 #if defined(__HIPCC__)
         return false;
@@ -404,8 +423,13 @@ public:
     // particular, attention can bind a 64-row workspace and run long prompts.
     [[nodiscard]] unsigned chunk_rows(TensorActivation format, const Workspace& work, unsigned limit = 0U) const noexcept {
         auto rows = work.shape().chunk_rows(format, inputs_, limit);
-        if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U)
-            rows = static_cast<unsigned>(std::min<std::size_t>(rows, work.partials.span().size() / outputs_ / splits_));
+        if (format != TensorActivation::bf16 && native_fp8_attention_ && splits_ > 1U) {
+            // The split partials bound the native body's rows. A bound band runs every chunk above
+            // kTensorW8A16MaxRows rows (project_prepared) without partials, so they bound only the narrow chunks.
+            const auto native = static_cast<unsigned>(std::min<std::size_t>(
+                kTensorW8A8MaxRows, work.partials.span().size() / outputs_ / splits_));
+            if (!band_bound() || native < kTensorW8A16MaxRows) rows = std::min(rows, native);
+        }
         return rows;
     }
 

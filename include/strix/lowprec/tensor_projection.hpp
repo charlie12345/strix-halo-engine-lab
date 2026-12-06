@@ -176,6 +176,14 @@ inline constexpr unsigned kTensorW8A8BandMaxRows = 128U;
     return activation == TensorActivation::bf16 ? kTensorProjectionMaxRows : kTensorW8A8MaxRows;
 }
 
+// Rows of the 8-bit activation codes a resident workspace plans (WorkspaceShape::chunk_rows reads them back as the
+// wide chunk). When every image on the workspace binds the row band, a wide call runs one quantiser and one band
+// launch per projection at any height up to the shared chunk (the widest captured verify width), so the codes cover
+// kTensorW8A8MaxRows rows; otherwise the binder's planned rows stay (a 512-row call then takes 512 / 64 chunks).
+[[nodiscard]] constexpr unsigned tensor_w8a8_workspace_rows(bool band, unsigned planned) noexcept {
+    return band ? kTensorW8A8MaxRows : std::min(planned, kTensorW8A8MaxRows);
+}
+
 // Rows one prepared BF16 image takes in a single launch of a tiled W6 HIP projection whose K split is 1 at every height.
 // Its launch covers any height with ceil(rows / tile rows) row blocks, and every f16_tile_gemm schedule form stores the
 // same bits per row (TileSchedule), so a taller chunk changes no row. An 80-row served round (8 lanes) then runs one

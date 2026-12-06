@@ -70,8 +70,8 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
     // "1" (window) on purpose, not the lever's one-row "row" mode: verify windows are multi-row by construction.
     {"decode-wmma-window", "STRIX_HIP_DECODE_WMMA", "1"},
     {"moe-fp16", "STRIX_HIP_MOE_FP16", "1"},
-    // Router: one CTA per expert with K split over its waves (TURBO only: gate v2 TURBO PASS, FAST FAIL).
-    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "1"},
+    // Router: K-split stays off on speculative rounds; the plain set turns it on (kTurboWidePlainMembers).
+    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "0"},
     // Prefill: TURBO attention.
     {"prefill-attn", "STRIX_HIP_TURBO_PREFILL_ATTN", "1"},
     // Top-k fused selector of the drafter (HIP default; stated so the receipt names it).
@@ -84,10 +84,14 @@ inline constexpr std::array<sp::Member, 23> kTurboWideMembers{{
 // Plain decode (drafter or speculation off): SP4 attention projections, output gate and head (the gate arm,
 // band-checked at load) in place of the W6 attention images. gfx1151 C1 6.4K, same binary: plain 43.4 (W6) -> 46.0
 // tok/s, while the speculative round loses with SP4 attention (94.5 -> 81.1 tok/s), so only the plain set binds it.
-inline constexpr std::array<sp::Member, 3> kTurboWidePlainMembers{{
+inline constexpr std::array<sp::Member, 4> kTurboWidePlainMembers{{
     {"w6-tiled-attention", "STRIX_INK_W6_TILED_ATTENTION", "0"},
     {"w6-register-b", "STRIX_INK_W6_REGISTER_B", "0"},
     {"sp4-attn-gate", "STRIX_INK_LOWBIT_HEAD", "sp4t-attn-gate"},
+    // Router: one CTA per expert with K split over its waves (TURBO only: gate v2 TURBO PASS, FAST FAIL). Plain only:
+    // with the drafter on, the measured arm selector moved C1 rounds to plain (m18 C1: 399 of 438 passes plain,
+    // 52 vs 101 tok/s with it off; same ids in AB and BA order).
+    {"route-ksplit", "STRIX_HIP_MOE_ROUTE_KSPLIT", "1"},
 }};
 inline constexpr std::string_view kTurboWideLowBitHead = "sp4t";
 // The SP4 gate arm: when a preset binds it, the load checks its measured band and requires its pack (preset_gate).

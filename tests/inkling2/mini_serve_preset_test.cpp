@@ -142,7 +142,9 @@ int main() {
                   c.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "1", "plain decode: SP4 gate arm + K-split router");
         const auto spec = cli_shape(env, "hip", std::nullopt, false, false);
         check(spec.exported.at("STRIX_INK_LOWBIT_HEAD") == mini::mini_serve_preset::kTurboWideLowBitHead &&
-                  spec.exported.at("STRIX_INK_W6_REGISTER_B") == "1", "speculative rounds keep W6 attention + SP4 head");
+                  spec.exported.at("STRIX_INK_W6_REGISTER_B") == "1" &&
+                  spec.exported.at("STRIX_HIP_MOE_ROUTE_KSPLIT") == "0",
+              "speculative rounds keep W6 attention + SP4 head, K-split router off");
         {
             FakeEnv fresh = env;
             auto lookup = fresh.lookup();

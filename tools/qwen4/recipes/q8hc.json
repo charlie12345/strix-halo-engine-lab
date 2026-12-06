@@ -3,7 +3,9 @@
   "id": "qwen4-strix-q8hc-v1",
   "formats": {
     "dense": "Q8_0",
+    "embedding_head": "Q8_0",
     "hc": "BF16",
+    "hc_output": "BF16",
     "indexer": "Q8_0",
     "ple_proj": "Q8_0",
     "ple_table": "Q8_0",

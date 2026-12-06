@@ -70,7 +70,8 @@ class Refused(Exception):
 # The names here classify stored tensors after the model's layout transforms.
 MATRIX_TYPES = (GGML_BF16, GGML_Q8_0)
 EXPERT_TYPES = MATRIX_TYPES + (GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_IQ4_NL)
-RECIPE_TYPES = {"dense": MATRIX_TYPES, "hc": MATRIX_TYPES, "indexer": MATRIX_TYPES, "ple_proj": MATRIX_TYPES,
+RECIPE_TYPES = {"dense": MATRIX_TYPES, "embedding_head": MATRIX_TYPES, "hc": MATRIX_TYPES,
+                "hc_output": MATRIX_TYPES, "indexer": MATRIX_TYPES, "ple_proj": MATRIX_TYPES,
                 "ple_table": tuple(PLE_TYPES.values()), "expert_gate_up": EXPERT_TYPES,
                 "expert_down": EXPERT_TYPES + (GGML_Q5_1,), "aux": (GGML_F32,)}
 TYPE_IDS = {name: gtype for gtype, name in TYPE_NAMES.items()}
@@ -194,7 +195,8 @@ class Plan:
         matrix = GGML_BF16 if pack == "bf16" else GGML_Q8_0
         self.dense_bf16 = bool(dense_bf16)
         self.formats = recipe.formats if recipe else {
-            "dense": matrix, "hc": matrix, "indexer": GGML_BF16, "ple_proj": GGML_BF16,
+            "dense": matrix, "embedding_head": matrix, "hc": matrix, "hc_output": matrix,
+            "indexer": GGML_BF16, "ple_proj": GGML_BF16,
             "ple_table": PLE_TYPES[ple_type], "expert_gate_up": GGML_Q4_K if pack == "q4_k" else matrix,
             "expert_down": GGML_Q5_1 if pack == "q4_k" else matrix, "aux": GGML_F32,
         }
@@ -263,12 +265,12 @@ def tiled(tc):
     return perm, base.block_rows(perm, d)
 
 
-def add_hc(p, out, s, inject=True):
+def add_hc(p, out, s, inject=True, cls="hc"):
     p.gain(out + "_norm.weight", s + ".hc_norm.weight", plus_one=True)
-    p.matrix(out + "_down.weight", s + ".input_mix_weight_down.weight", cls="hc")
-    p.matrix(out + "_up.weight", s + ".input_mix_weight_up.weight", cls="hc")
+    p.matrix(out + "_down.weight", s + ".input_mix_weight_down.weight", cls=cls)
+    p.matrix(out + "_up.weight", s + ".input_mix_weight_up.weight", cls=cls)
     if inject:
-        p.matrix(out + "_inject.weight", s + ".block_inject_weight.weight", cls="hc")
+        p.matrix(out + "_inject.weight", s + ".block_inject_weight.weight", cls=cls)
 
 
 def add_moe(p, blk, src, tc):
@@ -777,7 +779,7 @@ def plan_main(st, tc, pack, ple_type=None, dense_bf16=False, recipe=None):
     p = Plan(st, pack, ple_type, dense_bf16, recipe)
     kinds = layer_kinds(tc)
     ple_i = ple_layer(tc)
-    p.matrix("token_embd.weight", LM + "embed_tokens.weight")
+    p.matrix("token_embd.weight", LM + "embed_tokens.weight", cls="embedding_head")
     rows, dim = ple_table(p, LM + "layers.%d." % ple_i)
     for i, kind in enumerate(kinds):
         src, blk = LM + "layers.%d." % i, "blk.%d." % i
@@ -787,8 +789,8 @@ def plan_main(st, tc, pack, ple_type=None, dense_bf16=False, recipe=None):
             add_ple(p, blk, src, tc)
         (add_attention if kind == "attn" else add_gdn)(p, blk, src, tc)
         add_moe(p, blk, src, tc)
-    add_hc(p, "output_hc", LM + "hyper_connection_mixer", inject=False)
-    p.matrix("output.weight", "lm_head.weight")
+    add_hc(p, "output_hc", LM + "hyper_connection_mixer", inject=False, cls="hc_output")
+    p.matrix("output.weight", "lm_head.weight", cls="embedding_head")
     ple = dict(ple_meta(p, LM + "layers.%d." % ple_i), layer=ple_i, rows=rows, dim=dim)
     return p, ple
 

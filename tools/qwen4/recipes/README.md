@@ -20,12 +20,12 @@ from the release in blocks 0–23 and copies the original Q5_K gate/up in subseq
 copies all down tensors, preserving their per-block formats and quantized bytes. The converter
 checks source tensor names, shapes, permitted formats and file extents before writing.
 
-Version 1 requires one format for each tensor class. `dense` includes the token embedding, head,
-attention, GDN and shared expert matrices. The other matrix classes are `hc`, `indexer`,
-`ple_proj`, `expert_gate_up` and `expert_down`. `ple_table` covers the n-gram lookup table.
-`aux` is F32 for norms, router, convolution and state parameters. An expert class may declare
-accepted `copy` formats. Add `format` and a zero-based `copy_from_block` to quantize the earlier
-blocks from BF16. Gate and up share a rule so their storage types agree.
+Version 1 requires one format for each tensor class. `dense` covers attention, GDN and shared
+experts. `embedding_head`, `hc` (block mixers), `hc_output`, `indexer`, `ple_proj`,
+`expert_gate_up` and `expert_down` cover the other matrix classes. `ple_table` covers the n-gram
+lookup table. `aux` is F32 for norms, router, convolution and state parameters. An expert class
+may declare accepted `copy` formats. Add `format` and a zero-based `copy_from_block` to quantize
+the earlier blocks from BF16. Gate and up share a rule so their storage types agree.
 
 Use `--plan-only` for preflight sizing. Recipes specify the entire target. Use the existing
 `--pack` and its overrides for individual experiments. When requested with `--mtp-out`, the

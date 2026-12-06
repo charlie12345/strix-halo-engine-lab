@@ -92,7 +92,7 @@ class FileMappedPleLookupBackend final
 public:
     FileMappedPleLookupBackend();   // out of line: the helper type is complete only in ple_lookup.cpp
     // Prompt staging already spreads independent token rows across workers.
-    explicit FileMappedPleLookupBackend(bool page_heads);
+    explicit FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios = 0);
     // The mapping owner must outlive the backend or finish/cancel of its lookup.
     // Destruction drains workers before returning to that owner.
     ~FileMappedPleLookupBackend() override;
@@ -106,6 +106,7 @@ public:
         residency_ = std::move(turn);
     }
     [[nodiscard]] auto residency() const { return residency_; }
+    [[nodiscard]] unsigned paged_inflight_ios() const noexcept { return inflight_ios_; }
     void bind_prompt_source(std::shared_ptr<const ple_reclaim::DirectPageCache::View> view,
         std::uintptr_t table, std::uint64_t offset) {
         if (pending_.active) throw std::logic_error("PLE prompt view requires an idle helper");
@@ -162,6 +163,7 @@ private:
     std::unique_ptr<PreissueWorker> preissue_;
     std::shared_ptr<PagedRead> paged_read_;
     bool page_heads_ = false;
+    unsigned inflight_ios_ = 0;
     bool preissue_route_ = false;
     std::shared_ptr<ple_reclaim::ResidencyManager::Turn> residency_;
     std::shared_ptr<const ple_reclaim::DirectPageCache::View> prompt_view_;

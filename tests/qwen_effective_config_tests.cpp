@@ -4334,7 +4334,24 @@ int main(int argc, char** arguments) {
         paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
         bool rejected = false;
         try { (void)resolve(paged, memory); } catch (const std::invalid_argument&) { rejected = true; }
-        expect(rejected, "explicit paged and reclaim routes are mutually exclusive");
+        expect(rejected, "the CLI rolling reclaimer and paged route are mutually exclusive");
+        paged.options.http_serve = true;
+        paged.environment.erase(ple_paged_switch);
+        auto resident = resolve_paged_ple(paged);
+        expect(resident.enabled && resident.resident_reclaim && resident.inflight_ios == 0U,
+            "explicit resident reclamation admits paging with the incumbent automatic reader limit");
+        paged.options.supplied_options.emplace("--ple-max-inflight-ios");
+        paged.options.ple_max_inflight_ios = 12U;
+        resident = resolve_paged_ple(paged);
+        expect(resident.inflight_ios == 12U, "resident paging uses the requested cap");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "auto";
+        resident = resolve_paged_ple(paged);
+        expect(!resident.enabled && !resident.resident_reclaim, "automatic resident reclaim keeps resident backing");
+        paged.environment["STRIX_PLE_RECLAIMABLE"] = "1";
+        paged.environment[ple_paged_switch] = "0";
+        rejected = false;
+        try { (void)resolve_paged_ple(paged); } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "required resident reclaim refuses explicit paging off");
     }
     {
         namespace p = strix::profile;

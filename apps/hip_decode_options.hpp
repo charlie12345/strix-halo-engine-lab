@@ -266,12 +266,15 @@ inline void apply_mtp_proposal_policy(HipMtpDraftHeadConfig& draft, const MtpCli
     draft.context_capacity = context;
     draft.full = false;
 }
-// The n-gram extension runs: explicitly required, or by default (auto) where it is admissible:
-// greedy, one request, the draft chain with prefix windows, a generation route. The bridge also leaves
-// it off in auto under the survival controller (the extension works with the D-022 controller only).
+inline bool mtp_history_sampling_admissible(const MtpCliOptions& m) noexcept {
+    return !m.sample_options || (m.sample_speculation && !m.ngram_wide_only &&
+        m.sampler_options.acceptance == SampledAcceptance::rejection);
+}
+// Automatic lookup remains greedy. Sampled lookup is an explicit choice on a prefix-window route.
 inline bool mtp_ngram_draft_admissible(const MtpCliOptions& m) noexcept {
-    return m.draft_chain && m.window_rows && m.window_prefix && !m.sample_options && !m.metadata_only &&
-        m.cohort.empty() && m.golden_dump.empty();
+    return m.draft_chain && m.window_rows && m.window_prefix &&
+        (!m.sample_options || (m.ngram_draft && mtp_history_sampling_admissible(m))) &&
+        !m.metadata_only && m.cohort.empty() && m.golden_dump.empty();
 }
 inline bool mtp_ngram_draft_requested(const MtpCliOptions& m) noexcept {
     return m.ngram_draft || (!m.ngram_off && mtp_ngram_draft_admissible(m));
@@ -472,6 +475,7 @@ struct Options {
     bool virtual_q8_gdn_output = false;
     std::uint64_t ple_max_rows_per_io = 4;
     std::uint64_t ple_max_inflight_ios = 4;
+    unsigned ple_paged_inflight_ios = 0; // zero keeps the paged reader pool's automatic limit
     std::string reference_path;
     double max_logit_abs_error = 1e-3;
     std::uint64_t generate_tokens = 0;
@@ -1953,12 +1957,14 @@ inline void validate_mtp_cli(const Options& o,bool resolved=false) {
         throw std::invalid_argument("MTP window QSA rows and prefix acceptance require an actual target window");
     if((!m.draft_vocab.empty() || m.draft_context_vocab || m.draft_exact || m.draft_q4) && !m.draft_chain)
         throw std::invalid_argument("MTP draft vocabulary options require --mtp-draft-chain");
-    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || m.sample_options || m.metadata_only || !m.cohort.empty()))
-        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy selection and one request");
+    if(m.ngram_draft && (!m.draft_chain || !m.window_rows || !m.window_prefix || !mtp_history_sampling_admissible(m) ||
+       m.metadata_only || !m.cohort.empty()))
+        throw std::invalid_argument("--mtp-ngram-draft requires --mtp-draft-chain, prefix target windows, greedy or rejection sampling, and one request");
     if((m.ngram_lookup_first || m.confidence_cut) &&
-       (!m.draft_chain || !m.window_prefix || m.metadata_only || m.sample_options || !m.golden_dump.empty() ||
+       (!m.draft_chain || !m.window_prefix || m.metadata_only || !mtp_history_sampling_admissible(m) ||
+        (m.confidence_cut && m.sample_options) || !m.golden_dump.empty() ||
         o.session_mtp_fixed || o.baseline || o.rotary.mode()!=RotaryMode::native))
-        throw std::invalid_argument("MTP lookup-first and confidence depth require native greedy MTP prefix windows");
+        throw std::invalid_argument("MTP lookup-first requires native MTP prefix windows; confidence depth also requires greedy selection");
     if(m.confidence_cut && m.spec_min_p>=0.0)
         throw std::invalid_argument("--mtp-confidence-cut and --mtp-spec-min-p are mutually exclusive");
     if(!m.copy_wide_rows.empty()) {

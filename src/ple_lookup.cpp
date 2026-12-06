@@ -615,8 +615,17 @@ struct FileMappedPleLookupBackend::PagedRead {
 };
 
 struct FileMappedPleLookupBackend::PagedRead::Pool {
-    Pool() {
-        const auto limit = std::clamp(std::thread::hardware_concurrency(), 1U, ple_paged_max_readers);
+    static Pool& shared(unsigned requested) {
+        const auto limit = requested ? requested :
+            std::clamp(std::thread::hardware_concurrency(), 1U, ple_paged_max_readers);
+        static std::mutex pool_mutex;
+        static std::array<std::unique_ptr<Pool>, ple_paged_max_readers + 1U> pools;
+        const std::lock_guard lock(pool_mutex);
+        if (!pools[limit]) pools[limit] = std::make_unique<Pool>(limit);
+        return *pools[limit];
+    }
+
+    explicit Pool(unsigned limit) {
         workers.reserve(limit);
         try {
             for (unsigned i = 0; i < limit; ++i) workers.emplace_back([this] { run(); });
@@ -769,8 +778,7 @@ FileMappedPleLookupBackend::start(
         const auto total = checked_mul_lookup(pending_.row_count, stored_row_bytes);
         if (total > std::numeric_limits<std::size_t>::max()) throw std::overflow_error("PLE paged gather exceeds host extent");
         auto batch = std::make_shared<PagedRead>(pending_);
-        static PagedRead::Pool pool;
-        pool.submit(batch);
+        PagedRead::Pool::shared(inflight_ios_).submit(batch);
         paged_read_ = std::move(batch);
     }
     pending_.active = true;
@@ -973,7 +981,10 @@ bool FileMappedPleLookupBackend::preissue_enabled() noexcept {
 }
 
 FileMappedPleLookupBackend::FileMappedPleLookupBackend() : FileMappedPleLookupBackend(ple_paged_enabled()) {}
-FileMappedPleLookupBackend::FileMappedPleLookupBackend(bool page_heads) : page_heads_(page_heads) {}
+FileMappedPleLookupBackend::FileMappedPleLookupBackend(bool page_heads, unsigned inflight_ios)
+    : page_heads_(page_heads), inflight_ios_(inflight_ios) {
+    if (inflight_ios > ple_paged_max_readers) throw std::invalid_argument("paged PLE reader cap exceeds maximum");
+}
 FileMappedPleLookupBackend::~FileMappedPleLookupBackend() {
     join_preissue();
     if (paged_read_) paged_read_->wait();

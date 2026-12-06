@@ -4,6 +4,7 @@
 // strix/recurrent_state_type.hpp). Experimental and opt-in; it is not part of any profile until its quality
 // gate passes. Unknown values are rejected (no silent fallback). The resolved value is recorded for
 // --print-effective-config through envcfg.
+#include "strix/engine_profile.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/recurrent_state_type.hpp"
 
@@ -42,6 +43,13 @@ struct RecurrentStatePolicy {
         return resolved;
     }();
     return policy;
+}
+
+inline void require_recurrent_state_tier(RecurrentStateType type, profile::Name tier, bool baseline) {
+    if (type != RecurrentStateType::f32 &&
+        (baseline || (tier != profile::Name::fast && tier != profile::Name::turbo)))
+        throw std::invalid_argument(std::string(kRecurrentStateEnv) + "=" + recurrent_state_type_name(type) +
+            " requires a FAST or TURBO profile");
 }
 
 // Admission of a route that has no typed form yet: a 16-bit state may only reach kernels that implement the

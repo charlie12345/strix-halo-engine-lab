@@ -270,6 +270,16 @@ void campaign_defaults_contract(){
     require(mtp_ngram_draft_admissible(n) && mtp_ngram_draft_requested(n),"auto runs with the chain and prefix windows");
     n.ngram_off=true;require(!mtp_ngram_draft_requested(n),"off disables it");
     n.ngram_off=false;n.sample_options=true;require(!mtp_ngram_draft_requested(n),"auto stays off when sampling");
+    n.sampler_options.acceptance=strix::SampledAcceptance::rejection;
+    require(!mtp_ngram_draft_admissible(n),"sampled lookup remains explicit");
+    n.ngram_draft=true;
+    require(mtp_ngram_draft_admissible(n),"explicit lookup works with rejection sampling");
+    n.sample_speculation=false;
+    require(!mtp_ngram_draft_admissible(n),"lookup needs speculative sampling");
+    n.sample_speculation=true;
+    n.sampler_options.acceptance=strix::SampledAcceptance::coupled;
+    require(!mtp_ngram_draft_admissible(n),"sampled coupled lookup is outside this admission");
+    n.ngram_draft=false;
     n.sample_options=false;n.cohort.push_back({});require(!mtp_ngram_draft_requested(n),"auto stays off with cohort requests");
     n.cohort.clear();n.golden_dump="g";require(!mtp_ngram_draft_requested(n),"auto stays off when dumping a golden");
     n.golden_dump.clear();

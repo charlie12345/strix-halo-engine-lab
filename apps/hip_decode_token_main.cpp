@@ -756,13 +756,13 @@ public:
         strix::ModelContract model, strix::CompiledSerialExecution compiled,
         strix::ModelManifest manifest, std::shared_ptr<const strix::WaveRouterManifestAdmission> admitted_manifest,
         strix::ExecutionTensorAccessPlan access, strix::SerialSessionStateLayout layout, strix::PlannedPleLookupPolicy ple_policy,
-        bool planned, std::uint64_t epoch, std::uint64_t request_id,
+        bool planned, bool paged, unsigned paged_inflight, std::uint64_t epoch, std::uint64_t request_id,
         bool telemetry, bool trace)
         : mapped_(std::move(mapped)), weights_(std::move(weights)), guard_(std::move(guard)),
           compiled_(std::move(compiled)), manifest_(std::move(manifest)), admitted_manifest_(std::move(admitted_manifest)),
           access_(std::move(access)),
           layout_(std::move(layout)), generations_(epoch), mapped_io_(*mapped_),
-          ple_policy_(ple_policy),
+          mapped_lookup_(paged,paged_inflight), ple_policy_(ple_policy),
           planned_lookup_(mapped_io_, {ple_policy.max_rows_per_io, ple_policy.max_inflight_ios, ple_policy.cpu_helper_threads}),
           hash_(strix::build_ple_hash_contract(model)),
           planned_(planned), epoch_(epoch), request_id_(request_id), telemetry_(telemetry) {
@@ -1161,6 +1161,8 @@ static strix::decode_cli::CacheFamilyIdentity resolved_cache_family(
         cache_family.build_family=std::string(__VERSION__)+":"+std::to_string(runtime)+":"+std::to_string(driver);
     cache_family.kv_precision=std::to_string(static_cast<unsigned>(options.attention_kv_storage));
     cache_family.recurrent_precision=std::to_string(static_cast<unsigned>(options.gdn_recurrent_storage));
+    if(model.recurrent_state!=strix::RecurrentStateType::f32)
+        cache_family.recurrent_precision += std::string(":") + strix::recurrent_state_contract(model.recurrent_state);
     const auto profiles=numerical_profile_pair(options);
     cache_family.prefill_profile=numerical_profile_name(profiles.prefill);
     cache_family.decode_profile=numerical_profile_name(profiles.decode);
@@ -1987,6 +1989,7 @@ static int run_decode_entry(
         : std::string{};
     std::string optimization_profile_receipt =
         "  \"profile\":" + options.product_profile.json() + ",\n" +
+        "  \"gdn_recurrent_state\": \"" + std::string(strix::recurrent_state_type_name(model.recurrent_state)) + "\",\n" +
         "  \"kv\":" + options.kv.json() + ",\n" +  // KV precision of every run (strix/session/kv_precision.hpp)
         strix::decode_cli::prefill_identity_fields(effective.prefill_option_mask) + ",\n" +
         "  \"optimization_profile_requested\": \"" + optimization_profile.requested + "\",\n" +
@@ -3286,7 +3289,7 @@ static int run_decode_entry(
             auto owner = std::make_shared<ServingSessionOwner>(mapped_owner, model_owner, original_work_device,
                 model, compiled, manifest, wave_router_admission, tensor_access, state_layout,
                 requested_ple_policy,
-                options.planned_ple_io, epoch, static_cast<std::uint64_t>(i) + 1U,
+                options.planned_ple_io, options.ple_paged, options.ple_paged_inflight_ios, epoch, static_cast<std::uint64_t>(i) + 1U,
                 options.host_dispatch_telemetry, options.execution_telemetry_trace);
             strix::SerialGreedyRequest serve_request{prefixes[i], model.vocab_size, options.context_tokens,
                 options.generate_tokens, generation_eos};
@@ -3453,10 +3456,10 @@ static int run_decode_entry(
         memory.state());
 
     strix::FileMappedPleLookupBackend
-        mapped_ple_lookup;
+        mapped_ple_lookup(options.ple_paged,options.ple_paged_inflight_ios);
     // Only the explicit MTP request needs an independently retained PLE parent.
     auto mtp_mapped_ple_owner = options.mtp.enabled
-        ? std::make_shared<strix::FileMappedPleLookupBackend>() : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
+        ? std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios) : std::shared_ptr<strix::FileMappedPleLookupBackend>{};
     auto ple_turn = ple_reclaimer && options.mtp.enabled ? ple_reclaimer->begin_turn() : nullptr;
     if (mtp_mapped_ple_owner) mtp_mapped_ple_owner->bind_residency(ple_turn);
     MappedModelIoSource
@@ -4614,7 +4617,7 @@ static int run_decode_entry(
             std::shared_ptr<strix::PleLookupBackend> request_ple = options.planned_ple_io
                 ? std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::PlannedPleLookupBackend>(
                     *retained_ple_source, planned_ple_policy, retained_ple_source))
-                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>());
+                : std::static_pointer_cast<strix::PleLookupBackend>(std::make_shared<strix::FileMappedPleLookupBackend>(options.ple_paged,options.ple_paged_inflight_ios));
             auto request_catalog = std::make_shared<strix::HipLauncherCatalog>(model, catalog_config);
             stack->parents = std::make_shared<strix::decode_cli::MtpDecodeTargetParents>(
                 request_experiment, request_catalog, std::move(request_ple), ple_hash_contract);

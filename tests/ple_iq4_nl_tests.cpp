@@ -261,7 +261,7 @@ int main() {
         expect(equal, "five-block rows use compressed stride, order and duplicate row IDs");
         expect(guarded.front() == std::byte{0x5a} && guarded.back() == std::byte{0x5a},
                "unaligned byte destination has intact guard bytes");
-        strix::FileMappedPleLookupBackend paged(true), overlapping(true);
+        strix::FileMappedPleLookupBackend paged(true,1U), overlapping(true,1U);
         std::vector<std::byte> paged_output(guarded.size(), std::byte{0x5a}), overlapping_output(paged_output);
         const auto paged_handle = paged.start(request);
         const auto other_handle = overlapping.start(request);

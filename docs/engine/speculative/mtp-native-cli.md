@@ -293,3 +293,18 @@ is never written. Dump or cache write failure
 restarts a fresh serial YaRN session with a notice. Calibration is draft-side
 self-generated evidence, not an independent target reference; it changes no target
 arithmetic or output tokens. Native commands retain their existing routes.
+
+### History proposals with sampling
+
+On native prefix-window MTP, set `STRIX_MTP_SAMPLED_ACCEPT=rejection` and
+select a lookup source with `--mtp-ngram-draft=on|ctx|copy|first`. HTTP
+requests can also select the configured source with `ngram_draft: true`.
+Strict tool frames use `tool_draft: true` over HTTP or
+`STRIX_BATCH_TOOL_DRAFT=1` for CLI and HTTP. The model's tokenizer must name
+both frame markers.
+
+The runtime selects a history proposal before drawing from the MTP head.
+Each deterministic candidate has proposal mass one. The verifier applies
+the same acceptance and residual draw as it uses for predictor proposals.
+If there is no history match the predictor drafts normally. Automatic
+sampling continues to use the incumbent source policy.

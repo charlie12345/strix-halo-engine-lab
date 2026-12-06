@@ -48,7 +48,7 @@ public:
     // first time), `drafts` the MTP chain and `confident` how many leading drafts are kept. Returns the
     // extension rows (possibly empty) and their learned acceptance in `acceptance`.
     std::vector<std::uint32_t> begin_cycle(std::uint32_t pending, std::span<const std::uint32_t> drafts,
-        std::size_t confident, std::size_t room, std::vector<double>& acceptance);
+        std::size_t confident, std::size_t room, std::vector<double>& acceptance, bool lookup_first = false);
     // Marks the extension of this cycle as used (`rows` of it were given to the verifier).
     void used(std::size_t rows);
     // Cycle end: the tokens the verifier emitted (accepted drafts and the target's next token).

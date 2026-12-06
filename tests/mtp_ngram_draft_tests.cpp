@@ -191,6 +191,19 @@ int main() {
         check(same, "single-key index lookup equals the per-length index");
         check(hits > compared / 4, "the equivalence sample exercises matches");
     }
+    {
+        MtpNgramDraftConfig c;
+        c.prior=0.8;
+        MtpNgramDraft d(c);
+        d.reset(V{1,2,3,7,8,1,2});
+        std::vector<double> acceptance;
+        check(d.begin_cycle(3U,{},0U,2U,acceptance).empty(),"greedy extension still needs a confident prefix");
+        const auto tokens=d.begin_cycle(3U,{},0U,2U,acceptance,true);
+        check(tokens==V{7,8} && acceptance.size()==2U,"sampled lookup can start from committed history alone");
+        d.used(tokens.size());
+        d.finish_cycle(V{7,8,4});
+        check(d.stats().accepted_rows==2U,"history-only proposal learns from the accepted prefix");
+    }
     std::printf("mtp n-gram draft tests: failures=%d\n", failures);
     return failures ? 1 : 0;
 }

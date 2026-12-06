@@ -195,6 +195,8 @@ public:
     [[nodiscard]] bool coupled() const noexcept {return options_.acceptance==SampledAcceptance::coupled;}
     [[nodiscard]] TokenDraft draft(std::span<const float> logits,std::span<const std::uint32_t> ids,
         std::uint64_t position);
+    // Deterministic proposal from committed history. The rejection verifier uses q(token) = 1.
+    [[nodiscard]] TokenDraft draft_point(std::uint32_t token,std::uint64_t position);
     [[nodiscard]] TokenDecision decide(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft);
     // Evaluate a row before the caller decides which part of the window it will commit.
     [[nodiscard]] TokenDecision decide_uncounted(std::span<const float> logits,std::uint64_t position,const TokenDraft* draft) const;

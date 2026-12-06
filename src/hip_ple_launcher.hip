@@ -7,6 +7,7 @@
 #include <iostream>
 #include "strix/hip_qwen_dpp_reduce.hpp"
 #include "core/ordered_reduce.hpp"
+#include "core/ple_value_norm.hpp"
 #include "strix/hip_launch_context.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
 #include "strix/known_prefill_limits.hpp"
@@ -248,6 +249,8 @@ void register_history(const PleHashResult& hash) noexcept {
 }  // namespace ple_window_warm
 
 namespace {
+
+namespace value_norm_math = core::ple_value_norm;
 
 constexpr std::uint32_t kThreads = 256;
 constexpr std::uint64_t kLauncherTag =
@@ -750,7 +753,61 @@ ple_projection::Rows wave8_rows_admit(std::uint32_t key, std::uint32_t value, co
     return ple_projection::rows(key, value, width, aligned, stride / 2U <= UINT32_MAX);
 }
 
-template <typename StreamT = std::uint16_t>
+__device__ __forceinline__ void grouped_norm_lane(
+    const float* input, const void* norm_weight, SmallWeightKind norm_kind,
+    float* output, std::uint32_t hidden_size, float epsilon, std::uint32_t lane,
+    std::uint64_t base, float* reduction, float& inverse_rms) {
+    float square = 0.0F;
+    for (std::uint32_t feature = lane;
+         feature < hidden_size;
+         feature += kThreads) {
+        const float value =
+            input[base + feature];
+        square = value_norm_math::square_add(square, value);
+    }
+    reduction[lane] = square;
+    __syncthreads();
+
+    for (std::uint32_t stride =
+             kThreads / 2U;
+         stride > 0;
+         stride >>= 1U) {
+        if (lane < stride) {
+            reduction[lane] +=
+                reduction[
+                    lane + stride];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) {
+        inverse_rms =
+            rsqrtf(
+                reduction[0] /
+                    static_cast<float>(
+                        hidden_size) +
+                epsilon);
+    }
+    __syncthreads();
+
+    for (std::uint32_t feature = lane;
+         feature < hidden_size;
+         feature += kThreads) {
+        const auto index =
+            base + feature;
+        output[index] = value_norm_math::scale(
+            input[index], inverse_rms, load_small(norm_weight, norm_kind, index));
+    }
+}
+
+struct PleValueNorm {
+    const float* value;
+    float* gated;
+    const void* norm;
+    SmallWeightKind norm_kind;
+    float* normalized;
+};
+
+template <typename StreamT = std::uint16_t, bool FuseValueNorm = false>
 __global__ void normalize_key_and_gate_kernel(
     float* key,
     const StreamT* query,
@@ -761,7 +818,7 @@ __global__ void normalize_key_and_gate_kernel(
     float* gates,
     std::uint32_t hidden_size,
     std::uint32_t hc_count,
-    float epsilon) {
+    float epsilon, PleValueNorm value_norm) {
     const auto stream =
         static_cast<std::uint32_t>(
             blockIdx.x);
@@ -898,6 +955,18 @@ __global__ void normalize_key_and_gate_kernel(
             (1.0F +
              expf(-signed_root));
     }
+
+    if constexpr (FuseValueNorm) {
+        __syncthreads();
+        const float gate = gates[stream];
+        for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
+            value_norm.gated[base + feature] = value_norm_math::gated_product(value_norm.value[feature], gate);
+        }
+        // Each lane reads its own gated values, with the original FP32 rounding
+        // before the norm's sum of squares. Reuse the gate's LDS reduction.
+        grouped_norm_lane(value_norm.gated, value_norm.norm, value_norm.norm_kind,
+            value_norm.normalized, hidden_size, epsilon, lane, base, key_reduce, inverse_key);
+    }
 }
 
 __global__ void gated_value_kernel(
@@ -951,57 +1020,8 @@ __global__ void grouped_norm_kernel(
 
     __shared__ float reduction[kThreads];
     __shared__ float inverse_rms;
-
-    const auto base =
-        static_cast<std::uint64_t>(
-            stream) *
-        hidden_size;
-    float square = 0.0F;
-    for (std::uint32_t feature = lane;
-         feature < hidden_size;
-         feature += kThreads) {
-        const float value =
-            input[base + feature];
-        square +=
-            value * value;
-    }
-    reduction[lane] = square;
-    __syncthreads();
-
-    for (std::uint32_t stride =
-             kThreads / 2U;
-         stride > 0;
-         stride >>= 1U) {
-        if (lane < stride) {
-            reduction[lane] +=
-                reduction[
-                    lane + stride];
-        }
-        __syncthreads();
-    }
-    if (lane == 0) {
-        inverse_rms =
-            rsqrtf(
-                reduction[0] /
-                    static_cast<float>(
-                        hidden_size) +
-                epsilon);
-    }
-    __syncthreads();
-
-    for (std::uint32_t feature = lane;
-         feature < hidden_size;
-         feature += kThreads) {
-        const auto index =
-            base + feature;
-        output[index] =
-            input[index] *
-            inverse_rms *
-            load_small(
-                 norm_weight,
-                 norm_kind,
-                 index);
-    }
+    grouped_norm_lane(input, norm_weight, norm_kind, output, hidden_size, epsilon,
+        lane, static_cast<std::uint64_t>(stream) * hidden_size, reduction, inverse_rms);
 }
 
 template <typename StreamT = std::uint16_t>
@@ -1086,11 +1106,6 @@ __global__ void conv_residual_kernel(
 // the bf16 of the previous rows' normalized values, so a row's taps read either the old state
 // (lag beyond the block's start) or the bf16 of an earlier row's normalized value; the state
 // after the block is written by a separate kernel once every row has read the old state.
-__device__ __forceinline__ float ple_rows_exact_mul(float a, float b) {
-    float result;  // a plain product, never contracted into the sum that consumes it
-    asm("v_mul_f32 %0, %1, %2" : "=v"(result) : "v"(a), "v"(b));
-    return result;
-}
 // Gate (normalize_key_and_gate_kernel) and grouped norm of the gated value (gated_value_kernel,
 // grouped_norm_kernel) of one row's stream; the normalized values overwrite the row's key, which
 // the per-row path does not read after the gate.
@@ -1159,7 +1174,7 @@ __global__ void ple_rows_gate_norm_kernel(
     const float g = gate;
     float square = 0.0F;
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
-        const float gated = ple_rows_exact_mul(value[feature], g);
+        const float gated = value_norm_math::gated_product(value[feature], g);
         square += gated * gated;
     }
     square = tree::tree_to_lane0<kThreads>(key_reduce, square, lane);
@@ -1167,7 +1182,7 @@ __global__ void ple_rows_gate_norm_kernel(
     __syncthreads();
     for (std::uint32_t feature = lane; feature < hidden_size; feature += kThreads) {
         const auto index = base + feature;
-        const float gated = ple_rows_exact_mul(value[feature], g);
+        const float gated = value_norm_math::gated_product(value[feature], g);
         key[index] = gated * inverse_rms * load_small(conv_norm, conv_norm_kind, index);
     }
 }
@@ -1201,7 +1216,7 @@ __global__ void ple_rows_conv_residual_kernel(
             load_small(conv_weight, conv_kind, static_cast<std::uint64_t>(channel) * kernel_size + tap);
     }
     const auto stream = channel / hidden_size, feature = channel % hidden_size;
-    const float gated = ple_rows_exact_mul(value[static_cast<std::uint64_t>(row) * value_stride + feature],
+    const float gated = value_norm_math::gated_product(value[static_cast<std::uint64_t>(row) * value_stride + feature],
         gates[static_cast<std::uint64_t>(row) * hc_count + stream]);
     const float silu = conv / (1.0F + expf(-conv));
     output[static_cast<std::uint64_t>(row) * output_stride + channel] =
@@ -1236,7 +1251,39 @@ struct PleTailRows {
     std::uint32_t rows, hidden_size, hc_count, kernel_size, ngram_size;
     float epsilon;
 };
+void enqueue_ple_tail_one(const PleTailRows& t, float* gated, float* normalized,
+    bool fuse_value_norm, std::uint32_t* graph_status, hipStream_t stream) {
+    const auto channels = t.hidden_size * t.hc_count;
+    const auto blocks = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(channels) + kThreads - 1U) / kThreads);
+    const auto history = (t.kernel_size - 1U) * t.ngram_size;
+    if (fuse_value_norm) {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t, true>),
+            dim3(t.hc_count), dim3(kThreads), 0, stream, t.keys, t.input, t.norm_key, t.norm_key_kind,
+            t.norm_query, t.norm_query_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon,
+            (PleValueNorm{t.values, gated, t.norm_conv, t.norm_conv_kind, normalized}));
+        check_hip(hipGetLastError(), "HIP PLE gate and value norm launch");
+    } else {
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t, false>),
+            dim3(t.hc_count), dim3(kThreads), 0, stream, t.keys, t.input, t.norm_key, t.norm_key_kind,
+            t.norm_query, t.norm_query_kind, t.gates, t.hidden_size, t.hc_count, t.epsilon, PleValueNorm{});
+        check_hip(hipGetLastError(), "HIP PLE key/query gate launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_value_kernel, dim3(blocks), dim3(kThreads), 0, stream,
+            t.values, t.gates, gated, t.hidden_size, t.hc_count);
+        check_hip(hipGetLastError(), "HIP PLE gated value launch");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, grouped_norm_kernel, dim3(t.hc_count), dim3(kThreads), 0, stream,
+            gated, t.norm_conv, t.norm_conv_kind, normalized, t.hidden_size, t.hc_count, t.epsilon);
+        check_hip(hipGetLastError(), "HIP PLE conv norm launch");
+    }
+    STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_residual_kernel<std::uint16_t>), dim3(blocks), dim3(kThreads), 0, stream,
+        t.input, gated, normalized, t.conv_state, t.conv, t.conv_kind, t.output, channels, history,
+        t.kernel_size, t.ngram_size, graph_status);
+    check_hip(hipGetLastError(), "HIP PLE convolution launch");
+}
+
 void enqueue_ple_tail_rows(const PleTailRows& t, std::uint32_t* graph_status, hipStream_t stream) {
+    // An empty row span has no output and must leave the convolution history alone.
+    if (t.rows == 0U) return;
     const auto channels = t.hidden_size * t.hc_count;
     const auto history = (t.kernel_size - 1U) * t.ngram_size;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, ple_rows_gate_norm_kernel, dim3(t.hc_count, t.rows), dim3(kThreads), 0, stream,
@@ -1782,7 +1829,7 @@ void preflight_ple(const ExecutionDispatchContext& context, void* user_data) {
 
 // key/value: the row's key and value projections when a window computed them already for all its rows.
 void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gathered, float* key_rows = nullptr,
-    float* value_rows = nullptr) {
+    float* value_rows = nullptr, bool fuse_value_norm = false) {
     const auto& config = *prepared.config;
     const auto& input = prepared.input;
     const auto& output = prepared.output;
@@ -1840,6 +1887,27 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
     }
 
     const bool fp32_streams = ple_fp32_streams(config);
+    if (!fp32_streams) {
+        const auto hidden_size = static_cast<std::uint32_t>(config.model.hidden_size);
+        const auto channels = static_cast<std::uint32_t>(expanded);
+        const PleTailRows tail{key, channels, value, hidden_size,
+            reinterpret_cast<const std::uint16_t*>(input.address), channels,
+            reinterpret_cast<std::uint16_t*>(output.address), channels,
+            reinterpret_cast<std::uint16_t*>(conv_state.address),
+            reinterpret_cast<const void*>(tensors.norm_key.runtime->address),
+            reinterpret_cast<const void*>(tensors.norm_query.runtime->address),
+            reinterpret_cast<const void*>(tensors.norm_conv.runtime->address),
+            reinterpret_cast<const void*>(tensors.conv.runtime->address),
+            small_weight_kind(tensors.norm_key.manifest->ggml_type),
+            small_weight_kind(tensors.norm_query.manifest->ggml_type),
+            small_weight_kind(tensors.norm_conv.manifest->ggml_type),
+            small_weight_kind(tensors.conv.manifest->ggml_type),
+            gates, 1U, hidden_size, static_cast<std::uint32_t>(config.model.hc_count),
+            static_cast<std::uint32_t>(config.model.ple_conv_kernel_size),
+            static_cast<std::uint32_t>(config.model.ngram_size), config.model.rms_norm_epsilon};
+        enqueue_ple_tail_one(tail, gated, normalized, fuse_value_norm, hip_graph_status(), hip_execution_stream());
+        return;
+    }
     const auto normalize_gate = [&](auto* query) {
         using Stream = std::remove_const_t<std::remove_pointer_t<decltype(query)>>;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout,
@@ -1870,7 +1938,7 @@ void enqueue_ple_device(const PreparedPleLaunch& prepared, std::uint16_t* gather
             config.model.hidden_size),
         static_cast<std::uint32_t>(
             config.model.hc_count),
-        config.model.rms_norm_epsilon);
+        config.model.rms_norm_epsilon, PleValueNorm{});
     };
     if (fp32_streams)
         normalize_gate(reinterpret_cast<const float*>(input.address));
@@ -2166,7 +2234,8 @@ void launch_ple(const ExecutionDispatchContext& context, void* user_data) {
     }
     }
 
-    enqueue_ple_device(prepared, gathered);
+    static const bool fuse_value_norm = strix::envcfg::flag("STRIX_DECODE_PLE_FUSED", false);
+    enqueue_ple_device(prepared, gathered, nullptr, nullptr, fuse_value_norm);
 
     if (graph && graph->graph_capture) {
         STRIX_HIP_LAUNCH_GGL(Rdna3Layout, graph_ple_history_kernel, dim3(1), dim3(1), 0, graph->stream,
@@ -2265,29 +2334,27 @@ void testing::enqueue_ple_q8_projection(bool wave8,const std::uint16_t* input,co
 void testing::enqueue_ple_tail(bool rows_form,float* keys,const float* values,const std::uint16_t* input,std::uint32_t input_stride,
     std::uint16_t* output,std::uint32_t output_stride,std::uint16_t* conv_state,const void* norm_key,const void* norm_query,
     const void* norm_conv,const void* conv,bool bf16_weights,std::uint32_t rows,std::uint32_t hidden_size,std::uint32_t hc_count,
-    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream) {
+    std::uint32_t kernel_size,std::uint32_t ngram_size,float epsilon,float* scratch,void* stream,bool fuse_value_norm) {
     const auto s=static_cast<hipStream_t>(stream);
     const auto kind=bf16_weights?SmallWeightKind::bf16:SmallWeightKind::f32;
-    const auto expanded=hidden_size*hc_count,history=(kernel_size-1U)*ngram_size,blocks=(expanded+kThreads-1U)/kThreads;
+    const auto expanded = hidden_size * hc_count;
     if(rows_form){
         const PleTailRows t{keys,expanded,values,hidden_size,input,input_stride,output,output_stride,conv_state,norm_key,norm_query,
             norm_conv,conv,kind,kind,kind,kind,scratch,rows,hidden_size,hc_count,kernel_size,ngram_size,epsilon};
         enqueue_ple_tail_rows(t,nullptr,s);
         return;
     }
-    // The launch sequence of enqueue_ple_device after its projections, one row at a time.
-    float* gates=scratch;float* gated=scratch+hc_count;float* normalized=gated+expanded;
-    for(std::uint32_t r=0;r<rows;++r){
-        float* key=keys+static_cast<std::uint64_t>(r)*expanded;const float* value=values+static_cast<std::uint64_t>(r)*hidden_size;
-        const auto* in=input+static_cast<std::uint64_t>(r)*input_stride;auto* out=output+static_cast<std::uint64_t>(r)*output_stride;
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(normalize_key_and_gate_kernel<std::uint16_t>),dim3(hc_count),dim3(kThreads),0,s,key,in,norm_key,kind,norm_query,kind,gates,
-            hidden_size,hc_count,epsilon);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, gated_value_kernel,dim3(blocks),dim3(kThreads),0,s,value,gates,gated,hidden_size,hc_count);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, grouped_norm_kernel,dim3(hc_count),dim3(kThreads),0,s,gated,norm_conv,kind,normalized,hidden_size,hc_count,epsilon);
-        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(conv_residual_kernel<std::uint16_t>),dim3(blocks),dim3(kThreads),0,s,in,gated,normalized,conv_state,conv,kind,out,expanded,
-            history,kernel_size,ngram_size,nullptr);
+    float* gated = scratch + hc_count;
+    float* normalized = gated + expanded;
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        const PleTailRows t{keys + static_cast<std::uint64_t>(r) * expanded, expanded,
+            values + static_cast<std::uint64_t>(r) * hidden_size, hidden_size,
+            input + static_cast<std::uint64_t>(r) * input_stride, input_stride,
+            output + static_cast<std::uint64_t>(r) * output_stride, output_stride,
+            conv_state, norm_key, norm_query, norm_conv, conv, kind, kind, kind, kind,
+            scratch, 1U, hidden_size, hc_count, kernel_size, ngram_size, epsilon};
+        enqueue_ple_tail_one(t, gated, normalized, fuse_value_norm, nullptr, s);
     }
-    check_hip(hipGetLastError(),"PLE tail test launch");
 }
 
 struct HipPleLauncherBundle::OwnedUploads {

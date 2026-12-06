@@ -4204,6 +4204,16 @@ if(BUILD_TESTING)
     # Keep the full 200K-row I/O fixture clear of other page-cache and I/O load.
     set_tests_properties(strix-ple-rolling-tests PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
 
+    add_executable(strix-ple-decode-value-norm-tests tests/ple_decode_value_norm_tests.cpp)
+    target_compile_features(strix-ple-decode-value-norm-tests PRIVATE cxx_std_20)
+    if(MSVC)
+        target_compile_options(strix-ple-decode-value-norm-tests PRIVATE /fp:precise)
+    else()
+        target_compile_options(strix-ple-decode-value-norm-tests PRIVATE -ffp-contract=off)
+    endif()
+    strix_target_warnings(strix-ple-decode-value-norm-tests)
+    add_test(NAME strix-ple-decode-value-norm-tests COMMAND strix-ple-decode-value-norm-tests)
+
     add_executable(strix-ple-discard-safety-tests tests/ple_discard_safety_tests.cpp)
     target_include_directories(strix-ple-discard-safety-tests PRIVATE include)
     target_compile_features(strix-ple-discard-safety-tests PRIVATE cxx_std_20)

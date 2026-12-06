@@ -344,10 +344,11 @@ public:
                     static_cast<unsigned>(first.down.columns), static_cast<unsigned>(first.down.rows), stream),
                     "prepack sparse down");
             };
-            using enum weight::microscaled::MatrixFormat;
-            if (sp3) pack.template operator()<true, sp3>();
-            else if (wide) pack.template operator()<true, nvfp4>();
-            else pack.template operator()<false, nvfp4>();
+            // Qualified enumerators: a using-enum here would hide the local flag sp3 behind MatrixFormat::sp3.
+            using Mf = weight::microscaled::MatrixFormat;
+            if (sp3) pack.template operator()<true, Mf::sp3>();
+            else if (wide) pack.template operator()<true, Mf::nvfp4>();
+            else pack.template operator()<false, Mf::nvfp4>();
             resident_bytes += bytes;
         }
         device_bytes_ = resident_bytes;

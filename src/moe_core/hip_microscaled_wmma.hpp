@@ -583,7 +583,7 @@ __device__ __forceinline__ void project_m128(const Tile& tile, unsigned batch, u
 }
 
 template <class Binding>
-using KernelWeights = decltype(std::declval<typename Binding::Tile>().weights);
+using KernelWeights = decltype(Binding::Tile::weights);  // unevaluated: no host std::declval in device code
 
 template <bool Pretiled, class Args, class Weights = void>
 __device__ __forceinline__ const std::uint8_t* pretile_image(const Args& descriptors, unsigned batch) {

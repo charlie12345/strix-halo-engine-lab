@@ -469,6 +469,23 @@ void row_split_scratch_rows() {
 // paged / contiguous, BF16 / NVFP4 (with and without its decode-step candidate), split ON / OFF, packed queries
 // ON / OFF, the host-tail and INT8 fallbacks, every tier. Paged K/V never plans request tiles: without the split it
 // reserves nothing (TURBO + split 0 + packed queries used to reserve the contiguous request-tile plan).
+void decode_attention_cli_request() {
+    using strix::attn_core::kDecodeLaneRows8Env;
+    using strix::attn_core::kDecodeStepSplitEnv;
+    using strix::profile::Name;
+    using strix::serve::resident_cuda_decode_attention_requested;
+    const auto no = [](const char*) { return static_cast<const char*>(nullptr); };
+    const auto off = [](const char*) { return "0"; };
+    const auto split = [](const char* key) { return std::string_view(key) == kDecodeStepSplitEnv ? "1" : nullptr; };
+    const auto rows = [](const char* key) { return std::string_view(key) == kDecodeLaneRows8Env ? "1" : nullptr; };
+    assert(!resident_cuda_decode_attention_requested(Name::fast, no));
+    assert(!resident_cuda_decode_attention_requested(Name::turbo, off));
+    assert(!resident_cuda_decode_attention_requested(Name::exact, split));
+    assert(!resident_cuda_decode_attention_requested(Name::exact, rows));
+    assert(resident_cuda_decode_attention_requested(Name::fast, split));
+    assert(resident_cuda_decode_attention_requested(Name::turbo, rows));
+}
+
 void decode_attention_workspace_plan() {
     using strix::cuda_core::PreparedDecodeLanes;
     using strix::kv::Form;
@@ -552,6 +569,7 @@ void decode_attention_workspace_plan() {
 
 int main() {
     step_split_startup_default();
+    decode_attention_cli_request();
     decode_attention_workspace_plan();
     query_panels();
     sliding_split_rows();

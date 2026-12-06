@@ -2658,6 +2658,7 @@ cudaError_t launch_canonical_row_split(const AttentionDims& d, const PreparedBf1
     unsigned split_bound, bool pack, cudaStream_t stream) {
     const unsigned slice = lanes_detail::row_split_slice_rows(d, workspace, split_bound);
     if (slice == 0U) return cudaErrorInvalidValue;
+    pack = pack && packed_decode_lanes();
     constexpr auto bytes = planned_decode_smem<attn::DecodeRowSplit::key_block, 2U>();
     if (row_split_compact_grid(pack)) {
         if (split_bound > attn::RowSplitWork::max_shards) return cudaErrorInvalidValue;  // 8-bit shard field
@@ -2710,10 +2711,9 @@ cudaError_t lanes_detail::launch_prepared_bf16_row_split(const AttentionDims& d,
     const PreparedBf16LaneImages& images, RowSplitLanes lanes, std::span<float> workspace,
     unsigned split_bound, bool pack, cudaStream_t stream) {
     const unsigned count = lanes.indirect() ? lanes.step.lanes.lanes : lanes.eager.count;
-    pack = pack && packed_decode_lanes();
     const auto status = launch_canonical_row_split(d, shape, images, lanes, count, workspace, split_bound, pack, stream);
     if (status != cudaSuccess || !decode_plan_receipt_enabled()) return status;
-    receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack);
+    receipt_row_split_decode<<<1, 1, 0, stream>>>(lanes, count, shape.window, split_bound, pack && packed_decode_lanes());
     return cudaGetLastError();
 }
 

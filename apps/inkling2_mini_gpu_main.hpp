@@ -181,9 +181,9 @@ public:
                      const std::filesystem::path& affine_dir = {}, bool fp8_attention = false,
                      bool block_scaled_moe_decode = false, bool served_block_verify = false,
                      bool expert_width_route = false, std::string_view cost_device = {},
-                     CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& draft_env = {},
+                     CliGroupedMoeRequest grouped_moe = {}, const profile::Lookup& tier_env = {},
                      bool route_ksplit = false, std::string_view hip_decode_wmma_unset = "0",
-                     spec::AdaptiveDraftPolicy adaptive_draft = {})
+                     spec::AdaptiveDraftPolicy adaptive_draft = {}, [[maybe_unused]] bool decode_step_attention = false)
         : decoder_(load.checkpoint, load.positions, load.prefill_chunk, load.packed_decode, step_graphs, storage,
                    load.verify_rows, dspark != nullptr || dflash != nullptr || load.scl, 1U, load.prefill_tail, narrow_experts, controller_one_plane, false, lowbit, 0U,
                    load.verify_rows > kMiniMaxVerifyRows &&
@@ -206,6 +206,15 @@ public:
         decoder_.step_program_backend().bind_hip_attention_profile(tier, {}, hip_decode_wmma_unset);
 #else
         static_cast<void>(hip_decode_wmma_unset);
+        if (decode_step_attention || serve::resident_cuda_decode_attention_requested(tier, tier_env)) {
+            const bool supports_split = serve::resident_cuda_row_split_kv(kv_form, kv_paged, kv_host_tail_rows != 0U,
+                                                                         decode_step_attention);
+            const auto attention = serve::resolve_resident_cuda_decode_attention(tier, supports_split, tier_env,
+                                                                                decode_step_attention, &std::cerr);
+            decoder_.step_program_backend().bind_cuda_decode_attention(attention, supports_split, kv_paged,
+                                                                      decoder_.max_mixed_rows(), load.positions);
+            std::cerr << "strix-cuda-decode-attention/v1 scan=" << attention.identity() << '\n';
+        }
 #endif
         const auto levers = configure_mini_decoder(decoder_, moe_w4a4, combine_image, prepared_round_fold,
                                                    attn_projected_bias, screened_head, verify_rows, route_prune,
@@ -227,7 +236,7 @@ public:
         // The block-diffusion drafter (--dflash DIR): the shared device forward over the same tap plane.
         if (dflash) {
             dflash_ = std::make_unique<MiniResidentDFlash>(MiniDFlashTarget{decoder_}, dflash, tier,
-                strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, draft_env);
+                strix::spec::dflash::BlockSplitQualification{}, 1U, 0U, 0U, tier_env);
             std::cerr << "inkling2 drafter dflash block " << dflash_->config().block << " layers "
                       << dflash_->config().layers << " window " << dflash_->config().window << " selector top-k "
                       << dflash_->config().selector_top_k << '\n';
@@ -993,6 +1002,7 @@ int main(int argc, char** argv) {
         const auto tensor_formats = mini_tensor_weights(options.tier, cli::kMiniHipSchedule);
         // The fixed CUDA FAST grouped image (STRIX_CUDA_FAST_GROUPED_MOE=1): strix-serve's route, every row resident.
         const bool needs_resident = options.decode_step.enabled || block_scaled_moe_decode || (options.gate_manifest && options.dflash) ||
+            (!options.gate_manifest && serve::resident_cuda_decode_attention_requested(options.tier.profile, options.weights.tier.env)) ||
             cli::mini_cli_binds_fixed_grouped_moe(options.tier, options.cuda_fixed_grouped_bound) ||
             tensor_formats.target() || (options.gate_manifest && tensor_formats.wide_bf16_head) ||
             ((options.tier.profile == strix::profile::Name::fast || options.tier.profile == strix::profile::Name::turbo) &&
@@ -1146,7 +1156,7 @@ int main(int argc, char** argv) {
                             loaded->scope.cost_device,
                             cli::cli_grouped_moe_request(options.tier, hip_moe_fp16, loaded->scope.device_class,
                                 options.cuda_fixed_grouped_bound), options.weights.tier.env, route_ksplit,
-                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft);
+                            mini_hip_decode_wmma_unset(options.tier), adaptive_draft, options.decode_step.attention);
                         const auto slots = capacity_probe && mode.paged ? candidate->resident_paged_kv_slots() : 1U;
                         return serve::ChunkAdmission<std::unique_ptr<cli::DeviceCliDecoder>>{std::move(candidate), slots};
                     });

@@ -39,6 +39,14 @@ inline cuda_core::PreparedDecodeLanes cuda_decode_lane_layout(profile::Name tier
     return entry && entry->value == "1" ? Layout::packed_queries : Layout::four_rows;
 }
 
+// Standalone generation keeps its incumbent route until a resolved launch member
+// asks for the shared CUDA attention plan. A preset can supply that member too.
+[[nodiscard]] inline bool resident_cuda_decode_attention_requested(profile::Name tier, const profile::Lookup& env) {
+    if (tier != profile::Name::fast && tier != profile::Name::turbo) return false;
+    return envcfg::parse_flag(profile::environment(env, attn_core::kDecodeStepSplitEnv), false, EnvFlagMatch::exact) ||
+           envcfg::parse_flag(profile::environment(env, attn_core::kDecodeLaneRows8Env), false, EnvFlagMatch::exact);
+}
+
 inline constexpr std::string_view kResidentRowSplitIdentity = "contiguous-row-block64-split-bf16@2";
 inline constexpr std::string_view kStepAttentionSplit = "attention.contiguous-step-split";
 inline constexpr std::array<profile::Lever, 1> kStepAttentionSplitLevers{{

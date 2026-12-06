@@ -1154,7 +1154,7 @@ Removal candidates, not proven dead.
 | `STRIX_IU4_ROW_REDUCTION` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_ROW_REUSE` | flag | on | unclassified | **UNDOCUMENTED** |
 | `STRIX_IU4_SCALAR_X` | flag | on | unclassified | **UNDOCUMENTED** |
-| `STRIX_IU4_TAP_DIR` | text | site | unclassified | **UNDOCUMENTED** |
+| `STRIX_IU4_TAP_DIR` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_LM_HEAD_COHORT_LEAN` | flag | off | unclassified | `docs/engine/optimization-table.md` |
 | `STRIX_LM_HEAD_FUSED_GREEDY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_LM_HEAD_ROWS_GREEDY` | flag | on | unclassified | `docs/getting-started/engine-reference.md` |
@@ -1382,6 +1382,8 @@ Removal candidates, not proven dead.
 | `STRIX_MOE_TAIL` | flag | site | unclassified | `docs/models/inkling2-mini/README.md` |
 | `STRIX_MOE_W4A4_ACT` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MOE_W4A4_ARM` | choice | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_CHUNK` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
+| `STRIX_MOE_W4A4_SMOOTH` | text | site | unclassified | `docs/engine/prefill/teacher-forced-tiled-prefill.md` |
 | `STRIX_MSA_TEST_CASES` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MSA_TEST_DECODE_ONLY` | text | site | unclassified | **UNDOCUMENTED** |
 | `STRIX_MSA_TEST_FLASH` | text | site | unclassified | `docs/adding-an-engine.md` |

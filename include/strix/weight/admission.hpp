@@ -46,6 +46,8 @@ struct SafetensorsIndexLimits {
   bool allow_legacy_float_dtype_names = false; // older checkpoints used long-form names
 };
 Status index_safetensors(std::shared_ptr<const Source>, TensorIndex&, const SafetensorsIndexLimits&);
+Status load_safetensors(std::shared_ptr<const Source>, TensorIndex&, const SafetensorsIndexLimits& = {});
+Status load_safetensors(const std::filesystem::path&, TensorIndex&, const SafetensorsIndexLimits& = {});
 struct SafetensorsManifestEntry {
   std::string_view name, shard;
   std::uint64_t bytes;

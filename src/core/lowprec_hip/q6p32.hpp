@@ -529,7 +529,9 @@ template <class Activation>
     std::span<float> partials, hipStream_t stream, bool narrow = false, bool tiled = false) {
     const auto plan = row_weight_plan(rows, projection.outputs, projection.width, splits);
     if (!plan || !projection.bytes || !projection.output || projection.pitch < projection.outputs || !activations ||
-        !policy::rows_admitted(rows) || projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
+        // A tiled launch without split K covers any height with row blocks (same bits per row at every height).
+        !(policy::rows_admitted(rows) || (tiled && splits == 1U && rows <= kTensorW6TiledMaxRows)) ||
+        projection.width % splits != 0U || projection.width / splits % 32U != 0U ||
         (tensor_weight_row_scaled(format) && !projection.row_scales) ||
         partials.size_bytes() < plan.scratch_bytes ||
         (tiled && (format != TensorWeight::w6_group32 || reinterpret_cast<std::uintptr_t>(projection.bytes) % 8U != 0U)))

@@ -2285,7 +2285,9 @@ static int run_decode_entry(
     catalog_config.numerical_profile = options.numerical_profile;
     // The capability prompt route's WMMA MoE rides the unsplit decode profile: its component reaches the window here.
     if (options.prompt_moe_wmma) catalog_config.fast_prefill_components |= strix::kFastPrefillMoeKQuant;
-    catalog_config.splitk_hyper_projection = hc_splitk_f32;
+    // The HC split-K numerical profiles, or the FAST capability lever (eager only: the split-K launcher is not graph safe).
+    const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
+    catalog_config.splitk_hyper_projection = hc_splitk_projection;
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     catalog_config.arithmetic_stats = hyper_arithmetic_stats;
@@ -2293,7 +2295,7 @@ static int run_decode_entry(
     catalog_config.prefetch_q8_hyper_output = options.prefetch_q8_hyper_output;
     catalog_config.lane_chain_hyper_output=options.lane_chain_hyper_output;
     catalog_config.hc_q8_injection = options.hc_q8_injection;
-    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection;
+    catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
     catalog_config.moe_wave_pair = options.moe_wave_pair;

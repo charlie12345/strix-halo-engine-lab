@@ -1196,6 +1196,11 @@ void cap_draft_by_live(std::vector<std::uint32_t>& by_live, std::uint32_t max_li
 // The regime on a cohort configuration: the per-live draft table and the lone-lane speculator stop above
 // the configured cap. STRIX_SERVE_LANE_SPEC_MAX_LIVE can override it at startup.
 void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live = kLaneSpecRegimeMaxLive);
+// Binds the acceptance estimator (LaneSpeculation::adaptive_draft) to the per-live table this configuration's verify
+// path admits: the batched round's max_draft_by_live (capped by max_draft) when lane speculation verifies in rounds,
+// otherwise the lane speculator's own table (capped by its window). The decoder binds it once at construction;
+// STRIX_SPEC_ADAPTIVE_TABLE=verify makes it the effective cap, the declared default only records it.
+void bind_adaptive_verify_table(CohortConfig& config);
 
 // A service can opt in to mixed verification while keeping its legacy selector when the switch is unset.
 struct ServedMixedRounds {
@@ -1333,6 +1338,11 @@ public:
     [[nodiscard]] std::uint64_t resident_escapes() const noexcept { return resident_escapes_; }
     // Speculator starts where CohortBackend::lane_speculation_ready answered false (every lane, every request).
     [[nodiscard]] std::uint64_t lane_speculation_ready_false() const noexcept { return lane_spec_ready_false_; }
+    // The acceptance estimator as bound (bind_adaptive_verify_table) and what its cap cost on live rounds.
+    [[nodiscard]] const spec::AdaptiveDraftPolicy& adaptive_draft_policy() const noexcept {
+        return config_.lane_speculation.adaptive_draft;
+    }
+    [[nodiscard]] const spec::AdaptiveDraftLedger& adaptive_draft_ledger() const noexcept { return adaptive_ledger_; }
     // Lane speculation by live lanes (LaneSpeculation::select_by_live): steps run per arm (0 = "round", 1 = "lanes") over
     // every regime, and the receipt by width (decoding lanes for batch_verify, otherwise live lanes).
     [[nodiscard]] std::uint64_t lane_select_steps(std::size_t arm) const noexcept { return arm < 2 ? lane_select_steps_[arm] : 0U; }
@@ -1491,6 +1501,7 @@ private:
     bool resident_escape_ = false;
     std::uint64_t lane_spec_ready_false_ = 0;
     std::uint32_t lane_spec_rows_ = 0;  // the lane speculator's widest window (max_rows within rows_per_forward)
+    spec::AdaptiveDraftLedger adaptive_ledger_{};  // strix-adaptive-ledger/v1 at shutdown
     double gap_overshoot_ms_ = 0;
     double rolling_prefill_gap_ms_ = 0;  // implicit gap priced once from the admitted geometry
     std::uint32_t peak_live_ = 0;

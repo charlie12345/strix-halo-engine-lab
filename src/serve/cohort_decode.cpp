@@ -823,6 +823,16 @@ void apply_lane_spec_regime(CohortConfig& config, std::uint32_t max_live) {
     if (config.max_draft != 0U) cap_draft_by_live(config.max_draft_by_live, regime, config.max_draft);
 }
 
+void bind_adaptive_verify_table(CohortConfig& config) {
+    auto& policy = config.lane_speculation.adaptive_draft;
+    if (!policy.enabled()) return;
+    const auto& lanes = config.lane_speculation;
+    if (lanes.batch_verify && config.max_draft != 0U)
+        policy.bind_verify_table(config.max_draft_by_live, config.max_draft);
+    else
+        policy.bind_verify_table(lanes.max_draft_by_live, lanes.max_rows > 0U ? lanes.max_rows - 1U : 0U);
+}
+
 ServedMixedRounds resolve_served_mixed_rounds(const char* family_setting, const char* proposer_setting) {
     constexpr auto control = "STRIX_SERVE_MIXED_ROUNDS";
     const bool incumbent = lane_spec_by_regime(control);
@@ -926,6 +936,10 @@ CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config)
 CohortDecoder::CohortDecoder(CohortBackend& backend, CohortConfig config, bool defer_startup_calibration)
     : backend_(backend), config_(std::move(config)) {
     lag_gate_ = LaggedCommitGate(config_.lagged_commit);
+    if (config_.lane_speculation.adaptive_draft.enabled()) {
+        bind_adaptive_verify_table(config_);
+        std::fprintf(stderr, "%s\n", config_.lane_speculation.adaptive_draft.table_receipt().c_str());
+    }
     config_.prompt_order = static_cast<PromptOrder>(envcfg::choice(
         "STRIX_SERVE_PROMPT_ORDER", {"short-class", "shortest", "longest"}, static_cast<int>(config_.prompt_order)));
     config_.prompt_group.route_lookahead = envcfg::number<std::uint32_t>("STRIX_SERVE_PREFILL_ROUTE_LOOKAHEAD",
@@ -1356,6 +1370,7 @@ void validate_prompt_pieces(const CohortConfig& config, PromptPieceRule rule, st
 }
 
 CohortDecoder::~CohortDecoder() {
+    if (adaptive_ledger_.rounds != 0U) std::fprintf(stderr, "%s\n", adaptive_ledger_.line().c_str());
     // The floor's commit receipt once more at shutdown (a short cell may never reach the periodic one).
     if (step_scratch_ && step_scratch_->speculation_floor && step_scratch_->floor_receipt_steps != 0U)
         print_spec_commit_receipt(step_scratch_->floor_receipt_steps, step_scratch_->floor_guards, true);
@@ -3936,7 +3951,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
             auto room = static_cast<std::uint32_t>(std::min({left, room_pos, window, std::uint64_t{available}}));
             // A forced fixed depth (STRIX_SPEC_FIXED_DEPTH) turns every trim off; the acceptance cap is one of them.
             if (!use_native && !l.request.selection && spec::draft::forced_fixed_depth() == 0U)
-                room = lane_speculation.adaptive_draft.verify_rows(room, live_lanes, l.adaptive_acceptance);
+                room = lane_speculation.adaptive_draft.verify_rows(room, live_lanes, l.adaptive_acceptance,
+                                                                   &adaptive_ledger_);
             exec::ResidentDraftVerifyOutput native{};
             if (!use_native && try_resident && room > 1U) {
                 try {
@@ -4703,7 +4719,8 @@ void CohortDecoder::step(std::uint64_t external_queued, CohortHostStep* timing) 
         // an explicitly requested fixed served round (STRIX_SERVE_FIXED_DEPTH "1" or a program band). The engine's
         // own band keeps the trim it was measured with.
         if (!startup_trial && !FixedServeDepth::bypasses_trim(fixed_serve) &&!l.request.selection && spec::draft::forced_fixed_depth() == 0U)
-            rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance);
+            rooms[k] = lane_speculation.adaptive_draft.depth(rooms[k], live_lanes, l.adaptive_acceptance,
+                                                             &adaptive_ledger_);
         if (wide_round) rooms[k] = std::min(rooms[k], round.wide_verify.draft_room(l.position));
     }
     const auto& work_prior = calibrated_round ? band->prior : config_.prior;

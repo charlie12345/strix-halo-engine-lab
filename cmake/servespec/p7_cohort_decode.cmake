@@ -75,6 +75,7 @@ strix_servespec_host_test(NAME strix-cohort-lane-speculation-tests
     LIBS strix_serve)
 if(TARGET strix-cohort-lane-speculation-tests)
     add_test(NAME strix-adaptive-draft-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-draft)
+    add_test(NAME strix-adaptive-table-cohort-tests COMMAND strix-cohort-lane-speculation-tests --adaptive-table)
 endif()
 # Composed full-depth speculative round switch (STRIX_SERVE_FIXED_ROUND): resolution, receipt, implied defaults.
 strix_servespec_host_test(NAME strix-fixed-spec-round-tests

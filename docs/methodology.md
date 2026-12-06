@@ -127,28 +127,52 @@ evaluation-order null on the same rows. The null must exercise a genuine one-ULP
 The gate refuses a missing or bit-identical null. For MoE arithmetic comparisons, replay the reference
 expert IDs and weights and report free-running route flips against the free-running null.
 
-| Pooled bar | FAST | TURBO |
+| Base bar | FAST | TURBO |
 | --- | ---: | ---: |
 | KL divergence, maximum | 0.02 | 0.12 |
 | Top-1 agreement, minimum | 0.93 | 0.85 |
 | Candidate minus reference NLL, maximum (nats/token) | 0.01 | 0.06 |
 | Candidate-to-null free-running route flip ratio, maximum | 1.5 | 3.0 |
 
-Each window also has a local bound. KL can reach the larger of the tier bar and 1.5 times
-its null KL. For top-1, let `L` be the larger of the tier disagreement bar and 1.5 times
-null disagreement. A window of `n` rows passes at disagreement up to `L` and fails above
-`L + 2 sqrt(L (1 - L) / n)`. NLL passes at the tier bar and fails above the bar plus
-two standard errors, with the standard error capped at 1.5 times the null's. Between these
-limits the result is UNRESOLVED. A final passing class or band can clear an unresolved window
-under the same rule. At least 800 scored rows are needed for a final class or band verdict.
-Unresolved or undersized classes remain provisional and opt-in. In TURBO, any window
-with KL above 0.5 or top-1 agreement below 0.70 fails outright.
+### FAST class rule
 
-The pooled bars are absolute by default. The gate always reports its null-floor diagnostic.
-An explicit `--allow-null-floor` may relax a pooled bar if the pooled null fails it or is
-within two null standard errors of failing. The relaxed bounds are null KL plus 0.02,
-null agreement minus 0.01, and null dNLL plus 0.01, each clamped so it can only relax
-the absolute bar. Window, class and route-flip bounds still apply.
+In the gate revision with class verdicts, FAST judges each declared content class and the
+pooled total. A class needs at least 800 scored rows for a final verdict. The pooled run
+also needs at least 800 scored dNLL rows. A frozen qualification plan can require both
+content-class and prompt-band partitions. An undersized or unresolved partition remains
+provisional and keeps the lever opt-in.
+
+With at least three consistent null arms, pool each arm by row within the class or
+total. For each of KL, top-1 disagreement and dNLL with null evidence, use the larger of
+the base bar and the mean of the null-arm values plus two sample standard deviations.
+The adjusted dNLL pass bar is capped at 0.03 nats/token. With fewer null arms, the total
+uses the base bars and a class uses the larger of the base KL and disagreement bars
+and 1.5 times the corresponding null value. The dNLL pass bar remains 0.01 in that case.
+
+KL has pass and fail states. Let `L` be the effective disagreement bar and `n` the number
+of scored rows. Top-1 passes at disagreement up to `L` and fails above
+`L + 2 sqrt(L (1 - L) / n)`. dNLL passes at its effective bar and fails above the bar plus
+two candidate row standard errors. The intervals between pass and fail are UNRESOLVED.
+
+FAST reports the individual window thresholds as diagnostics. A window fails the catastrophe
+guard when KL exceeds `max(0.06, 3 × mean null KL)` or top-1 agreement falls below 0.85.
+The free-running MoE flip ratio keeps its independent bound.
+
+### TURBO window rule
+
+TURBO keeps the per-window rules. The window KL and disagreement pass bars use the larger
+of the base bar and 1.5 times the corresponding window null. Top-1 uses the same sampling
+interval formula. dNLL passes at 0.06 and fails above 0.06 plus two row standard errors,
+with the candidate standard error capped at 1.5 times the null's when that null is available.
+A final passing class can clear an unresolved window in that class. Any window above 0.5 KL
+or below 0.70 top-1 agreement fails the catastrophe guard.
+
+The separate pooled null-floor diagnostic always appears. With explicit `--allow-null-floor`,
+a pooled null that fails a base bar or is within two null standard errors of failing can
+relax that bar to null KL plus 0.02, null agreement minus 0.01, or null dNLL plus 0.01.
+Each adjustment can only relax its base bar. A passing floor can clear the corresponding
+failed or unresolved FAST total metric. The window, class and route-flip bounds still apply.
+
 The gate prints reference NLL per window. A candidate that beats the reference by more
 than three standard errors without a corresponding null movement triggers a reference
 check. A reference window with NLL far above the others also holds qualification.

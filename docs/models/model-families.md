@@ -159,16 +159,14 @@ A model whose TURBO pack is a whole model file declares it in its TOML:
 passes them to the engine as `--turbo-profile-model` / `--turbo-profile-model-pack`.
 The engine then loads that file in place of the given one. It refuses to run if
 the file admits as any other pack. When the file is absent, the given model is
-kept and a note is printed. An explicit weight request (`--turbo-weights`,
-`--turbo-weight-bits`, `--turbo-weights-pack`) also keeps the given model.
+kept and a note is printed. An explicit weight request (`--turbo-weights`, `--turbo-weight-bits`,
+`--turbo-weights-pack` or `--turbo-weights-profile-pack`) also keeps the given model.
 
-| Model | TURBO pack (preset) | Pack id | Evidence |
-|---|---|---|---|
-| Qwen4-35B-A3B (HIP) | `qwen4fix4-g5.gguf`, 41.47 GB: UD+5 with every routed gate/up at Q5_K | `qwen4-udplus-g5-q5ple-v1` | gate v2 TURBO 52/52 windows; no speed claim |
-
-UD+5 (`qwen4-udplus-q5ple-v1`, gate/up Q4_K in blocks 0-23) is still admitted when
-it is loaded explicitly, under its own label. It is unqualified (gate v2 TURBO fails
-1 of 52 windows). See `docs/optimizations.json` for both entries.
+Qwen4-35B-A3B declares `qwen4fix4-g5.gguf` for its HIP TURBO launcher preset. Tensor types
+identify it as `qwen4-udplus-g5-q5ple-v1`. The Q8HC quality recipe builds an explicit
+asset with BF16 hyper-connections and Q8_0 experts, dense weights, indexer and PLE.
+Its integrated FAST qualification is pending. See the [Qwen4 pack guide](qwen4-35b-a3b.md)
+for conversion and asset selection.
 
 ## Adding or changing a family
 

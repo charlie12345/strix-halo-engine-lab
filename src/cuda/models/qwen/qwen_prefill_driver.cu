@@ -1092,7 +1092,7 @@ void Prefill::Impl::upload_ple() {
     if (!row_bytes || t->dimensions.size() != 2U || t->dimensions[0] != pm::kPleHeadDim ||
         t->byte_size % row_bytes != 0U || t->dimensions[1] != t->byte_size / row_bytes ||
         t->dimensions[1] < pm::kPleTableRows)
-        throw std::runtime_error("PLE table must contain complete BF16, IQ4_NL or Q5_1 head rows");
+        throw std::runtime_error("PLE table must contain complete BF16, IQ4_NL, Q5_1 or Q8_0 head rows");
     ple_table_type = t->ggml_type;
     ple_table_rows = t->dimensions[1];
     ck(cudaHostAlloc(&ple_table_host, t->byte_size, cudaHostAllocMapped | cudaHostAllocPortable), "pinned PLE table");

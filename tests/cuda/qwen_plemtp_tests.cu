@@ -1,8 +1,8 @@
-// Bit-exact tests of the CUDA Qwen PLE step and MTP cache rows (src/cuda/models/qwen/qwen_plemtp.cu) against literal host
+// Bit-exact tests of the CUDA Qwen PLE step (IQ4_NL, Q5_1 and Q8_0 gathers) and MTP cache rows (src/cuda/models/qwen/qwen_plemtp.cu) against literal host
 // references of the HIP kernels and, for the host PLE code, against the engine's own C++ (src/ple_lookup.cpp).
 //   qwen_plemtp_tests [--tables DIR] [--gguf PATH] [--fixture DIR]
 // Build: tests\cuda\build_qwen_test.bat <wt> qwen_plemtp_tests <out> <wt>\src\cuda\models\qwen\qwen_plemtp.cu <wt>\src\ple_lookup.cpp
-//        <wt>\src\model_contract.cpp <wt>\src\iq4_nl.cpp <wt>\src\model_runtime_binding.cpp
+//        <wt>\src\model_contract.cpp <wt>\src\iq4_nl.cpp <wt>\src\model_runtime_binding.cpp <wt>\src\ggml_dequant.cpp
 //        <wt>\tests\cuda\qwen_ple_lookup_link_stubs.cpp
 #include <cuda_runtime.h>
 
@@ -25,6 +25,7 @@
 #include "strix/cuda/amd_math_tables.hpp"
 #include "qwen_fixture.hpp"
 #include "qwen_gguf_host.hpp"
+#include "../ple_gather_fixture.hpp"
 
 namespace pm = strix::cuda::qwen_plemtp;
 namespace am = strix::cuda::amdmath;
@@ -219,6 +220,88 @@ static void test_ple_gather(const std::string& gguf_path) {
         std::fclose(f);
         gather_case("ple gather real GGUF rows", small, real_ids.size(), local, n);
     } catch (const std::exception& e) { report(false, "ple gather real GGUF rows", e.what()); }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Q5_1 / Q8_0 gather (core::lookup::enqueue_ple_heads through launch_ple_gather) vs the shared scalar oracle of
+// tests/ple_gather_fixture.hpp, whose host test pins it against FileMappedPleLookupBackend and the converter bytes.
+// BF16 bits are compared; the F32 decode stage is only seen through them (see the fixture's rounding contract).
+static void ple_gather_typed_case(std::uint32_t type, const char* label) {
+    namespace pg = strix::test::ple_gather;
+    constexpr std::uint64_t kPleWidthCase = static_cast<std::uint64_t>(pg::kCaseHeads) * pg::kCaseHeadDim;
+    const auto c = pg::standard_case(type);
+    const auto digest = pg::case_digest(c);
+    std::printf("  %s fixture digest 0x%016llx (pinned 0x%016llx)\n", label, static_cast<unsigned long long>(digest),
+        static_cast<unsigned long long>(type == pg::kTypeQ8_0 ? pg::kCaseDigestQ8_0 : pg::kCaseDigestQ5_1));
+    report(digest == (type == pg::kTypeQ8_0 ? pg::kCaseDigestQ8_0 : pg::kCaseDigestQ5_1), std::string(label) + " fixture digest");
+    constexpr std::uint64_t pad = 64;
+    const std::uint64_t stride = kPleWidthCase + pad;
+    const auto run = [&](const std::uint8_t* d_table, std::uint64_t table_rows, const std::vector<std::uint64_t>& ids,
+                         std::uint32_t tokens, const std::string& name, std::vector<std::uint16_t>& out, std::uint32_t& status) {
+        auto* d_ids = dev(ids);
+        std::uint16_t* d_out = nullptr;
+        CK(cudaMalloc(&d_out, static_cast<size_t>(tokens) * stride * 2));
+        CK(cudaMemset(d_out, 0xff, static_cast<size_t>(tokens) * stride * 2));
+        std::uint32_t* d_status = dev(std::vector<std::uint32_t>{0});
+        pm::launch_ple_gather(type, d_table, table_rows, d_ids, tokens, d_out, stride, d_status, nullptr);
+        CK(cudaDeviceSynchronize());
+        out = host(d_out, static_cast<size_t>(tokens) * stride);
+        status = host(d_status, 1)[0];
+        bool padding = true;
+        for (std::uint32_t t = 0; t < tokens; ++t)
+            for (std::uint64_t e = kPleWidthCase; e < stride; ++e) padding = padding && out[t * stride + e] == 0xffffU;
+        report(padding, name + " output stride padding untouched");
+        CK(cudaFree(d_ids)); CK(cudaFree(d_out)); CK(cudaFree(d_status));
+    };
+    const auto oracle = [&](const pg::Table& table, const std::vector<std::uint64_t>& ids, std::uint32_t tokens,
+                            std::vector<std::uint16_t>& out) {
+        out.assign(static_cast<size_t>(tokens) * stride, 0xffffU);
+        return pg::gather(table, ids, tokens, c.heads, out.data(), stride);
+    };
+    std::vector<std::uint16_t> want, got;
+    std::uint32_t status = 0;
+    const auto want_status = oracle(c.table, c.ids, c.tokens, want);
+    // device-resident table
+    auto* d_table = dev(c.table.bytes);
+    run(d_table, c.table.rows, c.ids, c.tokens, std::string(label) + " device table", got, status);
+    compare(std::string(label) + " device table gather == oracle", got, want);
+    report(status == 0 && want_status == 0, std::string(label) + " device table status clean");
+    // mapped pinned host table (the PLE rolling / host-resident path reads through this view)
+    void* pinned = nullptr;
+    CK(cudaHostAlloc(&pinned, c.table.bytes.size(), cudaHostAllocMapped));
+    std::memcpy(pinned, c.table.bytes.data(), c.table.bytes.size());
+    void* view = nullptr; CK(cudaHostGetDevicePointer(&view, pinned, 0));
+    run(static_cast<const std::uint8_t*>(view), c.table.rows, c.ids, c.tokens, std::string(label) + " mapped table", got, status);
+    compare(std::string(label) + " mapped table gather == oracle", got, want);
+    report(status == 0, std::string(label) + " mapped table status clean");
+    CK(cudaFreeHost(pinned));
+    // guard: one id at the table end -> status 2 and a zero head, every other head unchanged
+    const auto bad_ids = pg::make_ids(c.table.rows, c.tokens, c.heads, 0x0036'5157ULL + type, true);
+    const auto bad_want_status = oracle(c.table, bad_ids, c.tokens, want);
+    run(d_table, c.table.rows, bad_ids, c.tokens, std::string(label) + " row past the end", got, status);
+    compare(std::string(label) + " row past the end == oracle (zero head)", got, want);
+    report(status == pg::kStatusBadRow && bad_want_status == pg::kStatusBadRow, std::string(label) + " row past the end: status 2");
+    // guard: a non-finite scale (Q5_1: and minimum) in the first gathered row -> status 1 (values not compared)
+    for (const std::uint32_t field : {0U, 2U}) {
+        if (field == 2U && type == pg::kTypeQ8_0) continue;
+        auto bad_table = c.table;
+        pg::store_u16_le(bad_table.bytes.data() + c.ids[0] * bad_table.row_bytes() + field, 0x7c00U);
+        auto* d_bad = dev(bad_table.bytes);
+        run(d_bad, bad_table.rows, c.ids, c.tokens, std::string(label) + " non-finite", got, status);
+        report(status == pg::kStatusBadScale, std::string(label) + (field ? " non-finite minimum" : " non-finite scale") + ": status 1");
+        CK(cudaFree(d_bad));
+    }
+    CK(cudaFree(d_table));
+}
+static void test_ple_gather_typed() {
+    namespace pg = strix::test::ple_gather;
+    if (pm::kPleHeads != pg::kCaseHeads || pm::kPleHeadDim != pg::kCaseHeadDim) {
+        std::printf("SKIP ple gather Q5_1/Q8_0: build shape %u x %u is not the fixture's %u x %u\n", pm::kPleHeads,
+            pm::kPleHeadDim, pg::kCaseHeads, pg::kCaseHeadDim);
+        return;
+    }
+    ple_gather_typed_case(pg::kTypeQ8_0, "ple gather Q8_0");
+    ple_gather_typed_case(pg::kTypeQ5_1, "ple gather Q5_1");
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1041,6 +1124,7 @@ int main(int argc, char** argv) {
     }
     test_ple_hash();
     test_ple_gather(gguf);
+    test_ple_gather_typed();
     test_ple_project(gguf);
     g_tables = am::load_tables(tables);
     test_ple_tail(gguf);

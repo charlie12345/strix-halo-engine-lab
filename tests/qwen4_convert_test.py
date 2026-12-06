@@ -8,6 +8,7 @@ import os
 import struct
 import sys
 import tempfile
+from pathlib import Path
 
 try:
     import numpy as np
@@ -186,7 +187,11 @@ def test_layout(tmp):
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
     # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
     table = np.concatenate(shards).astype(np.float32)
-    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+    def deq_q8_0(raw, rows, k):
+        b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+        return (b[:, 2:].view(np.int8).astype(np.float32) * b[:, :2].copy().view(np.float16).astype(np.float32)).reshape(rows, k)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("q8_0", cv.GGML_Q8_0, deq_q8_0),
+                          ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
         outp = os.path.join(tmp, "m4-%s.gguf" % name)
         recp = cv.convert(hf, outp, "q4_k", ple_type=name)
         _, TP = read_gguf(outp)
@@ -196,6 +201,12 @@ def test_layout(tmp):
         y = deq(pt[2], table.shape[0], table.shape[1])
         rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+        if name == "q8_0":
+            check(rel < 0.01, "ple q8_0 relative rms error %g" % rel)
+            import ref_forward
+            pp = ref_forward.PackPle(outp)
+            check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
+                  "reference PackPle reads the Q8_0 rows the pack stores")
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
         # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release
@@ -211,6 +222,25 @@ def test_layout(tmp):
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
         check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
               open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    # --dense-bf16: only the per-token dense matrices change type (Q8_0 -> BF16, release values); embedding / head
+    # stay Q8_0 and every other tensor is byte-equal to the default q4_k pack
+    outd = os.path.join(tmp, "m4-dense-bf16.gguf")
+    recd = cv.convert(hf, outd, "q4_k", dense_bf16=True)
+    _, TD = read_gguf(outd)
+    dense = [n for n in TD if cv.DENSE_BF16_RE.match(n)]
+    check(recd["dense_bf16"] and len(dense) >= 10 and all(TD[n][0] == cv.GGML_BF16 and T4[n][0] == cv.GGML_Q8_0
+          for n in dense), "dense matrices stored BF16 (%d)" % len(dense))
+    check(any(n.endswith("hc_attn_down.weight") for n in dense) and any(n.endswith("ffn_down_shexp.weight") for n in dense)
+          and any(n.endswith("ssm_out.weight") for n in dense), "dense set covers hyper-connection, shexp and GDN out")
+    check(TD["token_embd.weight"] == T4["token_embd.weight"] and TD["output.weight"] == T4["output.weight"],
+          "embedding and head keep Q8_0")
+    check(all(TD[n] == T4[n] for n in T4 if n not in dense), "only the dense matrices change")
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "q4_k", plan_only=True, dense_bf16=True,
+                   take=([out4], r"attn_q\.weight$"))
+        raise AssertionError("--take-from of a dense matrix accepted with --dense-bf16")
+    except cv.Refused as e:
+        check("--dense-bf16 matrix" in str(e), "dense take refusal: %s" % e)
     try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")
@@ -692,8 +722,123 @@ def test_pack_ref_q8_0(tmp):
     print("ok test_pack_ref_q8_0")
 
 
+
+def test_q8hc_recipe(tmp):
+    recipes = Path(cv.__file__).parent / "recipes"
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf)
+    out, ref, mtp = (str(work / name) for name in ("q8hc.gguf", "bf16.gguf", "mtp.gguf"))
+    receipt = work / "receipt.json"
+    assert cv.main([hf, out, "--recipe", str(recipes / "q8hc.json"), "--receipt", str(receipt),
+                    "--mtp-out", mtp]) == 0
+    cv.convert(hf, ref, "bf16")
+    _, tensors = read_gguf(out)
+    _, reference = read_gguf(ref)
+    assert tensors.keys() == reference.keys()
+    for name, old in reference.items():
+        ty, shape, raw = tensors[name]
+        assert shape == old[1], name
+        hc = name.startswith("output_hc_") or ".hc_attn_" in name or ".hc_ffn_" in name
+        if hc or old[0] == cv.GGML_F32:
+            assert (ty, raw) == (old[0], old[2]), name
+        else:
+            assert ty == cv.GGML_Q8_0 and raw == base.quant_q8_0(f32_of(old).reshape(-1, shape[-1])), name
+    rec = json.loads(receipt.read_text(encoding="utf-8"))
+    assert rec["pack"] == "qwen4-strix-q8hc-v1" and rec["ple_type"] == "q8_0"
+    assert rec["main"]["bytes"] == sum(len(t[2]) for t in tensors.values())
+    legacy_mtp = str(work / "legacy-mtp.gguf")
+    cv.convert(hf, out, "q8_0", mtp_out=legacy_mtp, mtp_only=True)
+    assert Path(mtp).read_bytes() == Path(legacy_mtp).read_bytes()
+
+    # The legacy dense-BF16 mix is expressible while preserving its Q8 embedding, head and output mixer.
+    recipe_path = work / "mixed.json"
+    mixed = json.loads((recipes / "q8hc.json").read_text(encoding="utf-8"))
+    mixed["id"] = "qwen4-test-mixed-v1"
+    mixed["formats"].update(dense="BF16", hc_output="Q8_0", indexer="BF16", ple_proj="BF16")
+    recipe_path.write_text(json.dumps(mixed), encoding="utf-8")
+    cv.convert(hf, out, "bf16", recipe=cv.read_recipe(recipe_path))
+    cv.convert(hf, ref, "q4_k", ple_type="q8_0", dense_bf16=True,
+               raises=cv.parse_expert_raise("gate_up:q8_0,down:q8_0", 4))
+    assert Path(out).read_bytes() == Path(ref).read_bytes()
+
+
+def test_g5_recipe(tmp):
+    work = Path(tmp)
+    hf = str(work / "hf")
+    cv.synthetic_hf(hf, expert_width=256)
+    source, legacy, out = (str(work / name) for name in ("source.gguf", "legacy.gguf", "g5.gguf"))
+    cv.convert(hf, source, "q4_k", ple_type="q5_1", raises=cv.parse_expert_raise(
+        "gate_up:q5_k@2-3,down:q5_k@0-1,down:q6_k@2-3", 4))
+    recipe_path = Path(cv.__file__).parent / "recipes" / "g5.json"
+    recipe = cv.read_recipe(recipe_path)
+    assert recipe.id == "qwen4-udplus-g5-q5ple-v1"
+    plan = cv.convert(hf, out, "bf16", plan_only=True, recipe=recipe, recipe_source=source)
+    assert plan["main"]["taken"]["tensors"] == 4  # only downs are in the copy range of this four-block fixture
+    assert not Path(out).exists()
+    data = json.loads(recipe_path.read_text(encoding="utf-8"))
+    data["formats"]["expert_gate_up"]["copy_from_block"] = 2
+    fixture_recipe = work / "g5.json"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    recipe = cv.read_recipe(fixture_recipe)
+    cv.convert(hf, legacy, "q4_k", ple_type="q5_1", take=([source], r"\.ffn_(gate|up|down)_exps\.weight$"),
+               raises=cv.parse_expert_raise("gate_up:q5_k@0-1", 4))
+    rec = cv.convert(hf, out, "bf16", recipe=recipe, recipe_source=source)
+    assert rec["main"]["taken"]["types"] == {"Q5_K": 6, "Q6_K": 2}
+    assert Path(out).read_bytes() == Path(legacy).read_bytes()
+    for kwargs in ({}, {"recipe_source": source, "ple_type": "bf16"}, {"recipe_source": out}):
+        try:
+            cv.convert(hf, out, "bf16", recipe=recipe, plan_only=True, **kwargs)
+        except cv.Refused:
+            pass
+        else:
+            raise AssertionError("recipe accepted conflicting arguments: %r" % kwargs)
+    data["formats"]["ple_table"] = "Q5_K"
+    fixture_recipe.write_text(json.dumps(data), encoding="utf-8")
+    try:
+        cv.read_recipe(fixture_recipe)
+    except cv.Refused:
+        pass
+    else:
+        raise AssertionError("recipe accepted an unsupported PLE format")
+
+
+def test_ple_gather_fixture_bytes(tmp):
+    """tests/ple_gather_fixture.hpp holds the bytes the converter stores for one Q8_0 and one Q5_1 PLE row and the BF16
+    RNE of their F32 dequant; the C++ host and CUDA gather tests decode them. Keep the three in step."""
+    import re
+    with open(os.path.join(ROOT, "tests", "ple_gather_fixture.hpp"), encoding="utf-8") as f:
+        src = f.read()
+
+    def hexconst(name):
+        m = re.search(r"%s =\s*((?:\"[0-9a-f]*\"\s*)+);" % name, src)
+        return bytes.fromhex("".join(re.findall(r'"([0-9a-f]*)"', m.group(1))))
+
+    def bf16const(name):
+        m = re.search(r"%s\{([^}]*)\}" % name, src)
+        return [int(v, 16) for v in re.findall(r"0x[0-9a-f]+", m.group(1))]
+
+    i = np.arange(64, dtype=np.int64)
+    x = (((i * 7919) % 1000).astype(np.float32) / np.float32(250) - np.float32(2)).astype(np.float32)
+    x[5], x[40], x[63] = np.float32(0), np.float32(3.75), np.float32(-0.001)
+    x = x.reshape(1, 64)
+
+    def bf16(v):
+        b = np.asarray(v, np.float32).view(np.uint32).astype(np.uint64)
+        return [int(w) for w in ((b + 0x7FFF + ((b >> 16) & 1)) >> 16).ravel()]
+
+    q8, q5 = base.quant_q8_0(x), gq_quant.quant_q5_1(x)
+    check(q8 == hexconst("kConverterQ8_0Hex"), "fixture Q8_0 bytes == converter quant_q8_0")
+    check(q5 == hexconst("kConverterQ5_1Hex"), "fixture Q5_1 bytes == converter quant_q5_1")
+    check(bf16(gq_quant.dequant_q8_0(q8, 1, 64)) == bf16const("kConverterQ8_0Bf16"), "fixture Q8_0 BF16 == converter dequant")
+    check(bf16(gq_quant.dequant_q5_1(q5, 1, 64)) == bf16const("kConverterQ5_1Bf16"), "fixture Q5_1 BF16 == converter dequant")
+    # the converter's PLE writer uses these quantizers for --ple-type q8_0 / q5_1
+    check(cv.PLE_TYPES["q8_0"] == cv.GGML_Q8_0 and cv.PLE_TYPES["q5_1"] == cv.GGML_Q5_1, "PLE table types")
+    check(cv.Writer.quantizers.get(cv.GGML_Q5_1) is not None, "Q5_1 writer quantizer present")
+
+
 def main():
-    for fn in (test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
+    for fn in (test_ple_gather_fixture_bytes, test_q8hc_recipe, test_g5_recipe, test_kquant_dequant, test_pack_ref_q8_0, test_expert_raise, test_q8_expert_layers, test_take_from, test_ref_tools, test_golden_compare, test_ref_quantizers, test_iq4_nl, test_layout, test_refusals, test_tokenizer_merge_rule):
         with tempfile.TemporaryDirectory() as tmp:
             fn(tmp)
         print("PASS", fn.__name__)

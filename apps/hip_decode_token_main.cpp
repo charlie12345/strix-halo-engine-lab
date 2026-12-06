@@ -1510,8 +1510,9 @@ static int run_decode_entry(
                   << "weight-pack: " << (pack.pack ? std::string(pack.pack->id) + " " + std::string(pack.pack->arithmetic)
                                                    : "undeclared (" + pack.reason + ")") << "\n";
     } else if (const auto pack = strix::qwen_packs::admit_qwen4_pack(info);
-               pack.pack != nullptr && strix::qwen_packs::turbo_class(*pack.pack)) {
-        // Split-layout TURBO-class pack (G5, UD+5): the same receipt line, so a run on lossy bits is always labelled.
+               pack.pack != nullptr && (strix::qwen_packs::turbo_class(*pack.pack) ||
+                                        pack.pack->id == strix::qwen_packs::qwen4_q8hc_pack_id)) {
+        // Report declared split-layout packs selected by their tensor inventory.
         std::cerr << "weight-pack: " << pack.pack->id << " " << pack.pack->arithmetic << "\n";
     }
     if (!options.turbo_profile_model.empty()) {
@@ -2974,7 +2975,7 @@ static int run_decode_entry(
                 if (tensor.residency != strix::ResidencyPolicy::file_backed_candidate) continue;
                 if (table || tensor.role != strix::TensorRole::ngram_table || tensor.dimensions.size() != 2 ||
                     !strix::ple_stored_row_bytes(tensor.ggml_type, tensor.dimensions[0]))
-                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL or Q5_1 file-backed n-gram table");
+                    throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1 requires one BF16, IQ4_NL, Q5_1 or Q8_0 file-backed n-gram table");
                 table = &tensor;
             }
             if (!table || !model_owner_inventory) throw std::invalid_argument("STRIX_PLE_RECLAIMABLE=1: no file-backed PLE table");

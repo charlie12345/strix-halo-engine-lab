@@ -1236,7 +1236,7 @@ inline profile::Entry mini_decode_lowbit_head(MiniWeightOptions& options, std::s
     return selected;
 }
 
-// The SP4 gate arm bound by a serve preset (options.preset_gate; turbo-wide binds the head-only sp4t) keeps the measured band of its ladder
+// The SP4 gate arm bound by a serve preset (options.preset_gate; turbo-wide binds it on plain decode) keeps the measured band of its ladder
 // row (kMiniSp4GateDecodeBand: device, decode context, lanes), which the profile never checks for an env-bound value.
 // The command line (prompt + generated positions, one lane) and the server (configured context, configured slots,
 // before the compact one-lane leg) call this one rule on the instance's extent after mini_decode_lowbit_head.

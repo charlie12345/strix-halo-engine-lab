@@ -42,6 +42,10 @@ struct Preset {
     std::span<const Member> members;
     std::span<const std::string_view> pending{};   // switches the preset names that this build does not carry
     std::string_view kv{};                         // KV-cache precision word (--kv value); empty: not stated
+    // Plain-decode members: when the preset's drafter does not run (drafter or speculation turned off), each one
+    // replaces the member with the same switch (or adds its switch). A format that wins on speculative rounds can
+    // lose on plain decode (acceptance moves with the weights), so the one binder picks the set from the request.
+    std::span<const Member> plain{};
 };
 
 enum class Source { preset, explicit_env };
@@ -121,14 +125,30 @@ struct Binding {
     out.tier = preset.tier;
     out.tier_explicit = request.tier.has_value();
     out.drafter = !request.drafter_off && !request.speculation_off;
-    out.levers.reserve(preset.members.size());
-    for (const auto& member : preset.members) {
+    out.levers.reserve(preset.members.size() + preset.plain.size());
+    const auto bind_member = [&](const Member& member) {
         const char* raw = environment(env, member.env);
         if (raw != nullptr)
             out.levers.push_back({member, std::string(raw), Source::explicit_env});
         else
             out.levers.push_back({member, std::string(member.value), Source::preset});
+    };
+    const auto plain_of = [&](std::string_view key) -> const Member* {
+        if (out.drafter) return nullptr;
+        for (const auto& member : preset.plain)
+            if (member.env == key) return &member;
+        return nullptr;
+    };
+    for (const auto& member : preset.members) {
+        const Member* plain = plain_of(member.env);
+        bind_member(plain ? *plain : member);
     }
+    if (!out.drafter)
+        for (const auto& member : preset.plain) {
+            bool listed = false;
+            for (const auto& base : preset.members) listed = listed || base.env == member.env;
+            if (!listed) bind_member(member);
+        }
     if (!preset.kv.empty()) {
         out.kv = std::string(request.kv.empty() ? preset.kv : request.kv);
         out.kv_source = request.kv.empty() ? Source::preset : Source::explicit_env;

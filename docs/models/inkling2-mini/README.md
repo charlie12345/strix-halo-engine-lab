@@ -277,8 +277,16 @@ slot. Paged attention currently uses eager resident launches.
   at fixed depth 7 with W6 projections and head, split-KV window drafter
   attention, replayed round and step, decode fusions, window WMMA decode
   attention for the verify rows (`STRIX_HIP_DECODE_WMMA=1`; its BQ32 reduction
-  depends on the window, so FAST refuses it), FP16 MoE and
-  TURBO prefill attention. It binds no K/V word: the shared K/V resolver
+  depends on the window, so FAST refuses it), FP16 MoE, the K-split router
+  (`STRIX_HIP_MOE_ROUTE_KSPLIT=1`) and TURBO prefill attention. With the
+  drafter the attention projections are W6 tiled register-B images and SP4
+  takes the head (`sp4t`). Plain decode (`--speculation off` or `--dflash off`,
+  command line and server alike) binds the plain set instead: SP4 attention
+  projections, output gate and head (`STRIX_INK_LOWBIT_HEAD=sp4t-attn-gate`,
+  decode only). Inside the gate arm's measured band (gfx1151, one lane,
+  2,286..8,230 positions) the gate pack is required; outside it the arm lowers
+  to `sp4t-attn` with a decline line. gfx1151 C1 6.4K, same binary: plain
+  43.4 (W6) -> 46.0 tok/s, speculative 94.5 (W6) -> 81.1 (SP4), hence the split. It binds no K/V word: the shared K/V resolver
   keeps native BF16 (compact K/V is a capacity lever on HIP), and an explicit `--kv`
   selects any admitted form. One `strix-serve-preset/v1` startup line lists every
   member and its source. One dispatcher reads `STRIX_SERVE_PRESET` for both

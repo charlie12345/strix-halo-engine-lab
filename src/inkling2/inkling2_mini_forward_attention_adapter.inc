@@ -160,8 +160,9 @@ struct MiniResidentGqaBackend : Base {
 #endif
 
     // The grouped glue computes the logits in the forward order only: the null-order count keeps the separate stages.
+    // Tensor-format (W6) projections write the same FP32 query / raw K / raw V rows as the BF16 linears, so they keep it.
     bool decode_glue_admitted() const requires requires(const Base& base) { base.decode_glue_admitted(); } {
-        return !null_applications && !integer_dense && !tensor_layer && Base::decode_glue_admitted();
+        return !null_applications && !integer_dense && Base::decode_glue_admitted();
     }
 
 #if !defined(__HIPCC__)

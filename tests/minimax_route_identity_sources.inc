@@ -11,7 +11,7 @@
 // src/prompt_terminal_diagnostics.cpp; include/strix/session/checkpoint_io.hpp;
 // src/session/checkpoint_io.cpp. The recursive session scope detects the last
 // two additions; extending the audit's other exact scopes is separate work.
-{"CMakeLists.txt", 0xf356c67d5ce3e78cULL},
+{"CMakeLists.txt", 0xc0e4e1e4e70f14e2ULL},
 {"apps/minimax_layercut.inc", 0x4c020cb719cb69b5ULL},
 {"apps/minimax_rank_main.cpp", 0x84243257b0c8a14dULL},
 {"apps/minimax_serve_main.cpp", 0x4b49e8a471a0156cULL},
@@ -54,7 +54,7 @@
 {"include/strix/serve/forward_graphs.hpp", 0x5c264afcbc5a1485ULL},
 {"include/strix/serve/mixed_prompt_windows.hpp", 0xe2b659c64bdfa3efULL},
 {"include/strix/serve/pair_lane_spec.hpp", 0x9e0830438d53853eULL},
-{"include/strix/serve/prefill_group.hpp", 0xf09ccdded9c358ecULL},
+{"include/strix/serve/prefill_group.hpp", 0x7f1d62bef57ace44ULL},
 {"include/strix/serve/proposal_depth.hpp", 0x473d02a570143f50ULL},
 {"include/strix/serve/replicated_cohort.hpp", 0xb6921aa649ddfc60ULL},
 {"include/strix/serve/session_runtime.hpp", 0xbe264ef19ea006f7ULL},
@@ -286,7 +286,7 @@
 {"src/moe_core/grouped_calibration.hpp", 0x79695c9a0da056dcULL},
 {"src/moe_core/grouped_core.hpp", 0xf5947683f07877daULL},
 {"src/moe_core/grouped_decode_plan.hpp", 0x532627331a84a719ULL},
-{"src/moe_core/grouped_dispatch.hpp", 0x57a09522f0a43c00ULL},
+{"src/moe_core/grouped_dispatch.hpp", 0xfeb8f26d814fe8f5ULL},
 {"src/moe_core/grouped_f16.hpp", 0xa544f9e95b00a5f1ULL},
 {"src/moe_core/grouped_f16_skew.hpp", 0x865d85440b4c04adULL},
 {"src/moe_core/grouped_integer_decode.hpp", 0xc99bf303c5820a48ULL},
@@ -362,7 +362,7 @@
 {"src/moe_core/short_persistent_plan.hpp", 0x6eaf82c14078e04dULL},
 {"src/moe_core/slot_owner_join.hpp", 0x7f24317cb1a9bc75ULL},
 {"src/moe_core/split_trellis_kernels.hpp", 0xa7a1618abe954b34ULL},
-{"src/serve/cohort_decode.cpp", 0xc0366ae5c0ef01f1ULL},
+{"src/serve/cohort_decode.cpp", 0xd81b284be67b1ee4ULL},
 {"src/serve/cohort_lane_store.cpp", 0x065fdaa78a1478e9ULL},
 {"src/serve/cohort_passes.cpp", 0xad196b2365ffa350ULL},
 {"src/serve/cohort_session.cpp", 0x013f937d92b9e606ULL},

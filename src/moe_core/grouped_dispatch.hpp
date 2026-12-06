@@ -1251,12 +1251,10 @@ inline typename Backend::Status enqueue_small_m(const DevicePlan& plan, std::spa
                                    Config::intermediate, plan.combine_rows.data(), plan.assignment_weights.data(),
                                    plan.failure, &matrices.data()->gate_up, arena, input.data(),
                                    mx ? nullptr : workspace.nvfp4.data(), rule};
-    // The caps reach both families: the NVFP4 gate-up stores the BF16 activation, the MXFP8 gate-up its quantized image
-    // (grouped_w4a4.cu mx_gate_quantizes); either sets the gate's `fused` flag and the activation launch below is skipped.
-    if (gate_cap != 0.0F || up_cap != 0.0F) {
-        a.gate_cap = gate_cap;
-        a.up_cap = up_cap;
-    }
+    // Both split epilogues need the validated caps. The backend admits the MXFP8 quantizer only
+    // when the gate-up tile owns complete scale blocks and its explicit policy is enabled.
+    a.gate_cap = gate_cap;
+    a.up_cap = up_cap;
     if (fused_body) {
         // Admitted above: a refusal from here on (invalid input, or a launch error after the prologue was enqueued) is a
         // step error, never a fallback, since the fused body may already have written the arena.

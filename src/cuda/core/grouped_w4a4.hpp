@@ -52,7 +52,8 @@ struct SmallMArgs {
 // or the MXFP8 expert table), then the gate-up projection; small_m_down reads the prologue's descriptors, so it follows
 // small_m_gate of the same arguments on the same stream.
 // Sets *fused when the gate-up stored the activation (NVFP4: BF16 rows; MXFP8: the quantized image, and small_m_down then
-// skips its quantizer; STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=0 keeps the separate launches): no activation launch needed.
+// skips its quantizer; STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE=1 opts in): no activation launch needed.
+inline constexpr char kMxfp8GateQuantizeEnv[] = "STRIX_CUDA_MOE_MXFP8_GATE_QUANTIZE";
 cudaError_t small_m_gate(const SmallMArgs& args, bool* fused, cudaStream_t stream);
 cudaError_t small_m_down(const SmallMArgs& args, cudaStream_t stream);
 // Plan and prologue, followed by two projections with quantizing and weighted-combine epilogues.

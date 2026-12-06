@@ -5,12 +5,17 @@
 #include "strix/attn/kv_grouped_rows.hpp"
 #include "strix/env_flags.hpp"
 #include "strix/kv_storage.hpp"
+#include "strix/profile/decline.hpp"
 #include "strix/serve/resident_append_kind.hpp"
 #include "strix/serve/resident_lanes.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <iostream>
 
 namespace strix::attn_core {
 
@@ -132,8 +137,10 @@ enum class PreparedGqaWindowAppend : std::uint8_t {
     prologue_off,  // the fused prologue is off (STRIX_SERVE_PREPARED_GQA_PROLOGUE=0 or a backend default)
     not_window,    // no window replay, or the replay is the cohort (already bound by the cohort route)
     backend,       // a backend without the lane-mode prologue store (HIP keeps the attention append)
+    one_row,       // the one-row projection group does not bind window lanes
     cache_unbound, // the cache lanes declined (host keys, no slots, packed form not fusable, aliasing planes)
     tape_unbound,  // a taped window whose tape planes are not in the slot directory
+    count
 };
 
 struct PreparedGqaWindowAppendFacts {
@@ -142,6 +149,7 @@ struct PreparedGqaWindowAppendFacts {
     bool window_replay = false;     // ResidentForwardPrograms::active_window_lanes() is set
     bool cohort_replay = false;     // the replay is the active cohort lanes
     bool lane_store_backend = false;
+    bool multiple_rows = false;
     bool cache_lanes_bound = false; // bind_prepared_gqa_cache_lanes answered slots != 0
     bool taped = false;             // some visit binds a convolution tape
     bool tape_planes_bound = false; // both tape planes resolve through the slot directory
@@ -153,6 +161,7 @@ struct PreparedGqaWindowAppendFacts {
     if (!facts.prologue) return PreparedGqaWindowAppend::prologue_off;
     if (!facts.window_replay || facts.cohort_replay) return PreparedGqaWindowAppend::not_window;
     if (!facts.lane_store_backend) return PreparedGqaWindowAppend::backend;
+    if (!facts.multiple_rows) return PreparedGqaWindowAppend::one_row;
     if (!facts.cache_lanes_bound) return PreparedGqaWindowAppend::cache_unbound;
     if (facts.taped && !facts.tape_planes_bound) return PreparedGqaWindowAppend::tape_unbound;
     return PreparedGqaWindowAppend::prologue;
@@ -165,10 +174,23 @@ struct PreparedGqaWindowAppendFacts {
         case PreparedGqaWindowAppend::prologue_off: return "prologue_off";
         case PreparedGqaWindowAppend::not_window: return "not_window";
         case PreparedGqaWindowAppend::backend: return "backend";
+        case PreparedGqaWindowAppend::one_row: return "one_row";
         case PreparedGqaWindowAppend::cache_unbound: return "cache_unbound";
         case PreparedGqaWindowAppend::tape_unbound: return "tape_unbound";
+        case PreparedGqaWindowAppend::count: break;
     }
     return "unknown";
+}
+
+inline void report_prepared_gqa_window_append_decline(PreparedGqaWindowAppend decision) {
+    using Decision = PreparedGqaWindowAppend;
+    if (decision == Decision::prologue || decision == Decision::lever_off || decision == Decision::count) return;
+    static std::array<std::atomic<bool>, static_cast<std::size_t>(Decision::count)> reported{};
+    if (!reported[static_cast<std::size_t>(decision)].exchange(true, std::memory_order_relaxed)) {
+        profile::record_decline({prepared_gqa_prologue_lever_name(PreparedGqaPrologueLever::window_append),
+            "1", "0", profile::DeclineOrigin::backend, "prepared GQA verify window",
+            prepared_gqa_window_append_name(decision)}, std::cerr);
+    }
 }
 
 inline bool prepared_gqa_paged_store_admits(attn::kv_grouped_rows::Pages pages, kv::Form form,

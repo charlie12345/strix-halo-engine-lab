@@ -12,6 +12,7 @@
 #include "cuda/core/grouped_w4a4.hpp"
 #include "cuda/core/arch/sm120/grouped_w4a4.cuh"
 #include "moe_core/expert_tile_plan.hpp"
+#include "strix/env_flags.hpp"
 
 #include <cuda_runtime.h>
 
@@ -375,6 +376,9 @@ void fused_comparison(bool mx, std::mt19937& rng, unsigned hidden = 256U) {
         std::vector<float> ref(tokens.size()), got(tokens.size()), replay(tokens.size());
         CK(cudaMemcpy(ref.data(), output, output_bytes, cudaMemcpyDeviceToHost));
         if (mx) {
+            const bool enabled = strix::env_flag_default_off(cuda_moe::kMxfp8GateQuantizeEnv);
+            const bool eligible = sm::select_small_m_tile(l.plan.tile, hidden).outputs == 64U;
+            check(activated == (enabled && eligible), "MXFP8 split gate-up epilogue admission", rows, hidden);
             CK(cudaMemcpy(gate_image.data(), arena + l.image, image_bytes, cudaMemcpyDeviceToHost));
             std::size_t first = image_bytes;
             for (std::size_t i = 0U; i < image_bytes && first == image_bytes; ++i)
@@ -437,7 +441,7 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, device));
     if (prop.major != 12) {
         std::printf("SKIP: small-M grouped W4A4 needs sm_120 (found sm_%d%d)\n", prop.major, prop.minor);
-        return 0;
+        return argc > 1 ? 77 : 0;
     }
     std::mt19937 rng(20261205U);
     if (argc == 2 && std::strcmp(argv[1], "--fused-only") == 0) {

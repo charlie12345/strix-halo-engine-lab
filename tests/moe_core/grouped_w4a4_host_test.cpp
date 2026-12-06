@@ -245,10 +245,11 @@ void run_all() {
                   [] { return run<NvOtherCombine>({}); }, "dispatch: other combine falls back to split");
     split_matches([] { return run<MxGelu>({5U, gw::Activations::mxfp8, 0U, gemm::Body::grouped_mxfp8}); },
                   [] { return run<MxGelu>({5U, gw::Activations::mxfp8}); }, "dispatch: MXFP8 non-swiglu falls back");
-    check(calls.last.gate_cap == 0.0F && calls.last.up_cap == 0.0F, "dispatch: MXFP8 split has no epilogue caps");
+    check(calls.last.gate_cap == 0.0F && calls.last.up_cap == 0.0F, "dispatch: MXFP8 non-SwiGLU has no epilogue caps");
     split_matches([] { return run<MxFused>({5U, gw::Activations::mxfp8, 0U, gemm::Body::grouped_mxfp8}); },
                   [] { return run<MxFused, SplitOnlyBackend>({5U, gw::Activations::mxfp8}); },
                   "dispatch: backend without fused body falls back");
+    check(calls.last.gate_cap == 10.0F && calls.last.up_cap == 12.0F, "dispatch: MXFP8 split receives the SwiGLU caps");
     split_matches([] { return run<NvHugeCaps>({5U, gw::Activations::nvfp4, 0U, gemm::Body::grouped_w4a4}); },
                   [] { return run<NvHugeCaps>({}); }, "dispatch: NVFP4 overflowing row scale falls back");
     const auto split_bytes = sm::layout(5U, NvFused::top_k, NvFused::experts, NvFused::hidden, NvFused::intermediate).bytes;

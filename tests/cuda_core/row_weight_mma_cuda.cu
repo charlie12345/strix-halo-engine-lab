@@ -14,6 +14,7 @@
 #include <iostream>
 #include <limits>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -174,8 +175,12 @@ void exercise(lp::Operand weights, unsigned k, cudaStream_t stream) {
                             if (sum > 0.0) worst = std::fmax(worst, error / sum);
                             const double tolerance = int8 ? std::ldexp(std::fabs(ref), -20) + std::ldexp(sum, -24)
                                                           : std::ldexp(std::fabs(ref), -7) + std::ldexp(sum, -7);
-                            require(error <= tolerance, where + ": host reference of the quantised operands (error " +
-                                    std::to_string(error) + ", sum |terms| " + std::to_string(sum) + ")");
+                            if (error > tolerance) {
+                                std::ostringstream text;
+                                text << std::scientific << where << ": host reference of the quantised operands (cell "
+                                     << r << ',' << c << " error " << error << ", sum |terms| " << sum << ')';
+                                throw std::runtime_error(text.str());
+                            }
                         }
                 }
             }

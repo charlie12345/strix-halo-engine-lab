@@ -2117,7 +2117,14 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
         prefill_da16()&&prefill_core2()==0U&&prefill_small()==0U&&clear_words==request.shape.hidden&&
         request.shape.hidden/64U>=5U&&request.shape.rows/64U>=5U&&
         reinterpret_cast<std::uintptr_t>(rows.input.base)%16U==0U&&rows.input.stride%16U==0U;
-    if(rows.route_bf16 && (!certificate || prefill_core2()!=0U || q20 || (down_type!=7U && down_type!=8U)))
+    // GSQ experts: the GSQ FP16 down stores the BF16 slot image itself (down_prefill_f16g<..., RouteBf16>); the caller's
+    // base ordered merge reads it. No I8 plane there (DA16 certificate writer only).
+    const bool gsq_route=rows.route_bf16&&q20;
+    if(gsq_route&&(!f16||rows.route_i8||(down_type!=gsq_a8::type_q2_0&&down_type!=gsq_a8::type_iq4_nl)||
+        !rows.rawdots.base||rows.rawdots.stride%alignof(std::uint16_t)!=0U||
+        rows.rawdots.stride<strix::moe_route_row_bytes(request.shape.hidden,request.shape.top_k,true)))
+        throw std::invalid_argument("MoE route BF16 on GSQ experts requires the GSQ FP16 WMMA down (Q2_0 / IQ4_NL), no I8 plane");
+    if(rows.route_bf16 && !gsq_route && (!certificate || prefill_core2()!=0U || (down_type!=7U && down_type!=8U)))
         throw std::invalid_argument("MoE route BF16 requires DA16 certificate writer and matching ordered merge");
     if(rows.route_i8) {
         const auto layout=strix::moe_route_i8_layout(request.shape.hidden,request.shape.top_k);
@@ -2232,10 +2239,14 @@ void enqueue_prefill(const Request& request,const PrefillRows& rows,unsigned cou
                 STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(project_prefill_f16g<G,Tune>),dim3(request.shape.rows/Outs,batches),dim3(Threads),0,
                     stream,gate,up,rows,request.shape.hidden,request.shape.rows,a16);
             };
-            const auto down=[&]<std::uint32_t D>() {
-                prefill_resources<down_prefill_f16g<D,Tune>,Threads>("down_gsq",Tune);
-                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<D,Tune>),dim3(request.shape.hidden/Tile::Columns,batches),dim3(Threads),0,
+            const auto down_as=[&]<std::uint32_t D,bool RouteBf16>(const char* name) {
+                prefill_resources<down_prefill_f16g<D,Tune,RouteBf16>,Threads>(name,Tune);
+                STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(down_prefill_f16g<D,Tune,RouteBf16>),dim3(request.shape.hidden/Tile::Columns,batches),dim3(Threads),0,
                     stream,down_weights,rows,request.shape.hidden,request.shape.rows);
+            };
+            const auto down=[&]<std::uint32_t D>() {
+                if(gsq_route)down_as.template operator()<D,true>("down_gsq_route_bf16");
+                else down_as.template operator()<D,false>("down_gsq");
             };
             switch(request.gate_type) {
             case gsq_a8::type_q2_0: gate_up.template operator()<gsq_a8::type_q2_0>(); break;

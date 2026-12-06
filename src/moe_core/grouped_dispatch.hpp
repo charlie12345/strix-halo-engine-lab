@@ -128,6 +128,9 @@ struct CudaBackend {
     static constexpr auto fits = cuda::core::mma::microscaled::fits;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto fits_matrix_tile = cuda::core::mma::microscaled::fits_tile<Format>;
+    // Decode-form tile of the down projection with the activation prologue (Workspace::activation_prologue).
+    static constexpr unsigned activated_down_rows = cuda::core::mma::microscaled::kDecodeRows;
+    static constexpr unsigned activated_down_outputs = cuda::core::mma::microscaled::kDecodeOutputs;
 
 #if defined(__CUDACC__)
     using Status = cudaError_t;
@@ -138,10 +141,15 @@ struct CudaBackend {
     static constexpr auto gather = grouped_rows::gather;
     template<weight::microscaled::MatrixFormat Format>
     static constexpr auto launch_projection = cuda::core::mma::microscaled::launch<Format>;
+    template<weight::microscaled::MatrixFormat Format>
+    static constexpr auto launch_activated_down = cuda::core::mma::microscaled::launch_activated_down<Format>;
     template<unsigned Experts, unsigned TopK>
     using Planner = device_grouped::Planner<Experts, TopK>;
     template<unsigned Experts, unsigned TopK>
     static constexpr auto materialize = device_grouped::enqueue<Experts, TopK>;
+    // One-launch plan of a short decode chunk (Workspace::sparse_plan; the tables PackedPlan + materialize write).
+    template<unsigned Experts, unsigned TopK>
+    static constexpr auto materialize_sparse = device_grouped::enqueue_sparse<Experts, TopK>;
     // FAST W4A4 operand class (moe_core/grouped_w4a4.hpp; sm_120 block-scaled FP4).
     static cudaError_t quantize_w4a4(const grouped_w4a4::QuantizeArgs<float>& a, cudaStream_t s, grouped_w4a4::ScaleRule r) {
         return cuda::core::grouped_w4a4::quantize(a, s, r);
@@ -427,7 +435,23 @@ struct Workspace {
     // combine launch runs the tail and *combine_tail_done is set; otherwise the caller runs its own launches.
     const grouped_rows::CombineWindowTail* combine_tail{};
     bool* combine_tail_done{};
+    // Visit cut, site moe_plan (CUDA): the CSR tables, the two permutations and the tile descriptors of a short decode
+    // chunk come from one launch (device_grouped::enqueue_sparse) instead of the scratch clear, count, scan, scatter
+    // and materialize launches. Integer tables: the same words wherever both write (device_grouped::sparse_plan_admits).
+    bool sparse_plan{};
+    // Visit cut, site expert_prologue (CUDA, BF16 operands): the down projection computes its BF16 activation pairs
+    // from the gate-up FP32 rows with the activation launch's function (no activation launch) and stores its sums in
+    // the BF16 rows' bytes, dead once gate-up has read the gathered tokens; the combine reads them there.
+    bool activation_prologue{};
 };
+
+// Bytes of the BF16 rows hold the FP32 down rows of the prologue form (the buffers are sized for the largest chunk).
+template<class Config>
+constexpr bool activation_prologue_fits(const Workspace& workspace, std::size_t assignments) {
+    return workspace.bf16.size() * sizeof(std::uint16_t) >= assignments * Config::hidden * sizeof(float);
+}
+// Launches of the expert stage of a grouped BF16 visit: gather, gate-up, activation, down.
+constexpr unsigned expert_stage_launches(bool prologue) { return prologue ? 3U : 4U; }
 
 struct Bf16Combine;
 
@@ -1444,6 +1468,32 @@ inline typename Backend::Status enqueue_visit(
         if constexpr (in_place) status = project<Config, Backend>(plan.physical_layer, rows_in_place(gate_up), stream);
         else status = project_rows(gate_up);
         if (status != Backend::success) return status;
+        if constexpr (!in_place && requires {
+                          Backend::template launch_activated_down<weight::microscaled::MatrixFormat::nvfp4>;
+                          Config::Activation::form; Config::Activation::gate_cap; Config::Activation::up_cap; }) {
+            using weight::microscaled::MatrixFormat;
+            const auto format = Config::format(plan.physical_layer);
+            auto* const down_rows = reinterpret_cast<float*>(workspace.bf16.data());
+            const grouped_microscaled::ActivatedDown source{workspace.fp32.data(), down_rows, Config::Activation::gate_cap,
+                                                            Config::Activation::up_cap};
+            if (workspace.activation_prologue && !workspace.calibration && !native_mxfp8 &&
+                (format == MatrixFormat::nvfp4 || format == MatrixFormat::mxfp8) &&
+                Config::Activation::form == expert_activation::Form::softcapped_swiglu &&
+                expert_activation::fits_form(Config::Activation::form, Config::Activation::gate_cap,
+                                             Config::Activation::up_cap) &&
+                reinterpret_cast<std::uintptr_t>(workspace.bf16.data()) % alignof(float) == 0U &&
+                activation_prologue_fits<Config>(workspace, assignments) &&
+                grouped_microscaled::activated_down_admits(down, source, Backend::activated_down_rows,
+                                                           Backend::activated_down_outputs)) {
+                status = format == MatrixFormat::nvfp4
+                    ? Backend::template launch_activated_down<MatrixFormat::nvfp4>(down, source, stream)
+                    : Backend::template launch_activated_down<MatrixFormat::mxfp8>(down, source, stream);
+                if (status != Backend::success) return status;
+                return launch_combine<Config>(
+                    {down_rows, Config::hidden, plan.combine_rows.data(), plan.assignment_weights.data(), plan.rows,
+                     Config::top_k, Config::hidden, output.data(), Config::hidden, plan.failure}, workspace, stream);
+            }
+        }
         status = Config::Activation::launch({workspace.fp32.data(), workspace.bf16.data(), assignments,
                                             Config::intermediate, gate_width, Config::intermediate, plan.failure,
                                             expert_activation::Form::softcapped_swiglu, release_tall_pdl<Backend>()},
@@ -1630,8 +1680,12 @@ inline typename Backend::Status enqueue_resident(
     if (!detail::preflight_visit<Config, Backend>(plan, input, output, workspace, visit))
         return status_at("projection geometry or workspace admission", Backend::invalid_value);
 
-#if defined(__HIPCC__)
     [[maybe_unused]] bool sparse_plan = false;
+#if defined(__CUDACC__) && !defined(__HIPCC__)
+    if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; })
+        sparse_plan = workspace.sparse_plan && device_grouped::sparse_plan_admits(args);
+#endif
+#if defined(__HIPCC__)
     if constexpr (requires { Backend::register_decode; }) {
         constexpr unsigned k64 = grouped_microscaled::kRegisterDecodeStageK;
         const bool short_wmma = schedule == grouped_microscaled::Schedule::short_wmma;
@@ -1765,7 +1819,7 @@ inline typename Backend::Status enqueue_resident(
         if (status != Backend::success) return status_at("expert routing", status);
         serve::step_family(serve::StepFamily::moe_plan, stream);
         status = [&] {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
             if constexpr (requires { Backend::template materialize_sparse<Config::experts, Config::top_k>; }) {
                 if (sparse_plan)
                     return Backend::template materialize_sparse<Config::experts, Config::top_k>(args, stream);

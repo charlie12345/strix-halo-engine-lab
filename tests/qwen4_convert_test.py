@@ -186,7 +186,11 @@ def test_layout(tmp):
     check(err4 < 0.06, "q4_k dequant close (%g)" % err4)
     # --ple-type: the PLE table in another gather type, everything else byte-equal to the default (IQ4_NL) q4_k pack
     table = np.concatenate(shards).astype(np.float32)
-    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
+    def deq_q8_0(raw, rows, k):
+        b = np.frombuffer(raw, np.uint8).reshape(-1, 34)
+        return (b[:, 2:].view(np.int8).astype(np.float32) * b[:, :2].copy().view(np.float16).astype(np.float32)).reshape(rows, k)
+    for name, gt, deq in (("q5_1", cv.GGML_Q5_1, gq_quant.dequant_q5_1), ("q8_0", cv.GGML_Q8_0, deq_q8_0),
+                          ("iq4_nl", cv.GGML_IQ4_NL, gq_quant.dequant_iq4_nl)):
         outp = os.path.join(tmp, "m4-%s.gguf" % name)
         recp = cv.convert(hf, outp, "q4_k", ple_type=name)
         _, TP = read_gguf(outp)
@@ -196,6 +200,12 @@ def test_layout(tmp):
         y = deq(pt[2], table.shape[0], table.shape[1])
         rel = np.sqrt(((y - table) ** 2).mean()) / np.sqrt((table ** 2).mean())
         check(rel < 0.12, "ple %s relative rms error %g" % (name, rel))
+        if name == "q8_0":
+            check(rel < 0.01, "ple q8_0 relative rms error %g" % rel)
+            import ref_forward
+            pp = ref_forward.PackPle(outp)
+            check(pp.type == "Q8_0" and all(np.array_equal(pp.row(r).numpy(), y[r]) for r in (0, 1, table.shape[0] - 1)),
+                  "reference PackPle reads the Q8_0 rows the pack stores")
         if name == "iq4_nl":
             check(all(TP[n] == T4[n] for n in T4), "explicit iq4_nl = the q4_k default")
         # --repack-ple: the BF16-PLE q4_k pack re-stored gives the converter's bytes, without the release
@@ -211,6 +221,25 @@ def test_layout(tmp):
         recr = cv.convert(hf, outr, "q4_k", ple_type=name, reuse=out4)
         check(recr["main"]["reused_tensors"] == len(T4) - (0 if name == "iq4_nl" else 1) and
               open(outr, "rb").read() == open(outp, "rb").read(), "--reuse gives the same bytes (%s)" % name)
+    # --dense-bf16: only the per-token dense matrices change type (Q8_0 -> BF16, release values); embedding / head
+    # stay Q8_0 and every other tensor is byte-equal to the default q4_k pack
+    outd = os.path.join(tmp, "m4-dense-bf16.gguf")
+    recd = cv.convert(hf, outd, "q4_k", dense_bf16=True)
+    _, TD = read_gguf(outd)
+    dense = [n for n in TD if cv.DENSE_BF16_RE.match(n)]
+    check(recd["dense_bf16"] and len(dense) >= 10 and all(TD[n][0] == cv.GGML_BF16 and T4[n][0] == cv.GGML_Q8_0
+          for n in dense), "dense matrices stored BF16 (%d)" % len(dense))
+    check(any(n.endswith("hc_attn_down.weight") for n in dense) and any(n.endswith("ffn_down_shexp.weight") for n in dense)
+          and any(n.endswith("ssm_out.weight") for n in dense), "dense set covers hyper-connection, shexp and GDN out")
+    check(TD["token_embd.weight"] == T4["token_embd.weight"] and TD["output.weight"] == T4["output.weight"],
+          "embedding and head keep Q8_0")
+    check(all(TD[n] == T4[n] for n in T4 if n not in dense), "only the dense matrices change")
+    try:
+        cv.convert(hf, os.path.join(tmp, "x.gguf"), "q4_k", plan_only=True, dense_bf16=True,
+                   take=([out4], r"attn_q\.weight$"))
+        raise AssertionError("--take-from of a dense matrix accepted with --dense-bf16")
+    except cv.Refused as e:
+        check("--dense-bf16 matrix" in str(e), "dense take refusal: %s" % e)
     try:
         cv.convert(hf, os.path.join(tmp, "x.gguf"), "bf16", plan_only=True, ple_type="iq4_nl")
         raise AssertionError("lossy PLE accepted for the bf16 reference")

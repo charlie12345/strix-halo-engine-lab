@@ -299,6 +299,25 @@ int main() {
         for (auto& t : exact.info.tensors)
             if (t.name.find("_exps") != std::string::npos) t.ggml_type = q8_0;
         check(!strix::qwen_packs::admit_qwen4_pack(exact.info).pack, "Q8_0 experts: no TURBO-class label");
+        auto h32 = udp;
+        constexpr auto rotated = strix::moe_core::h32::gguf_type;
+        for (auto& t : h32.info.tensors)
+            if (t.name.ends_with("_exps.weight")) t.ggml_type = rotated;
+        const auto geom = strix::gguf::tensor_type_geometry(rotated);
+        check(geom && geom->block_elements == 32 && geom->block_bytes == 18, "H32 IQ4_NL wire geometry");
+        const auto h32_pack = strix::qwen_packs::admit_qwen4_pack(h32.info);
+        check(h32_pack.pack && h32_pack.pack->id == strix::qwen_packs::qwen4_h32_pack_id &&
+              strix::qwen_packs::turbo_class(*h32_pack.pack), "H32 experts use the explicit TURBO pack identity");
+        strix::qwen_packs::require_qwen4_h32_pack(h32.info, true);
+        const auto refuses_h32 = [](const auto& info, bool turbo_tier) {
+            try { strix::qwen_packs::require_qwen4_h32_pack(info, turbo_tier); }
+            catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        check(refuses_h32(h32.info, false), "H32 pack requires TURBO");
+        for (auto& t : h32.info.tensors)
+            if (t.name == "blk.0.ffn_up_exps.weight") t.ggml_type = q8_0;
+        check(refuses_h32(h32.info, true), "H32 mixed basis is refused");
         auto ple = udp;  // an IQ4_NL PLE table with Q8_0 embedding/head is neither UD nor UD+5
         for (auto& t : ple.info.tensors)
             if (t.name == "per_layer_token_embd.weight") t.ggml_type = iq4_nl;

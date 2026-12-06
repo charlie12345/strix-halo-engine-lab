@@ -1,5 +1,7 @@
 #include "strix/execution_buffers.hpp"
 
+#include "moe_core/route_validation.hpp"
+
 #include "strix/indexed_attention_workspace.hpp"
 #include "strix/moe_q4k_a8_runtime.hpp"
 
@@ -98,11 +100,20 @@ ExecutionBufferPlan build_serial_execution_buffer_plan(
             model.num_experts_per_token,
             request.index_element_bytes);
 
+    if (moe_core::serial_route_validation(request.moe_route_validation, request.parallel_moe_router,
+            request.logical_rows, 1U) && request.index_element_bytes == sizeof(std::uint32_t))
+        plan.route_index_bytes = checked_add(moe_core::route_status_offset(model.num_experts_per_token),
+            moe_core::route_status_bytes);
+
     plan.route_weight_bytes =
         product(
             request.logical_rows,
             model.num_experts_per_token,
             request.control_element_bytes);
+
+    if (request.shared_router_gate && request.logical_rows == 1U && request.parallel_moe_router &&
+        request.control_element_bytes == sizeof(float))
+        plan.route_weight_bytes = checked_add(plan.route_weight_bytes, sizeof(float));
 
     plan.logits_bytes =
         product(

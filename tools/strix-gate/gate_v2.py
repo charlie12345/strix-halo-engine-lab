@@ -392,7 +392,9 @@ def check_teacher_prompt_capture(stderr_bytes, *, input_rows, head_rows, tier, w
         raise GateError(f"{what}: scored rows do not cover the tiled prompt")
     if receipt.get("tier") != tier or receipt.get("grouped_moe") is not True:
         raise GateError(f"{what}: expected grouped prompt MoE under tier {tier}")
-    executed = b"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)" in stderr_bytes.splitlines()
+    lines = stderr_bytes.splitlines()
+    executed = (b"MoE prompt rows: grouped FP16 WMMA K-quant envelope (FAST, unqualified)" in lines or
+                (tier == "turbo" and b"MoE prompt rows: grouped FP16 WMMA H32 IQ4_NL (TURBO, unqualified)" in lines))
     if (receipt.get("moe_wmma") is not wmma or executed != wmma or
             b"prompt MoE WMMA declined for a step:" in stderr_bytes):
         raise GateError(f"{what}: prompt MoE WMMA execution differs from the declared arm")

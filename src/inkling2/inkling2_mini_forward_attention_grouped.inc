@@ -37,7 +37,7 @@
                                     : std::span<std::uint16_t>(operand_rows, std::size_t{max_rows_} * kQueryWidth);
 #endif
         const auto* lag = mini_convolution_layer(lag_weights_.data(), visit);
-        auto* failure = flags_.data() + visit.logical_layer;
+        auto* failure = active_flags().data() + visit.logical_layer;
         [[maybe_unused]] const auto* step = programs_.capture_descriptor();  // HIP split workspaces
         // The one-row step's position, or a captured verify window's first row (its clips take + row).
         const auto* device_position = programs_.capture_position();

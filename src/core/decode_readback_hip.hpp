@@ -1,6 +1,7 @@
 #pragma once
 
 #include "strix/device/runtime.hpp"
+#include "strix/device/hip_completion_wait.hpp"
 #include "strix/serial_request.hpp"
 
 #include <array>
@@ -74,7 +75,7 @@ public:
         counts_[slot] = steps;
     }
     [[nodiscard]] std::span<const std::uint32_t> wait(std::uint32_t slot) {
-        device::native::check(hipEventSynchronize(events_[slot].handle), "wait for decode reply");
+        device::native::check(device::hip_wait_event(events_[slot].handle), "wait for decode reply");
         const auto count = counts_[slot];
         counts_[slot] = 0;
         pending_ = counts_[0] != 0U || counts_[1] != 0U;

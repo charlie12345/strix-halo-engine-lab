@@ -1,4 +1,5 @@
 #pragma once
+#include "strix/spec/mtp/hip_mtp_device_accept.hpp"
 #include <strix/weight/family.hpp>
 
 #include "strix/ple_table.hpp"
@@ -189,7 +190,7 @@ inline Environment requested_prefill_environment(Get get) {
             "STRIX_QSA_UNION_MERGE", "STRIX_QSA_SCORE_ROWS64", "STRIX_QSA_SCORE_SPLIT_LOADS", "STRIX_QSA_INDEX_BAND", "STRIX_QSA_POOL_PACKED", "STRIX_QSA_DECODE_POOL",
             "STRIX_QSA_DECODE_SELECT", "STRIX_QSA_DECODE_POOL_BF16", "STRIX_QSA_DECODE_POOL_CHECK", "STRIX_PREFILL_MOE_MERGE_VEC", "STRIX_QSA_CACHE_ONLY", "STRIX_PREFILL_FINAL_CONE", "STRIX_HOST_WAIT", "STRIX_QWEN_ROUTER_BF16", "STRIX_Q6P",
             "STRIX_QPF2K_GDN_CHUNK16", "STRIX_QPF2K_GDN_CHUNK16_MAX_ROWS", "STRIX_QPF2K_GDN_COOP_LAUNCH",
-            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
+            "STRIX_QSA_DECODE_FUSED_MAXIMA", "STRIX_QSA_DECODE_ATTN_V2", "STRIX_QSA_DECODE_VALUE_V2", "STRIX_MOE_ROUTE_VALIDATE_FUSED", "STRIX_MOE_R1_GLUE_FUSE", "STRIX_MOE_R1_TAIL_FOLD", "STRIX_QWEN_DECODE_FUSE",
             "STRIX_QPF2K_COMPACT_IMAGES", "STRIX_QPF2K_COMPACT_INPUTS", "STRIX_QSA_NORM_APPEND", "STRIX_GDN_PREFILL_BF16_WORKSPACE", "STRIX_QPF2K_INDEX_BATCH", "STRIX_EAGER_CODE_LOAD", "HIP_ENABLE_DEFERRED_LOADING", "STRIX_QPF2K_EARLY_SETUP", "STRIX_CTX_EXACT_MEMORY", "STRIX_QSA_SCORE_RING", "STRIX_QSA_SCORE_RING_ROWS", "STRIX_TERMINAL_LOGITS_ARENA",
             "STRIX_SESSION_CACHE", "STRIX_SESSION_DISK", "XDG_CACHE_HOME", "HOME",
             "STRIX_MTP_CONTROLLER", "STRIX_MTP_SERVE_WIDE",
@@ -2129,6 +2130,24 @@ inline void resolve_moe_decode_dot2(Options& o, bool gfx1151, bool paired, std::
     if (!o.moe_decode_dot2)
         error = "STRIX_MOE_DECODE_DOT2=1 requires FAST/TURBO serial wave-row decode on gfx1151 without MTP";
 }
+inline void resolve_qsa_decode_split_k(Options& o, bool gfx1151, bool paired, std::string& error) {
+    o.qsa_decode_split_k = false;
+    const auto* entry = o.product_profile.find("qsa_decode_split_k");
+    if (!entry || entry->value == "0") return;
+    if (entry->value != "1") {
+        error = "STRIX_QSA_DECODE_SPLIT_K expects 0 or 1";
+        return;
+    }
+    const auto tier = o.product_profile.profile;
+    o.qsa_decode_split_k = (tier == profile::Name::fast || tier == profile::Name::turbo) && !o.baseline &&
+        gfx1151 && !paired && o.execution.mode == DecodeExecutionMode::eager && !o.mtp.enabled &&
+        (!o.http_serve || pinned_http_single_route(o)) && !o.http_batch &&
+        o.serving_tensor_cohort_rows == 1U && o.serving_concurrency == 1U &&
+        !o.qsa_hierarchical_selection && o.qsa_gqa_heads_per_block == 1U;
+    if (!o.qsa_decode_split_k)
+        error = "STRIX_QSA_DECODE_SPLIT_K=1 requires FAST/TURBO eager single-request decode on gfx1151 without MTP or grouped QSA";
+}
+
 inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
     const ModelContract& model, const gguf::FileInfo& info, const ModelManifest& manifest,
     std::string_view content, const PrefillCapabilities& capabilities, const PrefillMemory& memory) {
@@ -2228,6 +2247,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         break;
     }
     resolve_moe_decode_dot2(o, capabilities.target_qualified, request.paired_prefill, result.error);
+    if (result.error.empty()) resolve_qsa_decode_split_k(o, capabilities.target_qualified, request.paired_prefill, result.error);
     const auto direct=moe_direct_b_policy(o,result.environment,manifest,capabilities.fp16_operands);
     o.prefill_moe_direct_b_requested=direct.requested;
     o.prefill_moe_direct_b=direct.effective;
@@ -2237,6 +2257,7 @@ inline EffectiveConfig resolve_effective_config(const RequestedOptions& request,
         static const bool noted = [&] {
             strix::profile::all_on::engaged("STRIX_QPF2K_MOE_DIRECT_B", direct.effective, direct.reason, std::cerr);
             strix::profile::all_on::engaged("STRIX_MTP_DEVICE_HANDOFF", o.mtp.enabled, "no MTP route", std::cerr);
+            static_cast<void>(hip_mtp_continuation_enabled());
             strix::profile::all_on::engaged("STRIX_MTP_SAMPLED_ACCEPT", o.http_serve || (o.mtp.enabled && o.mtp.sample_temperature > 0.0),
                 o.mtp.enabled ? "greedy decoding has no sampled acceptance" : "no MTP route", std::cerr);
             return true;
@@ -2570,6 +2591,8 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         }
         out << "},";
     }
+    if (o.mtp.history_copy!=lookup::HistoryCopyMode::off)
+        out << "\"mtp_history_copy\":" << mtp_history_copy_policy(o).dump() << ',';
     out << "\"measurement\":{\"logits_capture\":"
         << (config.environment.contains("STRIX_BITCALC_LOGITS_OUT") ? "true" : "false")
         << ",\"forced_tokens\":"
@@ -2645,6 +2668,7 @@ inline std::string effective_config_json(const EffectiveConfig& config) {
         << (o.prefill_moe_direct_b_requested ? ",\"prefill_moe_direct_b\":"+moe_direct_b_json(true,o.prefill_moe_direct_b,
             o.prefill_moe_direct_b_reason,o.prefill_moe_direct_b_bytes) : std::string{})
         << (o.moe_decode_dot2 ? ",\"moe_decode_dot2\":true" : "")
+        << (o.qsa_decode_split_k ? ",\"qsa_decode_split_k\":true" : "")
         << ",\"prefill_moe_route_bf16\":" << (o.prefill_moe_route_bf16 ? "true" : "false")
         << ",\"prefill_storage_identity\":" << ((numerical_profile_pair(o).fast_components & kFastPrefillMoe) ?
             serve::Json(moe_prefill_storage_name(o.prefill_moe_route_bf16)).dump() : "null")

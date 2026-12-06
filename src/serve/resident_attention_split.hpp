@@ -70,13 +70,14 @@ private:
 class ResidentStepAttentionSplit {
 public:
     [[nodiscard]] bool configure(bool supported_kv, bool selected, cuda_core::PreparedDecodeLanes layout,
-                                 unsigned heads, unsigned dim, unsigned mixed_rows, unsigned context, unsigned workspace_rows = 128U) {
+                                 unsigned heads, unsigned dim, unsigned mixed_rows, unsigned context) {
         if (!supported_kv) return false;
         if (selected) {
             using Row = attn::DecodeRowSplit;
-            // Scratch size controls how many rows the launch covers at once.
-            // The context only bounds the allocation. Replays use row positions.
-            const unsigned rows = std::clamp(mixed_rows, 64U, workspace_rows);
+            // Scratch size controls how many rows the launch covers at once
+            // (row_split_workspace_rows). The context only bounds the
+            // allocation. Replays use row positions.
+            const unsigned rows = row_split_workspace_rows(mixed_rows);
             workspace_.emplace(Row::workspace_floats(rows, Row::capacity(context), heads, dim));
             return false;
         }

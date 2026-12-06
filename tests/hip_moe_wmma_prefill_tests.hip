@@ -4,6 +4,7 @@
 // summary word) must be identical. Default mode: the bitwise cases. "bench": timing per form.
 #include "strix/hip_moe_q4k_a8_known_rows.hpp"
 #include "strix/hip_ggml_weight_formats.hpp"
+#include "strix/moe/h32.hpp"
 #include "strix/deferred_moe_status.hpp"
 #include "strix/moe_route_bf16.hpp"
 #include "strix/hip_qwen_moe_prepared.hpp"
@@ -815,6 +816,78 @@ void bench(const Case& c, int reps) {
             ms[ms.size() / 2], ms.front(), c.rows, 2.0 * macs / (ms[ms.size() / 2] * 1e9));
     }
     (void)hipEventDestroy(start); (void)hipEventDestroy(stop);
+}
+// With an impulse in column zero and a constant stored K32 block, the dot
+// is -sqrt(32) * impulse * scale. The fixture exercises both rotations
+// through the same CSR prompt entry used by the engine.
+bool h32_prompt_fixture() {
+    constexpr unsigned Rows=16U, Width=256U, DownColumn=17U, RowBytes=Width/32U*18U;
+    constexpr auto Type=strix::moe_core::h32::gguf_type;
+    Buffer input(Rows,2U*Width),routes(Rows,4U),route_weights(Rows,4U),output(Rows,2U*Width),status(1U,4U);
+    Buffer gate(1U,Width*RowBytes),up(1U,Width*RowBytes),down(1U,Width*RowBytes);
+    const auto upload=[](const Buffer& target,const void* bytes,std::size_t n) {
+        check(hipMemcpy(target.base,bytes,n,hipMemcpyHostToDevice),"H32 fixture upload");
+    };
+    const auto expert=[&](const Buffer& target,unsigned row,std::uint16_t scale) {
+        std::vector<unsigned char> bytes(Width*RowBytes);
+        auto* b=bytes.data()+row*RowBytes;
+        b[0]=static_cast<unsigned char>(scale);
+        b[1]=static_cast<unsigned char>(scale>>8U);
+        std::fill_n(b+2,16,static_cast<unsigned char>(0x88U));  // both nibbles decode to 1
+        upload(target,bytes.data(),bytes.size());
+    };
+    expert(gate,0U,0x2c00U);  //  1/16
+    expert(up,0U,0xb000U);    // -1/8
+    expert(down,DownColumn,0x4000U);
+    std::vector<std::uint16_t> x(input.bytes/2U);
+    std::vector<unsigned> ids(routes.bytes/4U);
+    std::vector<float> weights(route_weights.bytes/4U);
+    for(unsigned r=0;r<Rows;++r) {
+        x[r*input.stride/2U]=(r&1U)?0xbf80U:0x3f80U;
+        weights[r*route_weights.stride/4U]=1.0F;
+    }
+    upload(input,x.data(),x.size()*sizeof(x[0]));
+    upload(routes,ids.data(),ids.size()*sizeof(ids[0]));
+    upload(route_weights,weights.data(),weights.size()*sizeof(weights[0]));
+    kr::KQuantPromptRows p;
+    p.rows=Rows;p.hidden=Width;p.intermediate=Width;p.experts=1U;p.top_k=1U;
+    p.gate_type=Type;p.up_type=Type;p.down_type=Type;
+    p.gate=static_cast<const unsigned char*>(gate.base);p.up=static_cast<const unsigned char*>(up.base);
+    p.down=static_cast<const unsigned char*>(down.base);
+    p.input=input.rows<const void>();p.routes=routes.rows<const unsigned>();
+    p.route_weights=route_weights.rows<const float>();p.output=output.rows<void>();
+    p.status_or=static_cast<unsigned*>(status.base);
+    kr::reserve_kquant_prompt(Rows,Width,Width,1U,1U);
+    const auto run=[&] {
+        check(hipMemset(status.base,0,4U),"H32 fixture clear status");
+        kr::enqueue_kquant_prompt(p,nullptr);
+        check(hipDeviceSynchronize(),"H32 fixture drain");
+    };
+    run();
+    bool ok=status.read()[0]==0U;
+    const auto got=output.read();
+    for(unsigned r=0;r<Rows;++r) {
+        const float input_value=(r&1U)?-1.0F:1.0F;
+        const float root=std::sqrt(32.0F);
+        const float g=-root*input_value/16.0F,u=root*input_value/8.0F;
+        const float want=-2.0F*root*(g/(1.0F+std::exp(-g)))*u;
+        for(unsigned o=0;o<Width;++o) {
+            std::uint16_t bits=0U;
+            std::memcpy(&bits,got.data()+r*output.stride+2U*o,2U);
+            const float actual=std::bit_cast<float>(static_cast<std::uint32_t>(bits)<<16U);
+            const float expected=o==DownColumn?want:0.0F;
+            ok=ok&&std::abs(actual-expected)<=0.01F*std::abs(expected);
+        }
+    }
+    ids[0]=1U;
+    upload(routes,ids.data(),ids.size()*sizeof(ids[0]));
+    run();
+    const auto refused=output.read();
+    const bool fail_closed=status.read()[0]!=0U &&
+        std::all_of(refused.begin(),refused.begin()+2U*Width,[](auto byte){return byte==0U;});
+    std::printf("H32 IQ4_NL grouped FP16 prompt fixture %s (invalid route %s)\n",
+        ok?"PASS":"FAIL",fail_closed?"refused":"failed");
+    return ok&&fail_closed;
 }
 #include "hip_moe_route_bf16_fixture.inc"
 #include "hip_moe_tiers_fixture.inc"
@@ -2125,6 +2198,7 @@ int main(int argc, char** argv) {
             std::printf("f16: %u failed\n", failed);
             return failed ? 1 : 0;
         }
+        if (mode == "h32") return h32_prompt_fixture() ? 0 : 1;
         if (mode == "gsq") {
             // GSQ Q2_0 experts in the fast prefill profile: (1) byte-equivalence with the production FP16 kernels on
             // weights both formats hold, over FP16 schedule forms; (2) accuracy of the dot4 (form 1) and FP16 (form 3)

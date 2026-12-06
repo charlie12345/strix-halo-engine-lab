@@ -22,6 +22,10 @@ struct HipLaunchContext {
     ExecutionMemoryBinding ngram_output;
     // Separate eager first-error record; never selects graph-only kernel paths.
     ExecutionMemoryBinding deferred_moe_status;
+    // Closed verify window. Row zero uses the admitted pending input.
+    const std::uint32_t* mtp_device_drafts = nullptr;
+    std::uint64_t mtp_window_begin = 0;
+    std::uint32_t mtp_window_rows = 0;
 };
 inline thread_local const HipLaunchContext* active_hip_launch_context = nullptr;
 [[nodiscard]] inline const HipLaunchContext* current_hip_launch_context() noexcept {

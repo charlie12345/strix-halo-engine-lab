@@ -1,5 +1,6 @@
 #include "strix/lowprec/capability.hpp"
 #include "strix/q4k_a8_runtime.hpp"
+#include "strix/model_data/qwen4_35b_a3b.hpp"
 #include "strix/qwen/prefill_allocation.hpp"
 #include "strix/qwen_fused_rows.hpp"
 #include "strix/qwen_weight_packs.hpp"
@@ -13,6 +14,7 @@
 #include "strix/device/hip_gate.hpp"
 #include "strix/env_flags.hpp"
 #include "../src/core/chunk_contract.hpp"
+#include "../src/hip_hc_geometries.hpp"
 #include "qwen_pair_transport.hpp"
 #include "strix/qwen_prefill_pair.hpp"
 #include "strix/qwen_prefill_stages.hpp"
@@ -1305,6 +1307,7 @@ static int run_decode_entry(
     }
     if (options.print_model_graph || options.print_plan) {
         const auto weights = strix::qwen_fused::read_model_header(options.model_path);
+        strix::qwen_packs::require_qwen4_h32_pack(weights, options.product_profile.profile == strix::profile::Name::turbo);
         auto described_model = strix::qwen_description::resolve_described_model(weights);
         described_model.attention_kv_storage = options.attention_kv_storage;
         strix::qwen_description::refuse_unless_described(described_model, weights);
@@ -1506,6 +1509,7 @@ static int run_decode_entry(
     // sub-ranges of the same file (strix/qwen_fused_rows.hpp); a split-layout file is returned unchanged.
     strix::gguf::FusedRowReceipt fused_rows;
     const auto info = strix::qwen_fused::read_model_header(options.model_path, &fused_rows);
+    strix::qwen_packs::require_qwen4_h32_pack(info, options.product_profile.profile == strix::qwen::profile::Name::turbo);
     if (const auto* projection_pack = info.find_metadata("qwen4exp.ple.projection_pack")) {
         if (!projection_pack->string_value || *projection_pack->string_value != "turbo:qwen4-ple-proj-q8-v1")
             throw std::invalid_argument("unknown Qwen4 PLE projection pack");
@@ -2307,6 +2311,10 @@ static int run_decode_entry(
     const bool hc_splitk_projection = hc_splitk_f32 || (options.hc_splitk_capability && !graph_mode);
     catalog_config.splitk_hyper_projection = hc_splitk_projection;
     catalog_config.splitk_hyper_rows_eager = options.hc_splitk_capability && !graph_mode;
+    // The launcher the catalog and the known-window rows actually build (hc_geometries::splitk_launcher): a split-K
+    // request on a geometry outside the fast path without the eager rows lever stays non-split.
+    const bool hc_splitk_launcher = strix::hc_geometries::splitk_launcher(catalog_config.splitk_hyper_projection,
+        catalog_config.splitk_hyper_rows_eager, model.hidden_size, model.hc_count, model.hc_lowrank);
     catalog_config.splitk_deferred_norm = hc_deferred_norm;
     catalog_config.splitk_hyper_projection_fp64 = false;
     // FAST residual precision (row decode_f32_residual): FP32 HC streams and FP32 router input in the serial C1
@@ -2343,6 +2351,7 @@ static int run_decode_entry(
     catalog_config.hc_lane_chain_projection = options.hc_lane_chain_projection && !hc_splitk_projection;
     catalog_config.moe_wave_rows = options.moe_wave_rows;
     catalog_config.moe_decode_dot2 = options.moe_decode_dot2;
+    catalog_config.qsa_decode_split_k = options.qsa_decode_split_k;
     catalog_config.moe_wave_pair = options.moe_wave_pair;
     binding_request.lane_chain_hyper_output=options.lane_chain_hyper_output;
     binding_request.lane_chain_hyper_output_eligible_steps=lane_chain_steps;
@@ -2428,6 +2437,16 @@ static int run_decode_entry(
         buffer_request.stream_element_bytes = static_cast<std::uint32_t>(catalog_config.residual_precision.streams);
         buffer_request.fp32_router_input = catalog_config.residual_precision.fp32_router_input;
     }
+    buffer_request.moe_route_validation = !options.baseline &&
+        strix::envcfg::flag("STRIX_MOE_ROUTE_VALIDATE_FUSED", false);
+    const auto shared_gate_tier = options.product_profile.profile;
+    namespace shared_gate_model = strix::model_data::qwen4_35b_a3b;
+    buffer_request.shared_router_gate = !options.baseline && options.parallel_moe_router &&
+        model.gguf_architecture == shared_gate_model::source::architecture &&
+        model.hidden_size == static_cast<std::uint64_t>(shared_gate_model::dims::hidden) &&
+        model.num_experts == static_cast<std::uint64_t>(shared_gate_model::moe::experts) &&
+        (shared_gate_tier == strix::profile::Name::fast || shared_gate_tier == strix::profile::Name::turbo) &&
+        strix::envcfg::flag("STRIX_ROUTER_SHARED_GATE", false);
     buffer_request.q4k_a8g32_gate_up = options.q4k_a8g32_gate_up;
     buffer_request.grouped_exact_q51_down = options.grouped_exact_q51_down;
     buffer_request.moe_wave_rows = options.moe_wave_rows;
@@ -2493,6 +2512,8 @@ static int run_decode_entry(
                 "or in the prefill-only arithmetic of a fast prefill profile");
         auto prefill_binding_request = binding_request;
         auto prefill_buffer_request = buffer_request;
+        prefill_buffer_request.shared_router_gate = false;
+        prefill_buffer_request.moe_route_validation = false;
         prefill_binding_request.dense_a8 = prefill_buffer_request.dense_a8 = prefill_dense_a8;
         std::string gsq_moe_receipt;
         if (fast) {
@@ -2779,7 +2800,14 @@ static int run_decode_entry(
                   << " BF16 tensors, " << dense_q6p_pack->q6p_bytes << " bytes replace " << dense_q6p_pack->replaced_bytes
                   << (strix::q6p::kernels_enabled() ? "" : " (STRIX_Q6P=0: not read)") << '\n';
     }
-    const auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    auto router_reservation = strix::qwen_router_bf16_reservation(manifest, options.qwen_router_bf16);
+    if (buffer_request.shared_router_gate) {
+        const auto gate_bytes = strix::hip_shared_router_gate_reservation(manifest);
+        if (router_reservation.setup_host_bytes > UINT64_MAX - router_reservation.device_bytes ||
+            gate_bytes > UINT64_MAX - router_reservation.device_bytes - router_reservation.setup_host_bytes)
+            throw std::overflow_error("Qwen router storage reservation overflow");
+        router_reservation.device_bytes += gate_bytes;
+    }
     auto shared_model_inventory = model_residency.owner_inventory(model_owner, mapped_owner);
     if (dense_q6p_pack) {
         const auto pack_inventory = dense_q6p_pack->residency->owner_inventory(dense_q6p_pack->residency, dense_q6p_pack->mapped);
@@ -2800,7 +2828,7 @@ static int run_decode_entry(
             throw std::runtime_error("Qwen router BF16 shared storage exceeds available UMA/GTT");
     }
     const auto router_bf16_owner = strix::load_hip_qwen_router_bf16(mapped, manifest,
-        model_residency.binding(), options.qwen_router_bf16);
+        model_residency.binding(), options.qwen_router_bf16, buffer_request.shared_router_gate);
     {
         const auto inventory = router_bf16_owner->owner_inventory(router_bf16_owner);
         auto views = shared_model_inventory.pinned_views;
@@ -2915,6 +2943,9 @@ static int run_decode_entry(
         "  \"qwen_router_bf16_tensors\":" + std::to_string(router_bf16_owner->copies.size()) + ",\n" +
         "  \"qwen_router_bf16_skipped\":" + std::to_string(router_bf16_owner->skipped) + ",\n" +
         "  \"qwen_router_bf16_reused\":" + std::to_string(router_bf16_owner->reused) + ",\n";
+    if (buffer_request.shared_router_gate)
+        optimization_profile_receipt += "  \"qwen_router_shared_gate_packs\":" +
+            std::to_string(router_bf16_owner->shared_gate_copies.size()) + ",\n";
     std::shared_ptr<const strix::HipDenseTrellisPack> dense_trellis_pack;
     std::string dense_trellis_configuration_receipt;
 #if defined(STRIX_HAS_EXPERIMENTAL_DENSE_TRELLIS)
@@ -5498,7 +5529,7 @@ static int run_decode_entry(
             metadata.numerical_identity += ";" + std::string(strix::moe_q4k_a8::q5k_gate_up_raw_identity);
         if (dense_a8)
             metadata.numerical_identity += ";dense-a8-q80-v1";
-        if (catalog_config.splitk_hyper_projection)
+        if (hc_splitk_launcher)
             metadata.numerical_identity += ";" + std::string(hc_deferred_norm ? strix::deferred_hc_numerical_identity :
                 catalog_config.splitk_hyper_projection_fp64 ? strix::splitk_hc_fp64_numerical_identity : strix::splitk_hc_fp32_numerical_identity);
         if (metadata.numerical_identity.size() > 512U)
@@ -6571,13 +6602,14 @@ static int run_decode_entry(
             const auto setup_start=std::chrono::steady_clock::now();
             // Use the existing sibling handoff on a copy; the live decode session and
             // persistent state stay at their original frontier until the real block.
-            strix::qpf2k::prepare_first_block_admission(true, strix::qpf2k::PrefillConstruction::startup,
+            const bool prepared = strix::qpf2k::prepare_first_block_admission(true,
+                strix::qpf2k::PrefillConstruction::startup,
                 *known_prefix_owner,session,[&](auto& setup_session) {
                 if(compiled_prefill)
                     strix::hand_off_serial_session(setup_session,{&compiled,&resources},{&*compiled_prefill,&prefill_resources});
             });
             const char* timing=std::getenv("STRIX_PREFILL_TIMING");
-            if(timing && timing[0]=='1')
+            if(prepared && timing && timing[0]=='1')
                 std::fprintf(stderr,"prefill startup static-setup %.2f ms (outside generation request)\n",
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-setup_start).count());
         }

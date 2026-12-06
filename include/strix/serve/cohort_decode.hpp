@@ -169,6 +169,18 @@ struct ForwardPromptRows {
         const std::uint32_t lane = lane_rows != 0U && lane_rows < rows ? lane_rows : rows;
         return first && first_rows != 0U && first_rows < lane ? first_rows : lane;
     }
+    // Both programs spend the same step budget, even when submitted separately.
+    void validate_combined_rows(std::span<const CohortPrompt> prompts, std::size_t decode_rows) const {
+        if (co_forward_rows == 0U) return;  // no chunked step budget
+        if (decode_rows > co_forward_rows)
+            throw std::invalid_argument("cohort: co-forward exceeds its combined row limit");
+        std::size_t room = co_forward_rows - decode_rows;
+        for (const auto& prompt : prompts) {
+            if (prompt.tokens.size() > room)
+                throw std::invalid_argument("cohort: co-forward exceeds its combined row limit");
+            room -= prompt.tokens.size();
+        }
+    }
 };
 
 // Phase-program co-forward for any backend (CohortBackend::phase_program). The backend names nothing but the bounds
@@ -603,6 +615,12 @@ public:
     }
     // A backend may decline a prompt whose scoped numerical route cannot share the current forward.
     [[nodiscard]] virtual bool co_forward_prompt_eligible(const CohortPrefillScope&) const { return true; }
+    // A phase-program backend may interleave its resident programs for this packet.
+    [[nodiscard]] virtual bool admits_staged_programs(std::span<const CohortPrompt>,
+                                                       std::span<const CohortGroup>, std::size_t) const {
+        return false;
+    }
+
     virtual void verify_with_prompts(std::span<const CohortPrompt> prompts, std::span<const CohortGroup> groups,
                                      std::span<const std::uint32_t> tokens, std::span<std::uint32_t> top);
     // First token from the prefill. Default false: the last prompt token is the lane's first decode row. True: the

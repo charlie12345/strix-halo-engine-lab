@@ -942,6 +942,238 @@ void ResidentDecoder<Binding>::commit_slot_rows(std::span<const ::strix::session
         });
 }
 
+#if defined(__HIPCC__)
+template <class Binding>
+const char* ResidentDecoder<Binding>::stage_program_refusal(std::span<const serve::CohortPrompt> prompts,
+    std::span<const serve::CohortGroup> target, std::size_t rows) const {
+    if (!stage_programs_enabled_ || prompts.empty() || target.empty()) return "phase-programs";
+    if (!backend_.stage_programs_supported() || backend_.programs().decode_overlap_bound() || async_decode_.pending() ||
+        resident_prefill_graph() || backend_.integer_prefill() || backend_.moe_w4a4_bound() || sliced_prefill_group_ ||
+        visit_first_ != 0U || visit_last_ != Model::visits || stage_lag_)
+        return "live-program-binding";
+    const bool staged = rows != target.size();
+    const bool packed = target.size() > 1U;
+    if (std::ranges::any_of(target, &serve::CohortGroup::prompt_window)) return "prompt-window";
+    if (staged && (rows > mixed_verify_rows_ || (packed && mixed_graphs_enabled_ && backend_.programs().cohort_step_graphs())))
+        return "verify-program-geometry";
+    if (!staged && packed) {
+        const auto limit = wide_served_rows_ ? decode_rows_ : kCohortPassRows;
+        if (rows > Model::cohort_pass_cap(backend_.packed_decode(), limit) ||
+            (hip_eager_lanes_ && (backend_.programs().cohort_step_graphs() ||
+                                  live_cohort_tiles_.eager_lane_rows(static_cast<unsigned>(rows)))))
+            return "decode-program-geometry";
+    }
+    if (!packed && (staged ? window_programs() : backend_.programs().step_graphs())) return "single-replay";
+    if (!backend_.stage_program_rows_supported(static_cast<unsigned>(rows))) return "controller-bank-scratch";
+    std::size_t scores = rows;
+    for (const auto& member : prompts) {
+        const auto piece = static_cast<unsigned>(member.tokens.size());
+        if (!co_forward_prompt_eligible({member.prompt_rows, member.positions, member.final}) ||
+            (piece > prefill_rows_ && Model::call_first_chunk(piece, prefill_rows_, call_tail_rows(piece)) != piece) ||
+            !backend_.stage_program_rows_supported(piece)) return "prompt-program-geometry";
+        rows += piece;
+        scores += member.final ? 1U : 0U;
+    }
+    return rows <= max_rows_ && scores <= std::max(decode_rows_, mixed_verify_rows_) ? nullptr : "resident-arena";
+}
+
+template <class Binding>
+bool ResidentDecoder<Binding>::forward_slots_mixed(const serve::MixedForwardBatch& batch, std::span<unsigned> tops) {
+    struct Program {
+        ResidentAppendKind kind;
+        unsigned width;
+        unsigned first_score;
+        unsigned scores;
+        bool reads_scores;
+        core::LowBitArithmetic arithmetic{};
+    };
+    const auto initial_arithmetic = backend_.lowbit_arithmetic();
+    const auto members = batch.members();
+    const auto targets = static_cast<std::size_t>(std::ranges::find(members, serve::ForwardRowRole::prompt,
+        &serve::CohortForwardMember::role) - members.begin());
+    if (targets == 0U || targets == members.size()) throw std::invalid_argument("resident mixed forward needs both roles");
+    const bool staged = batch.staged_members() != 0U;
+    const bool packed = targets > 1U;
+    const auto rows = static_cast<unsigned>(batch.rows().size());
+    const auto score_rows = std::ranges::count_if(batch.rows(), [](const auto& row) {
+        return row.score != serve::MixedForwardRow::no_score;
+    });
+    if (rows > max_rows_ || static_cast<std::size_t>(score_rows) != tops.size() ||
+        tops.size() > logits_.span().size() / kLogitPitch || (staged && batch.staged_members() != targets))
+        throw std::invalid_argument("resident mixed forward: invalid program or score extent");
+    std::vector<AppendGroup> append_groups;
+    std::vector<Program> passes;
+    std::vector<typename Forward::StageProgram> stages;
+    std::vector<unsigned> ids;
+    std::vector<unsigned> picks(tops.size());
+    append_groups.reserve(members.size());
+    passes.reserve(1U + members.size() - targets);
+    stages.reserve(passes.capacity());
+    ids.reserve(rows);
+    staged_groups_.clear();
+    const auto flags_per_program = backend_.stage_program_flag_capacity();
+    device::native::Buffer<unsigned> flags((1U + members.size() - targets) * flags_per_program);
+    // Validate all token and context extents before resetting any new slot.
+    for (const auto& member : members) {
+        if (member.first) {
+            if (!layout_.admits_sequence(0U, member.tokens.size()) ||
+                std::ranges::any_of(member.tokens, [](unsigned id) { return id >= Model::vocabulary; }))
+                throw std::invalid_argument("resident mixed forward: invalid fresh prompt");
+            ensure_slot(member.lane);
+        } else validate_inputs(slots_.at(member.lane)->state(), member.tokens, {});
+    }
+    settle_pending_scores(false);
+    retained_mixed_scores_ = false;
+    last_logit_rows_ = 0U;
+    backend_.programs().set_step_token(std::nullopt);
+    for (const auto& member : members) {
+        if (member.first) reset_slot(member.lane);
+        auto& state = slots_.at(member.lane)->state();
+        const session::KvAppendChunk chunk{state.committed(), static_cast<unsigned>(member.tokens.size())};
+        append_groups.push_back({&state, chunk});
+        stage_cohort_group(member.lane, state, chunk);
+        staged_groups_.back().publish = !staged || member.role == serve::ForwardRowRole::prompt;
+        ids.insert(ids.end(), member.tokens.begin(), member.tokens.end());
+    }
+    const auto groups = std::span<const AppendGroup>(append_groups);
+    unsigned at = 0U, score = 0U;
+    std::size_t activation_offset = 0U;
+    const auto add = [&](std::span<const AppendGroup> program_groups, unsigned count, Program pass, bool batched) {
+        auto work = batched ? workspace(nullptr, staged ? GroupTapCapture::cohort : GroupTapCapture::disabled) :
+                              workspace(program_groups.front().state);
+        const auto elements = Model::activation_elements(count);
+        work.activations = activations_.span().subspan(activation_offset, elements);
+        stages.push_back({at, count, program_groups, work, batched});
+        pass.arithmetic = initial_arithmetic;
+        const auto position = program_groups.front().chunk.first_position;
+        if (lowbit_timing_) {
+            if (batched && !incumbent_decode_weight_route()) {
+                const bool uniform = std::ranges::all_of(program_groups, [position](const auto& group) {
+                    return group.chunk.first_position == position;
+                });
+                pass.arithmetic = resolve_lowbit_arithmetic(ResidentAppendKind::decode, uniform ? position + 1U : 0U,
+                    {static_cast<unsigned>(program_groups.size()), count});
+            } else if (!batched && (!decode_only_weight_routes_ || backend_.lowbit_applies(pass.kind, count))) {
+                pass.arithmetic = resolve_lowbit_arithmetic(pass.kind,
+                    pass.kind == ResidentAppendKind::verify ? 0U : position + count, {1U, count});
+            }
+        }
+        passes.push_back(pass);
+        at += count;
+        activation_offset += elements;
+    };
+    unsigned target_rows = 0U;
+    bool target_scores = false;
+    for (const auto& member : members.first(targets)) {
+        target_rows += static_cast<unsigned>(member.tokens.size());
+        target_scores = target_scores || member.reads_scores;
+    }
+    const auto kind = staged ? (packed ? dense_policy_.arithmetic.mixed_kind(ResidentAppendKind::verify) :
+                                         ResidentAppendKind::verify) :
+        (packed && target_rows <= kMaxVerifyRows ? ResidentAppendKind::verify : ResidentAppendKind::decode);
+    const auto width = packed ? target_rows : 0U;
+    add(groups.first(targets), target_rows, {kind, width, score, target_rows, target_scores}, packed);
+    score += target_rows;
+    for (std::size_t i = targets; i < members.size(); ++i) {
+        const auto& member = members[i];
+        add(groups.subspan(i, 1U), static_cast<unsigned>(member.tokens.size()),
+            {ResidentAppendKind::prefill, 0U, score, member.scores, member.reads_scores}, false);
+        score += member.scores;
+    }
+    const bool slot0_taps_skipped = packed && (!staged || cohort_tap_rows_ == 0U) && !draft_taps_.span().empty() &&
+        std::ranges::find(members.first(targets), 0U, &serve::CohortForwardMember::lane) != members.first(targets).end();
+    const auto elements = std::size_t{rows} * Model::hidden_width;
+    const auto embeddings = embeddings_.span().first(elements);
+    const auto hidden = hidden_.span().first(elements);
+    const auto bind_flags = [&](unsigned index) {
+        backend_.bind_stage_program_flags(flags.span().subspan(index * flags_per_program, flags_per_program));
+    };
+    const auto bind = [&](unsigned index) {
+        bind_flags(index);
+        backend_.bind_stage_program_arithmetic(passes[index].arithmetic);
+        backend_.prepare_route(stages[index].rows, passes[index].kind, passes[index].width);
+    };
+    struct Clear {
+        Backend& backend;
+        core::LowBitArithmetic arithmetic;
+        ~Clear() {
+            backend.bind_stage_program_flags({});
+            backend.bind_stage_program_arithmetic(arithmetic);
+        }
+    } clear{backend_, initial_arithmetic};
+    const auto finish = [&] { device::native::synchronize(stream_.get()); };
+    const auto score_program = [&](unsigned index, std::span<const unsigned> physical_rows) {
+        const auto& stage = stages[index];
+        const auto& pass = passes[index];
+        const auto* input = hidden.data() + std::size_t{physical_rows.front()} * Model::hidden_width;
+        auto scores = logits_.span().subspan(::strix::head::logit_row_offset(pass.first_score, kLogitPitch),
+                                              std::size_t{pass.scores} * kLogitPitch);
+        const bool screened = pass.scores == 1U && screen_ && screen_matches(pass.kind, stage.rows) &&
+            head_policy().screen_matches(1U) && !(pass.reads_scores && tensor_head_preferred(1U));
+        const bool lanes_screened = pass.scores > 1U && stage.packed &&
+            Model::served_pass_screened(served_lanes_pick_ && head_policy().screen_matches(pass.scores),
+                pass.reads_scores, !screen_matches(ResidentAppendKind::decode, pass.scores),
+                pass.scores, pass.scores, screen_ ? screen_->max_lanes() : 0U);
+        const bool verify_screened = pass.scores > 1U && !stage.packed && !pass.reads_scores && verify_lanes_pick_ &&
+            screen_matches(pass.kind, stage.rows) && head_policy().screen_matches(pass.scores) && pass.scores <= verify_screen_lanes();
+        if (screened) {
+            greedy_.enqueue_produced([&](HipGreedyRowsReply* reply) {
+                backend_.check(screen_->enqueue(input, reply, stream_.get()));
+            });
+        } else if (lanes_screened || verify_screened) {
+            enqueue_screened_rows(input, pass.scores, greedy_);
+        }
+        if (pass.scores == 1U) project_head(input, scores.first(Model::output_vocabulary), true);
+        else if (stage.packed || verify_rows_) project_head_rows(input, pass.scores, scores);
+        else if (!try_project_batched_head(input, pass.scores, scores) &&
+            !project_tensor_head(input, pass.scores, scores, static_cast<unsigned>(kLogitPitch), true)) {
+            for (unsigned row = 0U; row < pass.scores; ++row)
+                project_head(input + std::size_t{row} * Model::hidden_width,
+                    scores.subspan(std::size_t{row} * kLogitPitch, Model::output_vocabulary), true);
+        }
+        if (!screened && !lanes_screened && !verify_screened)
+            greedy_.enqueue_rows(scores, pass.scores, kLogitPitch, stream_.get());
+        backend_.programs().finish();
+        for (unsigned row = 0U; row < pass.scores; ++row)
+            picks[pass.first_score + row] = checked_token(greedy_, row);
+    };
+    const auto work = [&] {
+        for (unsigned index = 0U; index < stages.size(); ++index) {
+            const auto& stage = stages[index];
+            const auto& pass = passes[index];
+            bind(index);
+            embed(std::span(ids).subspan(stage.first_row, stage.rows),
+                  embeddings.subspan(std::size_t{stage.first_row} * Model::hidden_width,
+                                     std::size_t{stage.rows} * Model::hidden_width),
+                  stage.rows, pass.kind, pass.width);
+        }
+        Forward forward(backend_, workspace());
+        forward.run_stage_programs(batch, stages, embeddings, hidden, bind, score_program);
+        for (unsigned index = 0U; index < stages.size(); ++index) {
+            if (passes[index].scores != 0U) continue;
+            bind(index);
+            backend_.programs().finish();
+        }
+    };
+    try {
+        AppendState::stage_batch(backend_.programs(), staged_groups_, work, [] {}, {}, finish, finish);
+    } catch (const std::runtime_error&) {
+        if (std::ranges::any_of(groups, [](const auto& group) { return group.state->poisoned(); })) throw;
+        if (env_flag_default_off("STRIX_SERVE_RECEIPT"))
+            std::fprintf(stderr, "strix-mixed-forward/v1 program=phases reason=restored-stage-failure\n");
+        return false;
+    }
+    if (slot0_taps_skipped) slot0_taps_stale_ = true;
+    std::ranges::copy(picks, tops.begin());
+    last_logit_rows_ = score;
+    static const bool trace = env_flag_default_off("STRIX_SERVE_RECEIPT");
+    if (trace) std::fprintf(stderr, "strix-mixed-forward/v1 program=stages rows=%u target=%u prompts=%zu staged=%u "
+                            "prefill_compact=%u decode_compact=%u\n", rows, target_rows, members.size() - targets,
+                            unsigned{staged}, unsigned{co_forward_images_.prefill}, unsigned{co_forward_images_.decode});
+    return true;
+}
+#endif
+
 template <class Binding>
 void ResidentDecoder<Binding>::prefill_group_first(std::span<const unsigned> slots,
     std::span<const std::span<const unsigned>> prompts, std::span<unsigned> tops) {

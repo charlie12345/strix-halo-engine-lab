@@ -5,17 +5,18 @@ namespace strix::minimax::engine {
 void Engine::Impl::check_prefill_pack(bool packed) {
     const auto overflow = pf->pack_overflows() - pf_pack_overflow0;
     bool failed = overflow != 0;
-    if (packed && pf_fmt == strix::xport::ExchangeFormat::bf16) {
-        // Both sides must reject an image when one side's finite FP32 partial
-        // became an infinity. At this point PFX is drained.
+    const bool block_format = strix::xport::exchange_block_bits(pf_fmt) != 0;
+    if (packed && (pf_fmt == strix::xport::ExchangeFormat::bf16 || block_format)) {
+        // Both sides reject an invalid packed image. PFX is already drained.
         const std::byte local{static_cast<unsigned char>(failed)};
         std::byte peer_failed{};
-        const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), 0x42313646U, controls++};
+        const dist::Tag tag{static_cast<std::uint32_t>(dist::TagKind::control), block_format ? 0x42363446U : 0x42313646U, controls++};
         comm.exchange_host({&local, 1U}, {&peer_failed, 1U}, tag);
         failed = failed || peer_failed != std::byte{};
     }
     if (failed) throw std::runtime_error(std::string("STRIX_TP2_EXCHANGE_FMT=") +
-        strix::xport::exchange_format_name(pf_fmt) + ": a finite partial rounded to infinity");
+        strix::xport::exchange_format_name(pf_fmt) +
+        (block_format ? ": a partial was not finite" : ": a finite partial rounded to infinity"));
 }
 
 // FP32 identity: one grouped call (matrices of one size), job table through the pinned ring (reset after every stream
@@ -334,16 +335,15 @@ bool Engine::Impl::prefill_resume(unsigned budget, std::uint32_t* next) {
         }
         if (task.c0 == toks.size()) {
             if (pf_active) pf->drain();
-            const bool half = pf_half();
+            const bool packed = pf_packed();
             pf_active = false;
             if (pf != nullptr) {
                 const auto st = pf->stats();
                 if (st.exchanges > pf_stats0.exchanges)
-                    strix::xport::print_exchange_receipt(opt.rank, half ? pf_fmt : strix::xport::ExchangeFormat::f32,
+                    strix::xport::print_exchange_receipt(opt.rank, packed ? pf_fmt : strix::xport::ExchangeFormat::f32,
                                                          st.exchanges - pf_stats0.exchanges, st.bytes - pf_stats0.bytes,
                                                          st.wire - pf_stats0.wire);
-                // Fail closed: a finite FP32 partial that rounded to an infinity poisons both ranks' residual.
-                check_prefill_pack(half);
+                check_prefill_pack(packed);
             }
             hip_ok(hipDeviceSynchronize(), "prefill");
             if (task.idx_wmma_executed.count() != 0) {
@@ -560,15 +560,15 @@ std::vector<std::uint32_t> Engine::Impl::prefill_slots(std::span<const Engine::P
         if (pf_active) pf->drain();
         auto next = head_pick_rows(pf_heads_d, count);
         ++calls;
-        const bool half = pf_half();
+        const bool packed = pf_packed();
         pf_active = false;
         if (pf != nullptr) {
             const auto st = pf->stats();
             if (st.exchanges > pf_stats0.exchanges)
-                strix::xport::print_exchange_receipt(opt.rank, half ? pf_fmt : strix::xport::ExchangeFormat::f32,
+                strix::xport::print_exchange_receipt(opt.rank, packed ? pf_fmt : strix::xport::ExchangeFormat::f32,
                                                      st.exchanges - pf_stats0.exchanges, st.bytes - pf_stats0.bytes,
                                                      st.wire - pf_stats0.wire);
-            check_prefill_pack(half);
+            check_prefill_pack(packed);
         }
         hip_ok(hipDeviceSynchronize(), "prefill slots");
         if (model_fast_i4) jit_collect(true);
@@ -695,16 +695,17 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
         else if (via_comm) fences.destination_untracked[c] = true;
     };
     // All compute and shared scratch remain on main. Only copies overlap.
-    const bool half = pf_half();  // f16 exchange: producers write FP32 device partials, send() packs them
-    const auto out_of = [&](std::size_t c) { wait_source(c); return !via_comm && !half && (pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)) ? static_cast<float*>(pf->tx()) : P[c]; };
+    const bool packed = pf_packed();
+    const auto out_of = [&](std::size_t c) { wait_source(c); return !via_comm && !packed && (pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)) ? static_cast<float*>(pf->tx()) : P[c]; };
     const auto send = [&](std::size_t c, std::uint32_t which, unsigned L, const float* produced) {
-        const std::size_t bytes = N[c] * kHidden * sizeof(float);
+        const std::size_t bytes = strix::xport::exchange_payload_bytes(
+            packed ? pf_fmt : strix::xport::ExchangeFormat::f32, N[c], kHidden);
         if (!via_comm) {
             if (tl) tl->mark("exchange-send", true);
             const auto ht = tl ? tl->host_begin("send") : 0;
             px::Tag tag{which + 1, L, calls + c, pf_slab_bytes(N[c])};
             if (tl) tag.timing = tl->slab_message(pf->sent() + 1, bytes, tag.slab_bytes);
-            if (half) pf->send_pack_half(produced, N[c] * kHidden, tag, pf_fmt);
+            if (packed) pf->send_packed(produced, N[c] * kHidden, tag, pf_fmt);
             else if (produced == pf->tx()) pf->send(bytes, tag);
             else pf->send_copy(produced, bytes, tag);
             if (tl) tl->host_end(ht, false);
@@ -822,7 +823,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
             bool grouped = span >= 2;
             for (std::size_t c = c0; grouped && c < c0 + span; ++c)
                 grouped = N[c] >= mmoe::prefill_moe_group_min_rows() &&
-                          (via_comm || (half ? pf_fmt_half_ready : pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)));
+                          (via_comm || (packed ? pf_packed_ready : pf_inplace || (pf_tx_uncached && N[c] > kMaxStepRows)));
             if (!grouped) {
                 for (std::size_t c = c0; c < c0 + span; ++c) {
                     post_router(c);
@@ -848,7 +849,7 @@ const float* Engine::Impl::run_unit(std::span<const UnitMember> unit, bool slots
             for (std::size_t sm = 0; sm < span; ++sm) {
                 wait_source(c0 + sm);
                 O[sm] = via_comm ? P[c0 + sm]
-                      : half ? (sm == 0 ? part : grp_part[sm - 1])  // f16: each member's FP32 device partial, packed at send
+                      : packed ? (sm == 0 ? part : grp_part[sm - 1])  // each member's FP32 device partial, packed at send
                              : static_cast<float*>(pf->tx(static_cast<unsigned>(sm)));
                 gv.out[sm] = O[sm];
             }

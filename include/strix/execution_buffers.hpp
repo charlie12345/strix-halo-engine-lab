@@ -25,11 +25,13 @@ struct ExecutionBufferRequest {
     bool a8_down_q80 = false;
     bool q5k_a8g32_gate_up = false;
     bool dense_a8 = false;
+    bool shared_router_gate = false;
     // HipResidualPrecision (kept last: positional initializers of the fields above stay valid): element bytes of the
     // HC streams (0 = activation_element_bytes) and the FP32 router-input slot (hidden slot 3; every hidden slot is
     // then sized for FP32 elements).
     std::uint32_t stream_element_bytes = 0;
     bool fp32_router_input = false;
+    bool moe_route_validation = false;
 };
 
 struct ExecutionBufferPlan {

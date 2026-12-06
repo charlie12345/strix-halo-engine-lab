@@ -418,9 +418,12 @@ template <class T> struct TailBuffer {
     }
 };
 
-void ple_tail_rows_cases() {
-    constexpr std::uint32_t hidden = 2560, streams = 4, taps = 4, ngram = 3, expanded = hidden * streams,
-        history = (taps - 1U) * ngram, max_rows = 300;
+void ple_tail_rows_cases(bool fuse_value_norm = false) {
+    constexpr std::uint32_t streams = 4, taps = 4, ngram = 3, history = (taps - 1U) * ngram;
+    const std::uint32_t hidden = fuse_value_norm ? 2048U : 2560U;
+    const std::uint32_t expanded = hidden * streams, max_rows = fuse_value_norm ? 2U : 300U;
+    const auto row_counts = fuse_value_norm ? std::vector<std::uint32_t>{1U, 2U, 1U}
+        : std::vector<std::uint32_t>{1U, 2U, 9U, 10U, 300U};
     std::uint64_t seed = 0x9e3779b97f4a7c15ULL;
     const auto uniform = [&] {
         seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
@@ -460,8 +463,14 @@ void ple_tail_rows_cases() {
             state_a.put(state); state_b.put(state);
             bool same = true;
             std::size_t compared = 0;
-            // Blocks of 1, 2, 9 (the history), 10 and 300 rows chained on the same state.
-            for (const std::uint32_t rows : {1U, 2U, 9U, 10U, 300U}) {
+            if (!fuse_value_norm) {
+                strix::testing::enqueue_ple_tail(true, keys_b.p, values.p, in_b.p, in_stride, out_b.p, out_stride,
+                    state_b.p, nk, nq, nc, cv, bf16_weights, 0U, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream);
+                check(hipStreamSynchronize(stream), "empty PLE tail synchronize");
+                expect(state_b.read() == state, "empty PLE tail preserves state");
+            }
+            // Chain blocks on the same state, including prefill blocks of the history length.
+            for (const std::uint32_t rows : row_counts) {
                 const auto keys = f32(std::size_t{rows} * expanded, 3.0F);
                 const auto input = bf16(std::size_t{rows} * in_stride, 4.0F);
                 keys_a.put(keys); keys_b.put(keys); values.put(f32(std::size_t{rows} * hidden, 3.0F));
@@ -470,8 +479,8 @@ void ple_tail_rows_cases() {
                 auto* ob = in_place ? in_b.p : out_b.p;
                 strix::testing::enqueue_ple_tail(false, keys_a.p, values.p, in_a.p, in_stride, oa, out_stride, state_a.p, nk, nq, nc,
                     cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_a.p, stream);
-                strix::testing::enqueue_ple_tail(true, keys_b.p, values.p, in_b.p, in_stride, ob, out_stride, state_b.p, nk, nq, nc,
-                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream);
+                strix::testing::enqueue_ple_tail(!fuse_value_norm, keys_b.p, values.p, in_b.p, in_stride, ob, out_stride, state_b.p, nk, nq, nc,
+                    cv, bf16_weights, rows, hidden, streams, taps, ngram, 1e-6F, scratch_b.p, stream, fuse_value_norm);
                 check(hipStreamSynchronize(stream), "PLE tail synchronize");
                 const auto ra = in_place ? in_a.read() : out_a.read();
                 const auto rb = in_place ? in_b.read() : out_b.read();
@@ -482,10 +491,10 @@ void ple_tail_rows_cases() {
                 same = same && sa == sb;
                 compared += std::size_t{rows} * expanded + sa.size();
             }
-            std::cout << "PLE tail rows " << (bf16_weights ? "BF16" : "F32") << " weights, "
+            std::cout << (fuse_value_norm ? "PLE fused decode " : "PLE tail rows ") << (bf16_weights ? "BF16" : "F32") << " weights, "
                       << (in_place ? "in place" : "separate output") << ": " << compared << " values "
                       << (same ? "identical" : "DIFFER") << '\n';
-            expect(same, "PLE tail rows form is bit-exact against the per-row kernels");
+            expect(same, "PLE scheduled form is bit-exact against the separate kernels");
         }
     }
     check(hipStreamDestroy(stream), "destroy PLE tail stream");
@@ -558,6 +567,10 @@ void ple_bf16_rows_cases() {
 }  // namespace
 
 int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "--ple-tail-decode") {
+        ple_tail_rows_cases(true);
+        return failures == 0 ? 0 : 1;
+    }
     if (argc == 2 && std::string(argv[1]) == "--ple-tile-host") return ple_tile_host::run();
     if (argc == 2 && (std::string(argv[1]) == "--ple-tile-exact" || std::string(argv[1]) == "--ple-tile-inactive")) {
         ple_tile_exact_cases(std::string(argv[1]) == "--ple-tile-inactive");

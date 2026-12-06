@@ -151,6 +151,25 @@ __device__ __forceinline__ float wave_bf16_dot(const Input* input, const void* w
 // into slots[slot][width, 2 width) (the batched_routed_activation_kernel layout, 2 width floats per slot).
 // Rows = 2 (STRIX_QWEN_MOE_WAVE_PAIR=1, default off): each wave owns output rows 2 w and 2 w + 1 (an odd tail row
 // repeats the first row and is not stored); each row's chain, tree and store are the Rows = 1 ones.
+template <WeightKind Kind>
+__device__ __forceinline__ unsigned wave_feature(unsigned chunk, unsigned lane, unsigned leaf) {
+    if constexpr (Kind == WeightKind::h32_iq4_nl) return chunk + 32U * leaf + lane;
+    else return chunk + 8U * lane + leaf;
+}
+
+template <WeightKind Kind>
+__device__ __forceinline__ void wave_reduce_expert(float (&partial)[8], unsigned lane) {
+    if constexpr (Kind == WeightKind::h32_iq4_nl) {
+        partial[0] += partial[4]; partial[1] += partial[5];
+        partial[2] += partial[6]; partial[3] += partial[7];
+        partial[0] += partial[2]; partial[1] += partial[3];
+        partial[0] += partial[1];
+#pragma unroll
+        for (unsigned stride = 16U; stride != 0U; stride /= 2U)
+            partial[0] += __shfl_down(partial[0], stride, 32);
+    } else virtual256_tree(partial, lane);
+}
+
 template <unsigned Rows, typename Input, WeightKind Kind, bool Dot2 = false>
 __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     const Input* input, const std::uint32_t* route_indices,
@@ -184,9 +203,9 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
         }
 #pragma unroll
         for (unsigned j = 0; j < 8U; ++j) {
-            const auto feature = chunk + 8U * lane + j;
+            const auto feature = wave_feature<Kind>(chunk, lane, j);
             if (feature < input_width) {
-                const float a = load_activation(&input[feature]);
+                const float a = load_expert_activation<Kind>(input, feature);
 #pragma unroll
                 for (unsigned r = 0; r < Rows; ++r)
                     partial[r][j] += a * load_weight<Kind>(weights, input_width, rows[r], feature);
@@ -195,7 +214,7 @@ __global__ __launch_bounds__(256) void wave_rows_gate_up_kernel(
     }
 #pragma unroll
     for (unsigned r = 0; r < Rows; ++r) {
-        virtual256_tree(partial[r], lane);
+        wave_reduce_expert<Kind>(partial[r], lane);
         if (lane == 0U && out + r < output_width)
             slots[static_cast<std::uint64_t>(blockIdx.y) * output_width + out + r] = partial[r][0];
     }
@@ -241,9 +260,9 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
             }
 #pragma unroll
             for (unsigned j = 0; j < 8U; ++j) {
-                const auto feature = chunk + 8U * lane + j;
+                const auto feature = wave_feature<Kind>(chunk, lane, j);
                 if (feature < intermediate_size) {
-                    const float a = intermediate[feature];
+                    const float a = load_expert_activation<Kind>(intermediate, feature);
 #pragma unroll
                     for (unsigned r = 0; r < Rows; ++r)
                         partial[r][j] += a * load_weight<Kind>(weights, intermediate_size, rows[r], feature);
@@ -252,7 +271,7 @@ __global__ __launch_bounds__(256) void wave_rows_down_accumulate_kernel(
         }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
-            virtual256_tree(partial[r], lane);
+            wave_reduce_expert<Kind>(partial[r], lane);
             if (lane == 0U) current[r] = current[r] + partial[r][0] * route_weights[slot];
         }
     }

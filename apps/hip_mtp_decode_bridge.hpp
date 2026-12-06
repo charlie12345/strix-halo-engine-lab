@@ -119,6 +119,7 @@ struct MtpServeResult {
     std::array<std::uint64_t,9> chosen_window_rows{};
     serve::VerifyWallByRows verify_wall;
     std::uint64_t ngram_rows = 0, ngram_accepted = 0;
+    std::optional<lookup::HistoryCopyStats> history_copy;
     // Context-source diagnostics (batched, opt-in sources): shadow proposals made / scored / leading rows right
     // (n-gram or context drafter), and the frame drafter's cycles inside a frame / its shadow proposals.
     std::uint64_t source_shadow = 0, source_scored = 0, source_right = 0, frame_cycles = 0, frame_shadow = 0;
@@ -132,6 +133,24 @@ struct MtpServeResult {
     std::string rtx_import_json;
     std::string session_json, cache_refusal;
 };
+inline std::string mtp_history_copy_receipt(const lookup::HistoryCopyStats* stats) {
+    if (!stats) return "null";
+    std::ostringstream out;
+    out<<"{\"identity\":\""<<lookup::history_copy_identity<<"\",\"probes\":"<<stats->probes
+       <<",\"hits\":"<<stats->hits<<",\"misses\":"<<stats->probes-stats->hits
+       <<",\"short_history\":"<<stats->short_history<<",\"no_room\":"<<stats->no_room
+       <<",\"priority\":"<<stats->priority<<",\"proposed\":"<<stats->proposed
+       <<",\"verified\":"<<stats->verified<<",\"accepted\":"<<stats->accepted
+       <<",\"cancelled\":"<<stats->cancelled<<",\"probe_ms\":"<<stats->probe_ms<<'}';
+    return out.str();
+}
+
+inline void bind_mtp_history_copy(const Options& o, HipMtpGreedyRuntime& greedy,
+    std::span<const std::uint32_t> prompt, bool selection_admitted) {
+    if (selection_admitted && mtp_history_copy_admission(o)==lookup::HistoryCopyAdmission::gpu)
+        (void)greedy.enable_history_copy(prompt);
+}
+
 inline std::string batch_service_receipt(const BatchServiceStats& s) {
     std::ostringstream out;
     out<<"\"service_rounds\":"<<s.service_rounds<<",\"service_points\":"<<s.service_points
@@ -2659,6 +2678,8 @@ private:
                 !s.window->survival_controller() && m.draft_chain && !(s.request.ngram_draft && !*s.request.ngram_draft);
             if (s.wide_ok) enable_wide(*s.greedy, s.request.prompt);
             else if (!s.request.constraint && enable_context) enable_context(*s.greedy, s.request.prompt, s.request.sampler, s.request.ngram_draft);
+            bind_mtp_history_copy(options_, *s.greedy, s.request.prompt,
+                !s.request.constraint && !s.request.sampler && s.request.ngram_draft.value_or(true));
             if (s.request.draft_depth_max) s.greedy->set_draft_depth_max(s.request.draft_depth_max);
             if (!s.request.constraint && (s.request.tool_draft ? *s.request.tool_draft : tool_draft_default) && frame_tokens[0] != frame_tokens[1] &&
                 !s.request.sampler && s.window && !s.window->survival_controller() && m.draft_chain) {
@@ -2707,6 +2728,7 @@ private:
         else return;
         s.result.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s.decode_start).count();
         if (s.greedy) {
+            if (const auto* stats = s.greedy->history_copy_stats()) s.result.history_copy = *stats;
             if (const auto* ng = s.greedy->ngram_stats()) {
                 s.result.ngram_rows = ng->extension_rows; s.result.ngram_accepted = ng->accepted_rows;
                 s.result.source_shadow = ng->cycles; s.result.source_scored = ng->scored_cycles; s.result.source_right = ng->shadow_right_rows;
@@ -3375,6 +3397,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                         // false = off), else the engine's mode.
                         if(!q.constraint && !q.sampler && (q.ngram_draft ? *q.ngram_draft && ngram_wanted(false) : !m.ngram_off && ngram_wanted(m.ngram_draft)))
                             enable_ngram(greedy,q.prompt);
+                        bind_mtp_history_copy(options,greedy,q.prompt,
+                            !q.constraint && !q.sampler && q.ngram_draft.value_or(true));
                         const auto is_stop=[&](std::uint32_t t){return std::find(q.stop_tokens.begin(),q.stop_tokens.end(),t)!=q.stop_tokens.end();};
                         const std::array<std::uint32_t,1> first{pending.predicted_token()};
                         const auto draft_rows_begin=runtime->execution_stats().full_forward_rows;
@@ -3420,6 +3444,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
                             if(!q.on_tokens(result.emitted_tokens)){out.finish="cancelled";break;}
                             if(is_stop(result.emitted_tokens.back()))out.finish="stop";
                         }
+                        if(const auto* stats=greedy.history_copy_stats()) out.history_copy=*stats;
                         if(const auto* ng=greedy.ngram_stats()){out.ngram_rows=ng->extension_rows;out.ngram_accepted=ng->accepted_rows;}
                         if(const auto* cd=greedy.context_stats()){out.ngram_rows=cd->extension_rows;out.ngram_accepted=cd->accepted_rows;}
                         static const bool final_digest=strix::envcfg::flag("STRIX_FINAL_STATE_DIGEST", false);
@@ -3940,6 +3965,7 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
         if(window && !qualify)greedy.use_window_verifier(window);
         if(m.draft_chain)greedy.set_draft_min_probability(mtp_draft_min_probability(m));
         if(!qualify && !m.ngram_off && ngram_wanted(m.ngram_draft))enable_ngram(greedy,options.tokens);
+        if(!qualify) bind_mtp_history_copy(options,greedy,options.tokens,true);
         if(qualify){
             settle_deferred_mtp_priming(*runtime,qualified,activated,deferred_priming);
             MtpDecodeQualificationContext context{options,parents,native,target,std::move(window),session,dispatcher,generations,greedy,*runtime,std::move(pending)};
@@ -4135,6 +4161,8 @@ inline void run_mtp_decode_bridge(const Options& options,const ModelContract& mo
             <<"  \"mtp_draft_cache_profile\":\""<<runtime->draft_cache_profile()<<"\",\n"
             <<"  \"mtp_draft_exact_kernels\":"<<(m.draft_exact?"true":"false")<<",\n"
             <<"  \"mtp_draft_q4_head\":"<<(m.draft_q4?"true":"false")<<",\n"
+            <<(m.history_copy==lookup::HistoryCopyMode::off ? std::string{} :
+                "  \"mtp_history_copy\":"+mtp_history_copy_receipt(greedy.history_copy_stats())+",\n")
             <<"  \"mtp_ngram_draft\":"<<[&]{
                 if(const auto* c=greedy.context_stats())
                     return "{\"mode\":\""+std::string(m.ngram_wide_only?"wide":(m.ngram_copy_edit?"copy":"ctx"))+"\",\"proposal_cycles\":"+std::to_string(c->cycles)+

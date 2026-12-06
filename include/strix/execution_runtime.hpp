@@ -21,6 +21,25 @@ namespace strix {
 class PreparedTensorViews;
 class PreparedArenaViews;
 
+// Optional serial handoff. The gate lives after the selected weights, whose
+// arena lifetime extends through the routed expert. Each serial execution,
+// including graph capture, owns a fresh record.
+struct ExecutionSharedGate {
+    std::uintptr_t hidden = 0;
+    std::uintptr_t gate = 0;
+    const void* stream = nullptr;
+    std::uint32_t route_step = 0;
+};
+
+// Published only by the serial route producer when it has validated these
+// exact buffers on the current stream. The indices allocation owns the status.
+struct ExecutionRouteValidation {
+    std::uintptr_t indices = 0;
+    std::uintptr_t weights = 0;
+    const void* stream = nullptr;
+    std::uint32_t layer = 0;
+};
+
 struct ExecutionDispatchContext {
     // Zero denotes an uncompiled execution and cannot use a compiled launcher.
     std::uint64_t execution_identity = 0;
@@ -48,6 +67,8 @@ struct ExecutionDispatchContext {
     std::uint32_t input_token_id = 0;
     std::span<const std::uint32_t> input_tokens;
     std::uint64_t position = 0;
+    ExecutionSharedGate* shared_gate = nullptr;
+    ExecutionRouteValidation* route_validation = nullptr;
 };
 
 class EagerExecutionDispatcher {

@@ -2,7 +2,11 @@
 // catch-up bookkeeping (position / successor token / hidden row pairing of every mtp_forward call, chunking, carry hidden of
 // chain steps, accept() after a partial verify) without any GPU, and that the device-fed chain (engine feed hooks) issues the
 // same calls and proposes the same ids as the host-fed chain with at most one synchronizing read per draft.
+#include "strix/spec/mtp/mtp_window_schedule.hpp"
+#include "strix/spec/verify/greedy_prefix.hpp"
 #include "strix/spec/mtp/mtp_chain.hpp"
+#include "strix/spec/mtp/mtp_depth_policy.hpp"
+#include "strix/spec/resident_runtime.hpp"
 #include "strix/spec/draft/draft_reference.hpp"
 #include "strix/qwen35/hip_engine.hpp"
 
@@ -12,8 +16,10 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,6 +29,63 @@ namespace sp = strix::spec;
 #define MC_CHECK(c, ...) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); std::exit(1); } } while (0)
 
 namespace {
+void resident_mtp_depth_policy() {
+    MC_CHECK(!sp::parse_mtp_depth_policy("").fixed() && !sp::parse_mtp_depth_policy("adaptive").fixed(),
+             "adaptive is the default depth policy");
+    for (std::uint32_t n = 1; n <= 8; ++n) {
+        const auto policy = sp::parse_mtp_depth_policy("fixed:" + std::to_string(n));
+        MC_CHECK(policy.fixed() && policy.fixed_depth == n, "fixed depth %u parses", n);
+        MC_CHECK(policy.cap(0U) == 0U && policy.cap(n - 1U) == n - 1U && policy.cap(n + 1U) == n,
+                 "fixed depth %u respects the admission limit", n);
+    }
+    for (const auto* invalid : {"fixed", "fixed:", "fixed:0", "fixed:9", "fixed:03", "fixed:+3", "fixed:3 ",
+                                "adaptive:3", " fixed:3"}) {
+        try {
+            (void)sp::parse_mtp_depth_policy(invalid);
+            MC_CHECK(false, "accepted invalid depth policy %s", invalid);
+        } catch (const std::invalid_argument& error) {
+            MC_CHECK(std::string_view(error.what()).starts_with(sp::mtp_depth_policy_env),
+                     "invalid policy diagnoses the switch");
+        }
+    }
+
+    // The CPU enqueues dependent slot operations. Only a synchronization
+    // runs the queued device operations or makes their replies visible here.
+    const auto run = [](sp::MtpDepthPolicy policy, std::uint32_t limit) {
+        const auto depth = policy.cap(limit);
+        std::vector<std::function<void()>> queue;
+        std::vector<std::uint32_t> slots(depth + 1U, 0);
+        slots.front() = 50;
+        std::string order;
+        std::uint32_t submitted = 0;
+        const auto synchronize = [&] {
+            order += 'S';
+            for (const auto& operation : queue) operation();
+            queue.clear();
+        };
+        sp::run_resident_draft_chain_steps([&] {
+            if (submitted == depth) return false;
+            order += 'D';
+            queue.push_back([&, k = submitted] { slots[k + 1U] = slots[k] + 1U; });
+            return true;
+        }, [&] {
+            ++submitted;
+            if (policy.needs_step_reply(submitted, depth, true)) synchronize();
+            return submitted < depth;
+        });
+        if (policy.fixed() && depth)
+            MC_CHECK(slots.back() == 0U, "fixed drafting has no visible reply before verification");
+        order += 'V';
+        synchronize();
+        MC_CHECK(slots.back() == 50U + depth, "consecutive device slots feed the verifier");
+        return order;
+    };
+    const auto fixed = sp::parse_mtp_depth_policy("fixed:3");
+    MC_CHECK(run(fixed, 7) == "DDDVS", "fixed chain submits all drafts before the verify boundary");
+    MC_CHECK(run(fixed, 2) == "DDVS" && run(fixed, 0) == "VS", "budget caps the fixed chain");
+    MC_CHECK(run({}, 3) == "DSDSDVS", "adaptive chain still observes intermediate replies");
+}
+
 constexpr unsigned kH = 4;
 struct FakeRows {
     const std::uint32_t* top = nullptr;
@@ -482,7 +545,59 @@ void round_drafts_equal_lane_drafts() {
     MC_CHECK(round_e.round_reads == 4 && round_e.max_rows <= 4, "one id read per round, chunks within rows_max");
     std::printf("mtp round: drafts equal per lane over 4 rounds, %u passes\n", round_e.passes);
 }
+namespace {
+
+void resident_window_schedule() {
+    using namespace strix::spec;
+    const MtpResidentWindowLimits limits{3U,4U,60U,64U,true};
+    if (!mtp_resident_window_fits(4U,limits) || !mtp_resident_window_fits(2U,limits) ||
+        mtp_resident_window_fits(8U,limits) || mtp_resident_window_fits(3U,limits))
+        throw std::runtime_error("resident target admitted the wrong physical owner");
+    if (mtp_resident_window_fits(4U,{2U,4U,60U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,3U,60U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,61U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,65U,64U,true}) ||
+        mtp_resident_window_fits(4U,{3U,4U,60U,64U,false}))
+        throw std::runtime_error("resident target exceeded draft, budget, context or lineage limits");
+
+    const MtpWindowGraphKey key{4U,128U,60U,64U,17U,18U,2U,{31U,32U,33U,34U,35U},42U};
+    using Action=MtpWindowGraphAction;
+    if (mtp_window_graph_action(false,nullptr,key)!=Action::eager ||
+        mtp_window_graph_action(true,nullptr,key)!=Action::capture ||
+        mtp_window_graph_action(true,&key,key)!=Action::replay)
+        throw std::runtime_error("MTP graph capture and replay selection differs");
+    auto changed=key;
+    const auto rejects_replay=[&] {
+        if (mtp_window_graph_action(true,&key,changed)!=Action::eager)
+            throw std::runtime_error("MTP graph reused an executable for a changed binding");
+        changed=key;
+    };
+    ++changed.rows; rejects_replay();
+    ++changed.position; rejects_replay();
+    ++changed.capacity; rejects_replay();
+    ++changed.execution; rejects_replay();
+    ++changed.kernel_plan; rejects_replay();
+    ++changed.vocabulary_rows; rejects_replay();
+    ++changed.allocation_generation; rejects_replay();
+    ++changed.bindings[2]; rejects_replay();
+    ++changed.pending; rejects_replay();
+    ++changed.continuation_epoch; rejects_replay();
+
+    const std::array<std::uint32_t,3> proposals{2U,3U,4U};
+    const std::array<std::uint32_t,4> reject{9U,3U,4U,5U}, partial{2U,9U,4U,5U}, accept{2U,3U,4U,5U};
+    const std::array<std::uint32_t,1> eos{3U};
+    if (greedy_verified_rows(proposals,reject,4U)!=1U ||
+        greedy_verified_rows(proposals,partial,4U)!=2U ||
+        greedy_verified_rows(proposals,accept,4U)!=4U ||
+        greedy_verified_rows(proposals,accept,4U,eos)!=2U)
+        throw std::runtime_error("resident target kept a rejected or stopped suffix");
+}
+
+} // namespace
+
 int main() {
+    resident_window_schedule();
+    resident_mtp_depth_policy();
     for (const auto rows : {128U, 512U, 1024U, 2048U, 4096U}) {
         const auto full = feed<PosEngine>(rows, 64U, false, 16U, 512U);
         const auto kv = feed<PosKvEngine>(rows, 64U, true, 16U, 512U);

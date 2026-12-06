@@ -64,6 +64,7 @@ void enqueue_draft_tail(const DraftAttention&, const char* variant, hipStream_t)
 // it: attention_score_kernel, or with v2 (STRIX_QSA_WINDOW_ATTN_V2) four query heads per K row in its operand order
 // (head_dim 256); tail = also the engine's unfused softmax and value/gate launches. No dynamic position.
 void enqueue_draft_one_block(const DraftAttention&, bool v2, bool tail, hipStream_t);
+void enqueue_decode_split_k(const DraftAttention&, hipStream_t);
 // STRIX_QSA_WINDOW_ATTN_V2 resolution and routing as the engine decides them.
 bool window_v2_switch(const char* setting, const char* defaults, bool baseline);
 struct WindowV2Route {

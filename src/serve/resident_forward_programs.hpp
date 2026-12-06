@@ -183,6 +183,7 @@ public:
     [[nodiscard]] exec::StepBlock* cohort_block() { return cohort_graphs_.block(); }
     void set_cohort_step_graphs(bool enabled) noexcept { cohort_step_graphs_ = enabled; }
     [[nodiscard]] bool cohort_step_graphs() const noexcept { return cohort_step_graphs_; }
+    [[nodiscard]] bool decode_overlap_bound() const noexcept { return decode_overlap_ != nullptr; }
     [[nodiscard]] bool cohort_lanes_active() const noexcept { return cohort_lanes_.has_value(); }
     [[nodiscard]] bool cohort_capturing() const noexcept {
         return speculative_round_lanes_ || cohort_graphs_.capturing() ||

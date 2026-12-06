@@ -7358,11 +7358,20 @@ void launch_hip_mtp_hyper_mix(const MtpNativeContext& c,MtpHyperRole role,void* 
 void launch_hip_mtp_hyper_mix_draft(const MtpNativeContext& c,MtpHyperRole role,const float* inject_f32,void* raw_stream) {
     const auto p=mtp_hyper_prepare(c,role);
     if(!raw_stream || raw_stream!=c.resources->stream())throw std::invalid_argument("MTP HC stream differs from retained owner");
-    if(!mtp_hyper_canonical({p.h,p.c,p.rank}))
-        throw std::invalid_argument("MTP draft HC forms take the canonical HC width only (the draft runs the exact mix)");
+    const HipMtpHyperGeometry g{p.h,p.c,p.rank};
+    const bool canonical=mtp_hyper_canonical(g);
+    if(!canonical && !::strix::hc_split::admits(g.hidden,g.streams,g.rank))
+        throw std::invalid_argument("MTP draft HC forms take a compiled split-K HC geometry only (the draft runs the exact mix)");
     const bool inject=role!=MtpHyperRole::head;
-    if(inject && !inject_f32)throw std::invalid_argument("MTP draft HC injection needs its F32 [4][10240] copy");
+    if(inject && !inject_f32)throw std::invalid_argument("MTP draft HC injection needs its F32 [streams][width] copy");
     check_hip(hipPeekAtLastError(),"MTP draft HC prior HIP error");
+    if(!canonical) {
+        enqueue_hip_mtp_hyper_mix_q8(g,reinterpret_cast<const std::uint16_t*>(p.input.address),reinterpret_cast<const float*>(p.norm.runtime->address),
+            reinterpret_cast<const void*>(p.down.runtime->address),inject?inject_f32:nullptr,reinterpret_cast<const void*>(p.up.runtime->address),
+            reinterpret_cast<float*>(p.workspace.address),inject?reinterpret_cast<float*>(p.injection.address):nullptr,
+            reinterpret_cast<std::uint16_t*>(p.output.address),c.model->rms_norm_epsilon,true,raw_stream);
+        return;
+    }
     enqueue_hip_mtp_hyper_mix_q8(reinterpret_cast<const std::uint16_t*>(p.input.address),reinterpret_cast<const float*>(p.norm.runtime->address),
         reinterpret_cast<const void*>(p.down.runtime->address),inject?inject_f32:nullptr,reinterpret_cast<const void*>(p.up.runtime->address),
         reinterpret_cast<float*>(p.workspace.address),inject?reinterpret_cast<float*>(p.injection.address):nullptr,
@@ -7465,7 +7474,6 @@ void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16
         enqueue_hip_mtp_hyper_mix_q8(input,norm,down,inject,up,workspace,injection,output,epsilon,draft,raw_stream);
         return;
     }
-    if(draft) throw std::invalid_argument("MTP draft HC forms take the canonical HC width only (the draft runs the exact mix)");
     if(!input || !norm || !down || !up || !workspace || !output || !raw_stream || (inject==nullptr)!=(injection==nullptr))
         throw std::invalid_argument("MTP HC raw views are incomplete");
     // The exact staged path of the canonical body below, with the geometry at run time.
@@ -7474,6 +7482,25 @@ void enqueue_hip_mtp_hyper_mix_q8(const HipMtpHyperGeometry& g,const std::uint16
     auto* normalized=workspace;auto* low=normalized+h*streams;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(prepare_hyper_norm_kernel<std::uint16_t>),dim3(streams),dim3(kThreads),0,stream,
         input,static_cast<const void*>(norm),0U,h,streams,epsilon,normalized);check_hip(hipGetLastError(),"MTP HC normalization");
+    if(draft) {
+        // Draft-only form (proposals only; verification is unchanged) for a compiled split-K width: the target
+        // decode's one-row FP32 split-K projection of that geometry (Q8_0 down, F32 injection copy) and the
+        // run-time shaped lane-chain output, as the canonical draft below runs for its width.
+        if(!::strix::hc_split::admits(h,streams,rank))
+            throw std::invalid_argument("MTP draft HC forms take a compiled split-K HC geometry only (the draft runs the exact mix)");
+        constexpr unsigned outputs=4U;
+        const unsigned blocks=(rank+outputs-1U)/outputs,inject_blocks=inject?(streams+outputs-1U)/outputs:0U;
+        const bool launched=::strix::core::hc::with_width(HcSplitGeometries{},static_cast<std::uint64_t>(h)*streams,[&]<class G>() {
+            STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(splitk_hyper_projection_kernel<outputs,float,false,false,G>),
+                dim3(blocks+inject_blocks),dim3(512U),0,stream,normalized,down,h*streams,streams,rank,low,inject,injection,blocks);
+        });
+        if(!launched) throw std::logic_error("MTP draft HC split-K width is not compiled");
+        check_hip(hipGetLastError(),"MTP draft HC split-K projection");
+        STRIX_HIP_LAUNCH_GGL(Rdna3Layout, HIP_KERNEL_NAME(lane_chain_hyper_output_kernel<std::uint16_t>),dim3(h/32U),dim3(32U*streams),
+            static_cast<std::size_t>(lane_chain_hyper_output_lds(streams,rank)),stream,normalized,low,up,h,streams,rank,output);
+        check_hip(hipGetLastError(),"MTP draft HC lane-chain output");
+        return;
+    }
     const unsigned low_blocks=(rank+kStagedOutputs-1U)/kStagedOutputs;
     STRIX_HIP_LAUNCH_GGL(Rdna3Layout, fused_staged_hyper_projection_kernel,dim3(low_blocks+(inject?1U:0U)),dim3(kStagedThreads),0,stream,
         normalized,down,8U,h*streams,streams,rank,low,inject,8U,injection,low_blocks);check_hip(hipGetLastError(),"MTP HC Q8 down/injection");
